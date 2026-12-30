@@ -39,30 +39,25 @@ impl CrashableMemoryFile {
             cursor: 0,
         }
     }
-
     fn reopen_handle(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
             cursor: 0,
         }
     }
-
     fn power_cut(&self) {
         let mut state = self.state.lock().expect("");
         state.live = state.durable.clone();
         state.fail_after_sync_count = None;
     }
-
     fn durable_slice(&self, offset: usize, len: usize) -> Vec<u8> {
         let state = self.state.lock().expect("");
         state.durable[offset..offset + len].to_vec()
     }
-
     fn fail_after_next_syncs(&self, additional_syncs: u64) {
         let mut state = self.state.lock().expect("");
         state.fail_after_sync_count = Some(state.sync_count + additional_syncs);
     }
-
     fn fail_if_triggered(state: &CrashableMemoryState) -> io::Result<()> {
         if state
             .fail_after_sync_count
@@ -84,13 +79,11 @@ impl VfsFile for CrashableMemoryFile {
             cursor: self.cursor,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
         let state = self.state.lock().expect("");
         u64::try_from(state.live.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "len overflow"))
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
@@ -105,7 +98,6 @@ impl VfsFile for CrashableMemoryFile {
         state.live.resize(len_usize, 0);
         Ok(())
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         let state = self.state.lock().expect("");
         let end = offset
@@ -121,7 +113,6 @@ impl VfsFile for CrashableMemoryFile {
         }
         Ok(())
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
@@ -144,7 +135,6 @@ impl VfsFile for CrashableMemoryFile {
             u64::try_from(end).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(())
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let state = self.state.lock().expect("");
         let start = usize::try_from(self.cursor)
@@ -159,7 +149,6 @@ impl VfsFile for CrashableMemoryFile {
             u64::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(count)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let len = self.file_len()?;
         let next = match pos {
@@ -171,7 +160,6 @@ impl VfsFile for CrashableMemoryFile {
         self.cursor = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
@@ -268,7 +256,6 @@ fn seed_full_64k_journal(disk: &CrashableMemoryFile) -> EdgeJournal<CrashableMem
         assert_eq!(assigned, seq);
     }
     journal.flush().expect("");
-
     let overflow_payload = vec![0xee; 1900];
     for expected_drops in 1..=3u64 {
         let err = journal
@@ -282,7 +269,6 @@ fn seed_full_64k_journal(disk: &CrashableMemoryFile) -> EdgeJournal<CrashableMem
             } if dropped_samples_total == expected_drops
         ));
     }
-
     let headroom_offset = usize::try_from(EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("");
     let headroom_len =
         usize::try_from(layout.data_start_offset - EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("");
@@ -297,7 +283,6 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
     let journal = seed_full_64k_journal(&disk);
     assert_eq!(journal.stats().dropped_samples_total, 3);
     assert_eq!(journal.stats().active_segments, 12);
-
     let stream = fixture_stream(1);
     let cloud_auth = make_cloud_authority(11);
     let trust = cloud_only_trust(&cloud_auth);
@@ -329,7 +314,6 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
             .expect(""),
         26
     );
-
     let catchup = uploader.sync_until_caught_up(16).expect("");
     assert!(catchup.caught_up);
     assert_eq!(catchup.uploaded_records_total, 22);
@@ -341,7 +325,6 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
     assert_eq!(cloud_samples[0].payload[0..8], 1u64.to_le_bytes());
     assert_eq!(cloud_samples[24].payload, b"live-sample-25");
     assert_eq!(cloud_samples[25].payload, b"live-sample-26");
-
     let status = cloud_receiver.stream_status("tenant-a", &stream).expect("");
     assert!(status.read_only);
     assert_eq!(status.last_contiguous_seq, 26);
@@ -371,7 +354,6 @@ fn assert_trust_policy_rejections(
         trust_cloud_only.verify_for_eviction(valid_receipt, &other_tenant),
         Err(EdgeCustodyError::StreamMismatch { .. })
     ));
-
     let mut tampered = valid_receipt.clone();
     tampered.payload.contiguous_seq = 999;
     assert!(matches!(
@@ -401,7 +383,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
     let trust_with_gateway = gateway_enabled_trust(&cloud_auth, &gateway_auth);
     let store = InMemoryEdgeStore::new();
     let receiver = EdgeReceiver::new(store.clone(), cloud_auth, 3).expect("");
-
     let initial_records: Vec<SampleRecord> = (1..=100u64)
         .map(|seq| make_record(seq, format!("rec-{seq}").as_bytes()))
         .collect();
@@ -452,7 +433,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
     assert_eq!(out_replay.commit.accepted_records, 0);
     assert_eq!(out_replay.commit.deduplicated_records, 3);
     assert_eq!(store.committed_samples(&stream).len(), 103);
-
     let conflict = SyncBatch::new(
         stream.clone(),
         vec![make_record(102, b"TAMPERED"), make_record(104, b"rec-104")],
@@ -480,7 +460,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         Err(EdgeReceiverError::TooManyPendingGaps { .. })
     ));
     assert!(store.committed_samples(&gap_stream).is_empty());
-
     assert!(matches!(
         receiver.ingest_batch("tenant-b", &replay, 1_060),
         Err(EdgeReceiverError::TenantMismatch { .. })
@@ -489,7 +468,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         receiver.stream_status("tenant-b", &stream),
         Err(EdgeReceiverError::TenantMismatch { .. })
     ));
-
     assert_trust_policy_rejections(
         &trust_cloud_only,
         &trust_with_gateway,
@@ -524,10 +502,8 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     let trust = cloud_only_trust(&cloud_auth);
     let cloud_store = InMemoryEdgeStore::new();
     let cloud_receiver = Arc::new(EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect(""));
-
     let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     append_numbered_durable(&mut journal, 1..=2);
-
     let make_uploader = |j: EdgeJournal<CrashableMemoryFile>| {
         let transport =
             DirectReceiverTransport::new(Arc::clone(&cloud_receiver), "tenant-a", 20_000);
@@ -543,7 +519,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     ));
     assert_eq!(cloud_store.committed_samples(&stream).len(), 2);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 0);
-
     let recovered_a = uploader.sync_once().expect("");
     assert!(recovered_a.caught_up);
     assert_eq!(cloud_store.committed_samples(&stream).len(), 2);
@@ -557,7 +532,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     ));
     assert_eq!(cloud_store.committed_samples(&stream).len(), 4);
     drop(uploader);
-
     disk.power_cut();
     let reopened_b = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(reopened_b.stats().durable_receipt_seq, 2);
@@ -575,7 +549,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
         Err(EdgeUploadError::Journal(EdgeJournalError::Io(_)))
     ));
     drop(uploader);
-
     disk.power_cut();
     let reopened_c = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(reopened_c.stats().durable_receipt_seq, 6);
@@ -589,7 +562,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     assert!(final_catchup.caught_up);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 8);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     let all_cloud = cloud_store.committed_samples(&stream);
     assert_eq!(all_cloud.len(), 8);
     for (idx, sample) in all_cloud.iter().enumerate() {
@@ -684,7 +656,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
             min_required: 2,
         }))
     ));
-
     let cloud_trust_only = cloud_only_trust(&cloud_auth);
     let device_gw_trust = gateway_enabled_trust(&cloud_auth, &gateway_auth);
     let cloud_store = InMemoryEdgeStore::new();
@@ -725,7 +696,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
         .expect("");
     assert_eq!(dup_out.durable_replica_count, 2);
     assert_eq!(dup_out.contiguous_seq, 1);
-
     let disk = CrashableMemoryFile::new(24 * 1024);
     let mut journal =
         EdgeJournal::create_or_open(disk.reopen_handle(), small_journal_config(), 1).expect("");
@@ -749,7 +719,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 4);
     assert!(uploader.journal().stats().receipt_custody_is_gateway);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     assert_gateway_quorum_loss_and_cloud_drain(&gateway, &mut uploader, &cloud_receiver, &stream);
     gateway.set_replica_offline(1, false).expect("");
     assert!(uploader.sync_until_caught_up(4).expect("").caught_up);
@@ -758,7 +727,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
         .expect("");
     assert_eq!(drain_2.forwarded_records, 2);
     assert_eq!(gateway.cloud_acked_seq(&stream), 6);
-
     let cloud_samples = cloud_store.committed_samples(&stream);
     assert_eq!(cloud_samples.len(), 6);
     for seq in 1..=6u64 {
@@ -782,7 +750,6 @@ fn assert_rogue_peer_receipts_rejected(
         trust.verify_for_eviction(&rogue_unknown, stream),
         Err(EdgeCustodyError::UntrustedKey { .. })
     ));
-
     let rogue_spoofed =
         CustodyAuthority::from_seed("mesh-peer-09", cloud_key_id, CustodyTier::Cloud, [78; 32])
             .expect("")
@@ -792,7 +759,6 @@ fn assert_rogue_peer_receipts_rejected(
         trust.verify_for_eviction(&rogue_spoofed, stream),
         Err(EdgeCustodyError::InvalidSignature { .. })
     ));
-
     let rogue_gateway = CustodyAuthority::from_seed(
         "mesh-peer-09",
         "peer-gw-key",
@@ -818,7 +784,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
         EdgeJournal::create_or_open(disk.reopen_handle(), small_journal_config(), 1).expect("");
     append_numbered_durable(&mut journal, 1..=4);
     assert_eq!(journal.stats().active_segments, 2);
-
     let cloud_auth = make_cloud_authority(51);
     let cloud_key_id = cloud_auth.key_id().to_string();
     let trust = cloud_only_trust(&cloud_auth);
@@ -852,7 +817,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
         ))
     ));
     assert_eq!(relay.buffered_count(), 2);
-
     cloud_store.set_offline(false);
     let forwarded = relay
         .forward_to_cloud("tenant-a", &cloud_receiver, 52_000)
@@ -861,7 +825,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
     let cloud_receipt = &forwarded[1].receipt;
     assert_eq!(cloud_receipt.payload.custody_tier, CustodyTier::Cloud);
     assert_eq!(cloud_receipt.payload.contiguous_seq, 4);
-
     trust.verify_for_eviction(cloud_receipt, &stream).expect("");
     let reclaim = journal
         .apply_custody_receipt_with_tier(1, cloud_receipt.payload.contiguous_seq, false, true)

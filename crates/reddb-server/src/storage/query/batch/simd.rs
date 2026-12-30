@@ -110,7 +110,6 @@ unsafe fn sum_f64_avx2(data: &[f64]) -> f64 {
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let n = data.len();
     let mut acc = _mm256_setzero_pd();
     let mut i = 0;
@@ -136,7 +135,6 @@ unsafe fn sum_i64_avx2(data: &[i64]) -> i64 {
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let n = data.len();
     let mut acc = _mm256_setzero_si256();
     let mut i = 0;
@@ -165,7 +163,6 @@ unsafe fn min_f64_avx2(data: &[f64]) -> f64 {
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let n = data.len();
     if n == 0 {
         return f64::INFINITY;
@@ -196,7 +193,6 @@ unsafe fn max_f64_avx2(data: &[f64]) -> f64 {
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let n = data.len();
     if n == 0 {
         return f64::NEG_INFINITY;
@@ -227,7 +223,6 @@ unsafe fn filter_gt_f64_avx2(data: &[f64], threshold: f64) -> Vec<bool> {
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let n = data.len();
     let mut out = vec![false; n];
     let thresh = _mm256_set1_pd(threshold);
@@ -252,7 +247,6 @@ unsafe fn filter_gt_f64_avx2(data: &[f64], threshold: f64) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn sum_f64_matches_scalar() {
         let data: Vec<f64> = (0..1001).map(|i| i as f64 * 0.5).collect();
@@ -260,7 +254,6 @@ mod tests {
         let actual = sum_f64(&data);
         assert!((expected - actual).abs() < 1e-6);
     }
-
     #[test]
     fn sum_i64_matches_scalar_and_handles_wrap() {
         let data: Vec<i64> = (0..1001).map(|i| i as i64 * 3).collect();
@@ -268,27 +261,23 @@ mod tests {
         let actual = sum_i64(&data);
         assert_eq!(expected, actual);
     }
-
     #[test]
     fn min_and_max_agree_with_scalar() {
         let data: Vec<f64> = vec![3.0, -1.0, 4.0, 1.5, -5.0, 9.0, 2.0, 6.5, -7.0, 8.0];
         assert_eq!(min_f64(&data), -7.0);
         assert_eq!(max_f64(&data), 9.0);
     }
-
     #[test]
     fn min_of_empty_slice_is_positive_infinity() {
         assert_eq!(min_f64(&[]), f64::INFINITY);
         assert_eq!(max_f64(&[]), f64::NEG_INFINITY);
     }
-
     #[test]
     fn filter_gt_marks_elements_strictly_greater() {
         let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let mask = filter_gt_f64(&data, 3.5);
         assert_eq!(mask, vec![false, false, false, true, true, true]);
     }
-
     #[test]
     fn filter_gt_matches_scalar_on_big_input() {
         let data: Vec<f64> = (0..1001).map(|i| (i as f64).sin() * 10.0).collect();
@@ -296,7 +285,6 @@ mod tests {
         let scalar = filter_gt_f64_scalar(&data, 5.0);
         assert_eq!(simd, scalar);
     }
-
     #[test]
     fn tail_elements_are_included_in_sum() {
         let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];

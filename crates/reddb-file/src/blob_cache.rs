@@ -80,7 +80,6 @@ impl L2Control {
             ]),
         })
     }
-
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(16);
         bytes.extend_from_slice(L2_CONTROL_MAGIC);
@@ -194,7 +193,6 @@ impl L2Record {
         out.push(self.format_version);
         out
     }
-
     pub fn decode(mut bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < 4 || &bytes[0..4] != L2_METADATA_MAGIC {
             return Err(invalid_data("invalid blob-cache L2 metadata"));
@@ -237,7 +235,6 @@ impl L2Record {
             format_version,
         })
     }
-
     pub fn is_expired_at(&self, now_ms: u64) -> bool {
         self.expires_at_unix_ms
             .is_some_and(|expires_at| now_ms >= expires_at)
@@ -287,7 +284,6 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn control_round_trips() {
         let path = std::env::temp_dir().join(format!(
@@ -304,7 +300,6 @@ mod tests {
         assert_eq!(L2Control::read(&path).unwrap().bytes_in_use, 8192);
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn record_round_trips_and_keeps_legacy_format_default() {
         let record = L2Record {
@@ -332,7 +327,6 @@ mod tests {
         assert_eq!(decoded.byte_len, 19);
         assert_eq!(decoded.checksum, 23);
         assert_eq!(decoded.format_version, L2_FORMAT_V2_FRAMED);
-
         let mut legacy = record.encode();
         legacy.pop();
         assert_eq!(
@@ -340,12 +334,10 @@ mod tests {
             L2_FORMAT_V1_RAW
         );
     }
-
     #[test]
     fn v2_frame_round_trips_raw_and_zstd_payloads() {
         let raw = L2BlobFrame::Raw(b"payload".to_vec());
         assert_eq!(decode_l2_v2_frame(&encode_l2_v2_frame(&raw)).unwrap(), raw);
-
         let zstd = L2BlobFrame::Zstd {
             bytes: b"compressed".to_vec(),
             original_len: 1024,
@@ -355,7 +347,6 @@ mod tests {
             zstd
         );
     }
-
     #[test]
     fn blob_cache_control_path_uses_stable_sidecar_extension() {
         assert_eq!(
@@ -367,7 +358,6 @@ mod tests {
             PathBuf::from("/tmp/cache.dwb")
         );
     }
-
     fn unique_nanos() -> u128 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

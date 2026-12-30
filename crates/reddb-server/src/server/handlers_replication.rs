@@ -238,10 +238,8 @@ impl RedDBServer {
                 );
             }
         }
-
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_admin_replication_confirm_rewind(&self, body: Vec<u8>) -> HttpResponse {
         if !matches!(
             self.runtime.write_gate().role(),
@@ -249,11 +247,9 @@ impl RedDBServer {
         ) {
             return json_error(409, "rejoin rewind confirmation only allowed on a replica");
         }
-
         if self.runtime.config_string("replication.state", "") != "rejoin_rewind_required" {
             return json_error(409, "replica is not waiting for a confirmed rejoin rewind");
         }
-
         let confirmation = match RejoinRewindConfirmation::decode_json(&body) {
             Ok(confirmation) => confirmation,
             Err(err) => return json_error(400, err.to_string()),
@@ -266,7 +262,6 @@ impl RedDBServer {
         if rewind_to_lsn == 0 {
             return json_error(400, "rewind_to_lsn must be a positive integer");
         }
-
         let planned_timeline = self
             .runtime
             .config_u64("replication.rejoin_target_timeline", 0);
@@ -281,20 +276,17 @@ impl RedDBServer {
                 ),
             );
         }
-
         if let Err(error) = self
             .runtime
             .mark_replica_rejoin_rewind_confirmed(target_timeline, rewind_to_lsn)
         {
             return json_error(500, error.to_string());
         }
-
         let reply = RejoinRewindConfirmationReply::confirmed(target_timeline, rewind_to_lsn);
         let value: JsonValue = crate::json::from_slice(&reply.encode_json())
             .unwrap_or_else(|_| crate::json!({ "ok": true }));
         json_response(200, value)
     }
-
     pub(crate) fn handle_replication_snapshot(&self) -> HttpResponse {
         crate::server::transport::run_use_case(
             || self.native_use_cases().create_snapshot(),
@@ -316,7 +308,6 @@ mod tests {
     use crate::RedDBOptions;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
     fn temp_data_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -329,7 +320,6 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         dir.join("db.rdb")
     }
-
     fn cleanup_data_path(data_path: &Path) {
         let _ = std::fs::remove_file(data_path);
         let _ = std::fs::remove_file(
@@ -351,7 +341,6 @@ mod tests {
             }
         }
     }
-
     fn replica_waiting_for_rejoin_rewind() -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
@@ -372,19 +361,15 @@ mod tests {
         );
         runtime
     }
-
     #[test]
     fn replica_runtime_without_loop_preserves_seeded_rejoin_rewind_state() {
         let runtime = replica_waiting_for_rejoin_rewind();
-
         std::thread::sleep(Duration::from_millis(300));
-
         assert_eq!(
             runtime.config_string("replication.state", ""),
             "rejoin_rewind_required"
         );
     }
-
     #[test]
     fn replica_runtime_starts_replica_loop_by_default() {
         let runtime = RedDBRuntime::with_options(
@@ -393,13 +378,11 @@ mod tests {
         )
         .expect("");
         let deadline = Instant::now() + Duration::from_secs(5);
-
         while runtime.config_string("replication.state", "") != "connecting" {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-
     #[test]
     fn replication_status_surfaces_slot_invalidation_reason() {
         let runtime = RedDBRuntime::with_options(
@@ -417,27 +400,22 @@ mod tests {
                 .expect("");
         }
         primary.enforce_retention_limits(0);
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""invalidated":true"#));
         assert!(body.contains(r#""invalidation_reason":"horizon""#));
     }
-
     #[test]
     fn replication_status_surfaces_term_leader_watermark_and_resync_counters() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
         )
         .expect("");
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""role":"primary""#));
         assert!(body.contains(r#""current_term":7"#));
@@ -448,7 +426,6 @@ mod tests {
         assert!(body.contains(r#""full_resync_count":0"#));
         assert!(body.contains(r#""partial_resync_count":0"#));
     }
-
     #[test]
     fn replication_status_surfaces_active_failover_profile() {
         let runtime = RedDBRuntime::with_options(
@@ -458,11 +435,9 @@ mod tests {
             ),
         )
         .expect("");
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""failover_profile":{"#));
         assert!(body.contains(r#""name":"conservative""#));
@@ -472,12 +447,10 @@ mod tests {
         assert!(body.contains(r#""max_clock_drift_ms":5000"#));
         assert!(body.contains(r#""lease_safety_margin_ms":30000"#));
     }
-
     #[test]
     fn replication_status_surfaces_primary_replica_wal_retention_metrics() {
         let data_path = temp_data_path("wal_retention_status");
         cleanup_data_path(&data_path);
-
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
         )
@@ -496,21 +469,17 @@ mod tests {
         let wal_path = plan.wal_segment_path(0);
         std::fs::create_dir_all(wal_path.parent().expect("")).expect("");
         std::fs::write(&wal_path, b"segment").expect("");
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""wal_oldest_required_lsn":0"#));
         assert!(body.contains(r#""wal_retained_bytes":7"#));
         assert!(body.contains(r#""wal_retained_after_prune_bytes":7"#));
         assert!(body.contains(r#""wal_removable_segment_count":0"#));
         assert!(body.contains(r#""wal_retention_error":false"#));
-
         cleanup_data_path(&data_path);
     }
-
     #[test]
     fn replication_apply_errors_have_one_prometheus_descriptor() {
         let runtime = RedDBRuntime::with_options(
@@ -521,10 +490,8 @@ mod tests {
             .primary_replication()
             .expect("")
             .register_replica("test-replica".to_string());
-
         let response = RedDBServer::new(runtime).handle_metrics();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         for directive in ["# HELP", "# TYPE"] {
             let prefix = format!("{directive} reddb_replica_apply_errors_total ");
@@ -538,7 +505,6 @@ mod tests {
         assert!(body.contains(r#"reddb_replica_apply_errors_total{replica_id="test-replica"} 0"#));
         assert!(body.contains("reddb_replica_apply_errors_total{kind="));
     }
-
     #[test]
     fn replication_status_surfaces_per_replica_lag_offset_and_wall_clock() {
         let runtime = RedDBRuntime::with_options(
@@ -555,11 +521,9 @@ mod tests {
         }
         primary.note_replica_pull("r1", 5);
         primary.ack_replica("r1", 2);
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""replicas":["#));
         assert!(body.contains(r#""id":"r1""#));
@@ -567,15 +531,12 @@ mod tests {
         assert!(body.contains(r#""lag_lsn":3"#));
         assert!(body.contains(r#""lag_seconds":"#));
     }
-
     #[test]
     fn replication_status_surfaces_rejoin_rewind_plan_and_confirmation() {
         let runtime = replica_waiting_for_rejoin_rewind();
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_replication_status();
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""role":"replica""#));
         assert!(body.contains(r#""state":"rejoin_rewind_required""#));
@@ -584,12 +545,10 @@ mod tests {
         assert!(body.contains(r#""rejoin_rewind_confirmed_timeline":0"#));
         assert!(body.contains(r#""rejoin_rewind_confirmed_lsn":0"#));
     }
-
     #[test]
     fn admin_replication_confirm_rewind_records_exact_current_plan() {
         let runtime = replica_waiting_for_rejoin_rewind();
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_replication_confirm_rewind(
             reddb_wire::replication::RejoinRewindConfirmation {
                 target_timeline: 3,
@@ -598,7 +557,6 @@ mod tests {
             .encode_json(),
         );
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""ok":true"#));
         assert_eq!(
@@ -618,12 +576,10 @@ mod tests {
             42
         );
     }
-
     #[test]
     fn admin_replication_confirm_rewind_rejects_mismatched_plan_without_writing() {
         let runtime = replica_waiting_for_rejoin_rewind();
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_replication_confirm_rewind(
             reddb_wire::replication::RejoinRewindConfirmation {
                 target_timeline: 3,
@@ -632,7 +588,6 @@ mod tests {
             .encode_json(),
         );
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 409);
         assert!(body.contains("does not match current plan"));
         assert_eq!(

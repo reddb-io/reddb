@@ -163,7 +163,6 @@ impl UnifiedStore {
             ))),
         }
     }
-
     fn read_op_dedup_floor(&self, collection: &str, range_id: u64) -> RedDBResult<Option<u64>> {
         let key = op_dedup_floor_key(collection, range_id);
         match self.read_op_dedup_key_value(&key)? {
@@ -174,7 +173,6 @@ impl UnifiedStore {
             ))),
         }
     }
-
     pub(crate) fn stage_op_dedup_record(
         &self,
         collection: &str,
@@ -199,7 +197,6 @@ impl UnifiedStore {
         )?;
         Ok(())
     }
-
     pub(crate) fn stage_op_dedup_floor(
         &self,
         collection: &str,
@@ -228,7 +225,6 @@ impl UnifiedStore {
         );
         Ok(effective_floor)
     }
-
     pub(crate) fn load_range_op_dedup_table(
         &self,
         collection: &str,
@@ -243,11 +239,9 @@ impl UnifiedStore {
             .then(|| self.vault_publication_lock.lock());
         let floor_key = op_dedup_floor_key(collection, range_id);
         let op_prefix = op_dedup_record_prefix(collection, range_id);
-
         let mut latest_floor: Option<(EntityId, Option<reddb_types::Value>)> = None;
         let mut latest_ops: BTreeMap<String, (EntityId, Option<reddb_types::Value>)> =
             BTreeMap::new();
-
         manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(row) = &entity.data {
                 if let Some(reddb_types::Value::Text(key)) = row.get_field("key") {
@@ -274,7 +268,6 @@ impl UnifiedStore {
             }
             true
         })?;
-
         let floor_ts_ms = match latest_floor {
             None => 0,
             Some((_, Some(reddb_types::Value::Blob(bytes)))) => decode_floor_blob(&bytes)?,
@@ -284,7 +277,6 @@ impl UnifiedStore {
                 )));
             }
         };
-
         let mut table = RangeOpDedupTable::with_floor(floor_ts_ms);
         for (key, (_, value)) in latest_ops {
             let key_op_id = key
@@ -306,7 +298,6 @@ impl UnifiedStore {
         }
         Ok(table)
     }
-
     pub(crate) fn stage_op_dedup_snapshot(
         &self,
         collection: &str,
@@ -321,7 +312,6 @@ impl UnifiedStore {
         let table =
             RangeOpDedupTable::decode_snapshot_with_min_floor(snapshot_bytes, effective_min_floor)
                 .map_err(map_op_dedup_error)?;
-
         let mut pairs = Vec::with_capacity(table.len());
         for record in table.entries().values() {
             let encoded = encode_record(record).map_err(map_op_dedup_error)?;
@@ -335,7 +325,6 @@ impl UnifiedStore {
             }
             pairs.push((key, reddb_types::Value::Blob(encoded)));
         }
-
         if !pairs.is_empty() {
             let prefix = op_dedup_record_prefix(collection, range_id);
             self.try_set_key_value_pairs(OP_DEDUP_COLLECTION, &prefix, pairs, None)?;
@@ -391,7 +380,6 @@ impl UnifiedStore {
                 self.delete_batch(OP_DEDUP_COLLECTION, &stale_ids)?;
             }
         }
-
         Ok(table)
     }
 }
@@ -402,7 +390,6 @@ mod tests {
     use crate::cluster::op_dedup::{
         compute_request_fingerprint, OpDedupLookup, OpOutcomeSummary, OperationId,
     };
-
     fn make_record(
         collection: &str,
         range_id: u64,
@@ -423,7 +410,6 @@ mod tests {
             },
         }
     }
-
     fn make_order_row(entity_id: u64, order_code: &str) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(entity_id),
@@ -440,7 +426,6 @@ mod tests {
             )),
         )
     }
-
     #[test]
     fn op_dedup_store_atomic_commit_and_monotonic_floor_survive_crash_restart() {
         let dir = tempfile::tempdir().expect("");
@@ -449,7 +434,6 @@ mod tests {
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
-
         let rec1 = make_record("orders", 7, "op-committed", 2_000, 10, 2, b"debit:100");
         let rec2_aborted = make_record("orders", 7, "op-aborted", 2_100, 11, 2, b"debit:200");
         let cursor1 = RangeCursor {
@@ -467,7 +451,6 @@ mod tests {
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             store.create_collection("orders").expect("");
-
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
@@ -544,7 +527,6 @@ mod tests {
         }
         reopened.persist().expect("");
         drop(reopened);
-
         let reopened2 = UnifiedStore::open_with_config(&path, config).expect("");
         let reloaded = reopened2.load_range_op_dedup_table("orders", 7).expect("");
         assert_eq!(reloaded.dedup_floor_ts_ms(), 2_500);
@@ -565,7 +547,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn op_dedup_store_fails_closed_on_tampered_blake3_record_and_floor() {
         let dir = tempfile::tempdir().expect("");
@@ -602,27 +583,23 @@ mod tests {
                 )
                 .expect("");
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config).expect("");
         assert!(reopened.load_range_op_dedup_table("orders", 7).is_err());
         assert!(reopened.load_range_op_dedup_table("orders", 8).is_err());
         assert!(reopened.stage_op_dedup_floor("orders", 8, 9_000).is_err());
     }
-
     #[test]
     fn op_dedup_store_rejects_conflicting_fingerprint_and_isolates_ranges() {
         let store = UnifiedStore::new();
         let rec_r1 = make_record("orders", 1, "op-shared-id", 1_000, 5, 1, b"debit:10");
         let rec_r2 = make_record("orders", 2, "op-shared-id", 1_000, 5, 1, b"debit:99");
         let conflict_r1 = make_record("orders", 1, "op-shared-id", 1_000, 6, 1, b"debit:999");
-
         store.stage_op_dedup_record("orders", 1, &rec_r1).expect("");
         store.stage_op_dedup_record("orders", 1, &rec_r1).expect("");
         store.stage_op_dedup_record("orders", 2, &rec_r2).expect("");
         assert!(store
             .stage_op_dedup_record("orders", 1, &conflict_r1)
             .is_err());
-
         let t1 = store.load_range_op_dedup_table("orders", 1).expect("");
         let t2 = store.load_range_op_dedup_table("orders", 2).expect("");
         assert_eq!(t1.get("op-shared-id"), Some(&rec_r1));

@@ -56,7 +56,6 @@ fn http_call(
         }
         other => panic!("{other}"),
     };
-
     match response {
         Ok(mut resp) => {
             let status = resp.status().as_u16();
@@ -121,13 +120,10 @@ fn wait_for_primary_query(
 #[ignore = "requires a running docker/example environment"]
 fn external_primary_health_and_query_round_trip() {
     let primary_addr = required_env("REDDB_TEST_PRIMARY_GRPC_ADDR");
-
     runtime().block_on(async {
         let mut client = RedDBClient::connect(&primary_addr, None).await.expect("");
-
         let health = client.health_status().await.expect("");
         assert!(health.healthy);
-
         let created = client
             .create_row_entity(
                 "external_smoke_users",
@@ -136,7 +132,6 @@ fn external_primary_health_and_query_round_trip() {
             .await
             .expect("");
         assert!(created.ok && created.id > 0);
-
         let query = client
             .query("SELECT * FROM external_smoke_users ORDER BY name")
             .await
@@ -153,7 +148,6 @@ fn external_replica_read_only_and_catches_up() {
         return;
     };
     let primary_addr = required_env("REDDB_TEST_PRIMARY_GRPC_ADDR");
-
     runtime().block_on(async {
         let mut primary = RedDBClient::connect(&primary_addr, None).await.expect("");
         let seed = primary
@@ -165,20 +159,16 @@ fn external_replica_read_only_and_catches_up() {
             .expect("");
         assert!(seed.ok && seed.id > 0);
     });
-
     wait_for_replica_visibility(
         &replica_addr,
         "SELECT * FROM external_replica_users ORDER BY name",
         "external-replica-user",
     )
     .expect("");
-
     runtime().block_on(async {
         let mut replica = RedDBClient::connect(&replica_addr, None).await.expect("");
-
         let status = replica.replication_status().await.expect("");
         assert!(status.contains("replica"));
-
         let write_error = replica
             .create_row_entity(
                 "external_replica_users",
@@ -204,7 +194,6 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
         eprintln!("skipping ASK cluster check: REDDB_TEST_PROFILE must be full");
         return;
     }
-
     let primary_addr = required_env("REDDB_TEST_PRIMARY_GRPC_ADDR");
     let replica_addr = required_env("REDDB_TEST_REPLICA_GRPC_ADDR");
     let secondary_replica_addr = required_env("REDDB_TEST_SECONDARY_REPLICA_GRPC_ADDR");
@@ -215,7 +204,6 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
         "deploy failed because checkout timed out {}",
         std::process::id()
     );
-
     runtime().block_on(async {
         let mut primary = RedDBClient::connect(&primary_addr, None).await.expect("");
         primary
@@ -230,11 +218,9 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
         );
         primary.query(&insert).await.expect("");
     });
-
     let select = format!("SELECT * FROM {table}");
     wait_for_replica_visibility(&replica_addr, &select, &context).expect("");
     wait_for_replica_visibility(&secondary_replica_addr, &select, &context).expect("");
-
     runtime().block_on(async {
         let mut replica =
             reddb::grpc::proto::red_db_client::RedDbClient::connect(grpc_endpoint(&replica_addr))
@@ -258,9 +244,7 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
             .into_inner();
         assert_eq!(reply.answer, "mock response");
     });
-
     wait_for_primary_query(&primary_addr, "SELECT * FROM red.ask.audit", &question_one).expect("");
-
     runtime().block_on(async {
         let mut replica = reddb::grpc::proto::red_db_client::RedDbClient::connect(grpc_endpoint(
             &secondary_replica_addr,
@@ -302,13 +286,11 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
         eprintln!("skipping primary-down ASK check: set REDDB_TEST_ASK_PRIMARY_DOWN_ENABLED=1");
         return;
     }
-
     let primary_addr = required_env("REDDB_TEST_PRIMARY_GRPC_ADDR");
     let replica_http = required_env("REDDB_TEST_REPLICA_HTTP_URL");
     let replica_addr = required_env("REDDB_TEST_REPLICA_GRPC_ADDR");
     let table = unique_table("external_ask_primary_down_context");
     let context = format!("primary down context is replicated {}", std::process::id());
-
     runtime().block_on(async {
         let mut primary = RedDBClient::connect(&primary_addr, None).await.expect("");
         let create = format!("CREATE TABLE {table} (body TEXT)");
@@ -319,10 +301,8 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
         );
         primary.query(&insert).await.expect("");
     });
-
     let select = format!("SELECT * FROM {table}");
     wait_for_replica_visibility(&replica_addr, &select, &context).expect("");
-
     let stop_status = std::process::Command::new("docker")
         .args([
             "compose",
@@ -334,7 +314,6 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
         .status()
         .expect("");
     assert!(stop_status.success());
-
     let body = format!(
         "{{\"query\":\"ASK 'issue410 primary down' COLLECTION {} USING openai MODEL 'mock-chat' STRICT OFF LIMIT 1\"}}",
         table
@@ -350,14 +329,11 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
 fn external_http_control_plane_matches_profile() {
     let profile = test_profile();
     let primary_http = required_env("REDDB_TEST_PRIMARY_HTTP_URL");
-
     let (status, body) = http_call("GET", &format!("{primary_http}/health"), None).expect("");
     assert_eq!(status, 200);
     assert!(body.contains("healthy"));
-
     let (status, body) = http_call("GET", &format!("{primary_http}/ready/query"), None).expect("");
     assert_eq!(status, 200);
-
     match profile.as_str() {
         "replica" | "full" | "remote" => {
             let (status, body) =
@@ -367,7 +343,6 @@ fn external_http_control_plane_matches_profile() {
         }
         _ => {}
     }
-
     match profile.as_str() {
         "remote" | "backup" | "pitr" | "serverless" => {
             let (status, body) =
@@ -377,7 +352,6 @@ fn external_http_control_plane_matches_profile() {
         }
         _ => {}
     }
-
     match profile.as_str() {
         "backup" | "pitr" => {
             let (status, body) = http_call(
@@ -388,7 +362,6 @@ fn external_http_control_plane_matches_profile() {
             .expect("");
             assert_eq!(status, 200);
             assert!(body.contains("\"ok\":true"));
-
             let (status, body) = http_call(
                 "GET",
                 &format!("{primary_http}/recovery/restore-points"),
@@ -402,7 +375,6 @@ fn external_http_control_plane_matches_profile() {
             let (status, body) =
                 http_call("GET", &format!("{primary_http}/ready/serverless"), None).expect("");
             assert!(status == 200 || status == 503);
-
             let (status, body) = http_call(
                 "POST",
                 &format!("{primary_http}/serverless/attach"),
@@ -410,7 +382,6 @@ fn external_http_control_plane_matches_profile() {
             )
             .expect("");
             assert_eq!(status, 200);
-
             let (status, body) = http_call(
                 "POST",
                 &format!("{primary_http}/serverless/warmup"),

@@ -76,7 +76,6 @@ fn drive_primary(
         }
     }
     primary_rt.db().flush().expect("");
-
     let primary_live = live_rows(&primary_rt.db().store(), collection);
     primary_rt
         .primary_replication()
@@ -86,7 +85,6 @@ fn drive_primary(
     let spool = LogicalWalSpool::open(primary_path).expect("");
     let raw = spool.read_since(0, usize::MAX).expect("");
     drop(primary_rt);
-
     let records = raw
         .into_iter()
         .map(|(lsn, bytes)| {
@@ -109,7 +107,6 @@ fn replay_from_zero(replica: &RedDB, records: &[ChangeRecord]) {
 fn repull_from_lsn_zero_does_not_inflate_table_rows() {
     let primary_path = temp_path("primary-rows");
     let replica_path = temp_path("replica-rows");
-
     let (records, _) = drive_primary(
         &primary_path,
         "accounts",
@@ -123,16 +120,13 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
         ],
     );
     assert!(!records.is_empty());
-
     let replica = RedDB::open(&replica_path).expect("");
     replay_from_zero(&replica, &records);
     let after_first = entity_count(&replica, "accounts");
     assert_eq!(after_first, 5);
-
     replay_from_zero(&replica, &records);
     let after_second = entity_count(&replica, "accounts");
     assert_eq!(after_second, after_first);
-
     drop(replica);
 }
 
@@ -140,7 +134,6 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
 fn repeated_repull_from_zero_stays_flat() {
     let primary_path = temp_path("primary-flap");
     let replica_path = temp_path("replica-flap");
-
     let (records, primary_live) = drive_primary(
         &primary_path,
         "widgets",
@@ -151,14 +144,11 @@ fn repeated_repull_from_zero_stays_flat() {
             "INSERT INTO widgets (id, label) VALUES (30, 'z')",
         ],
     );
-
     let replica = RedDB::open(&replica_path).expect("");
-
     for _ in 0..5 {
         replay_from_zero(&replica, &records);
         assert_eq!(live_rows(&replica.store(), "widgets"), primary_live);
     }
-
     drop(replica);
 }
 
@@ -166,7 +156,6 @@ fn repeated_repull_from_zero_stays_flat() {
 fn repull_with_updates_converges_to_primary_live_set() {
     let primary_path = temp_path("primary-upd");
     let replica_path = temp_path("replica-upd");
-
     let (records, primary_live) = drive_primary(
         &primary_path,
         "inventory",
@@ -180,13 +169,11 @@ fn repull_with_updates_converges_to_primary_live_set() {
         ],
     );
     assert_eq!(primary_live.len(), 2);
-
     let replica = RedDB::open(&replica_path).expect("");
     replay_from_zero(&replica, &records);
     assert_eq!(live_rows(&replica.store(), "inventory"), primary_live);
     replay_from_zero(&replica, &records);
     assert_eq!(live_rows(&replica.store(), "inventory"), primary_live);
-
     drop(replica);
 }
 
@@ -194,7 +181,6 @@ fn repull_with_updates_converges_to_primary_live_set() {
 fn claim_update_replay_applies_primary_winner_not_replica_candidate() {
     let primary_path = temp_path("primary-claim");
     let replica_path = temp_path("replica-claim");
-
     let (records, primary_live) = drive_primary(
         &primary_path,
         "claim_jobs",
@@ -207,11 +193,8 @@ fn claim_update_replay_applies_primary_winner_not_replica_candidate() {
              CLAIM LIMIT 1 ORDER BY rank ASC",
         ],
     );
-
     let replica = RedDB::open(&replica_path).expect("");
     replay_from_zero(&replica, &records);
-
     assert_eq!(live_rows(&replica.store(), "claim_jobs"), primary_live);
-
     drop(replica);
 }

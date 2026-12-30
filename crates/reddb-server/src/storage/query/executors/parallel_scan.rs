@@ -25,7 +25,6 @@ where
     if cfg!(target_family = "wasm") || !plan.should_parallelize(input.len()) {
         return worker(input);
     }
-
     #[cfg(not(target_family = "wasm"))]
     {
         let morsel_rows = plan.morsel_rows.max(1);
@@ -36,7 +35,6 @@ where
         let active_workers = plan.workers.min(morsel_count).max(1);
         let cursor = AtomicUsize::new(0);
         let worker_ref = &worker;
-
         let worker_buckets: Vec<Vec<(usize, Vec<U>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(active_workers);
             for _ in 0..active_workers {
@@ -60,7 +58,6 @@ where
                 .map(|h| h.join().expect("morsel scan worker panicked"))
                 .collect()
         });
-
         let mut indexed: Vec<Option<Vec<U>>> = (0..morsel_count).map(|_| None).collect();
         let mut total_out = 0usize;
         for bucket in worker_buckets {
@@ -75,7 +72,6 @@ where
         }
         out
     }
-
     #[cfg(target_family = "wasm")]
     {
         worker(input)
@@ -103,7 +99,6 @@ where
         }
         return acc;
     }
-
     #[cfg(not(target_family = "wasm"))]
     {
         let morsel_rows = plan.morsel_rows.max(1);
@@ -119,7 +114,6 @@ where
         let cursor = AtomicUsize::new(0);
         let init_ref = &init;
         let fold_ref = &fold;
-
         let partials: Vec<A> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(active_workers);
             for _ in 0..active_workers {
@@ -143,14 +137,12 @@ where
                 .map(|h| h.join().expect("morsel fold worker panicked"))
                 .collect()
         });
-
         let mut iter = partials.into_iter();
         let Some(first) = iter.next() else {
             return init();
         };
         iter.fold(first, reduce)
     }
-
     #[cfg(target_family = "wasm")]
     {
         let mut acc = init();
@@ -216,7 +208,6 @@ where
     F: Fn(&[T]) -> Vec<U>,
 {
     type Item = Vec<U>;
-
     fn next(&mut self) -> Option<Vec<U>> {
         if self.cursor >= self.input.len() {
             return None;
@@ -261,11 +252,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn copy_worker(chunk: &[u64]) -> Vec<u64> {
         chunk.to_vec()
     }
-
     #[test]
     fn scan_stream_yields_batches_in_order_and_matches_eager_collect() {
         let input: Vec<u64> = (0..1000).collect();
@@ -274,7 +263,6 @@ mod tests {
         assert_eq!(eager, streamed);
         assert_eq!(streamed, input);
     }
-
     #[test]
     fn scan_stream_applies_filter_worker_with_parity() {
         let input: Vec<u64> = (0..500).collect();
@@ -285,7 +273,6 @@ mod tests {
         assert_eq!(eager, streamed);
         assert!(streamed.iter().all(|n| n % 2 == 0));
     }
-
     #[test]
     fn scan_stream_batch_rows_zero_is_clamped_to_one() {
         let input: Vec<u64> = (0..5).collect();
@@ -293,7 +280,6 @@ mod tests {
         assert_eq!(batches.len(), 5);
         assert_eq!(batches.concat(), input);
     }
-
     #[test]
     fn scan_stream_materialises_at_most_one_batch_at_a_time() {
         let input: Vec<u64> = (0..10_000).collect();
@@ -305,7 +291,6 @@ mod tests {
         let total: usize = parallel_scan_rows(&input, BATCH, bounded).count();
         assert_eq!(total, input.len());
     }
-
     #[test]
     fn morsel_parallel_scan_preserves_exact_order_and_zero_copy_on_large_input() {
         struct NonCloneRow {
@@ -325,13 +310,11 @@ mod tests {
             |morsel| morsel.iter().filter(|r| r.keep).map(|r| r.id).collect(),
         );
         assert_eq!(par, expected);
-
         let count = parallel_count(&input, 8, |morsel| {
             morsel.iter().filter(|r| r.keep).count() as u64
         });
         assert_eq!(count, expected.len() as u64);
     }
-
     #[test]
     fn morsel_parallel_fold_matches_single_threaded_sum_and_group_counts() {
         let input: Vec<u64> = (0..32_768).collect();

@@ -30,7 +30,6 @@ impl Stage {
             Self::Promote => "promote",
         }
     }
-
     fn all() -> [Self; 3] {
         [Self::Create, Self::Hydrate, Self::Promote]
     }
@@ -39,7 +38,6 @@ impl Stage {
 #[test]
 fn store_fork_lifecycle_power_cuts_recover_consistently() {
     assert!(Path::new(SHIM_SO).exists());
-
     for stage in Stage::all() {
         for kill_after in crash_points() {
             let dir = tempfile::tempdir().unwrap();
@@ -71,7 +69,6 @@ fn prepare_stage(dir: &Path, stage: Stage) {
         .unwrap();
     write_collection(&parent, "users", OLD_PRIMARY);
     write_collection(&parent, "orders", b"orders");
-
     match stage {
         Stage::Create => {}
         Stage::Hydrate => parent.create_fork(FORK_NAME, 42).unwrap(),
@@ -101,12 +98,10 @@ fn spawn_stage(stage: Stage, dir: &Path, kill_after: u64) {
 
 fn assert_recovered(stage: Stage, dir: &Path, kill_after: u64) {
     recover_and_check(dir).unwrap_or_else(|err| panic!("{} {kill_after} {err}", stage.name()));
-
     let parent = manifest(dir);
     parent
         .recover_or_bootstrap(&[])
         .unwrap_or_else(|err| panic!("{} {kill_after} {err}", stage.name()));
-
     match stage {
         Stage::Create => assert_create_recovered(&parent),
         Stage::Hydrate => assert_hydrate_recovered(&parent),

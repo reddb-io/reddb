@@ -678,7 +678,6 @@ impl RedDBRuntime {
     fn contract<'a>(&'a self, db: &'a RedDB, col: &'a str) -> CollectionContractWriteEnforcer<'a> {
         CollectionContractWriteEnforcer::new(self, db, col)
     }
-
     fn update_version_info(
         &self,
         col: &str,
@@ -692,7 +691,6 @@ impl RedDBRuntime {
         let prev_xmax = epoch.map_or(e.xmax, |ep| e.branch_xmax(ep));
         Ok((closes, epoch, prev_xmax))
     }
-
     fn finish_applied_entity_mutation(
         &self,
         store: &UnifiedStore,
@@ -726,7 +724,6 @@ impl RedDBRuntime {
         m.modified_columns = dedupe_modified_columns(std::mem::take(&mut m.modified_columns));
         Ok(m)
     }
-
     pub(crate) fn apply_loaded_patch_entity_core(
         &self,
         collection: String,
@@ -741,11 +738,9 @@ impl RedDBRuntime {
             || epoch.is_some()
             || self.needs_constraint_publication(&collection);
         let mut m = start_entity_mutation(collection, entity, prev_xmax, patch_versions);
-
         let db = self.db();
         let store = db.store();
         require_collection(&store, &m.collection)?;
-
         let mut meta_ops = Vec::new();
         let (mut graph_node_type, mut graph_edge_weight, mut doc_orders) = (None, None, None);
         let contract_arc = db.collection_contract_arc(&m.collection);
@@ -753,7 +748,6 @@ impl RedDBRuntime {
         let col = &m.collection;
         let cols = &mut m.modified_columns;
         let dirty = &mut m.context_index_dirty;
-
         match &mut m.entity.data {
             EntityData::Row(row) => {
                 if row.named.is_none() {
@@ -780,7 +774,6 @@ impl RedDBRuntime {
                 if !is_doc || has_ops {
                     check_patch_of_a_row(&payload)?;
                 }
-
                 for mut op in operations {
                     if is_doc
                         && matches!(
@@ -828,14 +821,12 @@ impl RedDBRuntime {
                         ),
                     }
                 }
-
                 if body_replace.is_some() || !body_ops.is_empty() {
                     *dirty = true;
                     let mut b = body_replace.map_or_else(|| document_body_from_row(row), Ok)?;
                     apply_document_body_patch_operations(&mut b, &body_ops)?;
                     set_body(row, b, cols)?;
                 }
-
                 if is_doc && !has_ops {
                     let mut b = document_body_from_row(row)?;
                     let prev = b.clone();
@@ -847,7 +838,6 @@ impl RedDBRuntime {
                         set_body(row, b, cols)?;
                     }
                 }
-
                 if !field_ops.is_empty() {
                     *dirty = true;
                     if is_doc {
@@ -861,7 +851,6 @@ impl RedDBRuntime {
                         apply_patch_operations_to_storage_map(named, &field_ops)?;
                     }
                 }
-
                 if let Some(fields) = payload.get("fields").and_then(JsonValue::as_object) {
                     if has_ts {
                         fields
@@ -889,7 +878,6 @@ impl RedDBRuntime {
                         apply_payload_fields_to_map(named, &payload, Some(cols), dirty)?;
                     }
                 }
-
                 if !cols.is_empty() || has_ts {
                     let contract = self.contract(&db, col);
                     let cur = row
@@ -1023,14 +1011,12 @@ impl RedDBRuntime {
                 "patch operations are not supported for TimeSeries or QueueMessage entities"
             ),
         }
-
         if let (Some(nt), EntityKind::GraphNode(node)) = (graph_node_type, &mut m.entity.kind) {
             node.node_type = nt;
         }
         if let (Some(w), EntityKind::GraphEdge(edge)) = (graph_edge_weight, &mut m.entity.kind) {
             edge.weight = (w * 1000.0) as u32;
         }
-
         fn meta_mut<'a>(
             m: &'a mut AppliedEntityMutation,
             store: &UnifiedStore,
@@ -1069,7 +1055,6 @@ impl RedDBRuntime {
                 pm.set(k, v);
             }
         }
-
         let xid = if patch_versions {
             self.write_xid_closing(&m.collection, closes)
         } else {
@@ -1077,7 +1062,6 @@ impl RedDBRuntime {
         };
         self.finish_applied_entity_mutation(&store, m, patch_versions, xid, closes)
     }
-
     pub(crate) fn apply_loaded_sql_update_row_core(
         &self,
         collection: String,
@@ -1099,17 +1083,14 @@ impl RedDBRuntime {
         let db = self.db();
         let store = db.store();
         require_collection(&store, &collection)?;
-
         let mut m = start_entity_mutation(collection, entity, prev_xmax, true);
         let has_ts = contract_plan.is_some_and(|p| p.timestamps_enabled);
         m.modified_columns = cols_template.to_vec();
         m.context_index_dirty = !m.modified_columns.is_empty();
         let col = &m.collection;
-
         let EntityData::Row(row) = &mut m.entity.data else {
             bail!(Query, "SQL row update fast path requires a row entity");
         };
-
         let model = db.collection_contract_arc(col).map(|c| c.declared_model);
         let is_doc = matches!(model, Some(CollectionModel::Document));
         let is_kv = !matches!(model, Some(CollectionModel::TABLE))
@@ -1124,7 +1105,6 @@ impl RedDBRuntime {
                     .or_else(|| row.columns.first().cloned())
             })
             .flatten();
-
         if is_doc {
             let bin = self.binary_document_body_enabled();
             let body_assign = static_fields
@@ -1163,7 +1143,6 @@ impl RedDBRuntime {
                 set_row_field(row, "key", key);
             }
         }
-
         for (k, v) in static_meta.iter().cloned().chain(dyn_meta) {
             ensure_non_tree_reserved_metadata_key(&k)?;
             m.metadata
@@ -1171,7 +1150,6 @@ impl RedDBRuntime {
                 .set(k, v);
             m.persist_metadata = true;
         }
-
         if !m.modified_columns.is_empty() || has_ts {
             let contract = self.contract(&db, col);
             if has_ts {
@@ -1199,10 +1177,8 @@ impl RedDBRuntime {
                 contract.enforce_updated_row_uniqueness(&cur, prev, Some(id))?;
             }
         }
-
         self.finish_applied_entity_mutation(&store, m, true, xid, closes)
     }
-
     pub(crate) fn check_autocommit_update_predecessors(
         &self,
         manager: &SegmentManager,
@@ -1219,7 +1195,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn fail_incomplete_autocommit_update(
         &self,
         manager: &SegmentManager,
@@ -1249,7 +1224,6 @@ impl RedDBRuntime {
         }
         RedDBError::Internal(error.to_string())
     }
-
     pub(crate) fn persist_applied_entity_mutations(
         &self,
         applied: &[AppliedEntityMutation],
@@ -1267,7 +1241,6 @@ impl RedDBRuntime {
         let store = db.store();
         let publication = store.vault_publication_lock.lock();
         let manager = require_collection(&store, col)?;
-
         let epoch = self.vcs_writer_epoch(col)?;
         let bad_branch = epoch.is_some_and(|e| {
             applied
@@ -1367,7 +1340,6 @@ impl RedDBRuntime {
         if ordinary.is_empty() {
             return Ok(());
         }
-
         for item in &ordinary {
             store
                 .ensure_stored_update_protected(col, &item.entity)
@@ -1392,7 +1364,6 @@ impl RedDBRuntime {
         };
         res.map_err(RedDBError::internal)
     }
-
     pub(crate) fn flush_applied_entity_mutation(
         &self,
         applied: &AppliedEntityMutation,
@@ -1472,7 +1443,6 @@ impl RedDBRuntime {
             &applied.pre_mutation_fields,
         )
     }
-
     pub(crate) fn apply_loaded_patch_entity(
         &self,
         collection: String,
@@ -1569,7 +1539,6 @@ impl RedDBRuntime {
     fn needs_branch_locks(&self, collection: &str) -> RedDBResult<bool> {
         Ok(self.vcs_is_versioned(collection)? || self.needs_constraint_publication(collection))
     }
-
     fn with_versioned_graph_insert_if<T>(
         &self,
         on: bool,
@@ -1581,7 +1550,6 @@ impl RedDBRuntime {
             f()
         }
     }
-
     fn with_row_write_locks<T>(
         &self,
         col: &str,
@@ -1595,7 +1563,6 @@ impl RedDBRuntime {
         let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         f(_branch_publication.is_some())
     }
-
     fn mutation_engine_for(&self, suppress_events: bool) -> MutationEngine<'_> {
         let engine = self.mutation_engine();
         if suppress_events {
@@ -1604,11 +1571,9 @@ impl RedDBRuntime {
             engine
         }
     }
-
     fn graph_write_xid(&self, col: &str) -> Option<Xid> {
         self.write_xid(col).or_else(|| self.graph_insert_xid())
     }
-
     fn save_mvcc_row(
         &self,
         col: &str,
@@ -1620,13 +1585,11 @@ impl RedDBRuntime {
         let epoch = self.vcs_writer_epoch(col)?;
         self.add_row(col, kind, with_meta, || save(xmin, epoch))
     }
-
     fn check_entity_mutation_target(&self, action: PolicyAction, col: &str) -> RedDBResult<()> {
         self.check_collection_privilege(action, col)?;
         self.refuse_write_to_a_view(col)?;
         self.check_legacy_uuid_writable(col)
     }
-
     pub(crate) fn create_node_unchecked(
         &self,
         input: CreateNodeInput,
@@ -1637,7 +1600,6 @@ impl RedDBRuntime {
             !input.node_links.is_empty() || self.needs_branch_locks(&input.collection)?;
         self.with_versioned_graph_insert_if(versioned, || self.create_node_unchecked_inner(input))
     }
-
     fn create_node_unchecked_inner(
         &self,
         mut input: CreateNodeInput,
@@ -1720,7 +1682,6 @@ impl RedDBRuntime {
         }
         Ok(entity_output(&db.store(), col, id))
     }
-
     pub(crate) fn create_edge_unchecked(
         &self,
         mut input: CreateEdgeInput,
@@ -1730,18 +1691,15 @@ impl RedDBRuntime {
         self.check_edge_insert(&mut input)?;
         self.save_edge(input)
     }
-
     pub(crate) fn check_edge_insert(&self, input: &mut CreateEdgeInput) -> RedDBResult<()> {
         self.check_collection_privilege(PolicyAction::Insert, &input.collection)?;
         enforce_tenant_fields(self, &input.collection, &mut input.properties)?;
         ensure_insert_edge_rls(self, input)
     }
-
     pub(crate) fn save_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         let versioned = self.needs_branch_locks(&input.collection)?;
         self.with_versioned_graph_insert_if(versioned, || self.save_edge_inner(input))
     }
-
     fn save_edge_inner(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         let col = &input.collection;
         let db = self.db();
@@ -1814,7 +1772,6 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     let growth = estimate_columnar_rows_growth(&column_names, &rows);
     rt.check_memory_line(&col, growth)?;
     let _insert_pub = idx_store.begin_insert_publication(&col, 0);
-
     let db = rt.db();
     rt.contract(&db, &col)
         .ensure_model(CollectionModel::TABLE)?;
@@ -1825,7 +1782,6 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     let mut snaps = Vec::with_capacity(if has_idx { rows.len() } else { 0 });
     let ht_idx = hypertable_ts_col_idx(&db, &col, &column_names);
     let mut ht_ts = Vec::with_capacity(ht_idx.map_or(0, |_| rows.len()));
-
     let entities: Vec<_> = rows
         .into_iter()
         .map(|vals| {
@@ -1851,7 +1807,6 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
             UnifiedEntity::new(EntityId::new(0), kind, EntityData::Row(row))
         })
         .collect();
-
     if ht_idx.is_some() {
         crate::runtime::chunk_list::list_chunks_of_new_rows(&db, &col, &entities);
     }
@@ -1860,7 +1815,6 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
             .bulk_insert(&col, entities)
             .map_err(|e| err!(Internal, "{e:?}"))
     })?;
-
     route_hypertable_timestamps(&db, &col, &ht_ts);
     if has_idx {
         let idx_rows: Vec<_> = ids.iter().copied().zip(snaps).collect();
@@ -1868,7 +1822,6 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
             .index_entity_insert_batch(&col, &idx_rows)
             .map_err(RedDBError::Internal)?;
     }
-
     rt.invalidate_result_cache();
     rt.announce_new_rows(&col, "table", &ids, recs)?;
     Ok(ids
@@ -1881,7 +1834,6 @@ impl RuntimeEntityPort for RedDBRuntime {
     fn check_direct_write(&self) -> RedDBResult<()> {
         RedDBRuntime::check_direct_write(self)
     }
-
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         let col = &input.collection;
         self.check_write(WriteKind::Dml)?;
@@ -1922,7 +1874,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         rows_are_unlocked();
         Ok(output)
     }
-
     fn create_rows_batch(
         &self,
         input: CreateRowsBatchInput,
@@ -1931,7 +1882,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         debug_assert!(pending.is_none());
         Ok(outputs)
     }
-
     fn create_rows_batch_prevalidated_columnar(
         &self,
         collection: String,
@@ -1941,7 +1891,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         create_rows_batch_prevalidated_columnar_with_outputs(self, collection, column_names, rows)
             .map(|outputs| outputs.len())
     }
-
     fn create_rows_batch_columnar(
         &self,
         collection: String,
@@ -1950,7 +1899,6 @@ impl RuntimeEntityPort for RedDBRuntime {
     ) -> RedDBResult<usize> {
         self.create_rows_batch_columnar_count(collection, column_names, rows, false)
     }
-
     fn create_rows_batch_columnar_with_outputs(
         &self,
         collection: String,
@@ -1987,12 +1935,10 @@ impl RuntimeEntityPort for RedDBRuntime {
             false,
         ))
     }
-
     fn create_rows_batch_prevalidated(&self, input: CreateRowsBatchInput) -> RedDBResult<usize> {
         self.create_rows_batch_prevalidated_with_outputs(input)
             .map(|outputs| outputs.len())
     }
-
     fn create_rows_batch_prevalidated_with_outputs(
         &self,
         input: CreateRowsBatchInput,
@@ -2008,7 +1954,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
-
         let db = self.db();
         let CreateRowsBatchInput {
             collection,
@@ -2025,7 +1970,6 @@ impl RuntimeEntityPort for RedDBRuntime {
             .apply(collection.clone(), mutation_rows)?;
         Ok(rows_as_stored(&db.store(), &collection, &result.ids))
     }
-
     fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(WriteKind::Dml)?;
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
@@ -2042,7 +1986,6 @@ impl RuntimeEntityPort for RedDBRuntime {
             .try_for_each(|l| ensure_non_tree_structural_edge_label(&l.edge_label))?;
         self.create_node_unchecked(input)
     }
-
     fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(WriteKind::Dml)?;
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
@@ -2056,7 +1999,6 @@ impl RuntimeEntityPort for RedDBRuntime {
             .try_for_each(|(k, _)| ensure_non_tree_reserved_metadata_key(k))?;
         self.create_edge_unchecked(input)
     }
-
     fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
         let col = input.collection;
         self.check_write(WriteKind::Dml)?;
@@ -2114,18 +2056,15 @@ impl RuntimeEntityPort for RedDBRuntime {
             Ok(entity_output(&db.store(), &col, id))
         })
     }
-
     fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
         let versioned = self.needs_branch_locks(&input.collection)?;
         self.with_versioned_graph_insert_if(versioned, || {
             self.create_document_inner(input, false, false)
         })
     }
-
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
         crate::runtime::kv_write::create_or_replace(self, input)
     }
-
     fn create_timeseries_point(
         &self,
         input: CreateTimeSeriesPointInput,
@@ -2136,7 +2075,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         let db = self.db();
         self.contract(&db, &col)
             .ensure_model(CollectionModel::TIME_SERIES)?;
-
         let mut fields = vec![
             ("metric".to_string(), Value::text(input.metric)),
             ("value".to_string(), Value::Float(input.value)),
@@ -2154,13 +2092,11 @@ impl RuntimeEntityPort for RedDBRuntime {
                 .map_err(|e| err!(Query, "failed to serialize timeseries tags: {e}"))?;
             fields.push(("tags".to_string(), Value::Json(bytes)));
         }
-
         let id = self.insert_timeseries_point(&col, fields, input.metadata)?;
         self.stamp_xmin_if_in_txn(&col, id);
         refresh_context_index(&db, &col, id);
         Ok(entity_output(&db.store(), &col, id))
     }
-
     fn get_kv(&self, collection: &str, key: &str) -> RedDBResult<Option<(Value, EntityId)>> {
         self.check_collection_privilege(PolicyAction::Select, collection)?;
         let resolver = KvReadResolver::for_rest_kv(self, collection)?;
@@ -2178,7 +2114,6 @@ impl RuntimeEntityPort for RedDBRuntime {
         };
         Ok(visible.then_some((record.value.unwrap_or(Value::Null), record.id)))
     }
-
     fn red_config_entry(&self, key: &str) -> RedDBResult<Option<(Value, EntityId)>> {
         Ok(self
             .db()
@@ -2187,17 +2122,14 @@ impl RuntimeEntityPort for RedDBRuntime {
             .map_err(RedDBError::from)?
             .map(|value| (value, EntityId::new(0))))
     }
-
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
         self.check_write(WriteKind::Delete)?;
         crate::runtime::impl_kv::KvAtomicOps::new(self).delete(CollectionModel::KV, collection, key)
     }
-
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
         self.check_patch_by_id(&input)?;
         self.patch_entity_inner(input, None)
     }
-
     fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
         self.check_change_by_id(PolicyAction::Delete, &input.collection)?;
         self.delete_entity_inner(input, None)
@@ -2213,7 +2145,6 @@ impl RedDBRuntime {
         crate::reserved_fields::ensure_no_moderation_mark_set(fields.clone(), collection)?;
         self.check_fields_inserted(collection, fields)
     }
-
     pub(crate) fn create_document_inner(
         &self,
         input: CreateDocumentInput,
@@ -2268,7 +2199,6 @@ impl RedDBRuntime {
             let cand = UnifiedEntity::new(EntityId::new(0), kind, EntityData::Row(row));
             ensure_insert_entity_rls(self, &col, &cand)?;
             self.enforce_unique_fields(&col, &fields)?;
-
             let mut metadata = input.metadata;
             contract.apply_default_ttl(&mut metadata);
             let with_meta = !metadata.is_empty();
@@ -2308,14 +2238,12 @@ impl RedDBRuntime {
         }
         Ok(output)
     }
-
     pub(crate) fn patch_derived_fields(
         &self,
         input: PatchEntityInput,
     ) -> RedDBResult<CreateEntityOutput> {
         self.patch_entity_inner(input, None)
     }
-
     pub(crate) fn apply_moderation_decision(
         &self,
         collection: &str,
@@ -2339,7 +2267,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn mutation_target(
         &self,
         collection: &str,
@@ -2376,7 +2303,6 @@ impl RedDBRuntime {
         }
         Ok(current)
     }
-
     #[allow(clippy::type_complexity)]
     fn held_mutation_target(
         &self,
@@ -2420,7 +2346,6 @@ impl RedDBRuntime {
         };
         Ok((target, guards))
     }
-
     fn log_with_transaction<T>(&self, write: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
         if UnifiedStore::deferred_store_wal_capture_active() {
             write()
@@ -2428,7 +2353,6 @@ impl RedDBRuntime {
             self.with_deferred_store_wal_if_transaction(write)
         }
     }
-
     fn patch_entity_inner(
         &self,
         input: PatchEntityInput,
@@ -2471,7 +2395,6 @@ impl RedDBRuntime {
             }
         })
     }
-
     fn delete_entity_inner(
         &self,
         input: DeleteEntityInput,
@@ -2680,7 +2603,6 @@ impl RedDBRuntime {
                 .is_some_and(|p| p.sync_gate)
             || self.vcs_is_versioned(collection)?)
     }
-
     fn insert_needs_typed_secrets(&self, collection: &str) -> bool {
         !SqlInsertScope::covers(collection)
             && self
@@ -2695,7 +2617,6 @@ impl RedDBRuntime {
                     })
                 })
     }
-
     pub(crate) fn create_rows_batch_columnar_count(
         &self,
         collection: String,
@@ -2706,7 +2627,6 @@ impl RedDBRuntime {
         self.create_rows_batch_columnar_ids(collection, column_names, rows, suppress_events, None)
             .map(|ids| ids.len())
     }
-
     pub(crate) fn create_rows_batch_columnar_ids(
         &self,
         col: String,
@@ -2836,7 +2756,6 @@ impl RedDBRuntime {
         }
         Ok(ids)
     }
-
     fn try_create_rows_batch_columnar_parallel(
         &self,
         col: &str,
@@ -2860,7 +2779,6 @@ impl RedDBRuntime {
         self.admit_row_insert(col)?;
         self.check_batch_size(rows.len())?;
         self.check_db_size()?;
-
         let db = self.db();
         let store = db.store();
         let idx_store = self.index_store_ref();
@@ -2948,7 +2866,6 @@ impl RedDBRuntime {
         else {
             return Ok(PRes::Fallback(rows));
         };
-
         let n = rows.len();
         let (extra_schema, extra_slots): (Vec<String>, Vec<usize>) = if pk_only {
             (Vec::new(), Vec::new())
@@ -2972,7 +2889,6 @@ impl RedDBRuntime {
         let mut extra_rows = Vec::with_capacity(if extra_slots.is_empty() { 0 } else { n });
         let ht_ts_idx = hypertable_ts_col_idx(&db, col, column_names);
         let mut ht_ts = Vec::with_capacity(ht_ts_idx.map_or(0, |_| n));
-
         let growth = estimate_columnar_rows_growth(column_names, &rows).saturating_add(
             idx_store.estimate_columnar_insert_growth(col, column_names, &rows, auto_id),
         );
@@ -3015,7 +2931,6 @@ impl RedDBRuntime {
             e.set_xmin(writer_xid);
             entities.push(e);
         }
-
         let fv = store.format_version();
         let needs_wal = store.is_paged() || store.config().embedded_wal_path.is_some();
         let (pre_ser, pre_wal) = if !needs_wal {
@@ -3078,7 +2993,6 @@ impl RedDBRuntime {
                     .collect();
                 return Ok(PRes::Fallback(recovered));
             }
-
             let _pub = idx_store.begin_insert_publication(col, writer_xid);
             let (ids, pending_wal, staged_primary) = if is_primary {
                 let _pub_guard = store.vault_publication_lock.lock();
@@ -3101,7 +3015,6 @@ impl RedDBRuntime {
                     .map_err(entity_write_error)?;
                 (ids, pending, None)
             };
-
             let idx_res = if pk_only {
                 pk_hash_index
                     .insert_packed_batch(&pk_buf, &pk_ranges, &ids)
@@ -3169,7 +3082,6 @@ impl RedDBRuntime {
         }
         Ok(PRes::Inserted(ids))
     }
-
     fn try_create_single_row_columnar_fast(
         &self,
         plan: &crate::runtime::FastParamInsertPlan,
@@ -3287,7 +3199,6 @@ impl RedDBRuntime {
         rows_are_unlocked();
         Ok(Some((count, output)))
     }
-
     pub(crate) fn create_single_row_columnar_fast(
         &self,
         plan: &crate::runtime::FastParamInsertPlan,
@@ -3320,13 +3231,11 @@ impl RedDBRuntime {
         )?;
         Ok((ids.len(), stored.pop()))
     }
-
     pub(crate) fn create_rows_batch_count(&self, i: CreateRowsBatchInput) -> RedDBResult<usize> {
         let (count, _, pending) = self.create_rows_batch_internal(i, false, false)?;
         debug_assert!(pending.is_none());
         Ok(count)
     }
-
     pub(crate) fn create_rows_batch_ids(
         &self,
         i: CreateRowsBatchInput,
@@ -3335,7 +3244,6 @@ impl RedDBRuntime {
         debug_assert!(pending.is_none());
         Ok(outputs.into_iter().map(|o| o.id).collect())
     }
-
     pub(crate) fn create_rows_batch_count_deferred(
         &self,
         i: CreateRowsBatchInput,
@@ -3343,7 +3251,6 @@ impl RedDBRuntime {
         let (count, _, pending) = self.create_rows_batch_internal(i, false, true)?;
         Ok((count, pending))
     }
-
     fn create_rows_batch_internal(
         &self,
         input: CreateRowsBatchInput,
@@ -3364,13 +3271,11 @@ impl RedDBRuntime {
             self.check_new_values(&col, batch_fields(&input))?;
             self.check_batch_size(input.rows.len())?;
             self.check_db_size()?;
-
             let db = self.db();
             let contract = self.contract(&db, &col);
             contract.ensure_model(CollectionModel::TABLE)?;
             let mut mrows = collect_batch_mutation_rows(&col, input.rows, |_| {})?;
             contract.normalize_and_check_insert_batch(&mut mrows)?;
-
             let engine = self.mutation_engine_for(input.suppress_events);
             let (res, pending) = if mrows.len() == 1 && !has_branch {
                 engine.apply_with_deferred_wal(col.clone(), mrows)?
@@ -3396,7 +3301,6 @@ impl RedDBRuntime {
         rows_are_unlocked();
         Ok((count, outputs, None))
     }
-
     pub(crate) fn complete_pending_single_row_commit(
         &self,
         mut p: PendingSingleRowCommit,

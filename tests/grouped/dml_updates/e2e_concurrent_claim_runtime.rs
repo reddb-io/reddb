@@ -45,13 +45,11 @@ fn seed_ready_pool(rt: &RedDBRuntime, table: &str, count: i64) {
 fn partial_claim_takes_up_to_n_and_returns_claimed_ids() {
     let rt = runtime();
     seed_ready_pool(&rt, "partial_pool", 5);
-
     let claimed = exec(
         &rt,
         "UPDATE partial_pool SET status = 'claimed' WHERE status = 'ready' \
          CLAIM LIMIT 3 ORDER BY id ASC RETURNING id",
     );
-
     assert_eq!(claimed.affected_rows, 3);
     assert_eq!(ids(&claimed), vec![1, 2, 3]);
     assert_eq!(
@@ -65,13 +63,11 @@ fn partial_claim_takes_up_to_n_and_returns_claimed_ids() {
 fn partial_claim_limit_over_supply_claims_only_available() {
     let rt = runtime();
     seed_ready_pool(&rt, "partial_short", 2);
-
     let claimed = exec(
         &rt,
         "UPDATE partial_short SET status = 'claimed' WHERE status = 'ready' \
          CLAIM LIMIT 10 ORDER BY id ASC RETURNING id",
     );
-
     assert_eq!(claimed.affected_rows, 2);
     assert_eq!(ids(&claimed), vec![1, 2]);
     assert!(ids_with_status(&rt, "partial_short", "ready").is_empty());
@@ -81,7 +77,6 @@ fn partial_claim_limit_over_supply_claims_only_available() {
 fn partial_claim_rollback_releases_locks_for_reclaim() {
     let rt = runtime();
     seed_ready_pool(&rt, "partial_rollback", 3);
-
     set_current_connection_id(160_801);
     exec(&rt, "BEGIN");
     let first = exec(
@@ -99,7 +94,6 @@ fn partial_claim_rollback_releases_locks_for_reclaim() {
          CLAIM LIMIT 2 ORDER BY id ASC RETURNING id",
     );
     clear_current_connection_id();
-
     assert_eq!(second.affected_rows, 2);
     assert_eq!(ids(&second), first_ids);
 }
@@ -108,13 +102,11 @@ fn partial_claim_rollback_releases_locks_for_reclaim() {
 fn exact_claim_succeeds_when_enough_are_claimable() {
     let rt = runtime();
     seed_ready_pool(&rt, "exact_ok", 5);
-
     let claimed = exec(
         &rt,
         "UPDATE exact_ok SET status = 'claimed' WHERE status = 'ready' \
          CLAIM EXACT 3 ORDER BY id ASC RETURNING id",
     );
-
     assert_eq!(claimed.affected_rows, 3);
     assert_eq!(ids(&claimed), vec![1, 2, 3]);
     assert_eq!(ids_with_status(&rt, "exact_ok", "ready"), vec![4, 5]);
@@ -124,13 +116,11 @@ fn exact_claim_succeeds_when_enough_are_claimable() {
 fn exact_claim_misses_and_writes_nothing_when_short() {
     let rt = runtime();
     seed_ready_pool(&rt, "exact_miss", 2);
-
     let claimed = exec(
         &rt,
         "UPDATE exact_miss SET status = 'claimed' WHERE status = 'ready' \
          CLAIM EXACT 3 ORDER BY id ASC RETURNING id",
     );
-
     assert_eq!(claimed.affected_rows, 0);
     assert!(claimed.result.records.is_empty());
     assert_eq!(ids_with_status(&rt, "exact_miss", "ready"), vec![1, 2]);
@@ -161,7 +151,6 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
     assert_eq!(ids(&rolled), vec![3, 4]);
     exec(&rt, "ROLLBACK");
     clear_current_connection_id();
-
     assert_eq!(ids_with_status(&rt, "exact_txn", "ready"), vec![3, 4]);
     assert_eq!(ids_with_status(&rt, "exact_txn", "claimed"), vec![1, 2]);
 }
@@ -190,7 +179,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     assert_eq!(b.affected_rows, 2);
     let b_ids = ids(&b);
     assert_eq!(b_ids, vec![3, 4]);
-
     assert!(a_ids.iter().all(|id| !b_ids.contains(id)));
     let mut union: Vec<i64> = a_ids.iter().chain(&b_ids).copied().collect();
     union.sort_unstable();
@@ -200,7 +188,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     set_current_connection_id(9001);
     exec(&rt, "COMMIT");
     clear_current_connection_id();
-
     assert_eq!(
         ids_with_status(&rt, "claim_pool", "claimed"),
         vec![1, 2, 3, 4]
@@ -236,7 +223,6 @@ fn claim_obeys_both_read_and_update_policy() {
          CLAIM LIMIT 10 ORDER BY id ASC RETURNING id",
     );
     clear_current_tenant();
-
     assert_eq!(ids(&claimed), vec![1, 2]);
     assert_eq!(claimed.affected_rows, 2);
     set_current_tenant("globex".to_string());

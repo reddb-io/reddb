@@ -29,7 +29,6 @@ fn same_username_two_tenants_are_distinct_identities() {
         .expect("");
     assert_eq!(session_acme.tenant_id.as_deref(), Some("acme"));
     assert_eq!(session_acme.role, Role::Admin);
-
     let session_globex = store
         .authenticate_in_tenant(Some("globex"), "alice", "pw-globex")
         .expect("");
@@ -56,7 +55,6 @@ fn delete_in_one_tenant_leaves_other_intact() {
     store
         .create_user_in_tenant(Some("globex"), "alice", "pw", Role::Admin)
         .unwrap();
-
     store
         .delete_user_in_tenant(Some("acme"), "alice")
         .expect("");
@@ -79,10 +77,8 @@ fn platform_admin_and_tenant_admin_are_distinct() {
     store
         .create_user_in_tenant(Some("acme"), "admin", "tenant-pw", Role::Admin)
         .unwrap();
-
     let platform = store.authenticate("admin", "platform-pw").expect("");
     assert!(platform.tenant_id.is_none());
-
     let tenant = store
         .authenticate_in_tenant(Some("acme"), "admin", "tenant-pw")
         .expect("");
@@ -128,7 +124,6 @@ fn api_key_is_scoped_to_owner_tenant() {
     store
         .create_user_in_tenant(Some("globex"), "alice", "pw", Role::Read)
         .unwrap();
-
     let key_acme = store
         .create_api_key_in_tenant(Some("acme"), "alice", "deploy", Role::Write)
         .expect("");
@@ -153,7 +148,6 @@ fn lookup_scram_verifier_global_only_finds_platform_user() {
         .unwrap();
     let v = store.lookup_scram_verifier_global("alice");
     assert!(v.is_some());
-
     let v_platform = store
         .lookup_scram_verifier(&UserId::platform("alice"))
         .expect("");

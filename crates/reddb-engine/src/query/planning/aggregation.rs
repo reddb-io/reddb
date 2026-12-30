@@ -41,7 +41,6 @@ impl HiddenAggregateRegistry {
         if let Some(output_name) = self.outputs_by_signature.get(&signature) {
             return Some(output_name.clone());
         }
-
         let projection_args = function_args_to_projections(func_name, args)?;
         if validate_nodes(projection_args.iter().map(Node::Projection)).is_err() {
             self.depth_error = true;
@@ -63,7 +62,6 @@ impl HiddenAggregateRegistry {
             }
         }
         self.reserved_outputs.insert(output_name.clone());
-
         self.outputs_by_signature
             .insert(signature, output_name.clone());
         self.projections.push(projection);
@@ -121,7 +119,6 @@ pub fn prepare_aggregate_runtime_plan(
             .collect(),
         ..Default::default()
     };
-
     let mut computed_outputs = Vec::new();
     for projection in &effective_projections {
         if let Some((expr, label)) = computed_aggregate_projection(projection) {
@@ -129,7 +126,6 @@ pub fn prepare_aggregate_runtime_plan(
             computed_outputs.push((label, expression));
         }
     }
-
     let having = effective_having
         .as_ref()
         .map(|filter| rewrite_aggregate_filter_refs(filter, &visible_outputs, &mut hidden));
@@ -138,7 +134,6 @@ pub fn prepare_aggregate_runtime_plan(
         .iter()
         .map(|clause| rewrite_aggregate_order_by_refs(clause, &visible_outputs, &mut hidden))
         .collect();
-
     crate::bail_if!(hidden.depth_error, DEPTH_ERROR);
     let mut aggregate_projections = effective_projections.into_iter()
         .filter(|projection| matches!(projection, Projection::Function(name, _) if is_aggregate_function(base_function_name(name))))
@@ -173,7 +168,6 @@ fn visible_aggregate_output_name_unchecked(projection: &Projection) -> Option<(S
     if !is_aggregate_function(&func_name) {
         return None;
     }
-
     let signature = aggregate_projection_signature(&func_name, args);
     let col_name = aggregate_argument_key(args)?;
     Some((
@@ -261,7 +255,6 @@ fn rewrite_aggregate_expr_refs(
                     return aggregate_output_expr(output_name, *span);
                 }
             }
-
             Expr::FunctionCall {
                 name: name.clone(),
                 args: args
@@ -894,10 +887,8 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
     let bindings = compile_group_bindings(query, &effective_projections)
         .map_err(|message| host.query_error(message.into()))?;
     let has_group_by = !bindings.is_empty();
-
     for projection in &effective_projections {
         host.validate_projection(projection)?;
-
         if matches!(
             projection,
             Projection::Function(name, _)
@@ -905,7 +896,6 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
         ) {
             continue;
         }
-
         if let Some((expr, label)) = computed_aggregate_projection(projection) {
             inspect_nodes([Node::Expr(&expr)], |node| match node {
                 Node::Expr(Expr::Column { field, .. })
@@ -929,7 +919,6 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
             .map_err(|error| host.query_error(format!("projection `{label}` {error}")))?;
             continue;
         }
-
         if has_group_by
             && projection_group_key(projection).is_some_and(|group_key| {
                 bindings
@@ -940,7 +929,6 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
         {
             continue;
         }
-
         let label = projection_name(projection);
         let message = if has_group_by {
             format!("projection `{label}` must appear in GROUP BY or be an aggregate")
@@ -951,11 +939,9 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
         };
         return Err(host.query_error(message));
     }
-
     for binding in &bindings {
         host.validate_group_expression(&binding.expression)?;
     }
-
     Ok(())
 }
 

@@ -198,11 +198,9 @@ pub(in crate::runtime::join_filter) fn ml_classify(
         _ => return None,
     };
     let features = resolve_feature_vector(args, 1, source)?;
-
     let version = db.ml_runtime().registry().get_active(&model_name).ok()??;
     let kind = parse_model_kind(&version.hyperparams_json);
     let weights_json = std::str::from_utf8(&version.weights_blob).ok()?;
-
     use crate::storage::ml::classifier::IncrementalClassifier;
     let (class, probs) = match kind.as_str() {
         "nb" | "naive_bayes" => {
@@ -214,7 +212,6 @@ pub(in crate::runtime::join_filter) fn ml_classify(
             (m.predict(&features), m.predict_proba(&features))
         }
     };
-
     if probas {
         Some(Value::Array(
             probs.into_iter().map(|p| Value::Float(p as f64)).collect(),

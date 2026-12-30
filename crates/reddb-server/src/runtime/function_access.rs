@@ -156,13 +156,11 @@ impl<'a> Caller<'a> {
         })?;
         Ok(Some(Self { function, runtime }))
     }
-
     fn may_select(&self, table: &str) -> RedDBResult<()> {
         let select = QueryExpr::Table(TableQuery::new(table));
         self.runtime.validate_vault_table_access(&select)?;
         self.runtime.check_query_privilege(&select).map_err(denied)
     }
-
     fn may_aggregate<'c>(
         &self,
         source: &str,
@@ -171,7 +169,6 @@ impl<'a> Caller<'a> {
         let columns = columns.into_iter().filter(|column| *column != "*");
         self.may_read(source, columns.chain(["ts", "timestamp"]))
     }
-
     fn may_read<'c>(&self, table: &str, columns: impl Iterator<Item = &'c str>) -> RedDBResult<()> {
         let (function, runtime) = (self.function, &self.runtime);
         self.may_select(table)?;
@@ -195,7 +192,6 @@ impl<'a> Caller<'a> {
         }
         runtime.check_insert_conflict_select_columns(table, names)
     }
-
     fn may_change(&self, action: &str, object: &str) -> RedDBResult<()> {
         let Some(auth_store) = self.runtime.inner.auth_store.read().clone() else {
             return Ok(());

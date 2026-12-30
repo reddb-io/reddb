@@ -300,11 +300,9 @@ fn a_transaction_sees_its_own_changes_and_others_do_not() {
         assert_eq!(check_in_any_order(&runtime, left), before_left + 2);
         run(&runtime, "DELETE FROM orders WHERE id = 9001");
         assert_eq!(check_in_any_order(&runtime, &sql), before + 1);
-
         set_current_connection_id(902);
         assert_eq!(check_in_any_order(&runtime, &sql), before);
         assert_eq!(check_in_any_order(&runtime, left), before_left);
-
         set_current_connection_id(901);
         run(&runtime, end);
         clear_current_connection_id();
@@ -387,7 +385,6 @@ fn row_policies_and_masks_hold() {
         "CREATE POLICY picked ON orders FOR SELECT USING (customer IN (SELECT num FROM picks))",
     );
     check(&runtime, &format!("{ONE} WHERE c.id IN (105, 42)"), None);
-
     for sql in [
         "CREATE TABLE people (id INT PRIMARY KEY, email TEXT MASKED WITH EMAIL)",
         "INSERT INTO people (id, email) VALUES (42, 'ann@example.com'), (43, 'bob@example.com')",

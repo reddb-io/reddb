@@ -112,7 +112,6 @@ impl Writer<'_> {
         self.output[self.length..end].copy_from_slice(bytes);
         self.length = end;
     }
-
     fn escaped(&mut self, bytes: &[u8]) {
         for byte in bytes {
             self.bytes(&[*byte]);

@@ -81,14 +81,12 @@ pub fn resolve(inputs: &MemoryBudgetInputs) -> Result<MemoryBudget, InvalidMemor
             source: MemoryBudgetSource::Config,
         });
     }
-
     if let Some(resolved_bytes) = inputs.profile.and_then(profile_default_bytes) {
         return Ok(MemoryBudget {
             resolved_bytes,
             source: MemoryBudgetSource::ProfileDefault,
         });
     }
-
     if let Some(resolved_bytes) = inputs
         .cgroup_v2_memory_max
         .as_deref()
@@ -99,7 +97,6 @@ pub fn resolve(inputs: &MemoryBudgetInputs) -> Result<MemoryBudget, InvalidMemor
             source: MemoryBudgetSource::CgroupV2,
         });
     }
-
     if let Some(resolved_bytes) = inputs
         .cgroup_v1_memory_limit
         .as_deref()
@@ -110,7 +107,6 @@ pub fn resolve(inputs: &MemoryBudgetInputs) -> Result<MemoryBudget, InvalidMemor
             source: MemoryBudgetSource::CgroupV1,
         });
     }
-
     Ok(MemoryBudget {
         resolved_bytes: physical_fraction_bytes(inputs.physical_ram_bytes),
         source: MemoryBudgetSource::PhysicalFraction,
@@ -122,7 +118,6 @@ pub fn host_inputs(profile: DeployProfile, configured_bytes: Option<u64>) -> Mem
         .map(|bytes| bytes.to_string())
         .or_else(|| std::env::var(MEMORY_BUDGET_ENV).ok())
         .filter(|raw| !raw.trim().is_empty());
-
     let (cgroup_v2, cgroup_v1) = crate::utils::cgroup_memory::limits();
     MemoryBudgetInputs {
         configured,
@@ -167,7 +162,6 @@ fn parse_budget_bytes(raw: &str) -> Option<u64> {
     if digits_end == 0 {
         return None;
     }
-
     let value = trimmed[..digits_end].parse::<u64>().ok()?;
     let multiplier = match trimmed[digits_end..].trim().to_ascii_lowercase().as_str() {
         "" | "b" => 1,
@@ -181,7 +175,6 @@ fn parse_budget_bytes(raw: &str) -> Option<u64> {
         "tib" => 1 << 40,
         _ => return None,
     };
-
     let bytes = value.checked_mul(multiplier)?;
     (bytes > 0).then_some(bytes)
 }
@@ -251,9 +244,7 @@ fn physical_ram_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const GIB: u64 = 1 << 30;
-
     fn inputs() -> MemoryBudgetInputs {
         MemoryBudgetInputs {
             profile: Some(DeployProfile::Embedded),
@@ -261,7 +252,6 @@ mod tests {
             ..MemoryBudgetInputs::default()
         }
     }
-
     #[test]
     fn explicit_configuration_wins_over_every_other_tier() {
         let resolved = resolve(&MemoryBudgetInputs {
@@ -272,11 +262,9 @@ mod tests {
             ..inputs()
         })
         .expect("");
-
         assert_eq!(resolved.source, MemoryBudgetSource::Config);
         assert_eq!(resolved.resolved_bytes, 512 * 1024 * 1024);
     }
-
     #[test]
     fn configured_budget_accepts_bare_bytes_and_unit_suffixes() {
         let cases = [
@@ -290,12 +278,10 @@ mod tests {
             ("2GB", 2_000_000_000),
             ("500mb", 500_000_000),
         ];
-
         for (raw, expected) in cases {
             assert_eq!(parse_budget_bytes(raw), Some(expected));
         }
     }
-
     #[test]
     fn nonsensical_configured_budget_is_rejected_not_replaced() {
         for raw in [
@@ -315,14 +301,12 @@ mod tests {
                 ..inputs()
             })
             .expect_err("nonsensical configured budget must fail boot");
-
             let message = err.to_string();
             assert!(message.contains("expected a positive byte count"));
             assert!(message.contains("512MiB"));
             assert!(message.contains("no unlimited mode"));
         }
     }
-
     #[test]
     fn serverless_profile_ships_a_strict_default() {
         let resolved = resolve(&MemoryBudgetInputs {
@@ -331,11 +315,9 @@ mod tests {
             ..inputs()
         })
         .expect("");
-
         assert_eq!(resolved.source, MemoryBudgetSource::ProfileDefault);
         assert_eq!(resolved.resolved_bytes, SERVERLESS_PROFILE_BUDGET_BYTES);
     }
-
     #[test]
     fn detection_profiles_fall_through_to_the_cgroup() {
         for profile in [
@@ -349,12 +331,10 @@ mod tests {
                 ..inputs()
             })
             .expect("");
-
             assert_eq!(resolved.source, MemoryBudgetSource::CgroupV2);
             assert_eq!(resolved.resolved_bytes, GIB);
         }
     }
-
     #[test]
     fn cgroup_v2_max_falls_through_to_v1_then_physical() {
         let to_v1 = resolve(&MemoryBudgetInputs {
@@ -365,7 +345,6 @@ mod tests {
         .expect("");
         assert_eq!(to_v1.source, MemoryBudgetSource::CgroupV1);
         assert_eq!(to_v1.resolved_bytes, 2 * GIB);
-
         let to_physical = resolve(&MemoryBudgetInputs {
             cgroup_v2_memory_max: Some("MAX".to_string()),
             ..inputs()
@@ -373,7 +352,6 @@ mod tests {
         .expect("");
         assert_eq!(to_physical.source, MemoryBudgetSource::PhysicalFraction);
     }
-
     #[test]
     fn cgroup_v1_unlimited_sentinel_falls_through_to_physical() {
         let resolved = resolve(&MemoryBudgetInputs {
@@ -381,11 +359,9 @@ mod tests {
             ..inputs()
         })
         .expect("");
-
         assert_eq!(resolved.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(resolved.resolved_bytes, 16 * GIB / 100 * 70);
     }
-
     #[test]
     fn physical_fraction_is_the_last_tier_and_never_zero() {
         let detected = resolve(&inputs()).expect("");
@@ -399,7 +375,6 @@ mod tests {
         assert_eq!(undetectable.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(undetectable.resolved_bytes, MINIMUM_DETECTED_BUDGET_BYTES);
     }
-
     #[test]
     fn every_resolved_budget_is_strictly_positive() {
         let profiles = [
@@ -413,7 +388,6 @@ mod tests {
         let cgroup_v1 = [None, Some("0"), Some("1"), Some("9223372036854771712")];
         let physical = [0, 1, 1024, 16 * GIB, u64::MAX];
         let configured = [None, Some("1"), Some("1TiB")];
-
         for profile in profiles {
             for v2 in cgroup_v2 {
                 for v1 in cgroup_v1 {
@@ -434,7 +408,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn source_labels_are_the_documented_tier_names() {
         assert_eq!(MemoryBudgetSource::Config.as_str(), "config");

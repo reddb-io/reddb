@@ -25,7 +25,6 @@ mod tests {
     use super::*;
     use reddb_rql::ast::QueryExpr;
     use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
-
     #[test]
     fn a_plain_command_means_what_the_parser_says() {
         for query in [
@@ -49,7 +48,6 @@ mod tests {
             assert_eq!(detect_mode(query), QueryMode::Sql);
         }
     }
-
     #[test]
     fn everything_else_goes_to_the_parser() {
         for query in [

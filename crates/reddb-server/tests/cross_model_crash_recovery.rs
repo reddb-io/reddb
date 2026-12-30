@@ -224,17 +224,14 @@ fn acknowledged_cross_model_writes_survive_one_process_death() {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         child(Path::new(&path));
     }
-
     let directory = tempfile::tempdir().expect("");
     let path: PathBuf = directory.path().join("cross-model.rdb");
     seed(&path);
     kill_after_ack(&path, TEST);
-
     let snapshot = reddb_file::support_dir_for(&path).join("snapshots/apocalypse_vectors.tv");
     std::fs::create_dir_all(snapshot.parent().expect("")).expect("");
     std::fs::write(&snapshot, b"corrupt legacy vector.turbo snapshot").expect("");
     let corrupt_snapshot = std::fs::read(&snapshot).expect("");
-
     for reopen in 0..3 {
         let runtime = RedDBRuntime::with_options(options(&path))
             .unwrap_or_else(|error| panic!("{reopen} {error}"));
@@ -295,7 +292,6 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
         insert_gauges(&db, &TAIL);
         wait_for_kill(path);
     }
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("gauges.rdb");
     let seed: Vec<Gauge> = (0..1024_u64)
@@ -324,7 +320,6 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
         db.graceful_shutdown(false).expect("");
     }
     kill_after_ack(&path, "timeseries_batch_survives_a_kill_after_compaction");
-
     for reopen in 0..2 {
         let db = open(&path);
         assert_eq!(
@@ -371,7 +366,6 @@ fn check_reservations(runtime: &RedDBRuntime, reader: u64, cancelled: bool) -> O
         .result
         .records;
     clear_current_connection_id();
-
     let initial = [(42, "GIG-LHR"), (43, "LIS-FCO")];
     let visible = if cancelled {
         &initial[1..]
@@ -387,7 +381,6 @@ fn check_reservations(runtime: &RedDBRuntime, reader: u64, cancelled: bool) -> O
         assert!(events.is_empty());
         return None;
     }
-
     assert_eq!(events.len(), 1);
     let Some(Value::Json(bytes)) = events[0].get("payload") else {
         panic!();
@@ -427,7 +420,6 @@ fn cancel_in_child(path: &Path) -> ! {
          (42, 'GIG-LHR'), (43, 'LIS-FCO') SUPPRESS EVENTS",
     );
     runtime.checkpoint().expect("");
-
     for (id, end, reader) in [(43, "ROLLBACK", 2), (42, "COMMIT", 4)] {
         set_current_connection_id(1);
         execute(&runtime, "BEGIN");
@@ -454,7 +446,6 @@ fn reservation_delete_and_event_survive_process_death() {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         cancel_in_child(Path::new(&path));
     }
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("reservations.rdb");
     kill_after_ack(&path, CANCELLATION_TEST);

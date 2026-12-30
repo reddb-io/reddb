@@ -107,14 +107,12 @@ impl GranuleIndex {
     pub fn granule_count(&self) -> usize {
         self.granules.len()
     }
-
     pub fn row_range(&self, i: usize, row_count: usize) -> (usize, usize) {
         let g = (self.granule_size as usize).max(1);
         let start = i.saturating_mul(g).min(row_count);
         let end = (i + 1).saturating_mul(g).min(row_count);
         (start, end)
     }
-
     pub fn surviving_granules<F>(&self, overlaps: F) -> Vec<usize>
     where
         F: Fn(&[u8], &[u8]) -> bool,
@@ -123,7 +121,6 @@ impl GranuleIndex {
             .filter(|&i| overlaps(&self.granules[i].min, &self.granules[i].max))
             .collect()
     }
-
     fn serialize(&self) -> Vec<u8> {
         let granules = self
             .granules
@@ -139,7 +136,6 @@ impl GranuleIndex {
             granules,
         })
     }
-
     fn deserialize(bytes: &[u8]) -> Result<GranuleIndex, ColumnBlockError> {
         let decoded = reddb_file::decode_column_block_granule_index_blob(bytes)?;
         let granules = decoded
@@ -168,27 +164,23 @@ impl GranuleBloom {
     pub fn granule_count(&self) -> usize {
         self.blooms.len()
     }
-
     pub fn row_range(&self, i: usize, row_count: usize) -> (usize, usize) {
         let g = (self.granule_size as usize).max(1);
         let start = i.saturating_mul(g).min(row_count);
         let end = (i + 1).saturating_mul(g).min(row_count);
         (start, end)
     }
-
     pub fn surviving_granules(&self, key_bytes: &[u8]) -> Vec<usize> {
         let key = hash_bytes_u32(key_bytes);
         (0..self.blooms.len())
             .filter(|&i| self.blooms[i].probe(key))
             .collect()
     }
-
     fn serialize(&self) -> Vec<u8> {
         let bloom_bytes: Vec<Vec<u8>> = self.blooms.iter().map(SplitBlockBloom::to_bytes).collect();
         let bloom_refs: Vec<&[u8]> = bloom_bytes.iter().map(Vec::as_slice).collect();
         reddb_file::encode_column_block_granule_bloom_blob(self.granule_size, &bloom_refs)
     }
-
     fn deserialize(bytes: &[u8]) -> Result<GranuleBloom, ColumnBlockError> {
         let decoded = reddb_file::decode_column_block_granule_bloom_blob(bytes)?;
         let mut blooms = Vec::with_capacity(decoded.blooms.len());
@@ -317,7 +309,6 @@ fn encode_column_stream(
     gauge_encoding: GaugeEncoding,
 ) -> Result<(u8, Vec<u8>), CodecError> {
     const MAX_TRIAL_BYTES: usize = 64 * 1024;
-
     let codecs = select_codecs(column.logical_type, column.semantics);
     let tag = codecs.first().unwrap_or(&ColumnCodec::None).tag();
     let stream = encode_bytes(&codecs, column.data)?;
@@ -328,7 +319,6 @@ fn encode_column_stream(
     {
         return Ok((tag, stream));
     }
-
     let mut best = (tag, stream);
     for codec in [ColumnCodec::Lz4, ColumnCodec::None] {
         if codec == ColumnCodec::None && best.1.len() <= column.data.len() {
@@ -391,7 +381,6 @@ pub(crate) fn write_column_block_with_gauge_encoding(
                 .unwrap_or_default(),
         );
     }
-
     let parts: Vec<reddb_file::ColumnBlockPart<'_>> = columns
         .iter()
         .zip(streams.iter())
@@ -409,7 +398,6 @@ pub(crate) fn write_column_block_with_gauge_encoding(
             },
         )
         .collect();
-
     Ok(reddb_file::encode_column_block_frame(
         chunk_id, schema_ref, row_count, min_ts_ns, max_ts_ns, &parts,
     ))
@@ -465,7 +453,6 @@ pub(crate) fn read_column_block_frame_filtered(
             granule_bloom,
         });
     }
-
     Ok(DecodedColumnBlock {
         chunk_id: frame.chunk_id,
         schema_ref: frame.schema_ref,
@@ -516,15 +503,12 @@ pub fn read_column_block_projected_typed(
 mod tests {
     use super::*;
     use proptest::prelude::*;
-
     fn u64_stream(values: &[u64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
-
     fn f64_stream(values: &[f64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
-
     #[test]
     fn round_trips_two_columns_value_for_value() {
         let ts: Vec<u64> = (0..500)
@@ -533,7 +517,6 @@ mod tests {
         let vals: Vec<f64> = (0..500).map(|i| 95.0 + (i % 7) as f64 * 0.25).collect();
         let ts_raw = u64_stream(&ts);
         let val_raw = f64_stream(&vals);
-
         let block = write_column_block(
             42,
             7,
@@ -557,7 +540,6 @@ mod tests {
             ],
         )
         .unwrap();
-
         let decoded = read_column_block(&block).unwrap();
         assert_eq!(decoded.chunk_id, 42);
         assert_eq!(decoded.schema_ref, 7);
@@ -587,7 +569,6 @@ mod tests {
             *ts.last().unwrap()
         );
     }
-
     #[test]
     fn gauge_trials_respect_the_size_limit_and_reject_ragged_input() -> Result<(), CodecError> {
         let data: Vec<u8> = (0..8193u64)
@@ -616,7 +597,6 @@ mod tests {
         ));
         Ok(())
     }
-
     #[test]
     fn projected_read_decodes_only_wanted_columns() {
         let ts: Vec<u64> = (0..500)
@@ -625,7 +605,6 @@ mod tests {
         let vals: Vec<f64> = (0..500).map(|i| 95.0 + (i % 7) as f64 * 0.25).collect();
         let ts_raw = u64_stream(&ts);
         let val_raw = f64_stream(&vals);
-
         let block = write_column_block(
             42,
             7,
@@ -660,7 +639,6 @@ mod tests {
         let none = read_column_block_projected(&block, &[99]).unwrap();
         assert!(none.columns.is_empty());
     }
-
     fn str_stream(items: &[&str]) -> Vec<u8> {
         let mut out = (items.len() as u32).to_le_bytes().to_vec();
         for s in items {
@@ -669,13 +647,11 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn records_counter_and_low_cardinality_codecs_and_round_trips() {
         let counter = u64_stream(&(0..300).map(|i| (i * 5) as u64).collect::<Vec<_>>());
         let labels: Vec<&str> = (0..300).map(|i| ["a", "b", "c"][i % 3]).collect();
         let labels_raw = str_stream(&labels);
-
         let block = write_column_block(
             9,
             1,
@@ -699,7 +675,6 @@ mod tests {
             ],
         )
         .unwrap();
-
         let decoded = read_column_block(&block).unwrap();
         assert_eq!(decoded.columns[0].codec_tag, ColumnCodec::Delta.tag());
         assert_eq!(decoded.columns[1].codec_tag, ColumnCodec::Dict.tag());
@@ -708,7 +683,6 @@ mod tests {
         assert!(decoded.columns[0].granule_index.is_some());
         assert!(decoded.columns[1].granule_index.is_none());
     }
-
     #[test]
     fn header_carries_magic_and_version() {
         let block = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
@@ -721,7 +695,6 @@ mod tests {
         let decoded = read_column_block(&block).unwrap();
         assert!(decoded.columns.is_empty());
     }
-
     #[test]
     fn peek_version_classifies_rdcc_and_rejects_non_rdcc() {
         let block = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
@@ -741,7 +714,6 @@ mod tests {
         assert_eq!(peek_column_block_version(b"row-stored bytes"), None);
         assert_eq!(peek_column_block_version(&[]), None);
     }
-
     #[test]
     fn rejects_bad_leading_magic() {
         let mut block = write_column_block(1, 0, 0, 0, 0, 0, &[]).unwrap();
@@ -751,7 +723,6 @@ mod tests {
             Err(ColumnBlockError::BadMagic(_))
         ));
     }
-
     #[test]
     fn rejects_future_version() {
         let raw = u64_stream(&[1, 2, 3]);
@@ -776,7 +747,6 @@ mod tests {
             Err(ColumnBlockError::UnsupportedVersion(_))
         ));
     }
-
     #[test]
     fn detects_payload_corruption_via_crc() {
         let raw = f64_stream(&[1.5, 2.5, 3.5, 4.5]);
@@ -801,7 +771,6 @@ mod tests {
             Err(ColumnBlockError::ChecksumMismatch { .. })
         ));
     }
-
     #[test]
     fn granule_index_round_trips_and_prunes_on_u64() {
         let ts: Vec<u64> = (0..250).map(|i| 1_000 + i * 10).collect();
@@ -821,7 +790,6 @@ mod tests {
             }],
         )
         .unwrap();
-
         let decoded = read_column_block(&block).unwrap();
         let gi = decoded.columns[0].granule_index.as_ref().unwrap();
         assert_eq!(gi.granule_count(), 3);
@@ -837,7 +805,6 @@ mod tests {
         assert_eq!(survivors, vec![1]);
         assert_eq!(gi.row_range(1, ts.len()), (100, 200));
     }
-
     #[test]
     fn granule_bloom_round_trips_and_prunes_on_equality() {
         let keys: Vec<u64> = (0..250).map(|i| (i as u64) * 7 + 3).collect();
@@ -857,7 +824,6 @@ mod tests {
             }],
         )
         .unwrap();
-
         let decoded = read_column_block(&block).unwrap();
         let gb = decoded.columns[0].granule_bloom.as_ref().expect("");
         assert_eq!(gb.granule_count(), 3);
@@ -872,7 +838,6 @@ mod tests {
             assert!(survivors.contains(&g));
         }
     }
-
     #[test]
     fn low_cardinality_granule_uses_compact_bloom_without_false_negatives() {
         let values: Vec<u64> = (0..8192).map(|i| i % 4).collect();
@@ -896,14 +861,12 @@ mod tests {
         let bloom_bytes = frame.columns[0].granule_bloom.expect("").len();
         println!("block_bytes={}, bloom_bytes={bloom_bytes}", block.len());
         assert!(bloom_bytes <= 44);
-
         let decoded = read_column_block(&block).expect("");
         let bloom = decoded.columns[0].granule_bloom.as_ref().expect("");
         for value in 0u64..4 {
             assert_eq!(bloom.surviving_granules(&value.to_le_bytes()), vec![0]);
         }
     }
-
     #[test]
     fn bloom_sizing_preserves_high_cardinality_and_each_granule() {
         let values: Vec<u64> = (0..16_384)
@@ -939,7 +902,6 @@ mod tests {
                 .contains(&(row / 8192)));
         }
     }
-
     #[test]
     fn late_new_values_keep_compaction_and_no_false_negatives() {
         let mut values: Vec<u64> = (0..8192).map(|value| value % 255).collect();
@@ -951,7 +913,6 @@ mod tests {
             assert!(index.blooms[0].probe(hash_bytes_u32(&value.to_le_bytes())));
         }
     }
-
     #[test]
     fn compact_bloom_keeps_absent_value_false_positives_bounded() {
         let values: Vec<u64> = (0..8192).map(|i| i % 200).collect();
@@ -963,7 +924,6 @@ mod tests {
             .count();
         assert!(false_positives < 500);
     }
-
     #[test]
     fn variable_width_column_gets_no_granule_bloom() {
         let labels: Vec<&str> = (0..120).map(|i| ["a", "b", "c"][i % 3]).collect();
@@ -987,7 +947,6 @@ mod tests {
         assert!(decoded.columns[0].granule_index.is_none());
         assert!(decoded.columns[0].granule_bloom.is_none());
     }
-
     proptest! {
         #[test]
         fn bloom_never_prunes_a_granule_holding_the_key(
@@ -1020,7 +979,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn rejects_truncated_buffer() {
         assert!(matches!(

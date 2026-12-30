@@ -25,7 +25,6 @@ pub(super) fn run(
         .resolve_commitish(head)
         .map_err(|error| error.to_string())?
         .to_string();
-
     let read = |hash: &str| -> Result<_, String> {
         let (prefix, suffix) = sql.split_at(source_end);
         let limit = if has_limit {
@@ -48,7 +47,6 @@ pub(super) fn run(
         }
         Ok(result)
     };
-
     let before = read(&base)?;
     let after = read(&head)?;
     let before_keys: Vec<_> = before
@@ -85,7 +83,6 @@ pub(super) fn run(
         })
         .to_string_compact());
     }
-
     use std::fmt::Write;
     let mut output = format!(
         "{base} → {head}\n{} → {} rows\n",
@@ -140,7 +137,6 @@ fn query_source(sql: &str) -> Result<(usize, bool, bool), String> {
             "vcs impact supports LIMIT up to {MAX_ROWS} with ORDER BY, and OFFSET with LIMIT"
         ));
     }
-
     let tokens = Lexer::new(sql)
         .tokenize()
         .map_err(|error| error.to_string())?;
@@ -248,7 +244,6 @@ fn unmatched<'a>(rows: &'a [RowKey], other: &'a [RowKey]) -> impl Iterator<Item 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn impact_locates_top_level_source() {
         let sql = r#"SELECT count(*) FROM "public"."réserves" AS r WHERE r.active = true"#;
@@ -262,7 +257,6 @@ mod tests {
         assert!(query_source("SELECT * FROM orders; DELETE FROM orders").is_err());
         assert!(query_source("SELECT * FROM orders AS OF BRANCH 'main'").is_err());
     }
-
     #[test]
     fn impact_compares_committed_branches_without_checkout() {
         use reddb::application::{
@@ -315,7 +309,6 @@ mod tests {
         runtime.checkpoint().expect("");
         reddb::runtime::mvcc::clear_current_connection_id();
         drop(runtime);
-
         let flags = std::collections::HashMap::from([
             (
                 "path".into(),
@@ -342,7 +335,6 @@ mod tests {
         assert_eq!(json["changed"], false);
         assert_eq!(json["before_columns"], serde_json::json!(["id"]));
     }
-
     #[test]
     fn impact_preserves_duplicate_multiplicity() {
         let row = vec![("status".into(), vec![42])];

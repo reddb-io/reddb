@@ -159,10 +159,8 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
     let above = run(&runtime, "SELECT n AS v FROM u");
     assert_eq!(above, [Value::UnsignedInteger((1 << 63) + 1)]);
     refused(&runtime, "UPDATE u SET n = n * 2");
-
     run(&runtime, "KV PUT counters.n = 1e300");
     refused(&runtime, "KV INCR counters.n BY -1");
-
     run(
         &runtime,
         "CREATE TABLE s (id SMALLINT GENERATED ALWAYS AS IDENTITY, n INT)",

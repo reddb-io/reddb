@@ -5,10 +5,8 @@ fn cache_topology_spike_artifacts_cover_issue_1970_contract() {
         .parent()
         .and_then(|path| path.parent())
         .expect("");
-
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("");
     assert!(cargo_toml.contains("name = \"cache_topology_spike_bench\""));
-
     let bench = std::fs::read_to_string(
         manifest_dir
             .join("benches")
@@ -31,7 +29,6 @@ fn cache_topology_spike_artifacts_cover_issue_1970_contract() {
         assert!(bench.contains(candidate));
     }
     assert!(bench.contains("allocations_per_op"));
-
     let report = std::fs::read_to_string(
         repo_root
             .join("docs/legacy")

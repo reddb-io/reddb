@@ -89,36 +89,29 @@ impl NodeLoadTelemetry {
     pub fn query_start(&self) {
         self.active_queries.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn query_finish(&self) {
         self.active_queries.fetch_sub(1, Ordering::Relaxed);
     }
-
     pub fn record_connect(&self) {
         self.connects_total.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_disconnect(&self) {
         self.disconnects_total.fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn record_query_failure(&self) {
         self.query_failures.fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn listen(&self, transport: ConnectionTransport) {
         self.connections[transport as usize]
             .observed
             .store(true, Ordering::Relaxed);
     }
-
     pub(crate) fn listen_with_rejections(&self, transport: ConnectionTransport) {
         self.connections[transport as usize]
             .tracks_rejections
             .store(true, Ordering::Relaxed);
         self.listen(transport);
     }
-
     pub(crate) fn accept(self: &Arc<Self>, transport: ConnectionTransport) -> ConnectionGuard {
         let counters = &self.connections[transport as usize];
         counters.accepted.fetch_add(1, Ordering::Relaxed);
@@ -129,13 +122,11 @@ impl NodeLoadTelemetry {
             transport,
         }
     }
-
     pub(crate) fn reject(&self, transport: ConnectionTransport) {
         self.connections[transport as usize]
             .rejected
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn render_ingress_metrics(&self, body: &mut String) {
         let _ = writeln!(
             body,
@@ -147,7 +138,6 @@ impl NodeLoadTelemetry {
             "reddb_query_failures_total {}",
             self.query_failures.load(Ordering::Relaxed)
         );
-
         type ConnectionValue = fn(&ConnectionCounters) -> &AtomicU64;
         let families: [(_, _, _, ConnectionValue); 3] = [
             ("reddb_connections_active", "gauge", "Ingress connections currently owned by a RedDB transport.", |c| &c.active),
@@ -176,7 +166,6 @@ impl NodeLoadTelemetry {
             }
         }
     }
-
     pub fn snapshot(&self) -> NodeLoadSnapshot {
         NodeLoadSnapshot {
             active_queries: self.active_queries.load(Ordering::Relaxed),
@@ -189,38 +178,30 @@ impl NodeLoadTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn active_queries_rises_and_falls_with_inflight_work() {
         let t = NodeLoadTelemetry::default();
         assert_eq!(t.snapshot().active_queries, 0);
-
         t.query_start();
         t.query_start();
         assert_eq!(t.snapshot().active_queries, 2);
-
         t.query_finish();
         assert_eq!(t.snapshot().active_queries, 1);
-
         t.query_finish();
         assert_eq!(t.snapshot().active_queries, 0);
     }
-
     #[test]
     fn connect_disconnect_churn_increments_without_per_client_labels() {
         let t = NodeLoadTelemetry::default();
         assert!(!t.snapshot().has_activity());
-
         t.record_connect();
         t.record_connect();
         t.record_disconnect();
-
         let snap = t.snapshot();
         assert_eq!(snap.connects_total, 2);
         assert_eq!(snap.disconnects_total, 1);
         assert!(snap.has_activity());
     }
-
     #[test]
     fn has_activity_false_until_first_connection() {
         let t = NodeLoadTelemetry::default();
@@ -231,7 +212,6 @@ mod tests {
         t.record_connect();
         assert!(t.snapshot().has_activity());
     }
-
     #[test]
     fn snapshot_is_consistent_across_fields() {
         let t = NodeLoadTelemetry::default();
@@ -247,7 +227,6 @@ mod tests {
         for _ in 0..2 {
             t.query_finish();
         }
-
         let snap = t.snapshot();
         assert_eq!(snap.connects_total, 5);
         assert_eq!(snap.disconnects_total, 3);

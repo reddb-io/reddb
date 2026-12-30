@@ -25,7 +25,6 @@ impl D1Config {
             table_name: "reddb_snapshots".into(),
         }
     }
-
     pub fn with_table(mut self, table: impl Into<String>) -> Self {
         self.table_name = table.into();
         self
@@ -40,42 +39,34 @@ impl D1Backend {
     pub fn new(config: D1Config) -> Self {
         Self { config }
     }
-
     fn query_url(&self) -> String {
         format!(
             "https://api.cloudflare.com/client/v4/accounts/{}/d1/database/{}/query",
             self.config.account_id, self.config.database_id
         )
     }
-
     fn exec_query(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.query_url();
-
         let auth = format!("Bearer {}", self.config.api_token);
         let headers = [
             ("Authorization", auth.as_str()),
             ("Content-Type", "application/json"),
         ];
         let output = curl::run(&["-sf", "-X", "POST"], &url, &headers, Some(json_body))?;
-
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let code = output.status.code().unwrap_or(-1);
-
             crate::bail_if!(
                 code == 22,
                 BackendError::Auth(format!("d1 HTTP error (exit {code}): {stderr}"))
             );
-
             return Err(BackendError::Transport(format!(
                 "d1 query failed (exit {code}): {stderr}"
             )));
         }
-
         String::from_utf8(output.stdout)
             .map_err(|e| BackendError::Internal(format!("d1 response is not valid UTF-8: {e}")))
     }
-
     fn ensure_table(&self) -> Result<(), BackendError> {
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (key TEXT PRIMARY KEY, data BLOB, size INTEGER, updated_at INTEGER)",
@@ -85,18 +76,14 @@ impl D1Backend {
         self.exec_query(&body)?;
         Ok(())
     }
-
     fn build_query(sql: &str, params: &[&str]) -> String {
         if params.is_empty() {
             return format!(r#"{{"sql":"{}"}}"#, sql);
         }
-
         let params_json: Vec<String> = params.iter().map(|p| (*p).to_string()).collect();
         let params_str = params_json.join(",");
-
         format!(r#"{{"sql":"{}","params":[{}]}}"#, sql, params_str)
     }
-
     fn extract_first_value(response: &str, field: &str) -> Result<Option<String>, BackendError> {
         let results_key = "\"results\"";
         let Some(results_start) = response.find(results_key) else {
@@ -104,14 +91,12 @@ impl D1Backend {
                 "d1 response missing \"results\" field".into(),
             ));
         };
-
         let after_results = &response[results_start + results_key.len()..];
         let Some(arr_start) = after_results.find('[') else {
             return Err(BackendError::Internal(
                 "d1 response: malformed results array".into(),
             ));
         };
-
         let arr_content = &after_results[arr_start + 1..].trim_start();
         if arr_content.starts_with(']') {
             return Ok(None);
@@ -120,13 +105,11 @@ impl D1Backend {
         let Some(field_start) = arr_content.find(&field_key) else {
             return Ok(None);
         };
-
         let after_field = &arr_content[field_start + field_key.len()..];
         let after_colon = match after_field.find(':') {
             Some(pos) => &after_field[pos + 1..],
             None => return Ok(None),
         };
-
         let trimmed = after_colon.trim_start();
         if trimmed.starts_with('"') {
             let value_start = 1;
@@ -155,7 +138,6 @@ impl D1Backend {
             }
         }
     }
-
     fn has_results(response: &str) -> bool {
         let results_key = "\"results\"";
         if let Some(pos) = response.find(results_key) {
@@ -167,7 +149,6 @@ impl D1Backend {
         }
         false
     }
-
     fn extract_string_values(response: &str, field: &str) -> Vec<String> {
         let field_key = format!("\"{}\"", field);
         let mut values = Vec::new();

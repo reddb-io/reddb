@@ -119,10 +119,8 @@ fn attach_policy_to_user(
 #[test]
 fn set_secret_persists_to_vault_and_show_masks_value() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_set_show");
-
     let set = rt.exec("SET SECRET mycompany.stripe.key = 'sk_live'");
     assert_eq!(set.statement, "set_secret");
-
     assert!(auth.vault_kv_get("mycompany.stripe.key").is_none());
     assert_eq!(
         rt.rows("VAULT REVEAL red.vault.mycompany.stripe.key")[0].get("value"),
@@ -138,7 +136,6 @@ fn set_secret_persists_to_vault_and_show_masks_value() {
         "anthropic".to_string(),
     )
     .expect("");
-
     let result = rt.exec("SHOW SECRETS");
     assert_eq!(result.result.records.len(), 1);
     let record = &result.result.records[0];
@@ -147,7 +144,6 @@ fn set_secret_persists_to_vault_and_show_masks_value() {
         Some(&Value::Text("mycompany.stripe.key".into()))
     );
     assert_eq!(record.get("value"), Some(&Value::Text("***".into())));
-
     rt.exec("DELETE SECRET mycompany.stripe.key");
     assert!(auth.vault_kv_get("mycompany.stripe.key").is_none());
 }
@@ -157,16 +153,13 @@ fn vault_kv_logical_export_is_encrypted_and_roundtrips() {
     let (_path, _rt, auth) = open_runtime_with_vault("secret_sql_logical_export");
     auth.vault_kv_try_set("mycompany.stripe.key".into(), "sk_live_export".into())
         .expect("");
-
     let blob = auth.vault_kv_export_encrypted().expect("").expect("");
     assert!(!blob.contains("sk_live_export"));
-
     let state = Vault::unseal_logical_export_with_certificate(&blob, TEST_CERTIFICATE).expect("");
     assert_eq!(
         state.kv.get("mycompany.stripe.key").map(String::as_str),
         Some("sk_live_export")
     );
-
     let (_dest_path, _dest_rt, dest_auth) =
         open_runtime_with_vault("secret_sql_logical_export_dest");
     let count = dest_auth.vault_kv_try_import(state.kv).expect("");
@@ -184,7 +177,6 @@ fn vault_kv_logical_restore_placeholders_use_false() {
         "mycompany.stripe.key".to_string(),
         "red.secret.ai.openai.default.api_key".to_string(),
     ];
-
     let count = auth.vault_kv_try_import_placeholders(&keys).expect("");
     assert_eq!(count, 2);
     assert_eq!(
@@ -206,7 +198,6 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
     let source_path = source_guard.path();
     let dest_path = dest_guard.path();
     let dump_path = dump_guard.path();
-
     {
         let rt = crate::config_tier_shared::open_runtime_with_options(
             pager_backed_options(source_path),
@@ -229,7 +220,6 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
             Some(&Value::text("sk_cli_secret"))
         );
     }
-
     let red_bin = env!("CARGO_BIN_EXE_red");
     let dump = std::process::Command::new(red_bin)
         .env("REDDB_CERTIFICATE", CLI_CERTIFICATE)
@@ -243,13 +233,11 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
         .output()
         .expect("");
     assert!(dump.status.success());
-
     let dump_text = std::fs::read_to_string(&dump_path).expect("");
     assert!(dump_text.contains("\"collection\":\"red.config\""));
     assert!(dump_text.contains("\"key\":\"demo.enabled\""));
     assert!(dump_text.contains("reddb.vault_kv.v1"));
     assert!(!dump_text.contains("sk_cli_secret"));
-
     let restore = std::process::Command::new(red_bin)
         .env("REDDB_CERTIFICATE", CLI_CERTIFICATE)
         .arg("restore")
@@ -262,7 +250,6 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
         .output()
         .expect("");
     assert!(restore.status.success());
-
     let rt = crate::config_tier_shared::open_runtime_with_options(
         pager_backed_options(dest_path),
         "dest runtime should open",
@@ -275,7 +262,6 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
     );
     let config = rt.exec("SELECT $red.config.demo.enabled");
     assert_eq!(config.result.records.len(), 1);
-
     drop(source_guard);
     drop(dest_guard);
     drop(dump_guard);
@@ -284,18 +270,15 @@ fn cli_dump_restore_includes_plaintext_config_and_encrypted_vault_kv() {
 #[test]
 fn dollar_secret_reference_masks_projection_and_resolves_in_filter() {
     let (_path, rt, _auth) = open_runtime_with_vault("secret_sql_dollar_ref");
-
     rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
     rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'match-me'), (2, 'other')");
     rt.exec("SET SECRET mycompany.tokens.active = 'match-me'");
-
     let projected =
         rt.exec("SELECT $secret.mycompany.tokens.active AS secret_value FROM tokens LIMIT 1");
     assert!(matches!(
         projected.result.records[0].get("secret_value"),
         Some(Value::Secret(_))
     ));
-
     let filtered = rt.exec("SELECT id FROM tokens WHERE token = $secret.mycompany.tokens.active");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
@@ -308,7 +291,6 @@ fn dollar_secret_reference_masks_projection_and_resolves_in_filter() {
 fn dollar_secret_reference_requires_secret_read_policy_in_policy_only_mode() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_iam_read_policy_only");
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
-
     auth.vault_kv_try_set("acme.key".to_string(), "match-me".to_string())
         .expect("");
     rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
@@ -320,13 +302,11 @@ fn dollar_secret_reference_requires_secret_read_policy_in_policy_only_mode() {
         &["select"],
         &["table:tokens", "column:tokens.id", "column:tokens.token"],
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM tokens WHERE token = $secret.acme.key")
     })
     .expect("");
     assert!(denied.result.records.is_empty());
-
     attach_secret_policy(
         &auth,
         "secret-read-acme",
@@ -348,14 +328,12 @@ fn dollar_secret_reference_requires_secret_read_policy_in_policy_only_mode() {
 fn secret_writes_require_secret_write_policy_in_policy_only_mode() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_iam_write_policy_only");
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
-
     let denied_set = as_user("alice", Role::Write, || {
         rt.execute_query("SET SECRET acme.key = 'val'")
     })
     .expect_err("SET SECRET should require secret:write");
     assert!(denied_set.to_string().contains("vault:write"));
     assert!(auth.vault_kv_get("acme.key").is_none());
-
     attach_secret_policy(
         &auth,
         "secret-write-acme",
@@ -368,13 +346,11 @@ fn secret_writes_require_secret_write_policy_in_policy_only_mode() {
     .expect("");
     assert!(auth.vault_kv_get("acme.key").is_none());
     assert!(rt.db().store().get_collection("red.vault").expect("").query_all(|_| true).iter().any(|entity| matches!(&entity.data, reddb::storage::EntityData::Row(row) if matches!(row.get_field("value"), Some(Value::Secret(_))))));
-
     let denied_delete = as_user("bob", Role::Write, || {
         rt.execute_query("DELETE SECRET acme.key")
     })
     .expect_err("DELETE SECRET should require secret:write");
     assert!(denied_delete.to_string().contains("vault:write"));
-
     as_user("alice", Role::Write, || {
         rt.execute_query("DELETE SECRET acme.key")
     })
@@ -386,12 +362,10 @@ fn secret_writes_require_secret_write_policy_in_policy_only_mode() {
 fn legacy_rbac_admin_can_read_and_write_user_managed_secrets_without_policy() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_iam_legacy_admin");
     auth.set_enforcement_mode(PolicyEnforcementMode::LegacyRbac);
-
     as_user("admin", Role::Admin, || {
         rt.execute_query("SET SECRET acme.key = 'legacy'")
     })
     .expect("");
-
     rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
     rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'legacy')");
     auth.create_user("admin", "p", Role::Admin).unwrap();
@@ -405,7 +379,6 @@ fn legacy_rbac_admin_can_read_and_write_user_managed_secrets_without_policy() {
         read.result.records[0].get("s"),
         Some(Value::Secret(_))
     ));
-
     as_user("admin", Role::Admin, || {
         rt.execute_query("DELETE SECRET acme.key")
     })
@@ -416,7 +389,6 @@ fn legacy_rbac_admin_can_read_and_write_user_managed_secrets_without_policy() {
 #[test]
 fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
     let (_path, rt, auth) = open_runtime_with_vault("secret_sql_dollar_reserved_red_ref");
-
     rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
     rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'user-match'), (2, 'other')");
     rt.exec("SET SECRET acme.key = 'user-match'");
@@ -430,7 +402,6 @@ fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
         "provider-key".to_string(),
     )
     .expect("");
-
     let aes_alias = rt.exec("SELECT $secret.aes_key AS secret_value FROM tokens LIMIT 1");
     assert_eq!(
         aes_alias.result.records[0].get("secret_value"),
@@ -448,7 +419,6 @@ fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
         provider_key.result.records[0].get("secret_value"),
         Some(&Value::Null)
     );
-
     let filtered = rt.exec("SELECT id FROM tokens WHERE token = $secret.acme.key");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
@@ -460,17 +430,14 @@ fn dollar_secret_reference_does_not_resolve_reserved_red_secret_namespace() {
 #[test]
 fn dollar_config_reference_resolves_plaintext_config() {
     let (_path, rt, _auth) = open_runtime_with_vault("secret_sql_dollar_config_ref");
-
     rt.exec("CREATE TABLE tokens (id INT, token TEXT)");
     rt.exec("INSERT INTO tokens (id, token) VALUES (1, 'cfg-match'), (2, 'other')");
     rt.exec("SET CONFIG tokens.active = 'cfg-match'");
-
     let projected = rt.exec("SELECT $red.config.tokens.active AS active FROM tokens LIMIT 1");
     assert_eq!(
         projected.result.records[0].get("active"),
         Some(&Value::Text("cfg-match".into()))
     );
-
     let filtered = rt.exec("SELECT id FROM tokens WHERE token = $red.config.tokens.active");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
@@ -492,13 +459,10 @@ fn set_secret_requires_vault() {
 #[test]
 fn config_and_secret_reserved_prefixes_do_not_cross() {
     let (_path, rt, _auth) = open_runtime_with_vault("secret_sql_reserved_prefixes");
-
     let err = rt.exec_err("SET SECRET red.config.foo = 'x'");
     assert!(err.to_string().contains("red.config.* is reserved"));
-
     let err = rt.exec_err("SET CONFIG red.secret.foo = 'x'");
     assert!(err.to_string().contains("red.secret.* is reserved"));
-
     let err = rt.exec_err("SET CONFIG red.secrets.foo = 'x'");
     assert!(err.to_string().contains("red.secrets.*"));
 }

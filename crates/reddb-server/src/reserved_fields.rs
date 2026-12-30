@@ -91,7 +91,6 @@ fn validate_collection_contract(
     if contract.declared_model != crate::catalog::CollectionModel::TABLE {
         return Ok(());
     }
-
     let context = format!("table '{}'", contract.name);
     for column in &contract.declared_columns {
         if is_sql_timestamp_column(&column.name) {
@@ -101,7 +100,6 @@ fn validate_collection_contract(
             return Err(reserved_field_error(&column.name, &context));
         }
     }
-
     if let Some(table_def) = &contract.table_def {
         for column in &table_def.columns {
             if is_sql_timestamp_column(&column.name) {
@@ -112,6 +110,5 @@ fn validate_collection_contract(
             }
         }
     }
-
     Ok(())
 }

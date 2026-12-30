@@ -95,12 +95,10 @@ impl Server {
         assert!(self.login.is_empty() || !answer.starts_with("HTTP/1.1 401"));
         answer
     }
-
     fn query(&self, sql: &str) -> String {
         let body = serde_json::json!({ "query": sql }).to_string();
         self.send("POST", "/query", &body)
     }
-
     fn scan(&self, collection: &str) -> String {
         self.send(
             "GET",
@@ -108,7 +106,6 @@ impl Server {
             "",
         )
     }
-
     fn stored(&self, collection: &str) -> Vec<String> {
         self.runtime
             .scan_collection(collection, None, 100)
@@ -137,7 +134,6 @@ fn check_admin_policies(login_on: bool, role: Option<Role>, limited: bool) {
         .chain(FILL.iter().copied())
         .collect();
     let server = server(login_on, role, &setup);
-
     for collection in COLLECTIONS {
         let answer = server.scan(collection);
         assert_eq!(answer.contains("hidden"), !limited);
@@ -239,7 +235,6 @@ fn a_request_without_a_login_cannot_choose_a_tenant() {
     assert_eq!(limited.stored("bills").len(), 1, "{refused}");
     let none = limited.query("WITHIN TENANT NULL SELECT * FROM bills");
     assert!(none.starts_with("HTTP/1.1 200") && !none.contains("hidden"));
-
     let open = server(false, None, &setup);
     let answer = open.query("WITHIN TENANT 'acme' SELECT * FROM bills");
     assert!(answer.contains("hidden"));

@@ -55,7 +55,6 @@ impl NodeState {
             last_causal: Mutex::new(None),
         })
     }
-
     fn set_topology(&self, topo: &Topology) {
         *self.topology_bytes.lock().expect("") = encode_topology(topo);
     }
@@ -100,7 +99,6 @@ impl RedDb for CausalMockServer {
     type StreamWalBidiStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
-
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -109,7 +107,6 @@ impl RedDb for CausalMockServer {
             std::iter::empty::<Result<KvWatchEvent, Status>>(),
         ))))
     }
-
     async fn ask_stream(
         &self,
         _request: Request<AskRequest>,
@@ -118,21 +115,18 @@ impl RedDb for CausalMockServer {
             std::iter::empty::<Result<AskStreamEvent, Status>>(),
         ))))
     }
-
     async fn stream_wal_records(
         &self,
         _request: Request<WalStreamRequest>,
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
         Err(Status::unimplemented("mock does not stream WAL"))
     }
-
     async fn stream_wal_bidi(
         &self,
         _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
     ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
         Err(Status::unimplemented("mock does not stream bidi WAL"))
     }
-
     async fn query(&self, _request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
         self.state.plain_queries.fetch_add(1, Ordering::SeqCst);
         Ok(Response::new(QueryReply {
@@ -152,7 +146,6 @@ impl RedDb for CausalMockServer {
             affected_rows: 0,
         }))
     }
-
     async fn query_causal(
         &self,
         request: Request<CausalQueryRequest>,
@@ -167,7 +160,6 @@ impl RedDb for CausalMockServer {
             .ok_or_else(|| Status::invalid_argument("missing query"))?;
         let bookmark = CausalBookmark::decode(&req.bookmark)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-
         let int_param = query.params.first().and_then(|v| match &v.kind {
             Some(Kind::IntValue(i)) => Some(*i),
             _ => None,
@@ -182,13 +174,11 @@ impl RedDb for CausalMockServer {
             int_param,
             text_param: text_param.clone(),
         });
-
         if self.state.rebootstrapping.load(Ordering::SeqCst) {
             return Err(Status::internal(
                 "node is re-bootstrapping; causal read must route to a caught-up peer",
             ));
         }
-
         let current_term = self.state.term.load(Ordering::SeqCst);
         let applied = self.state.applied_lsn.load(Ordering::SeqCst);
         if current_term > bookmark.term()
@@ -207,7 +197,6 @@ impl RedDb for CausalMockServer {
                 applied
             )));
         }
-
         let row = serde_json::json!({
             "node": self.state.label,
             "bookmark": req.bookmark,
@@ -235,14 +224,12 @@ impl RedDb for CausalMockServer {
             execution_us: 1,
         }))
     }
-
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
     async fn topology(
         &self,
         _request: Request<TopologyRequest>,
@@ -255,7 +242,6 @@ impl RedDb for CausalMockServer {
             topology_bytes: bytes,
         }))
     }
-
     stub_rpc!(create_row, JsonCreateRequest, EntityReply);
     stub_rpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
     stub_rpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
@@ -448,7 +434,6 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
     let replica_state = NodeState::new("replica", false, 7, 200);
     let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
     let (replica_addr, replica_stop) = spawn_node(Arc::clone(&replica_state)).await;
-
     let topo = Topology {
         epoch: 1,
         primary: Endpoint {
@@ -465,12 +450,10 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
         }],
     };
     primary_state.set_topology(&topo);
-
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("");
     replica_state.rebootstrapping.store(true, Ordering::SeqCst);
-
     let bookmark = CausalBookmark::new(7, 200);
     let err = db
         .query_with_options(
@@ -518,7 +501,6 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
             .wait_timeout_ms,
         0
     );
-
     let _ = primary_stop.send(());
     let _ = replica_stop.send(());
 }
@@ -529,7 +511,6 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
     let replica_state = NodeState::new("replica_down", false, 7, 50);
     let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
     let (replica_addr, replica_stop) = spawn_node(Arc::clone(&replica_state)).await;
-
     primary_state.set_topology(&Topology {
         epoch: 1,
         primary: Endpoint {
@@ -545,12 +526,10 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
             rebootstrapping: false,
         }],
     });
-
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("");
     replica_state.unavailable.store(true, Ordering::SeqCst);
-
     let bookmark = CausalBookmark::new(7, 100);
     let err = db
         .query_with_options(
@@ -602,7 +581,6 @@ async fn b60_c_fallback_to_promoted_primary_behind_token_or_wrong_term_fails_clo
     assert_eq!(err_term.code, ErrorCode::QueryError);
     assert!(err_term.message.contains("term mismatch"));
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
-
     let _ = primary_stop.send(());
     let _ = replica_stop.send(());
 }
@@ -613,7 +591,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     let replica_state = NodeState::new("lagging_replica", false, 7, 50);
     let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
     let (replica_addr, replica_stop) = spawn_node(Arc::clone(&replica_state)).await;
-
     let topo = Topology {
         epoch: 1,
         primary: Endpoint {
@@ -630,12 +607,10 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
         }],
     };
     primary_state.set_topology(&topo);
-
     let bookmark = CausalBookmark::new(7, 100);
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("");
-
     let err = db
         .query_with_options(
             "SELECT node FROM users",
@@ -651,7 +626,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
-
     let ok = db
         .query_with_options(
             "SELECT node FROM users",
@@ -690,7 +664,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
         }],
         epoch: 1,
     });
-
     let before_primary = primary_state.causal_queries.load(Ordering::SeqCst);
     let direct_err = direct
         .query_with_options(
@@ -708,7 +681,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
         primary_state.causal_queries.load(Ordering::SeqCst),
         before_primary
     );
-
     let direct_ok = direct
         .query_with_options(
             "SELECT node FROM users",
@@ -729,7 +701,6 @@ async fn b60_d_deadline_expiry_fail_closed_vs_explicit_fallback_policy() {
         before_primary + 1
     );
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
-
     let _ = primary_stop.send(());
     let _ = replica_stop.send(());
 }
@@ -740,7 +711,6 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     let replica_state = NodeState::new("replica", false, 7, 250);
     let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
     let (replica_addr, replica_stop) = spawn_node(Arc::clone(&replica_state)).await;
-
     primary_state.set_topology(&Topology {
         epoch: 1,
         primary: Endpoint {
@@ -756,11 +726,9 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
             rebootstrapping: false,
         }],
     });
-
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("");
-
     let bookmark = CausalBookmark::new(7, 250);
     let encoded_token = bookmark.encode();
     let opts = QueryOptions::causal(
@@ -810,12 +778,10 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
         col(&routed_fb.rows[0], "p2"),
         &ValueOut::String("causal-ok".into())
     );
-
     let json_fb = db.query_json(sql, &params, Some(opts)).await.expect("");
     assert_eq!(json_fb["rows"][0]["node"], "primary");
     assert_eq!(json_fb["rows"][0]["p1"], 42);
     assert_eq!(json_fb["rows"][0]["p2"], "causal-ok");
-
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
     let observed = primary_state.last_causal.lock().expect("");
@@ -824,7 +790,6 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     assert_eq!(observed.wait_timeout_ms, 0);
     assert_eq!(observed.int_param, Some(42));
     assert_eq!(observed.text_param.as_deref(), Some("causal-ok"));
-
     let _ = primary_stop.send(());
     let _ = replica_stop.send(());
 }
@@ -835,12 +800,10 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
     let r1_state = NodeState::new("r1_east", false, 7, 300);
     let r2_state = NodeState::new("r2_east", false, 7, 300);
     let r3_state = NodeState::new("r3_west", false, 7, 300);
-
     let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
     let (r1_addr, r1_stop) = spawn_node(Arc::clone(&r1_state)).await;
     let (r2_addr, r2_stop) = spawn_node(Arc::clone(&r2_state)).await;
     let (r3_addr, r3_stop) = spawn_node(Arc::clone(&r3_state)).await;
-
     primary_state.set_topology(&Topology {
         epoch: 1,
         primary: Endpoint {
@@ -874,11 +837,9 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
             },
         ],
     });
-
     let db = Reddb::connect(&format!("grpc://{primary_addr}"))
         .await
         .expect("");
-
     let bookmark = CausalBookmark::new(7, 300);
     let opts = QueryOptions::causal(
         bookmark,
@@ -886,7 +847,6 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
             .prefer_region("us-east")
             .with_fallback(CausalFallback::FailClosed),
     );
-
     let mut seq = Vec::with_capacity(60);
     for _ in 0..60 {
         let res = db
@@ -900,14 +860,12 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
         assert!(node == "r1_east" || node == "r2_east");
         seq.push(node);
     }
-
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(r3_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(r3_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(r1_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(r2_state.plain_queries.load(Ordering::SeqCst), 0);
-
     let c1 = r1_state.causal_queries.load(Ordering::SeqCst);
     let c2 = r2_state.causal_queries.load(Ordering::SeqCst);
     assert_eq!(c1 + c2, 60);
@@ -946,7 +904,6 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
         r1_state.causal_queries.load(Ordering::SeqCst) > c1
             || r2_state.causal_queries.load(Ordering::SeqCst) > c2
     );
-
     db.close().await.expect("");
     let _ = primary_stop.send(());
     let _ = r1_stop.send(());

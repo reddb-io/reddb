@@ -6,7 +6,6 @@ impl RedDBServer {
         use crate::presentation::capabilities_json::{
             system_capabilities_json, CapabilityState, SystemCapabilitiesInputs,
         };
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -106,7 +105,6 @@ impl RedDBServer {
             .map(|l| (l.transport.clone(), l.reason.clone()))
             .collect();
         let preview_features = Vec::new();
-
         let inputs = SystemCapabilitiesInputs {
             snapshot_at_unix_ms: now_ms,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -123,10 +121,8 @@ impl RedDBServer {
             transports_failed,
             preview_features,
         };
-
         json_response(200, system_capabilities_json(&inputs))
     }
-
     pub(crate) fn handle_auth_capabilities(
         &self,
         headers: &std::collections::BTreeMap<String, String>,
@@ -134,24 +130,20 @@ impl RedDBServer {
         use crate::presentation::capabilities_json::{
             principal_capabilities_json, PrincipalCapabilitiesInputs,
         };
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-
         let auth_enabled = self.runtime.oauth_validator().is_some()
             || self
                 .auth_store
                 .as_ref()
                 .is_some_and(|store| store.is_enabled());
         let read_only = self.runtime.write_gate().is_read_only();
-
         let mut authenticated = false;
         let mut tenant: Option<String> = None;
         let mut role: Option<crate::auth::Role> = None;
         let mut principal = super::routing::principal_for(headers);
-
         if auth_enabled {
             if let Some(caller) = super::handlers_auth::resolve_auth_caller(self, headers) {
                 authenticated = true;
@@ -173,7 +165,6 @@ impl RedDBServer {
                     .unwrap_or(true);
             (!require_auth, false, false)
         };
-
         let inputs = PrincipalCapabilitiesInputs {
             snapshot_at_unix_ms: now_ms,
             auth_enabled,
@@ -186,7 +177,6 @@ impl RedDBServer {
             can_write,
             can_admin,
         };
-
         json_response(200, principal_capabilities_json(&inputs))
     }
 }

@@ -166,15 +166,12 @@ fn whole_decimal(value: &Value, floor: bool) -> Result<Value, &'static str> {
 mod tests {
     use super::*;
     use Value::{BigInt, Decimal, Float, Integer, Null, UnsignedInteger};
-
     fn round(value: Value, places: Value) -> Result<Value, &'static str> {
         evaluate("ROUND", &[value, places]).expect("")
     }
-
     fn exact(text: &str) -> Value {
         Value::DecimalText(text.into())
     }
-
     #[test]
     fn rounds_each_number_type_at_the_given_place() {
         for (value, places, expected) in [
@@ -219,7 +216,6 @@ mod tests {
             assert_eq!(round(value.clone(), Integer(places)), Ok(expected));
         }
     }
-
     #[test]
     fn a_float_never_becomes_negative_zero() {
         let Ok(Float(zero)) = round(Float(-0.004), Integer(2)) else {
@@ -227,7 +223,6 @@ mod tests {
         };
         assert!(zero == 0.0 && zero.is_sign_positive());
     }
-
     #[test]
     fn null_stays_null_and_the_places_must_be_a_whole_number() {
         assert_eq!(round(Null, Integer(2)), Ok(Null));
@@ -247,7 +242,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn refuses_what_it_cannot_round() {
         for (value, places) in [
@@ -266,7 +260,6 @@ mod tests {
         );
         assert!(evaluate("FLOOR", &[Float(2.345), Integer(2)]).is_some_and(|r| r.is_err()));
     }
-
     #[test]
     fn one_argument_changes_only_decimals() {
         for (name, value, expected) in [

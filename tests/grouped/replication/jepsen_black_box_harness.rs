@@ -9,9 +9,7 @@ fn jepsen_black_box_harness_self_test_exercises_replay_artifacts_and_checkers() 
         .arg("--self-test")
         .output()
         .expect("");
-
     assert!(output.status.success());
-
     let stdout = String::from_utf8(output.stdout).expect("");
     assert!(stdout.contains("seed="));
     assert!(stdout.contains("history_jsonl="));

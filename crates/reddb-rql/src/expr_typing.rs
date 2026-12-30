@@ -437,14 +437,12 @@ fn resolve_function_return_type(name: &str, arg_types: &[DataType]) -> DataType 
 
 fn resolve_coalesce_return_type(arg_types: &[DataType]) -> DataType {
     let mut resolved: Option<DataType> = None;
-
     for &arg_ty in arg_types {
         match merge_compatible_type(resolved, arg_ty) {
             Ok(next) => resolved = next,
             Err(_) => return DataType::Nullable,
         }
     }
-
     resolved.unwrap_or(DataType::Nullable)
 }
 
@@ -455,7 +453,6 @@ fn merge_compatible_type(
     if next == DataType::Nullable {
         return Ok(current);
     }
-
     match current {
         None => Ok(Some(next)),
         Some(prev) if prev == next => Ok(Some(prev)),
@@ -535,28 +532,24 @@ mod tests {
     use crate::lexer::Position;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
-
     fn span() -> Span {
         Span {
             start: Position::default(),
             end: Position::default(),
         }
     }
-
     fn lit(value: Value) -> Expr {
         Expr::Literal {
             value,
             span: span(),
         }
     }
-
     fn col(table: &str, column: &str) -> Expr {
         Expr::Column {
             field: FieldRef::column(table, column),
             span: span(),
         }
     }
-
     fn bin(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
         Expr::BinaryOp {
             op,
@@ -565,7 +558,6 @@ mod tests {
             span: span(),
         }
     }
-
     fn unary(op: UnaryOp, operand: Expr) -> Expr {
         Expr::UnaryOp {
             op,
@@ -573,7 +565,6 @@ mod tests {
             span: span(),
         }
     }
-
     fn scope(table: &str, column: &str) -> Option<DataType> {
         match (table, column) {
             ("", "age") => Some(DataType::Integer),
@@ -583,11 +574,9 @@ mod tests {
             _ => None,
         }
     }
-
     fn no_scope(_: &str, _: &str) -> Option<DataType> {
         None
     }
-
     #[test]
     fn literal_values_map_to_declared_types() {
         let values = vec![
@@ -647,14 +636,12 @@ mod tests {
             (Value::Secret(vec![1, 2, 3]), DataType::Secret),
             (Value::Password("argon2".to_string()), DataType::Password),
         ];
-
         for (value, expected) in values {
             let typed = type_expr(&lit(value), &no_scope).unwrap();
             assert_eq!(typed.ty, expected);
             assert!(matches!(typed.kind, TypedExprKind::Literal(_)));
         }
     }
-
     #[test]
     fn column_lookup_preserves_field_ref_and_reports_unknowns() {
         let typed = type_expr(&col("users", "name"), &scope).unwrap();
@@ -664,7 +651,6 @@ mod tests {
             TypedExprKind::Column(FieldRef::TableColumn { table, column })
                 if table == "users" && column == "name"
         ));
-
         let err = type_expr(&col("", "missing"), &scope).unwrap_err();
         assert!(matches!(
             err,
@@ -673,22 +659,17 @@ mod tests {
         ));
         assert_eq!(err.to_string(), "unknown column `missing`");
     }
-
     #[test]
     fn arithmetic_logical_and_unary_ops_return_expected_types() {
         let add = bin(BinOp::Add, lit(Value::Integer(1)), lit(Value::Float(2.0)));
         assert_eq!(type_expr(&add, &scope).unwrap().ty, DataType::Float);
-
         let and = bin(BinOp::And, col("", "active"), lit(Value::Boolean(false)));
         assert_eq!(type_expr(&and, &scope).unwrap().ty, DataType::Boolean);
-
         let neg = unary(UnaryOp::Neg, col("", "age"));
         assert_eq!(type_expr(&neg, &scope).unwrap().ty, DataType::Integer);
-
         let not = unary(UnaryOp::Not, col("", "active"));
         assert_eq!(type_expr(&not, &scope).unwrap().ty, DataType::Boolean);
     }
-
     #[test]
     fn operator_mismatches_are_reported() {
         let bad_and = bin(
@@ -704,7 +685,6 @@ mod tests {
                 rhs: DataType::Integer,
             }
         ));
-
         let bad_neg = unary(UnaryOp::Neg, lit(Value::Text(Arc::from("x"))));
         assert!(matches!(
             type_expr(&bad_neg, &scope).unwrap_err(),
@@ -714,7 +694,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn casts_functions_and_parameters_have_stable_types() {
         let cast = Expr::Cast {
@@ -723,14 +702,12 @@ mod tests {
             span: span(),
         };
         assert_eq!(type_expr(&cast, &scope).unwrap().ty, DataType::Text);
-
         let concat = Expr::FunctionCall {
             name: "concat".to_string(),
             args: vec![lit(Value::Text(Arc::from("a"))), lit(Value::Integer(1))],
             span: span(),
         };
         assert_eq!(type_expr(&concat, &scope).unwrap().ty, DataType::Text);
-
         let money_minor = Expr::FunctionCall {
             name: "money_minor".to_string(),
             args: vec![lit(Value::money("BRL", 10, 2))],
@@ -740,7 +717,6 @@ mod tests {
             type_expr(&money_minor, &scope).unwrap().ty,
             DataType::BigInt
         );
-
         let coalesce = Expr::FunctionCall {
             name: "coalesce".to_string(),
             args: vec![
@@ -751,14 +727,12 @@ mod tests {
             span: span(),
         };
         assert_eq!(type_expr(&coalesce, &scope).unwrap().ty, DataType::Integer);
-
         let unknown = Expr::FunctionCall {
             name: "not_a_function".to_string(),
             args: Vec::new(),
             span: span(),
         };
         assert_eq!(type_expr(&unknown, &scope).unwrap().ty, DataType::Nullable);
-
         let parameter = Expr::Parameter {
             index: 1,
             span: span(),
@@ -768,7 +742,6 @@ mod tests {
             DataType::Nullable
         );
     }
-
     #[test]
     fn invalid_casts_case_branches_and_lists_are_errors() {
         let bad_cast = Expr::Cast {
@@ -783,7 +756,6 @@ mod tests {
                 target: DataType::Money,
             }
         ));
-
         let case = Expr::Case {
             branches: vec![(
                 lit(Value::Boolean(true)),
@@ -799,7 +771,6 @@ mod tests {
                 other: DataType::Integer,
             }
         ));
-
         let in_list = Expr::InList {
             target: Box::new(lit(Value::Integer(1))),
             values: vec![lit(Value::Text(Arc::from("x")))],
@@ -814,7 +785,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn predicates_return_boolean_when_bounds_and_values_are_compatible() {
         let is_null = Expr::IsNull {
@@ -823,7 +793,6 @@ mod tests {
             span: span(),
         };
         assert_eq!(type_expr(&is_null, &scope).unwrap().ty, DataType::Boolean);
-
         let in_list = Expr::InList {
             target: Box::new(col("", "age")),
             values: vec![lit(Value::Integer(1)), lit(Value::Integer(2))],
@@ -831,7 +800,6 @@ mod tests {
             span: span(),
         };
         assert_eq!(type_expr(&in_list, &scope).unwrap().ty, DataType::Boolean);
-
         let between = Expr::Between {
             target: Box::new(col("", "age")),
             low: Box::new(lit(Value::Integer(1))),
@@ -840,7 +808,6 @@ mod tests {
             span: span(),
         };
         assert_eq!(type_expr(&between, &scope).unwrap().ty, DataType::Boolean);
-
         let bad_between = Expr::Between {
             target: Box::new(col("", "age")),
             low: Box::new(lit(Value::Text(Arc::from("low")))),

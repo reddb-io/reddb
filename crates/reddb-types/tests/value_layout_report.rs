@@ -21,7 +21,6 @@ fn measure() -> Vec<VariantMeasure> {
             }
         };
     }
-
     vec![
         v!("Null", (), heap = false, scalar = true),
         v!("Integer", i64, heap = false, scalar = true),
@@ -98,21 +97,18 @@ fn value_layout_report() {
     let value_size = size_of::<Value>();
     let value_align = align_of::<Value>();
     let measures = measure();
-
     let max_payload = measures.iter().map(|m| m.payload).max().expect("");
     let mut dominant: Vec<&VariantMeasure> = measures
         .iter()
         .filter(|m| m.payload == max_payload)
         .collect();
     dominant.sort_by_key(|m| m.name);
-
     let scalar_count = measures.iter().filter(|m| m.scalar).count();
     let heap_count = measures.iter().filter(|m| m.heap).count();
     let small_scalar_count = measures
         .iter()
         .filter(|m| m.scalar && m.payload <= size_of::<u64>())
         .count();
-
     println!("\n=== Value in-memory layout report (issue #1341) ===");
     println!("size_of::<Value>()  = {value_size} bytes");
     println!("align_of::<Value>() = {value_align} bytes");
@@ -129,7 +125,6 @@ fn value_layout_report() {
             m.name, m.payload, m.heap
         );
     }
-
     println!("\n-- per-variant payloads (bytes) --");
     let mut sorted = measures.iter().collect::<Vec<_>>();
     sorted.sort_by(|a, b| b.payload.cmp(&a.payload).then(a.name.cmp(b.name)));
@@ -147,7 +142,6 @@ fn value_layout_report() {
     assert!(value_size <= 32);
     assert!(small_scalar_count * 2 > measures.len());
     assert!(value_size >= max_payload);
-
     println!("\n-- conclusion --");
     println!(
         "Common scalars ({small_scalar_count}/{}) cost a single word; the enum's {value_size}-byte \

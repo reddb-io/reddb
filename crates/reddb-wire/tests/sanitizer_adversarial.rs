@@ -31,7 +31,6 @@ proptest! {
         cases: 256,
         .. ProptestConfig::default()
     })]
-
     #[test]
     fn http_header_strips_terminators(payload in adversarial_string()) {
         let t = Tainted::<String>::from(payload.as_str());
@@ -43,7 +42,6 @@ proptest! {
         prop_assert!(!s.contains('\t'), "HT survived: {s:?}");
         prop_assert_eq!(h.boundary(), Boundary::HttpHeader);
     }
-
     #[test]
     fn grpc_metadata_strips_terminators(payload in adversarial_string()) {
         let t = Tainted::<String>::from(payload.as_str());
@@ -54,7 +52,6 @@ proptest! {
         prop_assert!(!s.contains('\0'));
         prop_assert!(!s.contains('\t'));
     }
-
     #[test]
     fn log_field_escapes_all_control_bytes(payload in adversarial_string()) {
         let t = Tainted::<String>::from(payload.as_str());
@@ -65,7 +62,6 @@ proptest! {
                 "control byte 0x{:02X} survived in {s:?}", b);
         }
     }
-
     #[test]
     fn audit_field_round_trips(payload in adversarial_string()) {
         let t = Tainted::<String>::from(payload.as_str());
@@ -73,7 +69,6 @@ proptest! {
         prop_assert_eq!(a.as_str(), payload.as_str());
         prop_assert_eq!(a.boundary(), Boundary::AuditField);
     }
-
     #[test]
     fn json_value_round_trips(payload in adversarial_string()) {
         let t = Tainted::<String>::from(payload.as_str());
@@ -81,7 +76,6 @@ proptest! {
         prop_assert_eq!(j.as_str(), payload.as_str());
         prop_assert_eq!(j.boundary(), Boundary::JsonValue);
     }
-
     #[test]
     fn parsed_grpc_cluster_typed_view(
         host_a in "[a-z][a-z0-9-]{0,30}",

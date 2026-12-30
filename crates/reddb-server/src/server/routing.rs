@@ -201,7 +201,6 @@ impl RedDBServer {
         };
         Some((path, kind))
     }
-
     fn rate_limited_response(&self) -> HttpResponse {
         let retry = self.runtime.quota_bucket().retry_after_secs();
         HttpResponse {
@@ -213,7 +212,6 @@ impl RedDBServer {
             extra_headers: Vec::new(),
         }
     }
-
     fn run_capacitated_stream<W: Write>(
         &self,
         principal: &str,
@@ -244,7 +242,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn try_route_streaming<W: Write>(
         &self,
         request: &HttpRequest,
@@ -252,7 +249,6 @@ impl RedDBServer {
     ) -> io::Result<bool> {
         self.try_route_streaming_with_execution_permit(request, writer, None)
     }
-
     pub(crate) fn try_route_streaming_with_execution_permit<W: Write>(
         &self,
         request: &HttpRequest,
@@ -310,7 +306,6 @@ impl RedDBServer {
                 }
             }
         }
-
         let principal = principal_for(&request.headers);
         if matches!(
             self.runtime.quota_bucket().consume(&principal),
@@ -363,15 +358,12 @@ impl RedDBServer {
         }
         Ok(true)
     }
-
     pub(crate) fn is_streaming_request(&self, request: &HttpRequest) -> bool {
         Self::classify_streaming_request(request).is_some()
     }
-
     pub(crate) fn streaming_request_uses_execution_admission(&self, request: &HttpRequest) -> bool {
         self.is_streaming_request(request) && !is_stream_ask_query_body(&request.body)
     }
-
     pub(crate) fn request_uses_latency_reserve(&self, request: &HttpRequest) -> bool {
         let path = Self::route_alias_target(&request.method, &request.path)
             .unwrap_or_else(|| request.path.clone());
@@ -379,7 +371,6 @@ impl RedDBServer {
             && path == "/query"
             && super::request_body::is_trivial_scalar_query(&request.body)
     }
-
     pub(crate) fn stream_tenant_for(&self, headers: &BTreeMap<String, String>) -> String {
         if let Some(tenant) = resolve_auth_caller(self, headers).and_then(|c| c.id.tenant) {
             return tenant;
@@ -391,7 +382,6 @@ impl RedDBServer {
             .or_else(crate::runtime::impl_core::current_tenant)
             .unwrap_or_else(|| "default".to_string())
     }
-
     pub(crate) fn route(&self, request: HttpRequest) -> HttpResponse {
         let method_label = http_request_metrics::method_label(&request.method);
         let route_label = self.http_metric_route_label(&request.method, &request.path);
@@ -400,7 +390,6 @@ impl RedDBServer {
             .record(method_label, route_label, response.status);
         response
     }
-
     pub(super) fn route_with_connection(&self, request: HttpRequest) -> HttpResponse {
         let connection = RequestConnection::enter(&self.runtime);
         let mut response = self.dispatch_route(request);
@@ -413,7 +402,6 @@ impl RedDBServer {
         drop(connection);
         response
     }
-
     fn http_metric_route_label(&self, method: &str, path: &str) -> &'static str {
         let Some(method) = RouteMethod::from_http_method(method) else {
             return http_request_metrics::UNMATCHED_ROUTE;
@@ -425,7 +413,6 @@ impl RedDBServer {
             .find(method, lookup)
             .map_or(http_request_metrics::UNMATCHED_ROUTE, |m| m.spec.pattern)
     }
-
     fn dispatch_route(&self, request: HttpRequest) -> HttpResponse {
         let HttpRequest {
             method,
@@ -510,7 +497,6 @@ impl RedDBServer {
         }
         json_error(404, format!("route not found: {method} {path}"))
     }
-
     pub(crate) fn resolve_projection_payload(
         &self,
         payload: &JsonValue,
@@ -522,7 +508,6 @@ impl RedDBServer {
             )
             .map_err(|err| json_error(400, err.to_string()))
     }
-
     fn route_discovered_buffered(
         &self,
         request: &route_catalog::RouteRequest<'_>,
@@ -542,7 +527,6 @@ impl RedDBServer {
                 Some(json_error_code(status, code, message))
             })
     }
-
     pub(crate) fn handle_config_key_route(
         &self,
         method: &str,
@@ -560,7 +544,6 @@ impl RedDBServer {
             _ => json_error(405, "method not allowed"),
         })
     }
-
     pub(crate) fn handle_collection_kv_route(
         &self,
         method: &str,
@@ -610,7 +593,6 @@ impl RedDBServer {
             _ => json_error(405, "method not allowed for KV endpoint"),
         })
     }
-
     pub(crate) fn handle_index_action_route(
         &self,
         method: &str,
@@ -636,24 +618,20 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         })
     }
-
     fn rewrite_route_alias(mut request: HttpRequest) -> HttpRequest {
         if let Some(target) = Self::route_alias_target(&request.method, &request.path) {
             request.path = target;
         }
         request
     }
-
     fn route_alias_target(method: &str, path: &str) -> Option<String> {
         let method = RouteMethod::from_http_method(method)?;
         routes::discovered_route_catalog().resolve_alias(method, path)
     }
-
     fn discovered_route(method: &str, path: &str) -> Option<route_catalog::RouteMatch<'static>> {
         let method = RouteMethod::from_http_method(method)?;
         routes::discovered_route_catalog().find(method, path)
     }
-
     fn discovered_route_method_not_allowed(method: &str, path: &str) -> bool {
         let Some(method) = RouteMethod::from_http_method(method) else {
             return false;
@@ -661,7 +639,6 @@ impl RedDBServer {
         let catalog = routes::discovered_route_catalog();
         catalog.find(method, path).is_none() && catalog.path_exists(path)
     }
-
     fn discovered_route_uses_middleware(
         &self,
         method: &str,
@@ -671,7 +648,6 @@ impl RedDBServer {
         Self::discovered_route(method, path)
             .is_some_and(|matched| matched.spec.middlewares.contains(&middleware))
     }
-
     fn discovered_route_ops_policy(
         &self,
         method: &str,
@@ -695,7 +671,6 @@ impl RedDBServer {
         }
         None
     }
-
     fn ops_policy_resource_name(route_id: &'static str) -> &'static str {
         match route_id {
             "admin.audit" => "audit",
@@ -711,7 +686,6 @@ impl RedDBServer {
             _ => route_id,
         }
     }
-
     fn listener_surface(&self) -> ListenerSurface {
         match self.options.surface {
             ServerSurface::Public => ListenerSurface::Public,
@@ -719,7 +693,6 @@ impl RedDBServer {
             ServerSurface::MetricsOnly => ListenerSurface::Metrics,
         }
     }
-
     fn surface_allows(&self, method: &str, path: &str) -> bool {
         if let Some(matched) = Self::discovered_route(method, path) {
             return matched.spec.surfaces.contains(&self.listener_surface());
@@ -734,12 +707,10 @@ impl RedDBServer {
             ServerSurface::MetricsOnly => is_health_or_metrics,
         }
     }
-
     fn is_authorized(&self, method: &str, path: &str, headers: &BTreeMap<String, String>) -> bool {
         self.authorize_and_resolve_caller(method, path, headers)
             .is_ok()
     }
-
     fn check_admin_token_gate(
         &self,
         path: &str,
@@ -755,7 +726,6 @@ impl RedDBServer {
         path.starts_with("/v1/_admin/")
             .then(|| Err(json_error(401, "unauthorized")))
     }
-
     fn authorize_and_resolve_caller(
         &self,
         method: &str,
@@ -816,7 +786,6 @@ impl RedDBServer {
                 admin_role_required = true;
             }
         }
-
         if method == "GET"
             && !path.starts_with("/admin/")
             && !path.starts_with("/v1/_admin/")
@@ -827,20 +796,17 @@ impl RedDBServer {
         {
             return Ok(resolve_auth_caller(self, headers));
         }
-
         if takes_admin_token(path) || path.starts_with("/v1/_admin/") {
             if let Some(res) = self.check_admin_token_gate(path, headers) {
                 return res;
             }
             admin_role_required = true;
         }
-
         if (method == "GET" && PUBLIC_GET.contains(&path))
             || (method == "POST" && PUBLIC_POST.contains(&path))
         {
             return Ok(resolve_auth_caller(self, headers));
         }
-
         let auth_store = self.auth_store.as_deref();
         let oauth_enabled = self.runtime.oauth_validator().is_some();
         if super::rest::visitor_insert_candidate(method, path, headers) {
@@ -850,11 +816,9 @@ impl RedDBServer {
         if !local_auth_enabled && !oauth_enabled {
             return Ok(None);
         }
-
         let token = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "));
-
         match token {
             Some(tok) => {
                 let BearerCallerOutcome::Valid(caller) =
@@ -915,7 +879,6 @@ impl RedDBServer {
             }
         }
     }
-
     fn may_run_command(&self, caller: &AuthCaller, command: &route_catalog::CommandSpec) -> bool {
         let Some(auth_store) = self.auth_store.as_deref() else {
             return true;
@@ -1161,11 +1124,9 @@ mod tests {
         ControlEventConfig, ControlEventCtx, ControlEventError, ControlEventLedger, EventId,
     };
     use std::sync::atomic::Ordering;
-
     fn request(path: &str) -> HttpRequest {
         request_with("GET", path, Vec::new())
     }
-
     impl RedDBServer {
         pub(crate) fn assert_local_collection_reads(&self, collection: &str, recovering: bool) {
             for (path, normal) in [
@@ -1185,7 +1146,6 @@ mod tests {
             assert_eq!(denied.status, 403);
         }
     }
-
     fn request_with(method: &str, path: &str, body: Vec<u8>) -> HttpRequest {
         HttpRequest {
             method: method.to_string(),
@@ -1195,7 +1155,6 @@ mod tests {
             body,
         }
     }
-
     fn request_with_bearer(method: &str, path: &str, body: Vec<u8>, token: &str) -> HttpRequest {
         let mut req = request_with(method, path, body);
         if !token.is_empty() {
@@ -1204,22 +1163,18 @@ mod tests {
         }
         req
     }
-
     fn json_req(method: &str, path: &str, body: &str, token: &str) -> HttpRequest {
         let mut req = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
         req.headers
             .insert("content-type".into(), "application/json".into());
         req
     }
-
     fn rtext(r: &HttpResponse) -> String {
         String::from_utf8_lossy(&r.body).into_owned()
     }
-
     fn parse_json(body: &[u8]) -> JsonValue {
         crate::json::from_slice(body).unwrap()
     }
-
     #[derive(Clone, Copy)]
     struct RouteClient<'a>(&'a RedDBServer, &'a str);
     impl<'a> RouteClient<'a> {
@@ -1271,7 +1226,6 @@ mod tests {
             self.raw(m, p, b).status
         }
     }
-
     #[derive(Clone, Copy)]
     struct HttpClient<'a>(&'a RedDBServer, Option<&'a str>);
     impl<'a> HttpClient<'a> {
@@ -1300,11 +1254,9 @@ mod tests {
             self.post(p, b).0
         }
     }
-
     fn fresh_server() -> RedDBServer {
         RedDBServer::new(RedDBRuntime::mem())
     }
-
     fn server_with_auth(config: AuthConfig) -> (RedDBServer, Arc<AuthStore>) {
         let auth = Arc::new(AuthStore::new(config));
         (
@@ -1312,7 +1264,6 @@ mod tests {
             auth,
         )
     }
-
     fn auth_server(require_auth: bool) -> (RedDBServer, Arc<AuthStore>) {
         server_with_auth(AuthConfig {
             enabled: true,
@@ -1320,7 +1271,6 @@ mod tests {
             ..AuthConfig::default()
         })
     }
-
     fn open_server(options: RedDBOptions) -> (RedDBServer, Arc<AuthStore>) {
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -1332,11 +1282,9 @@ mod tests {
         rt.set_auth_store(Arc::clone(&store));
         (RedDBServer::new(rt).with_auth(Arc::clone(&store)), store)
     }
-
     fn server_with_open_store() -> (RedDBServer, Arc<AuthStore>) {
         open_server(RedDBOptions::in_memory())
     }
-
     fn issue_token(auth: &AuthStore, tenant: Option<&str>, user: &str, role: Role) -> String {
         auth.create_user_in_tenant(tenant, user, "pw", role)
             .unwrap();
@@ -1344,7 +1292,6 @@ mod tests {
             .unwrap()
             .token
     }
-
     fn api_key(auth: &AuthStore, tenant: Option<&str>, user: &str, role: Role) -> String {
         auth.create_user_in_tenant(tenant, user, "pw", role)
             .unwrap();
@@ -1352,7 +1299,6 @@ mod tests {
             .unwrap()
             .key
     }
-
     fn open_store_roles() -> (RedDBServer, Arc<AuthStore>, String, String, String) {
         let (s, st) = server_with_open_store();
         let r = issue_token(&st, None, "reader", Role::Read);
@@ -1360,7 +1306,6 @@ mod tests {
         let b = issue_token(&st, None, "boss", Role::Admin);
         (s, st, r, w, b)
     }
-
     fn seed_secrets(boss: RouteClient<'_>, api_key: &str, backup: &str) {
         assert_eq!(
             boss.put(
@@ -1377,14 +1322,12 @@ mod tests {
             200
         );
     }
-
     fn put_policy_json(auth: &AuthStore, json: &str) -> String {
         let p = Policy::from_json_str(json).unwrap();
         let id = p.id.clone();
         auth.put_policy(p).unwrap();
         id
     }
-
     fn attach_to(auth: &AuthStore, tenant: Option<&str>, user: &str, policy_id: &str) {
         auth.attach_policy(
             PrincipalRef::User(UserId::from_parts(tenant, user)),
@@ -1392,31 +1335,25 @@ mod tests {
         )
         .unwrap();
     }
-
     fn policy_json(id: &str, tenant: Option<&str>, effect: &str, act: &str, res: &str) -> String {
         let tf = tenant.map_or(String::new(), |t| format!(r#","tenant":"{t}""#));
         format!(
             r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}","actions":[{act}],"resources":[{res}]}}]{tf}}}"#
         )
     }
-
     fn grant(auth: &AuthStore, t: Option<&str>, u: &str, id: &str, eff: &str, a: &str, r: &str) {
         let pid = put_policy_json(auth, &policy_json(id, None, eff, a, r));
         attach_to(auth, t, u, &pid);
     }
-
     fn allow_p(auth: &AuthStore, u: &str, id: &str, a: &str, r: &str) {
         grant(auth, None, u, id, "allow", a, r);
     }
-
     fn deny_p(auth: &AuthStore, u: &str, id: &str, a: &str, r: &str) {
         grant(auth, None, u, id, "deny", a, r);
     }
-
     fn grant_all(auth: &AuthStore, tenant: Option<&str>, user: &str, id: &str) {
         grant(auth, tenant, user, id, "allow", r#""*""#, r#""*""#);
     }
-
     fn first_entity_id(rt: &RedDBRuntime, col: &str) -> u64 {
         let mut id = None;
         rt.db()
@@ -1429,7 +1366,6 @@ mod tests {
             });
         id.unwrap()
     }
-
     fn run_8mb_stack(f: fn()) {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -1438,7 +1374,6 @@ mod tests {
             .join()
             .unwrap();
     }
-
     fn b108_http(s: &RedDBServer, tok: Option<&str>, m: &str, p: &str, b: &str) -> (u16, String) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1468,7 +1403,6 @@ mod tests {
             .unwrap();
         (code, body.to_string())
     }
-
     fn require_auth_store() -> Arc<AuthStore> {
         Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -1476,7 +1410,6 @@ mod tests {
             ..AuthConfig::default()
         }))
     }
-
     #[test]
     fn b108_tenant_ec_routes_fail_closed_over_http() {
         let rt = RedDBRuntime::mem();
@@ -1529,7 +1462,6 @@ mod tests {
         let (st, txt) = own.get(&ep);
         assert!(st == 200 && txt.contains("54321"));
     }
-
     #[test]
     fn b108_ec_iam_and_compatibility_over_http() {
         let rt = RedDBRuntime::mem();
@@ -1619,7 +1551,6 @@ mod tests {
             200
         );
     }
-
     fn b112_match_count(r: &(u16, String)) -> usize {
         assert_eq!(r.0, 200);
         parse_json(r.1.as_bytes())["matches"]
@@ -1627,7 +1558,6 @@ mod tests {
             .unwrap()
             .len()
     }
-
     #[test]
     fn b112_tenant_search_modes_filter_before_returning_entities() {
         let rt = RedDBRuntime::mem();
@@ -1657,7 +1587,6 @@ mod tests {
         }
         assert_eq!(b112_match_count(&wtr.post("/text/search", mm)), 0);
     }
-
     #[test]
     fn graph_work_needs_its_right_and_never_changes_the_health() {
         let dir = tempfile::tempdir().unwrap();
@@ -1721,7 +1650,6 @@ mod tests {
             .iter()
             .any(|w| w.component == "catalog_graph_projection_readiness"));
     }
-
     #[test]
     fn a_marked_index_never_changes_the_health_or_the_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -1793,7 +1721,6 @@ mod tests {
             assert_eq!(read("marked").len(), 9 + step);
         }
     }
-
     #[test]
     fn b112_iam_rls_masking_and_auth_disabled_search_controls() {
         let rt = RedDBRuntime::mem();
@@ -1851,7 +1778,6 @@ mod tests {
         }
         let open_q = r#"{"query":"b112_open_canary","collections":["b112_open"]}"#;
         assert_eq!(b112_match_count(&wtr.post("/multimodal/search", open_q)), 1);
-
         let open_rt = RedDBRuntime::mem();
         open_rt.exec("CREATE TABLE b112_noauth (id INTEGER PRIMARY KEY, secret TEXT)");
         open_rt.exec("INSERT INTO b112_noauth (id, secret) VALUES (1, 'b112_noauth_canary')");
@@ -1863,7 +1789,6 @@ mod tests {
         assert_eq!(b112_match_count(&open.post("/multimodal/search", mm)), 1);
         assert_eq!(b112_match_count(&open.post("/search", idx)), 1);
     }
-
     #[test]
     fn tenant_bearer_is_authoritative_for_query_stream_scope() {
         let (s, st) = server_with_open_store();
@@ -1874,7 +1799,6 @@ mod tests {
         ]);
         assert_eq!(s.stream_tenant_for(&h), "acme");
     }
-
     #[test]
     fn client_topology_is_available_to_readers_and_preserves_protocol_projection() {
         let (s, st) = server_with_open_store();
@@ -1904,7 +1828,6 @@ mod tests {
             401
         );
     }
-
     #[test]
     fn operator_read_surfaces_never_answer_anonymous_callers() {
         let (s, st) = server_with_open_store();
@@ -1921,10 +1844,8 @@ mod tests {
             .status;
         assert!(code != 401 && code != 403);
     }
-
     #[derive(Default)]
     struct CountingLedger(std::sync::atomic::AtomicU64);
-
     impl ControlEventLedger for CountingLedger {
         fn emit(
             &self,
@@ -1935,7 +1856,6 @@ mod tests {
             Ok(EventId(String::new()))
         }
     }
-
     fn login_request(username: &str, password: &str, peer: Option<&str>) -> HttpRequest {
         let body = format!(r#"{{"username":"{username}","password":"{password}"}}"#);
         let mut req = json_req("POST", "/auth/login", &body, "");
@@ -1947,14 +1867,12 @@ mod tests {
         }
         req
     }
-
     fn retry_after(r: &HttpResponse) -> Option<String> {
         r.extra_headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
             .map(|(_, v)| v.to_str().unwrap().to_string())
     }
-
     fn login_limiter(
         p: (u32, f64),
         s: (u32, f64),
@@ -1976,7 +1894,6 @@ mod tests {
             clock,
         )
     }
-
     #[test]
     fn throttled_login_is_refused_with_429_before_hash_and_ledger() {
         use crate::auth::login_rate_limit::tests::ManualClock;
@@ -1993,7 +1910,6 @@ mod tests {
             ledger.0.load(Ordering::SeqCst),
         );
         assert_eq!((hashes, events), (2, 2));
-
         let refused = s.route(login_request("svc", "pw", None));
         assert_eq!(
             (refused.status, retry_after(&refused).as_deref()),
@@ -2015,12 +1931,10 @@ mod tests {
         assert_eq!(s.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(s.route(login_request("svc", "pw", None)).status, 429);
         assert_eq!(st.password_verification_count(), hashes + 1);
-
         let text = rtext(&s.handle_metrics());
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"principal\"} 2"));
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
-
     #[test]
     fn metrics_report_retired_red_config_collection() {
         let s = fresh_server();
@@ -2032,7 +1946,6 @@ mod tests {
             .get_or_create_collection("red_config");
         assert!(rtext(&s.handle_metrics()).contains(&format!("{metric} 1")));
     }
-
     #[test]
     fn a_durability_set_over_http_counts() {
         use crate::api::DurabilityMode::{Async, Strict, WalDurableGrouped};
@@ -2078,7 +1991,6 @@ mod tests {
         let (s, _) = open_server(RedDBOptions::persistent(&path));
         assert_eq!(s.runtime.db().store().effective_durability_mode(), Async);
     }
-
     #[test]
     fn review_config_write_matrix() {
         let (s, st, rt, wt, bt) = open_store_roles();
@@ -2163,7 +2075,6 @@ mod tests {
         assert_eq!(rdr.get_st("/config"), 200);
         assert_eq!(rdr.get_st("/config/backup.destination"), 200);
     }
-
     fn without_query_echo(body: &[u8]) -> String {
         fn strip(value: &mut JsonValue) {
             match value {
@@ -2183,12 +2094,10 @@ mod tests {
             Err(_) => String::from_utf8_lossy(body).into_owned(),
         }
     }
-
     #[test]
     fn review_3284c_final_probe() {
         run_8mb_stack(review_3284c_final_probe_body);
     }
-
     fn review_3284c_final_probe_body() {
         let (s, _, rt, wt, bt) = open_store_roles();
         let (rdr, wtr, boss, anon) = (
@@ -2320,7 +2229,6 @@ mod tests {
         assert!(cols.iter().any(|c| c == "red_config") && !cols.iter().any(|c| c == "squat"));
         assert_eq!(st.get_collection("red_config").unwrap().count(), 0);
     }
-
     #[test]
     fn search_surfaces_never_return_red_config_to_non_admins() {
         let (s, _, _, wt, bt) = open_store_roles();
@@ -2414,12 +2322,10 @@ mod tests {
         }
         assert!(boss.probe("POST", "/text/search", &qc).1.contains(SECRET));
     }
-
     #[test]
     fn review_3284d_inline_and_search_probe() {
         run_8mb_stack(review_3284d_inline_and_search_probe_body);
     }
-
     fn review_3284d_inline_and_search_probe_body() {
         const SECRET: &str = "ZqXv9SecretMarker";
         let (s, _, _, wt, bt) = open_store_roles();
@@ -2537,7 +2443,6 @@ mod tests {
         assert_eq!(st.get_config("backup.destination"), before);
         assert!(st.get_config("app.flag").is_none());
     }
-
     #[test]
     fn review_3284b_residual_paths() {
         let (s, _, rt, wt, bt) = open_store_roles();
@@ -2635,7 +2540,6 @@ mod tests {
         assert_eq!(boss.get_st("/collections/red.config/scan"), 200);
         assert_eq!(boss.get_st("/collections/red_config/scan"), 403);
     }
-
     #[test]
     fn a_tenant_administrator_does_not_read_the_stored_config() {
         run_8mb_stack(|| {
@@ -2644,7 +2548,6 @@ mod tests {
             }
         });
     }
-
     fn tenant_administrator_and_the_stored_config(policies: bool) {
         let (s, st) = server_with_open_store();
         let boss_tok = issue_token(&st, None, "boss", Role::Admin);
@@ -2705,7 +2608,6 @@ mod tests {
             assert!(code == 200 && txt.contains("MARKSETTING") && !txt.contains("zzhid"));
         }
     }
-
     #[test]
     fn every_collection_route_refuses_red_config_to_non_admins() {
         let (s, auth, rt, wt, bt) = open_store_roles();
@@ -2721,7 +2623,6 @@ mod tests {
         st.try_set_config_tree("secret.api_key", &crate::json!("s3cr3t"))
             .unwrap();
         let before = st.get_config("backup.destination");
-
         let catalog = crate::server::routes::discovered_route_catalog();
         let mut patterns: Vec<(RouteMethod, &'static str)> = Vec::new();
         for spec in catalog.routes() {
@@ -2776,7 +2677,6 @@ mod tests {
         assert_eq!(st.get_config("backup.destination"), before);
         assert_eq!(st.get_config("secret.api_key"), Some(Value::text("s3cr3t")));
     }
-
     #[test]
     fn review_3284_red_config_write_bypass_matrix() {
         let (s, auth, rt, wt, bt) = open_store_roles();
@@ -2896,7 +2796,6 @@ mod tests {
         assert!(boss.get("/config/secret.api_key").1.contains("s3cr3t"));
         assert!(rdr.get("/config").1.contains("<redacted>"));
     }
-
     #[test]
     fn http_config_api_guards_and_applies_login_settings() {
         let (s, st, _, wt, bt) = open_store_roles();
@@ -2907,7 +2806,6 @@ mod tests {
         assert_eq!(boss.put(key, r#"{"value":5000}"#), 400);
         assert_eq!(boss.put(key, r#"{"value":3}"#), 200);
         assert_eq!(st.login_guard().config().source.max_retry, 3);
-
         let imp = r#"{"config":{"auth":{"login":{"principal":{"burst":4}}}}}"#;
         assert_eq!(wtr.post("/config", imp), 403);
         assert_eq!(boss.post("/config", imp), 200);
@@ -2939,7 +2837,6 @@ mod tests {
         assert!(err.to_string().contains("MIGRATE POLICY MODE"));
         assert_eq!(wtr.del(key), 403);
         assert_eq!(st.login_guard().config().source.max_retry, 3);
-
         let body = parse_json(&s.handle_admin_login_guard().body);
         let burst = body["settings"]
             .as_array()
@@ -2952,7 +2849,6 @@ mod tests {
             (Some("4"), Some("config"))
         );
     }
-
     #[test]
     fn review_login_guard_admin_routes_require_admin() {
         let (s, _, rt, _, bt) = open_store_roles();
@@ -2975,7 +2871,6 @@ mod tests {
             assert_eq!(boss.st(m, p, b), 200);
         }
     }
-
     #[test]
     fn failed_logins_ban_the_peer_with_429_and_admin_can_release_it() {
         use crate::auth::login_guard::{LoginGuard, LoginGuardConfig, SourceBanConfig};
@@ -3013,7 +2908,6 @@ mod tests {
         assert_eq!(body["scope"].as_str(), Some("source_ban"));
         assert_eq!(st.password_verification_count(), hashes);
         assert_eq!(login("svc", "pw", "10.0.0.2").status, 200);
-
         let text = rtext(&s.handle_metrics());
         for line in [
             "reddb_auth_login_guard_refused_total{scope=\"source_ban\"} 1",
@@ -3039,7 +2933,6 @@ mod tests {
         assert_eq!(login("svc", "pw", "10.0.0.1").status, 200);
         assert_eq!(release(br#"{"source":"nope"}"#), 400);
     }
-
     #[test]
     fn overlong_login_name_is_refused_without_hashing() {
         let (s, st) = server_with_open_store();
@@ -3050,7 +2943,6 @@ mod tests {
         );
         assert_eq!(st.password_verification_count(), 0);
     }
-
     #[test]
     fn login_source_buckets_are_isolated_per_peer() {
         use crate::auth::login_rate_limit::tests::ManualClock;
@@ -3072,7 +2964,6 @@ mod tests {
         );
         assert_eq!(st.password_verification_count(), 2);
     }
-
     #[test]
     fn credential_posts_require_a_json_content_type() {
         let (s, _) = server_with_open_store();
@@ -3089,7 +2980,6 @@ mod tests {
         );
         assert_ne!(s.route(req).status, 415);
     }
-
     #[test]
     fn http_request_counter_collapses_raw_paths_to_route_template() {
         let s = fresh_server();
@@ -3106,7 +2996,6 @@ mod tests {
             .iter()
             .all(|(l, _)| !l.route.contains("users") && !l.route.contains("orders")));
     }
-
     #[test]
     fn http_request_counter_records_unmatched_paths_in_reserved_bucket() {
         use crate::server::http_request_metrics::{HttpRequestLabels, UNMATCHED_ROUTE};
@@ -3120,7 +3009,6 @@ mod tests {
         };
         assert_eq!(s.http_request_metrics().count(labels), 2);
     }
-
     #[test]
     fn principal_inflight_refusal_has_structured_backoff_shape() {
         let err = PrincipalCapExceeded {
@@ -3144,7 +3032,6 @@ mod tests {
         );
         assert_eq!(e["principal"].as_str(), Some("replica:ev\"il"));
     }
-
     #[test]
     fn fresh_server_health_is_ready_when_query_endpoint_works() {
         let s = fresh_server();
@@ -3170,7 +3057,6 @@ mod tests {
             (200, 200)
         );
     }
-
     #[test]
     fn write_readiness_tracks_live_replica_role() {
         let s = fresh_server();
@@ -3189,7 +3075,6 @@ mod tests {
         }
         assert_eq!(s.route(request("/ready/query")).status, query_status);
     }
-
     #[test]
     fn discovered_lifecycle_health_routes_dispatch() {
         let s = fresh_server();
@@ -3197,7 +3082,6 @@ mod tests {
             assert_eq!(s.route(request(p)).status, 200);
         }
     }
-
     #[test]
     fn canonical_v1_alias_rewrites_to_legacy_dispatch_path() {
         assert_eq!(
@@ -3205,13 +3089,11 @@ mod tests {
             200
         );
     }
-
     #[test]
     fn dynamic_alias_rewrites_with_captured_params() {
         let got = RedDBServer::route_alias_target("GET", "/v1/ai/models/embedding-small");
         assert_eq!(got, Some("/ai/models/embedding-small".into()));
     }
-
     #[test]
     fn auth_routes_dispatch_from_catalog() {
         let s = fresh_server();
@@ -3225,14 +3107,12 @@ mod tests {
         let b = r#"{"username":"admin","password":"pw"}"#;
         assert_eq!(RouteClient(&s, "").post("/v1/auth/login", b), 501);
     }
-
     #[test]
     fn bootstrap_token_file_controls_first_admin() {
         const TEST_CASE: &str = "REDDB_TEST_BOOTSTRAP_TOKEN_FILE_CASE";
         const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
         const TOKEN_FILE: &str = "REDDB_BOOTSTRAP_TOKEN_FILE";
         const VALID_TOKEN: &str = "test-bootstrap-token";
-
         if let Ok(case) = std::env::var(TEST_CASE) {
             let (s, auth) = auth_server(true);
             let bootstrap = |tok: Option<&str>| {
@@ -3297,7 +3177,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn dynamic_auth_alias_rewrites_with_captured_params() {
         let a = RedDBServer::route_alias_target("DELETE", "/v1/auth/users/cloud-admin");
@@ -3305,7 +3184,6 @@ mod tests {
         assert_eq!(a, Some("/auth/users/cloud-admin".into()));
         assert_eq!(b, Some("/auth/tenants/acme/users/alice".into()));
     }
-
     #[test]
     fn query_routes_dispatch_from_catalog_aliases() {
         let r = fresh_server().route(request("/v1/query"));
@@ -3315,7 +3193,6 @@ mod tests {
             .iter()
             .any(|(n, v)| *n == "Allow" && v == "POST"));
     }
-
     #[test]
     fn streaming_served_commands_are_recognized_by_the_streaming_entry() {
         let s = fresh_server();
@@ -3342,7 +3219,6 @@ mod tests {
                 && !s.streaming_request_uses_execution_admission(&ask_sse)
         );
     }
-
     #[test]
     fn streaming_detection_recognizes_canonical_query_alias() {
         let mut req = request_with(
@@ -3354,7 +3230,6 @@ mod tests {
             .insert("accept".into(), "application/x-ndjson".into());
         assert!(fresh_server().is_streaming_request(&req));
     }
-
     #[test]
     fn an_admin_token_file_keeps_its_routes_closed() {
         const CASE: &str = "REDDB_TEST_ADMIN_TOKEN_CASE";
@@ -3452,19 +3327,16 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn metrics_route_dispatches_from_catalog() {
         let _env = lock_admin_env();
         assert_eq!(fresh_server().route(request("/metrics")).status, 200);
     }
-
     #[test]
     fn prometheus_namespace_alias_rewrites_to_grafana_compatible_path() {
         let got = RedDBServer::route_alias_target("GET", "/prometheus/api/v1/query");
         assert_eq!(got, Some("/api/v1/query".into()));
     }
-
     #[test]
     fn get_grpc_explains_grpc_contract() {
         let r = fresh_server().route(request("/grpc"));
@@ -3476,7 +3348,6 @@ mod tests {
             .unwrap_or_default()
             .contains("grpcurl"));
     }
-
     #[test]
     fn get_query_explains_post_contract() {
         let r = fresh_server().route(request("/query"));
@@ -3495,7 +3366,6 @@ mod tests {
             .unwrap_or_default()
             .contains("SELECT 1"));
     }
-
     #[test]
     fn root_endpoint_is_self_describing_for_first_run() {
         let r = fresh_server().route(request("/"));
@@ -3511,7 +3381,6 @@ mod tests {
             .unwrap_or_default()
             .contains("SELECT 1"));
     }
-
     #[test]
     fn deprecated_catalog_endpoint_returns_deprecation_headers() {
         let r = fresh_server().route(request("/catalog/indexes/status"));
@@ -3523,7 +3392,6 @@ mod tests {
                 .any(|(n, v)| *n == h && v.to_str().ok() == Some(CATALOG_DEPRECATION_DATE)));
         }
     }
-
     #[test]
     fn canonical_catalog_endpoint_is_not_deprecated() {
         let r = fresh_server().route(request("/catalog"));
@@ -3533,7 +3401,6 @@ mod tests {
             .iter()
             .all(|(n, _)| *n != "Deprecation" && *n != "Sunset"));
     }
-
     #[test]
     fn admin_users_requires_shared_secret_and_creates_regular_user() {
         let _env = lock_admin_env();
@@ -3555,7 +3422,6 @@ mod tests {
             Role::Admin
         );
     }
-
     #[test]
     fn v1_keyed_routes_split_kv_config_and_vault_domains() {
         let s = fresh_server();
@@ -3576,7 +3442,6 @@ mod tests {
                 && body.contains("\"collection\":\"sessions\"")
                 && body.contains("\"key\":\"token\"")
         );
-
         assert_eq!(
             c.raw("PUT", "/v1/config/app/feature", r#"{"value":"on"}"#)
                 .status,
@@ -3588,27 +3453,23 @@ mod tests {
             r#"{"value":"on","ttl_ms":1000}"#,
         );
         assert!(cfg_ttl.status == 400 && rtext(&cfg_ttl).contains("CONFIG does not support TTL"));
-
         assert_eq!(
             c.raw("POST", "/v1/vault/secrets/api_key/incr", r#"{"by":1}"#)
                 .status,
             405
         );
     }
-
     fn ui_metadata(s: &RedDBServer, name: &str) -> JsonValue {
         let r = s.route(request(&format!("/catalog/collections/{name}")));
         assert_eq!(r.status, 200);
         parse_json(&r.body)
     }
-
     fn ddl(s: &RedDBServer, sql: &str) {
         let body = crate::json!({"query": sql})
             .to_string_compact()
             .into_bytes();
         assert!((200..300).contains(&s.route(request_with("POST", "/query", body)).status));
     }
-
     fn collection_caps(payload: &JsonValue) -> Vec<&str> {
         payload["collection"]["capabilities"]
             .as_array()
@@ -3617,11 +3478,9 @@ mod tests {
             .filter_map(JsonValue::as_str)
             .collect()
     }
-
     fn collection_actions(payload: &JsonValue) -> &Map<String, JsonValue> {
         payload["collection"]["actions"].as_object().unwrap()
     }
-
     fn assert_metadata_envelope(payload: &JsonValue, name: &str, model: &str) {
         assert_eq!(payload["ok"].as_bool(), Some(true));
         let col = &payload["collection"];
@@ -3660,7 +3519,6 @@ mod tests {
         );
         assert_eq!(col["tenant_scope"]["kind"].as_str(), Some("unknown"));
     }
-
     #[test]
     fn every_writing_route_waits_for_the_commit_policy() {
         if crate::ran_with_test_env(&[
@@ -3730,7 +3588,6 @@ mod tests {
         let bulk_node = r#"{"items":[{"label":"person"}]}"#;
         let bulk_vec = r#"{"items":[{"dense":[0.0,1.0]}]}"#;
         let tree_body = r#"{"name":"new","root":{"label":"r"},"default_max_children":2}"#;
-
         let s = RedDBServer::new(rt.clone());
         let send = |m: &str, p: &str, b: &str| {
             let r = s.route(request_with(m, p, b.as_bytes().to_vec()));
@@ -3857,7 +3714,6 @@ mod tests {
             String::from_utf8_lossy(&dispatch_input_stream(&s, input)).contains("commit_uncertain")
         );
     }
-
     #[test]
     fn ui_metadata_table_contract() {
         let s = fresh_server();
@@ -3879,7 +3735,6 @@ mod tests {
             assert!(caps.contains(&req));
         }
     }
-
     #[test]
     fn ui_metadata_document_contract() {
         let s = fresh_server();
@@ -3888,7 +3743,6 @@ mod tests {
         assert_metadata_envelope(&p, "notes", "document");
         assert!(collection_caps(&p).contains(&"json_path"));
     }
-
     #[test]
     fn ui_metadata_queue_contract() {
         let s = fresh_server();
@@ -3903,7 +3757,6 @@ mod tests {
             .get("queue_mode")
             .is_some());
     }
-
     #[test]
     fn ui_metadata_vector_contract() {
         let s = fresh_server();
@@ -3921,7 +3774,6 @@ mod tests {
         let actions = collection_actions(&p);
         assert!(actions.contains_key("search") && actions.contains_key("upsert"));
     }
-
     #[test]
     fn ui_metadata_graph_contract() {
         let s = fresh_server();
@@ -3931,7 +3783,6 @@ mod tests {
         let actions = collection_actions(&p);
         assert!(actions.contains_key("traverse") && actions.contains_key("subgraph"));
     }
-
     #[test]
     fn ui_metadata_kv_contract() {
         let s = fresh_server();
@@ -3943,7 +3794,6 @@ mod tests {
             assert!(actions.contains_key(act));
         }
     }
-
     #[test]
     fn ui_metadata_timeseries_contract() {
         let s = fresh_server();
@@ -3953,7 +3803,6 @@ mod tests {
         let ms = &p["collection"]["model_specific"];
         assert!(ms.get("session_key").is_some() && ms.get("session_gap_ms").is_some());
     }
-
     #[test]
     fn ui_metadata_empty_collection_classifies_without_rows() {
         let s = fresh_server();
@@ -3975,7 +3824,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn ui_metadata_not_found_is_authorization_safe() {
         let r = fresh_server().route(request("/catalog/collections/does_not_exist"));
@@ -3986,7 +3834,6 @@ mod tests {
             (Some(false), Some("not_found_or_not_visible"))
         );
     }
-
     #[test]
     fn auth_user_delete_honors_user_lifecycle_deny_policy() {
         let (s, auth) = auth_server(true);
@@ -4006,7 +3853,6 @@ mod tests {
         );
         assert!(auth.get_user(None, "cloud-admin").is_some());
     }
-
     #[test]
     fn iam_policy_delete_honors_policy_deny() {
         let _env = lock_admin_env();
@@ -4026,7 +3872,6 @@ mod tests {
         );
         assert!(auth.get_policy("protect-cloud-admin").is_some());
     }
-
     fn server_with_a_limited_admin() -> (RedDBServer, Arc<AuthStore>, String) {
         let (s, auth) = auth_server(true);
         auth.create_user("rich", "pw", Role::Write).unwrap();
@@ -4044,7 +3889,6 @@ mod tests {
         auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         (s, auth, limited)
     }
-
     #[test]
     fn a_limited_admin_gives_no_rights_it_does_not_have() {
         let _env = lock_admin_env();
@@ -4114,7 +3958,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn a_ban_on_accounts_holds_for_the_keys_of_others() {
         let (s, auth, limited) = server_with_a_limited_admin();
@@ -4135,7 +3978,6 @@ mod tests {
         );
         assert!(auth.validate_token_full(&of_rich).is_some());
     }
-
     #[test]
     fn the_admin_token_changes_policies_and_is_named_in_the_audit_log() {
         let _env = lock_admin_env();
@@ -4183,7 +4025,6 @@ mod tests {
                 .any(|l| l.contains(act) && l.contains("system:admin_token")));
         }
     }
-
     fn tenant_ids(s: &RedDBServer, token: Option<&str>) -> Vec<Option<String>> {
         let r = RouteClient(s, token.unwrap_or("")).raw("GET", "/auth/tenants", "");
         assert_eq!(r.status, 200);
@@ -4194,7 +4035,6 @@ mod tests {
             .map(|t| t["id"].as_str().map(str::to_string))
             .collect()
     }
-
     #[test]
     fn auth_tenants_platform_admin_sees_every_tenant() {
         let (s, auth) = auth_server(true);
@@ -4210,7 +4050,6 @@ mod tests {
                 && ids.contains(&Some("widgets".into()))
         );
     }
-
     #[test]
     fn auth_tenants_tenant_admin_sees_only_own_tenant() {
         let (s, auth) = auth_server(true);
@@ -4221,7 +4060,6 @@ mod tests {
         let tok = issue_token(&auth, Some("acme"), "alice_admin", Role::Admin);
         assert_eq!(tenant_ids(&s, Some(&tok)), vec![Some("acme".into())]);
     }
-
     #[test]
     fn auth_tenants_non_admin_sees_only_self_scope() {
         let (s, auth) = auth_server(true);
@@ -4230,13 +4068,11 @@ mod tests {
         let tok = issue_token(&auth, Some("acme"), "carol", Role::Read);
         assert_eq!(tenant_ids(&s, Some(&tok)), vec![Some("acme".into())]);
     }
-
     #[test]
     fn auth_tenants_unauthenticated_requires_auth() {
         let (s, _) = auth_server(true);
         assert_eq!(s.route(request("/auth/tenants")).status, 401);
     }
-
     #[test]
     fn users_tenants_and_policies_need_a_login_where_it_is_optional() {
         let (s, auth) = auth_server(false);
@@ -4256,7 +4092,6 @@ mod tests {
         let r = RouteClient(&s, &tok).raw("GET", "/auth/users", "");
         assert!(r.status == 200 && rtext(&r).contains("alice"));
     }
-
     #[test]
     fn auth_tenants_auth_disabled_returns_full_set() {
         let (s, auth) = server_with_auth(AuthConfig {
@@ -4268,7 +4103,6 @@ mod tests {
             .unwrap();
         assert!(tenant_ids(&s, None).contains(&Some("acme".into())));
     }
-
     fn seed_scoped_policies(auth: &AuthStore) {
         for (id, tenant) in [
             ("p_platform", None),
@@ -4278,7 +4112,6 @@ mod tests {
             put_policy_json(auth, &policy_json(id, tenant, "Allow", r#""*""#, r#""*""#));
         }
     }
-
     fn policy_ids(s: &RedDBServer, tok: &str) -> Vec<String> {
         let r = RouteClient(s, tok).raw("GET", "/auth/policies", "");
         assert_eq!(r.status, 200);
@@ -4289,7 +4122,6 @@ mod tests {
             .filter_map(|p| p["id"].as_str().map(str::to_string))
             .collect()
     }
-
     #[test]
     fn auth_policies_platform_admin_sees_every_policy() {
         let (s, auth) = auth_server(true);
@@ -4300,7 +4132,6 @@ mod tests {
             assert!(ids.iter().any(|id| id == req));
         }
     }
-
     #[test]
     fn auth_policies_tenant_admin_sees_own_plus_platform() {
         let (s, auth) = auth_server(true);
@@ -4311,13 +4142,11 @@ mod tests {
         assert!(ids.iter().any(|id| id == "p_acme"));
         assert!(!ids.iter().any(|id| id == "p_widgets"));
     }
-
     fn auth_can_results(s: &RedDBServer, body: &str, tok: &str) -> Vec<JsonValue> {
         let r = RouteClient(s, tok).raw("POST", "/auth/can", body);
         assert_eq!(r.status, 200);
         parse_json(&r.body)["results"].as_array().unwrap().to_vec()
     }
-
     #[test]
     fn auth_can_batch_returns_results_per_check() {
         let (s, auth) = auth_server(true);
@@ -4331,7 +4160,6 @@ mod tests {
             assert!(r["reason"].as_str().is_some());
         }
     }
-
     #[test]
     fn auth_can_denies_when_no_matching_policy_in_policy_only_mode() {
         let (s, auth) = auth_server(true);
@@ -4346,7 +4174,6 @@ mod tests {
                 && (reason.contains("default deny") || reason.starts_with("deny"))
         );
     }
-
     #[test]
     fn auth_can_accepts_single_check_form() {
         let (s, auth) = auth_server(true);
@@ -4354,7 +4181,6 @@ mod tests {
         let body = r#"{"action":"read","resource":{"kind":"collection","name":"accounts"}}"#;
         assert_eq!(auth_can_results(&s, body, &tok).len(), 1);
     }
-
     #[test]
     fn auth_can_unauthenticated_requires_auth() {
         let (s, _) = auth_server(true);
@@ -4364,14 +4190,12 @@ mod tests {
             401
         );
     }
-
     #[test]
     fn auth_can_auth_disabled_returns_results() {
         let (s, _) = auth_server(false);
         let body = r#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#;
         assert_eq!(auth_can_results(&s, body, "").len(), 1);
     }
-
     #[test]
     fn ui_metadata_readiness_exact_arm_still_wins() {
         assert_eq!(
@@ -4381,7 +4205,6 @@ mod tests {
             200
         );
     }
-
     fn ndjson_request_with_bearer(query: &str, token: Option<&str>) -> HttpRequest {
         let body = format!(r#"{{"query":"{query}"}}"#).into_bytes();
         let mut req = request_with_bearer("POST", "/query", body, token.unwrap_or(""));
@@ -4389,24 +4212,20 @@ mod tests {
             .insert("accept".into(), "application/x-ndjson".into());
         req
     }
-
     fn dispatch_streaming(s: &RedDBServer, req: &HttpRequest) -> Vec<u8> {
         let mut buf = Vec::new();
         assert!(s.try_route_streaming(req, &mut buf).unwrap());
         buf
     }
-
     fn ndjson_query(s: &RedDBServer, query: &str) -> Vec<u8> {
         dispatch_streaming(s, &ndjson_request_with_bearer(query, None))
     }
-
     fn ndjson_query_body(s: &RedDBServer, body: Vec<u8>) -> Vec<u8> {
         let mut req = request_with("POST", "/query", body);
         req.headers
             .insert("accept".into(), "application/x-ndjson".into());
         dispatch_streaming(s, &req)
     }
-
     fn split_response(raw: &[u8]) -> (String, Vec<u8>) {
         let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         (
@@ -4414,7 +4233,6 @@ mod tests {
             raw[pos + 4..].to_vec(),
         )
     }
-
     fn decode_chunked_body(body: &[u8]) -> Vec<u8> {
         let (mut out, mut i) = (Vec::new(), 0);
         while i < body.len() {
@@ -4431,7 +4249,6 @@ mod tests {
         }
         out
     }
-
     fn decode_ndjson(raw: &[u8]) -> Vec<String> {
         let (_, body) = split_response(raw);
         String::from_utf8(decode_chunked_body(&body))
@@ -4440,7 +4257,6 @@ mod tests {
             .map(str::to_string)
             .collect()
     }
-
     fn find_json_key<'a>(v: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
         match v {
             JsonValue::Object(map) => map
@@ -4450,7 +4266,6 @@ mod tests {
             _ => None,
         }
     }
-
     fn json_u64(line: &str, key: &str) -> u64 {
         let v = parse_json(line.as_bytes());
         let f = find_json_key(&v, key).unwrap();
@@ -4458,7 +4273,6 @@ mod tests {
             .or_else(|| f.as_str().and_then(|s| s.parse().ok()))
             .unwrap()
     }
-
     fn extract_lease_handle(raw: &[u8]) -> Option<String> {
         decode_ndjson(raw).iter().rev().find_map(|l| {
             find_json_key(&parse_json(l.as_bytes()), "lease_handle")?
@@ -4466,13 +4280,11 @@ mod tests {
                 .map(str::to_string)
         })
     }
-
     fn read_audit_log(s: &RedDBServer) -> String {
         let logger = s.runtime.audit_log();
         assert!(logger.wait_idle(Duration::from_secs(2)));
         std::fs::read_to_string(logger.path()).unwrap_or_default()
     }
-
     fn audit_matches<'a>(log: &'a str, action: &str, handle: &str) -> Vec<&'a str> {
         let (act, lh) = (
             format!("\"action\":\"{action}\""),
@@ -4482,23 +4294,19 @@ mod tests {
             .filter(|l| l.contains(&act) && l.contains(&lh))
             .collect()
     }
-
     fn input_stream_request(body: &str) -> HttpRequest {
         let mut req = request_with("POST", "/streams/input", body.as_bytes().to_vec());
         req.headers
             .insert("content-type".into(), "application/x-ndjson".into());
         req
     }
-
     fn dispatch_input_stream(s: &RedDBServer, body: &str) -> Vec<u8> {
         dispatch_streaming(s, &input_stream_request(body))
     }
-
     fn resume_query_body(query: &str, lsn: u64, rid: u64, hash: &str) -> Vec<u8> {
         format!(r#"{{"query":"{query}","resume":{{"snapshot_lsn":{lsn},"resume_after_rid":{rid},"prefix_hash":"{hash}"}}}}"#)
             .into_bytes()
     }
-
     #[test]
     fn wants_ndjson_response_matches_canonical_and_alternates() {
         let mut h = BTreeMap::new();
@@ -4517,7 +4325,6 @@ mod tests {
             assert!(wants_ndjson_response(&h));
         }
     }
-
     #[test]
     fn ndjson_round_trip_emits_row_lines_and_end_envelope() {
         let raw = ndjson_query(&fresh_server(), "SELECT 1 as n");
@@ -4532,7 +4339,6 @@ mod tests {
         assert!(ack.starts_with("{\"open_ack\":") && ack.contains("\"resumable\":"));
         assert!(!lines.is_empty() && lines.iter().all(|l| l.starts_with("{\"row\":")));
     }
-
     #[test]
     fn ndjson_path_does_not_regress_non_streaming_query() {
         let s = fresh_server();
@@ -4542,7 +4348,6 @@ mod tests {
         let b = rtext(&r);
         assert!(r.status == 200 && b.contains("\"ok\":true") && b.contains("\"descriptor\":"));
     }
-
     #[test]
     fn streams_run_outside_the_transaction_of_another_connection() {
         let s = fresh_server();
@@ -4560,14 +4365,12 @@ mod tests {
         run("ROLLBACK");
         assert_eq!(run("SELECT id FROM streamed").result.records.len(), 1);
     }
-
     #[test]
     fn ndjson_begin_is_an_error() {
         assert!(String::from_utf8(ndjson_query(&fresh_server(), "BEGIN"))
             .unwrap()
             .contains("open transaction"));
     }
-
     #[test]
     fn http_begin_is_refused_and_keeps_the_rows_of_others() {
         let s = fresh_server();
@@ -4581,7 +4384,6 @@ mod tests {
         q("ROLLBACK");
         assert_eq!(s.runtime.rows("SELECT id FROM orders").len(), 1);
     }
-
     #[test]
     fn ndjson_global_capacity_exhausted_returns_429_with_structured_body() {
         let s = fresh_server();
@@ -4600,7 +4402,6 @@ mod tests {
             assert!(text.contains(needle));
         }
     }
-
     #[test]
     fn only_the_token_names_the_caller() {
         let named = |pairs: &[(&str, &str)]| {
@@ -4615,7 +4416,6 @@ mod tests {
         assert_ne!(named(&[("authorization", "Bearer other")]), named(&[tok]));
         assert_eq!(named(&[("x-reddb-replica-id", "1")]), "anon");
     }
-
     #[test]
     fn ndjson_per_principal_capacity_isolated_across_principals() {
         let s = fresh_server();
@@ -4643,7 +4443,6 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&b_raw).starts_with("HTTP/1.1 200"));
     }
-
     #[test]
     fn ndjson_capacity_slot_released_on_stream_end() {
         let s = fresh_server();
@@ -4659,7 +4458,6 @@ mod tests {
         let (global, per) = s.stream_capacity().snapshot();
         assert!(global == 0 && per.is_empty());
     }
-
     fn seed_id_name(s: &RedDBServer, table: &str, values: Option<&str>) {
         ddl(
             s,
@@ -4669,7 +4467,6 @@ mod tests {
             ddl(s, &format!("INSERT INTO {table} (id, name) VALUES {vals}"));
         }
     }
-
     fn row_lines(lines: &[String]) -> Vec<&str> {
         lines
             .iter()
@@ -4677,13 +4474,11 @@ mod tests {
             .map(String::as_str)
             .collect()
     }
-
     fn has_ndjson_err(lines: &[String], needle: &str) -> bool {
         lines
             .iter()
             .any(|l| l.starts_with("{\"error\":") && l.contains(needle))
     }
-
     #[test]
     fn ndjson_input_round_trip_commits_rows_and_returns_end_envelope() {
         let s = fresh_server();
@@ -4712,7 +4507,6 @@ mod tests {
         let t = rtext(&r);
         assert!(r.status == 200 && t.contains("alice") && t.contains("bob") && t.contains("carol"));
     }
-
     #[test]
     fn ndjson_input_malformed_row_terminates_with_error_envelope() {
         let s = fresh_server();
@@ -4732,7 +4526,6 @@ mod tests {
         let t = rtext(&RouteClient(&s, "").raw("POST", "/query", q));
         assert!(t.contains("alice") && !t.contains("carol"));
     }
-
     #[test]
     fn ndjson_input_rejects_unsafe_identifier_before_streaming_headers() {
         let body = "{\"open\":{\"target\":\"rows; DROP TABLE x\",\"columns\":[\"id\"]}}\n";
@@ -4740,14 +4533,12 @@ mod tests {
         let text = String::from_utf8_lossy(&raw);
         assert!(text.starts_with("HTTP/1.1 400") && text.contains("safe identifier"));
     }
-
     #[test]
     fn ndjson_invalid_query_surfaces_structured_error_line() {
         let raw = ndjson_query(&fresh_server(), "SELECT NOT_A_REAL_COLUMN FROM nowhere");
         let lines = decode_ndjson(&raw);
         assert!(has_ndjson_err(&lines, "") && lines.last().unwrap().starts_with("{\"end\":"));
     }
-
     #[test]
     fn ndjson_open_ack_marks_resumable_for_plain_select() {
         let s = fresh_server();
@@ -4755,7 +4546,6 @@ mod tests {
         let lines = decode_ndjson(&ndjson_query(&s, "SELECT id, name FROM rows766"));
         assert!(lines[0].starts_with("{\"open_ack\":") && lines[0].contains("\"resumable\":true"));
     }
-
     #[test]
     fn ndjson_rows_keep_their_order_with_any_space_in_order_by() {
         let s = fresh_server();
@@ -4776,7 +4566,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn ndjson_open_ack_marks_non_resumable_for_aggregation() {
         let s = fresh_server();
@@ -4784,7 +4573,6 @@ mod tests {
         let lines = decode_ndjson(&ndjson_query(&s, "SELECT COUNT(*) FROM rows766_agg"));
         assert!(lines[0].contains("\"resumable\":false"));
     }
-
     #[test]
     fn ndjson_resume_continues_from_resume_after_rid_when_hash_matches() {
         let s = fresh_server();
@@ -4815,7 +4603,6 @@ mod tests {
             .contains(&format!("\"row_count\":{suffix}")));
         assert!(!has_ndjson_err(&resumed, ""));
     }
-
     #[test]
     fn ndjson_end_envelope_carries_opaque_lease_handle_not_internal_id() {
         let raw = ndjson_query(&fresh_server(), "SELECT 1 as n");
@@ -4829,7 +4616,6 @@ mod tests {
         let handle = extract_lease_handle(&raw).unwrap();
         assert!(handle.len() == 32 && handle.chars().all(|c| c.is_ascii_hexdigit()));
     }
-
     #[test]
     fn ndjson_stream_emits_open_and_close_audit_events() {
         let s = fresh_server();
@@ -4841,7 +4627,6 @@ mod tests {
         assert!(opened[0].contains("\"snapshot_lsn\":") && opened[0].contains("\"query_hash\":"));
         assert!(closed[0].contains("\"reason\":\"ok\""));
     }
-
     #[test]
     fn ndjson_resume_refuses_on_prefix_hash_mismatch() {
         let s = fresh_server();
@@ -4860,7 +4645,6 @@ mod tests {
         assert_eq!(row_lines(&resumed).len(), 0);
         assert!(resumed.last().unwrap().contains("\"row_count\":0"));
     }
-
     #[test]
     fn ndjson_capacity_refusal_emits_capacity_refused_audit_event() {
         let s = fresh_server();
@@ -4875,7 +4659,6 @@ mod tests {
             .any(|l| l.contains("\"action\":\"stream.closed\"")
                 && l.contains("\"reason\":\"capacity_refused\"")));
     }
-
     #[test]
     fn ndjson_resume_refuses_on_expired_snapshot() {
         let s = fresh_server();
@@ -4885,7 +4668,6 @@ mod tests {
         let lines = decode_ndjson(&ndjson_query_body(&s, body));
         assert!(has_ndjson_err(&lines, "snapshot_expired") && row_lines(&lines).is_empty());
     }
-
     #[test]
     fn ndjson_token_expired_during_lease_audit_emitted_when_jwt_exp_is_short() {
         let s = fresh_server();
@@ -4899,7 +4681,6 @@ mod tests {
         assert!(!audit_matches(&log, "stream.opened", &handle).is_empty());
         assert!(!audit_matches(&log, "stream.closed", &handle).is_empty());
     }
-
     #[test]
     fn ndjson_opaque_token_does_not_emit_token_expired_event() {
         let s = fresh_server();
@@ -4910,7 +4691,6 @@ mod tests {
         let log = read_audit_log(&s);
         assert!(audit_matches(&log, "stream.token_expired_during_lease", &handle).is_empty());
     }
-
     #[test]
     fn ndjson_resume_refuses_on_non_resumable_query() {
         let s = fresh_server();
@@ -4919,7 +4699,6 @@ mod tests {
         let lines = decode_ndjson(&ndjson_query_body(&s, body));
         assert!(has_ndjson_err(&lines, "not_resumable"));
     }
-
     #[test]
     fn ndjson_lease_outlives_short_jwt_exp_acceptance_criterion_one() {
         let s = fresh_server();
@@ -4931,7 +4710,6 @@ mod tests {
         let log = read_audit_log(&s);
         assert!(audit_matches(&log, "stream.closed", &handle)[0].contains("\"reason\":\"ok\""));
     }
-
     #[test]
     fn ndjson_input_stream_emits_open_and_close_audit_events() {
         let s = fresh_server();
@@ -4948,12 +4726,10 @@ mod tests {
                     && l.contains("\"reason\":\"ok\""))
         );
     }
-
     struct SecurityEnvGuard {
         name: &'static str,
         previous: Option<String>,
     }
-
     impl SecurityEnvGuard {
         fn unset(name: &'static str) -> Self {
             let previous = std::env::var(name).ok();
@@ -4961,7 +4737,6 @@ mod tests {
             Self { name, previous }
         }
     }
-
     impl Drop for SecurityEnvGuard {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -4970,13 +4745,11 @@ mod tests {
             }
         }
     }
-
     struct AdminEnvLock {
         _guard: std::sync::MutexGuard<'static, ()>,
         _token: SecurityEnvGuard,
         _token_file: SecurityEnvGuard,
     }
-
     fn lock_admin_env() -> AdminEnvLock {
         AdminEnvLock {
             _guard: crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -4986,7 +4759,6 @@ mod tests {
             _token_file: SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE"),
         }
     }
-
     fn server_with_users() -> (RedDBServer, Arc<AuthStore>, String, String) {
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -5003,7 +4775,6 @@ mod tests {
             wk,
         )
     }
-
     #[test]
     fn admin_routes_require_an_admin_bearer_when_no_admin_token_is_configured() {
         let _env = lock_admin_env();
@@ -5021,7 +4792,6 @@ mod tests {
             401
         );
     }
-
     #[test]
     fn b119_tenant_admin_cannot_run_instance_admin_routes_over_http() {
         let _env = lock_admin_env();
@@ -5060,7 +4830,6 @@ mod tests {
         let pp = pa.get("/admin/policies");
         assert!(pp.0 == 200 && pp.1.contains("b119-other-tenant"));
     }
-
     #[test]
     fn b119_operator_secret_and_auth_disabled_controls_over_http() {
         let _env = lock_admin_env();
@@ -5080,7 +4849,6 @@ mod tests {
         assert_eq!(op.post_st("/admin/readonly", "{}"), 200);
         assert_eq!(op.get_st("/admin/policies"), 200);
     }
-
     #[test]
     fn the_metrics_address_serves_only_metrics_and_health() {
         let _env = lock_admin_env();
@@ -5116,7 +4884,6 @@ mod tests {
             .any(|p| p != "/metrics" && !p.starts_with("/health") && !p.starts_with("/ready"));
         assert!(!open);
     }
-
     #[test]
     fn the_admin_token_opens_metrics_status_and_audit_beside_policies() {
         let _env = lock_admin_env();
@@ -5153,7 +4920,6 @@ mod tests {
         }
         assert_eq!(op.post("/query", r#"{"query":"SELECT 1"}"#).0, 401);
     }
-
     #[test]
     fn b119_tenant_admin_cannot_migrate_global_policy_mode_over_http() {
         let _env = lock_admin_env();
@@ -5178,7 +4944,6 @@ mod tests {
         assert_eq!(pa.post("/admin/policies/migrate-mode", body).0, 200);
         assert_eq!(store.enforcement_mode(), PolicyEnforcementMode::PolicyOnly);
     }
-
     #[test]
     fn b119_tenant_admin_cannot_write_global_policy_over_http() {
         let _env = lock_admin_env();
@@ -5195,7 +4960,6 @@ mod tests {
                 && store.get_policy("b119-global").is_some()
         );
     }
-
     #[test]
     fn write_role_user_cannot_mint_an_api_key_for_another_principal() {
         let (s, store, _, wk) = server_with_users();
@@ -5215,7 +4979,6 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(root_keys, 1);
     }
-
     #[test]
     fn b258_a_reader_can_query_over_http_and_changes_nothing() {
         for policies in [false, true] {
@@ -5286,7 +5049,6 @@ mod tests {
                 .contains("\"n\":0"));
         }
     }
-
     #[test]
     fn b285_every_user_changes_their_own_password_over_http() {
         let (s, store, ak, wk) = server_with_users();
@@ -5302,7 +5064,6 @@ mod tests {
         };
         let login = |t: Option<&str>, u: &str, pw: &str| store.authenticate_in_tenant(t, u, pw);
         let own = |u: &str, old: &str| crate::json!({ "username": u, "old_password": old, "new_password": "new" });
-
         let eve = login(None, "eve", "old").unwrap().token;
         assert_eq!(
             (
@@ -5313,7 +5074,6 @@ mod tests {
             (400, 403, 200)
         );
         assert!(login(None, "eve", "new").is_ok() && login(None, "eve", "old").is_err());
-
         let ann = login(Some("acme"), "ann", "old").unwrap().token;
         let mut elsewhere = own("ann", "platform");
         if let JsonValue::Object(fields) = &mut elsewhere {
@@ -5335,7 +5095,6 @@ mod tests {
         );
         assert!(login(None, "ann", "new").is_ok());
     }
-
     #[test]
     fn a_new_user_gets_no_result_cached_for_a_deleted_one_with_its_name() {
         let (s, store, ak, wk) = server_with_users();
@@ -5365,7 +5124,6 @@ mod tests {
         let new_key = api_key(&store, None, "bob", Role::Write);
         assert!(!read(&new_key).contains("CANARY"));
     }
-
     #[test]
     fn unauthenticated_callers_cannot_create_or_delete_principals() {
         let (s, store, _, _) = server_with_users();
@@ -5385,7 +5143,6 @@ mod tests {
                 && store.list_users().iter().any(|u| u.username == "root")
         );
     }
-
     #[test]
     fn b118a_http_x_reddb_read_only_header_enforces_403_and_isolates_rw_sibling() {
         let rt = RedDBRuntime::mem();

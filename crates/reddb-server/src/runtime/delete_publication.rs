@@ -210,7 +210,6 @@ impl DeletePublication {
             _admission: admission,
         }
     }
-
     pub(super) fn apply(&mut self) -> RedDBResult<Vec<UnifiedEntity>> {
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
@@ -231,7 +230,6 @@ impl DeletePublication {
                 .mutation_hook
                 .lock()
                 .is_none();
-
         if can_fast_stamp {
             let ids: Vec<EntityId> = self.preimages.iter().map(|e| e.id).collect();
             let stamped = self
@@ -277,7 +275,6 @@ impl DeletePublication {
             }
             return Ok(postimages);
         }
-
         for original in &self.preimages {
             let mut entity = self
                 .manager
@@ -318,7 +315,6 @@ impl DeletePublication {
         }
         Ok(postimages)
     }
-
     pub(super) fn finish_transaction(mut self, connection_id: u64) {
         for original in &self.preimages {
             let previous = self
@@ -341,7 +337,6 @@ impl DeletePublication {
         }
         self.finished = true;
     }
-
     pub(super) fn finish_autocommit(self) -> RedDBResult<()> {
         DEFERRED_DELETES.with(|slot| {
             if let Some(pending) = slot.borrow_mut().as_mut() {
@@ -352,7 +347,6 @@ impl DeletePublication {
             }
         })
     }
-
     fn prepare(&mut self) -> RedDBResult<()> {
         let snapshots = self.runtime.snapshot_manager();
         for original in &self.preimages[..self.published] {
@@ -393,7 +387,6 @@ impl DeletePublication {
         }
         Ok(())
     }
-
     fn commit(mut self) -> RedDBResult<()> {
         let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
@@ -425,7 +418,6 @@ impl DeletePublication {
         }
         failure.map_or(Ok(()), Err)
     }
-
     pub(super) fn abort(&mut self) -> RedDBResult<()> {
         let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
@@ -493,7 +485,6 @@ impl DeletePublicationScope {
         });
         Self { active: true }
     }
-
     pub(super) fn has_pending(&self) -> bool {
         DEFERRED_DELETES.with(|slot| {
             slot.borrow()
@@ -501,7 +492,6 @@ impl DeletePublicationScope {
                 .is_some_and(|pending| !pending.is_empty())
         })
     }
-
     pub(super) fn publish(
         self,
         runtime: &RedDBRuntime,
@@ -542,7 +532,6 @@ impl DeletePublicationScope {
             self.commit()
         })()
     }
-
     fn commit(mut self) -> RedDBResult<()> {
         let pending =
             DEFERRED_DELETES.with(|slot| slot.borrow_mut().take().expect("delete WAL scope"));

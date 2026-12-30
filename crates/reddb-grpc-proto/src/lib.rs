@@ -44,7 +44,6 @@ pub use reddb_wire::{
 #[cfg(test)]
 mod topology_tests {
     use super::*;
-
     fn fixture() -> Topology {
         Topology {
             epoch: 7,
@@ -62,7 +61,6 @@ mod topology_tests {
             }],
         }
     }
-
     #[test]
     fn topology_round_trip_through_grpc_message() {
         let t = fixture();
@@ -74,7 +72,6 @@ mod topology_tests {
         let decoded = decode_topology(&reply.topology_bytes).expect("").expect("");
         assert_eq!(decoded, t);
     }
-
     #[test]
     fn topology_unknown_version_drops_cleanly() {
         let t = fixture();

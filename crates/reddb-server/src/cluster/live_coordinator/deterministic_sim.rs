@@ -79,7 +79,6 @@ impl SimConfig {
             deadline: Duration::from_secs(5),
         }
     }
-
     pub(crate) fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
         self
@@ -135,12 +134,10 @@ impl ScriptedSchedule {
             occurrences: Mutex::new(HashMap::new()),
         }
     }
-
     pub(crate) fn on_step(mut self, step: Step, decision: Decision) -> Self {
         self.rules.insert(step, decision);
         self
     }
-
     pub(crate) fn next_occurrence(&self, actor: u8, point: Point) -> u16 {
         let mut map = self.occurrences.lock();
         let entry = map.entry((actor, point)).or_insert(0);
@@ -148,7 +145,6 @@ impl ScriptedSchedule {
         *entry = entry.saturating_add(1);
         current
     }
-
     pub(crate) fn trace(&self, outcome: impl Into<String>) -> SimTrace {
         let decisions = self.recorded.lock().clone();
         let actual_steps = decisions.iter().map(|(s, _)| *s).collect();
@@ -193,7 +189,6 @@ impl ReplaySchedule {
             }),
         }
     }
-
     pub(crate) fn verify_complete(&self) -> Result<(), String> {
         let guard = self.state.lock();
         if let Some(err) = &guard.divergence {
@@ -261,7 +256,6 @@ impl CoordinatorSimHook {
             recorded: Mutex::new(Vec::new()),
         })
     }
-
     pub(crate) fn arrive_inline(&self, point: Point) -> Decision {
         let occurrence = {
             let mut map = self.occurrences.lock();
@@ -275,7 +269,6 @@ impl CoordinatorSimHook {
         self.recorded.lock().push((step, decision));
         decision
     }
-
     pub(crate) fn recorded_decisions(&self) -> Vec<(Step, Decision)> {
         self.recorded.lock().clone()
     }
@@ -299,7 +292,6 @@ impl ActorHandle {
     pub(crate) fn actor_id(&self) -> u8 {
         self.actor
     }
-
     pub(crate) fn arrive(&self, point: Point) -> Result<Decision, String> {
         if self.aborted.load(Ordering::Acquire) {
             return Ok(Decision::StopBeforeNextStage);
@@ -358,7 +350,6 @@ impl ChannelSimController {
             rng_state: seed,
         }
     }
-
     pub(crate) fn actor(&self, actor: u8) -> ActorHandle {
         ActorHandle {
             actor,
@@ -368,7 +359,6 @@ impl ChannelSimController {
             occurrences: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-
     pub(crate) fn wait_for_parked(&mut self, expected: Step) -> Result<(), String> {
         let start = Instant::now();
         loop {
@@ -419,7 +409,6 @@ impl ChannelSimController {
             }
         }
     }
-
     pub(crate) fn expect_and_decide(
         &mut self,
         expected: Step,
@@ -477,7 +466,6 @@ impl ChannelSimController {
             }
         }
     }
-
     pub(crate) fn step_seeded(
         &mut self,
         min_parked: usize,
@@ -524,7 +512,6 @@ impl ChannelSimController {
         let _ = reply.send(decision);
         Ok(step)
     }
-
     pub(crate) fn replay_recorded(&mut self, recorded: &[(Step, Decision)]) -> Result<(), String> {
         let mut queue: VecDeque<(Step, Decision)> = recorded.iter().copied().collect();
         while let Some((step, decision)) = queue.pop_front() {
@@ -542,7 +529,6 @@ impl ChannelSimController {
         }
         Ok(())
     }
-
     pub(crate) fn release_all(&mut self) {
         self.aborted.store(true, Ordering::Release);
         for (_, (_, reply)) in std::mem::take(&mut self.parked) {
@@ -552,7 +538,6 @@ impl ChannelSimController {
             let _ = arrival.reply.send(Decision::StopBeforeNextStage);
         }
     }
-
     pub(crate) fn trace(&self, outcome: impl Into<String>) -> SimTrace {
         SimTrace {
             config: self.config.clone(),
@@ -561,7 +546,6 @@ impl ChannelSimController {
             outcome: outcome.into(),
         }
     }
-
     fn next_u64(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x << 13;
@@ -581,7 +565,6 @@ impl Drop for ChannelSimController {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn scripted_replay_and_divergence_rejection_cover_all_points() {
         let all_points = [
@@ -609,7 +592,6 @@ mod tests {
                 Step::new(0, Point::SyncedBeforePublish, 0),
                 Decision::StopBeforeNextStage,
             );
-
         for point in all_points {
             let occ = schedule.next_occurrence(0, point);
             let step = Step::new(0, point, occ);
@@ -636,7 +618,6 @@ mod tests {
             .expect_err("divergent replay must fail");
         assert!(err.contains("diverged"));
     }
-
     #[test]
     fn channel_controller_enforces_scripted_order_and_dumps_trace_on_deadline() {
         let cfg =
@@ -645,7 +626,6 @@ mod tests {
         let a0 = ctrl.actor(0);
         let a1 = ctrl.actor(1);
         let order = Arc::new(Mutex::new(Vec::new()));
-
         let o0 = Arc::clone(&order);
         let t0 = std::thread::spawn(move || {
             assert_eq!(a0.arrive(Point::BeforeCutover).unwrap(), Decision::Continue);
@@ -656,7 +636,6 @@ mod tests {
             );
             o0.lock().push("a0-done");
         });
-
         let o1 = Arc::clone(&order);
         let t1 = std::thread::spawn(move || {
             assert_eq!(a1.arrive(Point::ProofReady).unwrap(), Decision::Continue);
@@ -678,7 +657,6 @@ mod tests {
             .expect("");
         t0.join().unwrap();
         t1.join().unwrap();
-
         let observed = order.lock().clone();
         assert_eq!(observed, vec!["a1-advanced", "a0-after-cutover", "a0-done"]);
         let mut hang_ctrl = ChannelSimController::new(

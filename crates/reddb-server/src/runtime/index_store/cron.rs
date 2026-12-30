@@ -42,7 +42,6 @@ impl Partition {
         }
         ids
     }
-
     fn candidates(&self, masks: [u64; 5], day_and_weekday: bool) -> RoaringTreemap {
         if masks[0] == 0 {
             return RoaringTreemap::new();
@@ -103,7 +102,6 @@ impl CronIndex {
             _ => 256,
         }
     }
-
     pub(in crate::runtime) fn memory_bytes(&self) -> u64 {
         let postings: usize = self
             .partitions
@@ -115,11 +113,9 @@ impl CronIndex {
             + postings as u64 * 256
             + (self.memberships + self.other.len()) * 16
     }
-
     pub(in crate::runtime) fn len(&self) -> u64 {
         self.partitions.values().map(|p| p.rows.len()).sum::<u64>() + self.other.len()
     }
-
     pub(in crate::runtime) fn update(&mut self, id: EntityId, value: &Value, insert: bool) {
         let id = id.raw();
         let Value::Cron(schedule) = value else {
@@ -173,7 +169,6 @@ impl CronIndex {
             self.partitions.remove(&key);
         }
     }
-
     pub(in crate::runtime) fn candidates(&self, start: i64, end: i64) -> Option<Vec<EntityId>> {
         let mut ids = self.other.clone();
         for ((zone, day_and_weekday), partition) in &self.partitions {

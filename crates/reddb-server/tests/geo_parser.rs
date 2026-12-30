@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_radius_roundtrips(s in geo_grammar::radius_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "spatial radius did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_bbox_roundtrips(s in geo_grammar::bbox_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -39,7 +37,6 @@ proptest! {
             "spatial bbox did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_nearest_roundtrips(s in geo_grammar::nearest_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -48,7 +45,6 @@ proptest! {
             "spatial nearest did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_rtree_index_reports_removal(s in geo_grammar::rtree_index_stmt()) {
         let err = parser::parse(&s).expect_err("rtree index must be rejected");
@@ -58,7 +54,6 @@ proptest! {
             "unexpected rtree removal message for {s}: {msg}"
         );
     }
-
     #[test]
     fn proptest_distance_fn_roundtrips(s in geo_grammar::distance_fn_stmt()) {
         harness::roundtrip_property::<GeoParser>(&s);
@@ -67,7 +62,6 @@ proptest! {
             "distance fn did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_geo_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -80,7 +74,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<GeoParser>(&s);
     }
-
     #[test]
     fn proptest_geo_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {

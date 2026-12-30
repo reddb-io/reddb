@@ -79,7 +79,6 @@ impl CommitWaiter {
     pub fn new() -> Self {
         Self::default()
     }
-
     #[cfg(test)]
     pub(crate) fn next_park(&self) -> std::sync::mpsc::Receiver<()> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -90,7 +89,6 @@ impl CommitWaiter {
     pub fn active_waiters(&self) -> usize {
         self.active_waiters.load(Ordering::Acquire)
     }
-
     pub(crate) fn sync_coalesce_target(&self, staged_writers: usize) -> usize {
         let active = self.active_waiters.load(Ordering::Acquire);
         let observed = active.saturating_add(staged_writers.max(1));
@@ -122,7 +120,6 @@ impl CommitWaiter {
         }
         1
     }
-
     pub(crate) fn note_primary_wave_outcome(&self, coalesced_count: usize) {
         if coalesced_count >= 2 {
             self.solitary_flushes.store(0, Ordering::Relaxed);
@@ -135,7 +132,6 @@ impl CommitWaiter {
             self.burst_until_ns.store(0, Ordering::Relaxed);
         }
     }
-
     pub fn record_replica_ack(&self, replica_id: &str, lsn: u64) {
         let active_before_wake = self.active_waiters.load(Ordering::Acquire);
         let mut state = self.state.lock().expect("commit waiter mutex");
@@ -158,20 +154,17 @@ impl CommitWaiter {
             self.cond.notify_all();
         }
     }
-
     pub fn drop_replica(&self, replica_id: &str) {
         let mut state = self.state.lock().expect("commit waiter mutex");
         if state.durable_lsn.remove(replica_id).is_some() {
             self.cond.notify_all();
         }
     }
-
     pub fn cancel_all(&self) {
         let mut state = self.state.lock().expect("commit waiter mutex");
         state.cancelled = true;
         self.cond.notify_all();
     }
-
     pub fn snapshot(&self) -> Vec<(String, u64)> {
         let state = self.state.lock().expect("commit waiter mutex");
         let mut v: Vec<(String, u64)> = state
@@ -182,12 +175,10 @@ impl CommitWaiter {
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
-
     pub fn commit_watermark(&self, required: u32) -> u64 {
         let state = self.state.lock().expect("commit waiter mutex");
         commit_watermark(&state.durable_lsn, required)
     }
-
     pub fn await_acks(&self, target_lsn: u64, required: u32, timeout: Duration) -> AwaitOutcome {
         if required == 0 {
             self.metrics
@@ -229,7 +220,6 @@ impl CommitWaiter {
             state = next_state;
         }
     }
-
     pub fn wait_for_change_until<F>(&self, timeout: Option<Duration>, mut is_satisfied: F) -> bool
     where
         F: FnMut() -> bool,
@@ -259,7 +249,6 @@ impl CommitWaiter {
             state = next_state;
         }
     }
-
     pub fn wait_for_commit_watermark(
         &self,
         target_lsn: u64,
@@ -294,7 +283,6 @@ impl CommitWaiter {
             state = next_state;
         }
     }
-
     fn record_outcome_metrics(&self, reached: bool, started: Instant) {
         let elapsed = (started.elapsed().as_micros() as u64).max(1);
         self.metrics
@@ -306,7 +294,6 @@ impl CommitWaiter {
             self.metrics.timed_out_total.fetch_add(1, Ordering::Relaxed);
         }
     }
-
     pub fn metrics_snapshot(&self) -> (u64, u64, u64, u64) {
         (
             self.metrics.reached_total.load(Ordering::Relaxed),
@@ -335,14 +322,12 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
-
     #[test]
     fn required_zero_is_immediate_no_op() {
         let w = CommitWaiter::new();
         let r = w.await_acks(100, 0, Duration::from_secs(60));
         assert_eq!(r, AwaitOutcome::NotRequired);
     }
-
     #[test]
     fn reaches_threshold_with_existing_acks() {
         let w = CommitWaiter::new();
@@ -351,7 +336,6 @@ mod tests {
         let r = w.await_acks(150, 2, Duration::from_millis(10));
         assert_eq!(r, AwaitOutcome::Reached(2));
     }
-
     #[test]
     fn ack_thresholds_agree_with_watermark_and_report_all_durable_replicas() {
         let w = CommitWaiter::new();
@@ -376,23 +360,19 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn commit_watermark_is_nth_highest_durable_lsn() {
         let w = CommitWaiter::new();
         w.record_replica_ack("a", 10);
         w.record_replica_ack("b", 30);
         w.record_replica_ack("c", 20);
-
         assert_eq!(w.commit_watermark(1), 30);
         assert_eq!(w.commit_watermark(2), 20);
         assert_eq!(w.commit_watermark(3), 10);
         assert_eq!(w.commit_watermark(4), 0);
-
         w.record_replica_ack("b", 15);
         assert_eq!(w.commit_watermark(2), 20);
     }
-
     #[test]
     fn b208_cancelled_watermark_wait_ends_without_a_timeout() {
         let waiter = Arc::new(CommitWaiter::new());
@@ -404,7 +384,6 @@ mod tests {
         let reached = outcome.recv_timeout(Duration::from_secs(10)).expect("");
         assert!(!reached);
     }
-
     #[test]
     fn times_out_when_no_one_has_acked() {
         let w = CommitWaiter::new();
@@ -418,7 +397,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn ack_arriving_during_wait_unblocks_caller() {
         let w = Arc::new(CommitWaiter::new());
@@ -429,7 +407,6 @@ mod tests {
         let outcome = handle.join().expect("");
         assert_eq!(outcome, AwaitOutcome::Reached(1));
     }
-
     #[test]
     fn ack_idempotent_does_not_double_count() {
         let w = CommitWaiter::new();
@@ -447,7 +424,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn ack_only_advances_lsn_forward() {
         let w = CommitWaiter::new();
@@ -456,7 +432,6 @@ mod tests {
         let snap = w.snapshot();
         assert_eq!(snap, vec![("a".to_string(), 200)]);
     }
-
     #[test]
     fn drop_replica_removes_from_count() {
         let w = CommitWaiter::new();
@@ -472,7 +447,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn metrics_count_each_outcome_kind() {
         let w = CommitWaiter::new();
@@ -480,14 +454,12 @@ mod tests {
         w.await_acks(100, 1, Duration::from_millis(5));
         w.record_replica_ack("a", 100);
         w.await_acks(100, 1, Duration::from_millis(5));
-
         let (reached, timed_out, not_required, last_micros) = w.metrics_snapshot();
         assert_eq!(reached, 1);
         assert_eq!(timed_out, 1);
         assert_eq!(not_required, 1);
         assert!(last_micros > 0);
     }
-
     #[test]
     fn b39_sync_coalesce_target_zero_overhead_for_serial_and_tracks_concurrent_waiters() {
         let w = Arc::new(CommitWaiter::new());

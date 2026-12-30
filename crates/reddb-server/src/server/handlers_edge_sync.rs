@@ -30,7 +30,6 @@ impl RedDBServer {
             64,
             "invariant: Ed25519 verifying key hex is exactly 64 characters"
         );
-
         let mut body = SerdeMap::new();
         body.insert(
             "authority_id".to_string(),
@@ -50,7 +49,6 @@ impl RedDBServer {
         );
         serde_json_response(200, SerdeValue::Object(body))
     }
-
     pub(crate) fn handle_edge_stream_status(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -66,7 +64,6 @@ impl RedDBServer {
                 Ok(identity) => identity,
                 Err(err) => return map_edge_wire_error(&err),
             };
-
         let receiver = match self.edge_custody_authority() {
             Ok(receiver) => receiver,
             Err(err) => return map_edge_receiver_error(&err),
@@ -84,7 +81,6 @@ impl RedDBServer {
             Err(err) => json_error(500, format!("failed to encode stream status: {err}")),
         }
     }
-
     pub(crate) fn handle_edge_stream_samples(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -108,7 +104,6 @@ impl RedDBServer {
                 Ok(identity) => identity,
                 Err(err) => return map_edge_wire_error(&err),
             };
-
         let receiver = match self.edge_custody_authority() {
             Ok(receiver) => receiver,
             Err(err) => return map_edge_receiver_error(&err),
@@ -124,7 +119,6 @@ impl RedDBServer {
             Ok(samples) => samples,
             Err(err) => return map_edge_receiver_error(&err),
         };
-
         let status_json = match status.to_json_value() {
             Ok(value) => value,
             Err(err) => return json_error(500, format!("failed to encode stream status: {err}")),
@@ -149,7 +143,6 @@ impl RedDBServer {
                 }
             }
         }
-
         let mut body = SerdeMap::new();
         body.insert("stream".to_string(), stream_json);
         body.insert(
@@ -166,7 +159,6 @@ impl RedDBServer {
         body.insert("samples".to_string(), SerdeValue::Array(samples_json));
         serde_json_response(200, SerdeValue::Object(body))
     }
-
     pub(crate) fn handle_edge_ingest_batch(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -183,7 +175,6 @@ impl RedDBServer {
         if let Some(mismatch) = check_path_matches_stream(&device, &stream_name, &batch.stream) {
             return mismatch;
         }
-
         let caller_tenant = self.stream_tenant_for(req.headers);
         let receiver = match self.edge_custody_authority() {
             Ok(receiver) => receiver,
@@ -196,7 +187,6 @@ impl RedDBServer {
         };
         encode_ingest_response(&batch.stream, &outcome, None)
     }
-
     pub(crate) fn handle_edge_ingest_relay(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -219,7 +209,6 @@ impl RedDBServer {
         {
             return mismatch;
         }
-
         let caller_tenant = self.stream_tenant_for(req.headers);
         let receiver = match self.edge_custody_authority() {
             Ok(receiver) => receiver,
@@ -236,7 +225,6 @@ impl RedDBServer {
             Some((envelope.relay_peer_id.as_str(), envelope.hop_count)),
         )
     }
-
     pub(crate) fn handle_edge_reject_cloud_mutation(&self) -> HttpResponse {
         json_error_code(
             403,
@@ -337,7 +325,6 @@ fn encode_ingest_response(
         Ok(value) => value,
         Err(err) => return json_error(500, format!("failed to encode stream status: {err}")),
     };
-
     let mut body = SerdeMap::new();
     body.insert("receipt".to_string(), receipt_json);
     body.insert("status".to_string(), status_json);

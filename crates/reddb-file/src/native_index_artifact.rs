@@ -359,7 +359,6 @@ pub fn decode_native_doc_pathvalue_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rdga_round_trips_and_pins_layout() {
         let frame = NativeGraphAdjacencyFrame {
@@ -388,7 +387,6 @@ mod tests {
         assert_eq!(decoded, frame);
         assert_eq!(encode_native_graph_adjacency_frame(&decoded), encoded);
     }
-
     #[test]
     fn rdft_round_trips_and_pins_layout() {
         let frame = NativeFulltextFrame {
@@ -423,7 +421,6 @@ mod tests {
         assert_eq!(decoded, frame);
         assert_eq!(encode_native_fulltext_frame(&decoded), encoded);
     }
-
     #[test]
     fn rddp_round_trips_and_validates_total() {
         let frame = NativeDocPathValueFrame {
@@ -457,7 +454,6 @@ mod tests {
         assert_eq!(decoded, frame);
         assert_eq!(encode_native_doc_pathvalue_frame(&decoded), encoded);
     }
-
     #[test]
     fn rddp_entity_id_is_fixed_u64() {
         let frame = NativeDocPathValueFrame {
@@ -476,7 +472,6 @@ mod tests {
         let decoded = decode_native_doc_pathvalue_frame(&encoded).unwrap();
         assert_eq!(decoded.docs[0].entity_id, 0xDEAD_BEEF_CAFE_F00D);
     }
-
     #[test]
     fn native_artifacts_reject_bad_magic() {
         assert!(matches!(
@@ -492,19 +487,16 @@ mod tests {
             Err(NativeArtifactFrameError::InvalidMagic { .. })
         ));
     }
-
     #[test]
     fn native_artifacts_do_not_preallocate_untrusted_counts() {
         let mut encoded = Vec::new();
         encoded.extend_from_slice(&NATIVE_GRAPH_ADJACENCY_MAGIC);
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
         assert!(matches!(
             decode_native_graph_adjacency_frame(&encoded),
             Err(NativeArtifactFrameError::Truncated { .. })
         ));
     }
-
     #[test]
     fn rddp_rejects_total_entries_mismatch() {
         let frame = NativeDocPathValueFrame {

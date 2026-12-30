@@ -307,7 +307,6 @@ impl<'a> Parser<'a> {
         self.exit_depth();
         result
     }
-
     pub(super) fn parse_recursive_select_term(&mut self) -> Result<QueryExpr, ParseError> {
         self.enter_depth()?;
         let result = self.parse_select_query_inner(false).and_then(|mut query| {
@@ -317,7 +316,6 @@ impl<'a> Parser<'a> {
         self.exit_depth();
         result
     }
-
     fn parse_select_set_query(&mut self) -> Result<QueryExpr, ParseError> {
         let above = self.chained_joins;
         let mut first = self.parse_select_query_inner(true)?;
@@ -327,7 +325,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_select_set_tail(first, above)
     }
-
     fn bind_select_order(&self, query: &mut QueryExpr) -> Result<(), ParseError> {
         match query {
             QueryExpr::Table(table) => {
@@ -344,7 +341,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn select_set_operator(&self) -> Option<crate::ast::SqlSetOperator> {
         use crate::ast::SqlSetOperator;
         match self.peek() {
@@ -358,7 +354,6 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
-
     fn parse_select_set_tail(
         &mut self,
         first: QueryExpr,
@@ -447,7 +442,6 @@ impl<'a> Parser<'a> {
         output.source = Some(combined);
         Ok(QueryExpr::Table(output))
     }
-
     fn build_set_source(
         left: QueryExpr,
         right: QueryExpr,
@@ -459,7 +453,6 @@ impl<'a> Parser<'a> {
             operator,
         }
     }
-
     fn build_set_query(
         left: QueryExpr,
         right: QueryExpr,
@@ -469,7 +462,6 @@ impl<'a> Parser<'a> {
         table.source = Some(Self::build_set_source(left, right, operator));
         QueryExpr::Table(table)
     }
-
     fn take_set_output_clauses(
         &self,
         query: &mut QueryExpr,
@@ -515,7 +507,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-
         let mut args = Vec::new();
         let mut named_args = Vec::new();
         let mut subquery_args: Vec<(String, QueryExpr)> = Vec::new();
@@ -578,7 +569,6 @@ impl<'a> Parser<'a> {
         }
         Ok((args, named_args, subquery_args))
     }
-
     fn build_table_function_source(
         &self,
         name: String,
@@ -587,7 +577,6 @@ impl<'a> Parser<'a> {
         subquery_args: Vec<(String, QueryExpr)>,
     ) -> Result<crate::ast::TableSource, ParseError> {
         use crate::ast::TableSource;
-
         if subquery_args.is_empty() {
             return Ok(TableSource::Function {
                 name,
@@ -603,7 +592,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-
         let mut nodes: Option<QueryExpr> = None;
         let mut edges: Option<QueryExpr> = None;
         for (key, query) in subquery_args {
@@ -636,7 +624,6 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
-
         let (Some(nodes), Some(edges)) = (nodes, edges) else {
             return Err(ParseError::new(
                 format!(
@@ -645,7 +632,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         };
-
         Ok(TableSource::InlineGraphFunction {
             name,
             nodes: Box::new(nodes),
@@ -653,7 +639,6 @@ impl<'a> Parser<'a> {
             named_args,
         })
     }
-
     fn parse_select_query_inner(&mut self, first: bool) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Select)?;
         let distinct = self.consume(&Token::Distinct)?;
@@ -798,7 +783,6 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-
         if let Some(crate::ast::TableSource::Unnest {
             column, ordinality, ..
         }) = &mut table_source
@@ -818,7 +802,6 @@ impl<'a> Parser<'a> {
             }
             alias.get_or_insert_with(|| "unnest".into());
         }
-
         let mut query = if let Some(inner) = from_subquery {
             let mut query = TableQuery::from_subquery(inner, alias);
             query.select_items = select_items;
@@ -838,7 +821,6 @@ impl<'a> Parser<'a> {
                 ..Default::default()
             }
         };
-
         let asof = self.at_asof_join()?;
         if self.is_join_keyword() || asof {
             if !query.distinct_on.is_empty() {
@@ -884,10 +866,8 @@ impl<'a> Parser<'a> {
             lower_session_names(&mut query, self.lexer.source(), outermost);
             lower_json_array_text_projection(&mut query);
         }
-
         Ok(QueryExpr::Table(query))
     }
-
     fn parse_pagination(
         &mut self,
         clause: &'static str,
@@ -900,7 +880,6 @@ impl<'a> Parser<'a> {
             Ok((Some(self.parse_row_count()?), None))
         }
     }
-
     pub(super) fn parse_limit_clause(
         &mut self,
     ) -> Result<Option<(Option<u64>, Option<usize>)>, ParseError> {
@@ -916,7 +895,6 @@ impl<'a> Parser<'a> {
             Ok(None)
         }
     }
-
     pub(super) fn is_fetch_clause(&mut self) -> Result<bool, ParseError> {
         if !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")) {
             return Ok(false);
@@ -925,7 +903,6 @@ impl<'a> Parser<'a> {
         Ok(matches!(next, Token::First)
             || matches!(next, Token::Ident(name) if name.eq_ignore_ascii_case("NEXT")))
     }
-
     pub(super) fn parse_offset_rows(&mut self) -> Result<(Option<u64>, Option<usize>), ParseError> {
         let offset = self.parse_pagination("OFFSET")?;
         if !self.consume(&Token::Row)? {
@@ -933,7 +910,6 @@ impl<'a> Parser<'a> {
         }
         Ok(offset)
     }
-
     fn parse_fetch_only(&mut self) -> Result<(Option<u64>, Option<usize>), ParseError> {
         self.expect_ident_ci("FETCH")?;
         if !self.consume(&Token::First)? {
@@ -950,7 +926,6 @@ impl<'a> Parser<'a> {
         self.expect_ident_ci("ONLY")?;
         Ok(count)
     }
-
     fn parse_row_count(&mut self) -> Result<u64, ParseError> {
         let count = match self.peek() {
             Token::String(text) => text.trim().parse::<u64>().ok(),
@@ -961,7 +936,6 @@ impl<'a> Parser<'a> {
         self.advance()?;
         Ok(count)
     }
-
     fn bind_select_order_by(
         &self,
         clauses: &mut [OrderByClause],
@@ -1059,12 +1033,9 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn parse_sessionize_clause(&mut self) -> Result<crate::ast::SessionizeClause, ParseError> {
         use crate::ast::SessionizeClause;
-
         let mut clause = SessionizeClause::default();
-
         if self.consume(&Token::By)? {
             clause.actor_col = Some(self.expect_ident()?);
         }
@@ -1099,11 +1070,9 @@ impl<'a> Parser<'a> {
                     | Token::Sessionize
             )
     }
-
     pub fn parse_projection_list(&mut self) -> Result<Vec<Projection>, ParseError> {
         Ok(self.parse_select_items_and_projections(false)?.1)
     }
-
     pub(crate) fn parse_select_items_and_projections(
         &mut self,
         allow_bare_alias: bool,
@@ -1111,14 +1080,12 @@ impl<'a> Parser<'a> {
         if self.consume(&Token::Star)? {
             return Ok((vec![SelectItem::Wildcard], Vec::new()));
         }
-
         let mut select_items = Vec::new();
         let mut projections = Vec::new();
         loop {
             let (item, proj) = self.parse_projection(allow_bare_alias)?;
             select_items.push(item);
             projections.push(proj);
-
             if !self.consume(&Token::Comma)? {
                 break;
             }
@@ -1131,7 +1098,6 @@ impl<'a> Parser<'a> {
         }
         Ok((select_items, projections))
     }
-
     fn parse_projection(
         &mut self,
         allow_bare_alias: bool,
@@ -1316,7 +1282,6 @@ impl<'a> Parser<'a> {
     pub fn parse_table_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
         self.parse_table_clauses_inner(query, false)
     }
-
     fn parse_table_clauses_inner(
         &mut self,
         query: &mut TableQuery,
@@ -1374,7 +1339,6 @@ impl<'a> Parser<'a> {
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
         }
-
         let latest = self.is_latest_on()?;
         if latest {
             if !allow_latest {
@@ -1395,17 +1359,14 @@ impl<'a> Parser<'a> {
             }
             query.expand = Some(self.parse_expand_options()?);
         }
-
         Ok(())
     }
-
     fn is_latest_on(&mut self) -> Result<bool, ParseError> {
         Ok(
             matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("latest"))
                 && matches!(self.peek_next()?, Token::On),
         )
     }
-
     fn parse_latest_column(&mut self, query: &TableQuery) -> Result<FieldRef, ParseError> {
         let pos = self.position();
         let Expr::Column { mut field, .. } = self.parse_expr()? else {
@@ -1418,7 +1379,6 @@ impl<'a> Parser<'a> {
         }
         Ok(field)
     }
-
     fn parse_latest_on(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
         if query.distinct
             || query.sessionize.is_some()
@@ -1478,7 +1438,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn parse_select_output_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
@@ -1494,10 +1453,8 @@ impl<'a> Parser<'a> {
         if !leading_offset && self.consume(&Token::Offset)? {
             (query.offset, query.offset_param) = self.parse_offset_rows()?;
         }
-
         Ok(())
     }
-
     fn parse_as_of_spec(&mut self) -> Result<crate::ast::AsOfClause, ParseError> {
         use crate::ast::AsOfClause;
         let keyword = match self.peek() {
@@ -1518,7 +1475,6 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-
         match keyword.as_str() {
             "COMMIT" => {
                 let value = self.parse_string()?;
@@ -1553,11 +1509,9 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_expand_options(&mut self) -> Result<crate::ast::ExpandOptions, ParseError> {
         use crate::ast::ExpandOptions;
         let mut opts = ExpandOptions::default();
-
         loop {
             if self.consume(&Token::Graph)? || self.consume_ident_ci("GRAPH")? {
                 opts.graph = true;
@@ -1582,20 +1536,16 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         if !opts.graph && !opts.cross_refs {
             opts.graph = true;
             opts.cross_refs = true;
             opts.graph_depth = 1;
         }
-
         Ok(opts)
     }
-
     pub fn parse_group_by_list(&mut self) -> Result<Vec<String>, ParseError> {
         Ok(self.parse_group_by_items()?.1)
     }
-
     fn parse_grouping_units(&mut self) -> Result<Vec<Vec<Expr>>, ParseError> {
         self.expect(Token::LParen)?;
         let mut units = Vec::new();
@@ -1622,7 +1572,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::RParen)?;
         Ok(units)
     }
-
     fn expand_grouping_units(
         &self,
         units: &[Vec<Expr>],
@@ -1681,7 +1630,6 @@ impl<'a> Parser<'a> {
         };
         Ok(sets)
     }
-
     fn parse_group_by_items(&mut self) -> Result<(Vec<Expr>, Vec<String>), ParseError> {
         let mut exprs = Vec::new();
         let mut fields = Vec::new();
@@ -1702,7 +1650,6 @@ impl<'a> Parser<'a> {
         }
         Ok((exprs, fields))
     }
-
     pub fn parse_order_by_list(&mut self) -> Result<Vec<OrderByClause>, ParseError> {
         use crate::ast::Expr as AstExpr;
         let mut clauses = Vec::new();
@@ -1718,14 +1665,12 @@ impl<'a> Parser<'a> {
                     Some(other),
                 ),
             };
-
             let ascending = if self.consume(&Token::Desc)? {
                 false
             } else {
                 self.consume(&Token::Asc)?;
                 true
             };
-
             let nulls_first = if self.consume(&Token::Nulls)? {
                 if self.consume(&Token::First)? {
                     true
@@ -1736,21 +1681,18 @@ impl<'a> Parser<'a> {
             } else {
                 !ascending
             };
-
             clauses.push(OrderByClause {
                 field,
                 expr: expr_slot,
                 ascending,
                 nulls_first,
             });
-
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
         Ok(clauses)
     }
-
     fn parse_function_literal_arg(&mut self) -> Result<String, ParseError> {
         let negative = self.consume(&Token::Dash)?;
         let mut literal = match self.advance()? {
@@ -1776,14 +1718,12 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-
         if let Token::Ident(unit) = self.peek().clone() {
             if super::expr::is_duration_unit(&unit) {
                 self.advance()?;
                 literal.push_str(&unit.to_ascii_lowercase());
             }
         }
-
         Ok(literal)
     }
 }
@@ -1852,7 +1792,6 @@ mod tests {
     use super::*;
     use crate::ast::{AsOfClause, BinOp, CompareOp, ExpandOptions, TableSource};
     use crate::parser::expr::is_duration_unit;
-
     fn parse_table(sql: &str) -> TableQuery {
         let parsed = crate::parser::parse(sql).unwrap().query;
         let QueryExpr::Table(table) = parsed else {
@@ -1860,7 +1799,6 @@ mod tests {
         };
         table
     }
-
     #[test]
     fn latest_on_partitions_source_columns_before_pagination() {
         let q = parse_table("SELECT value AS \"metric\" FROM ts t WHERE value > 0 LATEST ON timestamp PARTITION BY metric, tags.host LIMIT 4 OFFSET 1");
@@ -1892,7 +1830,6 @@ mod tests {
             assert!(crate::parser::parse(sql).is_err());
         }
     }
-
     #[test]
     fn session_names_are_functions_only_without_a_source() {
         let reads_a_field = |sql: &str| {
@@ -1948,7 +1885,6 @@ mod tests {
             [select_item_to_projection(&table.select_items[0]).expect("")]
         );
     }
-
     fn col(name: &str) -> Expr {
         Expr::Column {
             field: FieldRef::TableColumn {
@@ -1958,7 +1894,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     #[test]
     fn helper_function_catalogs_cover_all_names() {
         for name in [
@@ -2018,7 +1953,6 @@ mod tests {
             assert!(is_scalar_function(name));
         }
         assert!(!is_scalar_function("NOT_A_FUNCTION"));
-
         for name in [
             "COUNT",
             "AVG",
@@ -2041,7 +1975,6 @@ mod tests {
             assert!(is_aggregate_function(name));
         }
         assert!(!is_aggregate_function("LOWER"));
-
         assert_eq!(aggregate_token_name(&Token::Count), Some("COUNT"));
         assert_eq!(aggregate_token_name(&Token::Sum), Some("SUM"));
         assert_eq!(aggregate_token_name(&Token::Avg), Some("AVG"));
@@ -2050,11 +1983,9 @@ mod tests {
         assert_eq!(aggregate_token_name(&Token::First), Some("FIRST"));
         assert_eq!(aggregate_token_name(&Token::Last), Some("LAST"));
         assert_eq!(aggregate_token_name(&Token::Ident("COUNT".into())), None);
-
         assert_eq!(scalar_token_name(&Token::Left), Some("LEFT"));
         assert_eq!(scalar_token_name(&Token::Right), Some("RIGHT"));
         assert_eq!(scalar_token_name(&Token::Ident("LEFT".into())), None);
-
         for unit in [
             "ms",
             "msec",
@@ -2083,7 +2014,6 @@ mod tests {
         }
         assert!(!is_duration_unit("fortnight"));
     }
-
     #[test]
     fn projection_and_group_render_helpers_cover_aliases_and_exprs() {
         let field = FieldRef::TableColumn {
@@ -2095,7 +2025,6 @@ mod tests {
             op: CompareOp::Eq,
             value: Value::text("alice"),
         };
-
         assert_eq!(
             attach_projection_alias(Projection::Field(field.clone(), None), Some("n".into())),
             Projection::Field(field.clone(), Some("n".into()))
@@ -2129,7 +2058,6 @@ mod tests {
             attach_projection_alias(Projection::All, Some("ignored".into())),
             Projection::All
         );
-
         assert_eq!(render_group_by_expr(&col("dept")).as_deref(), Some("dept"));
         assert_eq!(
             render_group_by_expr(&Expr::Column {
@@ -2197,7 +2125,6 @@ mod tests {
             .as_deref(),
             Some("LOWER()")
         );
-
         assert_eq!(
             render_group_by_function_arg(&Projection::Column("LIT:5m".into())),
             Some("5m".into())
@@ -2215,7 +2142,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn expression_aggregate_detection_branches() {
         let count = Expr::FunctionCall {
@@ -2225,7 +2151,6 @@ mod tests {
         };
         assert!(contains_nested_aggregate(&count));
         assert!(is_plain_aggregate_expr(&count));
-
         let nested = Expr::FunctionCall {
             name: "SUM".into(),
             args: vec![count.clone()],
@@ -2233,7 +2158,6 @@ mod tests {
         };
         assert!(contains_nested_aggregate(&nested));
         assert!(!is_plain_aggregate_expr(&nested));
-
         let binary = Expr::BinaryOp {
             op: BinOp::Add,
             lhs: Box::new(col("a")),
@@ -2241,28 +2165,24 @@ mod tests {
             span: Span::synthetic(),
         };
         assert!(contains_nested_aggregate(&binary));
-
         let unary = Expr::UnaryOp {
             op: UnaryOp::Not,
             operand: Box::new(count.clone()),
             span: Span::synthetic(),
         };
         assert!(contains_nested_aggregate(&unary));
-
         let cast = Expr::Cast {
             inner: Box::new(count.clone()),
             target: reddb_types::types::DataType::Integer,
             span: Span::synthetic(),
         };
         assert!(contains_nested_aggregate(&cast));
-
         let case = Expr::Case {
             branches: vec![(col("flag"), count.clone())],
             else_: Some(Box::new(col("fallback"))),
             span: Span::synthetic(),
         };
         assert!(contains_nested_aggregate(&case));
-
         let in_list = Expr::InList {
             target: Box::new(col("id")),
             values: vec![count.clone()],
@@ -2270,7 +2190,6 @@ mod tests {
             span: Span::synthetic(),
         };
         assert!(contains_nested_aggregate(&in_list));
-
         let between = Expr::Between {
             target: Box::new(col("id")),
             low: Box::new(col("low")),
@@ -2283,10 +2202,8 @@ mod tests {
             index: 1,
             span: Span::synthetic()
         }));
-
         assert!(crate::parser::parse("SELECT SUM(COUNT(id)) FROM t").is_err());
     }
-
     #[test]
     fn positional_order_by_does_not_rebind_the_source_as_another_alias() {
         for from in ["d", "d AS doc"] {
@@ -2310,7 +2227,6 @@ mod tests {
             assert!(!query.order_by[0].ascending);
         }
     }
-
     #[test]
     fn table_clause_parsing_covers_as_of_order_offset_and_expand() {
         let table = parse_table(
@@ -2338,22 +2254,17 @@ mod tests {
                 ..
             })
         ));
-
         let table = parse_table("SELECT * FROM users AS OF BRANCH 'main'");
         assert!(matches!(table.as_of, Some(AsOfClause::Branch(ref v)) if v == "main"));
-
         let table = parse_table("SELECT * FROM users AS OF TAG 'v1'");
         assert!(matches!(table.as_of, Some(AsOfClause::Tag(ref v)) if v == "v1"));
-
         let table = parse_table("SELECT * FROM users AS OF TIMESTAMP 1710000000000");
         assert!(matches!(
             table.as_of,
             Some(AsOfClause::TimestampMs(1_710_000_000_000))
         ));
-
         let table = parse_table("SELECT * FROM users AS OF SNAPSHOT 42");
         assert!(matches!(table.as_of, Some(AsOfClause::Snapshot(42))));
-
         let table = parse_table("SELECT * FROM users WITH EXPAND");
         assert!(matches!(
             table.expand,
@@ -2364,11 +2275,9 @@ mod tests {
                 ..
             })
         ));
-
         assert!(crate::parser::parse("SELECT * FROM users AS OF SNAPSHOT -1").is_err());
         assert!(crate::parser::parse("SELECT * FROM users AS OF UNKNOWN 'x'").is_err());
     }
-
     #[test]
     fn select_items_accept_bare_aliases_without_consuming_clauses() {
         let table = parse_table(
@@ -2380,7 +2289,6 @@ mod tests {
         }
         assert_eq!(table.select_items.len(), 3);
         assert_eq!(table.table, "records");
-
         let source_free = parse_table(r#"SELECT 'IN' "fetch""#);
         assert!(matches!(
             source_free.select_items.as_slice(),
@@ -2396,7 +2304,6 @@ mod tests {
         let grouped = parse_table("SELECT COUNT(*) HAVING COUNT(*) > 0");
         assert!(grouped.having_expr.is_some());
     }
-
     #[test]
     fn select_set_operations_precedence_and_output_order() {
         use crate::ast::{SqlSetOperator, TableSource};
@@ -2422,7 +2329,6 @@ mod tests {
         assert!(right.order_by.is_empty());
         assert!(crate::parser::parse("SELECT 1 ORDER BY 1 UNION SELECT 2").is_err());
     }
-
     #[test]
     fn rollup_and_cube_preserve_grouping_units_and_bound_expansion() {
         let rollup = parse_table("SELECT a, b, c FROM t GROUP BY ROLLUP ((a,b), c)");
@@ -2447,17 +2353,14 @@ mod tests {
         );
         assert!(crate::parser::parse(&long_dimension).is_err());
     }
-
     #[test]
     fn direct_parser_helpers_cover_projection_group_order_and_literals() {
         let mut parser = Parser::new("name, LOWER(email) AS email_l").unwrap();
         let projections = parser.parse_projection_list().unwrap();
         assert_eq!(projections.len(), 2);
-
         let mut parser = Parser::new("dept, TIME_BUCKET(5 m)").unwrap();
         let group_by = parser.parse_group_by_list().unwrap();
         assert_eq!(group_by, vec!["dept", "TIME_BUCKET(5m)"]);
-
         let mut parser = Parser::new("LOWER(name) DESC, created_at").unwrap();
         let order_by = parser.parse_order_by_list().unwrap();
         assert_eq!(order_by.len(), 2);
@@ -2466,7 +2369,6 @@ mod tests {
         assert!(order_by[0].nulls_first);
         assert!(order_by[1].ascending);
         assert!(!order_by[1].nulls_first);
-
         let mut parser = Parser::new("-5 ms").unwrap();
         assert_eq!(parser.parse_function_literal_arg().unwrap(), "-5ms");
         let mut parser = Parser::new("2.0 H").unwrap();
@@ -2474,7 +2376,6 @@ mod tests {
         let mut parser = Parser::new("bad").unwrap();
         assert!(parser.parse_function_literal_arg().is_err());
     }
-
     #[test]
     fn from_subquery_source_is_preserved() {
         let parsed = crate::parser::parse("FROM (SELECT id FROM users) AS u RETURN u.id")
@@ -2487,7 +2388,6 @@ mod tests {
         assert_eq!(table.alias.as_deref(), Some("u"));
         assert!(matches!(table.source, Some(TableSource::Subquery(_))));
         assert_eq!(table.select_items.len(), 1);
-
         let parsed = crate::parser::parse("SELECT id FROM (SELECT id FROM users) AS u")
             .unwrap()
             .query;
@@ -2498,11 +2398,9 @@ mod tests {
         assert_eq!(table.alias.as_deref(), Some("u"));
         assert!(matches!(table.source, Some(TableSource::Subquery(_))));
         assert_eq!(table.select_items.len(), 1);
-
         assert!(crate::parser::parse("FROM (MATCH (n) RETURN n) AS g").is_err());
         assert!(crate::parser::parse("SELECT * FROM (MATCH (n) RETURN n) AS g").is_err());
     }
-
     #[test]
     fn louvain_tvf_parses_positional_and_named_args() {
         let table = parse_table("SELECT * FROM louvain(g)");
@@ -2541,7 +2439,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn tvf_inline_form_parses_nodes_and_edges_subqueries() {
         let table = parse_table(
@@ -2562,7 +2459,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn tvf_inline_form_carries_numeric_named_args() {
         let table = parse_table(
@@ -2582,7 +2478,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn tvf_inline_form_rejects_malformed_shapes() {
         assert!(crate::parser::parse(
@@ -2605,7 +2500,6 @@ mod tests {
         )
         .is_err());
     }
-
     #[test]
     fn shortest_path_tvf_parses_graph_ref_with_scalar_named_args() {
         let table = parse_table("SELECT * FROM shortest_path(g, src => 1, dst => 4)");
@@ -2636,7 +2530,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn centrality_tvfs_parse_positional_and_named_args() {
         for name in ["betweenness", "eigenvector", "pagerank"] {
@@ -2684,14 +2577,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn tvf_named_arg_grammar_rejects_malformed_forms() {
         assert!(crate::parser::parse("SELECT * FROM louvain(g, resolution => 0.5, h)").is_err());
         assert!(crate::parser::parse("SELECT * FROM louvain(g, resolution => foo)").is_err());
         assert!(crate::parser::parse("SELECT * FROM louvain()").is_err());
     }
-
     #[test]
     fn test_parse_sessionize_full_clause() {
         let q = parse_table(
@@ -2702,7 +2593,6 @@ mod tests {
         assert_eq!(s.gap_ms, Some(30 * 60_000));
         assert_eq!(s.order_col.as_deref(), Some("ts"));
     }
-
     #[test]
     fn test_parse_sessionize_omits_optional_order_by() {
         let q = parse_table("SELECT * FROM events SESSIONIZE BY user_id GAP 5 s");
@@ -2711,7 +2601,6 @@ mod tests {
         assert_eq!(s.gap_ms, Some(5_000));
         assert!(s.order_col.is_none());
     }
-
     #[test]
     fn test_parse_sessionize_bare_defers_to_descriptor() {
         let q = parse_table("SELECT * FROM events SESSIONIZE");
@@ -2720,7 +2609,6 @@ mod tests {
         assert!(s.gap_ms.is_none());
         assert!(s.order_col.is_none());
     }
-
     #[test]
     fn test_parse_sessionize_composes_with_where_and_limit() {
         let q = parse_table(
@@ -2734,13 +2622,11 @@ mod tests {
         assert!(q.where_expr.is_some());
         assert_eq!(q.limit, Some(10));
     }
-
     #[test]
     fn test_parse_sessionize_absent_leaves_field_none() {
         let q = parse_table("SELECT * FROM events");
         assert!(q.sessionize.is_none());
     }
-
     #[test]
     fn test_parse_sessionize_with_session_id_in_projection_e2e_shape() {
         let q = parse_table(

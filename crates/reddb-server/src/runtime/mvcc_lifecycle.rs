@@ -78,7 +78,6 @@ impl RedDBRuntime {
             Ok(Some(TurboBatchGuard))
         })
     }
-
     pub(crate) fn defer_turbo_insert(
         &self,
         state: &Arc<super::vector_turbo_kind::TurboCollectionState>,
@@ -97,7 +96,6 @@ impl RedDBRuntime {
             Some(dense)
         })
     }
-
     fn publish_turbo_batch(&self, connection: u64) {
         let batch = TURBO_BATCH.with(|slot| {
             slot.borrow_mut()
@@ -133,13 +131,11 @@ impl GraphInsertWriter {
             finished: false,
         }
     }
-
     fn keep_for_commit(self) {
         DML_CAPTURE_GRAPH_WRITER.with(|slot| {
             assert!(slot.borrow_mut().replace(self).is_none());
         });
     }
-
     fn commit(&mut self) {
         self.manager.commit(self.xid);
         self.finished = true;
@@ -262,7 +258,6 @@ impl ReplacedVersion {
             is_state: false,
         }
     }
-
     pub(crate) fn state(row: crate::storage::EntityId) -> Self {
         Self {
             row,
@@ -295,7 +290,6 @@ impl DeferredUpdates {
         });
         Self
     }
-
     fn note_logged(&self, snapshots: &SnapshotManager) {
         DEFERRED_UPDATES.with(|slot| {
             for pending in slot.borrow().as_ref().expect("update WAL scope") {
@@ -303,7 +297,6 @@ impl DeferredUpdates {
             }
         });
     }
-
     fn commit(&self) {
         DEFERRED_UPDATES.with(|slot| {
             for mut pending in slot.borrow_mut().take().expect("update WAL scope") {
@@ -317,7 +310,6 @@ impl DeferredUpdates {
             }
         });
     }
-
     fn prepare(&self) -> RedDBResult<()> {
         DEFERRED_UPDATES.with(|slot| {
             for pending in slot.borrow().as_ref().expect("update WAL scope") {
@@ -432,7 +424,6 @@ impl DmlWalCapture {
         DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().clear());
         Self(true)
     }
-
     fn finish(mut self) -> CapturedDmlWal {
         self.0 = false;
         DML_CAPTURE_OWNER.with(|slot| slot.set(None));
@@ -477,7 +468,6 @@ impl RedDBRuntime {
         DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().append(records));
         true
     }
-
     pub(super) fn vcs_state_write_snapshot(
         &self,
         collection: &str,
@@ -493,7 +483,6 @@ impl RedDBRuntime {
         }
         Ok((context, retention))
     }
-
     pub(crate) fn insert_vcs_state_version(
         &self,
         collection: &str,
@@ -549,7 +538,6 @@ impl RedDBRuntime {
         }
         Ok(id)
     }
-
     pub(crate) fn graph_insert_xid(&self) -> Option<u64> {
         let identity = std::sync::Arc::as_ptr(&self.inner) as usize;
         GRAPH_INSERT_WRITER.with(|slot| {
@@ -558,14 +546,12 @@ impl RedDBRuntime {
             })
         })
     }
-
     pub(crate) fn with_versioned_graph_insert<T>(
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         self.with_insert_writer(None, None, f)
     }
-
     pub(super) fn with_insert_writer<T>(
         &self,
         document: Option<&InsertQuery>,
@@ -626,7 +612,6 @@ impl RedDBRuntime {
         sent?;
         Ok(value)
     }
-
     fn write_as_inserts<T>(
         &self,
         document: Option<&InsertQuery>,
@@ -726,7 +711,6 @@ impl RedDBRuntime {
         published?;
         result
     }
-
     fn remove_refused_rows(&self, inserted: Vec<(String, Vec<EntityId>)>) {
         let store = self.db().store();
         for (collection, ids) in inserted {
@@ -755,7 +739,6 @@ impl RedDBRuntime {
             store.remove_refused_rows(&collection, &ids);
         }
     }
-
     pub(crate) fn with_graph_insert_for_dml<T>(
         &self,
         query: &InsertQuery,
@@ -805,7 +788,6 @@ impl RedDBRuntime {
             )
         }
     }
-
     pub(crate) fn rollback_connection(
         &self,
         connection_id: u64,
@@ -822,7 +804,6 @@ impl RedDBRuntime {
         undo?;
         Ok(context)
     }
-
     pub(crate) fn record_pending_tombstone(
         &self,
         conn_id: u64,
@@ -847,7 +828,6 @@ impl RedDBRuntime {
                 replaced,
             ));
     }
-
     pub(crate) fn record_pending_versioned_update(
         &self,
         conn_id: u64,
@@ -872,7 +852,6 @@ impl RedDBRuntime {
                 replaced,
             ));
     }
-
     pub(crate) fn record_pending_queue_dedup(
         &self,
         conn_id: u64,
@@ -895,7 +874,6 @@ impl RedDBRuntime {
                 writer: writer.unwrap_or_default(),
             });
     }
-
     pub(crate) fn with_deferred_store_wal_if_transaction<T>(
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
@@ -904,7 +882,6 @@ impl RedDBRuntime {
         if !self.inner.transaction_state.in_transaction(conn_id) {
             return f();
         }
-
         let logical_start = self
             .inner
             .pending_logical_records
@@ -946,7 +923,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn persist_delete_postimages(
         &self,
         collection: &str,
@@ -980,7 +956,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn with_deferred_store_wal_for_dml<T>(
         &self,
         capture_autocommit_events: bool,
@@ -988,7 +963,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<T> {
         self.with_deferred_store_wal_and_records(capture_autocommit_events, None, f)
     }
-
     pub(crate) fn with_deferred_store_wal_for_delete<T>(
         &self,
         query: &DeleteQuery,
@@ -1000,7 +974,6 @@ impl RedDBRuntime {
             f,
         )
     }
-
     fn locks_to_delete_from(&self, table: &str) -> RedDBResult<LocksOfDelete> {
         Ok(
             if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
@@ -1010,7 +983,6 @@ impl RedDBRuntime {
             },
         )
     }
-
     fn with_deferred_store_wal_and_records<T>(
         &self,
         capture_autocommit_events: bool,
@@ -1030,7 +1002,6 @@ impl RedDBRuntime {
         sent?;
         Ok(value)
     }
-
     pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
         &self,
         last_lsn: &mut u64,
@@ -1043,7 +1014,6 @@ impl RedDBRuntime {
         };
         self.with_deferred_store_wal(true, boundary, None, last_lsn, f)
     }
-
     pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
         let allowed = self
             .inner
@@ -1053,7 +1023,6 @@ impl RedDBRuntime {
             .chunks_checkpoint_by_volume(collection, rows);
         ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))
     }
-
     fn with_deferred_store_wal<T>(
         &self,
         capture_autocommit_events: bool,
@@ -1070,7 +1039,6 @@ impl RedDBRuntime {
         if !capture_autocommit_events {
             return f();
         }
-
         let locks = match deletes_from {
             Some(table) => Some(self.locks_to_delete_from(table)?),
             None => None,
@@ -1140,7 +1108,6 @@ impl RedDBRuntime {
         published?;
         result
     }
-
     pub(crate) fn insert_may_emit_events(&self, query: &InsertQuery) -> bool {
         !query.suppress_events
             && self.collection_has_event_subscriptions_for_operation(
@@ -1148,7 +1115,6 @@ impl RedDBRuntime {
                 SubscriptionOperation::Insert,
             )
     }
-
     pub(crate) fn update_may_emit_events(&self, query: &UpdateQuery) -> bool {
         !query.suppress_events
             && self.collection_has_event_subscriptions_for_operation(
@@ -1156,7 +1122,6 @@ impl RedDBRuntime {
                 SubscriptionOperation::Update,
             )
     }
-
     pub(crate) fn delete_may_emit_events(&self, query: &DeleteQuery) -> bool {
         !query.suppress_events
             && self.collection_has_event_subscriptions_for_operation(
@@ -1164,7 +1129,6 @@ impl RedDBRuntime {
                 SubscriptionOperation::Delete,
             )
     }
-
     fn collection_has_event_subscriptions_for_operation(
         &self,
         collection: &str,
@@ -1179,7 +1143,6 @@ impl RedDBRuntime {
                     || subscription.ops_filter.contains(&operation))
         })
     }
-
     pub(crate) fn record_pending_store_wal_actions(
         &self,
         conn_id: u64,
@@ -1209,7 +1172,6 @@ impl RedDBRuntime {
             .or_default()
             .push((xid.unwrap_or(0), actions));
     }
-
     pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
         let groups = self
             .inner
@@ -1227,7 +1189,6 @@ impl RedDBRuntime {
         self.publish_turbo_batch(conn_id);
         Ok(())
     }
-
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
         self.inner.pending_commit_policies.lock().remove(&conn_id);
         self.inner.pending_logical_records.lock().remove(&conn_id);
@@ -1236,7 +1197,6 @@ impl RedDBRuntime {
             .write()
             .remove(&conn_id);
     }
-
     fn xid_conflicts_with_snapshot(
         &self,
         xid: crate::storage::transaction::snapshot::Xid,
@@ -1247,7 +1207,6 @@ impl RedDBRuntime {
             && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
             && self.xid_is_committed(xid)
     }
-
     pub(crate) fn xid_is_committed(&self, xid: u64) -> bool {
         if xid == 0 {
             return false;
@@ -1255,7 +1214,6 @@ impl RedDBRuntime {
         let snapshots = self.snapshot_manager();
         !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
     }
-
     pub(crate) fn check_autocommit_predecessor(
         &self,
         collection: &str,
@@ -1268,7 +1226,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(super) fn conflict_error(
         collection: &str,
         logical_id: crate::storage::unified::entity::EntityId,
@@ -1277,7 +1234,6 @@ impl RedDBRuntime {
         crate::err!(Query, "serialization conflict: table row {collection}/{} was modified by concurrent transaction {xid}",
             logical_id.raw())
     }
-
     fn closed_in_table_since(
         &self,
         collection: &str,
@@ -1294,7 +1250,6 @@ impl RedDBRuntime {
             crate::storage::transaction::snapshot::CLOSED_ROWS_MAX,
         )
     }
-
     fn marks_found_by_open_writers(
         &self,
         collection: &str,
@@ -1316,7 +1271,6 @@ impl RedDBRuntime {
         }
         found
     }
-
     fn check_rows_written_by_others(
         &self,
         collection: &str,
@@ -1340,7 +1294,6 @@ impl RedDBRuntime {
                 );
             }
         }
-
         let on_branch = written.iter().any(|row| row.branch.is_some());
         let closed = if on_branch {
             None
@@ -1370,7 +1323,6 @@ impl RedDBRuntime {
                 return Ok(());
             }
         }
-
         let mut unsure = HashSet::new();
         let mut marks_found = None;
         for row in written {
@@ -1420,7 +1372,6 @@ impl RedDBRuntime {
         if unsure.is_empty() {
             return Ok(());
         }
-
         #[cfg(test)]
         COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
         let mut own_versions = HashSet::with_capacity(written.len() * 2);
@@ -1459,7 +1410,6 @@ impl RedDBRuntime {
         }
         found.map_or(Ok(()), Err)
     }
-
     pub(crate) fn check_table_row_write_conflicts(
         &self,
         conn_id: u64,
@@ -1508,7 +1458,6 @@ impl RedDBRuntime {
             rows.sort_unstable_by_key(|row| row.old_id);
             self.check_rows_written_by_others(collection, rows, snapshot, own_xids)?;
         }
-
         let serializable = isolation == IsolationLevel::Serializable;
         let serializable_write_set: HashSet<_> = written
             .iter()
@@ -1524,10 +1473,8 @@ impl RedDBRuntime {
                     *own_xids.iter().min().unwrap_or(&0),
                     &serializable_write_set,
                 ), RedDBError::query("serialization conflict: serializable transaction would complete rw-antidependency dangerous structure"));
-
         Ok(())
     }
-
     pub(super) fn record_pending_kv_keys<'k>(
         &self,
         collection: &str,
@@ -1543,7 +1490,6 @@ impl RedDBRuntime {
             .or_default()
             .extend(keys.map(|key| (xid, collection.to_string(), key.to_string())));
     }
-
     pub(super) fn lock_written_keys(&self, conn_id: u64) -> WrittenKeys {
         let mut keys = BTreeMap::<_, Vec<_>>::new();
         if let Some(pending) = self.inner.pending_kv_keys.read().get(&conn_id) {
@@ -1568,7 +1514,6 @@ impl RedDBRuntime {
             _locks: locks,
         }
     }
-
     pub(super) fn check_key_write_conflicts(
         &self,
         written: &WrittenKeys,
@@ -1605,7 +1550,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn check_queue_dedup_write_conflicts(
         &self,
         conn_id: u64,
@@ -1627,7 +1571,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn note_pushed_keys(&self, conn_id: u64, xid: u64) {
         let pending = self.inner.pending_queue_dedup.read();
         if let Some(pushed) = pending.get(&conn_id).filter(|pushed| !pushed.is_empty()) {
@@ -1638,7 +1581,6 @@ impl RedDBRuntime {
             );
         }
     }
-
     pub(crate) fn restore_pending_write_stamps(&self, conn_id: u64) -> RedDBResult<()> {
         let versioned_updates = self
             .inner
@@ -1654,7 +1596,6 @@ impl RedDBRuntime {
             .get(&conn_id)
             .cloned()
             .unwrap_or_default();
-
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, old_id, new_id, xid, ..) in versioned_updates {
@@ -1686,7 +1627,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn finalize_pending_versioned_updates(&self, conn_id: u64) {
         let committed = self
             .inner
@@ -1700,11 +1640,9 @@ impl RedDBRuntime {
                 .map(|(_, old_id, ..)| old_id),
         );
     }
-
     pub(crate) fn finalize_pending_queue_dedup(&self, conn_id: u64) {
         self.inner.pending_queue_dedup.write().remove(&conn_id);
     }
-
     pub(crate) fn discard_pending_queue_dedup(&self, conn_id: u64) {
         let Some(pending) = self.inner.pending_queue_dedup.write().remove(&conn_id) else {
             return;
@@ -1717,7 +1655,6 @@ impl RedDBRuntime {
             );
         }
     }
-
     pub(crate) fn topologies_of_updates(&self, conn_id: u64) -> Vec<CollectionTopology> {
         let updates = self.inner.pending_versioned_updates.read();
         let collections: std::collections::BTreeSet<&String> = updates
@@ -1732,7 +1669,6 @@ impl RedDBRuntime {
             .map(|collection| indexes.collection_topology_lock(collection))
             .collect()
     }
-
     pub(crate) fn revive_pending_versioned_updates(&self, conn_id: u64) -> RedDBResult<()> {
         let Some(pending) = self
             .inner
@@ -1763,7 +1699,6 @@ impl RedDBRuntime {
         }
         failure.map_or(Ok(()), Err)
     }
-
     pub(crate) fn mark_before(&self, previous_xmax: u64) -> u64 {
         if previous_xmax != 0 && self.snapshot_manager().is_undone(previous_xmax) {
             0
@@ -1771,7 +1706,6 @@ impl RedDBRuntime {
             previous_xmax
         }
     }
-
     pub(crate) fn revive_versioned_update(
         &self,
         collection: &str,
@@ -1835,7 +1769,6 @@ impl RedDBRuntime {
         );
         indexed
     }
-
     pub(crate) fn finalize_pending_tombstones(&self, conn_id: u64) {
         self.keep_queue_changes(conn_id);
         self.log_transaction_changes(conn_id);
@@ -1845,7 +1778,6 @@ impl RedDBRuntime {
         if pending.is_empty() {
             return;
         }
-
         let store = self.inner.db.snapshot().store();
         for (collection, id, ..) in pending {
             if let Some(manager) = store.get_collection(&collection) {
@@ -1860,13 +1792,11 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn revive_pending_tombstones(&self, conn_id: u64) {
         self.undo_queue_changes(conn_id, 0);
         let Some(pending) = self.inner.pending_tombstones.write().remove(&conn_id) else {
             return;
         };
-
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, id, xid, previous_xmax, epoch, _) in pending {
@@ -1894,11 +1824,9 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn queue_wait_registry(&self) -> std::sync::Arc<QueueWaitRegistry> {
         self.inner.queue_wait_registry.clone()
     }
-
     pub(crate) fn record_queue_wake(&self, scope: &str, queue: &str) {
         if self.current_xid().is_some() {
             let conn_id = current_connection_id();
@@ -1912,7 +1840,6 @@ impl RedDBRuntime {
         }
         self.inner.queue_wait_registry.notify(scope, queue);
     }
-
     pub(crate) fn finalize_pending_queue_wakes(&self, conn_id: u64) {
         self.finalize_pending_stream_tx(conn_id);
         self.inner.queue_hot_index.flush_txn_dirty(conn_id);
@@ -1923,13 +1850,11 @@ impl RedDBRuntime {
             self.inner.queue_wait_registry.notify(&scope, &queue);
         }
     }
-
     pub(crate) fn discard_pending_queue_wakes(&self, conn_id: u64) {
         self.discard_pending_stream_tx(conn_id);
         self.inner.queue_hot_index.flush_txn_dirty(conn_id);
         self.inner.pending_queue_wakes.write().remove(&conn_id);
     }
-
     pub(crate) fn release_pending_claim_locks(&self, conn_id: u64) {
         self.inner.row_reservations.release(conn_id, 0);
         self.inner
@@ -1937,7 +1862,6 @@ impl RedDBRuntime {
             .write()
             .retain(|_, owner| *owner != conn_id);
     }
-
     pub(crate) fn finalize_pending_kv_watch_events(&self, conn_id: u64) {
         self.inner.pending_kv_keys.write().remove(&conn_id);
         let Some(pending) = self.inner.pending_kv_watch_events.write().remove(&conn_id) else {
@@ -1954,13 +1878,11 @@ impl RedDBRuntime {
             );
         }
     }
-
     pub(crate) fn discard_pending_kv_watch_events(&self, conn_id: u64) {
         self.inner.pending_kv_keys.write().remove(&conn_id);
         self.inner.pending_kv_watch_events.write().remove(&conn_id);
         self.discard_transaction_changes(conn_id);
     }
-
     pub(crate) fn stamp_xmin_if_in_txn(
         &self,
         collection: &str,
@@ -1978,7 +1900,6 @@ impl RedDBRuntime {
             let _ = manager.update(entity);
         }
     }
-
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
         self.undo_queue_changes(conn_id, stamper_xid);
         if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
@@ -1990,7 +1911,6 @@ impl RedDBRuntime {
         let Some(pending) = guard.get_mut(&conn_id) else {
             return 0;
         };
-
         let mut revived = 0usize;
         pending.retain(|(collection, id, xid, previous_xmax, epoch, _)| {
             if *xid < stamper_xid {
@@ -2022,20 +1942,17 @@ impl RedDBRuntime {
         }
         revived
     }
-
     pub fn current_snapshot(&self) -> Snapshot {
         self.inner
             .transaction_state
             .current_snapshot(current_connection_id())
     }
-
     pub fn current_xid(&self) -> Option<OpenXid> {
         self.inner
             .transaction_state
             .writer_xid(current_connection_id())
             .map(OpenXid)
     }
-
     pub(crate) fn write_xid(&self, collection: &str) -> Option<Xid> {
         let xid = self
             .inner
@@ -2044,7 +1961,6 @@ impl RedDBRuntime {
         self.snapshot_manager().will_change(xid, collection);
         Some(xid)
     }
-
     pub(crate) fn write_xid_closing<I>(&self, collection: &str, closes: I) -> Option<Xid>
     where
         I: IntoIterator<Item = ClosedVersion>,
@@ -2059,7 +1975,6 @@ impl RedDBRuntime {
         manager.will_close(xid, collection, closes);
         Some(xid)
     }
-
     pub(crate) fn begin_row_mutation(
         &self,
         collection: &str,
@@ -2075,7 +1990,6 @@ impl RedDBRuntime {
             indexes.begin_indexed_mutation(collection)
         }
     }
-
     pub(crate) fn begin_update_publication(
         &self,
         collection: &str,
@@ -2089,7 +2003,6 @@ impl RedDBRuntime {
                 .begin_update_publication(collection, first.xid),
         )
     }
-
     pub(crate) fn own_transaction_xids(&self) -> std::collections::HashSet<u64> {
         let mut xids = self
             .inner
@@ -2100,19 +2013,15 @@ impl RedDBRuntime {
         }
         xids
     }
-
     pub fn connection_in_transaction(&self, conn_id: u64) -> bool {
         self.inner.transaction_state.in_transaction(conn_id)
     }
-
     pub fn snapshot_manager(&self) -> Arc<SnapshotManager> {
         self.inner.transaction_state.snapshot_manager()
     }
-
     pub(crate) fn mvcc_vacuum_cutoff_xid(&self) -> Xid {
         self.mvcc_cutoff_xid(true)
     }
-
     pub(crate) fn mvcc_vacuum_cutoff_xid_for(&self, collection: &str) -> RedDBResult<Xid> {
         let addressable_by_as_of = collection != super::control_events::CONTROL_EVENTS_COLLECTION
             && (collection.starts_with("red_")
@@ -2120,7 +2029,6 @@ impl RedDBRuntime {
                 || self.vcs_is_versioned(collection)?);
         Ok(self.mvcc_cutoff_xid(addressable_by_as_of))
     }
-
     fn mvcc_cutoff_xid(&self, honor_commit_pins: bool) -> Xid {
         let manager = self.inner.transaction_state.snapshot_manager();
         let next_xid = manager.peek_next_xid();
@@ -2139,7 +2047,6 @@ impl RedDBRuntime {
         }
         cutoff
     }
-
     pub fn current_txn_own_xids(&self) -> std::collections::HashSet<Xid> {
         self.inner
             .transaction_state
@@ -2164,7 +2071,6 @@ mod b109a_document_mvcc_tests {
         clear_current_connection_id, set_current_connection_id,
     };
     use reddb_types::Value;
-
     struct ConnGuard(u64);
     impl ConnGuard {
         fn enter(conn_id: u64) -> Self {
@@ -2182,13 +2088,11 @@ mod b109a_document_mvcc_tests {
             }
         }
     }
-
     fn exec_conn(rt: &RedDBRuntime, conn_id: u64, sql: &str) -> RuntimeQueryResult {
         let _guard = ConnGuard::enter(conn_id);
         rt.execute_query(sql)
             .unwrap_or_else(|e| panic!("{conn_id} {sql} {e}"))
     }
-
     fn doc_tuples(res: &RuntimeQueryResult) -> Vec<(i64, i64)> {
         res.result
             .records
@@ -2208,7 +2112,6 @@ mod b109a_document_mvcc_tests {
             })
             .collect()
     }
-
     fn b138_open(path: &std::path::Path) -> RedDBRuntime {
         let rt = RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(path)
@@ -2218,10 +2121,8 @@ mod b109a_document_mvcc_tests {
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     }
-
     const B138_READ: &str = "SELECT doc_id, score FROM docs ORDER BY doc_id";
     const B138_INSERT: &str = r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":1,"score":10})"#;
-
     #[test]
     fn b138_grouped_documents_coalesce_eight_writers() {
         use std::sync::mpsc;
@@ -2271,7 +2172,6 @@ mod b109a_document_mvcc_tests {
             (1..=8).map(|id| (id, 10)).collect::<Vec<_>>()
         );
     }
-
     #[test]
     fn b138_checkpoint_and_repeatable_read_during_document_commit() {
         use std::sync::mpsc;
@@ -2312,7 +2212,6 @@ mod b109a_document_mvcc_tests {
             vec![(1, 10)]
         );
     }
-
     #[test]
     fn b138_failed_document_append_rolls_back_xid_and_reopens_empty() {
         use std::sync::atomic::Ordering;
@@ -2338,7 +2237,6 @@ mod b109a_document_mvcc_tests {
         }
         assert!(doc_tuples(&exec_conn(&b138_open(&path), 2, B138_READ)).is_empty());
     }
-
     #[test]
     fn b138_noneligible_document_inserts_keep_fenced_publication() {
         use crate::api::DurabilityMode;
@@ -2371,7 +2269,6 @@ mod b109a_document_mvcc_tests {
         DOCUMENT_BEFORE_WAIT.with(|hook| assert!(hook.take().is_some()));
         assert_eq!(doc_tuples(&exec_conn(&rt, 1, B138_READ)).len(), 5);
     }
-
     fn verify_rr_cycle(rt: &RedDBRuntime, insert_id: i64, update_id: i64, delete_id: i64) {
         let full_sql = "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC";
         let page_sql =
@@ -2462,13 +2359,11 @@ mod b109a_document_mvcc_tests {
         let post_commit_full = doc_tuples(&exec_conn(rt, 20, full_sql));
         assert_eq!(post_commit_full, auto_full);
     }
-
     #[test]
     fn b109a_document_repeatable_read_isolates_concurrent_insert_update_delete_resident_and_reopened(
     ) {
         let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b109a_docs.rdb");
-
         {
             let rt =
                 RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path)).expect("");

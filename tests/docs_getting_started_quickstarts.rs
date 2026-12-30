@@ -73,16 +73,13 @@ fn run_quickstart(file: &str) {
     let path = getting_started_dir().join(file);
     let markdown =
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
-
     let fences = sql_fences(&markdown);
     assert!(!fences.is_empty());
     let needs_connection = markdown.contains("CHECKPOINT") || markdown.contains("AS OF");
     if needs_connection {
         set_current_connection_id(1);
     }
-
     let rt = RedDBRuntime::in_memory().unwrap_or_else(|err| panic!("{file} {err}"));
-
     let mut executed = 0usize;
     let mut produced_row = false;
     for fence in &fences {
@@ -99,11 +96,9 @@ fn run_quickstart(file: &str) {
             }
         }
     }
-
     if needs_connection {
         clear_current_connection_id();
     }
-
     assert!(executed >= 3);
     assert!(produced_row);
 }

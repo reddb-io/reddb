@@ -82,7 +82,6 @@ fn http_post_json(agent: &ureq::Agent, url: &str, payload: &JsonValue) -> JsonVa
         .post(url)
         .header("content-type", "application/json")
         .send(body);
-
     let mut response = response.unwrap_or_else(|err| panic!("{url} {err}"));
     let status = response.status().as_u16();
     let body = response.body_mut().read_to_string().expect("");
@@ -101,7 +100,6 @@ fn json_object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
 fn seed_comments(rt: &RedDBRuntime) {
     let entity = EntityUseCases::new(rt);
     let mut inserted = 0usize;
-
     for topic in TOPICS {
         for index in 0..COMMENTS_PER_TOPIC {
             let comment = format!("{} {} {}", topic.keyword, topic.slug, index);
@@ -119,7 +117,6 @@ fn seed_comments(rt: &RedDBRuntime) {
             inserted += 1;
         }
     }
-
     assert_eq!(inserted, TOPICS.len() * COMMENTS_PER_TOPIC);
 }
 
@@ -136,7 +133,6 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
             break pos + 4;
         }
     };
-
     let header = String::from_utf8(buffer[..header_end].to_vec()).expect("");
     let request_line = header.lines().next().unwrap_or_default();
     let path = request_line
@@ -155,7 +151,6 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
             }
         })
         .unwrap_or(0);
-
     while buffer.len() < header_end + content_length {
         let read = stream.read(&mut chunk).expect("");
         if read == 0 {
@@ -163,7 +158,6 @@ fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
-
     (
         path,
         buffer[header_end..header_end + content_length].to_vec(),
@@ -200,7 +194,6 @@ fn embedding_response(body: &[u8]) -> JsonValue {
             .collect(),
         other => panic!("{other:?}"),
     };
-
     let data = inputs
         .iter()
         .enumerate()
@@ -212,7 +205,6 @@ fn embedding_response(body: &[u8]) -> JsonValue {
                 .position(|candidate| candidate.slug == topic.slug)
                 .expect("");
             embedding[topic_index] = 1.0;
-
             let mut item = Map::new();
             item.insert("object".to_string(), JsonValue::String("embedding".into()));
             item.insert("index".to_string(), JsonValue::Number(index as f64));
@@ -228,7 +220,6 @@ fn embedding_response(body: &[u8]) -> JsonValue {
             JsonValue::Object(item)
         })
         .collect::<Vec<_>>();
-
     let token_count = inputs.len() as f64;
     json_object(vec![
         ("object", JsonValue::String("list".into())),
@@ -254,7 +245,6 @@ fn prompt_response(body: &[u8]) -> JsonValue {
         .and_then(JsonValue::as_str)
         .unwrap_or_default();
     let topic = topic_for_text(prompt);
-
     json_object(vec![
         ("id", JsonValue::String("chatcmpl_mock".into())),
         ("object", JsonValue::String("chat.completion".into())),
@@ -287,7 +277,6 @@ fn prompt_response(body: &[u8]) -> JsonValue {
 fn spawn_mock_openai_server() -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
-
     let handle = thread::spawn(move || {
         for _ in 0..EXPECTED_AI_REQUESTS {
             let (mut stream, _) = listener.accept().expect("");
@@ -300,7 +289,6 @@ fn spawn_mock_openai_server() -> (String, thread::JoinHandle<()>) {
             write_http_json(&mut stream, &response);
         }
     });
-
     (format!("http://{addr}/v1"), handle)
 }
 
@@ -338,10 +326,8 @@ fn grouped_cluster_prompts(assignments: &[ClusterAssignment]) -> (Vec<i32>, Vec<
             .or_default()
             .push(assignment);
     }
-
     let mut cluster_ids = Vec::with_capacity(by_cluster.len());
     let mut prompts = Vec::with_capacity(by_cluster.len());
-
     for (cluster_id, items) in by_cluster {
         cluster_ids.push(cluster_id);
         let examples = items
@@ -354,7 +340,6 @@ fn grouped_cluster_prompts(assignments: &[ClusterAssignment]) -> (Vec<i32>, Vec<
             "Você está rotulando um cluster de comentários. Responda somente com um category_id curto em lowercase e com hífen.\nExemplos:\n{examples}"
         ));
     }
-
     (cluster_ids, prompts)
 }
 
@@ -389,7 +374,6 @@ fn check_comment_pipeline() {
     ready.body_mut().read_to_vec().expect("");
     drop(ready);
     let query = rt.runtime();
-
     let embedding_payload: JsonValue = from_str(
         r#"{
             "provider": "openai",
@@ -424,7 +408,6 @@ fn check_comment_pipeline() {
             .unwrap_or_else(|| panic!("{embeddings}")),
         200
     );
-
     let cluster_payload: JsonValue = from_str(
         r#"{
             "collection": "comment_embeddings",
@@ -447,13 +430,10 @@ fn check_comment_pipeline() {
             .expect(""),
         200
     );
-
     let assignments = cluster_assignments(&clusters);
     assert_eq!(assignments.len(), 200);
-
     let (cluster_ids, prompts) = grouped_cluster_prompts(&assignments);
     assert_eq!(cluster_ids.len(), TOPIC_COUNT);
-
     let prompt_payload = json_object(vec![
         ("provider", JsonValue::String("openai".into())),
         ("model", JsonValue::String("gpt-4.1-mini".into())),
@@ -470,7 +450,6 @@ fn check_comment_pipeline() {
         .and_then(JsonValue::as_array)
         .expect("");
     assert_eq!(outputs.len(), TOPIC_COUNT);
-
     let mut category_by_cluster = BTreeMap::new();
     for (cluster_id, output) in cluster_ids.iter().zip(outputs.iter()) {
         let category_id = output
@@ -480,7 +459,6 @@ fn check_comment_pipeline() {
             .expect("");
         category_by_cluster.insert(*cluster_id, category_id);
     }
-
     for assignment in &assignments {
         let category_id = category_by_cluster.get(&assignment.cluster_id).expect("");
         query
@@ -492,10 +470,8 @@ fn check_comment_pipeline() {
             })
             .expect("");
     }
-
     let grouped = query
         .exec("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC");
-
     assert_eq!(grouped.result.records.len(), TOPIC_COUNT);
     for record in &grouped.result.records {
         let total = record
@@ -508,7 +484,6 @@ fn check_comment_pipeline() {
             .expect("");
         assert_eq!(total, COMMENTS_PER_TOPIC as i64);
     }
-
     let mut seen_categories = grouped
         .result
         .records
@@ -519,12 +494,10 @@ fn check_comment_pipeline() {
         })
         .collect::<Vec<_>>();
     seen_categories.sort();
-
     let mut expected_categories = TOPICS
         .iter()
         .map(|topic| topic.slug.to_string())
         .collect::<Vec<_>>();
     expected_categories.sort();
-
     assert_eq!(seen_categories, expected_categories);
 }

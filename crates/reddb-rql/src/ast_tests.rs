@@ -4,7 +4,6 @@ use reddb_types::types::Value;
 #[cfg(test)]
 mod query_tests {
     use super::*;
-
     #[test]
     fn test_table_query_builder() {
         let query = QueryExpr::table("hosts")
@@ -18,7 +17,6 @@ mod query_tests {
             ))
             .limit(100)
             .build();
-
         if let QueryExpr::Table(tq) = query {
             assert_eq!(tq.table, "hosts");
             assert_eq!(tq.alias, Some("h".to_string()));
@@ -28,7 +26,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_graph_query_builder() {
         let query = QueryExpr::graph()
@@ -37,7 +34,6 @@ mod query_tests {
             .edge(EdgePattern::new("h", "s").of_label("has_service"))
             .return_field(FieldRef::node_id("h"))
             .build();
-
         if let QueryExpr::Graph(gq) = query {
             assert_eq!(gq.pattern.nodes.len(), 2);
             assert_eq!(gq.pattern.edges.len(), 1);
@@ -46,7 +42,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_path_query_builder() {
         let query = QueryExpr::path(
@@ -57,7 +52,6 @@ mod query_tests {
         .via_label("connects_to")
         .max_length(5)
         .build();
-
         if let QueryExpr::Path(pq) = query {
             assert_eq!(pq.via.len(), 2);
             assert_eq!(pq.max_length, 5);
@@ -65,7 +59,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_join_query_builder() {
         let query = QueryExpr::table("hosts")
@@ -94,7 +87,6 @@ mod query_tests {
             .limit(25)
             .return_field(FieldRef::column("h", "ip"))
             .build();
-
         if let QueryExpr::Join(jq) = query {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             assert!(matches!(*jq.right, QueryExpr::Graph(_)));
@@ -106,7 +98,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_table_join_query_builder() {
         let query = QueryExpr::table("hosts")
@@ -120,7 +111,6 @@ mod query_tests {
             )
             .return_field(FieldRef::column("h", "id"))
             .build();
-
         if let QueryExpr::Join(jq) = query {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             assert!(matches!(*jq.right, QueryExpr::Table(_)));
@@ -129,7 +119,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_vector_join_query_builder() {
         let vector = VectorQuery::new("embeddings", VectorSource::Literal(vec![0.1, 0.2]));
@@ -145,7 +134,6 @@ mod query_tests {
             .right_alias("sim")
             .return_field(FieldRef::column("d", "id"))
             .build();
-
         if let QueryExpr::Join(jq) = query {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             match jq.right.as_ref() {
@@ -157,7 +145,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_path_join_query_builder() {
         let path = PathQuery::new(NodeSelector::by_id("host:a"), NodeSelector::by_id("host:b"))
@@ -174,7 +161,6 @@ mod query_tests {
             .right_alias("p")
             .return_field(FieldRef::column("h", "id"))
             .build();
-
         if let QueryExpr::Join(jq) = query {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             match jq.right.as_ref() {
@@ -186,7 +172,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_hybrid_join_query_builder() {
         let hybrid = HybridQuery::new(
@@ -205,7 +190,6 @@ mod query_tests {
             .right_alias("hy")
             .return_field(FieldRef::column("d", "id"))
             .build();
-
         if let QueryExpr::Join(jq) = query {
             assert!(matches!(*jq.left, QueryExpr::Table(_)));
             match jq.right.as_ref() {
@@ -217,7 +201,6 @@ mod query_tests {
             panic!();
         }
     }
-
     #[test]
     fn test_cte_builder() {
         let inner_query = QueryExpr::table("hosts")
@@ -227,13 +210,10 @@ mod query_tests {
                 Value::text("Linux".to_string()),
             ))
             .build();
-
         let main_query = QueryExpr::table("linux_hosts").select("ip").build();
-
         let query_with_cte = CteQueryBuilder::new()
             .cte("linux_hosts", inner_query)
             .build(main_query);
-
         assert!(query_with_cte.with_clause.is_some());
         let with_clause = query_with_cte.with_clause.unwrap();
         assert_eq!(with_clause.ctes.len(), 1);
@@ -241,7 +221,6 @@ mod query_tests {
         assert!(!with_clause.ctes[0].recursive);
         assert!(!with_clause.has_recursive);
     }
-
     #[test]
     fn test_recursive_cte() {
         let base_query = QueryExpr::table("hosts")
@@ -251,31 +230,24 @@ mod query_tests {
                 Value::text("192.168.1.1".to_string()),
             ))
             .build();
-
         let main_query = QueryExpr::table("reachable").select("ip").build();
-
         let query_with_cte = CteQueryBuilder::new()
             .recursive_cte("reachable", base_query)
             .build(main_query);
-
         assert!(query_with_cte.with_clause.is_some());
         let with_clause = query_with_cte.with_clause.unwrap();
         assert!(with_clause.has_recursive);
         assert!(with_clause.ctes[0].recursive);
     }
-
     #[test]
     fn test_cte_with_columns() {
         let inner = QueryExpr::table("hosts").build();
         let main = QueryExpr::table("h").build();
-
         let cte =
             CteDefinition::new("h", inner).with_columns(vec!["id".to_string(), "name".to_string()]);
-
         assert_eq!(cte.columns.len(), 2);
         assert_eq!(cte.columns[0], "id");
         assert_eq!(cte.columns[1], "name");
-
         let query = QueryWithCte::with_ctes(WithClause::new().add(cte), main);
         assert!(query.with_clause.is_some());
     }

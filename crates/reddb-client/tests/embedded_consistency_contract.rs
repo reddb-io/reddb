@@ -16,7 +16,6 @@ async fn embedded_single_node_satisfies_strong_and_bounded_reads() {
     db.query("INSERT INTO readings (id) VALUES (1)")
         .await
         .expect("");
-
     for options in [
         QueryOptions::strong(),
         QueryOptions::bounded_staleness(Duration::ZERO),
@@ -92,7 +91,6 @@ async fn embedded_single_file_reopens_with_committed_data() {
     } else {
         format!("file:///{normalized}")
     };
-
     let first = Reddb::connect(&uri).await.expect("");
     first
         .query("CREATE TABLE durable_items (id INTEGER, name TEXT)")
@@ -104,7 +102,6 @@ async fn embedded_single_file_reopens_with_committed_data() {
         .expect("");
     first.close().await.expect("");
     drop(first);
-
     let second = Reddb::connect(&uri).await.expect("");
     let result = second
         .query("SELECT name FROM durable_items WHERE id = 1")
@@ -115,7 +112,6 @@ async fn embedded_single_file_reopens_with_committed_data() {
         && matches!(value, ValueOut::String(name) if name == "persisted")));
     second.close().await.expect("");
     drop(second);
-
     let artifacts = std::fs::read_dir(directory.path())
         .expect("")
         .map(|entry| entry.expect("").path())

@@ -150,7 +150,6 @@ fn a_kill_after_the_restart_loses_no_confirmed_row() {
     }
     process.kill().expect("");
     assert!(!process.wait().expect("").success());
-
     let runtime = open(RedDBOptions::persistent(&path), START);
     let rows = runtime.exec("SELECT id FROM kept");
     assert_eq!(rows.result.records.len(), 40);

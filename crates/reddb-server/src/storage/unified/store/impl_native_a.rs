@@ -13,13 +13,11 @@ impl UnifiedStore {
             .update_physical_header(physical)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn physical_file_header(&self) -> Option<PhysicalFileHeader> {
         self.pager
             .as_ref()
             .and_then(|pager| pager.physical_header().ok())
     }
-
     pub fn write_native_collection_roots(
         &self,
         roots: &BTreeMap<String, u64>,
@@ -28,7 +26,6 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
-
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
@@ -36,7 +33,6 @@ impl UnifiedStore {
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
-
         let data = reddb_file::encode_native_collection_roots_page(roots);
         let checksum = reddb_file::native_store_page_checksum(&data);
         let mut page = Page::new(PageType::NativeMeta, page_id);
@@ -49,7 +45,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         Ok((page_id, checksum))
     }
-
     pub fn read_native_collection_roots(
         &self,
         page_id: u32,
@@ -60,7 +55,6 @@ impl UnifiedStore {
         if page_id == 0 {
             return Ok(BTreeMap::new());
         }
-
         let page = pager
             .read_page(page_id)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
@@ -69,7 +63,6 @@ impl UnifiedStore {
         reddb_file::decode_native_collection_roots_page(content)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn write_native_manifest_summary(
         &self,
         sequence: u64,
@@ -79,7 +72,6 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
-
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
@@ -87,7 +79,6 @@ impl UnifiedStore {
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
-
         let data = reddb_file::encode_native_manifest_summary_page(sequence, events);
         let checksum = reddb_file::native_store_page_checksum(&data);
         let mut page = Page::new(PageType::NativeMeta, page_id);
@@ -100,7 +91,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         Ok((page_id, checksum))
     }
-
     pub fn read_native_manifest_summary(
         &self,
         page_id: u32,
@@ -114,7 +104,6 @@ impl UnifiedStore {
             page_id == 0,
             StoreError::Serialization("native manifest summary page is not set".to_string(),)
         );
-
         let page = pager
             .read_page(page_id)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
@@ -123,7 +112,6 @@ impl UnifiedStore {
         reddb_file::decode_native_manifest_summary_page(content)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn write_native_registry_summary(
         &self,
         summary: &NativeRegistrySummary,
@@ -132,7 +120,6 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
-
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
@@ -140,7 +127,6 @@ impl UnifiedStore {
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
-
         let data = reddb_file::encode_native_registry_summary_page(summary);
         let checksum = reddb_file::native_store_page_checksum(&data);
         let mut page = Page::new(PageType::NativeMeta, page_id);

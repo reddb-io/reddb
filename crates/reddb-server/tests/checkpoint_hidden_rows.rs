@@ -147,7 +147,6 @@ fn one_row_of_an_open_transaction_does_not_copy_the_collection() {
     expected_writer.push("n_900000".into());
     expected_writer.sort();
     assert_eq!(writer, expected_writer);
-
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     assert_eq!(notes(&runtime, 2, all), writer);
@@ -168,7 +167,6 @@ fn a_store_closed_with_the_transaction_open_scrubs_clean() {
     let committed = notes(&runtime, 1, all);
     run(&runtime, 2, "BEGIN");
     insert_rows(&runtime, 2, 900_000..900_001);
-
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     close_and_scrub(runtime, &path);
     assert_eq!(notes(&open(&path), 1, all), committed);
@@ -188,7 +186,6 @@ fn a_rolled_back_row_does_not_copy_the_collection() {
         .iter()
         .any(|note| note == "n_900000"));
     run(&runtime, 2, "ROLLBACK");
-
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     close_and_scrub(runtime, &path);
@@ -211,7 +208,6 @@ fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
     );
     let writer = notes(&runtime, 2, all);
     assert!(writer.iter().any(|note| note == "replaced"));
-
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     assert_eq!(notes(&runtime, 2, all), writer);
@@ -240,7 +236,6 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
         .expect("");
     let on_disk = ids.into_iter().min().expect("");
     assert!(manager.get_with(on_disk, |_| ()).is_none());
-
     let mut asked = false;
     manager
         .try_for_each_entity(usize::MAX, |_| {
@@ -260,7 +255,6 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     assert!(asked);
     assert!(manager.get_with(on_disk, |_| ()).is_some());
     drop(manager);
-
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     close_and_scrub(runtime, &path);
@@ -301,7 +295,6 @@ fn a_large_commit_does_not_copy_the_other_changed_tables() {
         1,
         &format!("INSERT INTO large (id, n) VALUES {}", rows.join(",")),
     );
-
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     let all = "SELECT content FROM c";
     let committed = notes(&runtime, 1, all);

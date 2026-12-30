@@ -39,12 +39,10 @@ impl HypertableSpec {
             chunks_complete: false,
         }
     }
-
     pub fn with_complete_chunks(mut self) -> Self {
         self.chunks_complete = true;
         self
     }
-
     pub(crate) fn time_of(&self, entity: &UnifiedEntity, schema: Option<&[String]>) -> RowTime {
         let row = match &entity.data {
             EntityData::TimeSeries(point) => return self.on_axis(point.timestamp_ns),
@@ -70,7 +68,6 @@ impl HypertableSpec {
             Some(_) => RowTime::NoChunk,
         }
     }
-
     fn on_axis(&self, time: u64) -> RowTime {
         if i64::try_from(self.chunk_end_exclusive(time)).is_ok() {
             RowTime::At(time)
@@ -78,7 +75,6 @@ impl HypertableSpec {
             RowTime::NoChunk
         }
     }
-
     pub fn from_interval_string(
         name: impl Into<String>,
         time_column: impl Into<String>,
@@ -90,7 +86,6 @@ impl HypertableSpec {
         }
         Some(Self::new(name, time_column, ns))
     }
-
     pub fn with_ttl(mut self, ttl: &str) -> Option<Self> {
         let ns = parse_duration_ns(ttl)?;
         if ns == 0 {
@@ -99,16 +94,13 @@ impl HypertableSpec {
         self.default_ttl_ns = Some(ns);
         Some(self)
     }
-
     pub fn with_ttl_ns(mut self, ttl_ns: u64) -> Self {
         self.default_ttl_ns = if ttl_ns == 0 { None } else { Some(ttl_ns) };
         self
     }
-
     pub fn chunk_start(&self, timestamp_ns: u64) -> u64 {
         (timestamp_ns / self.chunk_interval_ns) * self.chunk_interval_ns
     }
-
     pub fn chunk_end_exclusive(&self, timestamp_ns: u64) -> u64 {
         self.chunk_start(timestamp_ns)
             .saturating_add(self.chunk_interval_ns)
@@ -152,18 +144,15 @@ impl ChunkMeta {
             columnar_page: None,
         }
     }
-
     pub fn format(&self) -> ChunkFormat {
         match self.columnar_page {
             Some(_) => ChunkFormat::ColumnarV1,
             None => ChunkFormat::Row,
         }
     }
-
     pub fn is_columnar(&self) -> bool {
         matches!(self.format(), ChunkFormat::ColumnarV1)
     }
-
     pub fn observe(&mut self, ts_ns: u64) {
         self.row_count += 1;
         if ts_ns < self.min_ts_ns {
@@ -173,11 +162,9 @@ impl ChunkMeta {
             self.max_ts_ns = ts_ns;
         }
     }
-
     pub fn effective_ttl_ns(&self, default_ttl_ns: Option<u64>) -> Option<u64> {
         self.ttl_override_ns.or(default_ttl_ns)
     }
-
     pub fn expiry_ns(&self, default_ttl_ns: Option<u64>) -> Option<u64> {
         let ttl = self.effective_ttl_ns(default_ttl_ns)?;
         if self.row_count == 0 {
@@ -185,7 +172,6 @@ impl ChunkMeta {
         }
         Some(self.max_ts_ns.saturating_add(ttl))
     }
-
     pub fn is_expired_at(&self, now_ns: u64, default_ttl_ns: Option<u64>) -> bool {
         match self.expiry_ns(default_ttl_ns) {
             Some(expiry) => now_ns >= expiry,
@@ -276,7 +262,6 @@ impl SealedColumnBlock {
             proof_state: AtomicU8::new(state),
         }
     }
-
     pub(crate) fn without_clock_proof(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
@@ -315,7 +300,6 @@ impl SealedColumnBlock {
         }
         Some(proof.count_inclusive(start_ns, end_ns))
     }
-
     pub(crate) fn install_clock_proof_and_account(
         &self,
         proof: Option<ClockScheduleProof>,
@@ -342,7 +326,6 @@ impl SealedColumnBlock {
             }
         }
     }
-
     pub(crate) fn evict_clock_proof_and_account(&self, counter: &AtomicU64) -> usize {
         let evicted = {
             let mut guard = self.clock_proof.write();
@@ -415,7 +398,6 @@ impl HypertableRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn register(&self, spec: HypertableSpec) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -426,7 +408,6 @@ impl HypertableRegistry {
         guard.rows_without_chunk.remove(&spec.name);
         guard.specs.insert(spec.name.clone(), spec);
     }
-
     pub fn get(&self, name: &str) -> Option<HypertableSpec> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -434,7 +415,6 @@ impl HypertableRegistry {
         };
         guard.specs.get(name).cloned()
     }
-
     pub fn list(&self) -> Vec<HypertableSpec> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -442,13 +422,11 @@ impl HypertableRegistry {
         };
         guard.specs.values().cloned().collect()
     }
-
     pub fn unregister(&self, name: &str) -> Option<HypertableSpec> {
         let spec = self.get(name);
         self.drop_hypertable(name);
         spec
     }
-
     pub fn route(&self, hypertable: &str, timestamp_ns: u64) -> Option<ChunkId> {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -471,7 +449,6 @@ impl HypertableRegistry {
         meta.observe(timestamp_ns);
         Some(id)
     }
-
     pub(crate) fn list_rows<'a>(
         &self,
         spec: &HypertableSpec,
@@ -487,7 +464,6 @@ impl HypertableRegistry {
         }
         self.add_stored_chunks(&spec.name, &found);
     }
-
     pub(crate) fn add_stored_chunks(&self, hypertable: &str, found: &StoredChunks) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -524,7 +500,6 @@ impl HypertableRegistry {
             inner.sql_projections.remove(hypertable);
         }
     }
-
     pub(crate) fn set_chunks_complete(&self, hypertable: &str) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -537,7 +512,6 @@ impl HypertableRegistry {
             spec.chunks_complete = true;
         }
     }
-
     pub(crate) fn count_window_hint(&self, name: &str, start: u64, end: u64) -> Option<u64> {
         let guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let mut rows = 0u64;
@@ -554,7 +528,6 @@ impl HypertableRegistry {
         }
         Some(rows)
     }
-
     pub fn show_chunks(&self, hypertable: &str) -> Vec<ChunkMeta> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -567,7 +540,6 @@ impl HypertableRegistry {
             .map(|(_, meta)| meta.clone())
             .collect()
     }
-
     pub fn drop_chunks_before(&self, hypertable: &str, cutoff_ns: u64) -> Vec<ChunkMeta> {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -593,7 +565,6 @@ impl HypertableRegistry {
         }
         dropped
     }
-
     pub fn sweep_expired(&self, hypertable: &str, now_ns: u64) -> Vec<ChunkMeta> {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -624,7 +595,6 @@ impl HypertableRegistry {
         }
         dropped
     }
-
     pub fn sweep_all_expired(&self, now_ns: u64) -> Vec<(String, ChunkMeta)> {
         let names: Vec<String> = {
             let guard = match self.inner.lock() {
@@ -641,7 +611,6 @@ impl HypertableRegistry {
         }
         out
     }
-
     pub fn set_default_ttl_ns(&self, hypertable: &str, ttl_ns: Option<u64>) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -658,7 +627,6 @@ impl HypertableRegistry {
             None => false,
         }
     }
-
     pub fn set_chunk_ttl_ns(&self, id: &ChunkId, ttl_ns: Option<u64>) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -672,7 +640,6 @@ impl HypertableRegistry {
             false
         }
     }
-
     pub fn chunks_expiring_within(
         &self,
         hypertable: &str,
@@ -701,7 +668,6 @@ impl HypertableRegistry {
             })
             .collect()
     }
-
     pub fn seal_chunk(&self, id: &ChunkId) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -714,7 +680,6 @@ impl HypertableRegistry {
             false
         }
     }
-
     pub fn seal_chunk_columnar(&self, id: &ChunkId, page: PageLocation, bytes: Vec<u8>) -> bool {
         self.seal_shared_block(
             id,
@@ -735,7 +700,6 @@ impl HypertableRegistry {
     pub fn is_clock_proof_pressure_shed(&self) -> bool {
         self.clock_proof_pressure_shed.load(Ordering::Relaxed)
     }
-
     pub fn evict_clock_proofs(&self) -> usize {
         let blocks: Vec<Arc<SealedColumnBlock>> = {
             let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -753,7 +717,6 @@ impl HypertableRegistry {
         record_ts_clock_proof_evicted(evicted_count);
         reclaimed
     }
-
     pub(crate) fn install_block_clock_proof(
         &self,
         block: &SealedColumnBlock,
@@ -764,7 +727,6 @@ impl HypertableRegistry {
         }
         let _ = block.install_clock_proof_and_account(proof, &self.clock_proof_bytes);
     }
-
     pub(crate) fn count_sealed_block_range(
         &self,
         block: &SealedColumnBlock,
@@ -790,7 +752,6 @@ impl HypertableRegistry {
             }
         }
     }
-
     pub(crate) fn projection_seal(
         &self,
         name: &str,
@@ -798,7 +759,6 @@ impl HypertableRegistry {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.projection_seals.get(name).copied()
     }
-
     pub(crate) fn remember_projection_seal(
         &self,
         name: &str,
@@ -807,7 +767,6 @@ impl HypertableRegistry {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.projection_seals.insert(name.to_owned(), seal);
     }
-
     pub(crate) fn want_value_types(&self, name: &str) {
         let mut wanted = self
             .wanted_value_types
@@ -815,7 +774,6 @@ impl HypertableRegistry {
             .unwrap_or_else(|p| p.into_inner());
         wanted.insert(name.to_owned());
     }
-
     pub(crate) fn take_wanted_value_types(&self) -> std::collections::BTreeSet<String> {
         let mut wanted = self
             .wanted_value_types
@@ -823,7 +781,6 @@ impl HypertableRegistry {
             .unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut wanted)
     }
-
     pub(crate) fn remember_value_types(
         &self,
         name: &str,
@@ -842,19 +799,16 @@ impl HypertableRegistry {
         }
         true
     }
-
     pub(crate) fn publish_sql_projection(&self, name: &str, projection: SqlProjection) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .sql_projections
             .insert(name.to_owned(), Arc::new(projection));
     }
-
     pub(crate) fn sql_projection(&self, name: &str) -> Option<Arc<SqlProjection>> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.sql_projections.get(name).cloned()
     }
-
     pub(crate) fn seal_shared_block(
         &self,
         id: &ChunkId,
@@ -886,7 +840,6 @@ impl HypertableRegistry {
             false
         }
     }
-
     pub fn restore_columnar_block(&self, id: &ChunkId, bytes: Vec<u8>) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -913,11 +866,9 @@ impl HypertableRegistry {
             false
         }
     }
-
     pub fn columnar_block(&self, id: &ChunkId) -> Option<Vec<u8>> {
         self.shared_block(id).map(|block| block.bytes.clone())
     }
-
     pub(crate) fn shared_block(&self, id: &ChunkId) -> Option<Arc<SealedColumnBlock>> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -928,7 +879,6 @@ impl HypertableRegistry {
             .get(&(id.hypertable.clone(), id.start_ns))
             .cloned()
     }
-
     pub fn total_rows(&self, hypertable: &str) -> u64 {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -941,7 +891,6 @@ impl HypertableRegistry {
             .map(|(_, meta)| meta.row_count)
             .sum()
     }
-
     pub fn names(&self) -> Vec<String> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -949,7 +898,6 @@ impl HypertableRegistry {
         };
         guard.specs.keys().cloned().collect()
     }
-
     pub fn is_empty(&self) -> bool {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -957,7 +905,6 @@ impl HypertableRegistry {
         };
         guard.specs.is_empty() && guard.chunks.is_empty()
     }
-
     pub fn snapshot_chunks(&self) -> Vec<ChunkMeta> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -965,7 +912,6 @@ impl HypertableRegistry {
         };
         guard.chunks.values().cloned().collect()
     }
-
     pub fn restore_chunk(&self, meta: ChunkMeta) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -974,7 +920,6 @@ impl HypertableRegistry {
         let key = (meta.id.hypertable.clone(), meta.id.start_ns);
         guard.chunks.insert(key, meta);
     }
-
     pub fn drop_hypertable(&self, name: &str) -> usize {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -1000,7 +945,6 @@ impl HypertableRegistry {
         }
         keys.len()
     }
-
     pub fn select_compaction_candidates(
         &self,
         hypertable: &str,
@@ -1020,7 +964,6 @@ impl HypertableRegistry {
         let mut groups: Vec<Vec<ChunkId>> = Vec::new();
         let mut current: Vec<ChunkId> = Vec::new();
         let mut current_rows: u64 = 0;
-
         for meta in candidates {
             if !current.is_empty() && current_rows + meta.row_count > max_rows_per_group {
                 if current.len() >= min_chunks {
@@ -1036,10 +979,8 @@ impl HypertableRegistry {
         if current.len() >= min_chunks {
             groups.push(current);
         }
-
         groups
     }
-
     pub fn compact_columnar_chunks(
         &self,
         hypertable: &str,
@@ -1049,7 +990,6 @@ impl HypertableRegistry {
         granule_size: u32,
     ) -> Result<ChunkId, CompactionError> {
         crate::bail_if!(source_ids.len() < 2, CompactionError::InsufficientSources);
-
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -1081,7 +1021,6 @@ impl HypertableRegistry {
         let row_count = all_points.len() as u64;
         let min_ts_ns = all_points.first().map(|p| p.timestamp_ns).unwrap_or(0);
         let max_ts_ns = all_points.last().map(|p| p.timestamp_ns).unwrap_or(0);
-
         let ts_bytes: Vec<u8> = all_points
             .iter()
             .flat_map(|p| p.timestamp_ns.to_le_bytes())
@@ -1090,7 +1029,6 @@ impl HypertableRegistry {
             .iter()
             .flat_map(|p| p.value.to_le_bytes())
             .collect();
-
         let merged_bytes = write_column_block(
             merged_chunk_id,
             schema_ref,
@@ -1126,13 +1064,11 @@ impl HypertableRegistry {
             })
             .max()
             .unwrap();
-
         let merged_id = ChunkId {
             hypertable: hypertable.to_string(),
             start_ns: merged_start_ns,
         };
         let merged_page = PageLocation::new(0, 0, merged_bytes.len() as u32);
-
         let mut merged_meta = ChunkMeta::new(merged_id.clone(), merged_end_ns_exclusive);
         merged_meta.row_count = row_count;
         merged_meta.min_ts_ns = min_ts_ns;
@@ -1152,7 +1088,6 @@ impl HypertableRegistry {
             self.clock_proof_bytes
                 .fetch_add(added_proof_bytes as u64, Ordering::Relaxed);
         }
-
         let merged_key = (hypertable.to_string(), merged_start_ns);
         guard.sql_projections.remove(hypertable);
         guard.chunks.insert(merged_key.clone(), merged_meta);
@@ -1162,7 +1097,6 @@ impl HypertableRegistry {
                 record_ts_clock_proof_evicted(1);
             }
         }
-
         for id in source_ids {
             if id.start_ns == merged_start_ns && id.hypertable == hypertable {
                 continue;
@@ -1176,7 +1110,6 @@ impl HypertableRegistry {
                 }
             }
         }
-
         Ok(merged_id)
     }
 }
@@ -1229,10 +1162,8 @@ impl std::error::Error for CompactionError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const DAY_NS: u64 = 86_400_000_000_000;
     const HOUR_NS: u64 = 3_600_000_000_000;
-
     #[test]
     fn chunk_start_aligns_to_interval_floor() {
         let spec = HypertableSpec::new("m", "ts", DAY_NS);
@@ -1241,7 +1172,6 @@ mod tests {
         assert_eq!(spec.chunk_start(DAY_NS), DAY_NS);
         assert_eq!(spec.chunk_start(3 * DAY_NS + 123), 3 * DAY_NS);
     }
-
     #[test]
     fn interval_string_accepts_duration_units() {
         let s = HypertableSpec::from_interval_string("m", "ts", "1d").unwrap();
@@ -1251,7 +1181,6 @@ mod tests {
         assert!(HypertableSpec::from_interval_string("m", "ts", "raw").is_none());
         assert!(HypertableSpec::from_interval_string("m", "ts", "garbage").is_none());
     }
-
     #[test]
     fn route_allocates_chunk_on_first_write() {
         let reg = HypertableRegistry::new();
@@ -1266,7 +1195,6 @@ mod tests {
         assert_eq!(chunks[0].max_ts_ns, DAY_NS + 100);
         assert_eq!(chunks[0].end_ns_exclusive, 2 * DAY_NS);
     }
-
     #[test]
     fn route_groups_writes_within_same_chunk() {
         let reg = HypertableRegistry::new();
@@ -1279,7 +1207,6 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].row_count, 4);
     }
-
     #[test]
     fn route_splits_writes_across_adjacent_chunks() {
         let reg = HypertableRegistry::new();
@@ -1292,13 +1219,11 @@ mod tests {
         assert!(chunks[0].id.start_ns <= chunks[1].id.start_ns);
         assert!(chunks[1].id.start_ns <= chunks[2].id.start_ns);
     }
-
     #[test]
     fn route_returns_none_for_unknown_hypertable() {
         let reg = HypertableRegistry::new();
         assert!(reg.route("nope", 0).is_none());
     }
-
     #[test]
     fn drop_chunks_before_removes_matching_chunks() {
         let reg = HypertableRegistry::new();
@@ -1306,14 +1231,12 @@ mod tests {
         reg.route("m", 0).unwrap();
         reg.route("m", DAY_NS).unwrap();
         reg.route("m", 2 * DAY_NS + 5).unwrap();
-
         let dropped = reg.drop_chunks_before("m", DAY_NS);
         assert_eq!(dropped.len(), 2);
         let remaining = reg.show_chunks("m");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id.start_ns, 2 * DAY_NS);
     }
-
     #[test]
     fn show_chunks_is_ordered_by_start() {
         let reg = HypertableRegistry::new();
@@ -1324,7 +1247,6 @@ mod tests {
         let starts: Vec<u64> = reg.show_chunks("m").iter().map(|c| c.id.start_ns).collect();
         assert_eq!(starts, vec![DAY_NS, 2 * DAY_NS, 5 * DAY_NS, 7 * DAY_NS]);
     }
-
     #[test]
     fn seal_chunk_flips_flag() {
         let reg = HypertableRegistry::new();
@@ -1333,7 +1255,6 @@ mod tests {
         assert!(reg.seal_chunk(&id));
         assert!(reg.show_chunks("m")[0].sealed);
     }
-
     #[test]
     fn drop_hypertable_removes_everything() {
         let reg = HypertableRegistry::new();
@@ -1344,7 +1265,6 @@ mod tests {
         assert!(reg.get("m").is_none());
         assert!(reg.show_chunks("m").is_empty());
     }
-
     #[test]
     fn total_rows_sums_every_chunk() {
         let reg = HypertableRegistry::new();
@@ -1357,7 +1277,6 @@ mod tests {
         }
         assert_eq!(reg.total_rows("m"), 1500);
     }
-
     #[test]
     fn names_lists_registered_hypertables() {
         let reg = HypertableRegistry::new();
@@ -1367,7 +1286,6 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["a", "b"]);
     }
-
     #[test]
     fn with_ttl_parses_duration_and_sets_default() {
         let s = HypertableSpec::new("m", "ts", DAY_NS)
@@ -1381,7 +1299,6 @@ mod tests {
             .with_ttl("garbage")
             .is_none());
     }
-
     #[test]
     fn chunk_with_no_rows_never_expires() {
         let meta = ChunkMeta::new(
@@ -1393,7 +1310,6 @@ mod tests {
         );
         assert!(!meta.is_expired_at(u64::MAX, Some(1)));
     }
-
     #[test]
     fn chunk_expires_when_now_crosses_max_ts_plus_ttl() {
         let mut meta = ChunkMeta::new(
@@ -1408,7 +1324,6 @@ mod tests {
         assert!(!meta.is_expired_at(1499, Some(1000)));
         assert!(meta.is_expired_at(1500, Some(1000)));
     }
-
     #[test]
     fn per_chunk_override_wins_over_hypertable_default() {
         let mut meta = ChunkMeta::new(
@@ -1423,7 +1338,6 @@ mod tests {
         assert!(meta.is_expired_at(600, Some(1000)));
         assert!(!meta.is_expired_at(599, Some(1000)));
     }
-
     #[test]
     fn sweep_expired_drops_chunks_past_ttl_and_returns_them() {
         let reg = HypertableRegistry::new();
@@ -1439,7 +1353,6 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id.start_ns, 2 * DAY_NS);
     }
-
     #[test]
     fn sweep_without_ttl_keeps_every_chunk() {
         let reg = HypertableRegistry::new();
@@ -1451,7 +1364,6 @@ mod tests {
         assert!(dropped.is_empty());
         assert_eq!(reg.show_chunks("m").len(), 3);
     }
-
     #[test]
     fn sweep_all_expired_iterates_every_hypertable() {
         let reg = HypertableRegistry::new();
@@ -1464,7 +1376,6 @@ mod tests {
         assert_eq!(dropped[0].0, "fast");
         assert_eq!(reg.show_chunks("slow").len(), 1);
     }
-
     #[test]
     fn set_chunk_ttl_ns_lets_caller_pin_or_shorten() {
         let reg = HypertableRegistry::new();
@@ -1477,7 +1388,6 @@ mod tests {
         let dropped = reg.sweep_expired("m", 10 * HOUR_NS);
         assert_eq!(dropped.len(), 1);
     }
-
     #[test]
     fn snapshot_then_restore_reproduces_registry_identically() {
         let reg = HypertableRegistry::new();
@@ -1489,7 +1399,6 @@ mod tests {
         let id = reg.route("events", 0).unwrap();
         reg.seal_chunk(&id);
         reg.set_chunk_ttl_ns(&id, Some(3 * HOUR_NS));
-
         let specs = reg.list();
         let chunks = reg.snapshot_chunks();
         assert!(!reg.is_empty());
@@ -1524,7 +1433,6 @@ mod tests {
         assert_eq!(routed.start_ns, DAY_NS);
         assert_eq!(restored.show_chunks("metrics").len(), m_before.len());
     }
-
     fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta {
         let mut meta = ChunkMeta::new(
             ChunkId {
@@ -1540,7 +1448,6 @@ mod tests {
         meta.columnar_page = Some(PageLocation::new(7, 0, 1234));
         meta
     }
-
     #[test]
     fn columnar_chunk_evicts_via_sweep_expired_carrying_its_page() {
         let reg = HypertableRegistry::new();
@@ -1555,19 +1462,16 @@ mod tests {
         );
         assert!(reg.show_chunks("metrics").is_empty());
     }
-
     #[test]
     fn columnar_chunk_evicts_via_drop_chunks_before() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("metrics", "ts", DAY_NS));
         reg.restore_chunk(columnar_chunk("metrics", 0, 0));
-
         let dropped = reg.drop_chunks_before("metrics", DAY_NS);
         assert_eq!(dropped.len(), 1);
         assert!(dropped[0].columnar_page.is_some());
         assert!(reg.show_chunks("metrics").is_empty());
     }
-
     #[test]
     fn columnar_and_row_chunks_share_one_eviction_path() {
         let mk = |columnar: bool| {
@@ -1583,7 +1487,6 @@ mod tests {
         assert_eq!(mk(false), 1);
         assert_eq!(mk(true), 1);
     }
-
     #[test]
     fn columnar_chunk_prunes_by_time_bounds_like_row_chunk() {
         let reg = HypertableRegistry::new();
@@ -1601,24 +1504,20 @@ mod tests {
         assert_eq!(overlapping, vec![2 * DAY_NS]);
         assert!(chunks.iter().all(|c| c.columnar_page.is_some()));
     }
-
     #[test]
     fn chunk_format_dispatches_on_columnar_page_discriminant() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
         reg.route("m", 0).unwrap();
         reg.restore_chunk(columnar_chunk("m", DAY_NS, DAY_NS));
-
         let chunks = reg.show_chunks("m");
         let row = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
         let col = chunks.iter().find(|c| c.id.start_ns == DAY_NS).unwrap();
-
         assert_eq!(row.format(), ChunkFormat::Row);
         assert!(!row.is_columnar());
         assert_eq!(col.format(), ChunkFormat::ColumnarV1);
         assert!(col.is_columnar());
     }
-
     #[test]
     fn chunks_expiring_within_previews_without_dropping() {
         let reg = HypertableRegistry::new();
@@ -1633,7 +1532,6 @@ mod tests {
         assert_eq!(preview2.len(), 2);
         assert_eq!(reg.show_chunks("m").len(), 3);
     }
-
     fn seal_columnar_chunk_into(
         reg: &HypertableRegistry,
         hypertable: &str,
@@ -1644,7 +1542,6 @@ mod tests {
     ) -> ChunkId {
         use super::super::chunk::TimeSeriesChunk;
         use std::collections::HashMap;
-
         let id = ChunkId {
             hypertable: hypertable.to_string(),
             start_ns,
@@ -1655,7 +1552,6 @@ mod tests {
         }
         let block = chunk.seal_columnar(start_ns, schema_ref).expect("");
         let page = PageLocation::new(0, 0, block.len() as u32);
-
         let mut meta = ChunkMeta::new(id.clone(), end_ns_exclusive);
         meta.sealed = true;
         meta.columnar_page = Some(page);
@@ -1666,7 +1562,6 @@ mod tests {
         if let Some(&(max_ts, _)) = points.iter().max_by_key(|(ts, _)| ts) {
             meta.max_ts_ns = max_ts;
         }
-
         {
             let mut guard = reg.inner.lock().unwrap();
             guard
@@ -1679,7 +1574,6 @@ mod tests {
         }
         id
     }
-
     #[test]
     fn compact_merges_chunks_to_identical_rows() {
         let reg = HypertableRegistry::new();
@@ -1687,11 +1581,9 @@ mod tests {
         let pts_a: Vec<(u64, f64)> = (0..10).map(|i| (i * 1_000, i as f64)).collect();
         let pts_b: Vec<(u64, f64)> = (10..20).map(|i| (i * 1_000, i as f64)).collect();
         let pts_c: Vec<(u64, f64)> = (20..30).map(|i| (i * 1_000, i as f64)).collect();
-
         let id_a = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &pts_a, 1);
         let id_b = seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &pts_b, 1);
         let id_c = seal_columnar_chunk_into(&reg, "m", 2 * DAY_NS, 3 * DAY_NS, &pts_c, 1);
-
         let merged_id = reg
             .compact_columnar_chunks("m", &[id_a, id_b, id_c], 0, 1, DEFAULT_GRANULE_SIZE)
             .expect("");
@@ -1704,18 +1596,15 @@ mod tests {
         assert!(merged_meta.is_columnar());
         let block = reg.columnar_block(&merged_id).expect("");
         let got = points_from_column_block(&block).expect("");
-
         let mut expected: Vec<(u64, f64)> =
             pts_a.iter().chain(&pts_b).chain(&pts_c).copied().collect();
         expected.sort_by_key(|(ts, _)| *ts);
-
         assert_eq!(got.len(), expected.len());
         for (point, (exp_ts, exp_val)) in got.iter().zip(&expected) {
             assert_eq!(point.timestamp_ns, *exp_ts);
             assert!((point.value - exp_val).abs() < 1e-9);
         }
     }
-
     #[test]
     fn compact_reduces_chunk_count_and_recompresses() {
         let reg = HypertableRegistry::new();
@@ -1728,9 +1617,7 @@ mod tests {
             let id = seal_columnar_chunk_into(&reg, "m", i * DAY_NS, (i + 1) * DAY_NS, &pts, 1);
             ids.push(id);
         }
-
         assert_eq!(reg.show_chunks("m").len(), 5);
-
         let merged_id = reg
             .compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE)
             .expect("");
@@ -1743,15 +1630,12 @@ mod tests {
         let raw_uncompressed = 250 * 16;
         assert!(block.len() < raw_uncompressed);
     }
-
     #[test]
     fn torn_merge_leaves_inputs_intact() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
         let pts_a: Vec<(u64, f64)> = (0..20).map(|i| (i * 1_000, i as f64)).collect();
         let pts_b: Vec<(u64, f64)> = (100..120).map(|i| (i * 1_000, i as f64)).collect();
-
         let id_a = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &pts_a, 1);
         let id_b = seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &pts_b, 1);
         {
@@ -1778,7 +1662,6 @@ mod tests {
         let pts = points_from_column_block(&block).unwrap();
         assert_eq!(pts.len(), 40);
     }
-
     #[test]
     fn compact_rejects_single_source() {
         let reg = HypertableRegistry::new();
@@ -1789,7 +1672,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, CompactionError::InsufficientSources);
     }
-
     #[test]
     fn compact_rejects_unsealed_chunk() {
         let reg = HypertableRegistry::new();
@@ -1799,16 +1681,13 @@ mod tests {
             start_ns: 0,
         };
         reg.restore_chunk(ChunkMeta::new(open_id.clone(), DAY_NS));
-
         let sealed_id =
             seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &[(DAY_NS + 1, 1.0)], 1);
-
         let err = reg
             .compact_columnar_chunks("m", &[open_id, sealed_id], 0, 1, DEFAULT_GRANULE_SIZE)
             .unwrap_err();
         assert!(matches!(err, CompactionError::ChunkNotSealed(_)));
     }
-
     #[test]
     fn select_candidates_respects_budget_and_threshold() {
         let reg = HypertableRegistry::new();

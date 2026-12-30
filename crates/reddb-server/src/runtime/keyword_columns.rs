@@ -46,7 +46,6 @@ impl RedDBRuntime {
         }
         expr
     }
-
     pub(super) fn tenant_column_name(&self, table: &str, column: &str) -> String {
         match self.db().collection_contract_arc(table) {
             Some(contract) => declared_tenant_column(column_names(&contract), column),

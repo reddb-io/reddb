@@ -69,7 +69,6 @@ pub(crate) fn translate_pg_catalog_query(
     let Some(view) = PgCatalogView::detect(sql) else {
         return Ok(None);
     };
-
     let rows = RedCatalogRows::load(runtime)?;
     let lower = sql.to_ascii_lowercase();
     let mut result = match view {
@@ -81,12 +80,10 @@ pub(crate) fn translate_pg_catalog_query(
         PgCatalogView::PgClass => pg_class(&rows),
         PgCatalogView::PgAttribute => pg_attribute(&rows),
     };
-
     apply_simple_catalog_filters(&mut result, &lower);
     if lower.contains("count(") {
         return Ok(Some(count_result(result.records.len())));
     }
-
     Ok(Some(result))
 }
 
@@ -502,23 +499,19 @@ fn stable_oid(input: &str) -> u32 {
 mod tests {
     use super::*;
     use crate::RedDBRuntime;
-
     fn runtime() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     #[test]
     fn information_schema_columns_comes_from_red_columns() {
         let rt = runtime();
         rt.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)");
-
         let result = translate_pg_catalog_query(
             &rt,
             "SELECT * FROM information_schema.columns WHERE table_name = 'users'",
         )
         .expect("")
         .expect("");
-
         assert_eq!(
             result.columns,
             vec![
@@ -539,34 +532,28 @@ mod tests {
                 && text_value(row, "is_nullable") == "NO"
                 && text_value(row, "data_type") == "text"));
     }
-
     #[test]
     fn pg_indexes_comes_from_red_indices() {
         let rt = runtime();
         rt.exec("CREATE TABLE users (id INT, email TEXT)");
         rt.exec("CREATE INDEX users_email_idx ON users (email) USING HASH");
-
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_indexes")
             .expect("")
             .expect("");
-
         assert!(result.records.iter().any(|row| {
             text_value(row, "tablename") == "users"
                 && text_value(row, "indexname") == "users_email_idx"
                 && text_value(row, "indexdef").contains("USING hash")
         }));
     }
-
     #[test]
     fn pg_class_lists_tables_and_indexes() {
         let rt = runtime();
         rt.exec("CREATE TABLE users (id INT, email TEXT)");
         rt.exec("CREATE INDEX users_email_idx ON users (email)");
-
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_class")
             .expect("")
             .expect("");
-
         assert!(result.records.iter().any(|row| {
             text_value(row, "relname") == "users" && text_value(row, "relkind") == "r"
         }));

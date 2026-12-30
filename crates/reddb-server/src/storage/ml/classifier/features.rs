@@ -11,7 +11,6 @@ impl Vocabulary {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn add_document(&mut self, tokens: &[&str]) {
         let mut seen: HashMap<String, ()> = HashMap::new();
         for t in tokens {
@@ -33,11 +32,9 @@ impl Vocabulary {
         }
         self.total_documents += 1;
     }
-
     pub fn dimensions(&self) -> usize {
         self.document_frequency.len()
     }
-
     pub fn index_of(&self, token: &str) -> Option<usize> {
         self.index.get(&token.to_ascii_lowercase()).copied()
     }
@@ -82,7 +79,6 @@ pub fn one_hot(class: u32, num_classes: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn vocabulary_allocates_indices_incrementally() {
         let mut v = Vocabulary::new();
@@ -93,7 +89,6 @@ mod tests {
         assert!(v.index_of("dog").is_some());
         assert!(v.index_of("bird").is_some());
     }
-
     #[test]
     fn tf_idf_vectorises_in_vocabulary_tokens() {
         let mut v = Vocabulary::new();
@@ -105,7 +100,6 @@ mod tests {
         assert!(vec[v.index_of("cat").unwrap()] > 0.0);
         assert_eq!(vec[v.index_of("dog").unwrap()], 0.0);
     }
-
     #[test]
     fn tf_idf_ignores_oov_tokens() {
         let mut v = Vocabulary::new();
@@ -115,13 +109,11 @@ mod tests {
             assert_eq!(x, 0.0);
         }
     }
-
     #[test]
     fn one_hot_is_correct_length_and_position() {
         let v = one_hot(2, 4);
         assert_eq!(v, vec![0.0, 0.0, 1.0, 0.0]);
     }
-
     #[test]
     fn one_hot_rejects_out_of_range_class() {
         assert!(one_hot(5, 3).is_empty());

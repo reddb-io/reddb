@@ -256,7 +256,6 @@ impl RedDBServer {
         }
         response
     }
-
     pub(crate) fn handle_auth_bootstrap(
         &self,
         headers: &std::collections::BTreeMap<String, String>,
@@ -270,19 +269,16 @@ impl RedDBServer {
         }) {
             return json_error(403, reason);
         }
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
         let Some(username) = json_string_field(&payload, "username") else {
             return json_error(400, "missing 'username' field");
         };
         let Some(password) = json_string_field(&payload, "password") else {
             return json_error(400, "missing 'password' field");
         };
-
         match auth_store.bootstrap(&username, &password) {
             Ok(result) => {
                 let mut object = crate::json_map!({
@@ -299,17 +295,14 @@ impl RedDBServer {
             Err(err) => json_error(403, err.to_string()),
         }
     }
-
     pub(crate) fn handle_admin_create_user(&self, body: Vec<u8>) -> HttpResponse {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
         let Some(username) = json_string_field(&payload, "username") else {
             return json_error(400, "missing 'username' field");
         };
@@ -327,7 +320,6 @@ impl RedDBServer {
             Ok(tenant) => tenant,
             Err((status, message)) => return json_error(status, message),
         };
-
         match auth_store.create_admin_user(&username, &password, role, tenant_id.as_deref()) {
             Ok(user) => {
                 let mut object = crate::json_map!({
@@ -344,7 +336,6 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_auth_login(
         &self,
         body: Vec<u8>,
@@ -353,12 +344,10 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
         let Some(username) = json_string_field(&payload, "username") else {
             return json_error(400, "missing 'username' field");
         };
@@ -369,7 +358,6 @@ impl RedDBServer {
             Ok(tenant) => tenant,
             Err((status, message)) => return json_error(status, message),
         };
-
         let caller_id = UserId::from_parts(tenant_id.as_deref(), &username);
         let tenant = tenant_id.as_deref();
         match auth_store.guarded_password_login(tenant, &username, source, || {
@@ -413,7 +401,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_admin_login_guard(&self) -> HttpResponse {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
@@ -466,7 +453,6 @@ impl RedDBServer {
         object.insert("settings".into(), JsonValue::Array(settings));
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_admin_login_guard_release(
         &self,
         headers: &BTreeMap<String, String>,
@@ -513,7 +499,6 @@ impl RedDBServer {
             crate::json!({ "ok": true, "released": released as f64 }),
         )
     }
-
     pub(crate) fn handle_auth_create_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -523,12 +508,10 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
         let Some(username) = json_string_field(&payload, "username") else {
             return json_error(400, "missing 'username' field");
         };
@@ -562,7 +545,6 @@ impl RedDBServer {
             Err((status, message)) => json_error(status, message),
         }
     }
-
     pub(crate) fn handle_auth_list_users(
         &self,
         headers: &BTreeMap<String, String>,
@@ -621,13 +603,11 @@ impl RedDBServer {
                 JsonValue::Object(obj)
             })
             .collect();
-
         json_response(
             200,
             crate::json!({ "ok": true, "users": JsonValue::Array(user_values) }),
         )
     }
-
     pub(crate) fn handle_auth_delete_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -638,7 +618,6 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
         let tenant = tenant_path_override
             .map(|s| s.to_string())
@@ -651,7 +630,6 @@ impl RedDBServer {
             Err((status, message)) => json_error(status, message),
         }
     }
-
     pub(crate) fn handle_auth_create_api_key(
         &self,
         headers: &BTreeMap<String, String>,
@@ -660,12 +638,10 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
         let Some(username) = json_string_field(&payload, "username") else {
             return json_error(400, "missing 'username' field");
         };
@@ -677,12 +653,10 @@ impl RedDBServer {
                 format!("invalid role '{}': must be read, write, or admin", role_str),
             );
         };
-
         let expires_at = match api_key_deadline(&payload) {
             Ok(deadline) => deadline,
             Err((status, message)) => return json_error(status, message),
         };
-
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
         let tenant = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -708,7 +682,6 @@ impl RedDBServer {
             Err((status, message)) => json_error(status, message),
         }
     }
-
     pub(crate) fn handle_auth_revoke_api_key(
         &self,
         headers: &BTreeMap<String, String>,
@@ -717,7 +690,6 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         if auth_store.is_enabled() {
             let Some(caller) = resolve_auth_caller(self, headers) else {
                 return json_error(401, "authentication required");
@@ -727,13 +699,11 @@ impl RedDBServer {
                 Err((status, message)) => json_error(status, message),
             };
         }
-
         match auth_store.revoke_api_key(key) {
             Ok(()) => json_ok("API key revoked"),
             Err(err) => json_error(removal_error_status(&err), err.to_string()),
         }
     }
-
     pub(crate) fn handle_auth_change_password(
         &self,
         headers: &BTreeMap<String, String>,
@@ -742,12 +712,10 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
         let Some(username) = json_string_field(&payload, "username") else {
             return json_error(400, "missing 'username' field");
         };
@@ -780,7 +748,6 @@ impl RedDBServer {
                 return json_error(403, message);
             }
         }
-
         match auth_store.change_password_in_tenant(
             tenant.as_deref(),
             &username,
@@ -791,12 +758,10 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_auth_whoami(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
         let token = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "));
-
         match token {
             Some(tok) => {
                 if super::routing::looks_like_jwt(tok) {
@@ -865,7 +830,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_auth_list_tenants(
         &self,
         headers: &BTreeMap<String, String>,
@@ -895,7 +859,6 @@ impl RedDBServer {
                 None => platform_seen = true,
             }
         }
-
         let visible: Vec<Option<String>> = match &caller {
             Some(c) if c.is_platform_admin() => {
                 let mut out: Vec<Option<String>> = Vec::new();
@@ -918,7 +881,6 @@ impl RedDBServer {
                 out
             }
         };
-
         let tenant_values: Vec<JsonValue> = visible
             .into_iter()
             .map(|id| {
@@ -936,13 +898,11 @@ impl RedDBServer {
                 JsonValue::Object(obj)
             })
             .collect();
-
         json_response(
             200,
             crate::json!({ "ok": true, "tenants": JsonValue::Array(tenant_values) }),
         )
     }
-
     pub(crate) fn handle_auth_list_policies(
         &self,
         headers: &BTreeMap<String, String>,
@@ -954,9 +914,7 @@ impl RedDBServer {
         if caller.is_none() && auth_store.is_enabled() {
             return json_error(401, "authentication required");
         }
-
         let all_policies = auth_store.list_policies();
-
         let visible: Vec<_> = match &caller {
             Some(c) if c.is_platform_admin() => all_policies,
             Some(c) if c.role.can_admin() => {
@@ -977,7 +935,6 @@ impl RedDBServer {
             }
             None => all_policies,
         };
-
         let policy_values: Vec<JsonValue> = visible
             .iter()
             .map(|p| {
@@ -1007,13 +964,11 @@ impl RedDBServer {
                 JsonValue::Object(obj)
             })
             .collect();
-
         json_response(
             200,
             crate::json!({ "ok": true, "policies": JsonValue::Array(policy_values) }),
         )
     }
-
     pub(crate) fn handle_auth_can(
         &self,
         headers: &BTreeMap<String, String>,
@@ -1022,7 +977,6 @@ impl RedDBServer {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(v) => v,
             Err(resp) => return resp,
@@ -1044,7 +998,6 @@ impl RedDBServer {
                 }
             }
         };
-
         if checks.is_empty() {
             return json_error(400, "'checks' must not be empty");
         }
@@ -1059,12 +1012,10 @@ impl RedDBServer {
             Some(c) => (c.id.clone(), c.role),
             None => (UserId::from_parts(None, "anonymous"), Role::Admin),
         };
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-
         let mut results: Vec<JsonValue> = Vec::with_capacity(checks.len());
         for (idx, raw) in checks.iter().enumerate() {
             let obj = match raw {
@@ -1074,7 +1025,6 @@ impl RedDBServer {
                     continue;
                 }
             };
-
             let action = match obj.get("action").and_then(JsonValue::as_str) {
                 Some(s) if !s.is_empty() => s.to_string(),
                 _ => {
@@ -1082,7 +1032,6 @@ impl RedDBServer {
                     continue;
                 }
             };
-
             let (kind, name, res_tenant) = match obj.get("resource") {
                 Some(JsonValue::Object(res)) => {
                     let kind = res
@@ -1113,18 +1062,15 @@ impl RedDBServer {
                     continue;
                 }
             };
-
             let mut resource = ResourceRef::new(kind.clone(), name.clone());
             if let Some(t) = res_tenant.clone() {
                 resource = resource.with_tenant(t);
             }
-
             let current_tenant = obj
                 .get("current_tenant")
                 .and_then(JsonValue::as_str)
                 .map(|s| s.to_string())
                 .or_else(|| principal.tenant.clone());
-
             let principal_is_admin_role = role == Role::Admin;
             let ctx = EvalContext {
                 principal_tenant: principal.tenant.clone(),
@@ -1134,10 +1080,8 @@ impl RedDBServer {
                 principal_is_platform_scoped: principal.tenant.is_none(),
                 ..Default::default()
             };
-
             let allowed =
                 auth_store.check_policy_authz_with_role(&principal, &action, &resource, &ctx, role);
-
             let sim = auth_store.simulate(
                 &principal,
                 &action,
@@ -1160,7 +1104,6 @@ impl RedDBServer {
                 }
                 (Decision::Deny { .. }, true) => sim.reason,
             };
-
             let mut entry = Map::new();
             entry.insert("action".to_string(), JsonValue::String(action));
             let mut res_obj = crate::json_map!({ "kind": kind, "name": name });
@@ -1175,7 +1118,6 @@ impl RedDBServer {
             );
             results.push(JsonValue::Object(entry));
         }
-
         json_response(
             200,
             crate::json!({ "ok": true, "results": JsonValue::Array(results) }),
@@ -1207,7 +1149,6 @@ pub(crate) fn admit_network_bootstrap<'a>(
     const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
     let configured = std::env::var_os(TOKEN).is_some()
         || std::env::var_os("REDDB_BOOTSTRAP_TOKEN_FILE").is_some();
-
     if configured {
         let admitted = crate::utils::env_with_file_fallback(TOKEN)
             .filter(|expected| !expected.trim().is_empty())
@@ -1221,7 +1162,6 @@ pub(crate) fn admit_network_bootstrap<'a>(
             Err("bootstrap requires the token configured in REDDB_BOOTSTRAP_TOKEN")
         };
     }
-
     let direct_loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback())
         && FORWARDING_HEADERS.iter().all(|name| header(name).is_none());
     if direct_loopback {

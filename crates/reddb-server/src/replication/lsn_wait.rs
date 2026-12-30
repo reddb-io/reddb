@@ -33,7 +33,6 @@ impl WaiterSlot {
             cancelled: AtomicBool::new(false),
         }
     }
-
     fn wake(&self) {
         let mut woken = self.woken.lock();
         if !*woken {
@@ -41,7 +40,6 @@ impl WaiterSlot {
             self.cvar.notify_one();
         }
     }
-
     fn wait_for(&self, timeout: Duration) -> WaitParkOutcome {
         let mut woken = self.woken.lock();
         if *woken {
@@ -139,19 +137,15 @@ impl LsnWaitRegistry {
     pub fn min_waited_lsn(&self) -> u64 {
         self.min_waited_lsn.load(Ordering::Acquire)
     }
-
     pub fn active_waiters(&self) -> usize {
         self.waiters.lock().active_waiters
     }
-
     pub fn fast_path_skips(&self) -> u64 {
         self.fast_path_skips.load(Ordering::Relaxed)
     }
-
     pub fn targeted_wakeups(&self) -> u64 {
         self.targeted_wakeups.load(Ordering::Relaxed)
     }
-
     pub fn publish(&self, watermark: Option<LsnWatermark>) {
         let prev = {
             let mut guard = self.watermark.lock();
@@ -160,19 +154,16 @@ impl LsnWaitRegistry {
             prev
         };
         std::sync::atomic::fence(Ordering::SeqCst);
-
         let min_lsn = self.min_waited_lsn.load(Ordering::SeqCst);
         if min_lsn == u64::MAX {
             self.fast_path_skips.fetch_add(1, Ordering::Relaxed);
             return;
         }
-
         let transition = match (prev, watermark) {
             (_, None) => true,
             (Some(old), Some(new)) => old.term != new.term || new.first_lsn != old.first_lsn,
             (None, Some(_)) => true,
         };
-
         if !transition {
             let new_lsn = watermark.map_or(0, |w| w.last_lsn);
             if new_lsn < min_lsn {
@@ -180,7 +171,6 @@ impl LsnWaitRegistry {
                 return;
             }
         }
-
         let mut to_wake: Vec<Arc<WaiterSlot>> = Vec::new();
         {
             let mut heap = self.waiters.lock();
@@ -213,7 +203,6 @@ impl LsnWaitRegistry {
                 self.min_waited_lsn.store(next_min, Ordering::SeqCst);
             }
         }
-
         if !to_wake.is_empty() {
             self.targeted_wakeups
                 .fetch_add(to_wake.len() as u64, Ordering::Relaxed);
@@ -222,7 +211,6 @@ impl LsnWaitRegistry {
             }
         }
     }
-
     pub fn wake_all(&self) {
         let mut to_wake = Vec::new();
         {
@@ -243,7 +231,6 @@ impl LsnWaitRegistry {
             }
         }
     }
-
     pub fn register(&self, target_lsn: u64) -> LsnWaitRegistration<'_> {
         let id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(WaiterSlot::new());
@@ -293,7 +280,6 @@ impl Drop for LsnWaitRegistration<'_> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
-
     fn wm(term: u64, lsn: u64) -> LsnWatermark {
         LsnWatermark {
             term,
@@ -301,7 +287,6 @@ mod tests {
             last_lsn: lsn,
         }
     }
-
     #[test]
     fn zero_waiters_and_below_min_publish_take_lock_free_fast_path() {
         let reg = LsnWaitRegistry::new();
@@ -313,7 +298,6 @@ mod tests {
         let waiter = reg.register(100);
         assert_eq!(reg.min_waited_lsn(), 100);
         assert_eq!(reg.active_waiters(), 1);
-
         reg.publish(Some(wm(1, 50)));
         reg.publish(Some(wm(1, 99)));
         assert_eq!(reg.fast_path_skips(), 4);
@@ -331,12 +315,10 @@ mod tests {
             WaitParkOutcome::Woken
         );
     }
-
     #[test]
     fn targeted_wakeup_does_not_wake_higher_lsn_waiters() {
         let reg = Arc::new(LsnWaitRegistry::new());
         reg.publish(Some(wm(1, 10)));
-
         let w50 = reg.register(50);
         let w100 = reg.register(100);
         let w200 = reg.register(200);
@@ -375,7 +357,6 @@ mod tests {
             WaitParkOutcome::Woken
         );
     }
-
     #[test]
     fn concurrent_16_waiters_never_lose_a_wakeup() {
         let reg = Arc::new(LsnWaitRegistry::new());
@@ -404,7 +385,6 @@ mod tests {
                 }
             }));
         }
-
         barrier.wait();
         for lsn in 1..=300u64 {
             reg.publish(Some(wm(1, lsn)));

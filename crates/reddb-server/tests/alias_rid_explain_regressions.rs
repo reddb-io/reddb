@@ -104,7 +104,6 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     seed_turn_items(&rt, ROW_COUNT);
     rt.checkpoint().expect("");
-
     let lo = Value::text("t001:004100");
     let hi = Value::text("t001:004114");
     let range_sql = "SELECT rid AS rowid, turn_item_id AS item_id, thread_ord_key AS ord_key \
@@ -131,7 +130,6 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
     });
     assert_eq!(res.result.columns, vec!["rowid", "item_id", "ord_key"]);
     assert_eq!(res.result.records.len(), 15);
-
     let baseline = exec_params(
         &rt,
         "SELECT rid, turn_item_id, thread_ord_key \
@@ -141,7 +139,6 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
         &[lo.clone(), hi.clone()],
     );
     assert_eq!(baseline.result.records.len(), 15);
-
     for (offset, (aliased_row, base_row)) in res
         .result
         .records
@@ -184,7 +181,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         &rt,
         "UPDATE turn_items SET payload = 'updated' WHERE turn_item_id = 'item-000500'",
     );
-
     let targets = [
         Value::text("item-000010"),
         Value::text("item-000500"),
@@ -200,7 +196,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         explain_ops(&in_explain)
     );
     assert!(explain_seek_index(&in_explain).is_some());
-
     let in_res = exec_params(&rt, in_sql, &targets);
     assert_eq!(in_res.result.columns, vec!["rowid", "turn_item_id"]);
     assert_eq!(in_res.result.records.len(), 3);
@@ -220,7 +215,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         assert_eq!(rid_field_count, 1);
         let expected_rid = rid_u64(bare_row.get("rid"), "rid");
         assert_eq!(bare_row.get("turn_item_id"), Some(target));
-
         let aliased = exec_params(
             &rt,
             "SELECT rid AS rowid, turn_item_id FROM turn_items WHERE turn_item_id = $1",
@@ -551,7 +545,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         )
         .expect("");
     assert_eq!(raw_explain.statement, "table");
-
     let prepared = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&rt, &prepared);
     let prep = prepared

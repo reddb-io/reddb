@@ -84,31 +84,26 @@ impl<'a> Parser<'a> {
             table_query.select_items = select_items;
             table_query.columns = columns;
         }
-
         Ok(QueryExpr::Table(table_query))
     }
-
     pub(super) fn with_checked_selects(&self, join: QueryExpr) -> Result<QueryExpr, ParseError> {
         match check_joined_selects(&join) {
             Ok(()) => Ok(join),
             Err(message) => Err(ParseError::new(message, self.position())),
         }
     }
-
     pub fn is_join_keyword(&self) -> bool {
         matches!(
             self.peek(),
             Token::Join | Token::Inner | Token::Left | Token::Right | Token::Full | Token::Cross
         )
     }
-
     pub(super) fn at_asof_join(&mut self) -> Result<bool, ParseError> {
         Ok(
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("asof"))
                 && matches!(self.peek_next()?, Token::Join | Token::Left),
         )
     }
-
     pub(super) fn unaliased_asof_join(&mut self) -> Result<bool, ParseError> {
         if !self.at_asof_join()? {
             return Ok(false);
@@ -140,7 +135,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
     pub(crate) fn parse_join_query(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
         self.chained_joins += 1;
         self.check_chained_joins()?;
@@ -169,7 +163,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::Join)?;
             JoinType::Inner
         };
-
         if self.consume(&Token::Graph)? {
             return self.parse_graph_join_query(left, join_type);
         }
@@ -182,10 +175,8 @@ impl<'a> Parser<'a> {
         if self.check(&Token::Hybrid) {
             return self.parse_hybrid_join_query(left, join_type);
         }
-
         self.parse_table_join_query(left, join_type)
     }
-
     fn parse_graph_join_query(
         &mut self,
         left: QueryExpr,
@@ -232,7 +223,6 @@ impl<'a> Parser<'a> {
             return_: Vec::new(),
             limit: None,
         };
-
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Graph(graph_query)),
@@ -252,7 +242,6 @@ impl<'a> Parser<'a> {
             return_,
         }))
     }
-
     fn parse_table_join_query(
         &mut self,
         left: QueryExpr,
@@ -379,7 +368,6 @@ impl<'a> Parser<'a> {
             query.alias = alias;
             query
         };
-
         let expr = QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Table(table_query)),
@@ -398,15 +386,12 @@ impl<'a> Parser<'a> {
             return_items: Vec::new(),
             return_: Vec::new(),
         });
-
         self.finish_table_join(expr)
     }
-
     fn finish_table_join(&mut self, mut expr: QueryExpr) -> Result<QueryExpr, ParseError> {
         if self.is_join_keyword() {
             return self.parse_join_query(expr);
         }
-
         let (
             filter,
             group_by,
@@ -439,7 +424,6 @@ impl<'a> Parser<'a> {
         }
         Ok(expr)
     }
-
     fn parse_asof_join(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
         let QueryExpr::Table(source) = &left else {
             return Err(ParseError::new(
@@ -546,7 +530,6 @@ impl<'a> Parser<'a> {
         join.lateral = true;
         self.finish_table_join(QueryExpr::Join(join))
     }
-
     fn parse_vector_join_query(
         &mut self,
         left: QueryExpr,
@@ -569,7 +552,6 @@ impl<'a> Parser<'a> {
             return_items,
             return_,
         ) = self.parse_join_post_clauses()?;
-
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Vector(right)),
@@ -589,7 +571,6 @@ impl<'a> Parser<'a> {
             return_,
         }))
     }
-
     fn parse_path_join_query(
         &mut self,
         left: QueryExpr,
@@ -612,7 +593,6 @@ impl<'a> Parser<'a> {
             return_items,
             return_,
         ) = self.parse_join_post_clauses()?;
-
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Path(right)),
@@ -632,7 +612,6 @@ impl<'a> Parser<'a> {
             return_,
         }))
     }
-
     fn parse_hybrid_join_query(
         &mut self,
         left: QueryExpr,
@@ -655,7 +634,6 @@ impl<'a> Parser<'a> {
             return_items,
             return_,
         ) = self.parse_join_post_clauses()?;
-
         Ok(QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Hybrid(right)),
@@ -675,7 +653,6 @@ impl<'a> Parser<'a> {
             return_,
         }))
     }
-
     fn parse_join_post_clauses(
         &mut self,
     ) -> Result<
@@ -699,7 +676,6 @@ impl<'a> Parser<'a> {
         let mut offset = None;
         let mut return_items = Vec::new();
         let mut return_ = Vec::new();
-
         loop {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_filter()?);
@@ -751,7 +727,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok((
             filter,
             group_by,
@@ -763,7 +738,6 @@ impl<'a> Parser<'a> {
             return_,
         ))
     }
-
     fn parse_join_rhs_alias(&mut self) -> Result<Option<String>, ParseError> {
         if self.consume(&Token::As)?
             || (self.check(&Token::Ident("".into())) && !self.is_join_rhs_clause_keyword())
@@ -773,7 +747,6 @@ impl<'a> Parser<'a> {
             Ok(None)
         }
     }
-
     fn is_join_rhs_clause_keyword(&self) -> bool {
         matches!(
             self.peek(),
@@ -789,7 +762,6 @@ impl<'a> Parser<'a> {
                 | Token::Right
         )
     }
-
     fn parse_table_source(&mut self) -> Result<String, ParseError> {
         if self.consume(&Token::Star)? {
             Ok("*".to_string())
@@ -799,7 +771,6 @@ impl<'a> Parser<'a> {
             self.parse_collection_name()
         }
     }
-
     fn parse_graph_join_condition(&mut self) -> Result<JoinCondition, ParseError> {
         let left_field = self.parse_join_column()?;
         self.expect(Token::Eq)?;
@@ -814,24 +785,20 @@ impl<'a> Parser<'a> {
                 property: right_second,
             }
         };
-
         Ok(JoinCondition {
             left_field,
             right_field,
         })
     }
-
     fn parse_table_join_condition(&mut self) -> Result<JoinCondition, ParseError> {
         let left_field = self.parse_join_column()?;
         self.expect(Token::Eq)?;
         let right_field = self.parse_join_column()?;
-
         Ok(JoinCondition {
             left_field,
             right_field,
         })
     }
-
     fn parse_join_column(&mut self) -> Result<FieldRef, ParseError> {
         crate::bail_if!(
             matches!(
@@ -852,7 +819,6 @@ impl<'a> Parser<'a> {
         );
         self.parse_field_ref()
     }
-
     fn parse_inner_join_conditions(
         &mut self,
         left: &QueryExpr,

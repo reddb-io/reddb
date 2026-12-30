@@ -42,14 +42,12 @@ impl PrimaryOutboxTracker {
         self.unretired.clear();
         self.inflight_wal_coords.clear();
     }
-
     fn seed(&mut self, mut unretired: Vec<(u64, EntityId)>) {
         unretired.sort_unstable_by_key(|&(lsn, id)| (lsn, id.raw()));
         self.ready_to_publish.clear();
         self.unretired = unretired.into();
         self.seeded = true;
     }
-
     fn record_ready(&mut self, xid: u64, outbox: LoggedOutbox) {
         if self.seeded {
             self.unretired.push_back((outbox.last_lsn, outbox.id));
@@ -192,11 +190,9 @@ impl DurableLogicalRecord {
             catalog_transaction: is_catalog_create(record).then(|| record.clone()),
         }
     }
-
     fn decode(payload: String) -> Result<Self, String> {
         Self::decode_bytes(payload.into_bytes())
     }
-
     fn decode_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let record = ChangeRecord::decode(&bytes)?;
         let lsn = record.lsn;
@@ -234,11 +230,9 @@ impl CommitReceiptScope {
             _thread: std::marker::PhantomData,
         }
     }
-
     pub(super) fn defer_counter_projection(&self) {
         COMMIT_RECEIPTS.with(|frames| frames.borrow_mut()[self.index].2 = true);
     }
-
     pub(super) fn lsn(&self) -> Option<u64> {
         COMMIT_RECEIPTS.with(|frames| frames.borrow()[self.index].1)
     }
@@ -269,7 +263,6 @@ impl PendingLogicalChanges {
     pub(super) fn len(&self) -> usize {
         self.records.len()
     }
-
     pub(super) fn truncate(&mut self, length: usize) {
         self.records.truncate(length);
         self.encoded_bytes = self
@@ -278,7 +271,6 @@ impl PendingLogicalChanges {
             .map(|(_, record, _)| record.encode_compact().len())
             .sum();
     }
-
     fn reserve_bytes(&mut self, record: &ChangeRecord) -> RedDBResult<()> {
         let bytes = record.encode_compact().len();
         if self.rejected
@@ -291,13 +283,11 @@ impl PendingLogicalChanges {
         self.encoded_bytes += bytes;
         Ok(())
     }
-
     fn push(&mut self, xid: u64, record: ChangeRecord, rows: Option<TheseRows>) -> RedDBResult<()> {
         self.reserve_bytes(&record)?;
         self.records.push((xid, record, rows));
         Ok(())
     }
-
     fn insert_before_matching_insert(
         &mut self,
         xid: u64,
@@ -319,7 +309,6 @@ impl PendingLogicalChanges {
         }
         Ok(())
     }
-
     fn limit_error() -> RedDBError {
         RedDBError::invalid_op(
             "transaction replication buffer limit exceeded; ROLLBACK is required",
@@ -352,7 +341,6 @@ impl LoggedOutbox {
             records,
         }
     }
-
     fn row(&self, xid: u64, cdc_lsn: u64) -> UnifiedEntity {
         let named = [
             ("key".into(), Value::text(OUTBOX_KEY)),
@@ -379,7 +367,6 @@ impl LoggedOutbox {
         row.set_xmin(xid);
         row
     }
-
     fn removal(&self) -> StoreWalAction {
         outbox_delete_action(self.id)
     }
@@ -432,7 +419,6 @@ impl StatementRecords<'_> {
         self.send()?;
         Ok(lsn)
     }
-
     pub(super) fn send(mut self) -> RedDBResult<()> {
         self.runtime
             .send_logged_records(std::mem::take(&mut self.last_lsn))
@@ -468,7 +454,6 @@ impl RedDBRuntime {
             .append_deferred_store_wal_actions(actions)
             .map_err(RedDBError::internal)
     }
-
     fn with_pending_logical<R>(
         &self,
         conn: u64,
@@ -481,20 +466,17 @@ impl RedDBRuntime {
             .entry(conn)
             .or_default())
     }
-
     fn now_term(&self) -> (u64, u64) {
         (
             self.current_replication_term(),
             crate::utils::now_unix_millis(),
         )
     }
-
     fn deferred_xid(&self) -> Option<u64> {
         self.current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
             .map(OpenXid::for_bookkeeping)
     }
-
     fn min_inflight_lsn(&self) -> u64 {
         self.inner
             .pending_outbox_lsns
@@ -503,7 +485,6 @@ impl RedDBRuntime {
             .copied()
             .unwrap_or(u64::MAX)
     }
-
     fn alloc_lsn_range(&self, count: u64) -> RedDBResult<(u64, u64)> {
         let prev = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
         let first = prev
@@ -514,7 +495,6 @@ impl RedDBRuntime {
             .ok_or_else(|| RedDBError::internal("logical replication LSN exhausted"))?;
         Ok((first, last))
     }
-
     fn delete_record(
         &self,
         col: &str,
@@ -539,7 +519,6 @@ impl RedDBRuntime {
         }
         r
     }
-
     fn finish_kv_autocommit(&self, collection: &str) -> RedDBResult<()> {
         self.invalidate_result_cache_for_table(collection);
         if !self.sends_records_later() {
@@ -548,7 +527,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn apply_outboxes_to_store(
         &self,
         store: &UnifiedStore,
@@ -577,7 +555,6 @@ impl RedDBRuntime {
         }
         Ok(retired_deletes)
     }
-
     fn rollback_failed_outboxes(
         &self,
         store: &UnifiedStore,
@@ -595,7 +572,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn next_logical_transaction_lsn(&self) -> RedDBResult<Option<u64>> {
         self.primary_replication()
             .map(|_| {
@@ -608,18 +584,15 @@ impl RedDBRuntime {
             })
             .transpose()
     }
-
     pub(super) fn stage_or_publish_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         self.stage_logical_records(vec![record], false)
     }
-
     pub(super) fn stage_or_publish_logical_records(
         &self,
         records: Vec<ChangeRecord>,
     ) -> RedDBResult<()> {
         self.stage_logical_records(records, false)
     }
-
     fn stage_logical_records(
         &self,
         mut records: Vec<ChangeRecord>,
@@ -650,7 +623,6 @@ impl RedDBRuntime {
         }
         self.send_logged_records(target_lsn)
     }
-
     fn queue_record(
         &self,
         store: &UnifiedStore,
@@ -678,7 +650,6 @@ impl RedDBRuntime {
         self.capture_publication(&mut r);
         r
     }
-
     pub(super) fn publish_queue_retirement(
         &self,
         rows: crate::storage::unified::store::RowPublication,
@@ -728,7 +699,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn stage_queue_changes(
         &self,
         changes: super::vcs_queue::Changes,
@@ -797,7 +767,6 @@ impl RedDBRuntime {
         self.stage_or_publish_logical_records(grouped)?;
         Ok(out)
     }
-
     fn sends_records_later(&self) -> bool {
         COMMIT_RECEIPTS.with(|frames| {
             frames.borrow().last().is_some_and(|(owner, _, later)| {
@@ -805,14 +774,11 @@ impl RedDBRuntime {
             })
         })
     }
-
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         self.stage_logical_records(vec![record], self.sends_records_later())
     }
-
     #[cfg(target_family = "wasm")]
     pub(super) fn capture_publication(&self, _record: &mut ChangeRecord) {}
-
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn capture_publication(&self, record: &mut ChangeRecord) {
         if self.primary_replication().is_none() || record.collection.is_empty() {
@@ -841,7 +807,6 @@ impl RedDBRuntime {
             });
         }
     }
-
     pub(super) fn stage_published_delete(
         &self,
         collection: &str,
@@ -857,7 +822,6 @@ impl RedDBRuntime {
         let rows = self.rows_of(&r);
         self.with_pending_logical(current_connection_id(), |p| p.push(xid, r, rows))
     }
-
     pub(super) fn stage_kv_predecessor_delete_before_insert(
         &self,
         collection: &str,
@@ -876,7 +840,6 @@ impl RedDBRuntime {
             p.insert_before_matching_insert(xid, collection, new_id, r, rows)
         })
     }
-
     pub(super) fn delete_kv_entities_autocommit_atomic(
         &self,
         col: &str,
@@ -963,7 +926,6 @@ impl RedDBRuntime {
         self.finish_kv_autocommit(col)?;
         Ok(deleted_ids)
     }
-
     pub(super) fn tombstone_kv_entity_autocommit_atomic(
         &self,
         col: &str,
@@ -1011,7 +973,6 @@ impl RedDBRuntime {
         }
         self.finish_kv_autocommit(col)
     }
-
     pub(super) fn commit_transactional_replication(
         &self,
         conn: u64,
@@ -1071,13 +1032,11 @@ impl RedDBRuntime {
         }
         self.persist_logical_outbox(recs, xid, actions)
     }
-
     pub(crate) fn can_fuse_autocommit_primary_insert(&self) -> bool {
         self.primary_replication().is_some()
             && self.current_xid().is_none()
             && !UnifiedStore::deferred_store_wal_capture_active()
     }
-
     fn begin_autocommit_insert(
         &self,
         collection: &str,
@@ -1109,7 +1068,6 @@ impl RedDBRuntime {
         self.capture_publication(&mut record);
         (cdc_lsn, record)
     }
-
     pub(crate) fn enqueue_autocommit_primary_outbox_with_actions(
         &self,
         collection: &str,
@@ -1122,7 +1080,6 @@ impl RedDBRuntime {
             self.begin_autocommit_insert(collection, entity_id, entity_kind, entity_bytes, None);
         self.enqueue_staged_single_primary_record(cdc_lsn, record, row_action.into_iter().collect())
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_autocommit_primary_keyed_outbox_with_actions(
         &self,
@@ -1159,13 +1116,11 @@ impl RedDBRuntime {
         };
         self.enqueue_staged_single_primary_record(cdc_lsn, record, staged_actions)
     }
-
     fn sync_coalesce_target(&self, staged_count: usize) -> u8 {
         self.primary_replication().map_or(0u8, |primary| {
             u8::try_from(primary.sync_coalesce_target(staged_count)).unwrap_or(u8::MAX)
         })
     }
-
     fn enqueue_outboxes_to_wal(
         &self,
         store: &UnifiedStore,
@@ -1201,7 +1156,6 @@ impl RedDBRuntime {
         self.note_commit_receipt(last_lsn);
         Ok((retired, pending_wal))
     }
-
     fn handle_failed_fsync(
         &self,
         store: &UnifiedStore,
@@ -1220,14 +1174,12 @@ impl RedDBRuntime {
         let _ = self.publish_ready_outboxes_fast();
         RedDBError::Internal(error.to_string())
     }
-
     fn apply_retired_under_fence(&self, store: &UnifiedStore, retired_deletes: &[StoreWalAction]) {
         if !retired_deletes.is_empty() {
             let _storage = store.vault_publication_lock.lock();
             apply_retired_deletes(store, retired_deletes);
         }
     }
-
     fn enqueue_staged_primary_outbox(
         &self,
         store: &UnifiedStore,
@@ -1273,7 +1225,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn enqueue_staged_single_primary_record(
         &self,
         cdc_lsn: u64,
@@ -1287,7 +1238,6 @@ impl RedDBRuntime {
         let recs = vec![DurableLogicalRecord::from_record(&record)];
         self.enqueue_staged_primary_outbox(&store, cdc_lsn, recs, staged_actions)
     }
-
     pub(crate) fn enqueue_autocommit_primary_batch_outbox_with_actions(
         &self,
         col: &str,
@@ -1352,7 +1302,6 @@ impl RedDBRuntime {
         )?;
         Ok((cdc_lsns, staged))
     }
-
     pub(crate) fn finalize_staged_primary_outbox(
         &self,
         outbox: PendingPrimaryOutbox,
@@ -1387,7 +1336,6 @@ impl RedDBRuntime {
         self.publish_staged_primary_outbox_already_durable(last_lsn)?;
         Ok(outbox.cdc_lsn)
     }
-
     fn wait_for_same_wave_siblings(&self, lane: usize, gen: u64, durable_lsn: u64) {
         let siblings: Vec<u64> = {
             let tracker = self.inner.outbox_tracker.lock();
@@ -1423,14 +1371,12 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn stored_but_not_replicated(&self, cause: impl std::fmt::Display) -> RedDBError {
         let lsn = COMMIT_RECEIPTS
             .with(|frames| frames.borrow().last().and_then(|(_, lsn, _)| *lsn))
             .unwrap_or_else(|| self.inner.logical_allocated_lsn.load(Ordering::Acquire));
         Self::stored_but_not_replicated_at(lsn, cause)
     }
-
     pub(super) fn stored_but_not_replicated_at(
         lsn: u64,
         cause: impl std::fmt::Display,
@@ -1446,7 +1392,6 @@ impl RedDBRuntime {
             detail: "the replication log could not be written; see the server log".into(),
         }
     }
-
     pub(crate) fn publish_staged_primary_outbox_already_durable(
         &self,
         target_lsn: u64,
@@ -1458,14 +1403,12 @@ impl RedDBRuntime {
         self.publish_ready_outboxes_fast()
             .map_err(|error| self.stored_but_not_replicated(error))
     }
-
     pub(crate) fn abort_staged_primary_outbox(&self, staged: StagedPrimaryOutbox, reason: &str) {
         if let StagedPrimaryOutbox::PendingFsync { outbox, .. } = staged {
             let err = StoreError::Io(std::io::Error::other(reason.to_string()));
             let _ = self.finalize_staged_primary_outbox(outbox, Err(err));
         }
     }
-
     pub(crate) fn complete_staged_primary_outbox_with_rollback(
         &self,
         staged: StagedPrimaryOutbox,
@@ -1495,11 +1438,9 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn has_inflight_primary_outboxes(&self) -> bool {
         !self.inner.pending_outbox_lsns.lock().is_empty()
     }
-
     fn wait_for_prior_outboxes_durable(&self, target_lsn: u64) {
         if target_lsn == 0 {
             return;
@@ -1513,7 +1454,6 @@ impl RedDBRuntime {
             self.inner.pending_outbox_cv.wait(&mut guard);
         }
     }
-
     fn persist_logical_outbox_grouped(
         &self,
         records: Vec<ChangeRecord>,
@@ -1523,7 +1463,6 @@ impl RedDBRuntime {
         let logged = self.log_rows_and_records(actions, records, outbox_xid)?;
         self.finish_logged_records(logged)
     }
-
     pub(super) fn change_rows_with_records<T>(
         &self,
         xid: u64,
@@ -1549,7 +1488,6 @@ impl RedDBRuntime {
         let last_lsn = logged.and_then(|logged| self.finish_logged_records(logged));
         Ok((changed, last_lsn))
     }
-
     fn prepare_durable_outbox_records(
         &self,
         mut records: Vec<ChangeRecord>,
@@ -1582,7 +1520,6 @@ impl RedDBRuntime {
         );
         Ok((recs.last().expect("nonempty outbox").lsn, recs))
     }
-
     pub(super) fn log_rows_and_records(
         &self,
         mut actions: DeferredStoreWalActions,
@@ -1618,7 +1555,6 @@ impl RedDBRuntime {
         }
         Ok(logged)
     }
-
     pub(super) fn note_commit_receipt(&self, last: u64) {
         COMMIT_RECEIPTS.with(|frames| {
             for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
@@ -1628,7 +1564,6 @@ impl RedDBRuntime {
             }
         });
     }
-
     pub(super) fn finish_logged_records(&self, mut logged: LoggedRecords) -> RedDBResult<u64> {
         let last = logged.last_lsn;
         if last == 0 {
@@ -1650,7 +1585,6 @@ impl RedDBRuntime {
         replication_crash_point("after_wal");
         Ok(last)
     }
-
     fn note_durable_records(&self, logged: &mut LoggedRecords) {
         let outboxes = std::mem::take(&mut logged.outboxes);
         let written: Vec<u64> = outboxes.iter().map(|o| o.last_lsn).collect();
@@ -1662,7 +1596,6 @@ impl RedDBRuntime {
         }
         self.forget_pending_outboxes(written);
     }
-
     fn forget_pending_outboxes(&self, last_lsns: impl IntoIterator<Item = u64>) {
         let mut pending = self.inner.pending_outbox_lsns.lock();
         for lsn in last_lsns {
@@ -1671,7 +1604,6 @@ impl RedDBRuntime {
         drop(pending);
         self.inner.pending_outbox_cv.notify_all();
     }
-
     pub(super) fn send_logged_records(&self, last_lsn: u64) -> RedDBResult<()> {
         if last_lsn == 0 {
             return Ok(());
@@ -1680,12 +1612,10 @@ impl RedDBRuntime {
         self.publish_ready_outboxes_fast()
             .map_err(|error| self.stored_but_not_replicated(error))
     }
-
     fn cdc_lsn_to_keep(&self) -> u64 {
         let announced_later = self.inner.changes_to_announce.load(Ordering::Acquire);
         self.inner.cdc.current_lsn().saturating_add(announced_later)
     }
-
     pub(crate) fn statement_records(&self, changes: usize) -> Option<StatementRecords<'_>> {
         if self.primary_replication().is_none() || self.current_xid().is_some() {
             return None;
@@ -1700,7 +1630,6 @@ impl RedDBRuntime {
             last_lsn: 0,
         })
     }
-
     fn take_retired_outboxes(&self, store: &UnifiedStore) -> Vec<StoreWalAction> {
         let mut out = Vec::new();
         let Some(p) = self.primary_replication() else {
@@ -1734,7 +1663,6 @@ impl RedDBRuntime {
         }
         out
     }
-
     pub(super) fn persist_logical_outbox(
         &self,
         mut records: Vec<ChangeRecord>,
@@ -1776,7 +1704,6 @@ impl RedDBRuntime {
         replication_crash_point("after_wal");
         Ok(())
     }
-
     pub(super) fn create_replicated_kv(
         &self,
         contract: crate::physical::CollectionContract,
@@ -1784,7 +1711,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.create_replicated_catalog(ChangeOperation::CreateKv, contract, tenant.map(Into::into))
     }
-
     pub(super) fn create_replicated_tenant_table(
         &self,
         contract: crate::physical::CollectionContract,
@@ -1793,7 +1719,6 @@ impl RedDBRuntime {
         let metadata = ::serde_json::to_value(options).map_err(RedDBError::internal)?;
         self.create_replicated_catalog(ChangeOperation::CreateTenantTable, contract, Some(metadata))
     }
-
     pub(super) fn create_replicated_table(
         &self,
         contract: crate::physical::CollectionContract,
@@ -1802,7 +1727,6 @@ impl RedDBRuntime {
         let metadata = ::serde_json::to_value(options).map_err(RedDBError::internal)?;
         self.create_replicated_catalog(ChangeOperation::CreateTable, contract, Some(metadata))
     }
-
     fn commit_catalog_record(&self, record: &ChangeRecord) -> RedDBResult<()> {
         crate::bail_if!(
             record.encode().len() > MAX_PENDING_BYTES,
@@ -1817,7 +1741,6 @@ impl RedDBRuntime {
         self.persist_logical_outbox(vec![envelope], 0, DeferredStoreWalActions::default())?;
         self.recover_transactional_replication()
     }
-
     pub(super) fn replicate_create_index(
         &self,
         spec: crate::replication::logical::ReplicatedIndexSpec,
@@ -1837,7 +1760,6 @@ impl RedDBRuntime {
         };
         self.commit_catalog_record(&record)
     }
-
     pub(super) fn publish_access_records(&self, records: Vec<ChangeRecord>) -> RedDBResult<()> {
         let envelopes: Vec<_> = records
             .iter()
@@ -1846,7 +1768,6 @@ impl RedDBRuntime {
         self.persist_logical_outbox(envelopes, 0, DeferredStoreWalActions::default())?;
         self.recover_transactional_replication()
     }
-
     pub(super) fn catalog_envelope(record: &ChangeRecord) -> RedDBResult<ChangeRecord> {
         let member = record.encode_compact();
         crate::bail_if!(
@@ -1861,7 +1782,6 @@ impl RedDBRuntime {
         envelope.metadata = Some(record.operation.as_wire_str().into());
         Ok(envelope)
     }
-
     pub(super) fn stage_commit_record(
         &self,
         conn: u64,
@@ -1870,13 +1790,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.with_pending_logical(conn, |p| p.push(xid, record, None))
     }
-
     fn rows_of(&self, record: &ChangeRecord) -> Option<TheseRows> {
         changes_rows(record)
             .then(|| TheseRows::now(&self.inner.db.snapshot().store(), &record.collection))
             .flatten()
     }
-
     fn create_replicated_catalog(
         &self,
         operation: ChangeOperation,
@@ -1912,7 +1830,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn publish_transaction_outbox(
         &self,
         records: impl Iterator<Item = DurableLogicalRecord>,
@@ -1963,7 +1880,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn publish_ready_outboxes_fast(&self) -> RedDBResult<()> {
         let Some(p) = self.primary_replication() else {
             return Ok(());
@@ -2012,7 +1928,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn recover_transactional_replication(&self) -> RedDBResult<()> {
         let Some(p) = self.primary_replication() else {
             return Ok(());
@@ -2203,7 +2118,6 @@ mod receipt_tests {
     use reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC;
     use std::path::{Path, PathBuf};
     use ChangeOperation as Op;
-
     trait RtExt {
         fn run(&self, sqls: &[&str]);
         fn lsn(&self) -> u64;
@@ -2212,30 +2126,24 @@ mod receipt_tests {
         fn fsyncs(&self) -> u64;
         fn sync_proj(&self);
     }
-
     impl RtExt for RedDBRuntime {
         fn run(&self, sqls: &[&str]) {
             for sql in sqls {
                 self.exec(sql);
             }
         }
-
         fn lsn(&self) -> u64 {
             self.primary_replication().unwrap().current_logical_lsn()
         }
-
         fn head(&self) -> u64 {
             self.primary_logical_head_lsn()
         }
-
         fn alloc_lsn(&self) -> u64 {
             self.inner.logical_allocated_lsn.load(Ordering::Acquire)
         }
-
         fn fsyncs(&self) -> u64 {
             self.db().store().wal_fsync_count()
         }
-
         fn sync_proj(&self) {
             self.primary_replication()
                 .unwrap()
@@ -2243,27 +2151,21 @@ mod receipt_tests {
                 .unwrap();
         }
     }
-
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
     }
-
     fn secs(v: u64) -> Duration {
         Duration::from_secs(v)
     }
-
     fn vt(s: &str) -> Value {
         Value::text(s)
     }
-
     fn vi(n: i64) -> Value {
         Value::Integer(n)
     }
-
     fn ops(recs: &[ChangeRecord]) -> Vec<Op> {
         recs.iter().map(|r| r.operation).collect()
     }
-
     fn open_primary_opts(
         path: &Path,
         preset: Option<StorageDeployPreset>,
@@ -2279,7 +2181,6 @@ mod receipt_tests {
         let opts = opts.with_replication(ReplicationConfig::primary());
         RedDBRuntime::with_options(opts).unwrap()
     }
-
     fn temp_primary(
         name: &str,
         preset: Option<StorageDeployPreset>,
@@ -2290,45 +2191,37 @@ mod receipt_tests {
         let rt = open_primary_opts(&path, preset, grouped);
         (dir, path, rt)
     }
-
     fn b406_open_primary(path: &Path) -> RedDBRuntime {
         open_primary_opts(path, Some(Ha), true)
     }
-
     fn b91_open_primary(path: &Path) -> RedDBRuntime {
         open_primary_opts(path, Some(Dev), false)
     }
-
     fn b91_open_replica(path: &Path) -> RedDBRuntime {
         let opts = RedDBOptions::persistent(path)
             .with_storage_profile(Dev.selection())
             .unwrap();
         RedDBRuntime::with_options(opts).unwrap()
     }
-
     fn open_ha_items(name: &str) -> (tempfile::TempDir, RedDBRuntime) {
         let (dir, _, rt) = temp_primary(name, Some(Ha), true);
         rt.exec("CREATE TABLE items (id INTEGER)");
         (dir, rt)
     }
-
     fn bookmark_lsn(res: &RuntimeQueryResult) -> u64 {
         let raw = res.bookmark.as_deref().unwrap();
         CausalBookmark::decode(raw).unwrap().commit_lsn()
     }
-
     fn decode_nested(rec: &ChangeRecord) -> Vec<ChangeRecord> {
         let raw = rec.refresh_records.as_ref().unwrap();
         raw.iter()
             .map(|b| ChangeRecord::decode(b).unwrap())
             .collect()
     }
-
     fn assert_single_tx(recs: &[ChangeRecord]) -> Vec<ChangeRecord> {
         assert_eq!((recs.len(), recs[0].operation), (1, Op::Transaction));
         decode_nested(&recs[0])
     }
-
     fn spool_since(rt: &RedDBRuntime, since: u64, limit: usize) -> Vec<(u64, Vec<u8>)> {
         let p = rt.primary_replication().unwrap();
         p.sync_durable_projections().unwrap();
@@ -2338,21 +2231,18 @@ mod receipt_tests {
             .read_since(since, limit)
             .unwrap()
     }
-
     fn b406_published(rt: &RedDBRuntime, since: u64) -> Vec<u64> {
         spool_since(rt, since, 10)
             .into_iter()
             .map(|(l, _)| l)
             .collect()
     }
-
     fn records_since(rt: &RedDBRuntime, since: u64) -> Vec<ChangeRecord> {
         spool_since(rt, since, 100)
             .into_iter()
             .map(|(_, b)| ChangeRecord::decode(&b).unwrap())
             .collect()
     }
-
     fn apply_spool(p: &RedDBRuntime, r: &RedDBRuntime, since: u64) -> (u64, Vec<ChangeRecord>) {
         let (mut applied, mut decoded) = (since, Vec::new());
         for (lsn, bytes) in spool_since(p, since, 1000) {
@@ -2363,7 +2253,6 @@ mod receipt_tests {
         }
         (applied, decoded)
     }
-
     fn run_workers(n: usize, f: impl Fn(usize) + Send + Sync) {
         let barrier = std::sync::Barrier::new(n);
         std::thread::scope(|s| {
@@ -2376,7 +2265,6 @@ mod receipt_tests {
             }
         });
     }
-
     fn b406_copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
@@ -2389,13 +2277,11 @@ mod receipt_tests {
             }
         }
     }
-
     fn stage_dummy_item(rt: &RedDBRuntime) -> StagedPrimaryOutbox {
         let id = rt.db().store().next_entity_id();
         rt.enqueue_autocommit_primary_outbox_with_actions("items", id, "table", None, None)
             .unwrap()
     }
-
     fn one_row_update_table(rt: &RedDBRuntime) {
         rt.run(&[
             "CREATE TABLE counted (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER)",
@@ -2403,23 +2289,19 @@ mod receipt_tests {
             "INSERT INTO counted (id, grp, n) VALUES (1, 10, 0), (2, 20, 0)",
         ]);
     }
-
     fn open_counted(name: &str) -> (tempfile::TempDir, PathBuf, RedDBRuntime, u64) {
         let (dir, path, rt) = temp_primary(name, Some(Ha), true);
         one_row_update_table(&rt);
         let base = rt.head();
         (dir, path, rt, base)
     }
-
     fn fast_update(rt: &RedDBRuntime, n: i64, id: i64) -> Option<RedDBResult<RuntimeQueryResult>> {
         rt.try_fast_param_update("UPDATE counted SET n = $1 WHERE id = $2", &[vi(n), vi(id)])
     }
-
     fn counted(rt: &RedDBRuntime, cond: &str) -> Vec<Value> {
         let rows = rt.rows(&format!("SELECT n FROM counted WHERE {cond}"));
         rows.iter().map(|r| r.get("n").unwrap().clone()).collect()
     }
-
     fn assert_vault_rule(record: &ChangeRecord) {
         let m = decode_nested(record);
         assert_eq!(m.len(), 1);
@@ -2428,7 +2310,6 @@ mod receipt_tests {
             (Op::AccessRules, "red.vault")
         );
     }
-
     fn seed_accounts(rt: &RedDBRuntime) {
         rt.run(&[
             "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
@@ -2436,7 +2317,6 @@ mod receipt_tests {
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
         ]);
     }
-
     struct ReplPair {
         _dir: tempfile::TempDir,
         pp: PathBuf,
@@ -2445,7 +2325,6 @@ mod receipt_tests {
         r: RedDBRuntime,
         cursor: u64,
     }
-
     impl ReplPair {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
@@ -2463,45 +2342,37 @@ mod receipt_tests {
                 cursor: 0,
             }
         }
-
         fn run(&self, sqls: &[&str]) {
             self.p.run(sqls);
         }
-
         fn sync(&mut self) -> Vec<ChangeRecord> {
             let (next, recs) = apply_spool(&self.p, &self.r, self.cursor);
             self.cursor = next;
             recs
         }
-
         fn tx(&mut self, sqls: &[&str]) -> Vec<ChangeRecord> {
             self.p.exec("BEGIN");
             self.p.run(sqls);
             self.p.exec("COMMIT");
             self.sync()
         }
-
         fn checkpoint(&self) {
             self.p.checkpoint().unwrap();
             self.r.checkpoint().unwrap();
         }
-
         fn reopen(&mut self) {
             self.p = RedDBRuntime::mem();
             self.r = RedDBRuntime::mem();
             self.p = b91_open_primary(&self.pp);
             self.r = b91_open_replica(&self.rp);
         }
-
         fn kv(&self, expected: &[(&str, Value)], absent: &[&str]) {
             assert_kv(&self.p, "sample", expected, absent);
             assert_kv(&self.r, "sample", expected, absent);
         }
-
         fn rkv(&self, expected: &[(&str, Value)], absent: &[&str]) {
             assert_kv(&self.r, "sample", expected, absent);
         }
-
         fn seed_docs(&mut self, unique: bool) {
             for rt in [&self.p, &self.r] {
                 rt.run(&[
@@ -2518,13 +2389,11 @@ mod receipt_tests {
             assert_eq!(self.sync().len(), 1);
             self.assert_docs(0);
         }
-
         fn assert_docs(&self, last_id: i64) {
             assert_documents(&self.p, last_id);
             assert_documents(&self.r, last_id);
         }
     }
-
     #[test]
     fn published_keys_survive_reopen_and_private_updates_keep_the_legacy_shape() {
         let (_dir, path, rt) = temp_primary("keys.rdb", Some(Dev), false);
@@ -2590,7 +2459,6 @@ mod receipt_tests {
         assert_eq!(keys, [key("a", "1"), key("a", "2"), key("c", "2")]);
         assert_eq!(priv_n, 2);
     }
-
     #[test]
     fn writers_log_their_rows_while_records_are_sent() {
         let (_dir, _, rt) = temp_primary("data.rdb", None, false);
@@ -2633,7 +2501,6 @@ mod receipt_tests {
             .collect();
         assert_eq!(pos, [first + 1, first + 2, first + 3]);
     }
-
     #[test]
     fn concurrent_grouped_primary_outbox_publishes_contiguous_lsns_without_gaps() {
         let (_dir, _, rt) = temp_primary("grouped_primary.rdb", Some(Ha), false);
@@ -2654,7 +2521,6 @@ mod receipt_tests {
             assert_eq!(*lsn, base + i as u64 + 1);
         }
     }
-
     #[test]
     fn a_fence_holder_leaves_its_record_to_the_earlier_writer() {
         for fails in [false, true] {
@@ -2677,7 +2543,6 @@ mod receipt_tests {
             let (written, wait_for) = rx.recv_timeout(secs(20)).unwrap();
             written.unwrap();
             assert_eq!((rt.lsn(), wait_for), (base, base + 2));
-
             let crashed = dir.path().join("crashed");
             b406_copy(&files, &crashed);
             let restarted = b406_open_primary(&crashed.join("fence.rdb"));
@@ -2685,7 +2550,6 @@ mod receipt_tests {
             records_since(&restarted, base + 2)
                 .iter()
                 .for_each(assert_vault_rule);
-
             if fails {
                 rt.abort_staged_primary_outbox(earlier, "injected");
             } else {
@@ -2697,14 +2561,12 @@ mod receipt_tests {
             assert_eq!(pubd.first() == Some(&(base + 1)), !fails);
         }
     }
-
     #[test]
     fn a_primary_updates_one_row_the_short_way_and_a_replica_gets_the_same() {
         let (dir, path, rt, base) = open_counted("primary.rdb");
         let rep = b91_open_replica(&dir.path().join("replica.rdb"));
         let (applied, _) = apply_spool(&rt, &rep, 0);
         assert_eq!(applied, base);
-
         let (store, fsyncs) = (rt.db().store(), rt.fsyncs());
         assert_eq!(fast_update(&rt, 5, 1).unwrap().unwrap().affected_rows, 1);
         assert_eq!(
@@ -2716,7 +2578,6 @@ mod receipt_tests {
             rt.exec("UPDATE counted SET n = 6 WHERE grp = 20").engine,
             "runtime-dml"
         );
-
         let recs = records_since(&rt, base);
         let lsns: Vec<_> = recs.iter().map(|r| r.lsn).collect();
         assert_eq!(lsns, [base + 1, base + 2, base + 3]);
@@ -2745,7 +2606,6 @@ mod receipt_tests {
         };
         assert_eq!(row(&recs[0]).logical_id(), row(&recs[1]).logical_id());
         assert_ne!(row(&recs[0]).id, row(&recs[1]).id);
-
         apply_spool(&rt, &rep, applied);
         let check = |rt: &RedDBRuntime| {
             for c in ["id = 1", "id = 2", "grp = 10", "grp = 20"] {
@@ -2758,7 +2618,6 @@ mod receipt_tests {
         drop((store, rt));
         check(&b406_open_primary(&path));
     }
-
     #[test]
     fn a_kill_after_the_short_way_keeps_the_row_and_its_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -2773,7 +2632,6 @@ mod receipt_tests {
         crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || b406_copy(&from, &to))));
         rt.exec("UPDATE counted SET n = n + 1 WHERE id = 1");
         assert!(crashed.exists());
-
         let restarted = b406_open_primary(&crashed.join("killed.rdb"));
         assert_eq!(counted(&restarted, "id = 1"), [vi(1)]);
         let r = &records_since(&restarted, base)[0];
@@ -2782,7 +2640,6 @@ mod receipt_tests {
             (base + 1, Op::Update, "counted")
         );
     }
-
     #[test]
     fn a_failed_update_the_short_way_leaves_no_record() {
         for phase in [1, 2] {
@@ -2803,7 +2660,6 @@ mod receipt_tests {
             assert_eq!((recs.len(), recs[0].lsn), (1, base + 1));
         }
     }
-
     #[test]
     fn the_short_way_waits_for_the_replicas_of_the_commit_policy() {
         let (_dir, _, rt, base) = open_counted("waits.rdb");
@@ -2826,7 +2682,6 @@ mod receipt_tests {
             assert!(rx.recv().unwrap());
         });
     }
-
     #[test]
     fn the_short_way_asks_for_memory_on_a_primary() {
         let (_dir, _, rt, base) = open_counted("memory.rdb");
@@ -2842,7 +2697,6 @@ mod receipt_tests {
         fast_update(&rt, 5, 1).unwrap().unwrap();
         assert_eq!((counted(&rt, "id = 1"), rt.head()), (vec![vi(5)], base + 1));
     }
-
     #[test]
     fn a_primary_without_its_lease_refuses_the_short_way() {
         use crate::runtime::write_gate::LeaseGateState;
@@ -2855,7 +2709,6 @@ mod receipt_tests {
         fast_update(&rt, 5, 1).unwrap().unwrap();
         assert_eq!((counted(&rt, "id = 1"), rt.head()), (vec![vi(5)], base + 1));
     }
-
     #[test]
     fn a_write_that_a_scan_published_is_not_published_again() {
         let (_dir, rt) = open_ha_items("twice.rdb");
@@ -2865,7 +2718,6 @@ mod receipt_tests {
         rt.sync_proj();
         assert!(rt.inner.outbox_tracker.lock().seeded);
         let (base, written) = (p.current_logical_lsn(), p.projection_stats().3);
-
         let StagedPrimaryOutbox::PendingFsync {
             mut wal_pending,
             wal_actions,
@@ -2890,14 +2742,12 @@ mod receipt_tests {
             t.ready_to_publish.insert(outbox.logged.first_lsn, ready);
         }
         rt.inner.pending_outbox_lsns.lock().remove(&last);
-
         rt.recover_transactional_replication().unwrap();
         let len = rt.inner.outbox_tracker.lock().ready_to_publish.len();
         assert_eq!((p.current_logical_lsn(), len), (base + 1, 1));
         rt.publish_ready_outboxes_fast().unwrap();
         rt.sync_proj();
         assert_eq!(p.projection_stats().3 - written, 1);
-
         rt.complete_staged_primary_outbox_with_rollback(later, || {})
             .unwrap();
         assert_eq!(
@@ -2905,7 +2755,6 @@ mod receipt_tests {
             (vec![base + 1, base + 2], 2)
         );
     }
-
     #[test]
     fn a_transaction_does_not_go_through_the_waiting_records() {
         let (_dir, _, rt) = temp_primary("walk.rdb", Some(Ha), true);
@@ -2951,7 +2800,6 @@ mod receipt_tests {
         rt.recover_transactional_replication().unwrap();
         assert_eq!(waiting(), listed);
     }
-
     #[test]
     fn records_of_an_open_transaction_are_not_sent() {
         use crate::runtime::index_store::MutationTestPhase;
@@ -2973,7 +2821,6 @@ mod receipt_tests {
         rt.exec("INSERT INTO items (id) VALUES (3)");
         assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
     }
-
     #[test]
     fn records_that_the_background_left_out_are_written_with_the_next_change() {
         let (_dir, rt) = open_ha_items("left_out.rdb");
@@ -2999,7 +2846,6 @@ mod receipt_tests {
             (vec![base + 1, base + 2, base + 3], base + 3)
         );
     }
-
     #[test]
     fn a_number_that_was_never_used_does_not_hold_up_other_writes() {
         let (_dir, rt) = open_ha_items("skipped.rdb");
@@ -3024,7 +2870,6 @@ mod receipt_tests {
             crate::replication::AwaitOutcome::TimedOut { .. }
         ));
     }
-
     #[test]
     fn concurrent_queue_commands_on_a_primary_always_finish() {
         const WORKERS: usize = 4;
@@ -3037,7 +2882,6 @@ mod receipt_tests {
             "QUEUE GROUP CREATE history workers",
         ]);
         rt.vcs_set_versioned("history", true).unwrap();
-
         let (tx, rx) = std::sync::mpsc::channel();
         for w in 0..WORKERS {
             for q in ["jobs", "history"] {
@@ -3088,7 +2932,6 @@ mod receipt_tests {
         assert_eq!(taken, exp);
         assert!(!rt.has_inflight_primary_outboxes() && rt.lsn() == rt.alloc_lsn());
     }
-
     #[test]
     fn retained_outbox_keeps_the_original_wire_encoding() {
         let payload = r#"{ "lsn": 1, "operation":"delete", "collection":"keys", "rid":12, "kind":"kv", "timestamp":7, "term":1 }"#;
@@ -3096,7 +2939,6 @@ mod receipt_tests {
         assert_eq!((rec.lsn, rec.bytes.as_slice()), (1, payload.as_bytes()));
         assert!(rec.catalog_transaction.is_none());
     }
-
     #[test]
     fn commit_receipt_ignores_other_connections_and_other_runtimes() {
         let mem_primary = || {
@@ -3125,7 +2967,6 @@ mod receipt_tests {
         ]);
         assert_eq!(outer.lsn(), Some(first_lsn));
     }
-
     #[test]
     fn binary_outbox_round_trips_byte_for_byte_and_reads_legacy_json() {
         let rec = ChangeRecord {
@@ -3160,7 +3001,6 @@ mod receipt_tests {
             .unwrap();
         check(vt(&json), &legacy);
     }
-
     #[test]
     fn primary_outbox_tracker_hydrates_on_restart_and_retires_precrash_rows_without_leaks() {
         let (_dir, path, rt) = temp_primary("outbox_restart.rdb", None, false);
@@ -3190,7 +3030,6 @@ mod receipt_tests {
         }
         assert!(count_outbox(&rt) <= 40 && rt.head() >= 51);
     }
-
     #[test]
     fn primary_autocommit_single_row_insert_uses_single_wal_fsync() {
         let (_dir, path, rt) = temp_primary("primary_single_fsync.rdb", None, true);
@@ -3210,7 +3049,6 @@ mod receipt_tests {
         let reopened = open_primary_opts(&path, None, true);
         assert_eq!(reopened.rows("SELECT id FROM items").len(), 1 + rows);
     }
-
     #[test]
     fn primary_autocommit_multi_row_batch_insert_uses_single_wal_fsync_and_replicates_all_rows() {
         let (_dir, path, rt) = temp_primary("primary_fused_batch.rdb", None, true);
@@ -3244,7 +3082,6 @@ mod receipt_tests {
             .rows("SELECT id FROM accounts WHERE tenant = 't-02'")
             .is_empty());
     }
-
     #[test]
     fn b39_eight_concurrent_sync_primary_writers_coalesce_fsyncs_and_publish_contiguously() {
         let (_dir, _, rt) = temp_primary("b39_primary_coalesce.rdb", Some(Ha), true);
@@ -3295,7 +3132,6 @@ mod receipt_tests {
             .cloned();
         assert_eq!(cnt, Some(vi((1 + total) as i64)));
     }
-
     #[test]
     fn b170b_queue_promotion_is_one_replica_transaction_live_and_reopened() {
         use crate::storage::queue::lifecycle::QueueStore;
@@ -3358,7 +3194,6 @@ mod receipt_tests {
             verify(&t.r);
         }
     }
-
     fn document_values(last: &str) -> String {
         let values = (1..100)
             .map(|i| format!(r#"({{"doc_id":{i},"score":{}}})"#, i * 10))
@@ -3367,7 +3202,6 @@ mod receipt_tests {
             .join(",");
         format!("INSERT INTO docs DOCUMENT VALUES {values}")
     }
-
     fn assert_documents(rt: &RedDBRuntime, last_id: i64) {
         let num = |v: Option<&Value>| match v {
             Some(Value::Integer(n)) => *n,
@@ -3384,14 +3218,12 @@ mod receipt_tests {
             (0..=last_id).map(|i| (i, i * 10)).collect::<Vec<_>>()
         );
     }
-
     fn assert_only_vault_rules(records: &[ChangeRecord]) {
         let [record] = records else {
             panic!("{records:?}")
         };
         assert_vault_rule(record);
     }
-
     fn assert_last_document_rejected(last: &str, expected_error: &str, unique: bool) {
         let mut t = ReplPair::new();
         t.seed_docs(unique);
@@ -3409,7 +3241,6 @@ mod receipt_tests {
         assert_only_vault_rules(&t.sync());
         t.assert_docs(0);
     }
-
     #[test]
     fn b150_last_document_reserved_field_does_not_replicate_prefix() {
         assert_last_document_rejected(
@@ -3418,7 +3249,6 @@ mod receipt_tests {
             false,
         );
     }
-
     #[test]
     fn b150_last_document_unique_conflict_does_not_replicate_prefix() {
         assert_last_document_rejected(
@@ -3427,7 +3257,6 @@ mod receipt_tests {
             true,
         );
     }
-
     #[test]
     fn b150_documents_share_one_sync_and_one_replication_transaction() {
         let mut t = ReplPair::new();
@@ -3447,7 +3276,6 @@ mod receipt_tests {
         assert_only_vault_rules(&t.sync());
         t.assert_docs(100);
     }
-
     #[test]
     fn b150_bare_documents_respect_explicit_transaction_and_autocommit() {
         let mut t = ReplPair::new();
@@ -3465,7 +3293,6 @@ mod receipt_tests {
         assert_eq!((t.cursor, recs.len()), (cursor + 1, 1));
         t.assert_docs(2);
     }
-
     fn assert_kv(rt: &RedDBRuntime, col: &str, expected: &[(&str, Value)], absent: &[&str]) {
         let mut want: Vec<(String, Value)> = expected
             .iter()
@@ -3508,19 +3335,16 @@ mod receipt_tests {
             want
         );
     }
-
     #[test]
     fn b91_tx_kv_incr_single_and_double_replicate_predecessor_delete() {
         let mut t = ReplPair::new();
         t.run(&["CREATE KV sample", "KV PUT sample.counter = 10"]);
         t.sync();
         t.rkv(&[("counter", vi(10))], &[]);
-
         let n1 = assert_single_tx(&t.tx(&["KV INCR sample.counter BY 3"]));
         assert_eq!(ops(&n1), [Op::Delete, Op::Insert]);
         assert_ne!(n1[0].entity_id, n1[1].entity_id);
         t.kv(&[("counter", vi(13))], &[]);
-
         let recs = t.tx(&["KV INCR sample.counter BY 3", "KV INCR sample.counter BY 4"]);
         assert_eq!(recs.len(), 1);
         let n2 = decode_nested(&recs[0]);
@@ -3533,7 +3357,6 @@ mod receipt_tests {
         t.reopen();
         t.kv(&final_kv, &[]);
     }
-
     #[test]
     fn b91_tx_kv_put_overwrite_cas_and_batch_replicate_cleanly() {
         let mut t = ReplPair::new();
@@ -3571,7 +3394,6 @@ mod receipt_tests {
         ];
         t.kv(&after, &[]);
     }
-
     #[test]
     fn a_replaced_key_has_one_row_on_the_replica_too() {
         for events in [false, true] {
@@ -3593,7 +3415,6 @@ mod receipt_tests {
             }
         }
     }
-
     #[test]
     fn b91_tx_savepoint_rollback_and_versioned_kv_controls() {
         let mut t = ReplPair::new();
@@ -3623,7 +3444,6 @@ mod receipt_tests {
         ]);
         assert_eq!(t.p.lsn(), before);
         t.kv(&final_kv, &[]);
-
         t.run(&[
             "CREATE KV vkv",
             "ALTER TABLE vkv SET VERSIONED = true",
@@ -3635,7 +3455,6 @@ mod receipt_tests {
         assert!(decode_nested(&vr[0])
             .iter()
             .all(|r| r.operation != Op::Delete));
-
         let bdel = t.p.lsn();
         t.p.exec("KV DELETE vkv.vk");
         assert_eq!(t.p.lsn(), bdel + 1);
@@ -3649,7 +3468,6 @@ mod receipt_tests {
         t.reopen();
         t.kv(&final_kv, &[]);
     }
-
     #[test]
     fn b91b_autocommit_kv_delete_replicates_head_and_survives_cold_reopen() {
         let mut t = ReplPair::new();
@@ -3676,7 +3494,6 @@ mod receipt_tests {
         t.reopen();
         t.kv(&exp, &["oldkey"]);
     }
-
     #[test]
     fn b91b_autocommit_kv_invalidate_tags_and_wal_failure_rollback_atomicity() {
         let mut t = ReplPair::new();

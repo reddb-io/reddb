@@ -84,7 +84,6 @@ pub(super) async fn redwire_ws_upgrade(
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
-
     if let Err(rejection) = ws_upgrade_decision(
         state.transport,
         origin,
@@ -92,7 +91,6 @@ pub(super) async fn redwire_ws_upgrade(
     ) {
         return rejection.into_response();
     }
-
     let server = state.server.as_ref().clone();
     ws.protocols([REDWIRE_WS_SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
@@ -122,7 +120,6 @@ pub(crate) async fn run_ws_session(
     let runtime = Arc::new(server.runtime().clone());
     let auth_store = runtime.auth_store();
     let oauth = runtime.oauth_validator();
-
     let (session_io, net_io) = tokio::io::duplex(WS_BRIDGE_BUF);
     let session = tokio::spawn(crate::wire::admission::with_connection_peer(
         peer,
@@ -143,7 +140,6 @@ pub(crate) async fn run_injected_ws_session(
     let runtime = Arc::new(server.runtime().clone());
     let auth_store = runtime.auth_store();
     let oauth = runtime.oauth_validator();
-
     let (session_io, net_io) = tokio::io::duplex(WS_BRIDGE_BUF);
     let session = tokio::spawn(crate::wire::admission::with_connection_peer(
         peer,
@@ -151,9 +147,7 @@ pub(crate) async fn run_injected_ws_session(
             let _ = handle_session_consume_magic(session_io, runtime, auth_store, oauth).await;
         },
     ));
-
     inject_bearer_handshake(socket, net_io, token).await;
-
     session.abort();
 }
 
@@ -217,7 +211,6 @@ where
             return close_ws(socket).await;
         }
     }
-
     pump_ws_stream(socket, backend).await;
 }
 
@@ -239,15 +232,12 @@ impl WsFrameReader {
     fn new() -> Self {
         Self { buf: Vec::new() }
     }
-
     fn buffered(&self) -> &[u8] {
         &self.buf
     }
-
     fn take_buffered(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
     }
-
     async fn read_exact_bytes(&mut self, socket: &mut WebSocket, n: usize) -> Option<Vec<u8>> {
         while self.buf.len() < n {
             if !self.fill(socket).await {
@@ -257,7 +247,6 @@ impl WsFrameReader {
         let tail = self.buf.split_off(n);
         Some(std::mem::replace(&mut self.buf, tail))
     }
-
     async fn read_frame(&mut self, socket: &mut WebSocket) -> Option<Frame> {
         loop {
             if self.buf.len() >= FRAME_HEADER_SIZE {
@@ -271,7 +260,6 @@ impl WsFrameReader {
             }
         }
     }
-
     async fn fill(&mut self, socket: &mut WebSocket) -> bool {
         loop {
             match socket.recv().await {
@@ -292,7 +280,6 @@ where
 {
     let (mut net_read, mut net_write) = tokio::io::split(stream);
     let mut out_buf = vec![0u8; WS_READ_CHUNK];
-
     loop {
         tokio::select! {
             inbound = socket.recv() => {
@@ -328,14 +315,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn allowlist() -> Vec<String> {
         vec![
             "https://app.example.com".to_string(),
             "https://admin.example.com".to_string(),
         ]
     }
-
     #[test]
     fn allowed_origin_over_tls_is_accepted() {
         let result = ws_upgrade_decision(
@@ -345,7 +330,6 @@ mod tests {
         );
         assert_eq!(result, Ok(()));
     }
-
     #[test]
     fn non_allowlisted_origin_is_rejected() {
         let result = ws_upgrade_decision(
@@ -355,13 +339,11 @@ mod tests {
         );
         assert_eq!(result, Err(WsRejection::OriginRejected));
     }
-
     #[test]
     fn missing_origin_is_rejected() {
         let result = ws_upgrade_decision(HttpTransport::Https, None, &allowlist());
         assert_eq!(result, Err(WsRejection::OriginMissing));
     }
-
     #[test]
     fn plain_ws_over_http_edge_is_rejected_even_when_origin_allowed() {
         let result = ws_upgrade_decision(
@@ -371,14 +353,12 @@ mod tests {
         );
         assert_eq!(result, Err(WsRejection::NotTls));
     }
-
     #[test]
     fn empty_allowlist_rejects_every_origin() {
         let result =
             ws_upgrade_decision(HttpTransport::Https, Some("https://app.example.com"), &[]);
         assert_eq!(result, Err(WsRejection::OriginRejected));
     }
-
     #[test]
     fn origin_match_is_exact_not_prefix() {
         let result = ws_upgrade_decision(
@@ -388,7 +368,6 @@ mod tests {
         );
         assert_eq!(result, Err(WsRejection::OriginRejected));
     }
-
     fn assert_data(got: WsInbound, expected: &[u8]) {
         match got {
             WsInbound::Data(b) => assert_eq!(&b[..], expected),
@@ -396,14 +375,12 @@ mod tests {
             WsInbound::Eof => panic!(),
         }
     }
-
     #[test]
     fn binary_message_passes_through_byte_for_byte() {
         let frame = vec![0xFE, 0x01, 0x10, 0x00, 0x00, 0x00];
         let got = classify_inbound(Some(Ok(Message::Binary(Bytes::from(frame.clone())))));
         assert_data(got, &frame);
     }
-
     #[test]
     fn binary_messages_reassemble_in_order() {
         let first = classify_inbound(Some(Ok(Message::Binary(Bytes::from_static(&[0xFE, 0x01])))));
@@ -411,7 +388,6 @@ mod tests {
         assert_data(first, &[0xFE, 0x01]);
         assert_data(second, &[0x10, 0x00]);
     }
-
     #[test]
     fn close_and_stream_end_map_to_eof() {
         assert!(matches!(
@@ -420,7 +396,6 @@ mod tests {
         ));
         assert!(matches!(classify_inbound(None), WsInbound::Eof));
     }
-
     #[test]
     fn control_frames_are_ignored_not_forwarded() {
         assert!(matches!(

@@ -102,7 +102,6 @@ impl Way {
             }
         }
     }
-
     async fn redwire(address: SocketAddr, token: &str) -> Self {
         let mut stream = TcpStream::connect(address).await.expect("");
         let version = [REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];
@@ -117,7 +116,6 @@ impl Way {
         assert_eq!(answer.kind, MessageKind::AuthOk);
         Self::RedWire(stream)
     }
-
     fn name(&self) -> &'static str {
         match self {
             Self::Inside(..) => "inside",
@@ -127,7 +125,6 @@ impl Way {
             Self::RedWire(_) => "RedWire",
         }
     }
-
     async fn ask(&mut self, sql: &str) -> Answer {
         match self {
             Self::Inside(runtime, user, role) => {
@@ -231,12 +228,10 @@ impl Server {
         runtime.set_auth_store(Arc::clone(&users));
         Self { runtime, users }
     }
-
     async fn as_root(&self, sql: &str) {
         let mut root = Way::Inside(self.runtime.clone(), "root", Role::Admin);
         root.ask(sql).await.expect(sql);
     }
-
     fn policy(&self, statements: &str) {
         let policy = format!(r#"{{"id":"all","version":1,"statements":[{statements}]}}"#);
         self.users
@@ -248,7 +243,6 @@ impl Server {
                 .expect("");
         }
     }
-
     async fn ways(&self) -> Ways {
         let http = std::net::TcpListener::bind("127.0.0.1:0").expect("");
         let http_address = http.local_addr().expect("");
@@ -278,7 +272,6 @@ impl Server {
         tokio::spawn(async move {
             let _ = start_redwire_listener_on(redwire, served).await;
         });
-
         let mut ways = Vec::new();
         for (user, role) in PEOPLE {
             let token = self.users.authenticate(user, "p").expect("").token;
@@ -377,7 +370,6 @@ async fn the_role_decides_over_columns_until_the_first_policy() {
     let insert = "INSERT INTO sales (name, amount) VALUES ('fourth', 1)";
     let mut reader = Way::Inside(server.runtime.clone(), "reader", Role::Read);
     reader.ask(insert).await.expect_err("a reader writes");
-
     server.as_root("GRANT UNMASK ON TABLE cards TO other").await;
     check(&mut ways, "UNMASK for another user", |_| true, |_| true).await;
     server.as_root("GRANT SELECT ON TABLE shops TO other").await;

@@ -88,7 +88,6 @@ impl RedToolCall {
             } => FINAL_QUERY_TOOL,
         }
     }
-
     pub fn arguments_json(&self) -> JsonValue {
         let mut arguments = Map::new();
         match self {
@@ -458,7 +457,6 @@ impl<'a> RedToolExecutor<'a> {
             profile,
         }
     }
-
     pub fn execute(&self, call: &RedToolCall) -> RedDBResult<RuntimeQueryResult> {
         let _scope_guard =
             crate::runtime::ask_pipeline::AskScopeGuard::install(self.runtime, self.scope);
@@ -511,7 +509,6 @@ impl<'a> RedToolExecutor<'a> {
             }
         }
     }
-
     fn execute_query(&self, query: &str, params: &[Value]) -> RedDBResult<RuntimeQueryResult> {
         if params.is_empty() {
             self.runtime.execute_query(query)
@@ -524,7 +521,6 @@ impl<'a> RedToolExecutor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         let mut map = Map::new();
         for (name, value) in entries {
@@ -532,7 +528,6 @@ mod tests {
         }
         JsonValue::Object(map)
     }
-
     #[test]
     fn all_surfaces_share_the_common_read_tool_names() {
         for name in [
@@ -549,7 +544,6 @@ mod tests {
         assert!(definition(ToolSurface::Mcp, FINAL_QUERY_TOOL).is_none());
         assert!(definition(ToolSurface::Acp, FINAL_QUERY_TOOL).is_none());
     }
-
     #[test]
     fn native_query_cannot_smuggle_the_final_phase() {
         let call = parse_call(
@@ -571,7 +565,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn legacy_final_tool_cannot_smuggle_an_exploratory_phase() {
         let call = parse_call(

@@ -27,19 +27,15 @@ impl ClaimTelemetryCounters {
     pub(crate) fn record_attempt(&self, collection: &str, model: &str) {
         increment(&self.attempts, collection, model, 1);
     }
-
     pub(crate) fn record_successful(&self, collection: &str, model: &str, count: u64) {
         increment(&self.successful, collection, model, count);
     }
-
     pub(crate) fn record_miss(&self, collection: &str, model: &str) {
         increment(&self.misses, collection, model, 1);
     }
-
     pub(crate) fn record_skipped_locked(&self, collection: &str, model: &str, count: u64) {
         increment(&self.skipped_locked, collection, model, count);
     }
-
     pub(crate) fn snapshot(&self) -> ClaimTelemetrySnapshot {
         ClaimTelemetrySnapshot {
             attempts: snapshot_counter(&self.attempts),

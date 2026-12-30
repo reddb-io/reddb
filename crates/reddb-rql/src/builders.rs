@@ -11,12 +11,10 @@ impl TableQueryBuilder {
             query: TableQuery::new(table),
         }
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.query.alias = Some(alias.to_string());
         self
     }
-
     pub fn select(mut self, column: &str) -> Self {
         let field = FieldRef::column(
             self.query.alias.as_deref().unwrap_or(&self.query.table),
@@ -29,13 +27,11 @@ impl TableQueryBuilder {
         self.query.columns.push(Projection::from_field(field));
         self
     }
-
     pub fn select_all(mut self) -> Self {
         self.query.select_items = vec![SelectItem::Wildcard];
         self.query.columns.clear();
         self
     }
-
     pub fn filter(mut self, f: Filter) -> Self {
         let f_expr = filter_to_expr(&f);
         self.query.where_expr = Some(match self.query.where_expr.take() {
@@ -48,22 +44,18 @@ impl TableQueryBuilder {
         });
         self
     }
-
     pub fn order_by(mut self, clause: OrderByClause) -> Self {
         self.query.order_by.push(clause);
         self
     }
-
     pub fn limit(mut self, n: u64) -> Self {
         self.query.limit = Some(n);
         self
     }
-
     pub fn offset(mut self, n: u64) -> Self {
         self.query.offset = Some(n);
         self
     }
-
     pub fn join_graph(self, pattern: GraphPattern, on: JoinCondition) -> JoinQueryBuilder {
         JoinQueryBuilder {
             left: QueryExpr::Table(self.query),
@@ -78,7 +70,6 @@ impl TableQueryBuilder {
             return_: Vec::new(),
         }
     }
-
     pub fn join_table(self, table: &str, on: JoinCondition) -> JoinQueryBuilder {
         JoinQueryBuilder {
             left: QueryExpr::Table(self.query),
@@ -93,7 +84,6 @@ impl TableQueryBuilder {
             return_: Vec::new(),
         }
     }
-
     pub fn join_vector(self, query: VectorQuery, on: JoinCondition) -> JoinQueryBuilder {
         JoinQueryBuilder {
             left: QueryExpr::Table(self.query),
@@ -108,7 +98,6 @@ impl TableQueryBuilder {
             return_: Vec::new(),
         }
     }
-
     pub fn join_path(self, query: PathQuery, on: JoinCondition) -> JoinQueryBuilder {
         JoinQueryBuilder {
             left: QueryExpr::Table(self.query),
@@ -123,7 +112,6 @@ impl TableQueryBuilder {
             return_: Vec::new(),
         }
     }
-
     pub fn join_hybrid(self, query: HybridQuery, on: JoinCondition) -> JoinQueryBuilder {
         JoinQueryBuilder {
             left: QueryExpr::Table(self.query),
@@ -138,7 +126,6 @@ impl TableQueryBuilder {
             return_: Vec::new(),
         }
     }
-
     pub fn build(self) -> QueryExpr {
         QueryExpr::Table(self.query)
     }
@@ -154,17 +141,14 @@ impl GraphQueryBuilder {
             query: GraphQuery::new(GraphPattern::new()),
         }
     }
-
     pub fn node(mut self, pattern: NodePattern) -> Self {
         self.query.pattern.nodes.push(pattern);
         self
     }
-
     pub fn edge(mut self, pattern: EdgePattern) -> Self {
         self.query.pattern.edges.push(pattern);
         self
     }
-
     pub fn filter(mut self, f: Filter) -> Self {
         self.query.filter = Some(match self.query.filter.take() {
             Some(existing) => existing.and(f),
@@ -172,22 +156,18 @@ impl GraphQueryBuilder {
         });
         self
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.query.alias = Some(alias.to_string());
         self
     }
-
     pub fn limit(mut self, n: u64) -> Self {
         self.query.limit = Some(n);
         self
     }
-
     pub fn return_field(mut self, field: FieldRef) -> Self {
         self.query.return_.push(Projection::from_field(field));
         self
     }
-
     pub fn build(self) -> QueryExpr {
         QueryExpr::Graph(self.query)
     }
@@ -217,7 +197,6 @@ impl JoinQueryBuilder {
         self.join_type = jt;
         self
     }
-
     pub fn right_alias(mut self, alias: &str) -> Self {
         let alias = alias.to_string();
         match &mut self.right {
@@ -230,7 +209,6 @@ impl JoinQueryBuilder {
         }
         self
     }
-
     pub fn filter(mut self, f: Filter) -> Self {
         self.filter = Some(match self.filter.take() {
             Some(existing) => existing.and(f),
@@ -238,22 +216,18 @@ impl JoinQueryBuilder {
         });
         self
     }
-
     pub fn order_by(mut self, clause: OrderByClause) -> Self {
         self.order_by.push(clause);
         self
     }
-
     pub fn limit(mut self, n: u64) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn offset(mut self, n: u64) -> Self {
         self.offset = Some(n);
         self
     }
-
     pub fn return_field(mut self, field: FieldRef) -> Self {
         let projection = Projection::from_field(field);
         if let Some(item) = projection_to_select_item(&projection) {
@@ -262,7 +236,6 @@ impl JoinQueryBuilder {
         self.return_.push(projection);
         self
     }
-
     pub fn select(mut self, column: &str) -> Self {
         let projection = Projection::from_field(FieldRef::column("", column));
         if let Some(item) = projection_to_select_item(&projection) {
@@ -271,7 +244,6 @@ impl JoinQueryBuilder {
         self.return_.push(projection);
         self
     }
-
     pub fn build(self) -> QueryExpr {
         QueryExpr::Join(JoinQuery {
             left: Box::new(self.left),
@@ -304,27 +276,22 @@ impl PathQueryBuilder {
             query: PathQuery::new(from, to),
         }
     }
-
     pub fn via_label(mut self, label: impl Into<String>) -> Self {
         self.query.via.push(label.into());
         self
     }
-
     pub fn max_length(mut self, n: u32) -> Self {
         self.query.max_length = n;
         self
     }
-
     pub fn filter(mut self, f: Filter) -> Self {
         self.query.filter = Some(f);
         self
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.query.alias = Some(alias.to_string());
         self
     }
-
     pub fn build(self) -> QueryExpr {
         QueryExpr::Path(self.query)
     }
@@ -349,7 +316,6 @@ impl CteDefinition {
             recursive_term: None,
         }
     }
-
     pub fn recursive(name: &str, query: QueryExpr) -> Self {
         Self {
             name: name.to_string(),
@@ -359,7 +325,6 @@ impl CteDefinition {
             recursive_term: None,
         }
     }
-
     pub fn with_columns(mut self, columns: Vec<String>) -> Self {
         self.columns = columns;
         self
@@ -384,11 +349,9 @@ impl WithClause {
         self.ctes.push(cte);
         self
     }
-
     pub fn is_empty(&self) -> bool {
         self.ctes.is_empty()
     }
-
     pub fn get(&self, name: &str) -> Option<&CteDefinition> {
         self.ctes.iter().find(|c| c.name == name)
     }
@@ -407,7 +370,6 @@ impl QueryWithCte {
             query,
         }
     }
-
     pub fn with_ctes(with_clause: WithClause, query: QueryExpr) -> Self {
         Self {
             with_clause: Some(with_clause),
@@ -426,23 +388,19 @@ impl CteQueryBuilder {
             with_clause: WithClause::new(),
         }
     }
-
     pub fn cte(mut self, name: &str, query: QueryExpr) -> Self {
         self.with_clause = self.with_clause.add(CteDefinition::new(name, query));
         self
     }
-
     pub fn recursive_cte(mut self, name: &str, query: QueryExpr) -> Self {
         self.with_clause = self.with_clause.add(CteDefinition::recursive(name, query));
         self
     }
-
     pub fn cte_with_columns(mut self, name: &str, columns: Vec<String>, query: QueryExpr) -> Self {
         let cte = CteDefinition::new(name, query).with_columns(columns);
         self.with_clause = self.with_clause.add(cte);
         self
     }
-
     pub fn build(self, main_query: QueryExpr) -> QueryWithCte {
         QueryWithCte::with_ctes(self.with_clause, main_query)
     }
@@ -457,18 +415,15 @@ impl Default for CteQueryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn eq_filter(column: &str, value: Value) -> Filter {
         Filter::compare(FieldRef::column("", column), CompareOp::Eq, value)
     }
-
     fn join_condition() -> JoinCondition {
         JoinCondition::new(
             FieldRef::column("left", "id"),
             FieldRef::column("right", "id"),
         )
     }
-
     #[test]
     fn table_builder_covers_selection_filters_order_limit_and_offset() {
         let query = TableQueryBuilder::new("hosts")
@@ -480,7 +435,6 @@ mod tests {
             .limit(10)
             .offset(5)
             .build();
-
         let QueryExpr::Table(table) = query else {
             panic!();
         };
@@ -496,14 +450,12 @@ mod tests {
         assert_eq!(table.order_by.len(), 1);
         assert_eq!(table.limit, Some(10));
         assert_eq!(table.offset, Some(5));
-
         let QueryExpr::Table(table) = TableQueryBuilder::new("hosts").select_all().build() else {
             panic!();
         };
         assert_eq!(table.select_items, vec![SelectItem::Wildcard]);
         assert!(table.columns.is_empty());
     }
-
     #[test]
     fn graph_builder_combines_filters_alias_limit_and_returns() {
         let query = GraphQueryBuilder::new()
@@ -515,7 +467,6 @@ mod tests {
             .limit(3)
             .return_field(FieldRef::node_prop("h", "ip"))
             .build();
-
         let QueryExpr::Graph(graph) = query else {
             panic!();
         };
@@ -526,7 +477,6 @@ mod tests {
         assert_eq!(graph.limit, Some(3));
         assert_eq!(graph.return_.len(), 1);
     }
-
     #[test]
     fn join_builder_aliases_supported_right_sources_and_builds_options() {
         let condition = join_condition();
@@ -549,7 +499,6 @@ mod tests {
                 condition.clone(),
             ),
         ];
-
         for builder in cases {
             let query = builder
                 .right_alias("rhs")
@@ -561,7 +510,6 @@ mod tests {
                 .return_field(FieldRef::column("hosts", "id"))
                 .select("name")
                 .build();
-
             let QueryExpr::Join(join) = query else {
                 panic!();
             };
@@ -582,7 +530,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn join_builder_right_alias_ignores_non_source_variants() {
         let builder = JoinQueryBuilder {
@@ -603,7 +550,6 @@ mod tests {
         };
         assert!(matches!(*join.right, QueryExpr::SetTenant(Some(ref tenant)) if tenant == "acme"));
     }
-
     #[test]
     fn path_builder_sets_alias_via_filter_and_length() {
         let query = PathQueryBuilder::new(NodeSelector::by_id("a"), NodeSelector::by_id("b"))
@@ -612,7 +558,6 @@ mod tests {
             .filter(eq_filter("kind", Value::text("vpn")))
             .alias("p")
             .build();
-
         let QueryExpr::Path(path) = query else {
             panic!();
         };
@@ -621,7 +566,6 @@ mod tests {
         assert_eq!(path.max_length, 7);
         assert!(path.filter.is_some());
     }
-
     #[test]
     fn cte_helpers_track_recursive_state_and_lookup() {
         let base = QueryExpr::Table(TableQuery::new("hosts"));
@@ -630,23 +574,18 @@ mod tests {
         assert_eq!(cte.name, "active");
         assert_eq!(cte.columns, vec!["id", "ip"]);
         assert!(!cte.recursive);
-
         let recursive = CteDefinition::recursive("walk", base.clone());
         assert!(recursive.recursive);
-
         let clause = WithClause::new().add(cte).add(recursive);
         assert!(!clause.is_empty());
         assert!(clause.has_recursive);
         assert!(clause.get("active").is_some());
         assert!(clause.get("missing").is_none());
-
         let simple = QueryWithCte::simple(base.clone());
         assert!(simple.with_clause.is_none());
         assert!(matches!(simple.query, QueryExpr::Table(_)));
-
         let with_ctes = QueryWithCte::with_ctes(clause.clone(), base.clone());
         assert!(with_ctes.with_clause.is_some());
-
         let built = CteQueryBuilder::new()
             .cte("one", base.clone())
             .recursive_cte("two", base.clone())

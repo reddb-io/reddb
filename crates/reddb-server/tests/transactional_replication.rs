@@ -124,7 +124,6 @@ fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
     insert("([1, 0], 'east')");
     catch_up();
     assert_eq!(nearest(&replica, "[1, 0]").as_deref(), Some("east"));
-
     insert("([0, 1], 'north')");
     insert("([-1, 0], 'west'), ([0, -1], 'south')");
     catch_up();
@@ -175,7 +174,6 @@ fn a_replica_gets_the_edges_of_a_new_node() {
         let first = node("ada", &[]);
         let second = node("bob", &[first]);
         node("eve", &[first, second]);
-
         let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
         for record in logical_records(&primary) {
             applier
@@ -590,7 +588,6 @@ fn a_statement_and_its_records_survive_a_crash_together() {
                 .expect("");
             assert_eq!(status.code(), Some(173));
             assert!(path.with_extension("running").exists());
-
             let primary = RedDBRuntime::with_options(options.clone()).expect("");
             let replica = RedDBRuntime::in_memory().expect("");
             for sql in *setup {
@@ -754,7 +751,6 @@ fn queue_commands_at_a_crash(versioned: bool) {
                 .expect("");
             assert_eq!(status.code(), Some(173));
             assert!(path.with_extension("running").exists());
-
             let primary = RedDBRuntime::with_options(options.clone()).expect("");
             let replica = RedDBRuntime::in_memory().expect("");
             for record in logical_records(&primary) {
@@ -957,7 +953,6 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
         push_error,
         reddb_server::RedDBError::CommitUncertain { .. }
     ));
-
     std::fs::remove_dir(&spool).expect("");
     std::fs::rename(&saved, &spool).expect("");
     run("QUEUE PUSH jobs 'seven'");
@@ -1060,7 +1055,6 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
     let primary = RedDBRuntime::with_options(options.clone()).expect("");
     primary.exec("CREATE TABLE bulk_items (id INT, note TEXT)");
     let schema = primary.primary_logical_head_lsn();
-
     let values = (1..=50)
         .map(|i| format!("({i}, 'row-{i}')"))
         .collect::<Vec<_>>()
@@ -1074,7 +1068,6 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
         .sync_durable_projections()
         .expect("");
     primary.exec("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')");
-
     let mut outbox_rows = 0usize;
     if let Some(manager) = primary.db().store().get_collection("red.storage.metadata") {
         let _ = manager.try_for_each_entity(
@@ -1092,7 +1085,6 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
         );
     }
     assert_eq!(outbox_rows, 1);
-
     let records = logical_records(&primary);
     let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
     assert_eq!(lsns, (schema + 1..=schema + 51).collect::<Vec<_>>());
@@ -1113,13 +1105,11 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("");
     primary.exec("CREATE TABLE proj_items (id INT, note TEXT)");
-
     for i in 1..=20 {
         primary.exec(&format!(
             "INSERT INTO proj_items (id, note) VALUES ({i}, 'row-{i}')"
         ));
     }
-
     let repl = primary.primary_replication().expect("");
     let (current_lsn, durable_lsn, syncs_total, _) = repl.projection_stats();
     assert!(current_lsn >= 20);
@@ -1175,7 +1165,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
     use reddb_server::replication::cdc::ChangeOperation;
     use reddb_server::storage::profile::StorageDeployPreset;
     use reddb_types::Value;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("b48_primary_kv.rdb");
     let options = RedDBOptions::persistent(&path)
@@ -1184,7 +1173,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_replication(ReplicationConfig::primary());
     let primary = RedDBRuntime::with_options(options.clone()).expect("");
-
     primary.exec("CREATE KV kv_b48");
     for i in 0..10usize {
         primary.exec(&format!("KV PUT kv_b48.k{i} = 'seed-{i}' EXPIRE 600s"));
@@ -1265,7 +1253,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::time::Duration;
-
     async fn spawn_grpc(runtime: RedDBRuntime) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let port = listener.local_addr().expect("").port();
@@ -1296,7 +1283,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         }
         panic!("{port}");
     }
-
     async fn wait_replica_lsn(replica: &RedDBRuntime, target_lsn: u64, label: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -1320,7 +1306,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-
     fn extract_payloads(res: &reddb_server::RuntimeQueryResult) -> Vec<String> {
         res.result
             .records
@@ -1332,7 +1317,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
             })
             .collect()
     }
-
     fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
         std::fs::create_dir_all(dst).expect("");
         for entry in std::fs::read_dir(src).expect("") {
@@ -1358,7 +1342,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         std::fs::create_dir_all(&replica_dir).expect("");
         let primary_path = primary_dir.join("primary.rdb");
         let replica_path = replica_dir.join("replica.rdb");
-
         let primary_opts = RedDBOptions::persistent(&primary_path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
             .expect("")
@@ -1366,13 +1349,11 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let replica_base_opts = RedDBOptions::persistent(&replica_path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
             .expect("");
-
         let primary = tokio::task::spawn_blocking(move || {
             RedDBRuntime::with_options(primary_opts).expect("")
         })
         .await
         .expect("");
-
         let (endpoint, service) = spawn_grpc(primary.clone()).await;
         let mut replica_cfg = ReplicationConfig::replica(endpoint).with_term(1);
         replica_cfg.poll_interval_ms = 20;
@@ -1392,7 +1373,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("");
-
         let replica = tokio::task::spawn_blocking(move || {
             RedDBRuntime::with_options(replica_opts).expect("")
         })
@@ -1410,11 +1390,9 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                 let lsn_after_untouched = p_ops.primary_logical_head_lsn();
                 assert!(lsn_after_untouched > lsn_after_grp);
             }
-
             for payload in ["p0", "p1", "p2", "p3"] {
                 p_ops.exec(&format!("QUEUE PUSH events '{payload}'"));
             }
-
             let lsn_before_read = p_ops.primary_logical_head_lsn();
             let read_res = p_ops.exec("QUEUE READ events GROUP grp CONSUMER alice COUNT 2");
             assert_eq!(extract_payloads(&read_res), vec!["p0", "p1"]);
@@ -1424,7 +1402,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
             } else {
                 assert!(lsn_after_read > lsn_before_read);
             }
-
             let mid_p0 = read_res.result.records[0]
                 .get("message_id")
                 .and_then(|v| v.as_text())
@@ -1444,7 +1421,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("");
-
         wait_replica_lsn(&replica, after_ack_lsn, &format!("{lease_mode}:after_ack")).await;
         let r_check = replica.clone();
         let mid_p0_chk = mid_p0.clone();
@@ -1470,7 +1446,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("");
-
         let p_flush = primary.clone();
         tokio::task::spawn_blocking(move || {
             p_flush.flush().expect("");
@@ -1480,7 +1455,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         service.abort();
         drop(replica);
         drop(primary);
-
         let verify_p1_primary = directory.path().join("verify_p1_primary");
         let verify_p1_replica = directory.path().join("verify_p1_replica");
         copy_dir_all(&primary_dir, &verify_p1_primary);
@@ -1544,7 +1518,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("");
-
         let p2_ops = primary2.clone();
         let mid_p0_close = mid_p0.clone();
         let seek_lsn = tokio::task::spawn_blocking(move || {
@@ -1555,7 +1528,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
             let before_close = p2_ops.primary_logical_head_lsn();
             p2_ops.exec(&format!("QUEUE ACK events GROUP grp '{mid_p0_close}'"));
             assert!(p2_ops.primary_logical_head_lsn() > before_close);
-
             let before_seek = p2_ops.primary_logical_head_lsn();
             p2_ops.exec("QUEUE GROUP SEEK events grp TO EARLIEST");
             let after_seek = p2_ops.primary_logical_head_lsn();
@@ -1566,7 +1538,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("");
-
         wait_replica_lsn(&replica2, seek_lsn, &format!("{lease_mode}:after_seek")).await;
         let r2_flush = replica2.clone();
         tokio::task::spawn_blocking(move || {
@@ -1574,11 +1545,9 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("");
-
         svc2.abort();
         drop(replica2);
         drop(primary2);
-
         let p_path3 = primary_path.clone();
         let r_path3 = replica_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -1618,7 +1587,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
     use reddb_server::{GrpcServerOptions, RedDBGrpcServer};
     use reddb_types::Value;
     use std::time::Duration;
-
     let directory = tempfile::tempdir().expect("");
     for name in ["primary", "replica"] {
         std::fs::create_dir(directory.path().join(name)).expect("");
@@ -1629,7 +1597,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
     )
     .expect("");
     primary.exec("CREATE TABLE files (id INT PRIMARY KEY, body BLOB)");
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("").to_string();
     let server = RedDBGrpcServer::with_options(
@@ -1657,7 +1624,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
     })
     .await
     .expect("");
-
     let write = |sql: &'static str, body: Value| {
         let primary = primary.clone();
         tokio::task::spawn_blocking(move || primary.execute_query_with_params(sql, &[body]))
@@ -1692,7 +1658,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
     .await
     .expect("")
     .expect("");
-
     let expected = vec![
         (1, large),
         (2, incompressible(8, 2)),
@@ -1729,7 +1694,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
 #[test]
 fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta() {
     use reddb_server::storage::profile::StorageDeployPreset;
-
     for (lease_mode, is_volatile) in [("DURABLE", false), ("VOLATILE", true)] {
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("primary_b86c.rdb");
@@ -1738,7 +1702,6 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             .expect("")
             .with_replication(ReplicationConfig::primary().with_term(1));
         let primary = RedDBRuntime::with_options(opts.clone()).expect("");
-
         primary.exec(&format!(
             "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
         ));
@@ -1752,23 +1715,17 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             .and_then(|v| v.as_text())
             .expect("")
             .to_string();
-
         let lsn_before_txn = primary.primary_logical_head_lsn();
         set_current_connection_id(9860 + u64::from(is_volatile));
         primary.exec("BEGIN");
-
         let ack_err = primary.exec_err(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"));
         assert!(ack_err.to_string().contains("autocommit-only"));
-
         let batch_err = primary.exec_err(&format!("QUEUE ACK events BATCH GROUP grp ('{mid_p1}')"));
         assert!(batch_err.to_string().contains("autocommit-only"));
-
         let seek_err = primary.exec_err("QUEUE GROUP SEEK events grp TO LATEST");
         assert!(seek_err.to_string().contains("autocommit-only"));
-
         primary.exec("ROLLBACK");
         clear_current_connection_id();
-
         assert_eq!(primary.primary_logical_head_lsn(), lsn_before_txn);
         let mut leaked_rows = 0usize;
         if let Some(manager) = primary.db().store().get_collection("red.queue.meta") {
@@ -1850,7 +1807,6 @@ async fn follow_until_level(
     use reddb_server::{GrpcServerOptions, RedDBGrpcServer};
     use reddb_types::Value;
     use std::time::Duration;
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("").to_string();
     let server = RedDBGrpcServer::with_options(
@@ -1902,7 +1858,6 @@ async fn follow_until_level(
 #[cfg(debug_assertions)]
 async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
     use ReplicatedEntry::{Item, Key};
-
     for point in ["after_wal", "after_projection"] {
         let directory = tempfile::tempdir().expect("");
         for name in ["primary", "replica"] {
@@ -1933,7 +1888,6 @@ async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
             .expect("");
         assert_eq!(status.code(), Some(173));
         assert!(path.with_extension("committing").exists());
-
         let primary = RedDBRuntime::with_options(options).expect("");
         let here = items_and_keys(&primary);
         let mut expected = vec![

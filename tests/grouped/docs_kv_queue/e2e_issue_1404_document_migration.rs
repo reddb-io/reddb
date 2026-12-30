@@ -120,11 +120,9 @@ fn build_fixture(store_dir: &Path) {
     insert_legacy_document(&rt, "users", r#"{"name":"bob","score":10,"city":"RJ"}"#);
     insert_legacy_document(&rt, "users", r#"{"name":"carol","score":50,"city":"SP"}"#);
     insert_legacy_document(&rt, "users", r#"{"name":"dave","score":20,"city":"BH"}"#);
-
     rt.exec("CREATE DOCUMENT orders");
     insert_legacy_document(&rt, "orders", r#"{"name":"o1","score":5,"city":"SP"}"#);
     insert_legacy_document(&rt, "orders", r#"{"name":"o2","score":7,"city":"RJ"}"#);
-
     rt.flush().expect("");
     rt.checkpoint().expect("");
     drop(rt);
@@ -201,7 +199,6 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
     }
     assert_eq!(read_fingerprint(&backup_rt, "users"), pre_users);
     drop(backup_rt);
-
     let _ = std::fs::remove_dir_all(&store_dir);
     let _ = std::fs::remove_dir_all(&report.backup_dir);
 }
@@ -210,7 +207,6 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
 fn aborts_when_a_sibling_migration_dir_already_exists() {
     let store_dir = fresh_store_dir("guard");
     build_fixture(&store_dir);
-
     let stale = store_dir.with_file_name(format!(
         "{}.migrating",
         store_dir
@@ -219,14 +215,12 @@ fn aborts_when_a_sibling_migration_dir_already_exists() {
             .expect("")
     ));
     std::fs::create_dir_all(&stale).expect("");
-
     let err = migrate_store_to_binary_body(&store_dir);
     assert!(err.is_err());
     let rt = open(&store_dir);
     let cols = stored_columns(&rt, "users");
     assert!(cols.contains("name") && cols.contains("body"));
     drop(rt);
-
     let _ = std::fs::remove_dir_all(&store_dir);
     let _ = std::fs::remove_dir_all(&stale);
 }

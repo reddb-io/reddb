@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_match_simple_roundtrips(s in graph_dsl_grammar::match_simple_stmt()) {
         harness::roundtrip_property::<GraphDslParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "match simple did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_match_pattern_path_roundtrips(
         s in graph_dsl_grammar::match_pattern_path_stmt(),
@@ -41,7 +39,6 @@ proptest! {
             "match pattern path did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_match_with_where_roundtrips(
         s in graph_dsl_grammar::match_with_where_stmt(),
@@ -52,7 +49,6 @@ proptest! {
             "match with where did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_path_query_roundtrips(s in graph_dsl_grammar::path_query_stmt()) {
         harness::roundtrip_property::<GraphDslParser>(&s);
@@ -61,7 +57,6 @@ proptest! {
             "path query did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_graph_traversal_roundtrips(
         s in graph_dsl_grammar::graph_traversal_stmt(),
@@ -72,7 +67,6 @@ proptest! {
             "graph traversal did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_graph_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -85,21 +79,18 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<GraphDslParser>(&s);
     }
-
     #[test]
     fn proptest_create_node_attempt_no_panic(
         s in graph_dsl_grammar::create_node_attempt_stmt(),
     ) {
         harness::roundtrip_property::<GraphDslParser>(&s);
     }
-
     #[test]
     fn proptest_create_edge_attempt_no_panic(
         s in graph_dsl_grammar::create_edge_attempt_stmt(),
     ) {
         harness::roundtrip_property::<GraphDslParser>(&s);
     }
-
     #[test]
     fn proptest_graph_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {

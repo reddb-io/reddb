@@ -10,37 +10,30 @@ impl RedDBRuntime {
             .map(|repl| repl.replica_snapshots())
             .unwrap_or_default()
     }
-
     pub fn primary_logical_head_lsn(&self) -> u64 {
         self.primary_replication()
             .map(|repl| repl.current_logical_lsn())
             .unwrap_or(0)
     }
-
     pub fn replication_full_resync_count(&self) -> u64 {
         self.primary_replication()
             .map(|repl| repl.full_resync_count())
             .unwrap_or(0)
     }
-
     pub fn replication_partial_resync_count(&self) -> u64 {
         self.primary_replication()
             .map(|repl| repl.partial_resync_count())
             .unwrap_or(0)
     }
-
     pub fn replication_reconnects_count(&self) -> u64 {
         self.inner.replica_link_metrics.reconnects_total()
     }
-
     pub fn replication_replica_id(&self) -> String {
         self.config_string("replication.replica_id", "")
     }
-
     pub fn observe_replica_link_state(&self, state: &str) {
         self.inner.replica_link_metrics.observe_state(state);
     }
-
     pub fn enforce_primary_replica_retention_limits(
         &self,
     ) -> Vec<(String, reddb_file::ReplicationSlotInvalidationCause)> {
@@ -48,11 +41,9 @@ impl RedDBRuntime {
             .map(|repl| repl.enforce_retention_limits(crate::utils::now_unix_millis() as u128))
             .unwrap_or_default()
     }
-
     pub fn node_id(&self) -> String {
         self.resolve_replica_id()
     }
-
     pub fn refresh_replication_flow_control(&self) -> bool {
         let flow = self.inner.write_gate.flow_control();
         if !flow.is_enabled() {
@@ -65,11 +56,9 @@ impl RedDBRuntime {
         let replicas = repl.replica_snapshots();
         flow.observe(&replicas, primary_lsn)
     }
-
     pub fn commit_policy(&self) -> crate::replication::CommitPolicy {
         self.configured_commit_policy().unwrap_or_default()
     }
-
     fn configured_commit_policy(&self) -> RedDBResult<crate::replication::CommitPolicy> {
         self.inner
             .commit_settings
@@ -77,7 +66,6 @@ impl RedDBRuntime {
             .clone()
             .map_err(RedDBError::InvalidConfig)
     }
-
     pub fn resolve_commit_policy(
         &self,
         model: crate::cluster::CollectionDataModel,
@@ -90,7 +78,6 @@ impl RedDBRuntime {
             crate::cluster::HaIntent::from_env(),
         )
     }
-
     pub fn resolve_request_commit_policy(
         &self,
         request_override: Option<crate::replication::CommitPolicy>,
@@ -102,11 +89,9 @@ impl RedDBRuntime {
         };
         crate::cluster::resolve_request_commit_policy(floor, request_override)
     }
-
     pub fn primary_replica_durability(&self) -> reddb_file::ReplicationDurability {
         Self::primary_replica_durability_for_policy(self.commit_policy())
     }
-
     pub(crate) fn primary_replica_durability_for_policy(
         policy: crate::replication::CommitPolicy,
     ) -> reddb_file::ReplicationDurability {
@@ -119,27 +104,22 @@ impl RedDBRuntime {
             _ => reddb_file::ReplicationDurability::Async,
         }
     }
-
     pub fn replica_apply_error_counts(&self) -> [(ApplyErrorKind, u64); 6] {
         self.inner.replica_apply_metrics.snapshot()
     }
-
     pub fn replica_apply_throughput_counts(&self) -> (u64, u64) {
         self.inner.replica_apply_metrics.snapshot_throughput()
     }
-
     pub fn commit_waiter_snapshot(&self) -> Vec<(String, u64)> {
         self.primary_replication()
             .map(|repl| repl.commit_waiter.snapshot())
             .unwrap_or_default()
     }
-
     pub fn commit_waiter_metrics_snapshot(&self) -> (u64, u64, u64, u64) {
         self.primary_replication()
             .map(|repl| repl.commit_waiter.metrics_snapshot())
             .unwrap_or((0, 0, 0, 0))
     }
-
     pub fn commit_watermark(&self) -> u64 {
         match self.primary_replica_durability() {
             reddb_file::ReplicationDurability::RemoteWrite { quorum }
@@ -163,7 +143,6 @@ impl RedDBRuntime {
             _ => 0,
         }
     }
-
     pub fn await_replica_acks(
         &self,
         target_lsn: u64,
@@ -175,7 +154,6 @@ impl RedDBRuntime {
             None => AwaitOutcome::NotRequired,
         }
     }
-
     pub(crate) fn policy_to_wait_for(&self) -> Option<crate::replication::CommitPolicy> {
         use crate::replication::CommitPolicy;
         let policy = match self.validated_request_commit_policy(None) {
@@ -188,7 +166,6 @@ impl RedDBRuntime {
         }
         Some(policy)
     }
-
     pub(crate) fn write_under_commit_policy<T>(
         &self,
         write: impl FnOnce() -> T,
@@ -204,12 +181,10 @@ impl RedDBRuntime {
         }
         Ok(answer)
     }
-
     pub fn enforce_commit_policy(&self, post_lsn: u64) -> RedDBResult<AwaitOutcome> {
         let policy = self.configured_commit_policy()?;
         self.enforce_commit_policy_for_policy(post_lsn, policy)
     }
-
     pub fn enforce_commit_policy_for_request(
         &self,
         post_lsn: u64,
@@ -218,7 +193,6 @@ impl RedDBRuntime {
         let policy = self.validated_request_commit_policy(request_override)?;
         self.enforce_commit_policy_for_policy(post_lsn, policy)
     }
-
     pub(crate) fn enforce_commit_policy_for_policy(
         &self,
         post_lsn: u64,
@@ -255,7 +229,6 @@ impl RedDBRuntime {
                 }
             };
         }
-
         let n = match policy {
             crate::replication::CommitPolicy::AckN(n) if n > 0 => n,
             _ => return Ok(AwaitOutcome::NotRequired),
@@ -312,7 +285,6 @@ impl RedDBRuntime {
         }
         Ok(outcome)
     }
-
     pub(crate) fn validate_commit_policy(
         &self,
         policy: crate::replication::CommitPolicy,
@@ -343,7 +315,6 @@ impl RedDBRuntime {
             _ => Ok(()),
         }
     }
-
     pub(crate) fn validated_request_commit_policy(
         &self,
         request: Option<crate::replication::CommitPolicy>,

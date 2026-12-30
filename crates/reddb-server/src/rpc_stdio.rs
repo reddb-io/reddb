@@ -227,7 +227,6 @@ impl Session {
             prepared: PreparedRegistry::new(),
         }
     }
-
     fn open_tx(&mut self) -> Result<u64, (&'static str, String)> {
         if let Some(tx) = &self.current_tx {
             return Err((
@@ -243,15 +242,12 @@ impl Session {
         });
         Ok(tx_id)
     }
-
     fn take_tx(&mut self) -> Option<OpenTx> {
         self.current_tx.take()
     }
-
     fn current_tx_mut(&mut self) -> Option<&mut OpenTx> {
         self.current_tx.as_mut()
     }
-
     fn insert_cursor(&mut self, cursor: Cursor) -> Result<u64, (&'static str, String)> {
         crate::bail_if!(self.cursors.len() >= MAX_CURSORS_PER_SESSION, (
                 error_code::CURSOR_LIMIT_EXCEEDED,
@@ -268,15 +264,12 @@ impl Session {
         self.cursors.insert(id, cursor);
         Ok(id)
     }
-
     fn cursor_mut(&mut self, id: u64) -> Option<&mut Cursor> {
         self.cursors.get_mut(&id)
     }
-
     fn drop_cursor(&mut self, id: u64) -> Option<Cursor> {
         self.cursors.remove(&id)
     }
-
     fn clear_cursors(&mut self) {
         self.cursors.clear();
     }
@@ -324,19 +317,15 @@ impl Cursor {
             position: 0,
         }
     }
-
     fn total(&self) -> usize {
         self.rows.len()
     }
-
     fn remaining(&self) -> usize {
         self.rows.len().saturating_sub(self.position)
     }
-
     fn is_exhausted(&self) -> bool {
         self.position >= self.rows.len()
     }
-
     fn take_batch(&mut self, batch_size: usize) -> &[UnifiedRecord] {
         let end = (self.position + batch_size).min(self.rows.len());
         let slice = &self.rows[self.position..end];
@@ -393,11 +382,9 @@ impl EmbeddedRpcSession {
             conn_id: next_stdio_conn_id(),
         }
     }
-
     pub fn connection_id(&self) -> u64 {
         self.conn_id
     }
-
     pub fn handle(&mut self, line: &str) -> (String, bool) {
         crate::runtime::impl_core::set_current_connection_id(self.conn_id);
         let response = handle_line(&Backend::Local(&self.runtime), &mut self.session, line);
@@ -466,18 +453,14 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
             );
         }
     };
-
     let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-
     let method = match parsed.get("method").and_then(Value::as_str) {
         Some(m) => m.to_string(),
         None => {
             return error_response(&id, error_code::INVALID_REQUEST, "missing 'method' field");
         }
     };
-
     let params = parsed.get("params").cloned().unwrap_or(Value::Null);
-
     let dispatch = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let entry = stdio_method_catalog()
             .iter()
@@ -504,7 +487,6 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
                 )
             );
         }
-
         match backend {
             Backend::Local(rt) => dispatch_method(rt, session, &method, &params),
             #[cfg(not(target_family = "wasm"))]
@@ -519,7 +501,6 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
             },
         }
     }));
-
     match dispatch {
         Ok(Ok(result)) => success_response(&id, &result, method == "close"),
         Ok(Err((code, msg))) => error_response(&id, code, &msg),
@@ -553,7 +534,6 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "tx.commit" => {
             let tx = session.take_tx().ok_or((
                 error_code::NO_TX_OPEN,
@@ -580,7 +560,6 @@ fn dispatch_method(
                     .map_err(|e| (op_count, format!("COMMIT: {e}")))?;
                 Ok((total_affected, op_count))
             })();
-
             match replay {
                 Ok((affected, replayed)) => Ok(Value::Object(
                     [
@@ -600,7 +579,6 @@ fn dispatch_method(
                 )),
             }
         }
-
         "query.open" => {
             let sql = params.get("sql").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -609,13 +587,10 @@ fn dispatch_method(
             let qr = runtime
                 .execute_query(sql)
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
-
             let columns = UnifiedRecord::names_of_all(&qr.result.records);
-
             let cursor = Cursor::new(columns.clone(), qr.result.records);
             let total = cursor.total();
             let cursor_id = session.insert_cursor(cursor)?;
-
             Ok(Value::Object(
                 [
                     ("cursor_id".to_string(), Value::Number(cursor_id as f64)),
@@ -629,7 +604,6 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "query.next" => {
             let cursor_id = params
                 .get("cursor_id")
@@ -654,11 +628,9 @@ fn dispatch_method(
                 let rows_json: Vec<Value> = batch.iter().map(record_to_json_object).collect();
                 (rows_json, cursor.is_exhausted(), cursor.remaining())
             };
-
             if done {
                 let _ = session.drop_cursor(cursor_id);
             }
-
             Ok(Value::Object(
                 [
                     ("cursor_id".to_string(), Value::Number(cursor_id as f64)),
@@ -670,7 +642,6 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "query.close" => {
             let cursor_id = params
                 .get("cursor_id")
@@ -697,7 +668,6 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "tx.rollback" => {
             let tx = session.take_tx().ok_or((
                 error_code::NO_TX_OPEN,
@@ -716,14 +686,12 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "checkpoint" => {
             runtime
                 .checkpoint()
                 .map_err(|error| (error_code::INTERNAL_ERROR, error.to_string()))?;
             Ok(Value::Null)
         }
-
         "version" => Ok(Value::Object(
             [
                 (
@@ -738,7 +706,6 @@ fn dispatch_method(
             .into_iter()
             .collect(),
         )),
-
         "health" => Ok(Value::Object(
             [
                 ("ok".to_string(), Value::Bool(true)),
@@ -750,7 +717,6 @@ fn dispatch_method(
             .into_iter()
             .collect(),
         )),
-
         "query" => {
             let sql = params.get("sql").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -773,7 +739,6 @@ fn dispatch_method(
                 })
                 .transpose()?
                 .unwrap_or_default();
-
             let qr = QueryRequestExecutor::new(runtime, &session.prepared)
                 .execute(QueryRequest::sql(sql, bind_values))
                 .map_err(|error| {
@@ -788,7 +753,6 @@ fn dispatch_method(
             }
             Ok(query_result_to_json(&qr))
         }
-
         "sync.row.v1" => sync::reconcile(runtime, session, params),
         "prepare" => {
             let sql = params.get("sql").and_then(Value::as_str).ok_or((
@@ -814,7 +778,6 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "execute_prepared" => {
             let id = params
                 .get("prepared_id")
@@ -834,7 +797,6 @@ fn dispatch_method(
                 .map(ParamValue::decode_json)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|message| (error_code::INVALID_PARAMS, message))?;
-
             let qr = QueryRequestExecutor::new(runtime, &session.prepared)
                 .execute(QueryRequest::prepared(PreparedId::from_raw(id), binds))
                 .map_err(|error| {
@@ -846,7 +808,6 @@ fn dispatch_method(
                 })?;
             Ok(query_result_to_json(&qr))
         }
-
         "insert" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -866,13 +827,11 @@ fn dispatch_method(
                 tx.write_set.push(PendingSql::Insert(sql));
                 return Ok(pending_tx_response(tx.tx_id));
             }
-
             let output = runtime
                 .create_row(flat_payload_to_row_input(collection, payload_obj))
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
             Ok(crate::json!({ "affected": 1.0, "id": output.id.raw().to_string() }))
         }
-
         "bulk_insert" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -882,7 +841,6 @@ fn dispatch_method(
                 error_code::INVALID_PARAMS,
                 "missing 'payloads' array".to_string(),
             ))?;
-
             let mut objects = Vec::with_capacity(payloads.len());
             for entry in payloads {
                 objects.push(entry.as_object().ok_or((
@@ -890,7 +848,6 @@ fn dispatch_method(
                     "each payload must be a JSON object".to_string(),
                 ))?);
             }
-
             if let Some(tx) = session.current_tx_mut() {
                 let mut buffered: u64 = 0;
                 for obj in &objects {
@@ -910,7 +867,6 @@ fn dispatch_method(
                     .collect(),
                 ));
             }
-
             if should_bulk_insert_graph(runtime, collection, &objects) {
                 return bulk_insert_graph(runtime, collection, &objects)
                     .map_err(|e| (error_code::QUERY_ERROR, e.to_string()));
@@ -936,7 +892,6 @@ fn dispatch_method(
                 .collect();
             Ok(crate::json!({ "affected": ids.len() as f64, "ids": Value::Array(ids) }))
         }
-
         "get" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -966,7 +921,6 @@ fn dispatch_method(
                 [("entity".to_string(), entity)].into_iter().collect(),
             ))
         }
-
         "delete" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -985,12 +939,10 @@ fn dispatch_method(
                 ));
             };
             let sql = format!("DELETE FROM {collection} WHERE rid = {rid}");
-
             if let Some(tx) = session.current_tx_mut() {
                 tx.write_set.push(PendingSql::Delete(sql));
                 return Ok(pending_tx_response(tx.tx_id));
             }
-
             let qr = runtime
                 .execute_query(&sql)
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
@@ -1003,7 +955,6 @@ fn dispatch_method(
                 .collect(),
             ))
         }
-
         "close" => {
             let _ = session.take_tx();
             session.clear_cursors();
@@ -1024,7 +975,6 @@ fn dispatch_method(
                 ),
             ))
         }
-
         other => Err((
             error_code::INVALID_REQUEST,
             format!("unknown method: {other}"),
@@ -1047,7 +997,6 @@ fn error_response(id: &Value, code: &str, message: &str) -> String {
         "message": message.to_string(),
         "data": Value::Null,
     });
-
     crate::json!({ "jsonrpc": "2.0", "id": id.clone(), "error": Value::Object(err) })
         .to_string_compact()
 }
@@ -1127,7 +1076,6 @@ pub(crate) fn should_bulk_insert_graph(
     if !graph_shaped {
         return false;
     }
-
     matches!(
         runtime
             .db()
@@ -1147,7 +1095,6 @@ pub(crate) fn bulk_insert_graph(
 ) -> crate::RedDBResult<Value> {
     use crate::application::entity_payload::{parse_create_edge_input, parse_create_node_input};
     use crate::application::ports::RuntimeEntityPort;
-
     let create = |payload: &&json::Map<String, Value>| {
         let input_payload = normalize_flat_graph_payload(payload);
         let id = if payload.contains_key("from") || payload.contains_key("to") {
@@ -1169,7 +1116,6 @@ pub(crate) fn bulk_insert_graph(
     };
     let ids: Vec<Value> = runtime
         .store_whole_entity_list(payloads.len(), || payloads.iter().map(create).collect())??;
-
     Ok(crate::json!({ "affected": ids.len() as f64, "ids": Value::Array(ids) }))
 }
 
@@ -1177,7 +1123,6 @@ fn normalize_flat_graph_payload(payload: &json::Map<String, Value>) -> Value {
     if payload.contains_key("properties") || payload.contains_key("fields") {
         return Value::Object(payload.clone());
     }
-
     let is_edge = payload.contains_key("from") || payload.contains_key("to");
     let mut normalized = payload.clone();
     let mut properties = json::Map::new();
@@ -1318,7 +1263,6 @@ fn dispatch_method_remote(
             .into_iter()
             .collect(),
         )),
-
         "health" => {
             let result = tokio_rt.block_on(async {
                 let mut guard = client.lock().await;
@@ -1344,7 +1288,6 @@ fn dispatch_method_remote(
                 Err(e) => Err((error_code::INTERNAL_ERROR, e.to_string())),
             }
         }
-
         "query" => {
             let sql = params.get("sql").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -1360,7 +1303,6 @@ fn dispatch_method_remote(
                 .map_err(|e| (error_code::INTERNAL_ERROR, format!("bad server JSON: {e}")))?;
             Ok(parsed)
         }
-
         "insert" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -1386,7 +1328,6 @@ fn dispatch_method_remote(
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
             Ok(crate::json!({ "affected": 1.0, "id": reply.id.to_string() }))
         }
-
         "bulk_insert" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -1431,7 +1372,6 @@ fn dispatch_method_remote(
                 .collect(),
             ))
         }
-
         "get" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -1465,7 +1405,6 @@ fn dispatch_method_remote(
                 [("entity".to_string(), entity)].into_iter().collect(),
             ))
         }
-
         "delete" => {
             let collection = params.get("collection").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -1493,9 +1432,7 @@ fn dispatch_method_remote(
                     .collect(),
             ))
         }
-
         "close" => Ok(Value::Null),
-
         other => Err((
             error_code::INVALID_REQUEST,
             format!("unknown method: {other}"),
@@ -1509,11 +1446,9 @@ mod tests {
     use crate::json::json;
     use crate::presentation::query_result::single_key_object;
     use proptest::prelude::*;
-
     fn make_runtime() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     #[test]
     fn insert_literals_keep_large_numbers() {
         for (value, literal) in [
@@ -1541,7 +1476,6 @@ mod tests {
             assert_eq!(value_to_sql_literal(&value), literal);
         }
     }
-
     fn create_graph_collection(rt: &RedDBRuntime, name: &str) {
         let db = rt.db();
         db.store().create_collection(name).expect("");
@@ -1558,17 +1492,14 @@ mod tests {
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-
             ..Default::default()
         })
         .expect("");
     }
-
     fn handle(rt: &RedDBRuntime, line: &str) -> String {
         let mut session = Session::new();
         handle_line(&Backend::Local(rt), &mut session, line)
     }
-
     #[test]
     fn a_column_that_one_row_has_is_listed() {
         let rt = make_runtime();
@@ -1592,11 +1523,9 @@ mod tests {
             assert_eq!(times, 1);
         }
     }
-
     fn query_request(id: u64, sql: &str) -> String {
         let mut params = json::Map::new();
         params.insert("sql".to_string(), Value::String(sql.to_string()));
-
         crate::json!({
             "jsonrpc": "2.0",
             "id": id as f64,
@@ -1605,11 +1534,9 @@ mod tests {
         })
         .to_string_compact()
     }
-
     fn query_request_with_params(id: u64, sql: &str, binds: Vec<Value>) -> String {
         let mut params =
             crate::json_map!({ "sql": sql.to_string(), "params": Value::Array(binds) });
-
         crate::json!({
             "jsonrpc": "2.0",
             "id": id as f64,
@@ -1618,7 +1545,6 @@ mod tests {
         })
         .to_string_compact()
     }
-
     fn with_session<F>(rt: &RedDBRuntime, f: F)
     where
         F: FnOnce(&dyn Fn(&str) -> String, &RedDBRuntime),
@@ -1630,7 +1556,6 @@ mod tests {
         };
         f(&call, rt);
     }
-
     fn result_rows(response: &str) -> Vec<Value> {
         json::from_str::<Value>(response)
             .expect("")
@@ -1640,7 +1565,6 @@ mod tests {
             .map(|rows| rows.to_vec())
             .unwrap_or_default()
     }
-
     fn result_name_kind(response: &str) -> Vec<(String, String)> {
         result_rows(response)
             .into_iter()
@@ -1660,7 +1584,6 @@ mod tests {
             })
             .collect()
     }
-
     fn json_scalar_param() -> impl Strategy<Value = Value> {
         prop_oneof![
             Just(Value::Null),
@@ -1669,7 +1592,6 @@ mod tests {
             "[a-z']{0,8}".prop_map(Value::String),
         ]
     }
-
     fn sql_literal_for_json(value: &Value) -> String {
         match value {
             Value::Null => "NULL".to_string(),
@@ -1680,7 +1602,6 @@ mod tests {
             _ => panic!("{value:?}"),
         }
     }
-
     #[test]
     fn embedded_cache_uses_native_namespaces_and_policy() {
         let rt = make_runtime();
@@ -1737,7 +1658,6 @@ mod tests {
             Some("absent")
         );
     }
-
     #[test]
     fn version_method_returns_version_and_protocol() {
         let rt = make_runtime();
@@ -1747,7 +1667,6 @@ mod tests {
         assert!(resp.contains("\"protocol\":\"1.0\""));
         assert!(resp.contains("\"version\""));
     }
-
     #[test]
     fn health_method_returns_ok_true() {
         let rt = make_runtime();
@@ -1758,7 +1677,6 @@ mod tests {
         assert!(resp.contains("\"ok\":true"));
         assert!(resp.contains("\"id\":\"abc\""));
     }
-
     #[test]
     fn parse_error_for_invalid_json() {
         let rt = make_runtime();
@@ -1766,14 +1684,12 @@ mod tests {
         assert!(resp.contains("\"code\":\"PARSE_ERROR\""));
         assert!(resp.contains("\"id\":null"));
     }
-
     #[test]
     fn invalid_request_when_method_missing() {
         let rt = make_runtime();
         let resp = handle(&rt, r#"{"jsonrpc":"2.0","id":1,"params":{}}"#);
         assert!(resp.contains("\"code\":\"INVALID_REQUEST\""));
     }
-
     #[test]
     fn unknown_method_is_invalid_request() {
         let rt = make_runtime();
@@ -1784,7 +1700,6 @@ mod tests {
         assert!(resp.contains("\"code\":\"INVALID_REQUEST\""));
         assert!(resp.contains("frobnicate"));
     }
-
     #[test]
     fn invalid_params_when_query_sql_missing() {
         let rt = make_runtime();
@@ -1794,7 +1709,6 @@ mod tests {
         );
         assert!(resp.contains("\"code\":\"INVALID_PARAMS\""));
     }
-
     #[test]
     fn query_params_reject_superseded_exact_number_envelope() {
         let rt = make_runtime();
@@ -1805,17 +1719,14 @@ mod tests {
         assert!(resp.contains("\"code\":\"INVALID_PARAMS\""));
         assert!(resp.contains("superseded exact-number envelope"));
     }
-
     #[test]
     fn embedded_session_serves_the_stdio_protocol_without_a_process() {
         let rt = std::sync::Arc::new(make_runtime());
         let mut a = EmbeddedRpcSession::new(rt.clone());
         let mut b = EmbeddedRpcSession::new(rt);
-
         let (resp, closed) = a.handle(r#"{"jsonrpc":"2.0","id":1,"method":"version","params":{}}"#);
         assert!(resp.contains("\"result\""));
         assert!(!closed);
-
         let (resp, _) = a.handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"CREATE TABLE emb (id INTEGER, name TEXT)"}}"#,
         );
@@ -1828,11 +1739,9 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT id, name FROM emb"}}"#,
         );
         assert!(resp.contains("\"x\""));
-
         let (resp, closed) = a.handle(r#"{"jsonrpc":"2.0","id":5,"method":"close","params":{}}"#);
         assert!(closed);
     }
-
     #[test]
     fn embedded_session_transactions_are_scoped_to_the_session() {
         let rt = std::sync::Arc::new(make_runtime());
@@ -1841,7 +1750,6 @@ mod tests {
         let _ = a.handle(
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE emb_tx (id INTEGER)"}}"#,
         );
-
         let (begin, _) = a.handle(r#"{"jsonrpc":"2.0","id":2,"method":"tx.begin","params":{}}"#);
         assert!(begin.contains("\"result\""));
         let (begin_b, _) = b.handle(r#"{"jsonrpc":"2.0","id":3,"method":"tx.begin","params":{}}"#);
@@ -1849,7 +1757,6 @@ mod tests {
         let (again, _) = a.handle(r#"{"jsonrpc":"2.0","id":4,"method":"tx.begin","params":{}}"#);
         assert!(again.contains("TX_ALREADY_OPEN"));
     }
-
     #[test]
     fn close_method_marks_response_for_shutdown() {
         let rt = make_runtime();
@@ -1859,7 +1766,6 @@ mod tests {
         );
         assert!(resp.contains("\"__close__\":true"));
     }
-
     #[test]
     fn query_with_int_text_params_round_trips() {
         let rt = make_runtime();
@@ -1882,7 +1788,6 @@ mod tests {
         assert!(resp.contains("\"Alice\""));
         assert!(!resp.contains("\"Bob\""));
     }
-
     #[test]
     fn query_with_question_params_covers_select_insert_update_delete() {
         let rt = make_runtime();
@@ -1891,7 +1796,6 @@ mod tests {
             &query_request(1, "CREATE TABLE qp (id INTEGER, name TEXT)"),
         );
         assert!(!create.contains("\"error\""));
-
         let inserted = handle(
             &rt,
             &query_request_with_params(
@@ -1901,7 +1805,6 @@ mod tests {
             ),
         );
         assert!(inserted.contains("\"affected\":1"));
-
         let selected = handle(
             &rt,
             &query_request_with_params(3, "SELECT name FROM qp WHERE id = ?", vec![json!(1)]),
@@ -1912,7 +1815,6 @@ mod tests {
             rows[0].get("name").and_then(Value::as_str),
             Some("O'Reilly")
         );
-
         let selected_numbered = handle(
             &rt,
             &query_request_with_params(
@@ -1922,7 +1824,6 @@ mod tests {
             ),
         );
         assert_eq!(result_rows(&selected_numbered).len(), 1);
-
         let updated = handle(
             &rt,
             &query_request_with_params(
@@ -1932,17 +1833,14 @@ mod tests {
             ),
         );
         assert!(updated.contains("\"affected\":1"));
-
         let deleted = handle(
             &rt,
             &query_request_with_params(6, "DELETE FROM qp WHERE name = ?", vec![json!("Alice")]),
         );
         assert!(deleted.contains("\"affected\":1"));
-
         let remaining = handle(&rt, &query_request(7, "SELECT * FROM qp"));
         assert!(result_rows(&remaining).is_empty());
     }
-
     #[test]
     fn query_with_params_insert_and_search_round_trip() {
         let rt = make_runtime();
@@ -1951,7 +1849,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"INSERT INTO bun_embeddings VECTOR (dense, content) VALUES ($1, $2)","params":[[1.0,0.0],"bun vector"]}}"#,
         );
         assert!(insert.contains("\"affected\":1"));
-
         let search = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SEARCH SIMILAR $1 COLLECTION bun_embeddings LIMIT 1","params":[[1.0,0.0]]}}"#,
@@ -1960,7 +1857,6 @@ mod tests {
         assert!(search.contains("\"score\":1"));
         assert!(!search.contains("\"error\""));
     }
-
     #[test]
     fn query_with_question_vector_param_round_trips() {
         let rt = make_runtime();
@@ -1973,7 +1869,6 @@ mod tests {
             ),
         );
         assert!(insert.contains("\"affected\":1"));
-
         let search = handle(
             &rt,
             &query_request_with_params(
@@ -1986,7 +1881,6 @@ mod tests {
         assert!(search.contains("\"score\":1"));
         assert!(!search.contains("\"error\""));
     }
-
     #[test]
     fn query_with_typed_json_rpc_params_round_trips() {
         let rt = make_runtime();
@@ -1995,13 +1889,11 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE value_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)"}}"#,
         );
         assert!(!create.contains("\"error\""));
-
         let insert = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"INSERT INTO value_params (ok, score, payload, body, seen_at, ident) VALUES ($1, $2, $3, $4, $5, $6)","params":[true,{"$float":"NaN"},{"$bytes":"3q2+7w=="},{"z":[1,{"a":true}],"a":null},{"$ts":"1700000000123456789"},{"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}]}}"#,
         );
         assert!(insert.contains("\"affected\":1"));
-
         let selected = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT * FROM value_params"}}"#,
@@ -2013,13 +1905,11 @@ mod tests {
         assert!(selected.contains("\"$ts\":\"1700000000123456789\""));
         assert!(selected.contains("\"$uuid\":\"00112233-4455-6677-8899-aabbccddeeff\""));
     }
-
     #[test]
     fn select_timeseries_tags_decodes_json_payload() {
         let rt = make_runtime();
         let create = handle(&rt, &query_request(1, "CREATE TIMESERIES ts1"));
         assert!(!create.contains("\"error\""));
-
         let insert = handle(
             &rt,
             &query_request(
@@ -2028,7 +1918,6 @@ mod tests {
             ),
         );
         assert!(insert.contains("\"affected\":1"));
-
         let selected = handle(&rt, &query_request(3, "SELECT tags FROM ts1"));
         assert!(!selected.contains("<json"));
         let response = json::from_str::<Value>(&selected).expect("");
@@ -2041,18 +1930,15 @@ mod tests {
             .expect("");
         assert_eq!(tags, &json!({"host": "a"}));
     }
-
     #[test]
     fn select_table_json_column_round_trips_after_single_parse() {
         let rt = make_runtime();
         let create = handle(&rt, &query_request(1, "CREATE TABLE docs (payload JSON)"));
         assert!(!create.contains("\"error\""));
-
         let original = r#"{"nested":{"items":[1,true,"x"],"object":{"k":"v"}}}"#;
         let insert_sql = format!("INSERT INTO docs (payload) VALUES ({original})");
         let insert = handle(&rt, &query_request(2, &insert_sql));
         assert!(insert.contains("\"affected\":1"));
-
         let selected = handle(&rt, &query_request(3, "SELECT payload FROM docs"));
         assert!(!selected.contains("<json"));
         let response = json::from_str::<Value>(&selected).expect("");
@@ -2065,20 +1951,16 @@ mod tests {
             .expect("");
         let expected = json::from_str::<Value>(original).expect("");
         assert_eq!(payload, &expected);
-
         let payload_text = payload.to_string_compact();
         assert_eq!(json::from_str::<Value>(&payload_text).expect(""), expected);
     }
-
     #[test]
     fn select_json_corruption_falls_back_to_code_and_hex() {
         use crate::storage::query::unified::UnifiedResult;
-
         let mut result = UnifiedResult::with_columns(vec!["payload".into()]);
         let mut record = UnifiedRecord::new();
         record.set("payload", SchemaValue::Json(b"{not json".to_vec()));
         result.push(record);
-
         let json = query_result_to_json(&RuntimeQueryResult::select(
             "SELECT payload FROM docs".to_string(),
             reddb_rql::modes::QueryMode::Sql,
@@ -2086,7 +1968,6 @@ mod tests {
             "runtime-table",
             result,
         ));
-
         let payload = json
             .get("rows")
             .and_then(Value::as_array)
@@ -2102,11 +1983,9 @@ mod tests {
             Some("7b6e6f74206a736f6e")
         );
     }
-
     #[test]
     fn query_result_json_preserves_exact_numbers() {
         use crate::storage::query::unified::UnifiedResult;
-
         let mut result =
             UnifiedResult::with_columns(vec!["big".into(), "unsigned".into(), "decimal".into()]);
         let mut record = UnifiedRecord::new();
@@ -2120,7 +1999,6 @@ mod tests {
             SchemaValue::DecimalText("3.14159265358979323846".to_string()),
         );
         result.push(record);
-
         let json = query_result_to_json(&RuntimeQueryResult::select(
             "SELECT exact".to_string(),
             reddb_rql::modes::QueryMode::Sql,
@@ -2128,7 +2006,6 @@ mod tests {
             "runtime-table",
             result,
         ));
-
         let row = json
             .get("rows")
             .and_then(Value::as_array)
@@ -2156,7 +2033,6 @@ mod tests {
             ))
         );
     }
-
     #[test]
     fn query_with_params_arity_mismatch_rejected() {
         let rt = make_runtime();
@@ -2170,7 +2046,6 @@ mod tests {
         );
         assert!(resp.contains("\"INVALID_PARAMS\""));
     }
-
     #[test]
     fn query_with_question_params_arity_mismatch_rejected() {
         let rt = make_runtime();
@@ -2186,7 +2061,6 @@ mod tests {
         assert!(resp.contains("\"INVALID_PARAMS\""));
         assert!(resp.contains("SQL expects 1, got 2"));
     }
-
     #[test]
     fn query_with_params_gap_rejected() {
         let rt = make_runtime();
@@ -2200,7 +2074,6 @@ mod tests {
         );
         assert!(resp.contains("\"INVALID_PARAMS\""));
     }
-
     #[test]
     fn query_with_question_numbered_gap_rejected() {
         let rt = make_runtime();
@@ -2216,7 +2089,6 @@ mod tests {
         assert!(resp.contains("\"INVALID_PARAMS\""));
         assert!(resp.contains("parameter $`1` is missing"));
     }
-
     #[test]
     fn query_with_question_params_type_mismatch_names_slot() {
         let rt = make_runtime();
@@ -2233,7 +2105,6 @@ mod tests {
         assert!(resp.contains("id"));
         assert!(resp.contains("integer"));
     }
-
     #[test]
     fn query_select_one_returns_rows() {
         let rt = make_runtime();
@@ -2244,11 +2115,9 @@ mod tests {
         assert!(resp.contains("\"result\""));
         assert!(!resp.contains("\"error\""));
     }
-
     #[test]
     fn ask_query_result_uses_canonical_envelope() {
         use crate::storage::query::unified::UnifiedResult;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "provider".into(),
@@ -2281,7 +2150,6 @@ mod tests {
             SchemaValue::Json(br#"{"ok":true,"warnings":[],"errors":[]}"#.to_vec()),
         );
         result.push(record);
-
         let json = query_result_to_json(&RuntimeQueryResult::select(
             "ASK 'why did deploy fail?'".to_string(),
             reddb_rql::modes::QueryMode::Sql,
@@ -2289,7 +2157,6 @@ mod tests {
             "runtime-ai",
             result,
         ));
-
         assert_eq!(
             json.get("answer").and_then(Value::as_str),
             Some("Deploy failed [^1].")
@@ -2315,7 +2182,6 @@ mod tests {
             Some(true)
         );
     }
-
     #[test]
     fn tx_begin_returns_tx_id_and_isolation() {
         let rt = make_runtime();
@@ -2326,7 +2192,6 @@ mod tests {
             assert!(!resp.contains("\"error\""));
         });
     }
-
     #[test]
     fn tx_begin_twice_returns_already_open() {
         let rt = make_runtime();
@@ -2336,7 +2201,6 @@ mod tests {
             assert!(resp.contains("\"code\":\"TX_ALREADY_OPEN\""));
         });
     }
-
     #[test]
     fn tx_commit_without_begin_returns_no_tx_open() {
         let rt = make_runtime();
@@ -2345,7 +2209,6 @@ mod tests {
             assert!(resp.contains("\"code\":\"NO_TX_OPEN\""));
         });
     }
-
     #[test]
     fn tx_rollback_without_begin_returns_no_tx_open() {
         let rt = make_runtime();
@@ -2354,7 +2217,6 @@ mod tests {
             assert!(resp.contains("\"code\":\"NO_TX_OPEN\""));
         });
     }
-
     #[test]
     fn insert_inside_tx_returns_pending_envelope() {
         let rt = make_runtime();
@@ -2372,7 +2234,6 @@ mod tests {
             assert!(resp.contains("\"affected\":0"));
         });
     }
-
     #[test]
     fn begin_insert_rollback_does_not_persist() {
         let rt = make_runtime();
@@ -2395,7 +2256,6 @@ mod tests {
         );
         assert!(!resp.contains("\"ghost\""));
     }
-
     #[test]
     fn begin_insert_commit_persists() {
         let rt = make_runtime();
@@ -2422,7 +2282,6 @@ mod tests {
         assert!(resp.contains("\"alice\""));
         assert!(resp.contains("\"bob\""));
     }
-
     #[test]
     fn bulk_insert_inside_tx_buffers_everything() {
         let rt = make_runtime();
@@ -2438,12 +2297,10 @@ mod tests {
             assert!(resp.contains("\"buffered\":3"));
             assert!(resp.contains("\"pending\":true"));
             assert!(resp.contains("\"affected\":0"));
-
             let commit = call(r#"{"jsonrpc":"2.0","id":3,"method":"tx.commit","params":null}"#);
             assert!(commit.contains("\"ops_replayed\":3"));
         });
     }
-
     #[test]
     fn a_refused_row_late_in_a_list_leaves_no_row_behind() {
         let rt = make_runtime();
@@ -2475,13 +2332,11 @@ mod tests {
         assert!(answer.contains(r#""affected":1200"#));
         assert_eq!(count(), 1_200);
     }
-
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 12,
             ..ProptestConfig::default()
         })]
-
         #[test]
         fn bulk_insert_matches_sequential_insert_state(
             names in proptest::collection::vec("[a-z]{1,8}", 1usize..20)
@@ -2492,7 +2347,6 @@ mod tests {
                 .map(|name| format!(r#"{{"name":"{name}","kind":"bulk"}}"#))
                 .collect::<Vec<_>>();
             let payload_array = payloads.join(",");
-
             let bulk = handle(
                 &rt,
                 &format!(
@@ -2506,7 +2360,6 @@ mod tests {
                 .and_then(Value::as_array)
                 .expect("");
             prop_assert_eq!(bulk_ids.len(), names.len());
-
             for (index, payload) in payloads.iter().enumerate() {
                 let insert = handle(
                     &rt,
@@ -2524,7 +2377,6 @@ mod tests {
                     "insert response missing id: {insert}"
                 );
             }
-
             let bulk_rows = result_name_kind(&handle(
                 &rt,
                 r#"{"jsonrpc":"2.0","id":99,"method":"query","params":{"sql":"SELECT name, kind FROM bulk_prop ORDER BY rid"}}"#,
@@ -2535,7 +2387,6 @@ mod tests {
             ));
             prop_assert_eq!(bulk_rows, seq_rows);
         }
-
         #[test]
         fn question_param_select_matches_inlined_literal(value in json_scalar_param()) {
             let rt = make_runtime();
@@ -2554,12 +2405,10 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn bulk_insert_graph_nodes_accepts_flat_rows_and_returns_ids() {
         let rt = make_runtime();
         create_graph_collection(&rt, "social");
-
         let resp = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","name":"alice"},{"label":"User","name":"bob"}]}}"#,
@@ -2574,7 +2423,6 @@ mod tests {
                 .map(|ids| ids.len()),
             Some(2)
         );
-
         let query = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"MATCH (n:User) RETURN n.name"}}"#,
@@ -2587,7 +2435,6 @@ mod tests {
         );
         assert!(resp.contains("unknown name 'age'"));
     }
-
     #[test]
     fn bulk_insert_graph_edges_accepts_flat_rows_and_returns_ids() {
         let rt = make_runtime();
@@ -2604,7 +2451,6 @@ mod tests {
             .expect("");
         let from = ids[0].as_u64().expect("");
         let to = ids[1].as_u64().expect("");
-
         let resp = handle(
             &rt,
             &format!(
@@ -2622,7 +2468,6 @@ mod tests {
             Some(1)
         );
     }
-
     #[test]
     fn delete_inside_tx_is_buffered() {
         let rt = make_runtime();
@@ -2648,7 +2493,6 @@ mod tests {
         );
         assert!(resp.contains("\"keep\""));
     }
-
     #[test]
     fn close_with_open_tx_auto_rollbacks() {
         let rt = make_runtime();
@@ -2671,7 +2515,6 @@ mod tests {
         );
         assert!(!resp.contains("\"ghost\""));
     }
-
     fn seed_numbers_table(rt: &RedDBRuntime, table: &str, count: u32) {
         let _ = handle(
             rt,
@@ -2688,7 +2531,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn cursor_open_returns_id_columns_and_total() {
         let rt = make_runtime();
@@ -2703,7 +2545,6 @@ mod tests {
             assert!(!resp.contains("\"error\""));
         });
     }
-
     #[test]
     fn cursor_next_chunks_rows_and_signals_done() {
         let rt = make_runtime();
@@ -2717,13 +2558,11 @@ mod tests {
             );
             assert!(first.contains("\"done\":false"));
             assert!(first.contains("\"remaining\":3"));
-
             let second = call(
                 r#"{"jsonrpc":"2.0","id":3,"method":"query.next","params":{"cursor_id":1,"batch_size":2}}"#,
             );
             assert!(second.contains("\"done\":false"));
             assert!(second.contains("\"remaining\":1"));
-
             let third = call(
                 r#"{"jsonrpc":"2.0","id":4,"method":"query.next","params":{"cursor_id":1,"batch_size":2}}"#,
             );
@@ -2731,7 +2570,6 @@ mod tests {
             assert!(third.contains("\"remaining\":0"));
         });
     }
-
     #[test]
     fn cursor_auto_drops_when_exhausted() {
         let rt = make_runtime();
@@ -2749,7 +2587,6 @@ mod tests {
             assert!(resp.contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
-
     #[test]
     fn cursor_close_removes_it() {
         let rt = make_runtime();
@@ -2767,7 +2604,6 @@ mod tests {
             assert!(after.contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
-
     #[test]
     fn cursor_close_unknown_errors() {
         let rt = make_runtime();
@@ -2778,7 +2614,6 @@ mod tests {
             assert!(resp.contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
-
     #[test]
     fn cursor_next_without_cursor_id_errors() {
         let rt = make_runtime();
@@ -2787,7 +2622,6 @@ mod tests {
             assert!(resp.contains("\"code\":\"INVALID_PARAMS\""));
         });
     }
-
     #[test]
     fn cursor_default_batch_size_returns_all_when_smaller_than_default() {
         let rt = make_runtime();
@@ -2802,7 +2636,6 @@ mod tests {
             assert!(resp.contains("\"remaining\":0"));
         });
     }
-
     #[test]
     fn close_method_drops_open_cursors() {
         let rt = make_runtime();
@@ -2819,7 +2652,6 @@ mod tests {
             assert!(after.contains("\"code\":\"CURSOR_NOT_FOUND\""));
         });
     }
-
     #[test]
     fn cursor_independent_of_transaction_state() {
         let rt = make_runtime();
@@ -2837,7 +2669,6 @@ mod tests {
             assert!(!resp.contains("\"error\""));
         });
     }
-
     #[test]
     fn second_tx_after_commit_gets_fresh_id() {
         let rt = make_runtime();
@@ -2852,13 +2683,11 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":2,"method":"insert","params":{"collection":"u6","payload":{"name":"x"}}}"#,
             );
             let _ = call(r#"{"jsonrpc":"2.0","id":3,"method":"tx.commit","params":null}"#);
-
             let second = call(r#"{"jsonrpc":"2.0","id":4,"method":"tx.begin","params":null}"#);
             assert!(second.contains("\"tx_id\":2"));
             let _ = call(r#"{"jsonrpc":"2.0","id":5,"method":"tx.rollback","params":null}"#);
         });
     }
-
     #[test]
     fn prepare_and_execute_prepared_statement() {
         let rt = make_runtime();
@@ -2870,7 +2699,6 @@ mod tests {
             &rt,
             r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"INSERT INTO ps_test (n) VALUES (42)"}}"#,
         );
-
         with_session(&rt, |call, _| {
             let prep = call(
                 r#"{"jsonrpc":"2.0","id":3,"method":"prepare","params":{"sql":"SELECT n FROM ps_test WHERE n = 42"}}"#,
@@ -2891,7 +2719,6 @@ mod tests {
             assert!(exec.contains("42"));
         });
     }
-
     #[test]
     fn prepare_with_explicit_placeholder_keeps_sql_literals() {
         let rt = make_runtime();

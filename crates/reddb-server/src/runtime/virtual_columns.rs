@@ -60,7 +60,6 @@ fn virtual_values(
     if !contract_has_virtual_generated_columns(&contract) {
         return Ok(None);
     }
-
     let ordered = reddb_engine::catalog::schema::generated_order(&contract)
         .map_err(|err| RedDBError::Query(err.message))?;
     let mut virtual_exprs: HashMap<String, Expr> = HashMap::new();
@@ -687,7 +686,6 @@ fn rewrite_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn wave_4b_virtual_generated_columns_pure_functions_and_alter_add() {
         let rt = RedDBRuntime::mem();
@@ -707,7 +705,6 @@ mod tests {
         assert!(rt
             .execute_query("INSERT INTO v_orders (email, price, qty) VALUES ('a@RedDB.IO', 10, 0)")
             .is_err());
-
         rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Alice@RedDB.IO', 25, 4)");
         rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)");
         let mgr = rt.db().store().get_collection("v_orders").expect("");

@@ -43,7 +43,6 @@ impl UnifiedStore {
         }
         Ok(out)
     }
-
     pub(crate) fn write_system_config_batch(
         &self,
         rows: Vec<(UnifiedEntity, Vec<EntityId>)>,
@@ -114,7 +113,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn write_keyed_row(
         &self,
         collection: &str,
@@ -201,7 +199,6 @@ impl UnifiedStore {
         }
         Ok(id)
     }
-
     pub(crate) fn write_keyed_row_staged(
         &self,
         collection: &str,
@@ -277,7 +274,6 @@ impl UnifiedStore {
             rollback_before,
         })
     }
-
     pub(crate) fn rollback_staged_keyed_row(
         &self,
         collection: &str,
@@ -305,7 +301,6 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn row(value: &str) -> UnifiedEntity {
         let mut entity = UnifiedEntity::table_row(EntityId::new(0), "keys", 0, vec![]);
         entity.data = EntityData::Row(RowData::with_names(
@@ -314,7 +309,6 @@ mod tests {
         ));
         entity
     }
-
     #[cfg(unix)]
     #[test]
     fn strict_paged_keyed_writes_flush_pages_before_acknowledgement() {
@@ -334,7 +328,6 @@ mod tests {
             .expect("");
         assert_eq!(store.pager().expect("").dirty_page_count(), 0);
     }
-
     #[test]
     fn failed_keyed_publication_restores_value_metadata_and_capture_state() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -379,7 +372,6 @@ mod tests {
             assert_eq!(reloaded.get_collection("keys").unwrap().count(), 1);
         }
     }
-
     #[test]
     fn interrupted_keyed_staging_fences_writes_and_keeps_the_durable_original() {
         let directory = tempfile::tempdir().expect("");
@@ -429,7 +421,6 @@ mod tests {
             Some(&Value::text("original"))
         );
     }
-
     #[test]
     fn b48_write_keyed_row_staged_rollback_restores_previous_row_and_metadata() {
         let store = UnifiedStore::new();
@@ -458,7 +449,6 @@ mod tests {
             assert!(staged.metadata_json.is_some());
             assert!(staged.rollback_before.is_some());
             assert!(!staged.entity_bytes.is_empty());
-
             store
                 .rollback_staged_keyed_row("keys", staged.id, staged.rollback_before.as_ref())
                 .expect("");

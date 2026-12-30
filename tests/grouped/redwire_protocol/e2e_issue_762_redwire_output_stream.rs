@@ -14,13 +14,11 @@ async fn start_server() -> std::net::SocketAddr {
         .await
         .expect("");
     let addr = listener.local_addr().expect("");
-
     let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     runtime.exec("CREATE TABLE t (id INTEGER, name TEXT)");
     for i in 1..=5 {
         runtime.exec(&format!("INSERT INTO t (id, name) VALUES ({i}, 'row-{i}')"));
     }
-
     tokio::spawn(async move {
         start_redwire_listener_on(listener, runtime)
             .await
@@ -71,14 +69,12 @@ async fn ac1_open_ack_then_chunks_then_stream_end() {
     sock.write_all(&encode_frame(&open_stream_frame(10, 7, "SELECT * FROM t")))
         .await
         .unwrap();
-
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::OpenAck);
     assert_eq!(ack.stream_id, 7);
     let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
     assert!(ack_json["lease_handle"].as_str().is_some());
     assert!(ack_json["snapshot_lsn"].as_u64().is_some());
-
     let mut row_count = 0u64;
     loop {
         let f = read_frame(&mut sock).await;
@@ -112,7 +108,6 @@ async fn ac2_two_concurrent_streams_interleave_per_stream_id() {
     sock.write_all(&encode_frame(&open_stream_frame(11, 9, "SELECT * FROM t")))
         .await
         .unwrap();
-
     let mut ended_7 = false;
     let mut ended_9 = false;
     let mut saw_chunks_7 = false;
@@ -181,7 +176,6 @@ async fn open_stream_with_reserved_stream_id_zero_is_rejected() {
     let addr = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     let bad = open_stream_frame(7, 0, "SELECT * FROM t");
     sock.write_all(&encode_frame(&bad)).await.unwrap();
     let err = read_frame(&mut sock).await;
@@ -203,7 +197,6 @@ async fn duplicate_open_stream_for_active_stream_id_is_rejected() {
     sock.write_all(&encode_frame(&open_stream_frame(11, 7, "SELECT * FROM t")))
         .await
         .unwrap();
-
     let mut ends = 0;
     let mut saw_in_use_error = false;
     while ends < 2 && !(saw_in_use_error && ends == 1) {

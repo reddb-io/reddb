@@ -16,7 +16,6 @@ impl Triple {
             object,
         }
     }
-
     pub fn vars(&self) -> Vec<Var> {
         let mut vars = Vec::new();
         if let Pattern::Var(v) = &self.subject {
@@ -30,7 +29,6 @@ impl Triple {
         }
         vars
     }
-
     pub fn is_concrete(&self) -> bool {
         !matches!(self.subject, Pattern::Var(_))
             && !matches!(self.predicate, Pattern::Var(_))
@@ -57,14 +55,12 @@ impl Pattern {
     pub fn is_var(&self) -> bool {
         matches!(self, Pattern::Var(_))
     }
-
     pub fn as_var(&self) -> Option<&Var> {
         match self {
             Pattern::Var(v) => Some(v),
             _ => None,
         }
     }
-
     pub fn to_value(&self) -> Option<Value> {
         match self {
             Pattern::Var(_) => None,
@@ -218,7 +214,6 @@ impl Op {
             Op::Null(_) => Vec::new(),
         }
     }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Op::Null(_))
     }
@@ -235,15 +230,12 @@ impl OpBGP {
             triples: Vec::new(),
         }
     }
-
     pub fn from_triples(triples: Vec<Triple>) -> Self {
         Self { triples }
     }
-
     pub fn add(&mut self, triple: Triple) {
         self.triples.push(triple);
     }
-
     pub fn vars(&self) -> Vec<Var> {
         let mut vars = Vec::new();
         for triple in &self.triples {
@@ -255,7 +247,6 @@ impl OpBGP {
         }
         vars
     }
-
     pub fn is_empty(&self) -> bool {
         self.triples.is_empty()
     }
@@ -291,19 +282,15 @@ impl OpJoin {
             right: Box::new(right),
         }
     }
-
     pub fn join_all(ops: Vec<Op>) -> Op {
         if ops.is_empty() {
             return Op::Null(OpNull);
         }
-
         let mut result = ops.into_iter();
         let mut current = result.next().unwrap();
-
         for op in result {
             current = Op::Join(OpJoin::new(current, op));
         }
-
         current
     }
 }
@@ -323,7 +310,6 @@ impl OpLeftJoin {
             filter: None,
         }
     }
-
     pub fn with_filter(left: Op, right: Op, filter: FilterExpr) -> Self {
         Self {
             left: Box::new(left),
@@ -348,7 +334,6 @@ impl OpRightJoin {
             filter: None,
         }
     }
-
     pub fn with_filter(left: Op, right: Op, filter: FilterExpr) -> Self {
         Self {
             left: Box::new(left),
@@ -402,15 +387,12 @@ impl FilterExpr {
     pub fn and(left: FilterExpr, right: FilterExpr) -> FilterExpr {
         FilterExpr::And(Box::new(left), Box::new(right))
     }
-
     pub fn or(left: FilterExpr, right: FilterExpr) -> FilterExpr {
         FilterExpr::Or(Box::new(left), Box::new(right))
     }
-
     pub fn not(expr: FilterExpr) -> FilterExpr {
         FilterExpr::Not(Box::new(expr))
     }
-
     pub fn evaluate(&self, binding: &Binding) -> bool {
         match self {
             FilterExpr::Eq(left, right) => {
@@ -659,11 +641,9 @@ impl OpSlice {
             limit,
         }
     }
-
     pub fn limit(sub_op: Op, limit: u64) -> Self {
         Self::new(sub_op, 0, Some(limit))
     }
-
     pub fn offset(sub_op: Op, offset: u64) -> Self {
         Self::new(sub_op, offset, None)
     }
@@ -682,7 +662,6 @@ impl OrderKey {
             ascending: true,
         }
     }
-
     pub fn desc(expr: ExprTerm) -> Self {
         Self {
             expr,
@@ -733,7 +712,6 @@ impl OpGroup {
             aggregates: Vec::new(),
         }
     }
-
     pub fn with_aggregate(mut self, var: Var, agg: Aggregate) -> Self {
         self.aggregates.push((var, agg));
         self
@@ -797,14 +775,12 @@ impl OpTable {
     pub fn new(vars: Vec<Var>, rows: Vec<Vec<Option<Value>>>) -> Self {
         Self { vars, rows }
     }
-
     pub fn empty() -> Self {
         Self {
             vars: Vec::new(),
             rows: Vec::new(),
         }
     }
-
     pub fn unit() -> Self {
         Self {
             vars: Vec::new(),
@@ -853,7 +829,6 @@ impl Default for OpNull {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_triple_pattern() {
         let triple = Triple::new(
@@ -861,11 +836,9 @@ mod tests {
             Pattern::Uri("http://example.org/knows".to_string()),
             Pattern::Var(Var::new("o")),
         );
-
         assert_eq!(triple.vars().len(), 2);
         assert!(!triple.is_concrete());
     }
-
     #[test]
     fn test_bgp() {
         let mut bgp = OpBGP::new();
@@ -879,30 +852,23 @@ mod tests {
             Pattern::Uri("http://example.org/age".to_string()),
             Pattern::Var(Var::new("age")),
         ));
-
         assert_eq!(bgp.triples.len(), 2);
         assert_eq!(bgp.vars().len(), 3);
     }
-
     #[test]
     fn test_filter_expr() {
         let binding = Binding::one(Var::new("x"), Value::Integer(10));
-
         let expr = FilterExpr::Gt(
             ExprTerm::Var(Var::new("x")),
             ExprTerm::Const(Value::Integer(5)),
         );
-
         assert!(expr.evaluate(&binding));
-
         let expr2 = FilterExpr::Lt(
             ExprTerm::Var(Var::new("x")),
             ExprTerm::Const(Value::Integer(5)),
         );
-
         assert!(!expr2.evaluate(&binding));
     }
-
     #[test]
     fn test_filter_and_or() {
         let binding = Binding::two(
@@ -911,7 +877,6 @@ mod tests {
             Var::new("y"),
             Value::Integer(20),
         );
-
         let expr = FilterExpr::and(
             FilterExpr::Gt(
                 ExprTerm::Var(Var::new("x")),
@@ -922,20 +887,16 @@ mod tests {
                 ExprTerm::Const(Value::Integer(30)),
             ),
         );
-
         assert!(expr.evaluate(&binding));
     }
-
     #[test]
     fn test_join_all() {
         let op1 = Op::BGP(OpBGP::new());
         let op2 = Op::BGP(OpBGP::new());
         let op3 = Op::BGP(OpBGP::new());
-
         let joined = OpJoin::join_all(vec![op1, op2, op3]);
         assert!(matches!(joined, Op::Join(_)));
     }
-
     #[test]
     fn test_op_vars() {
         let mut bgp = OpBGP::new();
@@ -944,14 +905,11 @@ mod tests {
             Pattern::Uri("pred".to_string()),
             Pattern::Var(Var::new("o")),
         ));
-
         let filter = Op::Filter(OpFilter::new(FilterExpr::True, Op::BGP(bgp)));
-
         let vars = filter.vars();
         assert!(vars.contains(&Var::new("s")));
         assert!(vars.contains(&Var::new("o")));
     }
-
     #[test]
     fn test_table_op() {
         let table = OpTable::new(
@@ -961,27 +919,22 @@ mod tests {
                 vec![Some(Value::Integer(3)), None],
             ],
         );
-
         assert_eq!(table.vars.len(), 2);
         assert_eq!(table.rows.len(), 2);
     }
-
     #[test]
     fn test_string_functions() {
         let binding = Binding::one(Var::new("s"), Value::String("Hello World".into()));
-
         let lower = ExprTerm::LCase(Box::new(ExprTerm::Var(Var::new("s"))));
         assert_eq!(
             lower.evaluate(&binding),
             Some(Value::String("hello world".into()))
         );
-
         let upper = ExprTerm::UCase(Box::new(ExprTerm::Var(Var::new("s"))));
         assert_eq!(
             upper.evaluate(&binding),
             Some(Value::String("HELLO WORLD".into()))
         );
-
         let len = ExprTerm::StrLen(Box::new(ExprTerm::Var(Var::new("s"))));
         assert_eq!(len.evaluate(&binding), Some(Value::Integer(11)));
     }

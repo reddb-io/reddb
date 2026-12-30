@@ -172,7 +172,6 @@ impl UnifiedStore {
             .paged_registry_dirty
             .store(true, Ordering::Release);
     }
-
     pub(crate) fn verify_persisted_secondary_index(
         &self,
         collection: &str,
@@ -240,7 +239,6 @@ impl UnifiedStore {
         Ok((actual != expected)
             .then(|| format!("posting count mismatch: expected {expected}, found {actual}")))
     }
-
     pub fn register_secondary_index(
         &self,
         collection: &str,
@@ -250,7 +248,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
     }
-
     pub(super) fn register_secondary_index_after(
         &self,
         collection: &str,
@@ -261,7 +258,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
     }
-
     pub fn register_optional_secondary_index(
         &self,
         collection: &str,
@@ -271,7 +267,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, true)
     }
-
     pub fn register_optional_secondary_index_after(
         &self,
         collection: &str,
@@ -282,7 +277,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, true)
     }
-
     fn register_secondary_index_as(
         &self,
         collection: &str,
@@ -328,7 +322,6 @@ impl UnifiedStore {
         bump_secondary_index_mutation_epoch();
         Ok(())
     }
-
     pub(crate) fn checkpoint_missing_secondary_indices(&self) -> Result<(), StoreError> {
         let missing = {
             let _publication = self.vault_publication_lock.lock();
@@ -348,7 +341,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn publish_secondary_indices_missed_by_replay(&self) {
         if self.replay_checkpoint_flushes() == 0 {
             return;
@@ -360,7 +352,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn publish_collection_secondary_indices(
         &self,
         collection: &str,
@@ -456,7 +447,6 @@ impl UnifiedStore {
             Ok(())
         })
     }
-
     pub fn secondary_index(
         &self,
         collection: &str,
@@ -483,7 +473,6 @@ impl UnifiedStore {
         };
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
-
     pub(crate) fn published_secondary_identity(
         &self,
         collection: &str,
@@ -494,14 +483,12 @@ impl UnifiedStore {
         let index = generations.get(collection)?.secondary.get(name)?;
         Some(index.identity.clone())
     }
-
     #[cfg(test)]
     pub(crate) fn secondary_index_root(&self, collection: &str, name: &str) -> Option<u32> {
         let generations = self.key_indices.read();
         let index = generations.get(collection)?.secondary.get(name)?;
         Some(index.tree.root_page_id())
     }
-
     pub(crate) fn relabel_secondary_index(
         &self,
         collection: &str,
@@ -543,12 +530,10 @@ impl UnifiedStore {
             .store(true, Ordering::Release);
         true
     }
-
     pub(crate) fn empty_secondary_index(&self) -> Option<SecondaryIndexRead> {
         let tree = Self::new_derived_btree(self.pager.as_ref()?).ok()?;
         Some(SecondaryIndexRead::new(tree))
     }
-
     pub(crate) fn secondary_index_unfenced(
         &self,
         collection: &str,
@@ -572,7 +557,6 @@ impl UnifiedStore {
             .is_none_or(|published| self.reads_earlier(collection, name, identity, &published));
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
-
     fn reads_earlier(
         &self,
         collection: &str,
@@ -586,7 +570,6 @@ impl UnifiedStore {
             .and_then(|indices| indices.get(name))
             .is_some_and(|spec| spec.identity == *identity && spec.predecessors.contains(published))
     }
-
     pub(crate) fn resolve_secondary_index_unfenced_handles(
         &self,
         collection: &str,
@@ -611,7 +594,6 @@ impl UnifiedStore {
             Arc::downgrade(data),
         ))
     }
-
     pub fn unregister_secondary_index(&self, collection: &str, name: &str) {
         let collection = Self::canonical_collection(collection);
         let _publication = self.vault_publication_lock.lock();
@@ -631,7 +613,6 @@ impl UnifiedStore {
         }
         bump_secondary_index_mutation_epoch();
     }
-
     pub(super) fn checkpoint_secondary_indices(
         &self,
         collection: &str,
@@ -752,11 +733,9 @@ impl PostingRun {
             .push((self.bytes.len() as u32, posting.len() as u16));
         self.bytes.extend_from_slice(posting);
     }
-
     pub(super) fn bytes(&self) -> usize {
         self.bytes.len() + self.spans.len() * std::mem::size_of::<(u32, u16)>()
     }
-
     pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> Result<(), StoreError> {
         if self.spans.is_empty() {
             return Ok(());
@@ -768,7 +747,6 @@ impl PostingRun {
         POSTING_RUNS_SPILLED.with(|spilled| spilled.set(spilled.get() + 1));
         Ok(())
     }
-
     pub(super) fn finish(
         mut self,
         store: &UnifiedStore,
@@ -807,13 +785,11 @@ impl PostingRun {
         self.discard(store);
         Ok(())
     }
-
     pub(super) fn discard(self, store: &UnifiedStore) {
         for spilled in self.spilled {
             store.retire_btree(spilled);
         }
     }
-
     fn write_sorted(&mut self, tree: &BTree) -> Result<(), StoreError> {
         let failed = |error: reddb_engine::storage::btree::BTreeError| {
             StoreError::Io(std::io::Error::other(error.to_string()))
@@ -851,19 +827,16 @@ mod tests;
 mod weak_ptr_match_tests {
     use super::weak_matches_arc;
     use std::sync::{Arc, Weak};
-
     #[test]
     fn weak_matches_arc_parity_without_bouncing_weak_count() {
         let a = Arc::new(11u64);
         let b = Arc::new(11u64);
         let weak_a = Arc::downgrade(&a);
         let weak_empty: Weak<u64> = Weak::new();
-
         assert!(weak_matches_arc(&weak_a, &a));
         assert!(!weak_matches_arc(&weak_a, &b));
         assert!(!weak_matches_arc(&weak_empty, &a));
         assert_eq!(Arc::weak_count(&a), 1);
-
         let c = Arc::new(22u64);
         let weak_c = Arc::downgrade(&c);
         drop(c);

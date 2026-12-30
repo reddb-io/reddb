@@ -39,7 +39,6 @@ fn http_get(addr: &str, path: &str) -> (u16, JsonValue) {
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     let status = response
@@ -59,9 +58,7 @@ fn http_get(addr: &str, path: &str) -> (u16, JsonValue) {
 fn explicit_bind_failure_is_fatal_and_recorded() {
     let (_occupier, busy_addr) = occupy_random_port();
     let mut readiness = TransportReadiness::default();
-
     let result = bind_listener_for_startup(&mut readiness, "http", &busy_addr, true);
-
     let err = result.expect_err("explicit bind failure must propagate as Err");
     assert!(err.contains("explicit"));
     assert!(err.contains(&busy_addr));
@@ -121,10 +118,8 @@ fn health_endpoint_enumerates_active_and_failed_listeners() {
         }],
     };
     let (_db, addr) = spawn_http_server(readiness);
-
     let (status, body) = http_get(&addr, "/health");
     assert!(matches!(status, 200 | 503));
-
     let listeners = body.get("transport_listeners").expect("");
     let active = listeners
         .get("active")
@@ -134,10 +129,8 @@ fn health_endpoint_enumerates_active_and_failed_listeners() {
         .get("failed")
         .and_then(JsonValue::as_array)
         .expect("");
-
     assert_eq!(active.len(), 2);
     assert_eq!(failed.len(), 1);
-
     let http_entry = active
         .iter()
         .find(|entry| entry.get("transport").and_then(JsonValue::as_str) == Some("http"))
@@ -150,7 +143,6 @@ fn health_endpoint_enumerates_active_and_failed_listeners() {
         http_entry.get("explicit").and_then(JsonValue::as_bool),
         Some(true)
     );
-
     let wire_entry = &failed[0];
     assert_eq!(
         wire_entry.get("transport").and_then(JsonValue::as_str),

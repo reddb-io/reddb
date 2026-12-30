@@ -657,14 +657,12 @@ pub(super) fn rewrite_virtual_names(query: &str) -> Option<String> {
 fn rewrite_virtual_names_full(query: &str) -> Option<String> {
     let mut rewritten = query.to_string();
     let mut changed = false;
-
     for (public, internal) in VIEW_NAMES {
         if let Some(next) = replace_case_insensitive_outside_quotes(&rewritten, public, internal) {
             rewritten = next;
             changed = true;
         }
     }
-
     changed.then_some(rewritten)
 }
 
@@ -832,13 +830,11 @@ impl RedDBRuntime {
             &TableQuery::new(COLLECTIONS_INTERNAL),
         )
     }
-
     pub(crate) fn columns_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = super::execution_context::CurrentSnapshotGuard::install(snapshot);
         catalog_views::columns_snapshot(self, &self.ai_scope(), None, None)
     }
-
     pub(crate) fn indexes_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
         let hidden = self.hidden_collections_for_caller();
         let visible = (!hidden.is_empty()).then(|| {
@@ -1027,7 +1023,6 @@ pub(super) fn red_query(
         ..query.clone()
     });
     let query = every_row.as_ref().unwrap_or(query);
-
     let caller_is_admin = frame.identity().is_some_and(|(_, role)| role.can_admin())
         || (frame.identity().is_none() && frame.effective_scope().is_none());
     let lists_branches = matches!(
@@ -1040,7 +1035,6 @@ pub(super) fn red_query(
             virtual_kind.public_name()
         )));
     }
-
     let tenant = frame.effective_scope();
     let visible_collections = if caller_is_admin {
         None
@@ -1195,7 +1189,6 @@ pub(super) fn red_query(
     };
     leave_out_row_counts(runtime, virtual_kind, &mut records);
     leave_out_stored_values(runtime, virtual_kind, &mut records);
-
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref();
     if !matches!(
@@ -1214,11 +1207,9 @@ pub(super) fn red_query(
             });
         }
     }
-
     if let Some(steps) = steps {
         return run_steps(runtime, &db, steps, virtual_kind, &records);
     }
-
     if !control_events && !query.order_by.is_empty() {
         crate::runtime::materialization_limit::guard(db.as_ref(), "sort", records.len())?;
         super::join_filter::try_sort_records_by_order_by_with_db(
@@ -1229,7 +1220,6 @@ pub(super) fn red_query(
             table_alias,
         )?;
     }
-
     if let Some(offset) = query.offset.filter(|_| !control_events) {
         let offset = offset as usize;
         if offset >= records.len() {
@@ -1241,7 +1231,6 @@ pub(super) fn red_query(
     if let Some(limit) = query.limit.filter(|_| !control_events) {
         records.truncate(limit as usize);
     }
-
     if !whole_rows {
         records = records
             .iter()
@@ -1258,7 +1247,6 @@ pub(super) fn red_query(
             })
             .collect::<crate::RedDBResult<Vec<_>>>()?;
     }
-
     let columns = if whole_rows {
         virtual_kind
             .columns()
@@ -1268,7 +1256,6 @@ pub(super) fn red_query(
     } else {
         super::join_filter::projected_columns(&records, &projections)
     };
-
     Ok(UnifiedResult {
         columns,
         stats: crate::storage::query::unified::QueryStats {
@@ -1431,7 +1418,6 @@ impl VirtualTableKind {
             Self::Versioned => &VERSIONED_COLUMNS,
         }
     }
-
     fn public_name(self) -> &'static str {
         match self {
             Self::Collections => COLLECTIONS,
@@ -1677,7 +1663,6 @@ mod aggregates_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn a_name_that_ends_in_red_is_not_the_system_schema() {
         for write in [
@@ -1706,7 +1691,6 @@ mod tests {
             assert!(is_system_schema_write(write));
         }
     }
-
     #[test]
     fn collection_columns_includes_queue_mode() {
         assert!(COLLECTION_COLUMNS.contains(&"profile"));
@@ -1716,7 +1700,6 @@ mod tests {
         assert!(COLLECTION_COLUMNS.contains(&"session_gap_ms"));
         assert_eq!(COLLECTION_COLUMNS.len(), 19);
     }
-
     #[test]
     fn subscription_columns_match_status_contract() {
         assert_eq!(
@@ -1737,7 +1720,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn b147f_virtual_names_match_full_rewriter_at_every_offset() {
         for marker in [
@@ -1781,7 +1763,6 @@ mod tests {
             assert_eq!(rewrite_virtual_names(sql), rewrite_virtual_names_full(sql));
         }
     }
-
     #[test]
     fn b147f_prefix_filter_defers_ambiguous_input() {
         for keyword in [b"CREATE".as_slice(), b"SHOW".as_slice()] {
@@ -1804,7 +1785,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn rewrite_skips_quoted_literals() {
         let rewritten =
@@ -1814,7 +1794,6 @@ mod tests {
             "SELECT 'red.collections' AS x FROM __red_schema_collections"
         );
     }
-
     #[test]
     fn rewrite_handles_multiple_virtual_tables() {
         let rewritten = rewrite_virtual_names(
@@ -1826,7 +1805,6 @@ mod tests {
             "SELECT * FROM __red_schema_indices WHERE collection IN (SELECT name FROM __red_schema_collections)"
         );
     }
-
     #[test]
     fn rewrite_handles_typed_model_relations() {
         let tables = rewrite_virtual_names("SELECT * FROM red.tables").expect("");
@@ -1836,7 +1814,6 @@ mod tests {
         let kv = rewrite_virtual_names("SELECT * FROM red.kv").expect("");
         assert_eq!(kv, "SELECT * FROM __red_schema_kv");
     }
-
     #[test]
     fn rewrite_handles_typed_vector_and_graph_relations() {
         let vectors = rewrite_virtual_names("SELECT * FROM red.vectors").expect("");
@@ -1844,7 +1821,6 @@ mod tests {
         let graphs = rewrite_virtual_names("SELECT * FROM red.graphs").expect("");
         assert_eq!(graphs, "SELECT * FROM __red_schema_graphs");
     }
-
     #[test]
     fn rewrite_leaves_canonical_backing_collections_unchanged() {
         assert_eq!(
@@ -1865,13 +1841,11 @@ mod tests {
             Some("SELECT * FROM __red_schema_sketches")
         );
     }
-
     #[test]
     fn rewrite_handles_red_subscriptions() {
         let rewritten = rewrite_virtual_names("SELECT * FROM red.subscriptions").unwrap();
         assert_eq!(rewritten, "SELECT * FROM __red_schema_subscriptions");
     }
-
     #[test]
     fn rewrite_handles_red_policy_actions_and_red_policies_independently() {
         let actions = rewrite_virtual_names("SELECT * FROM red.policy.actions").expect("");
@@ -1879,13 +1853,11 @@ mod tests {
         let policies = rewrite_virtual_names("SELECT * FROM red.policies").expect("");
         assert_eq!(policies, "SELECT * FROM __red_schema_policies");
     }
-
     #[test]
     fn policy_actions_snapshot_encodes_lifecycle_columns() {
         use reddb_types::Value;
         let rows = super::governance_views::policy_actions_snapshot();
         assert_eq!(rows.len(), crate::auth::action_catalog::ACTIONS.len());
-
         let active = rows
             .iter()
             .find(|row| row.get("name") == Some(&Value::text("policy:put")))
@@ -1898,7 +1870,6 @@ mod tests {
             active.get("gates_description"),
             Some(Value::Text(_))
         ));
-
         let deprecated = rows
             .iter()
             .find(|row| row.get("name") == Some(&Value::text("vault:unseal_history")))

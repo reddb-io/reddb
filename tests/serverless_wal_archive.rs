@@ -20,12 +20,10 @@ const ONE_BATCH_ALLOWANCE: Duration = Duration::from_millis(1_500);
 
 mod fake_s3 {
     use super::*;
-
     struct Object {
         bytes: Arc<Vec<u8>>,
         etag: String,
     }
-
     #[derive(Default)]
     struct State {
         objects: BTreeMap<String, Object>,
@@ -35,13 +33,11 @@ mod fake_s3 {
         held: u64,
         ignore_conditions: bool,
     }
-
     pub struct FakeS3 {
         pub endpoint: String,
         state: Arc<(Mutex<State>, Condvar)>,
         stop: Arc<AtomicBool>,
     }
-
     impl FakeS3 {
         pub fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -79,7 +75,6 @@ mod fake_s3 {
                 stop,
             }
         }
-
         pub fn keys(&self, prefix: &str) -> Vec<String> {
             let state = self.state.0.lock().unwrap();
             state
@@ -89,12 +84,10 @@ mod fake_s3 {
                 .cloned()
                 .collect()
         }
-
         pub fn read(&self, key: &str) -> Option<Vec<u8>> {
             let state = self.state.0.lock().unwrap();
             state.objects.get(key).map(|obj| obj.bytes.as_ref().clone())
         }
-
         pub fn overwrite(&self, key: &str, bytes: Vec<u8>) {
             let mut state = self.state.0.lock().unwrap();
             let etag = etag_of(&bytes);
@@ -106,7 +99,6 @@ mod fake_s3 {
                 },
             );
         }
-
         pub fn remove(&self, key: &str) -> Option<Vec<u8>> {
             let mut state = self.state.0.lock().unwrap();
             state
@@ -114,7 +106,6 @@ mod fake_s3 {
                 .remove(key)
                 .map(|obj| obj.bytes.as_ref().clone())
         }
-
         pub fn puts(&self, filter: impl Fn(&str) -> bool) -> Vec<(Instant, String)> {
             let state = self.state.0.lock().unwrap();
             state
@@ -124,32 +115,26 @@ mod fake_s3 {
                 .cloned()
                 .collect()
         }
-
         pub fn hold_puts(&self, prefix: &str) {
             self.state.0.lock().unwrap().hold_prefix = Some(prefix.to_string());
         }
-
         pub fn ignore_conditions(&self) {
             self.state.0.lock().unwrap().ignore_conditions = true;
         }
-
         pub fn held_puts(&self) -> u64 {
             self.state.0.lock().unwrap().held
         }
-
         pub fn release_puts(&self) {
             self.state.0.lock().unwrap().hold_prefix = None;
             self.state.1.notify_all();
         }
     }
-
     impl Drop for FakeS3 {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
             self.release_puts();
         }
     }
-
     fn etag_of(bytes: &[u8]) -> String {
         let mut hash: u64 = 0xcbf29ce484222325;
         for byte in bytes {
@@ -158,7 +143,6 @@ mod fake_s3 {
         }
         format!("\"{hash:016x}{:08x}\"", bytes.len())
     }
-
     fn percent_decode(raw: &str) -> String {
         let bytes = raw.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -180,14 +164,12 @@ mod fake_s3 {
         }
         String::from_utf8_lossy(&out).to_string()
     }
-
     fn xml_escape(value: &str) -> String {
         value
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     }
-
     fn respond(
         stream: &mut TcpStream,
         status: &str,
@@ -206,7 +188,6 @@ mod fake_s3 {
         }
         stream.flush()
     }
-
     fn handle(stream: TcpStream, state: &Arc<(Mutex<State>, Condvar)>) -> std::io::Result<()> {
         stream.set_nonblocking(false)?;
         let mut reader = BufReader::new(stream.try_clone()?);
@@ -240,7 +221,6 @@ mod fake_s3 {
             .unwrap_or(0);
         let mut body = vec![0u8; length];
         reader.read_exact(&mut body)?;
-
         let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
         let bucket_prefix = format!("/{BUCKET}");
         let Some(rest) = path.strip_prefix(&bucket_prefix) else {
@@ -248,7 +228,6 @@ mod fake_s3 {
         };
         let key = percent_decode(rest.trim_start_matches('/'));
         let (lock, wake) = &**state;
-
         if method == "GET" && key.is_empty() {
             let params: BTreeMap<String, String> = query
                 .split('&')
@@ -288,7 +267,6 @@ mod fake_s3 {
             drop(state);
             return respond(&mut stream, "200 OK", &[], xml.as_bytes(), false);
         }
-
         match method.as_str() {
             "PUT" => {
                 let mut state = lock.lock().unwrap();
@@ -403,20 +381,16 @@ impl Cluster {
             env: Vec::new(),
         }
     }
-
     fn with_env(mut self, name: &str, value: &str) -> Self {
         self.env.push((name.to_string(), value.to_string()));
         self
     }
-
     fn node_dir(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
     }
-
     fn spawn(&self, name: &str, cert_from: Option<&str>) -> Node {
         self.spawn_with_args(name, cert_from, &[])
     }
-
     fn spawn_with_args(&self, name: &str, cert_from: Option<&str>, args: &[&str]) -> Node {
         let dir = self.node_dir(name);
         std::fs::create_dir_all(dir.join("tmp")).unwrap();
@@ -486,13 +460,11 @@ impl Cluster {
             token: Mutex::new(None),
         }
     }
-
     fn boot(&self, name: &str, cert_from: Option<&str>) -> Node {
         let mut node = self.spawn(name, cert_from);
         node.wait_ready(Duration::from_secs(120));
         node
     }
-
     fn head(&self) -> serde_json::Value {
         let bytes = self
             .s3
@@ -500,7 +472,6 @@ impl Cluster {
             .expect("");
         serde_json::from_slice(&bytes).expect("")
     }
-
     fn segment_keys(&self) -> Vec<String> {
         self.s3
             .keys(&format!("{DATABASE_KEY}.serverless/wal/"))
@@ -508,7 +479,6 @@ impl Cluster {
             .filter(|key| key.ends_with(".seg"))
             .collect()
     }
-
     fn backend(&self) -> reddb_server::storage::backend::S3Backend {
         reddb_server::storage::backend::S3Backend::new(
             reddb_server::storage::backend::S3Config::generic(
@@ -534,11 +504,9 @@ impl Node {
     fn stderr(&self) -> String {
         std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
-
     fn pid(&self) -> u32 {
         self.child.as_ref().expect("").id()
     }
-
     fn wait_ready(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -552,7 +520,6 @@ impl Node {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-
     fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -563,14 +530,12 @@ impl Node {
         }
         None
     }
-
     fn kill9(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-
     fn signal(&self, signal: &str) {
         let status = Command::new("kill")
             .arg(format!("-{signal}"))
@@ -579,7 +544,6 @@ impl Node {
             .expect("");
         assert!(status.success());
     }
-
     fn login(&self) -> Result<(), String> {
         let body = format!(r#"{{"username":"admin","password":"{CUSTOMER_PASSWORD}"}}"#);
         let (status, text) = http(&self.http, "POST", "/auth/login", None, Some(&body))?;
@@ -591,7 +555,6 @@ impl Node {
         *self.token.lock().unwrap() = Some(token);
         Ok(())
     }
-
     fn query(&self, sql: &str) -> Result<serde_json::Value, String> {
         let token = self.token.lock().unwrap().clone();
         let body = serde_json::json!({ "query": sql }).to_string();
@@ -601,7 +564,6 @@ impl Node {
         }
         serde_json::from_str(&text).map_err(|e| format!("{e}: {text}"))
     }
-
     fn checkpoint(&self) {
         let token = self.token.lock().unwrap().clone();
         let (status, text) =
@@ -609,7 +571,6 @@ impl Node {
         assert_eq!(status, 200);
         assert!(!text.contains("\"ok\":false"));
     }
-
     fn metrics(&self) -> BTreeMap<String, f64> {
         let token = self.token.lock().unwrap().clone();
         let (_, text) =
@@ -622,12 +583,10 @@ impl Node {
             })
             .collect()
     }
-
     fn create_ledger(&self) {
         self.query("CREATE TABLE ledger (batch INT, seq INT, note TEXT)")
             .expect("");
     }
-
     fn insert_batch(&self, batch: u64, note: &str) -> Result<(), String> {
         let rows: Vec<String> = (0..ROWS_PER_BATCH)
             .map(|seq| format!("({batch}, {seq}, '{note}')"))
@@ -638,7 +597,6 @@ impl Node {
         ))
         .map(|_| ())
     }
-
     fn ledger(&self) -> BTreeMap<u64, u64> {
         let value = self.query("SELECT batch, seq FROM ledger").expect("");
         let mut rows = BTreeMap::new();
@@ -814,7 +772,6 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
     );
     let generations = cluster.s3.puts(|key| key.ends_with("MANIFEST.json")).len();
     assert!(generations >= 2);
-
     wait_lease_expiry(&cluster);
     let b = cluster.boot("b", Some("a"));
     let rows = b.ledger();
@@ -893,7 +850,6 @@ fn node_loss_is_bounded_by_the_archive_window() {
         }
     }
     let acks = log.acks.lock().unwrap().clone();
-
     wait_lease_expiry(&cluster);
     let b = cluster.boot("b", Some("a"));
     let rows = b.ledger();
@@ -1001,7 +957,6 @@ fn lease_takeover_fences_the_stale_writer() {
     }
     a.signal("STOP");
     wait_lease_expiry(&cluster);
-
     let b = cluster.boot("b", Some("a"));
     let rows_b = b.ledger();
     assert_eq!(assert_exact_prefix(&rows_b, 0), 20);
@@ -1071,7 +1026,6 @@ fn restore_is_deterministic_and_replay_is_idempotent() {
     }
     a.kill9();
     assert!(cluster.segment_keys().len() >= 3);
-
     let head = reddb_file::decode_serverless_snapshot_head_json(
         &cluster
             .s3
@@ -1094,7 +1048,6 @@ fn restore_is_deterministic_and_replay_is_idempotent() {
         );
     }
     assert!(restore_generation(&backend, &head, first.path()).is_err());
-
     wait_lease_expiry(&cluster);
     let mut b = cluster.boot("b", Some("a"));
     let state_b = b.ledger();
@@ -1149,7 +1102,6 @@ fn corrupted_or_missing_segment_fails_closed() {
     assert!(needed.len() >= 2);
     let middle = needed[0].1.clone();
     let backend = cluster.backend();
-
     let original = cluster.s3.read(&middle).unwrap();
     let mut corrupted = original.clone();
     let flip = corrupted.len() / 2;
@@ -1158,13 +1110,11 @@ fn corrupted_or_missing_segment_fails_closed() {
     let err = restore_generation(&backend, &head, tempfile::tempdir().unwrap().path())
         .expect_err("corruption detected");
     assert!(err.contains("checksum"));
-
     wait_lease_expiry(&cluster);
     let mut b = cluster.spawn("b", Some("a"));
     let status = b.wait_exit(Duration::from_secs(60)).expect("");
     assert!(!status.success());
     assert!(b.stderr().contains("restore failed"), "{}", b.stderr());
-
     cluster.s3.overwrite(&middle, original);
     cluster.s3.remove(&middle).unwrap();
     let err = restore_generation(&backend, &head, tempfile::tempdir().unwrap().path())
@@ -1198,7 +1148,6 @@ fn archive_put_rate_is_zero_when_idle_and_windowed_under_writes() {
         .filter(|(at, _)| *at >= idle_start)
         .count();
     assert_eq!(idle_wal, 0);
-
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(AckLog::default());
     let busy_start = Instant::now();

@@ -63,7 +63,6 @@ impl HttpPreparedPlanCache {
     pub(crate) fn new() -> Arc<Self> {
         Self::with_capacity(HTTP_PREPARED_CACHE_CAPACITY)
     }
-
     pub(crate) fn with_capacity(capacity: usize) -> Arc<Self> {
         let capacity = capacity.max(1);
         let registry = PreparedRegistry::with_capacity(capacity.saturating_mul(2).max(2))
@@ -78,11 +77,9 @@ impl HttpPreparedPlanCache {
             misses: AtomicU64::new(0),
         })
     }
-
     pub(crate) fn registry(&self) -> &PreparedRegistry {
         &self.registry
     }
-
     fn lookup_or_prepare(&self, runtime: &RedDBRuntime, sql: &str) -> Option<CachedHttpPrepared> {
         if !self.registry.is_enabled() {
             return None;
@@ -95,7 +92,6 @@ impl HttpPreparedPlanCache {
                 return Some(entry);
             }
         }
-
         let prepared = self.registry.prepare(runtime, sql).ok()?;
         let new_entry = CachedHttpPrepared {
             id: prepared.id,
@@ -105,7 +101,6 @@ impl HttpPreparedPlanCache {
                 .unwrap_or(current_epoch),
             parameter_count: prepared.parameter_count,
         };
-
         let mut index = self.index.write();
         if let Some(&existing) = index.by_sql.get(sql) {
             if existing.ddl_epoch >= new_entry.ddl_epoch
@@ -118,7 +113,6 @@ impl HttpPreparedPlanCache {
             }
             self.registry.release(existing.id);
         }
-
         while index.by_sql.len() >= self.capacity {
             let Some((old_id, old_sql)) = index.fifo.pop_front() else {
                 break;
@@ -131,7 +125,6 @@ impl HttpPreparedPlanCache {
             let HttpPreparedIndex { by_sql, fifo } = &mut *index;
             fifo.retain(|(id, s)| by_sql.get(s).is_some_and(|e| e.id == *id));
         }
-
         let owned_sql = sql.to_string();
         index.by_sql.insert(owned_sql.clone(), new_entry);
         index.fifo.push_back((new_entry.id, owned_sql));
@@ -139,18 +132,15 @@ impl HttpPreparedPlanCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         Some(new_entry)
     }
-
     fn invalidate(&self, sql: &str) {
         if let Some(old) = self.index.write().by_sql.remove(sql) {
             self.registry.release(old.id);
         }
     }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.index.read().by_sql.len()
     }
-
     #[cfg(test)]
     fn stats(&self) -> (u64, u64) {
         (
@@ -411,7 +401,6 @@ impl<'a, W: Write> NdjsonSink<'a, W> {
             writer,
         }
     }
-
     fn line(&mut self, mut line: String) -> io::Result<()> {
         line.push('\n');
         self.producer
@@ -420,18 +409,15 @@ impl<'a, W: Write> NdjsonSink<'a, W> {
             })
             .map(|_| ())
     }
-
     fn frame(&mut self, key: &str, payload: JsonValue) -> io::Result<()> {
         let mut map = Map::new();
         map.insert(key.to_string(), payload);
         self.line(JsonValue::Object(map).to_string_compact())
     }
-
     fn finish(&mut self) -> io::Result<()> {
         self.producer
             .finish(&mut |b| output_stream::write_chunk(self.writer, b))
     }
-
     fn finish_and_audit(
         mut self,
         rt: &RedDBRuntime,
@@ -470,7 +456,6 @@ impl IngestAcc {
             ranges: Vec::new(),
         }
     }
-
     fn commit(
         &mut self,
         rt: &RedDBRuntime,
@@ -527,7 +512,6 @@ impl RedDBServer {
     pub(crate) fn handle_query(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_query_with_format(body, QueryResponseFormat::Json)
     }
-
     pub(crate) fn handle_query_with_format(
         &self,
         body: Vec<u8>,
@@ -536,7 +520,6 @@ impl RedDBServer {
         let empty = BTreeMap::new();
         self.handle_query_with_http_context(body, format, &empty, &empty)
     }
-
     pub(crate) fn handle_query_with_http_context(
         &self,
         body: Vec<u8>,
@@ -569,12 +552,10 @@ impl RedDBServer {
         let metadata_scope = QueryExecutionMetadataScope::enter(options.clone());
         let executor =
             QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
-
         #[cfg(not(target_family = "wasm"))]
         let clustered = self.runtime.cluster_coordinator().is_some();
         #[cfg(target_family = "wasm")]
         let clustered = false;
-
         let run_sql = |sql: String, sql_params| {
             let mut r = QueryRequest::sql(sql, sql_params);
             if let Some(p) = policy {
@@ -588,7 +569,6 @@ impl RedDBServer {
             .then(|| cache.lookup_or_prepare(&self.runtime, &query))
             .flatten()
             .filter(|e| e.parameter_count == params.len());
-
         let exec_result = if let Some(cached) = cached {
             let mut r = QueryRequest::prepared(cached.id, params);
             if let Some(p) = policy {
@@ -630,7 +610,6 @@ impl RedDBServer {
             meta.range_trace = None;
         }
         let meta_ref = (!meta.is_empty()).then_some(&meta);
-
         let result = match exec_result {
             Ok(result) => result,
             Err(err) => {
@@ -650,7 +629,6 @@ impl RedDBServer {
                 resp
             };
         }
-
         if result.statement_type == "select" {
             use crate::runtime::memory_buffers::QueryBufferError as Qbe;
             return match self.runtime.serialize_query_json_with(|out| {
@@ -668,7 +646,6 @@ impl RedDBServer {
                 },
             };
         }
-
         let cap = if format == QueryResponseFormat::Json {
             384
         } else {
@@ -679,7 +656,6 @@ impl RedDBServer {
             .expect("writing query response to String cannot fail");
         ok_query_response(body.into_bytes().into(), format)
     }
-
     pub(crate) fn handle_query_explain(&self, body: Vec<u8>) -> HttpResponse {
         let query = match extract_query(&body) {
             Ok(query) => query,
@@ -708,7 +684,6 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_similar(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         json_query_handler(
             &body,
@@ -721,7 +696,6 @@ impl RedDBServer {
             },
         )
     }
-
     pub(crate) fn handle_ivf_search(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         json_query_handler(
             &body,
@@ -733,7 +707,6 @@ impl RedDBServer {
             },
         )
     }
-
     pub(crate) fn handle_hybrid_search(&self, body: Vec<u8>) -> HttpResponse {
         json_query_handler(
             &body,
@@ -741,7 +714,6 @@ impl RedDBServer {
             |i| dsl_run!(self.runtime, search_hybrid_input, i),
         )
     }
-
     pub(crate) fn handle_universal_search(&self, body: Vec<u8>) -> HttpResponse {
         json_query_handler(
             &body,
@@ -755,13 +727,11 @@ impl RedDBServer {
             },
         )
     }
-
     pub(crate) fn handle_text_search(&self, body: Vec<u8>) -> HttpResponse {
         json_query_handler(&body, query_payload::parse_text_search_input, |i| {
             dsl_run!(self.runtime, search_text_input, i)
         })
     }
-
     pub(crate) fn handle_context_search(&self, body: Vec<u8>) -> HttpResponse {
         json_query_handler(&body, query_payload::parse_context_search_input, |i| {
             self.runtime
@@ -769,13 +739,11 @@ impl RedDBServer {
                 .map(|r| query_json::context_search_result_json(&r))
         })
     }
-
     pub(crate) fn handle_multimodal_search(&self, body: Vec<u8>) -> HttpResponse {
         json_query_handler(&body, query_payload::parse_multimodal_search_input, |i| {
             dsl_run!(self.runtime, search_multimodal_input, i)
         })
     }
-
     fn stream_reject_in_tx(&self) -> Option<HttpResponse> {
         let conn_id = crate::runtime::impl_core::current_connection_id();
         self.runtime.connection_in_transaction(conn_id).then(|| {
@@ -783,14 +751,12 @@ impl RedDBServer {
             json_error_code(409, err.code(), err.message())
         })
     }
-
     fn load_stream_config(&self) -> Result<StreamConfig, HttpResponse> {
         StreamConfig::load(&self.runtime).map_err(|err| {
             let (status, msg) = map_runtime_error(&err);
             json_error_code(status, "stream_config_unavailable", msg)
         })
     }
-
     fn acquire_query_budget(
         &self,
     ) -> Result<crate::runtime::query_budget::Scope<'_>, HttpResponse> {
@@ -799,7 +765,6 @@ impl RedDBServer {
             json_error(status, msg)
         })
     }
-
     fn open_ndjson_stream_lease<W: Write>(
         &self,
         config: StreamConfig,
@@ -823,7 +788,6 @@ impl RedDBServer {
         output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
         Ok(lease)
     }
-
     pub(crate) fn handle_query_ndjson_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -849,7 +813,6 @@ impl RedDBServer {
         if let Some(resp) = self.stream_reject_in_tx() {
             return write_response(resp, writer);
         }
-
         let clock = SystemClock;
         let config = or_write!(self.load_stream_config(), writer);
         let resumable = output_stream::assess_resumability(&query);
@@ -861,7 +824,6 @@ impl RedDBServer {
             self.lease_registry
                 .record(lsn, lease.opened_at_ms, config.snapshot_ttl_ms);
         }
-
         let mut sink = NdjsonSink::new(&config, &clock, writer);
         let (mut row_count, mut st) = (0_u64, StreamStatus::ok());
         sink.frame("open_ack", crate::json!({ "lease_id": lease.id as f64, "snapshot_lsn": lease.snapshot_lsn as f64, "resumable": resumable }))?;
@@ -875,7 +837,6 @@ impl RedDBServer {
                 st.expire();
             }
         }
-
         let mut prefix_hash_emit = PrefixHasher::new();
         if st.is_ok() {
             let exec = self
@@ -938,7 +899,6 @@ impl RedDBServer {
             }
         }
         drop(execution_permit.take());
-
         if let Some((code, msg)) = st.err.as_ref() {
             sink.frame("error", crate::json!({ "code": code.clone(), "message": SerializedJsonField::tainted(msg) }))?;
         }
@@ -960,7 +920,6 @@ impl RedDBServer {
             true,
         )
     }
-
     pub(crate) fn handle_query_ndjson_input_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -985,7 +944,6 @@ impl RedDBServer {
             parse_open_frame(open_line).map_err(|m| json_error(400, m)),
             writer
         );
-
         let clock = SystemClock;
         let config = or_write!(self.load_stream_config(), writer);
         let verify_mode = parse_open_verify(open_line, config.default_verify);
@@ -1003,12 +961,10 @@ impl RedDBServer {
         let lsn = self.runtime.cdc_current_lsn();
         let open_q = format!("INSERT INTO {target}");
         let lease = self.open_ndjson_stream_lease(config, lsn, &clock, ctx, &open_q, writer)?;
-
         let chunk_size = config.chunk_max_rows.max(1);
         let (mut acc, mut st) = (IngestAcc::new(lsn), StreamStatus::ok());
         let mut hasher = verify_mode.is_enabled().then(PrefixHasher::new);
         let mut expected_digest = None;
-
         for (idx, raw) in lines.enumerate() {
             if raw.is_empty() {
                 continue;
@@ -1044,7 +1000,6 @@ impl RedDBServer {
         if st.is_ok() {
             acc.commit(&self.runtime, &target, &columns, verify_mode, &mut st);
         }
-
         let (mut integrity_ok, mut integrity_failure) = (false, None);
         if st.is_ok() && verify_mode.is_enabled() {
             match (expected_digest.take(), hasher.take()) {
@@ -1066,7 +1021,6 @@ impl RedDBServer {
             }
         }
         drop(execution_permit.take());
-
         let mut sink = NdjsonSink::new(&config, &clock, writer);
         if let Some((code, msg)) = st.err.as_ref() {
             sink.frame(
@@ -1122,7 +1076,6 @@ impl RedDBServer {
             false,
         )
     }
-
     pub(crate) fn handle_query_sse_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -1137,7 +1090,6 @@ impl RedDBServer {
         if params.is_some() {
             return write_sse_http_response(&self.handle_query(body), writer);
         }
-
         let ask = match reddb_rql::modes::parse_multi(&query) {
             Ok(reddb_rql::ast::QueryExpr::Ask(ask)) if ask.stream => ask,
             Ok(_) => {
@@ -1148,7 +1100,6 @@ impl RedDBServer {
             }
             Err(err) => return write_sse_http_response(&json_error(400, err.to_string()), writer),
         };
-
         write_sse_response_header(200, writer)?;
         let emitted = std::cell::Cell::new(0_usize);
         let mut emit = |frame: Frame| -> RedDBResult<()> {
@@ -1162,7 +1113,6 @@ impl RedDBServer {
                 .and_then(|_| writer.flush())
                 .map_err(RedDBError::query)
         };
-
         match self
             .runtime
             .execute_ask_streaming_frames(&query, &ask, &mut emit)
@@ -1189,7 +1139,6 @@ impl RedDBServer {
         drop(execution_permit);
         Ok(())
     }
-
     pub(crate) fn handle_query_select_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
@@ -1279,12 +1228,10 @@ impl RedDBServer {
             writer
         );
         drop(execution_permit.take());
-
         let records = filter_query_records(&result.result.records, &et, &caps);
         let columns = &result.result.columns;
         let cancel = self.cursor_registry.cancel_token_for(&token);
         output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
-
         let (mut row_count, mut cancelled_midstream) = (0_u64, false);
         let emit: io::Result<()> = (|| {
             let mut sink = NdjsonSink::new(&config, &clock, writer);
@@ -1317,7 +1264,6 @@ impl RedDBServer {
             }
             sink.finish()
         })();
-
         let disconnected = matches!(&emit, Err(e) if is_client_disconnect(e));
         if cancelled_midstream || disconnected {
             let _ = self.cursor_registry.cancel(&token, tenant, principal);
@@ -1328,7 +1274,6 @@ impl RedDBServer {
             Err(err) => Err(err),
         }
     }
-
     pub(crate) fn handle_query_stream_cancel(
         &self,
         body: &[u8],
@@ -1897,41 +1842,32 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
     use std::thread::JoinHandle;
-
     static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
-
     const VERIFIED_INGEST: &[u8] = b"{\"open\":{\"target\":\"cold_ingest\",\"columns\":[\"value\"],\"verify\":\"sha256\"}}\n{\"row\":{\"value\":1}}\n{\"end\":{\"sha256\":\"incorrect\"}}\n";
-
     fn make_server() -> RedDBServer {
         RedDBServer::new(RedDBRuntime::mem())
     }
-
     fn run_sqls(s: &RedDBServer, qs: &[&str]) {
         for q in qs {
             assert_ok(post_sql(s, q));
         }
     }
-
     fn assert_ask_guard(s: &RedDBServer, cfg: &str, status: u16, limit: &str) {
         s.runtime.exec(&format!("SET CONFIG ask.{cfg}"));
         let r = post_sql(s, "ASK 'why did login fail?'");
         assert_eq!(r.status, status, "{}", body_str(&r));
         assert!(body_str(&r).contains(limit));
     }
-
     fn write_http(s: &mut TcpStream, status: &str, ct: &str, body: &str) {
         let resp = format!("HTTP/1.1 {status}\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         s.write_all(resp.as_bytes()).expect("");
     }
-
     fn body_str(resp: &HttpResponse) -> String {
         String::from_utf8_lossy(&resp.body).to_string()
     }
-
     fn post_raw(server: &RedDBServer, body: &str) -> HttpResponse {
         server.handle_query(body.as_bytes().to_vec())
     }
-
     fn post_sql(server: &RedDBServer, sql: &str) -> HttpResponse {
         server.handle_query(
             crate::json!({ "query": sql })
@@ -1939,27 +1875,22 @@ mod tests {
                 .into_bytes(),
         )
     }
-
     fn assert_ok(resp: HttpResponse) -> String {
         let text = body_str(&resp);
         assert_eq!(resp.status, 200, "{text}");
         text
     }
-
     fn assert_has(text: &str, pipes: &str) {
         for n in pipes.split('|') {
             assert!(text.contains(n), "missing {n}");
         }
     }
-
     fn has_col(rt: &RedDBRuntime, name: &str) -> bool {
         rt.db().store().get_collection(name).is_some()
     }
-
     fn col_count(rt: &RedDBRuntime, name: &str) -> usize {
         rt.db().store().get_collection(name).expect("").count()
     }
-
     fn raw_post(server: RedDBServer, body: &[u8]) -> String {
         let (mut client, handle) = start_raw_post(server, body);
         let mut resp = String::new();
@@ -1967,7 +1898,6 @@ mod tests {
         handle.join().expect("");
         resp
     }
-
     fn post_route(
         server: &RedDBServer,
         path: &str,
@@ -1986,14 +1916,12 @@ mod tests {
             body: body.to_vec(),
         })
     }
-
     fn fixture_audit() -> crate::server::routing::StreamAuditCtx<'static> {
         crate::server::routing::StreamAuditCtx {
             principal: "fixture",
             token: None,
         }
     }
-
     fn run_ndjson_ingest(server: &RedDBServer, body: &[u8]) -> String {
         let mut out = Vec::new();
         server
@@ -2001,7 +1929,6 @@ mod tests {
             .expect("");
         String::from_utf8(out).expect("")
     }
-
     fn start_raw_post(server: RedDBServer, body: &[u8]) -> (TcpStream, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let addr = listener.local_addr().expect("");
@@ -2019,7 +1946,6 @@ mod tests {
         client.shutdown(Shutdown::Write).expect("");
         (client, handle)
     }
-
     fn ask_audit_rows(server: &RedDBServer) -> Vec<BTreeMap<String, JsonValue>> {
         let store = server.runtime.db().store();
         let mgr = store.get_collection("red.ask.audit").expect("");
@@ -2038,12 +1964,10 @@ mod tests {
             })
             .collect()
     }
-
     struct EnvGuardBag {
         saved: Vec<(&'static str, Option<String>)>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
-
     impl Drop for EnvGuardBag {
         fn drop(&mut self) {
             for (k, prev) in self.saved.drain(..).rev() {
@@ -2054,7 +1978,6 @@ mod tests {
             }
         }
     }
-
     fn env_server(
         vars: &[(&'static str, Option<String>)],
         planner: Option<bool>,
@@ -2082,7 +2005,6 @@ mod tests {
         }
         (s, EnvGuardBag { saved, _lock: lock })
     }
-
     struct MockHttpStub {
         addr: SocketAddr,
         shutdown: Arc<AtomicBool>,
@@ -2090,7 +2012,6 @@ mod tests {
         bodies: Arc<Mutex<Vec<String>>>,
         handle: Option<JoinHandle<()>>,
     }
-
     impl MockHttpStub {
         fn start(mut handler: impl FnMut(&mut TcpStream, usize) + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -2129,14 +2050,12 @@ mod tests {
                 handle: Some(handle),
             }
         }
-
         fn slow(delay: Duration, completion_tokens: u64) -> Self {
             Self::start(move |s, _| {
                 thread::sleep(delay);
                 write_openai_json(s, "login failed [^1]", completion_tokens, false);
             })
         }
-
         fn sequence(outputs: &[&'static str], gate: Option<std::sync::mpsc::Receiver<()>>) -> Self {
             let outputs = outputs.to_vec();
             Self::start(move |s, idx| {
@@ -2153,27 +2072,22 @@ mod tests {
                 write_openai_json(s, out, 3, true);
             })
         }
-
         fn streaming(chunks: &[&'static str], gate: Option<std::sync::mpsc::Receiver<()>>) -> Self {
             let chunks = chunks.to_vec();
             Self::start(move |s, _| write_openai_streaming_response(s, &chunks, gate.as_ref()))
         }
-
         fn status(status: u16, body: &'static str, output: Option<&'static str>) -> Self {
             Self::start(move |s, _| match output {
                 Some(out) => write_openai_json(s, out, 3, true),
                 None => write_http(s, &format!("{status} Test"), "text/plain", body),
             })
         }
-
         fn addr(&self) -> SocketAddr {
             self.addr
         }
-
         fn count(&self) -> usize {
             self.requests.load(Ordering::Relaxed)
         }
-
         fn request_body(&self, index: usize) -> String {
             self.bodies
                 .lock()
@@ -2183,7 +2097,6 @@ mod tests {
                 .unwrap_or_default()
         }
     }
-
     impl Drop for MockHttpStub {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Relaxed);
@@ -2193,13 +2106,11 @@ mod tests {
             }
         }
     }
-
     struct AskTestEnv {
         server: RedDBServer,
         stub: MockHttpStub,
         _bag: EnvGuardBag,
     }
-
     impl AskTestEnv {
         fn init(stub: MockHttpStub, planner: Option<bool>) -> Self {
             let url = format!("http://{}", stub.addr());
@@ -2217,7 +2128,6 @@ mod tests {
                 _bag: bag,
             }
         }
-
         fn openai_raw(stub: MockHttpStub) -> Self {
             Self::init(stub, None)
         }
@@ -2246,14 +2156,12 @@ mod tests {
             ask_audit_rows(&self.server)
         }
     }
-
     struct FailoverEnv {
         server: RedDBServer,
         groq: MockHttpStub,
         openai: MockHttpStub,
         _bag: EnvGuardBag,
     }
-
     impl FailoverEnv {
         fn new(groq: MockHttpStub, openai: MockHttpStub) -> Self {
             let (g, o) = (
@@ -2278,7 +2186,6 @@ mod tests {
             }
         }
     }
-
     fn read_stub_request_text(stream: &mut TcpStream) -> String {
         stream.set_nonblocking(false).expect("");
         let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -2294,7 +2201,6 @@ mod tests {
         }
         String::from_utf8_lossy(&out).to_string()
     }
-
     fn write_openai_json(s: &mut TcpStream, output: &str, completion_tokens: u64, drain: bool) {
         let esc = output.replace('\\', "\\\\").replace('"', "\\\"");
         let body = format!(
@@ -2307,7 +2213,6 @@ mod tests {
             let _ = s.read(&mut [0u8; 1]);
         }
     }
-
     fn write_openai_streaming_response(
         s: &mut TcpStream,
         chunks: &[&str],
@@ -2344,7 +2249,6 @@ mod tests {
             write_http(s, "200 OK", "text/event-stream", &body);
         }
     }
-
     fn read_until_contains(stream: &mut TcpStream, out: &mut String, needle: &str) {
         let mut buf = [0_u8; 256];
         while !out.contains(needle) {
@@ -2353,7 +2257,6 @@ mod tests {
             out.push_str(std::str::from_utf8(&buf[..n]).expect(""));
         }
     }
-
     fn cold_integrity_ingest_runtime(read_bytes_max: usize) -> (tempfile::TempDir, RedDBRuntime) {
         use crate::runtime::integrity_tombstone::TOMBSTONE_KEY;
         use reddb_engine::storage::collection_read::PagedCollection;
@@ -2397,7 +2300,6 @@ mod tests {
         );
         (dir, rt)
     }
-
     #[test]
     fn stream_read_budget_classifies_scoped_reads_and_excludes_mutation_acks() {
         assert!(super::is_budgeted_stream_read("SELECT id FROM t"));
@@ -2412,7 +2314,6 @@ mod tests {
             assert!(!super::is_budgeted_stream_read(sql));
         }
     }
-
     #[test]
     fn cold_integrity_unavailable_refuses_verified_ingest_before_commit() {
         let (_dir, rt) = cold_integrity_ingest_runtime(1);
@@ -2420,7 +2321,6 @@ mod tests {
         assert!(resp.contains("stream_config_unavailable") && !resp.starts_with("HTTP/1.1 200"));
         assert_eq!(col_count(&rt, "cold_ingest"), 0);
     }
-
     #[test]
     fn cold_integrity_failed_digest_quarantines_committed_rows_and_persists_ranges() {
         let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
@@ -2435,7 +2335,6 @@ mod tests {
         assert_eq!(persisted[0].table, "cold_ingest");
         assert_eq!(persisted[0].lo, persisted[0].hi);
     }
-
     #[test]
     fn cold_integrity_quarantine_does_not_hide_interleaved_rows() {
         struct InterleavedWriter {
@@ -2482,7 +2381,6 @@ mod tests {
             Some(&Value::Integer(99))
         );
     }
-
     #[test]
     fn cold_integrity_exact_large_ids_survive_the_terminal_envelope() {
         let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
@@ -2496,7 +2394,6 @@ mod tests {
         assert!(r.lo > high && r.lo < high + 128);
         assert!(resp.contains(&format!("\"tombstoned_rid_range\":[{},{}]", r.lo, r.hi)));
     }
-
     #[test]
     fn cold_stream_config_http_ingest_honors_persisted_verification_default() {
         let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
@@ -2508,7 +2405,6 @@ mod tests {
         assert_eq!(col_count(&rt, "cold_ingest"), 1);
         assert!(rt.rows("SELECT * FROM cold_ingest").is_empty());
     }
-
     #[test]
     fn http_query_unique_rejections_preserve_client_error_and_batch_atomicity() {
         for method in ["HASH", "BTREE"] {
@@ -2540,12 +2436,10 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn http_query_prevalidated_unique_rejection_preserves_native_error() {
         use crate::application::ports::RuntimeEntityPort;
         use crate::application::CreateRowsBatchInput;
-
         let server = make_server();
         for q in [
             "CREATE TABLE unique_prevalidated (id INTEGER)",
@@ -2570,17 +2464,14 @@ mod tests {
         assert!(matches!(err, RedDBError::Query(_)));
         assert_eq!(map_runtime_error(&err).0, 400);
     }
-
     #[test]
     fn http_query_buffers_share_the_budget_until_the_last_transport_owner_drops() {
         assert_http_query_buffer_ownership(1024 * 1024, false);
     }
-
     #[test]
     fn http_query_buffers_compete_with_storage_growth_and_release_it_for_retry() {
         assert_http_query_buffer_ownership(2 * 1024 * 1024, true);
     }
-
     fn assert_http_query_buffer_ownership(budget: u64, check_writes: bool) {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
             .expect("");
@@ -2605,7 +2496,6 @@ mod tests {
         assert!(refused && !resps.is_empty());
         rt.refresh_memory_accounting();
         assert!(rt.memory_accounting().total_used_bytes() <= budget);
-
         let copies: Vec<_> = resps.iter().map(|r| r.body.clone()).collect();
         for (r, copy) in resps.iter().zip(&copies) {
             assert_eq!(r.body.as_ptr(), copy.as_ptr());
@@ -2626,7 +2516,6 @@ mod tests {
         assert_eq!(post_raw(&servers[0], req).status, 507);
         assert_eq!(post_sql(&servers[1], "SELECT 1 AS healthy").status, 200);
         drop(outgoing);
-
         let retried = post_raw(&servers[0], req);
         assert_eq!(retried.status, 200);
         assert!(body_str(&retried).contains(&payload));
@@ -2638,7 +2527,6 @@ mod tests {
             assert_eq!(rt.rows(count_q)[0].get("n"), Some(&Value::Integer(2)));
         }
     }
-
     #[test]
     fn http_query_params_select_round_trip() {
         let s = make_server();
@@ -2654,7 +2542,6 @@ mod tests {
         let text = assert_ok(post_raw(&s, q));
         assert!(text.contains("\"Alice\"") && !text.contains("\"Bob\""));
     }
-
     #[test]
     fn http_query_params_typed_json_values_round_trip() {
         let s = make_server();
@@ -2667,7 +2554,6 @@ mod tests {
             "true|1.5|deadbeef|\"a\":null|1700000000|00112233445566778899aabbccddeeff",
         );
     }
-
     #[test]
     fn http_query_params_arity_mismatch_returns_400() {
         let s = make_server();
@@ -2683,7 +2569,6 @@ mod tests {
                 && (text.contains("param") || text.contains("arity"))
         );
     }
-
     #[test]
     fn http_query_params_must_be_array() {
         let r = post_raw(
@@ -2693,7 +2578,6 @@ mod tests {
         assert_eq!(r.status, 400);
         assert_has(&body_str(&r), r#""code":"INVALID_PARAMS"|params"#);
     }
-
     #[test]
     fn http_query_malformed_json_returns_json_error_instead_of_sql_parse_error() {
         let r = post_raw(&make_server(), r#"{"query": "#);
@@ -2703,7 +2587,6 @@ mod tests {
             text.contains("invalid JSON body") && !text.to_lowercase().contains("unexpected token")
         );
     }
-
     #[test]
     fn http_query_projected_values_do_not_include_internal_metadata() {
         let s = make_server();
@@ -2734,7 +2617,6 @@ mod tests {
                 && !vals.contains_key("kind")
         );
     }
-
     #[test]
     fn http_query_no_params_keeps_legacy_path() {
         run_sqls(
@@ -2742,7 +2624,6 @@ mod tests {
             &["CREATE TABLE legacy (id INTEGER)", "SELECT * FROM legacy"],
         );
     }
-
     #[test]
     fn http_query_ask_prompt_token_guard_returns_413_with_limit_name() {
         assert_ask_guard(
@@ -2752,13 +2633,11 @@ mod tests {
             "max_prompt_tokens",
         );
     }
-
     #[test]
     fn http_query_ask_provider_timeout_guard_returns_504_with_limit_name() {
         let env = AskTestEnv::openai_raw(MockHttpStub::slow(Duration::from_millis(25), 3));
         assert_ask_guard(&env.server, "timeout_ms = 1", 504, "timeout_ms");
     }
-
     #[test]
     fn http_query_ask_completion_token_guard_returns_413_with_limit_name() {
         let env = AskTestEnv::openai_raw(MockHttpStub::slow(Duration::ZERO, 3));
@@ -2769,7 +2648,6 @@ mod tests {
             "max_completion_tokens",
         );
     }
-
     #[test]
     fn http_query_ask_daily_cost_guard_returns_413_with_limit_name() {
         assert_ask_guard(
@@ -2779,11 +2657,9 @@ mod tests {
             "daily_cost_cap_usd",
         );
     }
-
     #[test]
     fn http_ai_ask_queries_only_users_in_the_callers_tenant() {
         use crate::auth::{AuthConfig, AuthStore, Role};
-
         let stub = MockHttpStub::sequence(
             &[
                 r#"{"intent":"factual","query":"SELECT username, tenant_id FROM red.users"}"#,
@@ -2855,7 +2731,6 @@ mod tests {
         }
         assert_eq!(stub.count(), 2);
     }
-
     #[test]
     fn http_query_ask_writes_five_audit_rows_with_fields() {
         let env = AskTestEnv::seq(&[
@@ -2894,7 +2769,6 @@ mod tests {
             assert_eq!(row[k], v);
         }
     }
-
     #[test]
     fn http_query_ask_audit_include_answer_toggle_changes_shape() {
         let env = AskTestEnv::seq(&["redacted answer", "visible answer"]);
@@ -2913,7 +2787,6 @@ mod tests {
         let hash = crate::runtime::ai::audit_record_builder::answer_hash("visible answer");
         assert_eq!(row["answer_hash"], crate::json!(hash));
     }
-
     #[test]
     fn http_query_ask_cache_ttl_hits_and_writes_cache_hit_audit() {
         let env = AskTestEnv::seq(&["cached answer"]);
@@ -2933,7 +2806,6 @@ mod tests {
             .count();
         assert_eq!(hits, 1);
     }
-
     #[test]
     fn http_query_ask_cache_default_enabled_and_nocache_bypasses() {
         let env = AskTestEnv::seq(&["default cached", "nocache fresh"]);
@@ -2947,7 +2819,6 @@ mod tests {
         assert_eq!(env.count(), 2);
         assert_has(&text, r#"nocache fresh|"cache_hit":false"#);
     }
-
     #[test]
     fn http_query_ask_cache_invalidates_on_source_mutation() {
         let env = AskTestEnv::seq(&["before mutation", "after mutation"]);
@@ -2963,7 +2834,6 @@ mod tests {
         assert_eq!(env.count(), 2);
         assert_has(&third, r#"after mutation|"cache_hit":false"#);
     }
-
     #[test]
     fn http_query_ask_retries_once_when_strict_citation_is_invalid() {
         let env = AskTestEnv::seq(&["first invalid [^1]", "retry ok"]);
@@ -2971,7 +2841,6 @@ mod tests {
         assert_eq!(env.count(), 2);
         assert!(text.contains("retry ok"));
     }
-
     #[test]
     fn http_query_ask_retry_exhaustion_returns_422_validation_errors() {
         let env = AskTestEnv::seq(&["first invalid [^1]", "still invalid [^1]"]);
@@ -2983,7 +2852,6 @@ mod tests {
             r#""validation"|"ok":false|"errors"|out_of_range"#,
         );
     }
-
     #[test]
     fn http_query_ask_strict_off_surfaces_warning_without_retry() {
         let env = AskTestEnv::seq(&["lenient invalid [^1]"]);
@@ -2991,7 +2859,6 @@ mod tests {
         assert_eq!(env.count(), 1);
         assert_has(&text, r#"lenient invalid|"warnings"|out_of_range"#);
     }
-
     #[test]
     fn http_query_ask_strict_falls_back_for_non_citing_provider() {
         let stub = MockHttpStub::sequence(&["ollama invalid [^1]"], None);
@@ -3004,7 +2871,6 @@ mod tests {
             r#"ollama invalid|"mode":"lenient"|mode_fallback|out_of_range"#,
         );
     }
-
     #[test]
     fn http_query_ask_capability_setting_can_downgrade_provider() {
         let env = AskTestEnv::seq(&["override invalid [^1]"]);
@@ -3013,7 +2879,6 @@ mod tests {
         assert_eq!(env.count(), 1);
         assert_has(&text, r#"override invalid|"mode":"lenient"|mode_fallback"#);
     }
-
     #[test]
     fn http_query_ask_using_provider_list_fails_over_to_second_provider() {
         let env = FailoverEnv::new(
@@ -3038,7 +2903,6 @@ mod tests {
         assert!((rows[0]["temperature"].as_f64().expect("") - 0.7).abs() < 0.000_001);
         assert_eq!(rows[0]["seed"], JsonValue::Integer(42));
     }
-
     #[test]
     fn http_query_ask_global_provider_fallback_is_used_when_query_has_no_using() {
         let env = FailoverEnv::new(
@@ -3052,7 +2916,6 @@ mod tests {
         assert_eq!((env.groq.count(), env.openai.count()), (1, 1));
         assert_has(&text, r#"global fallback answered|"provider":"openai""#);
     }
-
     #[test]
     fn http_query_ask_all_retryable_providers_failed_returns_503_with_attempts() {
         let env = FailoverEnv::new(
@@ -3067,7 +2930,6 @@ mod tests {
             "ask_provider_failover_exhausted|groq|openai|502|503",
         );
     }
-
     #[test]
     fn http_ask_progress_precedes_result_and_budget_blocks_provider() {
         use std::io::{BufRead, BufReader};
@@ -3128,7 +2990,6 @@ mod tests {
         assert!(res["continuation"].as_str().is_some());
         assert_eq!(res["budget_usd"].as_f64(), Some(1.000001));
         assert!(res["budget_used_usd"].as_f64().unwrap() > 0.0);
-
         let before = env.count();
         let events = post(
             "/v1/ai/ask",
@@ -3145,7 +3006,6 @@ mod tests {
         let reqs = server.http_request_metrics().snapshot();
         assert_eq!((reqs.len(), reqs[0].1), (1, 2));
     }
-
     #[test]
     fn http_query_ask_how_to_returns_statements_and_runs_none() {
         let env = AskTestEnv::seq(&[
@@ -3163,7 +3023,6 @@ mod tests {
             .ask_ok("ASK 'how do I make a table?'")
             .contains("could not confirm a statement"));
     }
-
     #[test]
     fn http_query_ask_stream_returns_ordered_sse_frames() {
         let env = AskTestEnv::stream(&["streamed ", "answer"]);
@@ -3185,7 +3044,6 @@ mod tests {
         assert!(!text.contains("event: error\n"));
         assert_eq!(env.audit_rows().len(), 1);
     }
-
     #[test]
     fn http_query_ask_stream_socket_uses_sse_without_content_length() {
         let env = AskTestEnv::stream(&["streamed ", "answer"]);
@@ -3208,7 +3066,6 @@ mod tests {
         assert_eq!(body.matches("event: answer_token\n").count(), 2);
         assert_eq!(body.matches("event: validation\n").count(), 1);
     }
-
     #[test]
     fn http_query_ask_stream_socket_flushes_provider_tokens_before_completion() {
         let (resume, paused) = std::sync::mpsc::channel();
@@ -3236,7 +3093,6 @@ mod tests {
         assert_eq!(resp.matches("event: validation\n").count(), 1);
         assert_eq!(env.audit_rows().len(), 1);
     }
-
     #[test]
     fn http_query_ask_stream_midstream_cost_guard_emits_error_after_partial_token() {
         let env = AskTestEnv::stream(&["abcd", "efgh"]);
@@ -3249,7 +3105,6 @@ mod tests {
             !resp.contains(r#"data: {"text":"efgh"}"#) && !resp.contains("event: validation\n")
         );
     }
-
     #[test]
     fn http_query_ask_stream_cost_guard_returns_sse_error_frame() {
         let server = make_server();
@@ -3261,7 +3116,6 @@ mod tests {
         assert!(text.starts_with("event: error\n") && !text.contains("event: validation\n"));
         assert_has(&text, r#""code":413|max_prompt_tokens"#);
     }
-
     #[test]
     fn http_query_explain_ask_returns_plan_without_llm_call() {
         let stub = MockHttpStub::sequence(&["should not be called"], None);
@@ -3290,7 +3144,6 @@ mod tests {
         );
         assert!(!text.contains("should not be called"));
     }
-
     #[test]
     fn http_prepared_plan_cache_reuses_parameterized_statements_and_invalidates_on_ddl() {
         let s = make_server();
@@ -3315,7 +3168,6 @@ mod tests {
         run(ins, r#"[3, "books", 30]"#, (2, 3));
         run(ins, r#"[4, "books", 40]"#, (3, 3));
     }
-
     #[test]
     fn http_prepared_plan_cache_is_strictly_bounded() {
         let rt = RedDBRuntime::mem();
@@ -3326,7 +3178,6 @@ mod tests {
         }
         assert_eq!(cache.len(), 4);
     }
-
     #[test]
     fn http_query_content_negotiation_serves_direct_toon_and_toonl() {
         let s = make_server();
@@ -3354,19 +3205,16 @@ mod tests {
             body_str(&toon),
             "[2]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
-
         let toonl = post_route(&s, "/query", &[("accept", "application/toonl")], &[], sel);
         check(&toonl, "application/toonl; charset=utf-8");
         assert_eq!(
             body_str(&toonl),
             "[]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
-
         let json = s.handle_query(sel.to_vec());
         check(&json, "application/json");
         assert!(body_str(&json).starts_with('{'));
     }
-
     #[test]
     fn http_query_route_accepts_additive_headers_query_and_fails_closed_on_invalid_inputs() {
         let s = make_server();

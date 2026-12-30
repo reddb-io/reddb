@@ -715,7 +715,6 @@ fn a_view_does_not_show_a_masked_column() {
     );
     ok(&runtime, ADMIN, "DROP VIEW people_view");
     refused(&runtime, WRITER, "SELECT * FROM v_through", "needs UNMASK");
-
     ok(
         &runtime,
         ADMIN,
@@ -788,7 +787,6 @@ fn run_beside(
     change: &'static str,
 ) -> Result<String, String> {
     use crate::runtime::statement_frame::BEFORE_THE_LOCK;
-
     let administrator = runtime.clone();
     BEFORE_THE_LOCK.set(Some(Box::new(move || {
         std::thread::spawn(move || ok(&administrator, ADMIN, change))

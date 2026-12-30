@@ -127,7 +127,6 @@ fn proto_reply_view(
             affected_rows,
         };
     }
-
     let result = &value.result;
     let records =
         super::query_view::filter_query_records(&result.records, entity_types, capabilities);
@@ -156,7 +155,6 @@ fn flat_result_json_string(
         "filtered"
     };
     let mut buf = String::with_capacity(128 + records.len() * 200);
-
     buf.push_str("{\"columns\":[");
     for (i, col) in result.columns.iter().enumerate() {
         if i > 0 {
@@ -169,7 +167,6 @@ fn flat_result_json_string(
     buf.push_str(",\"selection\":{\"scope\":\"");
     buf.push_str(selection_scope);
     buf.push_str("\"},\"records\":[");
-
     for (ri, record) in records.iter().enumerate() {
         if ri > 0 {
             buf.push(',');
@@ -187,7 +184,6 @@ fn flat_result_json_string(
         }
         buf.push('}');
     }
-
     buf.push_str("]}");
     buf
 }
@@ -319,12 +315,10 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
             return ask;
         }
     }
-
     let mut envelope = crate::json_map!({
         "statement": result.statement_type.to_string(),
         "affected": result.affected_rows as f64,
     });
-
     let columns = UnifiedRecord::names_of_all(&result.result.records)
         .into_iter()
         .map(JsonValue::String)
@@ -334,7 +328,6 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         "rows".to_string(),
         JsonValue::Array(result.result.records.iter().map(tagged_record).collect()),
     );
-
     JsonValue::Object(envelope)
 }
 
@@ -383,7 +376,6 @@ pub(crate) fn tagged_record(record: &UnifiedRecord) -> JsonValue {
     let mut entries: Vec<(&str, &Value)> =
         record.iter_fields().map(|(k, v)| (k.as_ref(), v)).collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
-
     let mut map = Map::new();
     for (key, value) in entries {
         map.insert(key.to_string(), tagged_value(value));
@@ -669,8 +661,6 @@ fn validation_items(value: &JsonValue, name: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::{envelope_frame, json, proto_reply, summary_frame, tagged_summary};
     use crate::json::Value as JsonValue;
     use crate::runtime::RuntimeQueryResult;
@@ -678,14 +668,12 @@ mod tests {
     use reddb_rql::modes::QueryMode;
     use reddb_types::Value;
     use reddb_wire::redwire::MessageKind;
-
+    use std::sync::Arc;
     const UUID_BYTES: [u8; 16] = [
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
         0xff,
     ];
-
     const EXOTIC_COLUMNS: [&str; 7] = ["id", "name", "ts", "blob", "uuid", "ratio", "big"];
-
     fn result_with(columns: &[&str], values: Vec<Value>) -> UnifiedResult {
         let mut result =
             UnifiedResult::with_columns(columns.iter().map(|name| (*name).to_string()).collect());
@@ -693,7 +681,6 @@ mod tests {
         result.push(UnifiedRecord::with_schema(schema, values));
         result
     }
-
     fn runtime_result(
         statement: &'static str,
         affected_rows: u64,
@@ -711,7 +698,6 @@ mod tests {
             notice: None,
         }
     }
-
     fn exotic_fixture(statement: &'static str, affected_rows: u64) -> RuntimeQueryResult {
         runtime_result(
             statement,
@@ -730,7 +716,6 @@ mod tests {
             ),
         )
     }
-
     fn finite_fixture(statement: &'static str, affected_rows: u64) -> RuntimeQueryResult {
         runtime_result(
             statement,
@@ -738,7 +723,6 @@ mod tests {
             result_with(&["id", "name"], vec![Value::Integer(7), Value::text("Ada")]),
         )
     }
-
     fn non_finite_fixture() -> RuntimeQueryResult {
         runtime_result(
             "select",
@@ -753,7 +737,6 @@ mod tests {
             ),
         )
     }
-
     fn ask_fixture() -> RuntimeQueryResult {
         let result = result_with(
             &[
@@ -817,7 +800,6 @@ mod tests {
             notice: None,
         }
     }
-
     #[test]
     fn tagged_jsonrpc_target_golden_bytes() {
         let rendered = tagged_summary(&exotic_fixture("select", 0)).to_string_compact();
@@ -834,7 +816,6 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn tagged_jsonrpc_zero_affected_golden_bytes() {
         let mut result = exotic_fixture("delete", 0);
@@ -844,7 +825,6 @@ mod tests {
             r#"{"affected":0,"columns":[],"rows":[],"statement":"delete"}"#
         );
     }
-
     #[test]
     fn tagged_jsonrpc_ask_target_is_the_shared_envelope() {
         let rendered = tagged_summary(&ask_fixture()).to_string_compact();
@@ -852,7 +832,6 @@ mod tests {
         assert!(rendered.contains(r#""citations":[{"marker":1,"urn":"urn:reddb:row:d:1"}]"#));
         assert!(!rendered.contains(r#""rows""#));
     }
-
     #[test]
     fn canonical_envelope_non_finite_float_golden_round_trips() {
         let result = non_finite_fixture();
@@ -866,19 +845,16 @@ mod tests {
                 r#""positive_infinity":{"$float":"Infinity"}}"#
             )
         );
-
         let rendered = envelope.to_string_compact();
         let parsed: JsonValue = crate::json::from_slice(rendered.as_bytes()).expect("");
         assert_eq!(parsed.to_string_compact(), rendered);
         let parsed_records = parsed["result"]["records"].as_array().expect("");
         assert_eq!(&parsed_records[0]["values"], values);
-
         let frame = envelope_frame(29, Ok(&result));
         assert_eq!(frame.payload, rendered.as_bytes());
         let parsed_frame: JsonValue = crate::json::from_slice(&frame.payload).expect("");
         assert_eq!(parsed_frame, parsed);
     }
-
     #[test]
     fn grpc_non_finite_float_golden_uses_null() {
         let reply = proto_reply(non_finite_fixture(), &None, &None);
@@ -892,7 +868,6 @@ mod tests {
         );
         let _: JsonValue = crate::json::from_slice(reply.result_json.as_bytes()).expect("");
     }
-
     #[test]
     fn grpc_result_json_target_golden_bytes() {
         let reply = proto_reply(exotic_fixture("select", 0), &None, &None);
@@ -910,7 +885,6 @@ mod tests {
         assert_eq!(reply.affected_rows, 0);
         assert_eq!(reply.record_count, 1);
     }
-
     #[test]
     fn grpc_distinguishes_large_whole_floats_from_integer_tokens() {
         let result = result_with(
@@ -928,7 +902,6 @@ mod tests {
             r#""samples":[-1e18,0.5],"edge":[-9.007199254740992e15]"#
         )));
     }
-
     #[test]
     fn grpc_result_json_preserves_bigint_and_extended_scalar_types() {
         let result = result_with(
@@ -976,7 +949,6 @@ mod tests {
         );
         assert_eq!(row["secret"], JsonValue::String("***".into()));
     }
-
     #[test]
     fn grpc_result_json_filtered_selection_keeps_scope_only_shape() {
         let reply = proto_reply(
@@ -988,7 +960,6 @@ mod tests {
             .result_json
             .contains(r#""selection":{"scope":"filtered"},"#));
     }
-
     #[test]
     fn grpc_ask_target_renders_the_shared_envelope() {
         let reply = proto_reply(ask_fixture(), &None, &None);
@@ -998,7 +969,6 @@ mod tests {
             .contains(r#""answer":"Deploy failed [^1].""#));
         assert!(!reply.result_json.contains(r#""records""#));
     }
-
     #[test]
     fn ask_grounding_envelope_is_identical_over_http_grpc_and_stdio() {
         let expected = concat!(
@@ -1013,7 +983,6 @@ mod tests {
             r#""validation":{"errors":[{"detail":"missing source","kind":"out_of_range"}],"#,
             r#""ok":false,"warnings":[{"detail":"provider fallback","kind":"mode_fallback"}]}}"#,
         );
-
         let http = json(&ask_fixture(), &None, &None);
         let http_record = http
             .get("result")
@@ -1024,19 +993,16 @@ mod tests {
             .to_string_compact();
         let grpc = proto_reply(ask_fixture(), &None, &None).result_json;
         let stdio = tagged_summary(&ask_fixture()).to_string_compact();
-
         assert_eq!(http_record, expected);
         assert_eq!(grpc, expected);
         assert_eq!(stdio, expected);
     }
-
     fn ask_result(columns: &[&str], values: Vec<Value>) -> RuntimeQueryResult {
         RuntimeQueryResult {
             result: result_with(columns, values),
             ..ask_fixture()
         }
     }
-
     fn http_ask_record(result: &RuntimeQueryResult) -> JsonValue {
         let http = json(result, &None, &None);
         let mut streamed = String::new();
@@ -1055,7 +1021,6 @@ mod tests {
             .expect("")
             .clone()
     }
-
     #[test]
     fn ask_budget_is_present_only_on_metered_answers() {
         let mut result = ask_fixture();
@@ -1067,7 +1032,6 @@ mod tests {
         assert_eq!(answer["budget_usd"].as_f64(), Some(0.01));
         assert_eq!(answer["budget_used_usd"].as_f64(), Some(0.002));
     }
-
     #[test]
     fn ask_how_to_suggestion_reaches_every_json_transport() {
         let how_to = ask_result(
@@ -1093,7 +1057,6 @@ mod tests {
         assert_eq!(tagged_summary(&how_to).to_string_compact(), http);
         assert_eq!(proto_reply(how_to, &None, &None).result_json, http);
     }
-
     #[test]
     fn ask_plan_without_an_answer_renders_as_a_record() {
         let plan = || {
@@ -1111,17 +1074,14 @@ mod tests {
         let grpc = proto_reply(plan(), &None, &None).result_json;
         assert!(grpc.contains(r#""candidate_query":"SELECT 1""#));
     }
-
     #[test]
     fn ask_grounding_envelope_has_one_presentation_assembly_site() {
         let presentation = include_str!("query_result.rs");
         let postgres = include_str!("../wire/postgres/server.rs");
         let assembly = concat!("AskResult ", "{");
-
         assert_eq!(presentation.matches(assembly).count(), 1);
         assert!(!postgres.contains(assembly));
     }
-
     #[test]
     fn grpc_answers_a_read_by_row_id_like_a_scan() {
         let runtime =
@@ -1153,7 +1113,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn grpc_pre_serialized_scan_fast_path_is_passed_through() {
         let mut result = exotic_fixture("select", 0);
@@ -1163,7 +1122,6 @@ mod tests {
         assert_eq!(reply.result_json, r#"{"records":["fast path"]}"#);
         assert_eq!(reply.record_count, 41);
     }
-
     #[test]
     fn redwire_summary_target_golden_bytes() {
         let result = exotic_fixture("insert", 3);
@@ -1174,29 +1132,24 @@ mod tests {
             String::from_utf8(frame.payload).unwrap(),
             r#"{"affected":3,"ok":true,"statement":"insert"}"#
         );
-
         let zero = exotic_fixture("delete", 0);
         assert_eq!(
             String::from_utf8(summary_frame(12, Ok(&zero)).payload).unwrap(),
             r#"{"affected":0,"ok":true,"statement":"delete"}"#
         );
     }
-
     #[test]
     fn redwire_frames_carry_two_distinct_target_encodings() {
         let result = finite_fixture("select", 0);
         let summary = summary_frame(1, Ok(&result));
         let envelope = envelope_frame(2, Ok(&result));
         assert_ne!(summary.payload, envelope.payload);
-
         let summary_json: JsonValue = crate::json::from_slice(&summary.payload).unwrap();
         assert!(summary_json.get("result").is_none());
         assert!(summary_json.get("affected").is_some());
-
         let envelope_json: JsonValue = crate::json::from_slice(&envelope.payload).unwrap();
         assert!(envelope_json.get("result").is_some());
     }
-
     #[test]
     fn error_outcomes_render_an_error_frame_on_both_query_frames() {
         for frame in [
@@ -1208,7 +1161,6 @@ mod tests {
             assert_eq!(frame.payload, b"boom");
         }
     }
-
     #[test]
     fn every_query_mode_has_one_golden_name_for_every_encoding() {
         let modes = [
@@ -1220,46 +1172,37 @@ mod tests {
             (QueryMode::Natural, "natural"),
             (QueryMode::Unknown, "unknown"),
         ];
-
         for (mode, expected) in modes {
             let mut result = finite_fixture("select", 0);
             result.mode = mode;
             assert_eq!(json(&result, &None, &None)["mode"].as_str(), Some(expected));
-
             let frame = envelope_frame(17, Ok(&result));
             let payload: JsonValue = crate::json::from_slice(&frame.payload).unwrap();
             assert_eq!(payload["mode"].as_str(), Some(expected));
-
             assert_eq!(proto_reply(result, &None, &None).mode, expected);
         }
     }
-
     #[test]
     fn every_statement_type_has_a_golden_in_every_encoding() {
         let statements = [
             "select", "insert", "update", "delete", "create", "drop", "alter",
         ];
-
         for (index, statement) in statements.into_iter().enumerate() {
             let affected = index as u64;
             let result = exotic_fixture(statement, affected);
-
             assert_eq!(
                 String::from_utf8(summary_frame(3, Ok(&result)).payload).unwrap(),
                 format!(r#"{{"affected":{affected},"ok":true,"statement":"{statement}"}}"#)
             );
-
             let tagged = tagged_summary(&result).to_string_compact();
             assert!(
                 tagged.starts_with(&format!(r#"{{"affected":{affected},"#))
                     && tagged.ends_with(&format!(r#""statement":"{statement}"}}"#))
             );
-
             assert_eq!(
                 json(&finite_fixture(statement, affected), &None, &None)["statement"].as_str(),
                 Some(statement)
             );
-
             let proto = proto_reply(result, &None, &None);
             assert_eq!(proto.statement, statement);
             assert_eq!(proto.affected_rows, affected);

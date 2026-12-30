@@ -93,7 +93,6 @@ impl RedDBRuntime {
             )?;
             return Err(RedDBError::Query(reason));
         }
-
         let mut events = self.filtered_control_events(&filter);
         events.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
         let mut counts_by_type = BTreeMap::new();
@@ -107,7 +106,6 @@ impl RedDBRuntime {
         let integrity_hash = export_integrity_hash(&filter, &events);
         let event_count = events.len();
         let export_completed_at_ms = crate::utils::now_unix_millis();
-
         self.emit_control_event(
             EventKind::EvidenceExport,
             Outcome::Allowed,
@@ -116,7 +114,6 @@ impl RedDBRuntime {
             None,
             allowed_export_fields(&filter, event_count, high_water_ts, &integrity_hash),
         )?;
-
         Ok(EvidenceExportReport {
             filters: filter,
             export_started_at_ms,
@@ -129,7 +126,6 @@ impl RedDBRuntime {
             events,
         })
     }
-
     fn check_evidence_export_policy(&self) -> RedDBResult<()> {
         let tenant = current_tenant();
         let Some((username, role)) = current_auth_identity() else {
@@ -162,7 +158,6 @@ impl RedDBRuntime {
             )))
         }
     }
-
     fn filtered_control_events(&self, filter: &EvidenceExportFilter) -> Vec<EvidenceExportEvent> {
         let Some(manager) = self.db().store().get_collection(CONTROL_EVENTS_COLLECTION) else {
             return Vec::new();

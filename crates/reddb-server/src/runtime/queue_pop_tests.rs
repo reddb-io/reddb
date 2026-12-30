@@ -90,7 +90,6 @@ impl Server {
             in_work: Vec::new(),
         }
     }
-
     fn step(&mut self, sql: &str, delivery: usize) -> Vec<String> {
         POP_READS_THE_QUEUE.set(self.reads_the_queue);
         let seen = if sql.starts_with("QUEUE READ") {

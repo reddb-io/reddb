@@ -55,7 +55,6 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn resident_serverless_indexes_reject_physical_projection_verification() {
         let directory = tempfile::tempdir().expect("");
@@ -68,7 +67,6 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE TABLE records (id INTEGER)");
         runtime.exec("CREATE INDEX records_id ON records (id) USING HASH");
-
         let error = runtime
             .verify_persisted_indexes("records")
             .expect_err("resident index has no physical projection to verify");

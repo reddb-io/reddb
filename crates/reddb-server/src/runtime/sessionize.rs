@@ -21,7 +21,6 @@ pub(crate) fn apply(
                  has no SESSION_KEY descriptor default",
             )
         })?;
-
     let gap_ms = clause
         .gap_ms
         .or_else(|| contract.and_then(|c| c.session_gap_ms))
@@ -31,7 +30,6 @@ pub(crate) fn apply(
                  collection has no SESSION_GAP descriptor default",
             )
         })?;
-
     let order_col = clause
         .order_col
         .clone()
@@ -63,7 +61,6 @@ pub(crate) fn apply(
     let mut last_ts: Option<i64> = None;
     let mut session_start_ts: i64 = 0;
     let mut session_actor: String = String::new();
-
     for record in records.iter_mut() {
         let actor_key = record
             .get(&actor_col)
@@ -73,7 +70,6 @@ pub(crate) fn apply(
             .as_ref()
             .and_then(|c| record.get(c))
             .and_then(value_as_ms);
-
         let new_session = match (&last_actor, ts, last_ts) {
             (Some(prev), Some(now), Some(prev_ts)) if prev == &actor_key => {
                 now.saturating_sub(prev_ts).unsigned_abs() > gap_ms
@@ -81,19 +77,15 @@ pub(crate) fn apply(
             (Some(prev), _, _) if prev == &actor_key => false,
             _ => true,
         };
-
         if new_session {
             session_actor = actor_key.clone();
             session_start_ts = ts.unwrap_or(0);
         }
-
         let session_id = encode_session_id(&session_actor, session_start_ts);
         record.set(SESSION_ID_COLUMN, Value::text(session_id));
-
         last_actor = Some(actor_key);
         last_ts = ts;
     }
-
     Ok(())
 }
 
@@ -156,14 +148,12 @@ mod tests {
     use crate::catalog::{CollectionModel, SchemaMode};
     use crate::physical::{CollectionContract, ContractOrigin};
     use std::sync::Arc;
-
     fn record_with(actor: &str, ts: i64) -> UnifiedRecord {
         let mut r = UnifiedRecord::new();
         r.set("user_id", Value::text(actor));
         r.set("ts", Value::BigInt(ts));
         r
     }
-
     fn explicit_clause(gap_ms: u64) -> SessionizeClause {
         SessionizeClause {
             actor_col: Some("user_id".into()),
@@ -171,7 +161,6 @@ mod tests {
             order_col: Some("ts".into()),
         }
     }
-
     fn descriptor_contract() -> CollectionContract {
         CollectionContract {
             name: "events".into(),
@@ -182,39 +171,33 @@ mod tests {
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
             session_key: Some("user_id".into()),
             session_gap_ms: Some(30_000),
-
             ..Default::default()
         }
     }
-
     fn session_id(r: &UnifiedRecord) -> String {
         match r.get(SESSION_ID_COLUMN) {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn single_actor_back_to_back_share_session() {
         let mut rows = vec![record_with("u1", 0), record_with("u1", 10_000)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert_eq!(session_id(&rows[0]), session_id(&rows[1]));
     }
-
     #[test]
     fn single_actor_past_gap_starts_new_session() {
         let mut rows = vec![record_with("u1", 0), record_with("u1", 31_000)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert_ne!(session_id(&rows[0]), session_id(&rows[1]));
     }
-
     #[test]
     fn at_exact_gap_boundary_keeps_session() {
         let mut rows = vec![record_with("u1", 0), record_with("u1", 30_000)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert_eq!(session_id(&rows[0]), session_id(&rows[1]));
     }
-
     #[test]
     fn multiple_actors_get_independent_sessions() {
         let mut rows = vec![
@@ -238,21 +221,18 @@ mod tests {
         assert_eq!(u2_ids[0], u2_ids[1]);
         assert_ne!(u1_ids[0], u2_ids[0]);
     }
-
     #[test]
     fn single_event_session_assigns_id() {
         let mut rows = vec![record_with("u1", 100)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert!(!session_id(&rows[0]).is_empty());
     }
-
     #[test]
     fn out_of_order_arrival_is_sorted() {
         let mut rows = vec![record_with("u1", 50_000), record_with("u1", 0)];
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert_ne!(session_id(&rows[0]), session_id(&rows[1]));
     }
-
     #[test]
     fn descriptor_defaults_fill_in_missing_clause() {
         let mut rows = vec![record_with("u1", 0), record_with("u1", 10_000)];
@@ -261,7 +241,6 @@ mod tests {
         apply(&mut rows, Some(&contract), &clause).unwrap();
         assert_eq!(session_id(&rows[0]), session_id(&rows[1]));
     }
-
     #[test]
     fn missing_session_key_and_descriptor_errors() {
         let mut rows = vec![record_with("u1", 0)];
@@ -270,7 +249,6 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("MissingSessionKey"));
     }
-
     #[test]
     fn missing_actor_column_on_rows_errors() {
         let mut bad = UnifiedRecord::new();
@@ -279,14 +257,12 @@ mod tests {
         let err = apply(&mut rows, None, &explicit_clause(30_000)).unwrap_err();
         assert!(err.to_string().contains("MissingSessionKey"));
     }
-
     #[test]
     fn empty_input_is_a_noop() {
         let mut rows: Vec<UnifiedRecord> = Vec::new();
         apply(&mut rows, None, &explicit_clause(30_000)).unwrap();
         assert!(rows.is_empty());
     }
-
     #[test]
     fn session_id_is_stable_across_runs() {
         let mut a = vec![record_with("u1", 0), record_with("u1", 5_000)];

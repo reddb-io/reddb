@@ -94,12 +94,10 @@ fn create_user_rql_creates_tenant_scoped_user() {
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("admin", "p", Role::Admin).unwrap();
     rt.set_auth_store(Arc::clone(&store));
-
     let result = as_user("admin", Role::Admin, || {
         rt.execute_query("CREATE USER acme.alice WITH PASSWORD 'secret' ROLE write")
     })
     .expect("");
-
     assert_eq!(result.statement, "create_user");
     let alice = store.get_user(Some("acme"), "alice").expect("");
     assert_eq!(alice.tenant_id.as_deref(), Some("acme"));
@@ -112,10 +110,8 @@ fn auth_store_grant_revoke_roundtrip() {
     let store = AuthStore::new(AuthConfig::default());
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Read).unwrap();
-
     let admin_id = UserId::platform("admin");
     let alice_id = UserId::platform("alice");
-
     store
         .grant(
             &admin_id,
@@ -127,7 +123,6 @@ fn auth_store_grant_revoke_roundtrip() {
             None,
         )
         .expect("");
-
     let effective = store.effective_grants(&alice_id);
     assert_eq!(effective.len(), 1);
     assert_eq!(
@@ -138,7 +133,6 @@ fn auth_store_grant_revoke_roundtrip() {
         }
     );
     assert!(effective[0].actions.contains(&Action::Select));
-
     let removed = store
         .revoke(
             &reddb::auth::UserId::from_parts(None, "platform-admin"),

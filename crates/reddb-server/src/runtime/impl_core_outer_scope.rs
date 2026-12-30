@@ -141,7 +141,6 @@ impl SelectReads {
         }
         reads
     }
-
     fn add<'a>(&mut self, exprs: impl IntoIterator<Item = &'a Expr>, after_grouping: bool) {
         for expr in exprs {
             visit_expr(expr, &mut |part| match part {

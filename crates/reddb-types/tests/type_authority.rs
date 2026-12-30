@@ -310,7 +310,6 @@ fn rust_tokens(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
-
     while index < bytes.len() {
         if bytes[index].is_ascii_whitespace() {
             index += 1;
@@ -696,13 +695,11 @@ fn server_imports_name_types_keystone_directly() {
     let mod_rs = read(&schema.join("mod.rs"));
     assert!(!mod_rs.contains("pub use reddb_types::"));
 }
-
 #[test]
 fn renamed_seeded_concept_fixture_fails_the_fence() {
     let root = repo_root();
     let fixture_path = root.join("crates/reddb-types/tests/fixtures/renamed_queue_side.rs");
     let violations = concept_violations_in_source(&root, &fixture_path, &read(&fixture_path));
-
     assert!(violations.iter().any(|violation| {
         violation.contains("RenamedQueueEnd") && violation.contains("QueueSide")
     }));

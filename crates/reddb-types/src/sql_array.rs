@@ -96,7 +96,6 @@ fn coerce_elements(elements: &[Value], target: DataType) -> Result<Value, &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn constructor_coerces_elements_and_preserves_nulls() {
         let elements = [
@@ -121,7 +120,6 @@ mod tests {
             Err("array elements have incompatible types")
         );
     }
-
     #[test]
     fn cardinality_distinguishes_null_and_empty_arrays() {
         assert_eq!(

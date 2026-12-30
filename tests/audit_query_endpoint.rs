@@ -48,7 +48,6 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
 
 fn seed_events(rt: &RedDBRuntime) {
     std::env::remove_var("RED_ADMIN_TOKEN");
-
     let logger = rt.audit_log();
     logger.record_event(
         AuditEvent::builder("auth/login.ok")
@@ -91,7 +90,6 @@ fn query_by_principal_returns_only_alice_events() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?principal=alice");
     assert_eq!(status, 200);
     assert!(body.contains("\"count\":3"));
@@ -105,7 +103,6 @@ fn query_by_action_prefix_filters_correctly() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?action=auth/");
     assert_eq!(status, 200);
     assert!(body.contains("\"count\":3"));
@@ -120,7 +117,6 @@ fn query_by_outcome_denied_returns_eve_only() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?outcome=denied");
     assert_eq!(status, 200);
     assert!(body.contains("\"count\":1"));
@@ -133,7 +129,6 @@ fn query_jsonl_format_returns_ndjson() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?action=auth/&format=jsonl");
     assert_eq!(status, 200);
     let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
@@ -150,7 +145,6 @@ fn invalid_outcome_returns_400() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, _body) = http_get(&addr, "/admin/audit?outcome=banana");
     assert_eq!(status, 400);
 }

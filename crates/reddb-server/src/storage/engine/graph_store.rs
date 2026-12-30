@@ -29,14 +29,12 @@ impl TableRef {
     pub fn new(table_id: u16, row_id: u64) -> Self {
         Self { table_id, row_id }
     }
-
     pub fn encode(&self) -> [u8; TABLE_REF_SIZE] {
         reddb_file::encode_graph_table_ref(reddb_file::GraphTableRef {
             table_id: self.table_id,
             row_id: self.row_id,
         })
     }
-
     pub fn decode(data: &[u8]) -> Option<Self> {
         let decoded = reddb_file::decode_graph_table_ref(data)?;
         Some(Self {
@@ -69,11 +67,9 @@ impl StoredNode {
     pub fn encode(&self) -> Vec<u8> {
         reddb_file::encode_graph_node_record_v2(&self.as_file_record())
     }
-
     pub fn decode(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         Self::decode_with_registry(data, page_id, slot, None)
     }
-
     fn decode_with_registry(
         data: &[u8],
         page_id: u32,
@@ -89,7 +85,6 @@ impl StoredNode {
             record, page_id, slot, node_type, label_id,
         ))
     }
-
     pub fn decode_v1(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_node_record_v1(data)?;
         if record.legacy_type > 8 {
@@ -101,7 +96,6 @@ impl StoredNode {
             record, page_id, slot, node_type, label_id,
         ))
     }
-
     fn as_file_record(&self) -> reddb_file::GraphNodeRecord {
         reddb_file::GraphNodeRecord {
             id: self.id.clone(),
@@ -122,7 +116,6 @@ impl StoredNode {
             }),
         }
     }
-
     fn from_file_record(
         record: reddb_file::GraphNodeRecord,
         page_id: u32,
@@ -146,7 +139,6 @@ impl StoredNode {
             vector_ref: record.vector_ref.map(|v| (v.collection, v.vector_id)),
         }
     }
-
     fn from_legacy_file_record(
         record: reddb_file::LegacyGraphNodeRecord,
         page_id: u32,
@@ -170,27 +162,21 @@ impl StoredNode {
             vector_ref: record.vector_ref.map(|v| (v.collection, v.vector_id)),
         }
     }
-
     pub fn encoded_size(&self) -> usize {
         reddb_file::graph_node_record_v2_encoded_size(&self.as_file_record())
     }
-
     pub fn link_to_row(&mut self, table_id: u16, row_id: u64) {
         self.table_ref = Some(TableRef::new(table_id, row_id));
     }
-
     pub fn unlink_from_row(&mut self) {
         self.table_ref = None;
     }
-
     pub fn link_to_vector(&mut self, collection: String, vector_id: u64) {
         self.vector_ref = Some((collection, vector_id));
     }
-
     pub fn unlink_from_vector(&mut self) {
         self.vector_ref = None;
     }
-
     pub fn is_linked(&self) -> bool {
         self.table_ref.is_some()
     }
@@ -211,7 +197,6 @@ impl StoredEdge {
     pub fn encode(&self) -> Vec<u8> {
         reddb_file::encode_graph_edge_record_v2(&self.as_file_record())
     }
-
     pub fn decode(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_edge_record_v2(data)?;
         let label_id = LabelId::new(record.label_id);
@@ -220,7 +205,6 @@ impl StoredEdge {
             record, page_id, slot, edge_type, label_id,
         ))
     }
-
     pub fn decode_v1(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_edge_record_v1(data)?;
         if record.legacy_type > 9 {
@@ -232,11 +216,9 @@ impl StoredEdge {
             record, page_id, slot, edge_type, label_id,
         ))
     }
-
     pub fn encoded_size(&self) -> usize {
         reddb_file::graph_edge_record_v2_encoded_size(&self.as_file_record())
     }
-
     fn as_file_record(&self) -> reddb_file::GraphEdgeRecord {
         reddb_file::GraphEdgeRecord {
             source_id: self.source_id.clone(),
@@ -245,7 +227,6 @@ impl StoredEdge {
             weight: self.weight,
         }
     }
-
     fn from_file_record(
         record: reddb_file::GraphEdgeRecord,
         page_id: u32,
@@ -263,7 +244,6 @@ impl StoredEdge {
             slot,
         }
     }
-
     fn from_legacy_file_record(
         record: reddb_file::LegacyGraphEdgeRecord,
         page_id: u32,
@@ -345,7 +325,6 @@ impl<V: Clone> ShardedIndex<V> {
             shard_count,
         }
     }
-
     #[inline]
     fn shard_for(&self, key: &str) -> usize {
         let hash: u64 = key
@@ -353,24 +332,20 @@ impl<V: Clone> ShardedIndex<V> {
             .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
         (hash as usize) % self.shard_count
     }
-
     pub fn get(&self, key: &str) -> Option<V> {
         let shard = self.shard_for(key);
         self.shards[shard].read().ok()?.get(key).cloned()
     }
-
     pub fn insert(&self, key: String, value: V) {
         let shard = self.shard_for(&key);
         if let Ok(mut guard) = self.shards[shard].write() {
             guard.insert(key, value);
         }
     }
-
     pub fn remove(&self, key: &str) -> Option<V> {
         let shard = self.shard_for(key);
         self.shards[shard].write().ok()?.remove(key)
     }
-
     pub fn contains(&self, key: &str) -> bool {
         let shard = self.shard_for(key);
         self.shards[shard]
@@ -379,7 +354,6 @@ impl<V: Clone> ShardedIndex<V> {
             .map(|g| g.contains_key(key))
             .unwrap_or(false)
     }
-
     pub fn len(&self) -> usize {
         self.shards
             .iter()
@@ -387,7 +361,6 @@ impl<V: Clone> ShardedIndex<V> {
             .map(|g| g.len())
             .sum()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -405,7 +378,6 @@ impl EdgeIndex {
             backward: ShardedIndex::new(shard_count),
         }
     }
-
     pub fn add_edge(&self, source: &str, target: &str, edge_label: &str, weight: f32) {
         let shard = self.forward.shard_for(source);
         if let Ok(mut guard) = self.forward.shards[shard].write() {
@@ -414,7 +386,6 @@ impl EdgeIndex {
                 .or_insert_with(Vec::new)
                 .push((edge_label.to_string(), target.to_string(), weight));
         }
-
         let shard = self.backward.shard_for(target);
         if let Ok(mut guard) = self.backward.shards[shard].write() {
             guard
@@ -423,7 +394,6 @@ impl EdgeIndex {
                 .push((edge_label.to_string(), source.to_string(), weight));
         }
     }
-
     pub fn remove_edge(&self, source: &str, target: &str, edge_label: &str) {
         let shard = self.forward.shard_for(source);
         if let Ok(mut guard) = self.forward.shards[shard].write() {
@@ -431,7 +401,6 @@ impl EdgeIndex {
                 edges.retain(|(et, t, _)| !(et == edge_label && t == target));
             }
         }
-
         let shard = self.backward.shard_for(target);
         if let Ok(mut guard) = self.backward.shards[shard].write() {
             if let Some(edges) = guard.get_mut(target) {
@@ -439,15 +408,12 @@ impl EdgeIndex {
             }
         }
     }
-
     pub fn outgoing(&self, source: &str) -> Vec<(String, String, f32)> {
         self.forward.get(source).unwrap_or_default()
     }
-
     pub fn incoming(&self, target: &str) -> Vec<(String, String, f32)> {
         self.backward.get(target).unwrap_or_default()
     }
-
     pub fn outgoing_of_type(&self, source: &str, edge_label: &str) -> Vec<(String, f32)> {
         self.forward
             .get(source)
@@ -496,24 +462,19 @@ pub struct NodeIterator<'a> {
 
 impl<'a> Iterator for NodeIterator<'a> {
     type Item = StoredNode;
-
     fn next(&mut self) -> Option<Self::Item> {
         let pages = self.store.node_pages.read().ok()?;
-
         loop {
             if self.page_idx >= pages.len() {
                 return None;
             }
-
             let page = &pages[self.page_idx];
             let cell_count = page.cell_count() as usize;
-
             if self.cell_idx >= cell_count {
                 self.page_idx += 1;
                 self.cell_idx = 0;
                 continue;
             }
-
             if let Ok((_, value)) = page.read_cell(self.cell_idx) {
                 self.cell_idx += 1;
                 if let Some(node) = StoredNode::decode_with_registry(
@@ -562,7 +523,6 @@ impl std::error::Error for GraphStoreError {}
 mod tests {
     use super::*;
     use std::sync::Arc;
-
     #[test]
     fn test_graph_store_basic() {
         let store = GraphStore::new();
@@ -575,7 +535,6 @@ mod tests {
         store
             .add_node_with_label("service:192.168.1.1:80:http", "HTTP", "service")
             .unwrap();
-
         assert_eq!(store.node_count(), 3);
         store
             .add_edge_with_label(
@@ -588,15 +547,12 @@ mod tests {
         store
             .add_edge_with_label("host:192.168.1.1", "host:192.168.1.2", "connects_to", 1.0)
             .unwrap();
-
         assert_eq!(store.edge_count(), 2);
         let node = store.get_node("host:192.168.1.1").unwrap();
         assert_eq!(node.label, "Web Server");
-
         let out_edges = store.outgoing_edges("host:192.168.1.1");
         assert_eq!(out_edges.len(), 2);
     }
-
     #[test]
     fn test_graph_store_serialization() {
         let store = GraphStore::new();
@@ -611,18 +567,14 @@ mod tests {
             .unwrap();
         let bytes = store.serialize();
         let restored = GraphStore::deserialize(&bytes).unwrap();
-
         assert_eq!(restored.node_count(), 2);
         assert_eq!(restored.edge_count(), 1);
-
         let node = restored.get_node("host:10.0.0.1").unwrap();
         assert_eq!(node.label, "Server A");
     }
-
     #[test]
     fn test_concurrent_reads() {
         use std::thread;
-
         let store = Arc::new(GraphStore::new());
         for i in 0..100 {
             store
@@ -638,14 +590,11 @@ mod tests {
                 }
             }));
         }
-
         for handle in handles {
             handle.join().unwrap();
         }
-
         assert_eq!(store.node_count(), 100);
     }
-
     #[test]
     fn test_nodes_of_type_uses_secondary_index() {
         let store = GraphStore::new();
@@ -661,18 +610,14 @@ mod tests {
         store
             .add_node_with_label("vuln:1", "CVE-2024-1", "vulnerability")
             .unwrap();
-
         let hosts = store.nodes_with_category("host");
         assert_eq!(hosts.len(), 2);
         assert!(hosts.iter().all(|n| n.node_type == "host"));
-
         let services = store.nodes_with_category("service");
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].id, "svc:1");
-
         assert_eq!(store.nodes_with_category("user").len(), 0);
     }
-
     #[test]
     fn test_nodes_by_label_with_bloom_prune() {
         let store = GraphStore::new();
@@ -685,30 +630,24 @@ mod tests {
         store
             .add_node_with_label("host:3", "Core Switch", "host")
             .unwrap();
-
         let routers = store.nodes_by_label("Edge Router");
         assert_eq!(routers.len(), 2);
-
         let unknown = store.nodes_by_label("Quantum Router 9000");
         assert!(unknown.is_empty());
         assert!(store.may_contain_label("Edge Router"));
         assert!(store.may_contain_label("Core Switch"));
     }
-
     #[test]
     fn test_publish_indexes_to_registry() {
         use crate::storage::index::{IndexKind, IndexRegistry, IndexScope};
-
         let store = GraphStore::new();
         store.add_node_with_label("h:1", "Alpha", "host").unwrap();
         store.add_node_with_label("h:2", "Beta", "host").unwrap();
         store
             .add_node_with_label("svc:1", "HTTP", "service")
             .unwrap();
-
         let registry = IndexRegistry::new();
         store.publish_indexes(&registry, "infra");
-
         let shared = registry.get(&IndexScope::graph("infra")).unwrap();
         let stats = shared.stats();
         assert_eq!(stats.entries, 6);
@@ -718,7 +657,6 @@ mod tests {
         let updated = registry.get(&IndexScope::graph("infra")).unwrap().stats();
         assert_eq!(updated.entries, 8);
     }
-
     #[test]
     fn test_secondary_index_rebuilt_after_deserialize() {
         let store = GraphStore::new();
@@ -730,26 +668,21 @@ mod tests {
             .unwrap();
         let bytes = store.serialize();
         let restored = GraphStore::deserialize(&bytes).unwrap();
-
         assert_eq!(restored.nodes_with_category("host").len(), 1);
         assert_eq!(restored.nodes_by_label("HTTP").len(), 1);
         assert!(restored.may_contain_label("Alpha"));
     }
-
     #[test]
     fn test_node_iteration() {
         let store = GraphStore::new();
-
         for i in 0..50 {
             store
                 .add_node_with_label(&format!("node:{}", i), &format!("Node {}", i), "host")
                 .unwrap();
         }
-
         let nodes: Vec<_> = store.iter_nodes().collect();
         assert_eq!(nodes.len(), 50);
     }
-
     #[test]
     fn legacy_node_type_interns_into_registry() {
         let store = GraphStore::new();
@@ -762,12 +695,10 @@ mod tests {
         assert_eq!(fetched.label_id, id);
         assert_eq!(fetched.node_type, "host");
     }
-
     #[test]
     fn b177_match_filters_custom_node_types_live_and_after_cold_reopen() {
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("custom.rdb");
         let open = || {
@@ -806,7 +737,6 @@ mod tests {
         drop(rt);
         check(&open());
     }
-
     #[test]
     fn b177_custom_categories_follow_each_graph_registry_on_all_reads() {
         for (store, category, expected_id) in [
@@ -835,7 +765,6 @@ mod tests {
             check(&GraphStore::deserialize(&store.serialize()).expect(""));
         }
     }
-
     #[test]
     fn b177_unresolved_and_edge_ids_keep_placeholders_on_reopen() {
         let store = GraphStore::new();
@@ -863,7 +792,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b177_reserved_node_categories_keep_legacy_names() {
         let store = GraphStore::new();
@@ -894,13 +822,11 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn v2_round_trip_preserves_user_labels() {
         let store = GraphStore::new();
         let user_id = store.intern_node_label("order").unwrap();
         assert!(user_id.as_u32() >= label_registry::FIRST_USER_LABEL_ID);
-
         store.add_node_with_label("h1", "web-1", "host").unwrap();
         store.add_node_with_label("h2", "web-2", "service").unwrap();
         store
@@ -909,7 +835,6 @@ mod tests {
         let bytes = store.serialize();
         let frame = reddb_file::decode_graph_store_frame(&bytes, PAGE_SIZE).unwrap();
         assert_eq!(frame.version, reddb_file::GRAPH_STORE_VERSION_V2);
-
         let restored = GraphStore::deserialize(&bytes).unwrap();
         assert_eq!(
             restored
@@ -930,7 +855,6 @@ mod tests {
         assert_eq!(outgoing.len(), 1);
         assert_eq!(outgoing[0].0, "connects_to");
     }
-
     #[test]
     fn v1_blob_deserializes_via_legacy_path() {
         let mut node_page = Page::new(PageType::GraphNode, 0);
@@ -944,7 +868,6 @@ mod tests {
         v1_node.extend_from_slice(b"n1");
         v1_node.extend_from_slice(b"L");
         node_page.insert_cell(b"n1", &v1_node).unwrap();
-
         let mut edge_page = Page::new(PageType::GraphEdge, 0);
         let mut v1_edge = Vec::new();
         v1_edge.extend_from_slice(&2u16.to_le_bytes());
@@ -954,7 +877,6 @@ mod tests {
         v1_edge.extend_from_slice(b"n1");
         v1_edge.extend_from_slice(b"n1");
         edge_page.insert_cell(b"n1|0|n1", &v1_edge).unwrap();
-
         let bytes = reddb_file::encode_graph_store_frame(&reddb_file::GraphStoreFrame {
             version: reddb_file::GRAPH_STORE_VERSION_V1,
             node_count: 1,
@@ -964,7 +886,6 @@ mod tests {
             edge_pages: vec![edge_page.as_bytes().to_vec()],
         })
         .unwrap();
-
         let store = GraphStore::deserialize(&bytes).expect("");
         let node = store.get_node("n1").unwrap();
         assert_eq!(node.node_type, "host");
@@ -973,7 +894,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "has_service");
     }
-
     #[test]
     fn deserialize_rejects_unknown_version() {
         let mut bytes = [0u8; reddb_file::GRAPH_STORE_HEADER_LEN];

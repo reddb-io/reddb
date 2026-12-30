@@ -116,13 +116,11 @@ impl RedDBServer {
         }
         response
     }
-
     fn run_kv_write<T>(&self, f: impl FnOnce(KvAtomicOps<'_>) -> RedDBResult<T>) -> RedDBResult<T> {
         self.runtime
             .check_direct_write()
             .and_then(|()| f(KvAtomicOps::new(&self.runtime)))
     }
-
     fn create_dml_entity<I>(
         &self,
         collection: &str,
@@ -145,7 +143,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_scan(
         &self,
         collection: &str,
@@ -166,7 +163,6 @@ impl RedDBServer {
             entity_json::scan_page_json,
         )
     }
-
     pub(crate) fn handle_create_row(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         self.create_dml_entity(
             collection,
@@ -175,7 +171,6 @@ impl RedDBServer {
             |ctx, input| self.runtime.create_row_ctx(ctx, input),
         )
     }
-
     pub(crate) fn handle_create_node(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         self.create_dml_entity(
             collection,
@@ -184,7 +179,6 @@ impl RedDBServer {
             |ctx, input| self.runtime.create_node_ctx(ctx, input),
         )
     }
-
     pub(crate) fn handle_create_edge(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         create_entity_simple(
             collection,
@@ -193,7 +187,6 @@ impl RedDBServer {
             |i| self.entity_use_cases().create_edge(i),
         )
     }
-
     pub(crate) fn handle_bulk_create(
         &self,
         collection: &str,
@@ -250,7 +243,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_bulk_create_rows_fast(
         &self,
         collection: &str,
@@ -299,7 +291,6 @@ impl RedDBServer {
             Ok(json_response(200, JsonValue::Object(obj)))
         })
     }
-
     fn handle_bulk_rows_with_embed(
         &self,
         collection: &str,
@@ -365,7 +356,6 @@ impl RedDBServer {
                 ))
             })
             .map_err(|e| json_error(502, format!("embedding provider error: {e}")))?;
-
             let count = rows.len();
             create_rows_batch(&self.runtime, collection, rows).map_err(bad_req)?;
             let mut embedded = 0usize;
@@ -394,7 +384,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_batch_insert(
         &self,
         collection: &str,
@@ -418,7 +407,6 @@ impl RedDBServer {
             idempotency_key,
         ))
     }
-
     pub(crate) fn handle_create_vector(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         create_entity_simple(
             collection,
@@ -427,7 +415,6 @@ impl RedDBServer {
             |i| self.entity_use_cases().create_vector(i),
         )
     }
-
     fn apply_entity_patch(
         &self,
         collection: &str,
@@ -450,7 +437,6 @@ impl RedDBServer {
             Err(err) => on_err(err),
         }
     }
-
     pub(crate) fn handle_patch_entity(
         &self,
         collection: &str,
@@ -472,7 +458,6 @@ impl RedDBServer {
             )
         })
     }
-
     pub(crate) fn handle_replace_document(
         &self,
         collection: &str,
@@ -495,7 +480,6 @@ impl RedDBServer {
             Ok(self.apply_entity_patch(collection, id, JsonValue::Object(beside), ops, bad_req))
         })
     }
-
     pub(crate) fn handle_patch_kv(
         &self,
         collection: &str,
@@ -552,7 +536,6 @@ impl RedDBServer {
             })
         })
     }
-
     pub(crate) fn handle_get_kv(&self, collection: &str, key: &str) -> HttpResponse {
         self.local_collection_read(collection, || {
             match self.entity_use_cases().get_kv(collection, key) {
@@ -571,7 +554,6 @@ impl RedDBServer {
             }
         })
     }
-
     pub(crate) fn handle_put_kv(&self, collection: &str, key: &str, body: Vec<u8>) -> HttpResponse {
         try_http(|| {
             let payload = parse_json_body_allow_empty(&body)?;
@@ -592,7 +574,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_invalidate_kv_tags(
         &self,
         collection: &str,
@@ -620,7 +601,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_delete_kv(&self, collection: &str, key: &str) -> HttpResponse {
         match self.entity_use_cases().delete_kv(collection, key) {
             Ok(true) => json_response(
@@ -631,7 +611,6 @@ impl RedDBServer {
             Err(err) => bad_req(err),
         }
     }
-
     pub(crate) fn handle_watch_kv(
         &self,
         collection: &str,
@@ -642,7 +621,6 @@ impl RedDBServer {
             self.watch_kv_response(collection, key, query)
         })
     }
-
     fn watch_kv_response(
         &self,
         collection: &str,
@@ -676,7 +654,6 @@ impl RedDBServer {
                     .kv_watch_batch_since(collection, key, since_lsn, limit),
             }
             .map_err(|e| runtime_err(&e))?;
-
             let mut body = Vec::new();
             for event in events {
                 let encoded = crate::json::to_string(&event.to_json_value())
@@ -699,7 +676,6 @@ impl RedDBServer {
             })
         })
     }
-
     pub(crate) fn handle_create_document(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         try_http(|| {
             let payload = parse_json_body(&body)?;
@@ -723,7 +699,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_get_entity(&self, collection: &str, id: u64) -> HttpResponse {
         match self
             .runtime
@@ -734,7 +709,6 @@ impl RedDBServer {
             Err(err) => json_error(403, err.to_string()),
         }
     }
-
     pub(crate) fn handle_delete_entity(&self, collection: &str, id: u64) -> HttpResponse {
         let input = DeleteEntityInput {
             collection: collection.to_string(),
@@ -749,7 +723,6 @@ impl RedDBServer {
             Err(err) => bad_req(err),
         }
     }
-
     pub(crate) fn handle_create_tree(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
         try_http(|| {
             let payload = parse_json_body_allow_empty(&body)?;
@@ -784,7 +757,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_drop_tree(&self, collection: &str, tree_name: &str) -> HttpResponse {
         let input = DropTreeInput {
             collection: collection.to_string(),
@@ -793,7 +765,6 @@ impl RedDBServer {
         };
         tree_response(self.tree_use_cases().drop_tree(input), true)
     }
-
     pub(crate) fn handle_tree_insert_node(
         &self,
         collection: &str,
@@ -819,7 +790,6 @@ impl RedDBServer {
             ))
         })
     }
-
     pub(crate) fn handle_tree_move(
         &self,
         collection: &str,
@@ -841,7 +811,6 @@ impl RedDBServer {
             Ok(tree_response(self.tree_use_cases().move_node(input), true))
         })
     }
-
     pub(crate) fn handle_tree_delete_node(
         &self,
         collection: &str,
@@ -855,7 +824,6 @@ impl RedDBServer {
         };
         tree_response(self.tree_use_cases().delete_node(input), true)
     }
-
     pub(crate) fn handle_tree_validate(&self, collection: &str, tree_name: &str) -> HttpResponse {
         let input = ValidateTreeInput {
             collection: collection.to_string(),
@@ -863,7 +831,6 @@ impl RedDBServer {
         };
         tree_response(self.tree_use_cases().validate(input), true)
     }
-
     pub(crate) fn handle_tree_rebalance(
         &self,
         collection: &str,
@@ -897,7 +864,6 @@ impl BatchOutcome {
                 .into_bytes(),
         }
     }
-
     pub(crate) fn from_error(err: &crate::runtime::batch_insert::BatchInsertError) -> Self {
         let mut object = crate::json_map!({ "ok": false, "code": err.code().to_string() });
         let message = err.message();
@@ -912,7 +878,6 @@ impl BatchOutcome {
             body: JsonValue::Object(object).to_string_compact().into_bytes(),
         }
     }
-
     fn from_runtime_error(err: &RedDBError) -> Self {
         let message = err.to_string();
         Self {
@@ -946,7 +911,6 @@ pub(crate) fn process_batch_insert(
         lock_durable_commit, lookup_durable_receipt, unix_time_ms, BatchInsertConfig,
         BatchInsertError,
     };
-
     let config = BatchInsertConfig::from_env();
     let now_ms = unix_time_ms();
     let cache_key = idempotency_key.filter(|k| !k.is_empty());
@@ -993,7 +957,6 @@ pub(crate) fn process_batch_insert(
         }
         row_inputs.push(input);
     }
-
     let count = row_inputs.len();
     if let Some(key) = cache_key {
         let _commit = lock_durable_commit(collection, key);
@@ -1021,7 +984,6 @@ pub(crate) fn process_batch_insert(
             },
         };
     }
-
     match create_rows_batch(runtime, collection, row_inputs) {
         Ok(_) => BatchOutcome::ok(count),
         Err(err) => BatchOutcome::from_runtime_error(&err),
@@ -1168,73 +1130,57 @@ fn parse_tree_position_input(payload: &JsonValue) -> Result<TreePositionInput, S
 mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
-
     fn make_server() -> RedDBServer {
         RedDBServer::new(RedDBRuntime::mem())
     }
-
     fn resp_text(r: &HttpResponse) -> String {
         String::from_utf8_lossy(&r.body).into_owned()
     }
-
     fn resp_json(r: &HttpResponse) -> JsonValue {
         parse_json(std::str::from_utf8(&r.body).unwrap())
             .unwrap()
             .into()
     }
-
     fn jstr<'a>(v: &'a JsonValue, k: &str) -> Option<&'a str> {
         v.get(k).and_then(JsonValue::as_str)
     }
-
     fn jf64(v: &JsonValue, k: &str) -> Option<f64> {
         v.get(k).and_then(JsonValue::as_f64)
     }
-
     fn kv_response(s: &RedDBServer, col: &str, key: &str) -> JsonValue {
         let r = s.handle_get_kv(col, key);
         assert_eq!(r.status, 200);
         resp_json(&r)
     }
-
     fn kv_str(s: &RedDBServer, col: &str, key: &str) -> Option<String> {
         jstr(&kv_response(s, col, key), "value").map(str::to_string)
     }
-
     fn kv_f64(s: &RedDBServer, col: &str, key: &str) -> Option<f64> {
         jf64(&kv_response(s, col, key), "value")
     }
-
     fn get_kv_status(s: &RedDBServer, col: &str, key: &str) -> u16 {
         s.handle_get_kv(col, key).status
     }
-
     fn put_kv_status(s: &RedDBServer, col: &str, key: &str, body: &str) -> u16 {
         s.handle_put_kv(col, key, body.as_bytes().to_vec()).status
     }
-
     fn patch_kv_status(s: &RedDBServer, col: &str, key: &str, body: &str) -> u16 {
         s.handle_patch_kv(col, key, body.as_bytes().to_vec()).status
     }
-
     fn enable_versioning(s: &RedDBServer, col: &str) {
         crate::application::VcsUseCases::new(&s.runtime)
             .set_versioned(col, true)
             .unwrap();
     }
-
     fn scan_text(s: &RedDBServer, col: &str) -> String {
         resp_text(&s.handle_scan(col, &BTreeMap::new()))
     }
-
     fn patch_t(s: &RedDBServer, id: u64, body: &str) -> HttpResponse {
         s.handle_patch_entity("t", id, body.as_bytes().to_vec())
     }
-
     fn exec_sql(s: &RedDBServer, sql: &str) -> crate::runtime::RuntimeQueryResult {
         s.runtime.execute_query(sql).expect(sql)
     }
-
     #[test]
     fn kv_watch_cursor_advances_across_filtered_pages() {
         let s = make_server();
@@ -1248,7 +1194,6 @@ mod tests {
         exec_sql(&s, "KV PUT prices.z = 3");
         let end = s.runtime.cdc_current_lsn();
         assert!(start < middle && middle < end);
-
         let page = |key: &str, since: Option<u64>| {
             let mut q = BTreeMap::from([("limit".to_string(), limit.to_string())]);
             if let Some(lsn) = since {
@@ -1285,7 +1230,6 @@ mod tests {
             assert_eq!(page(key, Some(cursor)), (end, String::new()));
         }
     }
-
     #[test]
     fn kv_watch_encoding_failure_discards_the_page_and_cursor() {
         let s = make_server();
@@ -1311,7 +1255,6 @@ mod tests {
             assert!(!wire.contains("event: kv") && !wire.contains("X-RedDB-Next-LSN"));
         }
     }
-
     #[test]
     fn kv_watch_decodes_the_prefix_marker_once() {
         let s = make_server();
@@ -1331,7 +1274,6 @@ mod tests {
             }
         }
     }
-
     type Create = fn(&RedDBServer, &str, Vec<u8>) -> HttpResponse;
     const LISTS: [(&str, &str, Create, &str, &str); 4] = [
         (
@@ -1363,7 +1305,6 @@ mod tests {
             r#"{"body": {"a": 3}, "b": 1}"#,
         ),
     ];
-
     fn bulk(s: &RedDBServer, name: &str, create: Create, items: &str) -> HttpResponse {
         s.handle_bulk_create(
             name,
@@ -1371,7 +1312,6 @@ mod tests {
             create,
         )
     }
-
     fn how_many(rt: &RedDBRuntime, name: &str) -> usize {
         rt.execute_query(&format!("SELECT * FROM {name}"))
             .expect(name)
@@ -1379,7 +1319,6 @@ mod tests {
             .records
             .len()
     }
-
     #[test]
     fn a_list_is_stored_whole_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
@@ -1406,7 +1345,6 @@ mod tests {
             assert_eq!(how_many(&rt, &format!("new_{name}")), 2);
         }
     }
-
     #[test]
     fn a_refused_list_leaves_the_open_transaction_alone() {
         let s = make_server();
@@ -1420,7 +1358,6 @@ mod tests {
             assert_eq!(how_many(&s.runtime, name), 2);
         }
     }
-
     #[test]
     fn rest_kv_index_preserves_response_and_collection_scope() {
         let s = make_server();
@@ -1451,7 +1388,6 @@ mod tests {
         assert_eq!(get_kv_status(&s, "first", "app:flag"), 404);
         assert_eq!(kv_str(&s, "second", "app:flag").as_deref(), Some("two"));
     }
-
     #[test]
     fn rest_kv_index_reads_compact_rows_and_missing_values_after_seal() {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
@@ -1483,7 +1419,6 @@ mod tests {
             Some(&JsonValue::Null)
         );
     }
-
     #[test]
     fn rest_kv_index_retains_read_contract_validation() {
         let s = make_server();
@@ -1498,7 +1433,6 @@ mod tests {
         db.save_collection_contract(contract).unwrap();
         assert_eq!(kv_str(&s, "legacy", "key").as_deref(), Some("value"));
     }
-
     #[test]
     fn rest_kv_index_resolves_latest_version_and_tombstone() {
         let s = make_server();
@@ -1509,13 +1443,11 @@ mod tests {
         s.runtime.exec("KV DELETE versioned.'key'");
         assert_eq!(get_kv_status(&s, "versioned", "key"), 404);
     }
-
     #[test]
     fn rest_kv_index_applies_snapshot_before_projecting_values() {
         use crate::runtime::execution_context::{CurrentSnapshotGuard, SnapshotContext};
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         use std::collections::HashSet;
-
         let s = make_server();
         s.runtime.exec("KV PUT snapshots.seed = 0");
         enable_versioning(&s, "snapshots");
@@ -1565,7 +1497,6 @@ mod tests {
         assert_eq!(kv_str(&s, "snapshots", "changed").as_deref(), Some("new"));
         assert_eq!(get_kv_status(&s, "snapshots", "deleted"), 404);
     }
-
     #[test]
     fn a_bulk_call_stops_at_a_node_whose_edge_is_refused() {
         let s = make_server();
@@ -1585,13 +1516,11 @@ mod tests {
         let store = s.runtime.db().store();
         assert_eq!(store.get_collection("net").unwrap().count(), 1);
     }
-
     fn patch_key(s: &RedDBServer, field: usize, value: usize) -> HttpResponse {
         let body =
             format!(r#"{{"operations":[{{"op":"set","path":"/f{field}","value":{value}}}]}}"#);
         s.handle_patch_kv("keys", "a", body.into_bytes())
     }
-
     fn servers_with_keys(test: impl Fn(&RedDBServer)) {
         let dir = tempfile::tempdir().unwrap();
         let disk = RedDBOptions::persistent(dir.path().join("data.rdb"));
@@ -1608,7 +1537,6 @@ mod tests {
             test(&s);
         }
     }
-
     #[test]
     fn a_patch_of_a_key_keeps_its_tags_and_the_end_of_its_lifetime() {
         servers_with_keys(|s| {
@@ -1647,7 +1575,6 @@ mod tests {
             assert_eq!(patch_kv_status(s, "keys", "none", "{}"), 404);
         });
     }
-
     #[test]
     fn many_patches_of_one_key_at_once_are_all_there() {
         const CLIENTS: usize = 8;
@@ -1682,15 +1609,12 @@ mod tests {
             assert!(wrong.is_empty());
         });
     }
-
     fn post_bulk_rows(s: &RedDBServer, col: &str, body: &str) -> HttpResponse {
         s.handle_bulk_create_rows_fast(col, body.as_bytes().to_vec())
     }
-
     fn bulk_status(s: &RedDBServer, col: &str, body: &str) -> u16 {
         post_bulk_rows(s, col, body).status
     }
-
     fn assert_bulk_embed_400(body: &str, needle: Option<&str>) {
         let s = make_server();
         create_table(&s, "CREATE TABLE docs (body TEXT)");
@@ -1700,7 +1624,6 @@ mod tests {
             assert!(resp_text(&r).contains(needle));
         }
     }
-
     #[test]
     fn bulk_create_rows_legacy_path_unchanged() {
         let s = make_server();
@@ -1712,7 +1635,6 @@ mod tests {
         assert_eq!(jf64(&parsed, "count"), Some(2.0));
         assert!(parsed.get("embedded_count").is_none());
     }
-
     #[test]
     fn the_bodies_of_the_client_libraries_are_accepted() {
         let s = make_server();
@@ -1756,50 +1678,41 @@ mod tests {
         );
         assert!(read("SELECT COUNT(*) AS n FROM declared").contains(r#""n":5"#));
     }
-
     #[test]
     fn bulk_rows_with_embed_missing_provider_returns_400() {
         let b = r#"{"items":[{"fields":{"body":"hello"}}],"auto_embed":{"fields":["body"]}}"#;
         assert_bulk_embed_400(b, Some("provider"));
     }
-
     #[test]
     fn bulk_rows_with_embed_missing_fields_returns_400() {
         let b = r#"{"items":[{"fields":{"body":"hello"}}],"auto_embed":{"provider":"openai"}}"#;
         assert_bulk_embed_400(b, Some("fields"));
     }
-
     #[test]
     fn bulk_rows_with_embed_empty_fields_returns_400() {
         let b = r#"{"items":[{"fields":{"body":"hello"}}],"auto_embed":{"provider":"openai","fields":[]}}"#;
         assert_bulk_embed_400(b, Some("fields"));
     }
-
     #[test]
     fn bulk_rows_with_embed_invalid_provider_returns_400() {
         let b = r#"{"items":[{"fields":{"body":"hello"}}],"auto_embed":{"provider":"not-a-real-provider","fields":["body"]}}"#;
         assert_bulk_embed_400(b, None);
     }
-
     #[test]
     fn bulk_rows_empty_items_returns_400() {
         assert_eq!(bulk_status(&make_server(), "any", r#"{"items":[]}"#), 400);
     }
-
     #[test]
     fn bulk_rows_missing_items_returns_400() {
         assert_eq!(bulk_status(&make_server(), "any", r#"{"other":[]}"#), 400);
     }
-
     fn post_batch(s: &RedDBServer, col: &str, body: &str, key: Option<&str>) -> HttpResponse {
         s.handle_batch_insert(col, body.as_bytes().to_vec(), key)
     }
-
     fn create_table(s: &RedDBServer, ddl: &str) {
         let r = s.handle_query(format!(r#"{{"query":"{ddl}"}}"#).into_bytes());
         assert_eq!(r.status, 200);
     }
-
     #[test]
     fn batch_insert_happy_path_returns_200_with_count() {
         let s = make_server();
@@ -1809,7 +1722,6 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(jf64(&resp_json(&r), "count"), Some(3.0));
     }
-
     #[test]
     fn batch_insert_oversize_returns_413_before_storage() {
         let s = make_server();
@@ -1828,7 +1740,6 @@ mod tests {
         assert!(t.contains("BatchTooLarge") && t.contains("\"code\":\"BatchTooLarge\""));
         assert!(!scan_text(&s, "events").contains("\"id\":1"));
     }
-
     #[test]
     fn batch_insert_row_failure_rolls_back_whole_batch() {
         let s = make_server();
@@ -1840,7 +1751,6 @@ mod tests {
         assert!(t.contains("\"row_index\":1") && t.contains("RowParseFailure"));
         assert!(!scan_text(&s, "events").contains("\"id\":1"));
     }
-
     #[test]
     fn batch_insert_idempotency_key_replays_committed_result() {
         let s = make_server();
@@ -1868,7 +1778,6 @@ mod tests {
         assert_eq!(row.get_field("id"), Some(&Value::Integer(1)));
         assert_eq!(row.get_field("name"), Some(&Value::text("first")));
     }
-
     #[test]
     fn failed_atomic_receipt_commit_leaves_no_rows_or_false_replay() {
         use std::sync::atomic::Ordering;
@@ -1886,7 +1795,6 @@ mod tests {
         let after = scan_text(&s, "receipt_failure");
         assert!(after.contains("first-attempt") && after.contains("\"total\":1"));
     }
-
     #[test]
     fn batch_insert_schema_validation_rejects_unknown_field() {
         use crate::runtime::analytics_schema_registry as reg;
@@ -1902,11 +1810,9 @@ mod tests {
         assert!(t.contains("RowSchemaRejected") && t.contains("\"row_index\":1"));
         assert!(!scan_text(&s, "events").contains("\"url\":\"/a\""));
     }
-
     fn text(r: &HttpResponse) -> String {
         resp_text(r).replace(['\\', ' '], "")
     }
-
     fn server_with(setup: &[&str]) -> (RedDBServer, u64) {
         let s = make_server();
         for sql in setup {
@@ -1915,18 +1821,15 @@ mod tests {
         let page = s.runtime.scan_collection("t", None, 10).unwrap();
         (s, page.items.first().unwrap().logical_id().raw())
     }
-
     fn read_all(s: &RedDBServer) -> String {
         text(&s.handle_query(br#"{"query":"SELECT * FROM t"}"#.to_vec()))
     }
-
     fn entity(s: &RedDBServer, id: u64) -> UnifiedEntity {
         s.runtime
             .get_collection_entity("t", EntityId::new(id))
             .unwrap()
             .unwrap()
     }
-
     fn has_lifetime(s: &RedDBServer, id: u64) -> bool {
         let store = s.runtime.db().store();
         let meta = store
@@ -1937,9 +1840,7 @@ mod tests {
             .filter_map(|k| meta.get(k))
             .any(|v| !matches!(v, MetadataValue::Null))
     }
-
     const LIFETIME_FIELDS: &str = r#"{"id":1,"ttl":3,"ttl_ms":4,"expires_at":5,"_ttl":6,"_ttl_ms":7,"_expires_at":8,"note":"a"}"#;
-
     #[test]
     fn a_document_comes_back_as_it_was_read() {
         let insert = format!("INSERT INTO t DOCUMENT VALUES ({LIFETIME_FIELDS})");
@@ -1959,7 +1860,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_patch_sets_the_lifetime_of_a_document() {
         let insert = format!("INSERT INTO t DOCUMENT VALUES ({LIFETIME_FIELDS})");
@@ -1976,7 +1876,6 @@ mod tests {
             assert!(read_all(&s).contains(&format!(r#""ttl":{kept}"#)));
         }
     }
-
     #[test]
     fn a_value_that_is_no_lifetime_is_refused_with_the_way_to_store_it() {
         let (s, id) = server_with(&[
@@ -1999,7 +1898,6 @@ mod tests {
         assert!(read_all(&s).contains(r#""ttl":"gold""#));
         assert!(!has_lifetime(&s, id));
     }
-
     #[test]
     fn a_patch_with_unknown_names_is_refused() {
         for setup in [
@@ -2032,7 +1930,6 @@ mod tests {
             assert!(has_lifetime(&s, id));
         }
     }
-
     #[test]
     fn a_patch_of_an_edge_with_unknown_names_is_refused() {
         let (s, _) = server_with(&[
@@ -2053,7 +1950,6 @@ mod tests {
         assert!(text(&r).contains("'a'"));
         assert_eq!(patch_t(&s, id, r#"{"fields":{"a":2}}"#).status, 200);
     }
-
     #[test]
     fn a_new_document_gets_the_lifetime_that_stands_beside_it() {
         let s = make_server();
@@ -2088,7 +1984,6 @@ mod tests {
         assert_eq!(put(r#"{"body":{"id":3},"ttl":"30m"}"#), 200);
         assert!(has_lifetime(&s, second));
     }
-
     #[test]
     fn a_key_gets_the_lifetime_that_stands_beside_its_value() {
         let s = make_server();
@@ -2117,7 +2012,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(get_kv_status(&s, "keys", "a"), 404);
     }
-
     #[test]
     fn a_declared_column_can_have_the_name_of_a_lifetime() {
         for (cols, is_col) in [("id INT", false), ("id INT, _ttl INT", true)] {

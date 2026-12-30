@@ -260,14 +260,12 @@ async fn grpc_e2e_jwt_accepted_by_interceptor() {
     auth_cfg.oauth.enabled = true;
     auth_cfg.oauth.issuer = "https://id.example.com".to_string();
     auth_cfg.oauth.audience = "reddb".to_string();
-
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let claims = serde_json::json!({
         "iss": "https://id.example.com",
         "sub": "alice",
@@ -293,14 +291,12 @@ async fn grpc_e2e_expired_jwt_denied() {
     auth_cfg.oauth.enabled = true;
     auth_cfg.oauth.issuer = "https://id.example.com".to_string();
     auth_cfg.oauth.audience = "reddb".to_string();
-
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let claims = serde_json::json!({
         "iss": "https://id.example.com",
         "sub": "alice",
@@ -324,14 +320,12 @@ async fn grpc_e2e_wrong_issuer_denied() {
     auth_cfg.oauth.enabled = true;
     auth_cfg.oauth.issuer = "https://id.example.com".to_string();
     auth_cfg.oauth.audience = "reddb".to_string();
-
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let claims = serde_json::json!({
         "iss": "https://evil.example.com",
         "sub": "mallory",
@@ -355,14 +349,12 @@ async fn grpc_e2e_non_jwt_falls_back_to_authstore() {
     auth_cfg.oauth.enabled = true;
     auth_cfg.oauth.issuer = "https://id.example.com".to_string();
     auth_cfg.oauth.audience = "reddb".to_string();
-
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let res = call_health_with_bearer(&addr, "rs_deadbeefcafebabe").await;
     assert!(res.is_ok());
     h.abort();

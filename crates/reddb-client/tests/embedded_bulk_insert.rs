@@ -83,7 +83,6 @@ fn bulk_insert_emits_one_wal_record_per_batch() {
         drop(db);
         after
     };
-
     eprintln!(
         "pending WAL records for {N} rows: bulk_insert={bulk_lag}, per-row={perrow_lag} (delta {})",
         perrow_lag.saturating_sub(bulk_lag)
@@ -95,7 +94,6 @@ fn bulk_insert_emits_one_wal_record_per_batch() {
 fn bulk_insert_round_trip() {
     let path = unique_db_path("round-trip");
     let db = EmbeddedClient::open(path.to_path_buf()).expect("");
-
     let inserted = db
         .bulk_insert(
             "items",
@@ -117,10 +115,8 @@ fn bulk_insert_round_trip() {
         .expect("");
     assert_eq!(inserted.affected, 3);
     assert_eq!(inserted.ids.len(), 3);
-
     let result = db.query("SELECT sku, qty FROM items").expect("");
     assert_eq!(result.rows.len(), 3);
-
     drop(db);
 }
 
@@ -128,7 +124,6 @@ fn bulk_insert_round_trip() {
 fn bulk_insert_heterogeneous_payloads_still_work() {
     let path = unique_db_path("hetero");
     let db = EmbeddedClient::open(path.to_path_buf()).expect("");
-
     let inserted = db
         .bulk_insert(
             "events",
@@ -143,10 +138,8 @@ fn bulk_insert_heterogeneous_payloads_still_work() {
         .expect("");
     assert_eq!(inserted.affected, 2);
     assert_eq!(inserted.ids.len(), 2);
-
     let result = db.query("SELECT kind FROM events").expect("");
     assert_eq!(result.rows.len(), 2);
-
     drop(db);
 }
 
@@ -197,7 +190,6 @@ fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
         drop(db);
         after
     };
-
     eprintln!("pending WAL records for 1 row: insert={insert_lag}, bulk_insert(1)={bulk_lag}");
     assert_eq!(insert_lag, bulk_lag);
 }
@@ -206,7 +198,6 @@ fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
 fn insert_round_trip() {
     let path = unique_db_path("insert-round-trip");
     let db = EmbeddedClient::open(path.to_path_buf()).expect("");
-
     let res = db
         .insert(
             "items",
@@ -218,7 +209,6 @@ fn insert_round_trip() {
         .expect("");
     assert_eq!(res.affected, 1);
     let rid = res.rid.expect("");
-
     let result = db.query("SELECT rid, sku, qty FROM items").expect("");
     assert_eq!(result.rows.len(), 1);
     let returned_rid = result.rows[0]
@@ -226,6 +216,5 @@ fn insert_round_trip() {
         .find_map(|(name, value)| (name == "rid").then_some(value.to_string()))
         .expect("");
     assert_eq!(rid, returned_rid);
-
     drop(db);
 }

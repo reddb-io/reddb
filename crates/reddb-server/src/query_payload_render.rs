@@ -238,7 +238,6 @@ pub(crate) fn projected_values_json(
             .map(|(key, value)| (key.to_string(), storage_value_to_json(value)))
             .collect();
     }
-
     columns
         .iter()
         .filter_map(|column| {
@@ -365,7 +364,6 @@ pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
     value: &Value,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_i64, write_quoted_string};
-
     match value {
         Value::Null => out.write_str("null"),
         Value::Boolean(b) => out.write_str(if *b { "true" } else { "false" }),
@@ -550,7 +548,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
         out.write_str("}")?;
     }
-
     out.write_str(",\"nodes\":{")?;
     if !record.nodes.is_empty() {
         let mut keys: Vec<(&String, &MatchedNode)> = record.nodes.iter().collect();
@@ -627,7 +624,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn large_numbers_keep_their_value() {
         for (number, text) in [

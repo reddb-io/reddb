@@ -31,7 +31,6 @@ impl StdioSession {
             _db: db,
         }
     }
-
     fn send(&mut self, request: &str) -> String {
         writeln!(self.stdin, "{request}").expect("");
         self.stdin.flush().expect("");
@@ -39,7 +38,6 @@ impl StdioSession {
         self.stdout.read_line(&mut line).expect("");
         line.trim_end().to_string()
     }
-
     fn close(mut self) {
         let _ = self.stdin.write_all(
             b"{\"jsonrpc\":\"2.0\",\"id\":\"final\",\"method\":\"close\",\"params\":{}}\n",
@@ -132,14 +130,12 @@ fn pipelined_requests_keep_order() {
     )
     .unwrap();
     s.stdin.flush().unwrap();
-
     let mut r1 = String::new();
     s.stdout.read_line(&mut r1).unwrap();
     let mut r2 = String::new();
     s.stdout.read_line(&mut r2).unwrap();
     let mut r3 = String::new();
     s.stdout.read_line(&mut r3).unwrap();
-
     assert!(r1.contains("\"id\":1"));
     assert!(r2.contains("\"id\":2"));
     assert!(r3.contains("\"id\":3"));
@@ -168,12 +164,10 @@ fn insert_then_query_round_trip() {
         .and_then(|result| result.get("id"))
         .and_then(Value::as_str)
         .expect("");
-
     let r2 = s.send(&format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"get","params":{{"collection":"users","id":"{id}"}}}}"#
     ));
     assert!(r2.contains("Alice"));
-
     let r3 = s.send(
         r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT * FROM users"}}"#,
     );
@@ -189,34 +183,28 @@ fn question_params_cover_select_insert_update_delete_over_stdio() {
         r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"CREATE TABLE qp (id INTEGER, name TEXT)"}}"#,
     );
     assert!(!create.contains("\"error\""));
-
     let insert = s.send(
         r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"INSERT INTO qp (id, name) VALUES (?, ?)","params":[1,"O'Reilly"]}}"#,
     );
     assert!(insert.contains("\"affected\":1"));
-
     let select = s.send(
         r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT name FROM qp WHERE id = ?","params":[1]}}"#,
     );
     let rows = result_rows(&select);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("name"), Some(&json!("O'Reilly")));
-
     let select_numbered = s.send(
         r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT name FROM qp WHERE name = ?1 AND id = ?2","params":["O'Reilly",1]}}"#,
     );
     assert_eq!(result_rows(&select_numbered).len(), 1);
-
     let update = s.send(
         r#"{"jsonrpc":"2.0","id":5,"method":"query","params":{"sql":"UPDATE qp SET name = ? WHERE id = ?","params":["Alice",1]}}"#,
     );
     assert!(update.contains("\"affected\":1"));
-
     let delete = s.send(
         r#"{"jsonrpc":"2.0","id":6,"method":"query","params":{"sql":"DELETE FROM qp WHERE name = ?","params":["Alice"]}}"#,
     );
     assert!(delete.contains("\"affected\":1"));
-
     let remaining =
         s.send(r#"{"jsonrpc":"2.0","id":7,"method":"query","params":{"sql":"SELECT * FROM qp"}}"#);
     assert!(result_rows(&remaining).is_empty());
@@ -235,12 +223,10 @@ fn stdio_prepared_statements_survive_a_definition_change() {
         .and_then(|result| result.get("prepared_id"))
         .and_then(Value::as_u64)
         .expect("");
-
     let ddl = s.send(
         r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"CREATE TABLE stdio_epoch_guard (id INTEGER)"}}"#,
     );
     assert!(!ddl.contains("\"error\""));
-
     let execute = s.send(&format!(
         r#"{{"jsonrpc":"2.0","id":3,"method":"execute_prepared","params":{{"prepared_id":{prepared_id},"binds":[1]}}}}"#
     ));
@@ -262,7 +248,6 @@ fn bulk_insert_returns_ordered_ids_that_round_trip_with_get() {
         .and_then(Value::as_array)
         .expect("");
     assert_eq!(ids.len(), 3);
-
     for (index, expected_name) in ["a", "b", "c"].into_iter().enumerate() {
         let id = ids[index].as_str().expect("");
         let response = s.send(&format!(

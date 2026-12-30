@@ -31,7 +31,6 @@ pub fn json_escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn base64_standard_vectors() {
         let vectors: &[(&[u8], &str)] = &[
@@ -44,12 +43,10 @@ mod tests {
             (b"foobar", "Zm9vYmFy"),
             (&[0xfb, 0xff, 0xbf], "+/+/"),
         ];
-
         for (input, expected) in vectors {
             assert_eq!(base64_encode(input), *expected);
         }
     }
-
     #[test]
     fn json_escape_vectors() {
         let vectors = [
@@ -59,7 +56,6 @@ mod tests {
             ("\0\u{0008}\u{000c}\u{001f}", "\\u0000\\u0008\\u000c\\u001f"),
             ("olá 🧪", "olá 🧪"),
         ];
-
         for (input, expected) in vectors {
             assert_eq!(json_escape(input), expected);
         }

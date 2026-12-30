@@ -48,7 +48,6 @@ fn v117_store_is_refused_without_changing_any_file_until_conversion_exists() {
     let path = dir.path().join("data.rdb");
     let mut before = Vec::new();
     snapshot_tree(dir.path(), dir.path(), &mut before);
-
     let err = migrate_to_zoned(&path).expect_err("legacy phase-3 conversion is unavailable");
     assert!(matches!(
         err,

@@ -46,7 +46,6 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
     primary.checkpoint().expect("");
     let size = std::fs::metadata(&primary_path).expect("").len();
     assert!(size > 16 * 1024 * 1024);
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("");
     let server = RedDBGrpcServer::with_options(
@@ -60,7 +59,6 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
     let server = tokio::spawn(async move { server.serve_on(listener).await.expect("") });
     let part = directory.path().join("replica.rdb.first-copy-abc123");
     std::fs::write(&part, vec![7u8; 1024 * 1024]).expect("");
-
     let rows = tokio::time::timeout(
         Duration::from_secs(120),
         tokio::task::spawn_blocking(move || {
@@ -173,7 +171,6 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
     );
     let server = tokio::spawn(async move { server.serve_on(listener).await.expect("") });
     let line = slow_line(address);
-
     let copied = Arc::new(AtomicBool::new(false));
     let writer = {
         let (primary, copied) = (primary.clone(), Arc::clone(&copied));
@@ -372,7 +369,6 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
         .prune_retained_wal_through(replication.current_logical_lsn())
         .expect("");
     publish_a_copy_of_a_newer_release(&primary);
-
     for start_number in 1..=2 {
         received.store(0, Ordering::Relaxed);
         let replica = start().await.expect("");
@@ -392,7 +388,6 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
             }
             assert!(Instant::now() < deadline);
         }
-
         assert_eq!(counters(&replica), old);
         let staging = reddb_file::layout::rebootstrap_staging_root(&replica_path);
         assert!(!staging.exists());

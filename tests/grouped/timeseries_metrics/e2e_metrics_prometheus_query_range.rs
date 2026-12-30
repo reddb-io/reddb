@@ -160,7 +160,6 @@ fn check_scrape_space_and_roundtrip() {
         bytes as f64 / count as f64,
     );
     drop(rt);
-
     let reopened = RedDBRuntime::with_options(sensor_options(&path)).unwrap();
     let store = reopened.db().store();
     let collection = store.get_collection("telemetry").unwrap();
@@ -240,7 +239,6 @@ fn prometheus_sealed_time_window_keeps_counter_lookback() {
         );
         result
     });
-
     assert_eq!(matrix_results(&before[1])[0]["values"][0][1], "4");
     rt.compact_timeseries_history("sensors").expect("");
     let store = rt.db().store();
@@ -345,7 +343,6 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
         assert_eq!(lab_query(&rt), with_tail);
         return;
     }
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("metrics.rdb");
     let writer = spawn_sealed_writer(&path);
@@ -360,7 +357,6 @@ fn prometheus_range_reads_sealed_series_before_and_after_reopening() {
     assert_eq!(extended.len(), 2);
     assert_eq!(extended[0], original[0]);
     assert_eq!(lab_query(&reopened), with_tail);
-
     let store = reopened.db().store();
     let manager = store.get_collection("sensors").expect("");
     let mut deleted = None;
@@ -396,7 +392,6 @@ fn prometheus_sealed_batches_survive_interrupted_publication() {
         rt.seal_timeseries_blocks("sensors").expect("");
         panic!();
     }
-
     let dir = tempfile::tempdir().expect("");
     for (point, expected_batches) in [("after_pages_before_publish", 1), ("after_publish", 2)] {
         let path = dir.path().join(format!("{point}.rdb"));
@@ -412,7 +407,6 @@ fn prometheus_sealed_batches_survive_interrupted_publication() {
             .status()
             .expect("");
         assert_eq!(crashed.code(), Some(173));
-
         let reopened = RedDBRuntime::with_options(sensor_options(&path)).expect("");
         assert_eq!(archive_locations(&reopened).len(), expected_batches);
         assert_eq!(lab_query(&reopened), with_tail);
@@ -431,7 +425,6 @@ fn prometheus_replica_restores_rows_and_replays_tail_without_primary_block_addre
     use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
     use reddb::replication::primary::LogicalWalSpool;
     use reddb::replication::ReplicationConfig;
-
     let dir = tempfile::tempdir().expect("");
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
@@ -455,7 +448,6 @@ fn prometheus_replica_restores_rows_and_replays_tail_without_primary_block_addre
         )
         .expect("");
     assert_eq!(checkpoint_lsn, manifest.checkpoint_lsn);
-
     let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path)).expect("");
     let descriptor = replica
         .db()
@@ -464,7 +456,6 @@ fn prometheus_replica_restores_rows_and_replays_tail_without_primary_block_addre
         .expect("");
     assert!(descriptor.is_none());
     assert_eq!(lab_query(&replica), lab_expected("20"));
-
     write_late_sample(&primary);
     let spool = LogicalWalSpool::open(&primary_path).expect("");
     let records = spool.read_since(checkpoint_lsn, 8).expect("");
@@ -487,7 +478,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
     use reddb::replication::ReplicationConfig;
     use reddb::storage::engine::{BTree, PageType};
     use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
-
     const WRITER_PATH: &str = "REDDB_NATIVE_METRICS_TEST_WRITER_PATH";
     let primary_options =
         |path: &Path| sensor_options(path).with_replication(ReplicationConfig::primary());
@@ -536,7 +526,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
             .count();
         assert_eq!(stored_blocks, 1);
     };
-
     if let Some(path) = std::env::var_os(WRITER_PATH) {
         let primary = RedDBRuntime::with_options(primary_options(Path::new(&path))).expect("");
         exec(&primary, "CREATE METRICS sensors");
@@ -586,7 +575,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         ));
         return;
     }
-
     let dir = tempfile::tempdir().expect("");
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
@@ -599,7 +587,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
         .status()
         .expect("");
     assert!(writer.success());
-
     let primary = RedDBRuntime::with_options(primary_options(&primary_path)).expect("");
     assert_packed(&primary);
     assert_eq!(lab_query(&primary), lab_expected("20"));
@@ -621,7 +608,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
     )
     .expect("");
     assert_eq!(lab_query(&replica), lab_expected("20"));
-
     write_late_sample(&primary);
     let spool = LogicalWalSpool::open(&primary_path).expect("");
     let records = spool.read_since(checkpoint_lsn, 8).expect("");
@@ -637,7 +623,6 @@ fn prometheus_native_history_reclaims_rows_and_survives_reopen_and_replica() {
 #[test]
 fn prometheus_retention_retires_affected_sealed_batches() {
     use reddb::storage::engine::PageType;
-
     const WRITER_PATH: &str = "REDDB_SEALED_RETENTION_TEST_WRITER_PATH";
     const CLOCK: &str = "REDDB_SEALED_RETENTION_TEST_CLOCK";
     const QUERY: &str = r#"temperature_c{room="lab"}"#;
@@ -656,7 +641,6 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         let (status, response) = query_range(rt, QUERY, &expired_seconds, &expired_seconds, "1s");
         assert_eq!(status, 200);
         assert!(matrix_results(&response).is_empty());
-
         let start = recent.to_string();
         let end = (recent + 1).to_string();
         let (status, response) = query_range(rt, QUERY, &start, &end, "1s");
@@ -666,7 +650,6 @@ fn prometheus_retention_retires_affected_sealed_batches() {
             serde_json::json!([[recent, "21"], [recent + 1, "22"]])
         );
     };
-
     if let Some(path) = std::env::var_os(WRITER_PATH) {
         let rt = RedDBRuntime::with_options(sensor_options(Path::new(&path))).expect("");
         exec(&rt, "CREATE METRICS sensors RETENTION 1 h");
@@ -688,14 +671,12 @@ fn prometheus_retention_retires_affected_sealed_batches() {
             let page = pager.read_page(id).expect("");
             assert_eq!(page.page_type().unwrap(), PageType::ColumnBlock);
         }
-
         let (status, response) = query_range(&rt, QUERY, &expired_seconds, &expired_seconds, "1s");
         assert_eq!(status, 200);
         assert_eq!(
             matrix_results(&response)[0]["values"],
             serde_json::json!([[expired, "20"]])
         );
-
         rt.apply_retention_policy().expect("");
         assert_retained(&rt);
         assert_eq!(archive_locations(&rt), batches[1..]);
@@ -723,7 +704,6 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         }
         return;
     }
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("retention.rdb");
     let writer = Command::new(std::env::current_exe().expect(""))
@@ -745,7 +725,6 @@ fn prometheus_retention_retires_affected_sealed_batches() {
 fn prometheus_query_range_returns_step_aligned_matrix_for_grafana_panel_fixture() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_fixture(&rt);
-
     let (status, response) = query_range(
         &rt,
         "http_requests_total",
@@ -756,14 +735,12 @@ fn prometheus_query_range_returns_step_aligned_matrix_for_grafana_panel_fixture(
     assert_eq!(status, 200);
     let results = matrix_results(&response);
     assert_eq!(results.len(), 2);
-
     let checkout = result_for_service(results, "checkout");
     assert_eq!(checkout["metric"]["__name__"], "http_requests_total");
     assert_eq!(
         checkout["values"],
         serde_json::json!([[1704067200, "10"], [1704067210, "12"], [1704067220, "20"]])
     );
-
     let billing = result_for_service(results, "billing");
     assert_eq!(
         billing["values"],
@@ -775,7 +752,6 @@ fn prometheus_query_range_returns_step_aligned_matrix_for_grafana_panel_fixture(
 fn prometheus_query_range_filters_labels_and_rejects_bad_ranges() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_fixture(&rt);
-
     let (status, response) = query_range(
         &rt,
         r#"http_requests_total{service="checkout",method!="POST"}"#,
@@ -787,7 +763,6 @@ fn prometheus_query_range_filters_labels_and_rejects_bad_ranges() {
     let results = matrix_results(&response);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["metric"]["service"], "checkout");
-
     let (status, response) =
         query_range(&rt, "http_requests_total", "1704067220", "1704067200", "10");
     assert_eq!(status, 400);
@@ -796,7 +771,6 @@ fn prometheus_query_range_filters_labels_and_rejects_bad_ranges() {
     assert!(response["error"]
         .as_str()
         .is_some_and(|error| error.contains("end must be greater")));
-
     let (status, response) = query_range(
         &rt,
         "histogram_quantile(0.99, http_requests_total)",

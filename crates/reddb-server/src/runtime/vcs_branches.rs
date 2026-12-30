@@ -24,14 +24,12 @@ pub(super) fn encode_epochs(view: &BranchReadView) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn author() -> Author {
         Author {
             name: "test".into(),
             email: "test@reddb.io".into(),
         }
     }
-
     fn commit(runtime: &RedDBRuntime, connection: u64) -> Commit {
         runtime
             .vcs_commit(CreateCommitInput {
@@ -43,7 +41,6 @@ mod tests {
             })
             .expect("")
     }
-
     #[test]
     fn failed_opt_in_restores_rows_and_setting() {
         let runtime = RedDBRuntime::mem();
@@ -68,7 +65,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn failed_state_write_preserves_visible_and_recovered_history() {
         for (create, seed, mutation, query, field) in [
@@ -110,7 +106,6 @@ mod tests {
             assert_eq!(runtime.rows(query)[0].get(field), Some(&before));
         }
     }
-
     #[test]
     fn failed_queue_reservation_and_ack_recover_the_prior_delivery() {
         let directory = tempfile::tempdir().expect("");
@@ -159,7 +154,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn failed_head_publication_restores_branch_view_and_reference() {
         let runtime = RedDBRuntime::mem();
@@ -231,7 +225,6 @@ mod tests {
         );
         crate::runtime::execution_context::clear_current_connection_id();
     }
-
     #[test]
     fn failed_divergent_merge_restores_versions_and_commit_metadata() {
         let runtime = RedDBRuntime::mem();
@@ -304,7 +297,6 @@ mod tests {
         assert_eq!(runtime.scan_collection("items", None, 10).unwrap().total, 2);
         crate::runtime::execution_context::clear_current_connection_id();
     }
-
     #[test]
     fn failed_versioned_insert_callback_does_not_commit_partial_data() {
         let directory = tempfile::tempdir().expect("");
@@ -698,7 +690,6 @@ impl RedDBRuntime {
             serializable_reader: None,
         })
     }
-
     pub(crate) fn vcs_branch_read_view(
         &self,
         snapshot: &Snapshot,
@@ -750,14 +741,12 @@ impl RedDBRuntime {
         }
         Ok(Some(Arc::new(view)))
     }
-
     pub(crate) fn vcs_on_default_branch(&self) -> RedDBResult<bool> {
         let store = self.db().store();
         let connection = super::super::request_connection::lasting_connection_id();
         Ok(load_workset(&store, connection)?
             .is_none_or(|(branch, _)| branch == vc::DEFAULT_BRANCH_REF))
     }
-
     pub(crate) fn vcs_writer_epoch(&self, collection: &str) -> RedDBResult<Option<u64>> {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
@@ -789,7 +778,6 @@ impl RedDBRuntime {
         }
         Ok(epoch)
     }
-
     pub(crate) fn stamp_vcs_creation(
         &self,
         collection: &str,

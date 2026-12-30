@@ -8,18 +8,15 @@ impl Dijkstra {
                 nodes_visited: 1,
             };
         }
-
         let mut dist: HashMap<String, f64> = HashMap::new();
         let mut heap: BinaryHeap<DijkstraState> = BinaryHeap::new();
         let mut nodes_visited = 0;
-
         dist.insert(source.to_string(), 0.0);
         heap.push(DijkstraState {
             node: source.to_string(),
             cost: 0.0,
             path: Path::start(source),
         });
-
         while let Some(DijkstraState { node, cost, path }) = heap.pop() {
             nodes_visited += 1;
             if node == target {
@@ -35,7 +32,6 @@ impl Dijkstra {
             }
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_cost = cost + weight as f64;
-
                 if !dist.contains_key(&neighbor) || new_cost < dist[&neighbor] {
                     dist.insert(neighbor.clone(), new_cost);
                     heap.push(DijkstraState {
@@ -46,18 +42,15 @@ impl Dijkstra {
                 }
             }
         }
-
         ShortestPathResult {
             path: None,
             nodes_visited,
         }
     }
-
     pub fn shortest_paths_from(graph: &GraphStore, source: &str) -> HashMap<String, Path> {
         let mut dist: HashMap<String, f64> = HashMap::new();
         let mut paths: HashMap<String, Path> = HashMap::new();
         let mut heap: BinaryHeap<DijkstraState> = BinaryHeap::new();
-
         dist.insert(source.to_string(), 0.0);
         paths.insert(source.to_string(), Path::start(source));
         heap.push(DijkstraState {
@@ -65,7 +58,6 @@ impl Dijkstra {
             cost: 0.0,
             path: Path::start(source),
         });
-
         while let Some(DijkstraState { node, cost, path }) = heap.pop() {
             if let Some(&d) = dist.get(&node) {
                 if cost > d {
@@ -74,7 +66,6 @@ impl Dijkstra {
             }
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_cost = cost + weight as f64;
-
                 if !dist.contains_key(&neighbor) || new_cost < dist[&neighbor] {
                     let new_path = path.extend(&neighbor, edge_type, weight as f64);
                     dist.insert(neighbor.clone(), new_cost);
@@ -87,7 +78,6 @@ impl Dijkstra {
                 }
             }
         }
-
         paths
     }
 }

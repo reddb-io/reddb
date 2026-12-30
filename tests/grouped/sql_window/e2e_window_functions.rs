@@ -52,7 +52,6 @@ fn row_number_partitioned_per_user() {
     insert(&rt, 3, "u2", 50);
     insert(&rt, 4, "u1", 150);
     insert(&rt, 5, "u2", 75);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, user_id, ts, \
@@ -78,7 +77,6 @@ fn rank_and_dense_rank_show_tie_gap_difference() {
     insert(&rt, 1, "u1", 100);
     insert(&rt, 2, "u1", 100);
     insert(&rt, 3, "u1", 300);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, \
@@ -106,7 +104,6 @@ fn lag_returns_prior_ts_per_user_and_null_on_first_row() {
     insert(&rt, 2, "u1", 200);
     insert(&rt, 3, "u1", 300);
     insert(&rt, 4, "u2", 50);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, \
@@ -133,7 +130,6 @@ fn lead_returns_next_ts_or_null_on_last_row() {
     insert(&rt, 1, "u1", 100);
     insert(&rt, 2, "u1", 200);
     insert(&rt, 3, "u1", 300);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, \
@@ -160,7 +156,6 @@ fn lag_with_offset_and_default_value() {
     insert(&rt, 2, "u1", 200);
     insert(&rt, 3, "u1", 300);
     insert(&rt, 4, "u1", 400);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, \
@@ -186,7 +181,6 @@ fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
     insert(&rt, 1, "u1", 100);
     insert(&rt, 2, "u1", 200);
     insert(&rt, 3, "u2", 50);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, user_id, ts, \
@@ -197,7 +191,6 @@ fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
         .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 3);
-
     let mut ids: Vec<i64> = rows.iter().map(id_int).collect();
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3]);

@@ -75,7 +75,6 @@ impl SortedColumnIndex {
             families: BTreeSet::new(),
         }
     }
-
     pub fn insert(&mut self, key: CanonicalKey, entity_id: EntityId) {
         let family = key.family();
         if self.range_family != Some(family) {
@@ -92,21 +91,17 @@ impl SortedColumnIndex {
         self.entry_memory_bytes += std::mem::size_of::<EntityId>();
         entry.or_default().push(entity_id);
     }
-
     fn range_enabled(&self, family: CanonicalKeyFamily) -> bool {
         !self.has_mixed_families && self.range_family == Some(family)
     }
-
     fn finds_every_equal(&self, key: &CanonicalKey) -> bool {
         self.families
             .iter()
             .all(|family| *family == key.family() || *family == CanonicalKeyFamily::Null)
     }
-
     pub fn supports_range_key(&self, key: &CanonicalKey) -> bool {
         self.range_enabled(key.family())
     }
-
     pub fn supports_mixed_integral_ranges(&self) -> bool {
         !self.families.is_empty()
             && self.families.iter().all(|family| {
@@ -116,7 +111,6 @@ impl SortedColumnIndex {
                 )
             })
     }
-
     fn range_by<R: RangeBounds<CanonicalKey>>(
         &self,
         family: CanonicalKeyFamily,
@@ -126,7 +120,6 @@ impl SortedColumnIndex {
         self.range_enabled(family)
             .then(|| self.collect_range_inner(range, None, limit))
     }
-
     fn bounded_range(
         &self,
         low: CanonicalKey,
@@ -142,35 +135,27 @@ impl SortedColumnIndex {
             self.collect_range_inner(low..=high, None, limit)
         })
     }
-
     pub fn range(&self, low: CanonicalKey, high: CanonicalKey) -> Option<Vec<EntityId>> {
         self.bounded_range(low, high, usize::MAX)
     }
-
     pub fn greater_than(&self, threshold: CanonicalKey) -> Option<Vec<EntityId>> {
         self.greater_than_limited(threshold, usize::MAX)
     }
-
     pub fn greater_equal(&self, threshold: CanonicalKey) -> Option<Vec<EntityId>> {
         self.greater_equal_limited(threshold, usize::MAX)
     }
-
     pub fn less_than(&self, threshold: CanonicalKey) -> Option<Vec<EntityId>> {
         self.less_than_limited(threshold, usize::MAX)
     }
-
     pub fn less_equal(&self, threshold: CanonicalKey) -> Option<Vec<EntityId>> {
         self.less_equal_limited(threshold, usize::MAX)
     }
-
     pub fn len(&self) -> usize {
         self.entries.values().map(|v| v.len()).sum()
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.entry_memory_bytes
     }
-
     pub fn range_limited(
         &self,
         low: CanonicalKey,
@@ -179,7 +164,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.bounded_range(low, high, limit)
     }
-
     pub fn range_limited_same_family(
         &self,
         low: CanonicalKey,
@@ -195,7 +179,6 @@ impl SortedColumnIndex {
             self.collect_range_inner(low..=high, None, limit)
         })
     }
-
     pub fn greater_than_limited(
         &self,
         threshold: CanonicalKey,
@@ -203,7 +186,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.range_by(threshold.family(), (Excluded(threshold), Unbounded), limit)
     }
-
     pub fn greater_equal_limited(
         &self,
         threshold: CanonicalKey,
@@ -211,7 +193,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.range_by(threshold.family(), (Included(threshold), Unbounded), limit)
     }
-
     pub fn less_than_limited(
         &self,
         threshold: CanonicalKey,
@@ -219,7 +200,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.range_by(threshold.family(), (Unbounded, Excluded(threshold)), limit)
     }
-
     pub fn less_equal_limited(
         &self,
         threshold: CanonicalKey,
@@ -227,7 +207,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.range_by(threshold.family(), (Unbounded, Included(threshold)), limit)
     }
-
     fn in_lookup_inner(
         &self,
         values: &[CanonicalKey],
@@ -252,7 +231,6 @@ impl SortedColumnIndex {
         }
         Some(result)
     }
-
     pub fn in_lookup_limited(
         &self,
         values: &[CanonicalKey],
@@ -260,7 +238,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.in_lookup_inner(values, None, limit)
     }
-
     pub fn in_lookup_limited_filtered_by_set(
         &self,
         values: &[CanonicalKey],
@@ -269,7 +246,6 @@ impl SortedColumnIndex {
     ) -> Option<Vec<EntityId>> {
         self.in_lookup_inner(values, Some(filter_set), limit)
     }
-
     pub fn range_lookup_values<R: RangeBounds<CanonicalKey>>(
         &self,
         range: R,
@@ -281,7 +257,6 @@ impl SortedColumnIndex {
             .map(|(key, _)| key.clone())
             .collect()
     }
-
     pub fn in_lookup_values(&self, values: &[CanonicalKey], limit: usize) -> Vec<CanonicalKey> {
         let mut sorted_vals = values.to_vec();
         sorted_vals.sort_unstable();
@@ -292,7 +267,6 @@ impl SortedColumnIndex {
             .take(limit)
             .collect()
     }
-
     fn collect_range_inner<R: RangeBounds<CanonicalKey>>(
         &self,
         range: R,
@@ -321,7 +295,6 @@ impl SortedColumnIndex {
         }
         result
     }
-
     pub fn collect_range_filtered_by_set<R: RangeBounds<CanonicalKey>>(
         &self,
         range: R,
@@ -551,11 +524,9 @@ impl SortedCompositeIndex {
             }
         }
     }
-
     pub fn insert(&mut self, key: Vec<CanonicalKey>, entity_id: EntityId) {
         self.insert_key(CompositeKey::from_vec(key), entity_id);
     }
-
     fn ensure_generic(&mut self) {
         if matches!(self.entries, CompositeEntries::Generic(_)) {
             return;
@@ -581,7 +552,6 @@ impl SortedCompositeIndex {
         };
         self.entries = CompositeEntries::Generic(generic);
     }
-
     fn insert_key(&mut self, key: CompositeKey, entity_id: EntityId) {
         self.record_key_families(&key);
         if let CompositeKey::Pair([ref k0, ref k1]) = key {
@@ -625,7 +595,6 @@ impl SortedCompositeIndex {
         self.entry_memory_bytes += std::mem::size_of::<EntityId>();
         entry.or_default().push(entity_id);
     }
-
     pub(crate) fn insert_pair_values(
         &mut self,
         v0: &Value,
@@ -639,13 +608,11 @@ impl SortedCompositeIndex {
         self.insert_key(CompositeKey::Pair([k0, k1]), entity_id);
         true
     }
-
     pub(crate) fn remove_pair_values(&mut self, v0: &Value, v1: &Value, entity_id: EntityId) {
         if let (Some(k0), Some(k1)) = (value_to_canonical_key(v0), value_to_canonical_key(v1)) {
             self.remove_key(&CompositeKey::Pair([k0, k1]), entity_id);
         }
     }
-
     pub(crate) fn remove_entity_ids_bulk(&mut self, removed: &HashSet<EntityId>) {
         if removed.is_empty() {
             return;
@@ -661,7 +628,6 @@ impl SortedCompositeIndex {
         };
         self.entry_memory_bytes = self.entry_memory_bytes.saturating_sub(reclaimed);
     }
-
     pub(crate) fn distinct_keys(&self) -> usize {
         match &self.entries {
             CompositeEntries::Empty => 0,
@@ -669,7 +635,6 @@ impl SortedCompositeIndex {
             CompositeEntries::Generic(map) => map.len(),
         }
     }
-
     fn remove_key(&mut self, key: &CompositeKey, entity_id: EntityId) {
         let reclaimed = match &mut self.entries {
             CompositeEntries::Empty => 0,
@@ -690,7 +655,6 @@ impl SortedCompositeIndex {
         };
         self.entry_memory_bytes = self.entry_memory_bytes.saturating_sub(reclaimed);
     }
-
     pub fn len(&self) -> usize {
         match &self.entries {
             CompositeEntries::Empty => 0,
@@ -698,7 +662,6 @@ impl SortedCompositeIndex {
             CompositeEntries::Generic(map) => map.values().map(|v| v.len()).sum(),
         }
     }
-
     fn pair_scalar_bounds(
         f0: CanonicalKeyFamily,
         f1: CanonicalKeyFamily,
@@ -729,7 +692,6 @@ impl SortedCompositeIndex {
         };
         (lo_ord <= hi_ord).then_some(((p_ord, lo_ord), (p_ord, hi_ord)))
     }
-
     fn extract_composite_key_for_entity(
         columns: &[String],
         fields: &[(String, Value)],
@@ -749,7 +711,6 @@ impl SortedCompositeIndex {
         }
         Some(CompositeKey::from_vec(tuple))
     }
-
     fn insert_fields(
         &mut self,
         columns: &[String],
@@ -758,7 +719,6 @@ impl SortedCompositeIndex {
     ) {
         self.insert_fields_with_model(columns, entity_id, fields, false);
     }
-
     fn insert_fields_with_model(
         &mut self,
         columns: &[String],
@@ -774,11 +734,9 @@ impl SortedCompositeIndex {
             self.unindexed_rows = self.unindexed_rows.saturating_add(1);
         }
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.entry_memory_bytes
     }
-
     pub fn prefix_range(
         &self,
         prefix: &[CanonicalKey],
@@ -813,7 +771,6 @@ impl SortedCompositeIndex {
         }
         out
     }
-
     pub fn prefix_eq(&self, prefix: &[CanonicalKey], limit: usize) -> Vec<EntityId> {
         if limit == 0 || prefix.is_empty() {
             return Vec::new();
@@ -859,7 +816,6 @@ impl SortedCompositeIndex {
         }
         out
     }
-
     pub fn prefix_range_window(
         &self,
         prefix: &[CanonicalKey],
@@ -887,11 +843,9 @@ impl SortedCompositeIndex {
             }
         }
     }
-
     fn supports_skip_seek_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
         self.unindexed_rows == 0 && self.stores_only_family(col_idx, target_family)
     }
-
     fn stores_only_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
         if self
             .col_mixed_families
@@ -915,7 +869,6 @@ impl SortedCompositeIndex {
             max_prefix_jumps
         }
     }
-
     fn validate_skip_prefix(
         &self,
         fixed_prefix: &[CanonicalKey],
@@ -941,7 +894,6 @@ impl SortedCompositeIndex {
         self.supports_skip_seek_family(fixed_prefix.len(), skip_fam)
             .then_some(Some(skip_fam))
     }
-
     fn walk_skip_prefixes(
         &self,
         fixed_prefix: &[CanonicalKey],
@@ -1022,7 +974,6 @@ impl SortedCompositeIndex {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn skip_scan(
         &self,
@@ -1129,7 +1080,6 @@ impl SortedCompositeIndex {
         stats.matched_ids = out.len();
         Some((out, stats))
     }
-
     pub fn skip_scan_is_viable(
         &self,
         fixed_prefix: &[CanonicalKey],
@@ -1367,14 +1317,12 @@ impl SortedIndexManager {
         self.indices.write().clear();
         self.composite.write().clear();
     }
-
     pub fn new() -> Self {
         Self {
             indices: RwLock::new(HashMap::new()),
             composite: RwLock::new(HashMap::new()),
         }
     }
-
     fn with_index<R>(
         &self,
         collection: &str,
@@ -1386,7 +1334,6 @@ impl SortedIndexManager {
             .get(&(collection.to_string(), column.to_string()))
             .map(f)
     }
-
     fn with_composite<R>(
         &self,
         collection: &str,
@@ -1398,7 +1345,6 @@ impl SortedIndexManager {
             .get(&(collection.to_string(), columns.to_vec()))
             .map(f)
     }
-
     pub fn memory_bytes(&self) -> u64 {
         let single: usize = self
             .indices
@@ -1414,7 +1360,6 @@ impl SortedIndexManager {
             .sum();
         (single + composite) as u64
     }
-
     pub fn build_composite(
         &self,
         collection: &str,
@@ -1423,7 +1368,6 @@ impl SortedIndexManager {
     ) -> usize {
         self.build_composite_with_model(collection, columns, entities, false)
     }
-
     pub(crate) fn build_composite_with_model(
         &self,
         collection: &str,
@@ -1449,7 +1393,6 @@ impl SortedIndexManager {
         self.install_composite_index(collection, columns, index);
         count
     }
-
     pub(crate) fn install_single_index(
         &self,
         collection: &str,
@@ -1460,7 +1403,6 @@ impl SortedIndexManager {
             .write()
             .insert((collection.to_string(), column.to_string()), index);
     }
-
     pub(crate) fn install_composite_index(
         &self,
         collection: &str,
@@ -1471,7 +1413,6 @@ impl SortedIndexManager {
             .write()
             .insert((collection.to_string(), columns.to_vec()), index);
     }
-
     pub(crate) fn with_composite_index_mut(
         &self,
         collection: &str,
@@ -1484,25 +1425,21 @@ impl SortedIndexManager {
             .map(f)
             .is_some()
     }
-
     pub fn has_composite_index(&self, collection: &str, columns: &[String]) -> bool {
         self.composite
             .read()
             .contains_key(&(collection.to_string(), columns.to_vec()))
     }
-
     pub(crate) fn drop_single(&self, collection: &str, column: &str) {
         self.indices
             .write()
             .remove(&(collection.to_string(), column.to_string()));
     }
-
     pub(crate) fn drop_composite(&self, collection: &str, columns: &[String]) {
         self.composite
             .write()
             .remove(&(collection.to_string(), columns.to_vec()));
     }
-
     pub fn list_composite_columns(&self, collection: &str) -> Vec<Vec<String>> {
         let mut out: Vec<Vec<String>> = self
             .composite
@@ -1514,7 +1451,6 @@ impl SortedIndexManager {
         out.sort();
         out
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn composite_skip_scan_lookup(
         &self,
@@ -1539,7 +1475,6 @@ impl SortedIndexManager {
         })
         .flatten()
     }
-
     pub fn composite_skip_scan_is_viable(
         &self,
         collection: &str,
@@ -1560,7 +1495,6 @@ impl SortedIndexManager {
         })
         .unwrap_or(false)
     }
-
     pub fn composite_prefix_range_lookup(
         &self,
         collection: &str,
@@ -1574,7 +1508,6 @@ impl SortedIndexManager {
             idx.prefix_range(prefix, low, high, limit)
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn composite_prefix_range_window(
         &self,
@@ -1591,7 +1524,6 @@ impl SortedIndexManager {
             idx.prefix_range_window(prefix, low, high, descending, skip, dst)
         })
     }
-
     pub fn composite_prefix_eq_lookup(
         &self,
         collection: &str,
@@ -1601,7 +1533,6 @@ impl SortedIndexManager {
     ) -> Option<Vec<EntityId>> {
         self.with_composite(collection, columns, |idx| idx.prefix_eq(prefix, limit))
     }
-
     pub fn composite_entity_update(
         &self,
         collection: &str,
@@ -1614,7 +1545,6 @@ impl SortedIndexManager {
             collection, columns, entity_id, old_fields, new_fields, false,
         );
     }
-
     pub(crate) fn composite_entity_update_with_model(
         &self,
         collection: &str,
@@ -1655,7 +1585,6 @@ impl SortedIndexManager {
             (None, None) => {}
         });
     }
-
     pub fn composite_entity_insert(
         &self,
         collection: &str,
@@ -1668,7 +1597,6 @@ impl SortedIndexManager {
             }
         }
     }
-
     fn composite_insert_one(
         &self,
         collection: &str,
@@ -1681,7 +1609,6 @@ impl SortedIndexManager {
             idx.insert_fields_with_model(columns, entity_id, fields, is_document);
         });
     }
-
     pub fn composite_insert_batch(
         &self,
         collection: &str,
@@ -1690,7 +1617,6 @@ impl SortedIndexManager {
     ) {
         self.composite_insert_batch_with_model(collection, columns, rows, false);
     }
-
     pub(crate) fn composite_insert_batch_with_model(
         &self,
         collection: &str,
@@ -1704,7 +1630,6 @@ impl SortedIndexManager {
             }
         });
     }
-
     pub fn build_index(
         &self,
         collection: &str,
@@ -1726,7 +1651,6 @@ impl SortedIndexManager {
         self.install_single_index(collection, column, index);
         count
     }
-
     pub fn entry_count(&self, collection: &str, columns: &[String]) -> Option<usize> {
         if columns.len() > 1 {
             self.with_composite(collection, columns, SortedCompositeIndex::len)
@@ -1734,7 +1658,6 @@ impl SortedIndexManager {
             self.with_index(collection, columns.first()?, SortedColumnIndex::len)
         }
     }
-
     pub(crate) fn range_lookup(
         &self,
         collection: &str,
@@ -1745,7 +1668,6 @@ impl SortedIndexManager {
         self.with_index(collection, column, |idx| idx.range(low, high))
             .flatten()
     }
-
     pub(crate) fn gt_lookup(
         &self,
         collection: &str,
@@ -1755,7 +1677,6 @@ impl SortedIndexManager {
         self.with_index(collection, column, |idx| idx.greater_than(threshold))
             .flatten()
     }
-
     pub(crate) fn ge_lookup(
         &self,
         collection: &str,
@@ -1765,7 +1686,6 @@ impl SortedIndexManager {
         self.with_index(collection, column, |idx| idx.greater_equal(threshold))
             .flatten()
     }
-
     pub(crate) fn lt_lookup(
         &self,
         collection: &str,
@@ -1775,7 +1695,6 @@ impl SortedIndexManager {
         self.with_index(collection, column, |idx| idx.less_than(threshold))
             .flatten()
     }
-
     pub(crate) fn le_lookup(
         &self,
         collection: &str,
@@ -1785,7 +1704,6 @@ impl SortedIndexManager {
         self.with_index(collection, column, |idx| idx.less_equal(threshold))
             .flatten()
     }
-
     pub(crate) fn in_lookup_limited(
         &self,
         collection: &str,
@@ -1798,7 +1716,6 @@ impl SortedIndexManager {
         })
         .flatten()
     }
-
     pub(crate) fn range_lookup_values(
         &self,
         collection: &str,
@@ -1813,7 +1730,6 @@ impl SortedIndexManager {
         })
         .flatten()
     }
-
     pub(super) fn highest_whole_number(&self, collection: &str, column: &str) -> Option<i64> {
         self.with_index(collection, column, |index| {
             [CanonicalKeyFamily::Integer, CanonicalKeyFamily::BigInt]
@@ -1830,7 +1746,6 @@ impl SortedIndexManager {
                 .unwrap_or(0)
         })
     }
-
     pub(crate) fn compare_lookup_values(
         &self,
         collection: &str,
@@ -1854,7 +1769,6 @@ impl SortedIndexManager {
         })
         .flatten()
     }
-
     pub(crate) fn in_lookup_values(
         &self,
         collection: &str,
@@ -1866,13 +1780,11 @@ impl SortedIndexManager {
             idx.in_lookup_values(values, limit)
         })
     }
-
     pub fn has_index(&self, collection: &str, column: &str) -> bool {
         self.indices
             .read()
             .contains_key(&(collection.to_string(), column.to_string()))
     }
-
     pub fn supports_mixed_integral_ranges(&self, collection: &str, column: &str) -> bool {
         self.with_index(
             collection,
@@ -1881,7 +1793,6 @@ impl SortedIndexManager {
         )
         .unwrap_or(false)
     }
-
     pub(crate) fn insert_one(
         &self,
         collection: &str,
@@ -1893,7 +1804,6 @@ impl SortedIndexManager {
             Self::insert_into_index(index, value, entity_id);
         });
     }
-
     pub(crate) fn delete_one(
         &self,
         collection: &str,
@@ -1905,7 +1815,6 @@ impl SortedIndexManager {
             Self::delete_from_index(index, value, entity_id);
         });
     }
-
     pub(crate) fn with_index_mut(
         &self,
         collection: &str,
@@ -1965,13 +1874,11 @@ impl RegisteredIndex {
     pub(crate) fn is_hash(&self) -> bool {
         matches!(self.method, IndexMethodKind::Hash)
     }
-
     fn is_cron_on(&self, table: &str, column: &str) -> bool {
         self.collection == table
             && self.method == IndexMethodKind::Cron
             && self.columns.first().is_some_and(|col| col == column)
     }
-
     pub fn hash_lookup_name(&self) -> Cow<'_, str> {
         match self.method {
             IndexMethodKind::BTree => Cow::Owned(format!("{}_hash", self.name)),
@@ -1981,7 +1888,6 @@ impl RegisteredIndex {
             | IndexMethodKind::H3 { .. } => Cow::Borrowed(self.name.as_str()),
         }
     }
-
     fn composite_key_pocket(&self) -> Option<Cow<'_, str>> {
         let has_pocket = match self.method {
             IndexMethodKind::Hash => true,
@@ -2134,7 +2040,6 @@ impl CheckpointGate {
             _same_thread: PhantomData,
         }
     }
-
     fn admit_checkpoint(self: &Arc<Self>, wait: Duration) -> Option<CheckpointAdmission> {
         if MUTATION_ADMISSIONS.with(|held| held.get() != 0) {
             return None;
@@ -2235,7 +2140,6 @@ impl Publications {
         open.push(xid);
         self.count.store(open.len() as u32, Ordering::Release);
     }
-
     fn end(&self, xid: u64) {
         let mut open = self.open.lock();
         if let Some(position) = open.iter().position(|other| *other == xid) {
@@ -2244,7 +2148,6 @@ impl Publications {
         self.count.store(open.len() as u32, Ordering::Release);
         self.ended.notify_all();
     }
-
     fn await_visible(&self, snapshot: Option<&Snapshot>) -> bool {
         if self.count.load(Ordering::Acquire) == 0 {
             return true;
@@ -2338,7 +2241,6 @@ impl IndexStore {
             mutation_hook: Mutex::new(None),
         }
     }
-
     pub(crate) fn clear_all(&self) {
         let _guard = self.lifecycle_transition.lock();
         self.uuid_columns.write().clear();
@@ -2369,11 +2271,9 @@ impl IndexStore {
             watermark.notify.notify_waiters();
         }
     }
-
     fn collection_indexed_watermark(&self, collection: &str) -> Arc<CollectionIndexedWatermark> {
         get_or_default_map(&self.collection_indexed_watermarks, collection)
     }
-
     pub fn record_collection_indexed_lsn(&self, collection: &str, lsn: u64) {
         let watermark = self.collection_indexed_watermark(collection);
         let prev = watermark.indexed_lsn.fetch_max(lsn, Ordering::Release);
@@ -2382,18 +2282,15 @@ impl IndexStore {
             watermark.notify.notify_waiters();
         }
     }
-
     pub fn collection_indexed_lsn(&self, collection: &str) -> u64 {
         self.collection_indexed_watermarks
             .read()
             .get(collection)
             .map_or(0, |w| w.indexed_lsn.load(Ordering::Acquire))
     }
-
     pub fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.collection_indexed_watermark(collection).notify)
     }
-
     pub async fn wait_for_collection_indexed_lsn(
         &self,
         collection: &str,
@@ -2423,7 +2320,6 @@ impl IndexStore {
             .await
             .unwrap_or_else(|_| watermark.indexed_lsn.load(Ordering::Acquire) >= min_lsn)
     }
-
     pub(super) fn bind_uuid_columns(&self, collection: &str, db: &RedDB) {
         let names = declared_uuid_columns(db, collection);
         let mut columns = self.uuid_columns.write();
@@ -2450,7 +2346,6 @@ impl IndexStore {
         self.document_collections_count.load(Ordering::Acquire) != 0
             && self.document_collections.read().contains(collection)
     }
-
     pub(super) fn bound_fields<'a>(
         &self,
         collection: &str,
@@ -2467,7 +2362,6 @@ impl IndexStore {
         }
         result
     }
-
     pub(crate) fn bind_column_value(
         &self,
         collection: &str,
@@ -2476,33 +2370,26 @@ impl IndexStore {
     ) -> Option<Value> {
         legacy_index_uuid(self.uuid_columns.read().get(collection)?, column, value)
     }
-
     fn collection_mutation_state(&self, collection: &str) -> Arc<CollectionMutationState> {
         get_or_default_map(&self.collection_mutations, collection)
     }
-
     pub(crate) fn admit_mutation(&self) -> MutationAdmission {
         self.checkpoint_gate.admit_mutation(MUTATION_ADMISSION_WAIT)
     }
-
     pub(crate) fn admit_checkpoint(&self) -> Option<CheckpointAdmission> {
         self.checkpoint_gate
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
     }
-
     #[cfg(test)]
     pub(crate) fn checkpoint_closed_the_gate(&self) -> bool {
         self.checkpoint_gate.state.lock().checkpoint
     }
-
     pub(crate) fn begin_indexed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
         self.begin_mutation(collection, false)
     }
-
     pub(crate) fn begin_listed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
         self.begin_mutation(collection, true)
     }
-
     fn begin_mutation(&self, collection: &str, listed: bool) -> IndexedMutationGuard<'_> {
         let admission = self.admit_mutation();
         let state = self.collection_mutation_state(collection);
@@ -2517,7 +2404,6 @@ impl IndexStore {
         }
         IndexedMutationGuard(self, state, Interval::Mutation { listed }, admission)
     }
-
     pub(crate) fn begin_insert_publication(
         &self,
         collection: &str,
@@ -2528,7 +2414,6 @@ impl IndexStore {
         state.inserting.begin(xid);
         IndexedMutationGuard(self, state, Interval::Insert(xid), admission)
     }
-
     pub(crate) fn begin_update_publication(
         &self,
         collection: &str,
@@ -2539,7 +2424,6 @@ impl IndexStore {
         state.updating.begin(xid);
         IndexedMutationGuard(self, state, Interval::Update(xid), admission)
     }
-
     pub(crate) fn await_insert_publications(
         &self,
         collection: &str,
@@ -2548,12 +2432,10 @@ impl IndexStore {
         let state = self.collection_mutations.read().get(collection).cloned();
         state.is_none_or(|state| state.inserting.await_visible(snapshot))
     }
-
     pub(crate) fn await_update_publications(&self, collection: &str, snapshot: &Snapshot) -> bool {
         let state = self.collection_mutations.read().get(collection).cloned();
         state.is_none_or(|state| state.updating.await_visible(Some(snapshot)))
     }
-
     pub(crate) fn unlisted_mutation_generation(&self, collection: &str) -> Option<u64> {
         let states = self.collection_mutations.read();
         let mut generation = 0u64;
@@ -2568,11 +2450,9 @@ impl IndexStore {
         }
         Some(generation)
     }
-
     pub(crate) fn begin_unscoped_indexed_mutation(&self) -> IndexedMutationGuard<'_> {
         self.begin_indexed_mutation(UNSCOPED_MUTATION)
     }
-
     pub(crate) fn indexed_mutation_active_for(&self, collection: &str) -> bool {
         let states = self.collection_mutations.read();
         [collection, UNSCOPED_MUTATION].iter().any(|key| {
@@ -2581,14 +2461,12 @@ impl IndexStore {
                 .is_some_and(|state| state.active.load(Ordering::SeqCst) != 0)
         })
     }
-
     pub(crate) fn has_pending_insert_publications(&self, collection: &str) -> bool {
         self.collection_mutations
             .read()
             .get(collection)
             .is_some_and(|state| state.has_pending_inserts())
     }
-
     pub(crate) fn indexed_mutation_generation_for(&self, collection: &str) -> u64 {
         let states = self.collection_mutations.read();
         [collection, UNSCOPED_MUTATION]
@@ -2600,15 +2478,12 @@ impl IndexStore {
             })
             .fold(0, u64::wrapping_add)
     }
-
     pub(crate) fn indexed_mutation_active(&self) -> bool {
         self.indexed_mutations_active.load(Ordering::SeqCst) != 0
     }
-
     pub(crate) fn indexed_mutation_generation(&self) -> u64 {
         self.indexed_mutation_generation.load(Ordering::SeqCst)
     }
-
     pub(crate) fn collection_mutation_handles(
         &self,
         collection: &str,
@@ -2618,29 +2493,24 @@ impl IndexStore {
             self.collection_mutation_state(UNSCOPED_MUTATION),
         )
     }
-
     pub(crate) fn collection_indexes_queryable(&self, collection: &str) -> bool {
         self.non_queryable_count.load(Ordering::Acquire) == 0
             || !self.non_queryable_collections.read().contains(collection)
     }
-
     pub(crate) fn lifecycle_transition(&self) -> MutexGuard<'_, ()> {
         self.lifecycle_transition.lock()
     }
-
     pub(crate) fn mark_collection_non_queryable(&self, collection: &str) {
         let mut set = self.non_queryable_collections.write();
         set.insert(collection.to_string());
         self.non_queryable_count.store(set.len(), Ordering::Release);
     }
-
     pub(crate) fn mark_collection_incomplete(&self, collection: &str) {
         self.incomplete_collections
             .lock()
             .insert(collection.to_string());
         self.mark_collection_non_queryable(collection);
     }
-
     pub(crate) fn forget_incomplete_collection(&self, collection: &str) {
         if self.non_queryable_count.load(Ordering::Acquire) == 0
             || !self.incomplete_collections.lock().remove(collection)
@@ -2651,7 +2521,6 @@ impl IndexStore {
         set.remove(collection);
         self.non_queryable_count.store(set.len(), Ordering::Release);
     }
-
     pub(crate) fn replace_non_queryable_collections(
         &self,
         collections: impl IntoIterator<Item = String>,
@@ -2667,7 +2536,6 @@ impl IndexStore {
             .store(current.len(), Ordering::Release);
         true
     }
-
     pub(super) fn publish_concurrent_btree(&self, table: &str, prepared: Self) {
         let _publication = self.begin_indexed_mutation(table);
         let prepared_lsn = prepared.collection_indexed_lsn(table);
@@ -2694,7 +2562,6 @@ impl IndexStore {
             self.record_collection_indexed_lsn(table, prepared_lsn);
         }
     }
-
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
         let _indexed_mutation = self.begin_indexed_mutation(collection);
         let prepared_lsn = prepared.collection_indexed_lsn(collection);
@@ -2743,36 +2610,30 @@ impl IndexStore {
             self.record_collection_indexed_lsn(collection, prepared_lsn);
         }
     }
-
     #[cfg(test)]
     pub(crate) fn set_mutation_test_hook(&self, hook: Option<MutationTestHook>) {
         *self.mutation_hook.lock() = hook;
     }
-
     #[cfg(test)]
     pub(crate) fn mutation_test_hook(&self, collection: &str, phase: MutationTestPhase) {
         if let Some(hook) = self.mutation_hook.lock().clone() {
             hook(collection, phase);
         }
     }
-
     pub(crate) fn collection_topology_lock(
         &self,
         collection: &str,
     ) -> super::lock_order::CollectionTopology {
         get_or_default_map(&self.topology, collection)
     }
-
     pub(crate) fn has_uuid_columns(&self, collection: &str) -> bool {
         self.uuid_columns.read().contains_key(collection)
     }
-
     fn has_single_id_index(&self, collection: &str) -> bool {
         self.registry.read().values().any(|idx| {
             idx.collection == collection && idx.columns.len() == 1 && idx.columns[0] == "id"
         })
     }
-
     pub(crate) fn needs_auto_id_index(
         &self,
         collection: &str,
@@ -2783,7 +2644,6 @@ impl IndexStore {
             && fields.iter().any(|(name, _)| name == "id")
             && !self.has_single_id_index(collection)
     }
-
     pub(crate) fn needs_auto_id_index_for_schema(
         &self,
         collection: &str,
@@ -2792,7 +2652,6 @@ impl IndexStore {
     ) -> bool {
         enabled && schema.iter().any(|name| name == "id") && !self.has_single_id_index(collection)
     }
-
     pub fn memory_bytes(&self) -> u64 {
         self.hash
             .memory_bytes()
@@ -2813,7 +2672,6 @@ impl IndexStore {
                     .sum::<u64>(),
             )
     }
-
     fn index_is_paged(&self, index: &RegisteredIndex) -> bool {
         (self.hash.has_paged_providers() && self.hash.is_paged(&index.collection, &index.name))
             || (self.has_paged_btrees.load(Ordering::Acquire)
@@ -2821,7 +2679,6 @@ impl IndexStore {
                     collection == &index.collection && name == &index.name
                 }))
     }
-
     pub(crate) fn estimate_insert_growth<'a>(
         &self,
         collection: &str,
@@ -2859,7 +2716,6 @@ impl IndexStore {
         }
         growth
     }
-
     pub(crate) fn estimate_collection_restore_growth(
         &self,
         collection: &str,
@@ -2891,12 +2747,10 @@ impl IndexStore {
                     .collect()
             })
             .collect();
-
         let is_document = self.is_document_collection(collection);
         let check_row_bytes =
             manager.has_backing() || manager.resident_bytes() > read_bytes_max as u64;
         let (mut growth, mut row_count, mut failure) = (0u64, 0usize, None);
-
         manager.try_for_each_entity(read_bytes_max, |entity| {
             if !matches!(
                 entity.kind,
@@ -2977,7 +2831,6 @@ impl IndexStore {
         })?;
         failure.map_or(Ok((growth, row_count)), Err)
     }
-
     pub(crate) fn try_backfill_collection_restore_direct(
         &self,
         collection: &str,
@@ -3121,7 +2974,6 @@ impl IndexStore {
         }
         Ok(true)
     }
-
     pub(crate) fn estimate_columnar_insert_growth(
         &self,
         collection: &str,
@@ -3184,7 +3036,6 @@ impl IndexStore {
         }
         growth
     }
-
     pub(crate) fn estimate_update_growth(
         &self,
         collection: &str,
@@ -3220,7 +3071,6 @@ impl IndexStore {
             .map(|index| estimate_registered_index_growth(index, &after))
             .fold(0, u64::saturating_add)
     }
-
     fn create_hash_table(
         &self,
         collection: &str,
@@ -3236,7 +3086,6 @@ impl IndexStore {
             })
             .map_err(|e| e.to_string())
     }
-
     pub fn create_index(
         &self,
         name: &str,
@@ -3271,7 +3120,6 @@ impl IndexStore {
             }
             Ok(count)
         };
-
         match method {
             IndexMethodKind::Cron => {
                 crate::bail_if!(
@@ -3349,7 +3197,6 @@ impl IndexStore {
             }
         }
     }
-
     pub(crate) fn create_index_streaming<F>(
         &self,
         name: &str,
@@ -3432,7 +3279,6 @@ impl IndexStore {
             _ => Err("unsupported streaming index configuration".to_string()),
         }
     }
-
     pub fn drop_index(&self, name: &str, collection: &str) -> bool {
         let _indexed_mutation = self.begin_indexed_mutation(collection);
         let mut registry = self.registry.write();
@@ -3465,7 +3311,6 @@ impl IndexStore {
         }
         true
     }
-
     pub(super) fn drop_unused_sorted(
         &self,
         registry: &HashMap<(String, String), RegisteredIndex>,
@@ -3487,13 +3332,11 @@ impl IndexStore {
             _ => self.sorted.drop_composite(collection, columns),
         }
     }
-
     pub fn register(&self, info: RegisteredIndex) {
         self.registry
             .write()
             .insert((info.collection.clone(), info.name.clone()), info);
     }
-
     pub fn hash_lookup(
         &self,
         collection: &str,
@@ -3504,7 +3347,6 @@ impl IndexStore {
             .lookup_owned(collection, index_name, key)
             .map_err(|err| err.to_string())
     }
-
     pub fn bitmap_lookup(
         &self,
         collection: &str,
@@ -3515,7 +3357,6 @@ impl IndexStore {
             .lookup(collection, column, value)
             .map_err(|err| err.to_string())
     }
-
     pub fn bitmap_count(
         &self,
         collection: &str,
@@ -3526,20 +3367,17 @@ impl IndexStore {
             .count(collection, column, value)
             .map_err(|err| err.to_string())
     }
-
     pub(super) fn install_cron_index(&self, table: &str, name: &str, index: CronIndex) {
         self.cron
             .write()
             .insert((table.to_owned(), name.to_owned()), index);
     }
-
     pub(super) fn has_cron_index(&self, table: &str, column: &str) -> bool {
         self.registry
             .read()
             .values()
             .any(|idx| idx.is_cron_on(table, column))
     }
-
     pub(super) fn cron_candidates(
         &self,
         collection: &str,
@@ -3553,7 +3391,6 @@ impl IndexStore {
             .find(|(_, idx)| idx.is_cron_on(collection, column))?;
         self.cron.read().get(key)?.candidates(start, end)
     }
-
     fn update_cron_postings(
         &self,
         idx: &RegisteredIndex,
@@ -3568,7 +3405,6 @@ impl IndexStore {
         index.update(id, value, insert);
         Ok(())
     }
-
     pub fn find_index_for_column(&self, collection: &str, column: &str) -> Option<RegisteredIndex> {
         self.registry
             .read()
@@ -3580,7 +3416,6 @@ impl IndexStore {
             })
             .cloned()
     }
-
     pub(crate) fn find_hash_index_for_column(
         &self,
         collection: &str,
@@ -3599,7 +3434,6 @@ impl IndexStore {
             })
             .cloned()
     }
-
     pub fn list_indices(&self, collection: &str) -> Vec<RegisteredIndex> {
         self.registry
             .read()
@@ -3608,7 +3442,6 @@ impl IndexStore {
             .cloned()
             .collect()
     }
-
     pub fn has_any_index_for_collection(&self, collection: &str) -> bool {
         self.has_paged_btrees.load(Ordering::Acquire)
             || self.hash.has_paged_providers()
@@ -3618,11 +3451,9 @@ impl IndexStore {
                 .values()
                 .any(|idx| idx.collection == collection)
     }
-
     pub(crate) fn list_all_indices(&self) -> Vec<RegisteredIndex> {
         self.registry.read().values().cloned().collect()
     }
-
     pub(crate) fn unique_indexes(&self, collection: &str) -> Vec<RegisteredIndex> {
         self.registry
             .read()
@@ -3631,14 +3462,12 @@ impl IndexStore {
             .cloned()
             .collect()
     }
-
     pub(crate) fn has_unique_index(&self, collection: &str) -> bool {
         self.registry
             .read()
             .values()
             .any(|index| is_enforced_unique(collection, index))
     }
-
     pub(crate) fn touches_unique_index(
         &self,
         collection: &str,
@@ -3653,7 +3482,6 @@ impl IndexStore {
                 })
         })
     }
-
     pub fn entries_indexed(&self, index: &RegisteredIndex) -> Option<u64> {
         if self.index_is_paged(index) {
             return None;
@@ -3680,7 +3508,6 @@ impl IndexStore {
                 .map_or(0, |s| s.entity_count as u64),
         })
     }
-
     pub fn indexed_columns_set(&self, collection: &str) -> HashSet<String> {
         self.registry
             .read()
@@ -3689,7 +3516,6 @@ impl IndexStore {
             .flat_map(|idx| idx.columns.iter().cloned())
             .collect()
     }
-
     pub fn indexed_columns_set_with_parents(&self, collection: &str) -> HashSet<String> {
         let mut out = self.indexed_columns_set(collection);
         let dotted: Vec<String> = out.iter().filter(|c| c.contains('.')).cloned().collect();
@@ -3705,7 +3531,6 @@ impl IndexStore {
         }
         out
     }
-
     fn insert_single_column_batch<'a, I>(
         &self,
         collection: &str,
@@ -3787,7 +3612,6 @@ impl IndexStore {
             }
         }
     }
-
     pub fn index_entity_insert_batch(
         &self,
         collection: &str,
@@ -3872,7 +3696,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub fn index_entity_insert_columnar_batch(
         &self,
         collection: &str,
@@ -3993,7 +3816,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     fn delete_direct_entities<'a, I>(
         &self,
         collection: &str,
@@ -4094,7 +3916,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     fn direct_delete_indexes<'a>(
         &self,
         collection: &str,
@@ -4117,7 +3938,6 @@ impl IndexStore {
         }
         Some(relevant)
     }
-
     pub fn index_entity_delete_batch(
         &self,
         collection: &str,
@@ -4148,7 +3968,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub fn index_entity_delete_from_manager(
         &self,
         collection: &str,
@@ -4183,7 +4002,6 @@ impl IndexStore {
         let entities: Vec<UnifiedEntity> = ids.iter().filter_map(|&id| manager.get(id)).collect();
         self.index_entity_delete_batch(collection, &entities)
     }
-
     pub fn index_entity_insert(
         &self,
         collection: &str,
@@ -4194,7 +4012,6 @@ impl IndexStore {
         self.paged_btree_overlay_insert(collection, entity_id, fields.as_ref())?;
         self.mutate_column_entries(collection, entity_id, fields.as_ref(), true)
     }
-
     fn mutate_hash_slice(
         &self,
         collection: &str,
@@ -4212,7 +4029,6 @@ impl IndexStore {
             Ok(())
         }
     }
-
     fn mutate_column_entries(
         &self,
         collection: &str,
@@ -4324,7 +4140,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub fn index_entity_delete(
         &self,
         collection: &str,
@@ -4333,7 +4148,6 @@ impl IndexStore {
     ) -> Result<(), String> {
         self.index_entity_delete_with_logical_id(collection, entity_id, entity_id, fields)
     }
-
     pub(crate) fn index_entity_delete_with_logical_id(
         &self,
         collection: &str,
@@ -4362,7 +4176,6 @@ impl IndexStore {
         self.paged_btree_overlay_delete(collection, entity_id, fields)?;
         self.mutate_column_entries(collection, entity_id, fields, false)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn replace_hash_posting(
         &self,
@@ -4399,7 +4212,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     fn require_sorted(&self, collection: &str, col: &str) -> Result<(), String> {
         crate::bail_if!(
             !self.sorted.has_index(collection, col),
@@ -4407,7 +4219,6 @@ impl IndexStore {
         );
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn replace_hash_val(
         &self,
@@ -4437,7 +4248,6 @@ impl IndexStore {
             keep_old,
         )
     }
-
     pub fn index_entity_replace_version(
         &self,
         collection: &str,
@@ -4451,7 +4261,6 @@ impl IndexStore {
         let old_fields = old_fields.as_ref();
         let new_fields = self.bound_fields(collection, new_fields);
         let new_fields = new_fields.as_ref();
-
         let moved = self.moved_unique_columns(collection, old_fields, new_fields);
         let keep_moved = !moved.is_empty() && open();
         if keep_moved {
@@ -4480,7 +4289,6 @@ impl IndexStore {
             }
             self.hash.note_paged_retired(collection, old_id);
         }
-
         let is_document = self.is_document_collection(collection);
         let registry = self.registry.read();
         for idx in registry
@@ -4526,7 +4334,6 @@ impl IndexStore {
             if composite_btree {
                 continue;
             }
-
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
             let old_val = index_field_value_for_entity(old_fields, col, is_document, old_id);
             let new_val = index_field_value_for_entity(new_fields, col, is_document, new_id);
@@ -4600,7 +4407,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     fn moved_unique_columns(
         &self,
         collection: &str,
@@ -4629,7 +4435,6 @@ impl IndexStore {
         }
         moved
     }
-
     pub(crate) fn forget_moved_keys(&self, old_ids: impl IntoIterator<Item = EntityId>) {
         for old_id in old_ids {
             let Some((collection, fields)) = self.take_moved_keys(old_id) else {
@@ -4645,7 +4450,6 @@ impl IndexStore {
             }
         }
     }
-
     fn take_moved_keys(&self, old_id: EntityId) -> Option<(String, Vec<(String, Value)>)> {
         if self.moved_key_count.load(Ordering::Acquire) == 0 {
             return None;
@@ -4655,7 +4459,6 @@ impl IndexStore {
         self.moved_key_count.store(held.len(), Ordering::Release);
         taken
     }
-
     fn mutate_unmodified_secondary_version(
         &self,
         collection: &str,
@@ -4714,7 +4517,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub fn insert_unmodified_secondary_version(
         &self,
         collection: &str,
@@ -4724,7 +4526,6 @@ impl IndexStore {
     ) -> Result<(), String> {
         self.mutate_unmodified_secondary_version(collection, skip_index_name, new_id, fields, true)
     }
-
     pub(crate) fn index_entity_undo_version(
         &self,
         collection: &str,
@@ -4769,7 +4570,6 @@ impl IndexStore {
         });
         removed.and(restored)
     }
-
     pub fn remove_unmodified_secondary_version(
         &self,
         collection: &str,
@@ -4779,7 +4579,6 @@ impl IndexStore {
     ) -> Result<(), String> {
         self.mutate_unmodified_secondary_version(collection, skip_index_name, old_id, fields, false)
     }
-
     pub fn index_entity_update(
         &self,
         collection: &str,
@@ -4874,7 +4673,6 @@ impl IndexedWatermarkProvider for IndexStore {
     fn collection_indexed_lsn(&self, collection: &str) -> u64 {
         IndexStore::collection_indexed_lsn(self, collection)
     }
-
     fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
         IndexStore::collection_indexed_notify(self, collection)
     }
@@ -4888,7 +4686,6 @@ impl IndexStore {
     ) -> Option<Value> {
         index_field_value(fields, column).map(Cow::into_owned)
     }
-
     pub fn augment_body_derived_index_fields(
         &self,
         fields: &[(String, Value)],
@@ -4896,7 +4693,6 @@ impl IndexStore {
     ) -> Vec<(String, Value)> {
         augment_fields(fields, indexed_cols, |col| index_field_value(fields, col))
     }
-
     pub fn augment_body_derived_index_fields_for_entity(
         &self,
         collection: &str,
@@ -4965,7 +4761,6 @@ impl<'a> DirectBackfill<'a> {
     fn slot(&self, col: &str) -> Option<usize> {
         self.schema.and_then(|s| s.iter().position(|c| c == col))
     }
-
     fn get<'r>(
         &self,
         row: &'r crate::storage::RowData,
@@ -4979,7 +4774,6 @@ impl<'a> DirectBackfill<'a> {
                 .map_or(Cow::Borrowed(raw), Cow::Owned),
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn fill_hash(
         &self,
@@ -5015,7 +4809,6 @@ impl<'a> DirectBackfill<'a> {
         .map_err(RedDBError::internal)?;
         failure.map_or(Ok(()), Err)
     }
-
     fn scan(
         &self,
         mut on_row: impl FnMut(&UnifiedEntity, &crate::storage::RowData) -> RedDBResult<()>,
@@ -5160,7 +4953,6 @@ pub(crate) fn index_field_value_from<'a>(
     if !column.contains('.') {
         return None;
     }
-
     let segments = super::join_filter::parse_runtime_document_path(column);
     let (root, tail) = segments.split_first()?;
     if tail.is_empty() {
@@ -5529,42 +5321,33 @@ pub(crate) fn value_to_bytes(value: &Value) -> Vec<u8> {
 mod tests {
     use super::*;
     use IndexMethodKind::*;
-
     fn id(n: u64) -> EntityId {
         EntityId::new(n)
     }
-
     fn int(n: i64) -> Value {
         Value::Integer(n)
     }
-
     fn txt(s: &str) -> Value {
         Value::text(s)
     }
-
     fn row(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
         pairs
             .iter()
             .map(|(k, v)| ((*k).into(), v.clone()))
             .collect()
     }
-
     fn cols(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| (*s).into()).collect()
     }
-
     fn ids(values: &[EntityId]) -> Vec<u64> {
         values.iter().map(|e| e.raw()).collect()
     }
-
     fn ks(s: &str) -> CanonicalKey {
         value_to_sorted_key(&txt(s)).unwrap()
     }
-
     fn ki(n: i64) -> CanonicalKey {
         value_to_sorted_key(&int(n)).unwrap()
     }
-
     fn reg(s: &IndexStore, n: &str, c: &str, cs: &[&str], m: IndexMethodKind, u: bool) {
         s.register(RegisteredIndex {
             name: n.into(),
@@ -5574,22 +5357,18 @@ mod tests {
             unique: u,
         });
     }
-
     fn add_idx(s: &IndexStore, n: &str, c: &str, cs: &[&str], m: IndexMethodKind, u: bool) {
         s.create_index(n, c, &cols(cs), m, u, &[]).unwrap();
         reg(s, n, c, cs, m, u);
     }
-
     fn email_store() -> IndexStore {
         let s = IndexStore::new();
         add_idx(&s, "idx_email", "users", &["email"], Hash, false);
         s
     }
-
     fn email_ids(s: &IndexStore, key: &[u8]) -> Vec<u64> {
         ids(&s.hash_lookup("users", "idx_email", key).unwrap())
     }
-
     #[test]
     fn hash_index_key_single_column_keeps_the_historical_encoding() {
         let c = cols(&["id"]);
@@ -5600,7 +5379,6 @@ mod tests {
         assert_eq!(hash_index_key(&c, &row(&[("name", txt("x"))])), None);
         assert!(hash_index_key(&c, &row(&[("id", Value::Null)])).is_some());
     }
-
     #[test]
     fn hash_index_key_composite_covers_every_column_and_cannot_collide() {
         let c = cols(&["a", "b"]);
@@ -5609,7 +5387,6 @@ mod tests {
         assert_ne!(key("ab", "c"), key("a", "bc"));
         assert_eq!(key("x", "1"), key("x", "1"));
     }
-
     #[test]
     fn hash_index_key_composite_has_no_key_for_null_or_absent_columns() {
         let c = cols(&["a", "b"]);
@@ -5619,7 +5396,6 @@ mod tests {
         );
         assert_eq!(hash_index_key(&c, &row(&[("a", txt("x"))])), None);
     }
-
     #[test]
     fn unique_index_key_never_reserves_a_null_column() {
         let s = cols(&["id"]);
@@ -5630,7 +5406,6 @@ mod tests {
         let full = row(&[("a", txt("x")), ("b", txt("1"))]);
         assert_eq!(unique_index_key(&c, &full), hash_index_key(&c, &full));
     }
-
     #[test]
     fn first_duplicate_unique_key_reports_the_colliding_pair_and_skips_nulls() {
         let s = cols(&["id"]);
@@ -5643,7 +5418,6 @@ mod tests {
         ];
         assert_eq!(first_duplicate_unique_key(&s, &rows), Some((id(3), id(5))));
         assert_eq!(first_duplicate_unique_key(&s, &rows[..2]), None);
-
         let c = cols(&["a", "b"]);
         let tuples = vec![
             (id(1), row(&[("a", txt("x")), ("b", txt("1"))])),
@@ -5651,7 +5425,6 @@ mod tests {
         ];
         assert_eq!(first_duplicate_unique_key(&c, &tuples), None);
     }
-
     #[test]
     fn rebuilding_a_unique_btree_index_over_existing_duplicates_never_refuses() {
         for columns in [cols(&["id"]), cols(&["id", "grp"])] {
@@ -5668,7 +5441,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn composite_unique_btree_pocket_follows_insert_update_delete_and_drop() {
         let s = IndexStore::new();
@@ -5681,7 +5453,6 @@ mod tests {
             hash_index_key(&c, &new).unwrap(),
         );
         let lookup = |k: &[u8]| s.hash_lookup("rows", "ab_hash", k).unwrap();
-
         s.index_entity_insert("rows", id(7), &old).unwrap();
         assert_eq!(lookup(&ok), vec![id(7)]);
         s.index_entity_update("rows", id(7), &old, &new).unwrap();
@@ -5692,7 +5463,6 @@ mod tests {
         assert!(s.drop_index("ab", "rows"));
         assert!(s.hash_lookup("rows", "ab_hash", &nk).is_err());
     }
-
     #[test]
     fn composite_hash_index_is_rekeyed_from_the_full_rows_on_update_and_delete() {
         let s = IndexStore::new();
@@ -5704,7 +5474,6 @@ mod tests {
             s.hash_lookup("rows", "ab", &hash_index_key(&c, f).unwrap())
                 .unwrap()
         };
-
         s.index_entity_insert("rows", id(1), &old).unwrap();
         assert_eq!(lookup(&old), vec![id(1)]);
         s.index_entity_update("rows", id(1), &old, &new).unwrap();
@@ -5713,7 +5482,6 @@ mod tests {
         s.index_entity_delete("rows", id(1), &new).unwrap();
         assert!(lookup(&new).is_empty());
     }
-
     #[test]
     fn row_index_single_insert_updates_each_composite_once() {
         let s = IndexStore::new();
@@ -5726,7 +5494,6 @@ mod tests {
             assert_eq!(s.entries_indexed(&index), Some(1));
         }
     }
-
     #[test]
     fn row_index_estimates_cover_resident_growth_for_single_and_batch_writes() {
         for batch_size in [1, 16] {
@@ -5768,7 +5535,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn hash_lookup_selection_preserves_method_aware_index_discovery() {
         let s = IndexStore::new();
@@ -5793,7 +5559,6 @@ mod tests {
             "other_hash"
         );
     }
-
     #[test]
     fn composite_unique_backfill_estimate_covers_sorted_and_hash_backing() {
         let s = IndexStore::new();
@@ -5804,7 +5569,6 @@ mod tests {
         s.index_entity_insert("rows", id(1), &f).unwrap();
         assert!(est >= s.memory_bytes() - before);
     }
-
     #[test]
     fn row_index_auto_estimate_includes_header_and_stops_after_registration() {
         let s = IndexStore::new();
@@ -5824,7 +5588,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn row_index_key_size_matches_the_existing_encoding() {
         let uuid = Value::Uuid([0xaa; 16]);
@@ -5844,7 +5607,6 @@ mod tests {
             assert_eq!(value_to_bytes_len(&v), value_to_bytes(&v).len() as u64);
         }
     }
-
     fn assert_memory_accounting(manager: &SortedIndexManager) {
         let single: usize = manager
             .indices
@@ -5882,7 +5644,6 @@ mod tests {
             .sum();
         assert_eq!(manager.memory_bytes(), (single + composite) as u64);
     }
-
     #[test]
     fn memory_accounting_tracks_sorted_updates_deletes_and_rebuilds() {
         let m = SortedIndexManager::new();
@@ -5915,7 +5676,6 @@ mod tests {
         m.indices.write().clear();
         assert_eq!(m.memory_bytes(), 0);
     }
-
     #[test]
     fn h3_cell_value_encodes_geopoint_to_unsigned_cell() {
         let paris = Value::GeoPoint(48_856_600, 2_352_200);
@@ -5929,13 +5689,11 @@ mod tests {
         }
         assert_ne!(h3_cell_value(&paris, 12).unwrap(), cell);
     }
-
     #[test]
     fn h3_cell_value_rejects_non_geopoint() {
         assert!(h3_cell_value(&int(5), 9).is_none());
         assert!(h3_cell_value(&txt("48.8,2.3"), 9).is_none());
     }
-
     #[test]
     fn h3_cell_value_uses_shared_geo_recognition_for_json_objects() {
         let expected = Value::UnsignedInteger(crate::geo::h3::lat_lng_to_cell(48.8566, 2.3522, 9));
@@ -5949,7 +5707,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn h3_cell_value_rejects_shared_geo_non_goals() {
         for bytes in [
@@ -5964,7 +5721,6 @@ mod tests {
             assert_eq!(h3_cell_value(&Value::Json(bytes.to_vec()), 9), None);
         }
     }
-
     #[test]
     fn derive_h3_cell_entities_skips_missing_and_non_geo_rows() {
         let entities = vec![
@@ -5980,7 +5736,6 @@ mod tests {
         assert_eq!(derived[0].0, id(1));
         assert!(matches!(derived[0].1.first(), Some((c, Value::UnsignedInteger(_))) if c == "loc"));
     }
-
     #[test]
     fn test_sorted_key_supports_text_ranges() {
         let mut idx = SortedColumnIndex::new();
@@ -5994,7 +5749,6 @@ mod tests {
             vec![2, 3]
         );
     }
-
     #[test]
     fn test_sorted_index_disables_range_lookup_when_mixed_families_are_present() {
         let m = SortedIndexManager::new();
@@ -6005,7 +5759,6 @@ mod tests {
         m.build_index("numbers", "score", &rows);
         assert_eq!(m.range_lookup("numbers", "score", ki(0), ki(20)), None);
     }
-
     #[test]
     fn test_sorted_index_keeps_exact_in_lookup_when_mixed_families_are_present() {
         let m = SortedIndexManager::new();
@@ -6019,7 +5772,6 @@ mod tests {
             .unwrap();
         assert_eq!(ids(&matched), vec![1]);
     }
-
     #[test]
     fn test_index_entity_insert_errors_when_registered_hash_index_is_missing() {
         let s = IndexStore::new();
@@ -6030,7 +5782,6 @@ mod tests {
         assert!(err.contains("idx_email"));
         assert!(err.contains("users"));
     }
-
     #[test]
     fn test_index_entity_insert_batch_maintains_composite_btree() {
         let s = IndexStore::new();
@@ -6048,7 +5799,6 @@ mod tests {
             .unwrap();
         assert_eq!(ids(&found), vec![1, 3]);
     }
-
     #[test]
     fn test_index_entity_delete_removes_row_from_hash_index() {
         let s = email_store();
@@ -6058,7 +5808,6 @@ mod tests {
         s.index_entity_delete("users", id(7), &f).unwrap();
         assert!(email_ids(&s, b"a@b.com").is_empty());
     }
-
     #[test]
     fn test_index_entity_delete_tolerates_missing_index() {
         let s = IndexStore::new();
@@ -6066,7 +5815,6 @@ mod tests {
         s.index_entity_delete("users", id(1), &row(&[("email", txt("a@b.com"))]))
             .unwrap();
     }
-
     #[test]
     fn test_index_entity_update_moves_row_to_new_key() {
         let s = email_store();
@@ -6079,7 +5827,6 @@ mod tests {
         assert!(email_ids(&s, b"old@x.com").is_empty());
         assert_eq!(email_ids(&s, b"new@x.com"), vec![11]);
     }
-
     #[test]
     fn test_index_entity_update_skips_unchanged_columns() {
         let s = email_store();
@@ -6089,7 +5836,6 @@ mod tests {
             .unwrap();
         assert_eq!(email_ids(&s, b"a@b.com"), vec![13]);
     }
-
     #[test]
     fn test_index_entity_update_indexes_newly_added_column() {
         let s = email_store();
@@ -6097,7 +5843,6 @@ mod tests {
         s.index_entity_update("users", id(17), &[], &new).unwrap();
         assert_eq!(email_ids(&s, b"fresh@x.com"), vec![17]);
     }
-
     #[test]
     fn test_index_entity_update_removes_dropped_column() {
         let s = email_store();
@@ -6107,7 +5852,6 @@ mod tests {
         s.index_entity_update("users", id(19), &old, &[]).unwrap();
         assert!(email_ids(&s, b"bye@x.com").is_empty());
     }
-
     #[test]
     fn test_index_entity_update_ignores_non_indexed_column_changes() {
         let s = email_store();
@@ -6125,10 +5869,8 @@ mod checkpoint_gate_tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
-
     const LONG: Duration = Duration::from_secs(5);
     const SHORT: Duration = Duration::from_millis(60);
-
     fn spawn_timed<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
         thread::spawn(move || {
             let began = Instant::now();
@@ -6137,7 +5879,6 @@ mod checkpoint_gate_tests {
         .join()
         .unwrap()
     }
-
     #[test]
     fn a_statement_that_arrives_during_a_checkpoint_waits_before_it_marks_its_table() {
         let index = Arc::new(IndexStore::new());
@@ -6160,7 +5901,6 @@ mod checkpoint_gate_tests {
         writer.join().unwrap();
         assert!(!index.indexed_mutation_active_for("t"));
     }
-
     #[test]
     fn an_insert_that_arrives_during_a_checkpoint_waits_before_it_opens_its_window() {
         let index = Arc::new(IndexStore::new());
@@ -6177,12 +5917,10 @@ mod checkpoint_gate_tests {
         opened_rx.recv_timeout(LONG).unwrap();
         writer.join().unwrap();
     }
-
     #[test]
     fn a_checkpoint_lets_the_statements_inside_finish_and_gives_up_on_one_that_does_not() {
         let gate = Arc::new(CheckpointGate::default());
         let inside = gate.admit_mutation(LONG);
-
         let g = Arc::clone(&gate);
         let (admitted, waited) = spawn_timed(move || g.admit_checkpoint(SHORT).is_some());
         assert!(!admitted);
@@ -6190,14 +5928,12 @@ mod checkpoint_gate_tests {
         let g = Arc::clone(&gate);
         let (_, waited) = spawn_timed(move || drop(g.admit_mutation(LONG)));
         assert!(waited < Duration::from_secs(1));
-
         let g = Arc::clone(&gate);
         let checkpoint = thread::spawn(move || g.admit_checkpoint(LONG).is_some());
         thread::sleep(Duration::from_millis(30));
         drop(inside);
         assert!(checkpoint.join().unwrap());
     }
-
     #[test]
     fn a_checkpoint_that_holds_the_fence_does_not_wait_for_the_statements_inside() {
         let gate = Arc::new(CheckpointGate::default());
@@ -6215,7 +5951,6 @@ mod checkpoint_gate_tests {
         assert!(waited < Duration::from_secs(1));
         drop(inside);
     }
-
     #[test]
     fn a_statement_already_inside_and_the_checkpoint_itself_never_wait() {
         let gate = Arc::new(CheckpointGate::default());
@@ -6242,7 +5977,6 @@ mod checkpoint_gate_tests {
         assert!(holds);
         assert!(waited < Duration::from_secs(1));
     }
-
     #[test]
     fn a_statement_goes_ahead_when_the_checkpoint_outlasts_its_wait() {
         let gate = Arc::new(CheckpointGate::default());
@@ -6268,19 +6002,15 @@ mod checkpoint_gate_tests {
 #[cfg(test)]
 mod skip_scan_tests {
     use super::*;
-
     fn ki(n: i64) -> CanonicalKey {
         value_to_sorted_key(&Value::Integer(n)).unwrap()
     }
-
     fn ks(s: &str) -> CanonicalKey {
         value_to_sorted_key(&Value::text(s)).unwrap()
     }
-
     fn eq_b(k: &CanonicalKey) -> (Bound<&CanonicalKey>, Bound<&CanonicalKey>) {
         (Included(k), Included(k))
     }
-
     fn run_skip(
         idx: &SortedCompositeIndex,
         fixed: &[CanonicalKey],
@@ -6297,14 +6027,12 @@ mod skip_scan_tests {
             DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
         )
     }
-
     fn flds(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
         pairs
             .iter()
             .map(|(k, v)| ((*k).into(), v.clone()))
             .collect()
     }
-
     #[test]
     fn composite_skip_scan_pair_scalar_eq_and_range_visits_o_d_log_n() {
         let mut idx = SortedCompositeIndex::new();
@@ -6343,7 +6071,6 @@ mod skip_scan_tests {
         let (ids, st) = run_skip(&idx, &[], lead, 1, eq_b(&k1337)).unwrap();
         assert_eq!((ids, st.prefix_jumps, st.matched_ids), (ebnd, 3, 3));
     }
-
     #[test]
     fn composite_skip_scan_generic_3col_intermediate_skip_and_null_leading() {
         let mut idx = SortedCompositeIndex::new();
@@ -6352,7 +6079,6 @@ mod skip_scan_tests {
         let statuses = [Value::Null, Value::text("open"), Value::text("closed")];
         let (mut next_id, mut e50, mut eacme, mut elt3) =
             (1u64, Vec::new(), Vec::new(), Vec::new());
-
         for tenant in &tenants {
             for status in &statuses {
                 let mut push = |created: Value| {
@@ -6395,7 +6121,6 @@ mod skip_scan_tests {
         check(&[ks("acme")], (Included(&k10), Included(&k11)), eacme, 3);
         check(&[], (Unbounded, Excluded(&k3)), elt3, 9);
     }
-
     #[test]
     fn composite_skip_scan_high_cardinality_guardrail_aborts_cleanly() {
         let mut idx = SortedCompositeIndex::new();
@@ -6411,7 +6136,6 @@ mod skip_scan_tests {
         let cap = DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS;
         assert!(!idx.skip_scan_is_viable(&[], None, 1, CanonicalKeyFamily::Integer, cap));
     }
-
     #[test]
     fn composite_skip_scan_mixed_family_fails_closed() {
         let mut idx = SortedCompositeIndex::new();
@@ -6427,13 +6151,11 @@ mod skip_scan_tests {
 #[cfg(test)]
 mod indexed_lsn_tests {
     use super::*;
-
     #[test]
     fn collection_indexed_lsn_is_monotonic_per_collection_and_propagates_on_replace() {
         let store = IndexStore::new();
         assert_eq!(store.collection_indexed_lsn("orders"), 0);
         assert_eq!(store.collection_indexed_lsn("users"), 0);
-
         store.record_collection_indexed_lsn("orders", 7);
         assert_eq!(store.collection_indexed_lsn("orders"), 7);
         assert_eq!(store.collection_indexed_lsn("users"), 0);
@@ -6447,7 +6169,6 @@ mod indexed_lsn_tests {
         assert_eq!(provider.collection_indexed_lsn("orders"), 14);
         assert_eq!(provider.collection_indexed_lsn("users"), 0);
     }
-
     #[tokio::test]
     async fn wait_for_collection_indexed_lsn_wakes_immediately_without_polling() {
         let store = Arc::new(IndexStore::new());

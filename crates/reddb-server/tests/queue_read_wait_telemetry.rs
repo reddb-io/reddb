@@ -30,13 +30,11 @@ fn timeout_path_increments_started_and_timed_out_with_histogram_sample() {
     exec(&rt, "QUEUE GROUP CREATE qwt_timeout workers");
     let read = rt.exec("QUEUE READ qwt_timeout GROUP workers CONSUMER c1 COUNT 1 WAIT 120ms");
     assert!(read.result.records.is_empty());
-
     let snap = rt.queue_telemetry_snapshot();
     assert_eq!(count_for(&snap.wait_started, "qwt_timeout"), 1);
     assert_eq!(count_for(&snap.wait_timed_out, "qwt_timeout"), 1);
     assert_eq!(count_for(&snap.wait_woken, "qwt_timeout"), 0);
     assert_eq!(count_for(&snap.wait_cancelled, "qwt_timeout"), 0);
-
     let hist: BTreeMap<_, _> = snap
         .wait_duration
         .iter()
@@ -58,23 +56,19 @@ fn wake_path_increments_woken_counter_and_histogram() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwt_wake");
     exec(&rt, "QUEUE GROUP CREATE qwt_wake workers");
-
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
         exec(&producer_rt, "QUEUE PUSH qwt_wake 'hi'");
     });
-
     let read = rt.exec("QUEUE READ qwt_wake GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     producer.join().unwrap();
     assert_eq!(read.result.records.len(), 1);
-
     let snap = rt.queue_telemetry_snapshot();
     assert_eq!(count_for(&snap.wait_started, "qwt_wake"), 1);
     assert_eq!(count_for(&snap.wait_woken, "qwt_wake"), 1);
     assert_eq!(count_for(&snap.wait_timed_out, "qwt_wake"), 0);
     assert_eq!(count_for(&snap.wait_cancelled, "qwt_wake"), 0);
-
     let h = snap
         .wait_duration
         .iter()
@@ -89,24 +83,20 @@ fn cancellation_path_increments_cancelled_counter() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwt_cancel");
     exec(&rt, "QUEUE GROUP CREATE qwt_cancel workers");
-
     let canceler_rt = rt.clone();
     let registry = canceler_rt.queue_wait_registry();
     let canceler = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
         registry.cancel_all();
     });
-
     let err = rt.exec_err("QUEUE READ qwt_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     canceler.join().unwrap();
     assert!(format!("{err}").to_lowercase().contains("wait"));
-
     let snap = rt.queue_telemetry_snapshot();
     assert_eq!(count_for(&snap.wait_started, "qwt_cancel"), 1);
     assert_eq!(count_for(&snap.wait_cancelled, "qwt_cancel"), 1);
     assert_eq!(count_for(&snap.wait_woken, "qwt_cancel"), 0);
     assert_eq!(count_for(&snap.wait_timed_out, "qwt_cancel"), 0);
-
     let h = snap
         .wait_duration
         .iter()
@@ -125,7 +115,6 @@ fn immediate_read_does_not_increment_wait_counters() {
     exec(&rt, "QUEUE PUSH qwt_imm 'ready'");
     let read = rt.exec("QUEUE READ qwt_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     assert_eq!(read.result.records.len(), 1);
-
     let snap = rt.queue_telemetry_snapshot();
     assert_eq!(count_for(&snap.wait_started, "qwt_imm"), 0);
     assert_eq!(count_for(&snap.wait_woken, "qwt_imm"), 0);
@@ -142,9 +131,7 @@ fn normal_wait_outcomes_do_not_emit_operator_events() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwt_audit");
     exec(&rt, "QUEUE GROUP CREATE qwt_audit workers");
-
     let _ = rt.exec("QUEUE READ qwt_audit GROUP workers CONSUMER c1 COUNT 1 WAIT 80ms");
-
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));

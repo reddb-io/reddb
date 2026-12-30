@@ -304,7 +304,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn refuse_wrong_subqueries(
         &self,
         predicate: &Expr,
@@ -321,7 +320,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn refuse_wrong_select(&self, query: &QueryExpr, outer: &[String]) -> RedDBResult<()> {
         let query = &self.rewrite_view_refs(query.clone())?;
         if let QueryExpr::Table(table) = query {
@@ -357,7 +355,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn resolve_where_subqueries(
         &self,
         expr: Expr,
@@ -387,7 +384,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn resolve_join_subqueries(
         &self,
         join: &mut JoinQuery,
@@ -422,7 +418,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn refuse_outer_names_in_joined_selects(&self, join: &JoinQuery) -> RedDBResult<()> {
         let mut inputs = Vec::new();
         join_inputs(join, &mut inputs);
@@ -444,7 +439,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn refuse_unqualified_outer_columns(
         &self,
         query: &QueryExpr,
@@ -473,7 +467,6 @@ impl RedDBRuntime {
             };
             crate::bail!(Query, "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is not in {place}");
         }
-
         let around = match query {
             QueryExpr::Join(join) if join.lateral => &visible[..],
             _ => enclosing,
@@ -486,7 +479,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn names_from_outside(&self, inner: &TableQuery) -> BTreeSet<String> {
         let db = self.inner.db.snapshot();
         let inner = QueryExpr::Table(inner.clone());
@@ -494,19 +486,16 @@ impl RedDBRuntime {
         names.retain(|name| !is_row_field(name) && !may_read(&db, &inner, name));
         names
     }
-
     pub(super) fn names_from_around(&self, query: &QueryExpr) -> BTreeSet<String> {
         let db = self.inner.db.snapshot();
         let mut names = unqualified_names(query);
         names.retain(|name| name != "*" && !is_row_field(name) && !surely_reads(&db, query, name));
         names
     }
-
     pub(super) fn may_have_column(&self, table: &TableQuery, name: &str) -> bool {
         let table = QueryExpr::Table(table.clone());
         is_row_field(name) || may_read(&self.inner.db.snapshot(), &table, name)
     }
-
     pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
         any_part(expr, |part| match part {
             Expr::FunctionCall { name, .. } => name == EXISTS_EXPR,
@@ -518,7 +507,6 @@ impl RedDBRuntime {
             _ => false,
         })
     }
-
     pub(super) fn bind_outer_row(
         &self,
         expr: &mut Expr,

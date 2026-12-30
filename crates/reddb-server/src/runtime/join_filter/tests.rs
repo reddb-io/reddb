@@ -7,7 +7,6 @@ fn test_evaluate_metadata_field_compare_entity_type_is_case_insensitive() {
         table: "any".to_string(),
         column: "red_entity_type".to_string(),
     };
-
     assert_eq!(
         evaluate_metadata_field_compare(
             &field,
@@ -17,7 +16,6 @@ fn test_evaluate_metadata_field_compare_entity_type_is_case_insensitive() {
         ),
         Some(true)
     );
-
     assert_eq!(
         evaluate_metadata_field_compare(
             &field,
@@ -35,7 +33,6 @@ fn test_evaluate_metadata_field_in_entity_type_is_case_insensitive() {
         table: "any".to_string(),
         column: "red_entity_type".to_string(),
     };
-
     assert_eq!(
         evaluate_metadata_field_in(
             &field,
@@ -48,7 +45,6 @@ fn test_evaluate_metadata_field_in_entity_type_is_case_insensitive() {
         ),
         Some(true)
     );
-
     assert_eq!(
         evaluate_metadata_field_in(
             &field,
@@ -68,7 +64,6 @@ fn test_evaluate_metadata_field_compare_entity_type_unsupported_op_is_false() {
         table: "any".to_string(),
         column: "red_entity_type".to_string(),
     };
-
     assert_eq!(
         evaluate_metadata_field_compare(
             &field,
@@ -95,7 +90,6 @@ fn test_resolve_runtime_field_node_property_from_node_properties() {
         properties: node_properties,
     };
     record.set_node("svc", node);
-
     let field = FieldRef::node_prop("svc", "nginx_version");
     assert_eq!(
         resolve_runtime_field(&record, &field, None, None),
@@ -107,7 +101,6 @@ fn test_resolve_runtime_field_node_property_from_node_properties() {
 fn test_compare_runtime_values_preserves_integer_unsigned_boundaries() {
     let above_i64_max = Value::UnsignedInteger(i64::MAX as u64 + 1);
     let max_i64 = Value::Integer(i64::MAX);
-
     assert!(compare_runtime_values(
         &above_i64_max,
         &max_i64,
@@ -123,7 +116,6 @@ fn test_compare_runtime_values_preserves_integer_unsigned_boundaries() {
         &max_i64,
         CompareOp::Eq
     ));
-
     assert!(compare_runtime_values(
         &Value::Integer(-1),
         &Value::UnsignedInteger(0),
@@ -511,7 +503,6 @@ fn both_join_count(
     let nl = nested_loop_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
         .unwrap_or_else(|e| panic!("{label} {e}"));
     assert_eq!(nl.len(), expected);
-
     let hj = hash_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
         .unwrap_or_else(|e| panic!("{label} {e}"));
     assert_eq!(hj.len(), expected);
@@ -810,7 +801,6 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
     let tq = left_tq();
     let lf = jfield("k");
     let rf = jfield("k");
-
     let indexed_inner = indexed_join(
         &tq,
         &left,

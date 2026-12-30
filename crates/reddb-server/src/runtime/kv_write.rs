@@ -21,7 +21,6 @@ pub(super) fn check_may_write_keys(
     replaces: bool,
 ) -> RedDBResult<()> {
     use reddb_rql::ast::PolicyAction;
-
     if super::execution_context::current_auth_identity().is_none() {
         return Ok(());
     }
@@ -274,7 +273,6 @@ pub(super) fn create_returning_id(
 mod tests {
     use super::*;
     use crate::application::ports::RuntimeEntityPort;
-
     #[test]
     fn replacement_refuses_changed_contract_without_deleting_previous() {
         let runtime = RedDBRuntime::mem();
@@ -305,11 +303,9 @@ mod tests {
             1
         );
     }
-
     use crate::runtime::execution_context::set_current_connection_id;
     use crate::runtime::impl_kv::KvAtomicOps;
     use std::sync::Arc;
-
     fn servers() -> Vec<(&'static str, RedDBRuntime)> {
         let primary = crate::replication::ReplicationConfig::primary();
         [
@@ -327,12 +323,10 @@ mod tests {
         })
         .collect()
     }
-
     fn run_as(connection: u64, runtime: &RedDBRuntime, sql: &str) -> RedDBResult<()> {
         set_current_connection_id(connection);
         runtime.execute_query(sql).map(|_| ())
     }
-
     fn rows_of(runtime: &RedDBRuntime, key: &str) -> Vec<Value> {
         runtime
             .rows(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
@@ -340,13 +334,11 @@ mod tests {
             .map(|record| record.get("value").expect("").clone())
             .collect()
     }
-
     fn value_of(runtime: &RedDBRuntime, key: &str) -> Option<Value> {
         KvAtomicOps::new(runtime)
             .get(CollectionModel::KV, "pairs", key)
             .expect("")
     }
-
     fn store_rows(runtime: &RedDBRuntime, key: &str, values: &[i64]) {
         for value in values {
             runtime
@@ -367,7 +359,6 @@ mod tests {
         }
         assert_eq!(rows_of(runtime, key).len(), values.len());
     }
-
     #[test]
     fn an_insert_waits_for_its_keys_and_replaces_what_was_stored_meanwhile() {
         let inserts = [
@@ -409,7 +400,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn batches_with_the_same_keys_in_any_order_store_each_key_once() {
         let keys = [
@@ -451,7 +441,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_batch_keeps_the_last_value_of_a_key_that_it_names_twice() {
         for (server, runtime) in servers() {
@@ -463,7 +452,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_write_removes_every_row_of_a_key_that_was_stored_twice() {
         let put = "KV PUT pairs.one = 9";
@@ -495,7 +483,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_key_that_was_stored_twice_is_cleaned_after_a_restart_too() {
         let dir = tempfile::tempdir().expect("");
@@ -535,7 +522,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_commit_is_refused_when_another_writer_stored_the_same_key() {
         let put = "KV PUT pairs.one = 1";
@@ -574,7 +560,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_commit_ignores_other_keys_and_writes_that_were_undone() {
         for (server, runtime) in servers() {
@@ -598,7 +583,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn commits_and_puts_of_a_new_key_leave_one_row() {
         for (server, runtime) in servers() {

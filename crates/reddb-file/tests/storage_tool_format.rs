@@ -63,7 +63,6 @@ fn damaged_paged_superblocks_do_not_turn_catalog_values_into_embedded_salvage() 
         append_native_store_crc32_footer(&mut snapshot);
         bytes.extend_from_slice(&snapshot);
         std::fs::write(&source, &bytes).expect("");
-
         let error = scrub_embedded_store(&source, 0, usize::MAX)
             .expect_err("paged catalog is not embedded storage");
         assert!(error.to_string().contains("paged"));

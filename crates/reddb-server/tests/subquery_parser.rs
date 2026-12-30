@@ -67,28 +67,24 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_where_in_subquery_no_panic(
         s in subquery_grammar::where_in_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_where_exists_subquery_no_panic(
         s in subquery_grammar::where_exists_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_scalar_subquery_no_panic(
         s in subquery_grammar::scalar_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_from_aliased_subquery_roundtrips(
         s in subquery_grammar::from_aliased_subquery_stmt(),
@@ -99,14 +95,12 @@ proptest! {
             "FROM (SELECT …) AS sub did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_correlated_subquery_no_panic(
         s in subquery_grammar::correlated_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_subquery_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -121,7 +115,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_subquery_depth_limit_enforced(
         depth in 40usize..120,

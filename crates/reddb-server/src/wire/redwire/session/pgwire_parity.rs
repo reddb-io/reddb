@@ -368,7 +368,6 @@ fn ambiguous_json_parameters_fail_before_binding() {
 fn json_v1_indexed_keys_survive_reopen_across_transports() {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.rdb");
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
@@ -384,7 +383,6 @@ fn json_v1_indexed_keys_survive_reopen_across_transports() {
     }
     db.flush().unwrap();
     drop(db);
-
     let db = open();
     let by_body = "SELECT id, body FROM docs WHERE body = $1";
     let key = Value::Json(canonical.to_vec());
@@ -404,7 +402,6 @@ fn json_v1_indexed_keys_survive_reopen_across_transports() {
     );
     db.flush().unwrap();
     drop(db);
-
     let db = open();
     let rows = db.exec("SELECT hit_count FROM docs ORDER BY id");
     assert_eq!(rows.result.records.len(), 2);
@@ -421,7 +418,6 @@ fn json_v1_indexed_keys_survive_reopen_across_transports() {
     db.exec_params("DELETE FROM docs WHERE body = $1", &[key.into()]);
     db.flush().unwrap();
     drop(db);
-
     let db = open();
     let rows = db.exec("SELECT id, body FROM docs");
     assert_eq!(rows.result.records.len(), 1);

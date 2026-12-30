@@ -66,7 +66,6 @@ fn secret_ref_test_lock() -> &'static Mutex<()> {
 fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_audited() {
     let _guard = secret_ref_test_lock().lock().unwrap();
     let path = support::temp_db_file("config-secret-ref-326");
-
     let secret = "vault_plaintext_probe_326";
     let (rt, auth) = open_runtime_with_vault(path.path());
     let app = unique_ident("app");
@@ -75,13 +74,11 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     let bob = unique_ident("bob");
     auth.create_user(&alice, "p", Role::Write).unwrap();
     auth.create_user(&bob, "p", Role::Write).unwrap();
-
     rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
     rt.exec(&format!("VAULT PUT {secrets}.api_key = '{secret}'"));
     rt.exec(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
     ));
-
     let get = rt.exec(&format!("GET CONFIG {app} api_key"));
     let Value::Json(bytes) = field(&get.result.records[0], "value") else {
         panic!();
@@ -92,7 +89,6 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     assert_eq!(reference["collection"], secrets.as_str());
     assert_eq!(reference["key"], "api_key");
     assert!(!format!("{:?}", get.result.records).contains(secret));
-
     attach_user_policy(
         &auth,
         &bob,
@@ -110,7 +106,6 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     let config_denied = config_denied.to_string();
     assert!(config_denied.contains("config:read"));
     assert!(!config_denied.contains(secret));
-
     attach_user_policy(
         &auth,
         &alice,
@@ -128,7 +123,6 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     let denied = denied.to_string();
     assert!(denied.contains("vault:reveal"));
     assert!(!denied.contains(secret));
-
     attach_user_policy(
         &auth,
         &alice,
@@ -147,7 +141,6 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
         resolved.result.records[0].get("value"),
         Some(&Value::text(secret))
     );
-
     as_user(&alice, Role::Admin, || {
         rt.execute_query(&format!(
             "PUT CONFIG {app} missing_api_key = SECRET_REF(vault, {secrets}.missing)"
@@ -172,7 +165,6 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
     let missing = missing.to_string();
     assert!(missing.contains("not found"));
     assert!(!missing.contains(secret));
-
     assert!(rt.audit_log().wait_idle(std::time::Duration::from_secs(2)));
     let audit_body = std::fs::read_to_string(rt.audit_log().path()).unwrap_or_default();
     assert!(audit_body.contains("config/resolve"));
@@ -188,16 +180,13 @@ fn config_secret_ref_get_is_reference_and_resolve_is_explicit_authorized_and_aud
 fn secret_ref_guard_rejects_depth_two_chain_at_write() {
     let _guard = secret_ref_test_lock().lock().unwrap();
     let path = support::temp_db_file("secret-ref-guard-708-depth2");
-
     let (rt, _auth) = open_runtime_with_vault(path.path());
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
-
     rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
     rt.exec(&format!(
         r#"VAULT PUT {secrets}.chain = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"api_key"}}"#
     ));
-
     let err = rt.exec_err(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.chain)"
     ));
@@ -211,16 +200,13 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
 fn secret_ref_guard_rejects_cycle_at_write() {
     let _guard = secret_ref_test_lock().lock().unwrap();
     let path = support::temp_db_file("secret-ref-guard-708-cycle");
-
     let (rt, _auth) = open_runtime_with_vault(path.path());
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
-
     rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
     rt.exec(&format!(
         r#"VAULT PUT {secrets}.loop = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"loop"}}"#
     ));
-
     let err = rt.exec_err(&format!(
         "PUT CONFIG {app} loop_key = SECRET_REF(vault, {secrets}.loop)"
     ));
@@ -234,11 +220,9 @@ fn secret_ref_guard_rejects_cycle_at_write() {
 fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     let _guard = secret_ref_test_lock().lock().unwrap();
     let path = support::temp_db_file("secret-ref-guard-708-read");
-
     let (rt, _auth) = open_runtime_with_vault(path.path());
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
-
     rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
     rt.exec(&format!("VAULT PUT {secrets}.api_key = 'sk-original-708'"));
     rt.exec(&format!(
@@ -247,7 +231,6 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
     rt.exec(&format!(
         r#"VAULT ROTATE {secrets}.api_key = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"deeper"}}"#
     ));
-
     let err = rt.exec_err(&format!("RESOLVE CONFIG {app} api_key"));
     let msg = err.to_string();
     assert!(msg.contains("secret_ref chain rejected"));
@@ -259,17 +242,14 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
 fn secret_ref_guard_allows_depth_one_reference() {
     let _guard = secret_ref_test_lock().lock().unwrap();
     let path = support::temp_db_file("secret-ref-guard-708-ok");
-
     let (rt, _auth) = open_runtime_with_vault(path.path());
     let app = unique_ident("app");
     let secrets = unique_ident("secrets");
-
     rt.exec(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"));
     rt.exec(&format!("VAULT PUT {secrets}.api_key = 'sk-flat-708'"));
     rt.exec(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
     ));
-
     let resolved = rt.exec(&format!("RESOLVE CONFIG {app} api_key"));
     assert_eq!(
         resolved.result.records[0].get("value"),

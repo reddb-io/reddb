@@ -115,7 +115,6 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
         values.push_str(&format!("({i}, 1)"));
     }
     exec(&rt, &format!("INSERT INTO src (id, flag) VALUES {values}"));
-
     let stop = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
     for _ in 0..4 {
@@ -134,7 +133,6 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     std::thread::sleep(Duration::from_millis(20));
     stop.store(true, Ordering::Relaxed);
-
     let allowed: [usize; 2] = [initial as usize, (initial + grow) as usize];
     let mut total_observations = 0usize;
     let mut saw_old = false;
@@ -249,7 +247,6 @@ fn refresh_completes_within_reasonable_time_smoke_impl() {
     }
     exec(&rt, &format!("INSERT INTO src (id) VALUES {values}"));
     exec(&rt, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src");
-
     let started = Instant::now();
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     let elapsed = started.elapsed();

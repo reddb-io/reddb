@@ -65,12 +65,10 @@ async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
     let table = format!("events_586_ok_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
     let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
-
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let mut client = connect_client(port).await;
     let chunks = vec![
         BatchInsertChunk {
@@ -91,7 +89,6 @@ async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
     let reply = resp.into_inner();
     assert!(reply.ok);
     assert_eq!(reply.count, 3);
-
     let qr = runtime.exec(&format!("SELECT name FROM {table} ORDER BY id ASC"));
     let names: Vec<String> = qr
         .result
@@ -103,7 +100,6 @@ async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
         })
         .collect();
     assert_eq!(names, vec!["a", "b", "c"]);
-
     h.abort();
 }
 
@@ -113,14 +109,11 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
     let key = format!("grpc-586-idem-{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
     let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
-
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let mut client = connect_client(port).await;
-
     let chunks_first = vec![BatchInsertChunk {
         collection: table.clone(),
         row_json: r#"{"fields":{"id":1,"name":"first"}}"#.to_string(),
@@ -130,7 +123,6 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
         .insert("idempotency-key", key.parse().unwrap());
     let reply1 = client.batch_insert(req1).await.expect("").into_inner();
     assert_eq!(reply1.count, 1);
-
     let chunks_replay = vec![BatchInsertChunk {
         collection: table.clone(),
         row_json: r#"{"fields":{"id":2,"name":"should-not-land"}}"#.to_string(),
@@ -140,7 +132,6 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
         .insert("idempotency-key", key.parse().unwrap());
     let reply2 = client.batch_insert(req2).await.expect("").into_inner();
     assert_eq!(reply2.count, 1);
-
     let qr = runtime.exec(&format!("SELECT name FROM {table}"));
     let names: Vec<String> = qr
         .result
@@ -153,7 +144,6 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
         .collect();
     assert_eq!(names, vec!["first"]);
     assert!(!names.iter().any(|n| n == "should-not-land"));
-
     h.abort();
 }
 
@@ -162,12 +152,10 @@ async fn grpc_batch_insert_row_failure_rolls_back_with_row_index_metadata() {
     let table = format!("events_586_rollback_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
     let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
-
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let mut client = connect_client(port).await;
     let chunks = vec![
         BatchInsertChunk {
@@ -198,30 +186,24 @@ async fn grpc_batch_insert_row_failure_rolls_back_with_row_index_metadata() {
         md.get("x-row-index").and_then(|v| v.to_str().ok()),
         Some("1"),
     );
-
     let qr = runtime.exec(&format!("SELECT name FROM {table}"));
     assert!(qr.result.records.is_empty());
-
     h.abort();
 }
 
 #[tokio::test]
 async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
     use reddb::runtime::analytics_schema_registry as reg;
-
     let table = format!("events_586_schema_{}", unique_suffix());
     let event_name = format!("click_586_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (event_name TEXT, payload TEXT)");
     let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
-
     let schema = r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}"#;
     reg::register(runtime.db().store().as_ref(), &event_name, schema).expect("");
-
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let mut client = connect_client(port).await;
     let chunks = vec![
         BatchInsertChunk {
@@ -252,10 +234,8 @@ async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
         md.get("x-row-index").and_then(|v| v.to_str().ok()),
         Some("1"),
     );
-
     let qr = runtime.exec(&format!("SELECT event_name FROM {table}"));
     assert!(qr.result.records.is_empty());
-
     h.abort();
 }
 
@@ -264,12 +244,10 @@ async fn grpc_batch_insert_oversize_returns_resource_exhausted_before_storage() 
     let table = format!("events_586_oversize_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
     let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
-
     let h = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let max = 10_000usize;
     let mut chunks = Vec::with_capacity(max + 1);
     for i in 0..(max + 1) {
@@ -291,9 +269,7 @@ async fn grpc_batch_insert_oversize_returns_resource_exhausted_before_storage() 
             .and_then(|v| v.to_str().ok()),
         Some("BatchTooLarge"),
     );
-
     let qr = runtime.exec(&format!("SELECT name FROM {table}"));
     assert!(qr.result.records.is_empty());
-
     h.abort();
 }

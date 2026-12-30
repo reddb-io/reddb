@@ -36,18 +36,15 @@ fn native_options(path: &std::path::Path) -> RedDBOptions {
 fn temperature_schema_fences_format_before_values_and_survives_restart() {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("temperature.rdb");
-
     {
         let runtime = RedDBRuntime::with_options(native_options(&path)).expect("");
         execute(
             &runtime,
             "CREATE TABLE readings (id INTEGER PRIMARY KEY, value TEMPERATURE NOT NULL)",
         );
-
         runtime.checkpoint().expect("");
     }
     assert_temperature_capability_in_both_superblocks(&path);
-
     {
         let runtime = RedDBRuntime::with_options(native_options(&path)).expect("");
         execute(
@@ -60,7 +57,6 @@ fn temperature_schema_fences_format_before_values_and_survives_restart() {
         runtime.checkpoint().expect("");
     }
     assert_temperature_capability_in_both_superblocks(&path);
-
     let runtime = RedDBRuntime::with_options(native_options(&path)).expect("");
     let cache_metrics = runtime.result_cache_metrics();
     let result = execute(&runtime, "SELECT value FROM readings ORDER BY id");
@@ -75,7 +71,6 @@ fn temperature_schema_fences_format_before_values_and_survives_restart() {
     }
     execute(&runtime, "SELECT value FROM readings ORDER BY id");
     assert_eq!(runtime.result_cache_metrics().0 - cache_metrics.0, 1);
-
     let equivalent = execute(
         &runtime,
         "SELECT value = CAST('293.15 K' AS TEMPERATURE) AS equivalent \
@@ -87,14 +82,12 @@ fn temperature_schema_fences_format_before_values_and_survives_restart() {
         .records
         .iter()
         .all(|record| record.get("equivalent") == Some(&Value::Boolean(true))));
-
     runtime.checkpoint().expect("");
     drop(runtime);
     let compacted = directory.path().join("compacted");
     compact_paged(&path, &compacted).expect("");
     let compacted_path = compacted.join("temperature.rdb");
     assert_temperature_capability_in_both_superblocks(&compacted_path);
-
     let compacted_runtime = RedDBRuntime::with_options(native_options(&compacted_path)).expect("");
     let compacted_rows = execute(&compacted_runtime, "SELECT value FROM readings ORDER BY id");
     assert_eq!(compacted_rows.result.records.len(), expected.len());

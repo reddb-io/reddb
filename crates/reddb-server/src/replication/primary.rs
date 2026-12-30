@@ -61,7 +61,6 @@ impl WalPayload {
             Self::Bytes(data) => data.len(),
         }
     }
-
     #[inline]
     fn to_arc(&self) -> Arc<[u8]> {
         match self {
@@ -69,7 +68,6 @@ impl WalPayload {
             Self::Bytes(data) => Arc::from(data.as_ref()),
         }
     }
-
     #[inline]
     fn to_bytes(&self) -> bytes::Bytes {
         match self {
@@ -77,7 +75,6 @@ impl WalPayload {
             Self::Bytes(data) => data.clone(),
         }
     }
-
     #[cfg(test)]
     fn is_bytes(&self) -> bool {
         matches!(self, Self::Bytes(_))
@@ -100,7 +97,6 @@ impl WalBuffer {
             monotonic: std::sync::atomic::AtomicBool::new(true),
         }
     }
-
     pub fn append(&self, lsn: u64, data: Vec<u8>) {
         self.append_payload(
             lsn,
@@ -108,7 +104,6 @@ impl WalBuffer {
             false,
         );
     }
-
     pub fn append_bounded(&self, lsn: u64, data: Vec<u8>) {
         self.append_payload(
             lsn,
@@ -116,11 +111,9 @@ impl WalBuffer {
             true,
         );
     }
-
     pub(crate) fn append_bytes(&self, lsn: u64, data: bytes::Bytes, bounded: bool) {
         self.append_payload(lsn, WalPayload::Bytes(data), bounded);
     }
-
     fn append_payload(&self, lsn: u64, payload: WalPayload, bounded: bool) {
         let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
         if records.back().is_some_and(|(last_lsn, _)| lsn < *last_lsn) {
@@ -132,11 +125,9 @@ impl WalBuffer {
                 records.pop_front();
             }
         }
-
         let mut current = self.current_lsn.write().unwrap_or_else(|e| e.into_inner());
         *current = (*current).max(lsn);
     }
-
     pub fn append_shared_batch(&self, items: &[(u64, Arc<[u8]>)], bounded: bool) {
         if items.is_empty() {
             return;
@@ -159,7 +150,6 @@ impl WalBuffer {
             }
         }
     }
-
     pub(crate) fn append_bytes_batch(&self, items: &[(u64, bytes::Bytes)], bounded: bool) {
         if items.is_empty() {
             return;
@@ -182,14 +172,12 @@ impl WalBuffer {
             }
         }
     }
-
     pub fn read_since(&self, since_lsn: u64, max_count: usize) -> Vec<(u64, Vec<u8>)> {
         self.read_since_shared(since_lsn, max_count)
             .into_iter()
             .map(|(lsn, data)| (lsn, data.to_vec()))
             .collect()
     }
-
     pub fn read_since_shared(&self, since_lsn: u64, max_count: usize) -> Vec<(u64, Arc<[u8]>)> {
         let records = self.records.read().unwrap_or_else(|e| e.into_inner());
         if self.monotonic.load(Ordering::Acquire) {
@@ -207,7 +195,6 @@ impl WalBuffer {
             .map(|(lsn, data)| (*lsn, data.to_arc()))
             .collect()
     }
-
     pub fn read_since_shared_bounded(
         &self,
         since_lsn: u64,
@@ -224,7 +211,6 @@ impl WalBuffer {
             WalPayload::to_arc,
         )
     }
-
     pub fn read_since_shared_bounded_if_covered(
         &self,
         since_lsn: u64,
@@ -249,7 +235,6 @@ impl WalBuffer {
             WalPayload::to_arc,
         ))
     }
-
     pub(crate) fn read_since_bytes_bounded(
         &self,
         since_lsn: u64,
@@ -266,7 +251,6 @@ impl WalBuffer {
             WalPayload::to_bytes,
         )
     }
-
     pub(crate) fn read_since_bytes_bounded_if_covered(
         &self,
         since_lsn: u64,
@@ -291,7 +275,6 @@ impl WalBuffer {
             WalPayload::to_bytes,
         ))
     }
-
     #[inline]
     fn start_index_monotone(records: &VecDeque<(u64, WalPayload)>, since_lsn: u64) -> usize {
         let Some((last_lsn, _)) = records.back() else {
@@ -312,7 +295,6 @@ impl WalBuffer {
         }
         records.partition_point(|(lsn, _)| *lsn <= since_lsn)
     }
-
     fn collect_bounded_locked<T>(
         records: &VecDeque<(u64, WalPayload)>,
         monotonic: bool,
@@ -355,7 +337,6 @@ impl WalBuffer {
         }
         out
     }
-
     #[cfg(test)]
     fn back_is_bytes(&self) -> Option<bool> {
         self.records
@@ -364,24 +345,19 @@ impl WalBuffer {
             .back()
             .map(|(_, payload)| payload.is_bytes())
     }
-
     pub fn len(&self) -> usize {
         self.records.read().unwrap_or_else(|e| e.into_inner()).len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     pub fn current_lsn(&self) -> u64 {
         *self.current_lsn.read().unwrap_or_else(|e| e.into_inner())
     }
-
     pub fn set_current_lsn(&self, lsn: u64) {
         let mut current = self.current_lsn.write().unwrap_or_else(|e| e.into_inner());
         *current = (*current).max(lsn);
     }
-
     pub fn prune_through(&self, upto_lsn: u64) {
         let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
         while records
@@ -392,7 +368,6 @@ impl WalBuffer {
             records.pop_front();
         }
     }
-
     pub fn oldest_lsn(&self) -> Option<u64> {
         let records = self.records.read().unwrap_or_else(|e| e.into_inner());
         records.front().map(|(lsn, _)| *lsn)
@@ -443,7 +418,6 @@ impl LogicalWalSpoolState {
             self.seek_index.push((lsn, offset));
         }
     }
-
     fn seek_floor_offset(&self, since_lsn: u64) -> u64 {
         match self
             .seek_index
@@ -485,7 +459,6 @@ impl LogicalWalSpool {
     pub fn path_for(data_path: &Path) -> PathBuf {
         reddb_file::layout::logical_wal_path(data_path)
     }
-
     pub fn open(data_path: &Path) -> io::Result<Self> {
         let path = Self::path_for(data_path);
         if let Some(parent) = path.parent() {
@@ -512,7 +485,6 @@ impl LogicalWalSpool {
             cleanup: Mutex::new(()),
         })
     }
-
     fn ensure_writer<'a>(
         path: &Path,
         state: &'a mut LogicalWalSpoolState,
@@ -533,12 +505,10 @@ impl LogicalWalSpool {
             .as_mut()
             .expect("invariant: spool writer initialized above"))
     }
-
     pub fn sync_data(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::sync_written(&self.path, &mut state)
     }
-
     fn sync_written(path: &Path, state: &mut LogicalWalSpoolState) -> io::Result<()> {
         if state.dirty {
             Self::ensure_writer(path, state)?.sync_data()?;
@@ -546,7 +516,6 @@ impl LogicalWalSpool {
         }
         Ok(())
     }
-
     pub fn close_writer(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = Self::sync_written(&self.path, &mut state);
@@ -555,7 +524,6 @@ impl LogicalWalSpool {
         state.cut_before_append = false;
         state.closed = true;
     }
-
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -563,15 +531,12 @@ impl LogicalWalSpool {
             .unwrap_or(0);
         self.append_with_timestamp(lsn, timestamp_ms, data)
     }
-
     pub fn append_batch(&self, records: &[(u64, &[u8])]) -> io::Result<()> {
         self.append_batch_with_sync(records, true)
     }
-
     pub fn append_batch_buffered(&self, records: &[(u64, &[u8])]) -> io::Result<()> {
         self.append_batch_with_sync(records, false)
     }
-
     fn append_batch_with_sync(&self, records: &[(u64, &[u8])], sync: bool) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -589,7 +554,6 @@ impl LogicalWalSpool {
             total_bytes = total_bytes.saturating_add(frame.len());
             encoded.push((lsn, frame));
         }
-
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending: Vec<(u64, usize)> = Vec::with_capacity(encoded.len());
         let mut joined = Vec::with_capacity(total_bytes);
@@ -609,7 +573,6 @@ impl LogicalWalSpool {
                 joined.extend_from_slice(&frame);
             }
         }
-
         if let Some((lsn, frame)) = single_frame {
             let write_result = {
                 let file = Self::ensure_writer(&self.path, &mut state)?;
@@ -633,11 +596,9 @@ impl LogicalWalSpool {
             state.record_count = ordinal + 1;
             return Ok(());
         }
-
         if pending.is_empty() {
             return Ok(());
         }
-
         let write_result = {
             let file = Self::ensure_writer(&self.path, &mut state)?;
             if sync {
@@ -652,7 +613,6 @@ impl LogicalWalSpool {
             return Err(err);
         }
         state.dirty = !sync;
-
         for (lsn, frame_len) in pending {
             state.current_lsn = state.current_lsn.max(lsn);
             let record_start = state.write_offset;
@@ -663,7 +623,6 @@ impl LogicalWalSpool {
         }
         Ok(())
     }
-
     pub fn append_with_timestamp(
         &self,
         lsn: u64,
@@ -673,7 +632,6 @@ impl LogicalWalSpool {
         let (term, ownership_epoch) = authority_from_payload(data);
         self.append_with_term_epoch_and_timestamp(term, ownership_epoch, lsn, timestamp_ms, data)
     }
-
     pub fn append_with_term_and_timestamp(
         &self,
         term: u64,
@@ -684,7 +642,6 @@ impl LogicalWalSpool {
         let (_, ownership_epoch) = authority_from_payload(data);
         self.append_with_term_epoch_and_timestamp(term, ownership_epoch, lsn, timestamp_ms, data)
     }
-
     pub fn append_with_term_epoch_and_timestamp(
         &self,
         term: u64,
@@ -705,7 +662,6 @@ impl LogicalWalSpool {
             state.cut_before_append = true;
             return Err(err);
         }
-
         state.current_lsn = state.current_lsn.max(lsn);
         let record_start = state.write_offset;
         let ordinal = state.record_count;
@@ -714,7 +670,6 @@ impl LogicalWalSpool {
         state.record_count = ordinal + 1;
         Ok(())
     }
-
     pub fn read_since(&self, since_lsn: u64, max_count: usize) -> io::Result<Vec<(u64, Vec<u8>)>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let start_offset = state.seek_floor_offset(since_lsn);
@@ -727,7 +682,6 @@ impl LogicalWalSpool {
             .map(|entry| (entry.lsn, logical_wal_data_with_framing_term(&entry)))
             .collect())
     }
-
     pub fn read_since_bounded(
         &self,
         since_lsn: u64,
@@ -749,7 +703,6 @@ impl LogicalWalSpool {
             .map(|entry| (entry.lsn, logical_wal_data_with_framing_term(&entry)))
             .collect())
     }
-
     #[cfg(test)]
     fn seek_floor_offset(&self, since_lsn: u64) -> u64 {
         self.state
@@ -757,37 +710,31 @@ impl LogicalWalSpool {
             .unwrap_or_else(|e| e.into_inner())
             .seek_floor_offset(since_lsn)
     }
-
     pub fn current_lsn(&self) -> u64 {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .current_lsn
     }
-
     pub(crate) fn restore_lsn_floor(&self, lsn: u64) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.current_lsn = state.current_lsn.max(lsn);
     }
-
     pub fn oldest_lsn(&self) -> io::Result<Option<u64>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.seek_index.first().map(|&(lsn, _)| lsn))
     }
-
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
         if let Some(kept) = self.copy_kept(upto_lsn)? {
             self.finish_prune(kept)?;
         }
         Ok(())
     }
-
     fn split_at(&self, upto_lsn: u64) -> (u64, u64) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let removable = state.seek_floor_offset(upto_lsn);
         (removable, state.write_offset.saturating_sub(removable))
     }
-
     fn copy_kept(&self, upto_lsn: u64) -> io::Result<Option<KeptRecords<'_>>> {
         let turn = match self.cleanup.try_lock() {
             Ok(turn) => turn,
@@ -809,7 +756,6 @@ impl LogicalWalSpool {
         self.copy_on(&mut kept)?;
         Ok(Some(kept))
     }
-
     fn copy_on(&self, kept: &mut KeptRecords<'_>) -> io::Result<()> {
         let copy = &mut kept.copy;
         for _ in 0..4 {
@@ -824,7 +770,6 @@ impl LogicalWalSpool {
         }
         Ok(())
     }
-
     fn finish_prune<'a>(&self, kept: KeptRecords<'a>) -> io::Result<Option<KeptRecords<'a>>> {
         let mut state = self.open_state()?;
         if state.write_offset.saturating_sub(kept.copy.copied_to()) > CLEANUP_HELD_BYTES_MAX {
@@ -844,7 +789,6 @@ impl LogicalWalSpool {
         state.record_count = index.record_count;
         Ok(None)
     }
-
     fn open_state(&self) -> io::Result<std::sync::MutexGuard<'_, LogicalWalSpoolState>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
@@ -885,7 +829,6 @@ impl ReplicationProgress {
             .iter()
             .map(|replica| replica.last_durable_lsn)
             .min()?;
-
         Some(Self {
             lag_lsn: max_sent_lsn.saturating_sub(min_acked_lsn),
             safe_replay_lsn,
@@ -1103,7 +1046,6 @@ struct ReplicaRebootstrapProof {
 
 impl ReplicaRebootstrapProof {
     const MAGIC: &'static [u8; 5] = b"RBRP1";
-
     fn encode(&self) -> io::Result<Vec<u8>> {
         let replica_id_bytes = self.replica_id.as_bytes();
         let token_bytes = self.token.as_bytes();
@@ -1123,7 +1065,6 @@ impl ReplicaRebootstrapProof {
         bytes.extend_from_slice(token_bytes);
         Ok(bytes)
     }
-
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < 25 || &bytes[..5] != Self::MAGIC {
             return Err(io::Error::new(
@@ -1190,15 +1131,12 @@ impl PrimaryReplication {
     pub fn slot_path_for(data_path: &Path) -> PathBuf {
         reddb_file::layout::legacy_logical_slots_path(data_path)
     }
-
     pub fn primary_replica_root_for(data_path: &Path) -> PathBuf {
         reddb_file::layout::primary_replica_root(data_path)
     }
-
     pub fn slot_catalog_path_for(data_path: &Path) -> PathBuf {
         Self::primary_replica_file_plan_for(data_path).slots_path()
     }
-
     fn primary_replica_file_plan_for(data_path: &Path) -> reddb_file::PrimaryReplicaFilePlan {
         let root = Self::primary_replica_root_for(data_path);
         let timeline =
@@ -1212,7 +1150,6 @@ impl PrimaryReplication {
             });
         reddb_file::PrimaryReplicaFilePlan::new(root, timeline)
     }
-
     fn primary_replica_current_timeline_for_root(
         root: &Path,
     ) -> Result<reddb_file::TimelineId, reddb_file::RdbFileError> {
@@ -1230,11 +1167,9 @@ impl PrimaryReplication {
             Err(err) => Err(err),
         }
     }
-
     pub fn new(data_path: Option<&Path>) -> Self {
         Self::new_with_config(data_path, &ReplicationConfig::primary())
     }
-
     pub fn new_with_config(data_path: Option<&Path>, config: &ReplicationConfig) -> Self {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let slot_path = data_path.map(Self::slot_path_for);
@@ -1311,7 +1246,6 @@ impl PrimaryReplication {
             prune_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
-
     pub(crate) fn new_with_store(
         data_path: Option<&Path>,
         config: &ReplicationConfig,
@@ -1402,17 +1336,14 @@ impl PrimaryReplication {
         primary.metadata_store = Some(store);
         Ok(primary)
     }
-
     pub fn append_logical_record(&self, lsn: u64, encoded: Vec<u8>) {
         if let Err(error) = self.try_append_logical_records(&mut [(lsn, encoded)]) {
             warn!(%error, lsn, "failed to publish logical replication record");
         }
     }
-
     pub fn durable_projection_lsn(&self) -> u64 {
         self.durable_projection_lsn.load(Ordering::Acquire)
     }
-
     pub fn projection_stats(&self) -> (u64, u64, u64, u64) {
         (
             self.current_logical_lsn(),
@@ -1421,27 +1352,22 @@ impl PrimaryReplication {
             self.projection_records_total.load(Ordering::Relaxed),
         )
     }
-
     pub fn projection_failures_total(&self) -> u64 {
         self.projection_failures_total.load(Ordering::Relaxed)
     }
-
     pub(crate) fn complete_logical_spool(&self) -> io::Result<Option<&LogicalWalSpool>> {
         self.drain_async_projections(false)?;
         Ok(self.logical_wal_spool.as_deref())
     }
-
     pub(crate) fn needs_boot_projection_reconcile(&self) -> bool {
         self.boot_projection_reconcile_needed
             .load(Ordering::Acquire)
     }
-
     pub(crate) fn begin_projection_repair(&self) {
         let _ = self.drain_async_projections(false);
         let _ = self.take_latched_projection_error();
         self.projection_broken.store(false, Ordering::Release);
     }
-
     #[cfg(test)]
     pub(crate) fn break_projection_for_test(&self, reported: bool) {
         self.projection_broken.store(true, Ordering::Release);
@@ -1450,7 +1376,6 @@ impl PrimaryReplication {
                 .store(true, Ordering::Release);
         }
     }
-
     pub(crate) fn mark_boot_projection_reconciled(&self) {
         if let Ok(mut guard) = self.last_projection_error.lock() {
             *guard = None;
@@ -1458,14 +1383,12 @@ impl PrimaryReplication {
         self.boot_projection_reconcile_needed
             .store(false, Ordering::Release);
     }
-
     pub fn register_active_wal_stream(&self) -> ActiveWalStreamGuard {
         self.active_wal_streams.fetch_add(1, Ordering::AcqRel);
         ActiveWalStreamGuard {
             counter: Arc::clone(&self.active_wal_streams),
         }
     }
-
     pub(crate) fn try_begin_background_prune(&self) -> Option<BackgroundPruneGuard> {
         self.prune_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1474,28 +1397,24 @@ impl PrimaryReplication {
                 flag: Arc::clone(&self.prune_in_flight),
             })
     }
-
     pub(crate) fn sync_coalesce_target(&self, staged_writers: usize) -> usize {
         if self.active_wal_streams.load(Ordering::Acquire) == 0 {
             return 0;
         }
         self.commit_waiter.sync_coalesce_target(staged_writers)
     }
-
     pub(crate) fn note_primary_wave_outcome(&self, coalesced_count: usize) {
         if self.active_wal_streams.load(Ordering::Acquire) > 0 {
             self.commit_waiter
                 .note_primary_wave_outcome(coalesced_count);
         }
     }
-
     fn take_latched_projection_error(&self) -> Option<String> {
         self.last_projection_error
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
     }
-
     pub fn sync_durable_projections(&self) -> io::Result<()> {
         if let Err(error) = self.drain_async_projections(true) {
             let _ = self.take_latched_projection_error();
@@ -1510,7 +1429,6 @@ impl PrimaryReplication {
             .unwrap_or_else(|error| error.into_inner());
         self.sync_durable_projections_locked()
     }
-
     fn drain_async_projections(&self, sync_disk: bool) -> io::Result<()> {
         let tx = {
             let guard = self
@@ -1534,7 +1452,6 @@ impl PrimaryReplication {
         }
         reply_rx.recv().unwrap_or(Ok(()))
     }
-
     fn ensure_async_projection_tx(&self) -> Option<SyncSender<ProjectionMsg>> {
         if self.primary_replica_file_plan.is_none() && self.logical_wal_spool.is_none() {
             return None;
@@ -1650,7 +1567,6 @@ impl PrimaryReplication {
                         }
                         Ok(())
                     };
-
                 let write_batch =
                     |batch: &[(u64, bytes::Bytes)], force_sync: bool| -> io::Result<()> {
                         let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -1664,7 +1580,6 @@ impl PrimaryReplication {
                         }
                         result
                     };
-
                 let sync_now = || -> io::Result<()> {
                     let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
                     let target = written_projection_lsn.load(Ordering::Acquire);
@@ -1791,7 +1706,6 @@ impl PrimaryReplication {
             }
         }
     }
-
     fn sync_durable_projections_locked(&self) -> io::Result<()> {
         let target = self.written_projection_lsn.load(Ordering::Acquire);
         let prev_durable = self.durable_projection_lsn.load(Ordering::Acquire);
@@ -1811,14 +1725,12 @@ impl PrimaryReplication {
         self.projection_syncs_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-
     pub(crate) fn try_append_logical_records(
         &self,
         records: &mut [(u64, Vec<u8>)],
     ) -> io::Result<()> {
         self.try_append_logical_records_with_mode(records, true)
     }
-
     pub(crate) fn try_append_logical_records_outbox_backed(
         &self,
         records: &mut [(u64, Vec<u8>)],
@@ -1875,7 +1787,6 @@ impl PrimaryReplication {
         }
         self.try_append_logical_records_with_mode(records, false)
     }
-
     fn try_append_logical_records_with_mode(
         &self,
         records: &mut [(u64, Vec<u8>)],
@@ -1970,11 +1881,9 @@ impl PrimaryReplication {
         }
         Ok(())
     }
-
     pub fn is_demoted(&self) -> bool {
         self.demoted.load(Ordering::Acquire)
     }
-
     pub fn shutdown(&self) {
         self.demoted.store(true, Ordering::Release);
         let _ = self.sync_durable_projections();
@@ -2001,7 +1910,6 @@ impl PrimaryReplication {
         cvar.notify_all();
         self.wal_published.notify_waiters();
     }
-
     pub(crate) async fn await_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) {
         let wait = async {
             loop {
@@ -2014,7 +1922,6 @@ impl PrimaryReplication {
         };
         let _ = tokio::time::timeout(timeout, wait).await;
     }
-
     pub fn wait_for_logical_lsn_after(&self, since_lsn: u64, timeout: Duration) -> bool {
         if self.current_logical_lsn() > since_lsn {
             return true;
@@ -2038,15 +1945,12 @@ impl PrimaryReplication {
         }
         true
     }
-
     pub fn register_replica(&self, id: String) -> u64 {
         self.register_replica_with_region(id, None)
     }
-
     pub fn register_replica_with_region(&self, id: String, region: Option<String>) -> u64 {
         self.register_replica_with_region_at(id, region, self.current_logical_lsn())
     }
-
     fn register_replica_with_region_at(
         &self,
         id: String,
@@ -2077,7 +1981,6 @@ impl PrimaryReplication {
         self.bump_topology_epoch();
         resume_lsn
     }
-
     pub fn set_replica_rebootstrapping(&self, id: &str, rebootstrapping: bool) -> bool {
         let mut replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
         let Some(state) = replicas.iter_mut().find(|r| r.id == id) else {
@@ -2091,7 +1994,6 @@ impl PrimaryReplication {
         self.bump_topology_epoch();
         true
     }
-
     pub fn ensure_replica_registered(&self, id: &str, requested_since_lsn: u64) -> bool {
         let already = self
             .replicas
@@ -2106,7 +2008,6 @@ impl PrimaryReplication {
         self.register_replica_with_region_at(id.to_string(), None, initial_lsn);
         true
     }
-
     pub fn unregister_replica(&self, id: &str) -> bool {
         let mut replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
         let before = replicas.len();
@@ -2123,15 +2024,12 @@ impl PrimaryReplication {
         }
         removed
     }
-
     pub fn topology_epoch(&self) -> u64 {
         self.topology_epoch.load(Ordering::Relaxed)
     }
-
     pub fn bump_topology_epoch(&self) {
         self.topology_epoch.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn ack_replica(&self, id: &str, lsn: u64) {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let mut replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
@@ -2143,11 +2041,9 @@ impl PrimaryReplication {
         drop(replicas);
         self.commit_waiter.record_replica_ack(id, lsn);
     }
-
     pub fn ack_replica_lsn(&self, id: &str, applied_lsn: u64, durable_lsn: u64) {
         self.ack_replica_lsn_with_observability(id, applied_lsn, durable_lsn, 0, 0);
     }
-
     pub fn ack_replica_lsn_with_observability(
         &self,
         id: &str,
@@ -2165,7 +2061,6 @@ impl PrimaryReplication {
             true,
         );
     }
-
     pub(crate) fn ack_replica_lsn_from_rpc(
         &self,
         id: &str,
@@ -2183,7 +2078,6 @@ impl PrimaryReplication {
             false,
         );
     }
-
     fn ack_replica_lsn_inner(
         &self,
         id: &str,
@@ -2206,7 +2100,6 @@ impl PrimaryReplication {
         self.commit_waiter.record_replica_ack(id, durable_lsn);
         self.advance_slot(id, applied_lsn, durable_lsn, now_ms, persist_immediately);
     }
-
     pub fn note_replica_pull(&self, id: &str, last_sent_lsn: u64) {
         let now_ms = crate::utils::now_unix_millis() as u128;
         self.touch_slot_in_memory(id, now_ms);
@@ -2216,7 +2109,6 @@ impl PrimaryReplication {
             r.last_seen_at_unix_ms = now_ms;
         }
     }
-
     pub(crate) fn clear_wal_append_cache(&self) {
         let _ = self.drain_async_projections(false);
         let _guard = self
@@ -2227,7 +2119,6 @@ impl PrimaryReplication {
             cache.clear();
         }
     }
-
     pub(crate) fn has_room_for_snapshot(&self) -> bool {
         let mut cache = self
             .pinned_snapshots
@@ -2235,7 +2126,6 @@ impl PrimaryReplication {
             .unwrap_or_else(|error| error.into_inner());
         Self::make_room_for_snapshot(&mut cache, Instant::now())
     }
-
     fn make_room_for_snapshot(
         cache: &mut HashMap<String, (Instant, Arc<PinnedReplicationSnapshot>)>,
         now: Instant,
@@ -2251,7 +2141,6 @@ impl PrimaryReplication {
             .map(|(token, _)| token.clone());
         unused.is_some_and(|token| cache.remove(&token).is_some())
     }
-
     pub(crate) fn drop_unused_snapshots(&self) -> bool {
         let mut cache = self
             .pinned_snapshots
@@ -2261,14 +2150,12 @@ impl PrimaryReplication {
         cache.retain(|_, (used, _)| now.duration_since(*used) < PINNED_SNAPSHOT_TTL);
         !cache.is_empty()
     }
-
     pub(crate) fn unpin_replication_snapshot(&self, token: &str) {
         self.pinned_snapshots
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(token);
     }
-
     pub(crate) fn pin_replication_snapshot(
         &self,
         token: String,
@@ -2303,7 +2190,6 @@ impl PrimaryReplication {
         );
         true
     }
-
     pub(crate) fn read_pinned_snapshot_chunk(
         &self,
         token: &str,
@@ -2358,11 +2244,9 @@ impl PrimaryReplication {
             checksum: entry.checksum,
         }))
     }
-
     pub(crate) fn has_dirty_slots(&self) -> bool {
         self.slots_dirty.load(Ordering::Acquire)
     }
-
     pub(crate) fn flush_dirty_slots(&self) {
         if !self.slots_dirty.load(Ordering::Acquire) {
             return;
@@ -2377,7 +2261,6 @@ impl PrimaryReplication {
         }
         self.persist_slots_locked(&slots);
     }
-
     pub(crate) fn should_check_wal_segment_prune(
         &self,
         current_lsn: u64,
@@ -2392,13 +2275,11 @@ impl PrimaryReplication {
             .store(current_segment, Ordering::Release);
         true
     }
-
     pub(crate) fn wal_segment_bytes(&self) -> Option<u64> {
         self.primary_replica_file_plan
             .as_ref()
             .map(|plan| plan.segment_bytes)
     }
-
     pub(crate) fn begin_due_log_cleanup(&self, current_lsn: u64) -> Option<DueLogCleanup> {
         let turn = self.try_begin_background_prune()?;
         let segments = self
@@ -2411,7 +2292,6 @@ impl PrimaryReplication {
             _turn: turn,
         })
     }
-
     pub(crate) fn spool_prune_candidate(&self) -> bool {
         if self.logical_wal_spool.is_none() {
             return false;
@@ -2426,7 +2306,6 @@ impl PrimaryReplication {
     pub fn set_cleanup_min_bytes_for_test(&self, bytes: u64) {
         self.cleanup_min_bytes.store(bytes, Ordering::Release);
     }
-
     pub(crate) fn hold_log_for_backup(&self, lsn: u64) -> BackupLogHold {
         self.backup_pins.lock().push(lsn);
         BackupLogHold {
@@ -2434,12 +2313,10 @@ impl PrimaryReplication {
             lsn,
         }
     }
-
     fn spool_prune_target(&self, floor: u64) -> Option<u64> {
         let target = floor.saturating_sub(primary_wal_prune_keep_tail());
         self.is_cleanup_worth_it(target).then_some(target)
     }
-
     fn is_cleanup_worth_it(&self, target: u64) -> bool {
         let Some(spool) = &self.logical_wal_spool else {
             return false;
@@ -2448,7 +2325,6 @@ impl PrimaryReplication {
         let least = self.cleanup_min_bytes.load(Ordering::Acquire);
         removable >= least.max(kept).max(1)
     }
-
     pub(crate) fn maybe_prune_logical_wal_spool(
         &self,
         held_lsns: &[u64],
@@ -2471,19 +2347,16 @@ impl PrimaryReplication {
         let pruned = self.prune_released_wal_through(target)?;
         Ok((pruned > 0).then_some(pruned))
     }
-
     pub fn replica_snapshots(&self) -> Vec<ReplicaState> {
         self.replicas
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-
     pub fn replication_progress(&self) -> Option<ReplicationProgress> {
         let replicas = self.replicas.read().unwrap_or_else(|e| e.into_inner());
         ReplicationProgress::from_replicas(&replicas)
     }
-
     pub fn slot_snapshots(&self) -> Vec<ReplicationSlot> {
         self.slots
             .read()
@@ -2492,7 +2365,6 @@ impl PrimaryReplication {
             .cloned()
             .collect()
     }
-
     pub fn retention_floor_lsn(&self) -> Option<u64> {
         let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
         if self.ensure_slot_metadata_durable().is_err() {
@@ -2508,7 +2380,6 @@ impl PrimaryReplication {
             .chain(self.backup_pins.lock().iter().copied())
             .min()
     }
-
     pub(crate) fn tell_the_disk_room(self: &Arc<Self>, store: &UnifiedStore) {
         if self.logical_wal_spool.is_some() {
             let primary = Arc::downgrade(self);
@@ -2517,7 +2388,6 @@ impl PrimaryReplication {
             }));
         }
     }
-
     pub(crate) fn what_the_log_holds(&self, missing: u64) -> Option<HeldByLog> {
         let spool = self
             .logical_wal_spool
@@ -2558,12 +2428,10 @@ impl PrimaryReplication {
         }
         Some(HeldByLog { text, replica })
     }
-
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
         self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
         self.prune_released_wal_through(archived_lsn)
     }
-
     pub(crate) fn prune_archived_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
         self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
         self.sync_durable_projections()?;
@@ -2575,7 +2443,6 @@ impl PrimaryReplication {
         }
         self.prune_released_wal_through(released)
     }
-
     fn prune_released_wal_through(&self, upto_lsn: u64) -> io::Result<u64> {
         self.sync_durable_projections()?;
         let released = || {
@@ -2625,14 +2492,12 @@ impl PrimaryReplication {
         tracing::warn!("writers are faster than the cleanup of the replication log; it is tried again when the log is longer");
         Ok(0)
     }
-
     pub fn replica_count(&self) -> usize {
         self.replicas
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
     }
-
     pub fn current_logical_lsn(&self) -> u64 {
         let spool_lsn = self
             .logical_wal_spool
@@ -2640,7 +2505,6 @@ impl PrimaryReplication {
             .map_or(0, |spool| spool.current_lsn());
         spool_lsn.max(self.wal_buffer.current_lsn())
     }
-
     pub(crate) fn pg_identify_system(&self) -> io::Result<(u64, u64, u64)> {
         const KEY: &str = "replication.pg_system_id";
         let store = self
@@ -2668,7 +2532,6 @@ impl PrimaryReplication {
         };
         Ok((system_id, self.slot_timeline.0, self.current_logical_lsn()))
     }
-
     fn ensure_slot(&self, id: &str, initial_lsn: u64) -> u64 {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let _publication = self
@@ -2689,7 +2552,6 @@ impl PrimaryReplication {
         self.persist_slots_locked(&slots);
         restart_lsn
     }
-
     fn advance_slot(
         &self,
         id: &str,
@@ -2745,7 +2607,6 @@ impl PrimaryReplication {
             }
             return;
         }
-
         let _publication = self
             .metadata_store
             .as_ref()
@@ -2766,7 +2627,6 @@ impl PrimaryReplication {
         slot.last_seen_at_unix_ms = now_ms;
         self.persist_slots_locked(&slots);
     }
-
     fn touch_slot_in_memory(&self, id: &str, now_ms: u128) {
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = slots.get_mut(id) {
@@ -2775,7 +2635,6 @@ impl PrimaryReplication {
             }
         }
     }
-
     pub fn touch_slot(&self, id: &str, now_ms: u128) {
         let _publication = self
             .metadata_store
@@ -2793,7 +2652,6 @@ impl PrimaryReplication {
             self.persist_slots_locked(&slots);
         }
     }
-
     pub fn enforce_retention_limits(
         &self,
         now_ms: u128,
@@ -2832,7 +2690,6 @@ impl PrimaryReplication {
         }
         invalidated
     }
-
     pub fn slot_rebootstrap_reason(
         &self,
         id: &str,
@@ -2861,7 +2718,6 @@ impl PrimaryReplication {
         }
         None
     }
-
     pub fn record_replica_rebootstrap_snapshot(
         &self,
         replica_id: &str,
@@ -2941,7 +2797,6 @@ impl PrimaryReplication {
             .insert(replica_id.to_string(), checkpoint_lsn);
         Ok(true)
     }
-
     pub fn accept_replica_rebootstrap_snapshot(
         &self,
         replica_id: &str,
@@ -3023,7 +2878,6 @@ impl PrimaryReplication {
         self.set_replica_rebootstrapping(replica_id, false);
         Ok(true)
     }
-
     pub fn plan_replica_resume(
         &self,
         id: &str,
@@ -3045,15 +2899,12 @@ impl PrimaryReplication {
         self.partial_resync_count.fetch_add(1, Ordering::Relaxed);
         ResumeMode::PartialResync { resume_lsn }
     }
-
     pub fn partial_resync_count(&self) -> u64 {
         self.partial_resync_count.load(Ordering::Relaxed)
     }
-
     pub fn full_resync_count(&self) -> u64 {
         self.full_resync_count.load(Ordering::Relaxed)
     }
-
     fn persist_slots_locked(&self, slots: &BTreeMap<String, ReplicationSlot>) {
         persist_slots_with_parts(
             self.metadata_store.as_deref(),
@@ -3067,7 +2918,6 @@ impl PrimaryReplication {
             &self.slots_last_persisted_unix_ms,
         );
     }
-
     pub(crate) fn ensure_slot_metadata_durable(&self) -> io::Result<()> {
         match self
             .metadata_error
@@ -3150,7 +3000,6 @@ mod b55_deadlock_tests {
     use crate::RedDBRuntime;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-
     #[test]
     fn b55_flush_slots_bg_never_deadlocks_against_vault_publication_lock_holder() {
         let dir = tempfile::tempdir().expect("");
@@ -3168,7 +3017,6 @@ mod b55_deadlock_tests {
         primary.register_replica("r1".to_string());
         let _pub_guard = store.vault_publication_lock.lock();
         let started = Instant::now();
-
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let primary_c = Arc::clone(&primary);
         let ack_thread = std::thread::spawn(move || {
@@ -3182,7 +3030,6 @@ mod b55_deadlock_tests {
         let mut rec = [(opened + 1, b"b55-catalog-record".to_vec())];
         primary.try_append_logical_records(&mut rec).expect("");
         primary.sync_durable_projections().expect("");
-
         done_rx.recv_timeout(Duration::from_secs(2)).expect("");
         ack_thread.join().expect("");
         assert!(
@@ -3194,7 +3041,6 @@ mod b55_deadlock_tests {
         primary.flush_dirty_slots();
         assert!(!primary.has_dirty_slots());
     }
-
     #[test]
     fn b55_create_kv_with_active_stream_and_concurrent_slot_acks_never_deadlocks() {
         let dir = tempfile::tempdir().expect("");
@@ -3208,7 +3054,6 @@ mod b55_deadlock_tests {
         let primary = rt.primary_replication().expect("");
         let _stream = primary.register_active_wal_stream();
         primary.register_replica("r1".to_string());
-
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
         let primary_c = Arc::clone(&primary);
@@ -3221,13 +3066,11 @@ mod b55_deadlock_tests {
                 std::thread::yield_now();
             }
         });
-
         let started = Instant::now();
         rt.exec("SET CONFIG durability.mode = 'strict'");
         rt.exec("CREATE KV IF NOT EXISTS bench_kv_strict");
         rt.exec("SET CONFIG durability.mode = 'async_window(1000)'");
         rt.exec("CREATE KV IF NOT EXISTS bench_kv_async");
-
         stop.store(true, Ordering::Release);
         ack_worker.join().expect("");
         assert!(
@@ -3236,7 +3079,6 @@ mod b55_deadlock_tests {
             started.elapsed()
         );
     }
-
     #[test]
     fn b62_shared_bytes_are_handed_over_once_and_bound_their_capacity() {
         let dir = tempfile::tempdir().expect("");
@@ -3260,7 +3102,6 @@ mod b55_deadlock_tests {
             .try_append_logical_records_outbox_backed(&mut active_rec)
             .expect("");
         assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
-
         let r1 = primary
             .wal_buffer
             .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
@@ -3300,7 +3141,6 @@ mod b55_deadlock_tests {
         assert_eq!(spooled[0], (opened + 1, vec![0x11u8; 256]));
         assert_eq!(spooled[1], (opened + 2, vec![0x22u8; 256]));
     }
-
     #[test]
     fn b62_monotone_tail_lookup_matches_linear_across_dense_sparse_and_disordered_rings() {
         let cases: &[&[u64]] = &[

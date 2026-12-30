@@ -29,7 +29,6 @@ fn vector_collection_round_trip_on_blocked_layout() {
         index.insert(EntityId::new(*id), v.clone());
     }
     assert_eq!(index.len(), vectors.len());
-
     let hits = index.search(&[1.0, 0.0, 0.0, 0.0], 3, DistanceMetric::Cosine);
     assert_eq!(hits.len(), 3);
     assert_eq!(hits[0].entity_id, EntityId::new(1));
@@ -54,7 +53,6 @@ fn registered_scorers_agree_with_scalar_oracle_on_fixed_blocks() {
         &[1.0, -1.0, 0.5, -0.25],
         &[0.7, 0.7, -0.3, 0.1],
     ];
-
     let n_byte_groups = 2;
     let mut storage = BlockedCodeStorage::new(n_byte_groups);
     let vectors: Vec<Vec<u8>> = (0..(BLOCK_LANES + 5))
@@ -64,7 +62,6 @@ fn registered_scorers_agree_with_scalar_oracle_on_fixed_blocks() {
         storage.append(packed, 1.0 + i as f32 * 0.01);
     }
     assert_eq!(storage.n_blocks(), 2);
-
     let oracle = ScalarScorer;
     for query in &queries {
         let lut = QueryLut::build(query, &centroids);

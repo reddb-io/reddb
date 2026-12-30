@@ -71,15 +71,12 @@ impl RangeWriteState {
             ack_drained: Arc::clone(&self.ack_drained),
         }
     }
-
     pub(super) fn ack_drained_notifier(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.ack_drained)
     }
-
     pub(super) fn awaiting_acks_count(&self) -> usize {
         usize::try_from(self.awaiting_acks.load(Ordering::SeqCst)).unwrap_or(usize::MAX)
     }
-
     pub(super) fn begin_transfer_drain(
         state: &Arc<Mutex<Self>>,
         version: u64,
@@ -103,11 +100,9 @@ impl RangeWriteState {
             disarmed: false,
         })
     }
-
     pub(super) fn note_rollback(&mut self) {
         self.rollbacks += 1;
     }
-
     pub(super) fn handoff_revision(&self) -> RedDBResult<u64> {
         crate::bail_if!(
             self.awaiting_acks_count() != 0,
@@ -115,7 +110,6 @@ impl RangeWriteState {
         );
         Ok(self.rollbacks)
     }
-
     pub(super) fn fence_handoff(
         &mut self,
         version: u64,
@@ -130,7 +124,6 @@ impl RangeWriteState {
         self.handoff = Some((version, Instant::now()));
         Ok(())
     }
-
     pub(super) fn required_acks(
         range: &RangeOwnership,
         policy: CommitPolicy,
@@ -143,7 +136,6 @@ impl RangeWriteState {
             CommitPolicy::RemoteWal => destinations,
         }
     }
-
     pub(super) fn targets(
         &mut self,
         coord: &LiveClusterCoordinator,
@@ -197,7 +189,6 @@ impl RangeWriteState {
         );
         Ok((addrs, needed))
     }
-
     fn include_pending(&mut self, version: u64, addrs: &mut Vec<String>, needed: &mut usize) {
         if let Some((previous, target)) = &self.pending {
             if version > *previous {
@@ -378,7 +369,6 @@ impl LiveClusterCoordinator {
                 .any(|id| live.contains(&node_id_from_identity(id)))
             && self.blocks_batch(range)
     }
-
     pub(super) async fn start_urgent_fill(self: &Arc<Self>, range: RangeOwnership) {
         let coord = Arc::clone(self);
         let term = self.supervisor.current_term();
@@ -411,7 +401,6 @@ impl LiveClusterCoordinator {
             _ = std::future::ready(()) => { tokio::spawn(transfer); }
         }
     }
-
     pub(super) async fn rebalance_hot_mirrors(
         self: &Arc<Self>,
         filter: Option<&str>,
@@ -499,7 +488,6 @@ impl LiveClusterCoordinator {
         }
         false
     }
-
     fn range_uses_endpoint(&self, range: &RangeOwnership, target: &str) -> bool {
         let peers = self.peers.read();
         same_grpc_authority(&self.config.grpc_advertise_addr, target)
@@ -509,7 +497,6 @@ impl LiveClusterCoordinator {
                     .is_some_and(|peer| same_grpc_authority(&peer.grpc_addr, target))
             })
     }
-
     pub(super) async fn catch_up_target_via_recovery_wal(
         &self,
         range: &RangeOwnership,
@@ -629,7 +616,6 @@ impl LiveClusterCoordinator {
         }
         Ok((sent_records, synced_lsn))
     }
-
     pub(super) async fn replace_hot_mirror(
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
@@ -858,7 +844,6 @@ impl LiveClusterCoordinator {
         reddb_file::control_store::persist_range_handoffs(path, &fences)
             .map_err(|e| crate::err!(Internal, "persist owner fence: {e}"))
     }
-
     pub(super) fn clear_handoff_fence_if_superseded(
         &self,
         path: &std::path::Path,
@@ -886,7 +871,6 @@ impl LiveClusterCoordinator {
         *fences = next;
         Ok(true)
     }
-
     fn prune_superseded_handoff_fence(&self, range: &RangeOwnership) -> bool {
         let Some(path) = self
             .runtime
@@ -915,7 +899,6 @@ impl LiveClusterCoordinator {
             }
         }
     }
-
     pub(super) fn restore_handoff_fences(&self, path: &std::path::Path) -> Result<(), String> {
         let fences =
             reddb_file::control_store::load_range_handoffs(path).map_err(|e| e.to_string())?;
@@ -928,7 +911,6 @@ impl LiveClusterCoordinator {
         *self.handoff_fences.lock() = fences;
         Ok(())
     }
-
     fn resolve_handoff(&self, range: &RangeOwnership) {
         if self.prune_superseded_handoff_fence(range) {
             return;
@@ -958,7 +940,6 @@ impl LiveClusterCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn coordinator() -> Arc<LiveClusterCoordinator> {
         let peers = vec![
             ClusterPeerInfo::data("b", "127.0.0.1:5002", "", ""),
@@ -982,7 +963,6 @@ mod tests {
         );
         LiveClusterCoordinator::new(config, supervisor)
     }
-
     fn range(rf: usize, mirrors: &[&str]) -> RangeOwnership {
         RangeOwnership::establish(
             CollectionId::new("orders").expect(""),
@@ -994,7 +974,6 @@ mod tests {
             PlacementMetadata::with_replication_factor(rf),
         )
     }
-
     #[test]
     fn restart_retains_an_uncertain_owner_fence_until_a_committed_version_supersedes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1022,7 +1001,6 @@ mod tests {
             .targets(&recovered, &barrier, CommitPolicy::Quorum)
             .is_ok());
     }
-
     #[test]
     fn handoff_rejects_writes_after_snapshot_and_fences_an_uncertain_commit() {
         let coord = coordinator();
@@ -1039,7 +1017,6 @@ mod tests {
         let new = old.update_replicas(old.hot_mirror_replicas().to_vec());
         assert!(state.targets(&coord, &new, CommitPolicy::Quorum).is_ok());
     }
-
     #[test]
     fn handoff_waits_for_every_ack_and_rejects_a_rolled_back_snapshot_at_the_same_lsn() {
         let mut state = RangeWriteState::default();
@@ -1056,7 +1033,6 @@ mod tests {
         let fresh = state.handoff_revision().unwrap();
         state.fence_handoff(1, fresh, 61, 61).unwrap();
     }
-
     #[tokio::test]
     async fn newer_membership_supersedes_the_previous_mirror_pass() {
         let coord = coordinator();
@@ -1083,7 +1059,6 @@ mod tests {
         );
         assert!(moved.is_empty());
     }
-
     #[test]
     fn only_an_independent_blocked_vacancy_can_overlap_failover() {
         let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
@@ -1099,7 +1074,6 @@ mod tests {
         live.clear();
         assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
     }
-
     #[test]
     fn filling_a_vacancy_keeps_existing_voters_and_never_overfills() {
         let current = range(3, &["b"]);
@@ -1117,12 +1091,10 @@ mod tests {
         let archived = current.with_compressed_archive_replicas([node_identity_for_id("e")]);
         assert!(vacant_slot(&archived, &node_identity_for_id("d")).is_none());
     }
-
     #[tokio::test]
     async fn stalled_mirror_proposal_cannot_delay_another_ranges_version_check() {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
-
         let coord = coordinator();
         let retry = |name: &str| {
             let mut wire = WireRangeOwnership::from_range(&range(3, &["b"]));
@@ -1147,7 +1119,6 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let mut stalled = std::pin::pin!(coord.replace_hot_mirror(&first));
         assert!(stalled.as_mut().poll(&mut cx).is_pending());
-
         let replacement = Arc::clone(&coord.range_write_lock("orders", 1).lock().replacement);
         let guard = replacement.lock().await;
         let mut other = std::pin::pin!(coord.replace_hot_mirror(&second));
@@ -1160,7 +1131,6 @@ mod tests {
             Poll::Ready(Err(RedDBError::InvalidOperation(msg))) if msg.contains("placement")
         ));
     }
-
     #[test]
     fn quorum_requires_configured_majority_after_promotion() {
         let coord = coordinator();
@@ -1190,7 +1160,6 @@ mod tests {
         }
         assert_eq!(required(4, &["b", "c"]).expect(""), 2);
     }
-
     #[test]
     fn replacement_cannot_reset_the_owner_or_existing_mirror_through_an_alias() {
         let coord = coordinator();
@@ -1199,7 +1168,6 @@ mod tests {
         assert!(coord.range_uses_endpoint(&range, "http://127.0.0.1:5002/"));
         assert!(!coord.range_uses_endpoint(&range, "http://127.0.0.1:5003/"));
     }
-
     #[test]
     fn a_remote_commit_with_missing_acks_stays_uncertain_across_forwarding() {
         let err = RedDBError::CommitUncertain {
@@ -1213,7 +1181,6 @@ mod tests {
             FORWARD_UNCERTAIN
         );
     }
-
     #[test]
     fn forwarding_preserves_the_quorum_error_as_unavailable() {
         let err = RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into());
@@ -1224,7 +1191,6 @@ mod tests {
         let unrelated = RedDBError::query("invalid column");
         assert_eq!(forward_error(&unrelated), unrelated.to_string());
     }
-
     #[test]
     fn archive_and_duplicate_pending_endpoint_cannot_supply_an_ack() {
         let coord = coordinator();
@@ -1252,7 +1218,6 @@ mod tests {
             assert!(state.targets(&coord, &range, CommitPolicy::Quorum).is_err());
         }
     }
-
     #[test]
     fn pending_replica_preserves_both_ack_thresholds_until_catalog_advances() {
         for (old_needed, joint_needed) in [(0, 0), (1, 2), (2, 3)] {
@@ -1273,7 +1238,6 @@ mod tests {
             assert!(state.pending.is_none());
         }
     }
-
     #[test]
     fn rebalance_repairs_shared_hosts_even_when_copy_counts_differ_by_only_one() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
@@ -1308,7 +1272,6 @@ mod tests {
                 .is_none()
         );
     }
-
     #[test]
     fn next_mirror_move_excludes_draining_targets_and_prioritizes_draining_sources() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
@@ -1359,7 +1322,6 @@ mod tests {
             RangeRole::Replica
         );
     }
-
     #[test]
     fn balance_counts_all_collections_but_only_moves_eligible_filtered_mirrors() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
@@ -1438,9 +1400,7 @@ mod tests {
         )
         .is_some());
     }
-
     struct B33bBackfillOracle;
-
     impl B33bBackfillOracle {
         fn verify(
             base_snapshot_lsn: u64,
@@ -1473,7 +1433,6 @@ mod tests {
             Ok(())
         }
     }
-
     fn make_b33b_change_record(epoch: u64, term: u64, lsn: u64) -> ChangeRecord {
         ChangeRecord {
             term,
@@ -1489,13 +1448,11 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn run_b33b_two_actor_cutover(
         ctrl: &mut super::deterministic_sim::ChannelSimController,
         drive: impl FnOnce(&mut super::deterministic_sim::ChannelSimController) -> Result<(), String>,
     ) -> Result<(Vec<u64>, bool, u64), String> {
         use super::deterministic_sim::Point;
-
         let coord = coordinator();
         let initial_range = range(3, &["b"]);
         let epoch = initial_range.epoch().value();
@@ -1507,13 +1464,11 @@ mod tests {
             .write()
             .apply_update(initial_range.clone())
             .expect("");
-
         let base_lsn = 10u64;
         let current_lsn = Arc::new(AtomicU64::new(base_lsn));
         let target_fifo = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
         let promoted = Arc::new(AtomicBool::new(false));
         let range_lock = coord.range_write_lock("orders", 1);
-
         let a_backfill = ctrl.actor(0);
         let a_writer = ctrl.actor(1);
         let append_source_writes = move |coord: &Arc<LiveClusterCoordinator>,
@@ -1619,7 +1574,6 @@ mod tests {
                     true
                 }
             };
-
             if cutover_ok {
                 let _ = a_backfill.arrive(Point::PendingInstalled)?;
                 prom0.store(true, Ordering::Release);
@@ -1642,7 +1596,6 @@ mod tests {
             let _ = a_writer.arrive(Point::BeforeVisibility)?;
             Ok(())
         });
-
         let drive_res = drive(ctrl);
         if drive_res.is_err() {
             ctrl.release_all();
@@ -1652,17 +1605,14 @@ mod tests {
         drive_res?;
         r0?;
         r1?;
-
         let delivered = target_fifo.lock().clone();
         let is_promoted = promoted.load(Ordering::Acquire);
         let final_lsn = current_lsn.load(Ordering::Acquire);
         Ok((delivered, is_promoted, final_lsn))
     }
-
     #[test]
     fn m18_b33b_scripted_backfill_cutover_pending_write_and_replay() {
         use super::deterministic_sim::{ChannelSimController, Decision, Point, SimConfig, Step};
-
         let mut ctrl = ChannelSimController::new(SimConfig::new(
             "b33b_scripted_cutover",
             3301,
@@ -1685,7 +1635,6 @@ mod tests {
             Ok(())
         })
         .expect("");
-
         assert_eq!(final_lsn, 87);
         assert!(promoted);
         B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).expect("");
@@ -1698,11 +1647,9 @@ mod tests {
         assert_eq!(rep_promoted, promoted);
         assert_eq!(rep_final, final_lsn);
     }
-
     #[test]
     fn m18_b33b_seeded_exploration_preserves_contiguity_across_interleavings() {
         use super::deterministic_sim::{ChannelSimController, SimConfig};
-
         let no_faults = HashMap::new();
         for seed in 1..=8_u64 {
             let mut ctrl = ChannelSimController::new(SimConfig::new(
@@ -1726,7 +1673,6 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{seed} {err} {}", ctrl.trace("oracle failure")));
         }
     }
-
     #[test]
     fn m18_b33b_truncated_history_and_changed_owner_refuse_promotion_and_negative_control() {
         let coord = coordinator();
@@ -1763,7 +1709,6 @@ mod tests {
             .expect_err("negative control: skipped tail record lsn=13 MUST trip B-33b oracle");
         assert!(err.contains("non-contiguous tail") || err.contains("gap"));
     }
-
     #[tokio::test]
     async fn await_all_mirror_batches_detects_earlier_batch_failure_and_distinguishes_fencing() {
         let (tx1, rx1) = tokio::sync::oneshot::channel();
@@ -1791,7 +1736,6 @@ mod tests {
             DeltaBatchAwait::Fenced("stale epoch".into())
         );
     }
-
     #[test]
     fn transfer_drain_guard_aborts_cleanly_before_cutover_without_on_disk_fence() {
         let dir = tempfile::tempdir().expect("");
@@ -1802,15 +1746,12 @@ mod tests {
         let id = current.range_id().value();
         let version = current.version().value();
         let lock = coord.range_write_lock(name, id);
-
         assert!(lock
             .lock()
             .targets(&coord, &current, CommitPolicy::Quorum)
             .is_ok());
-
         let drain_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         assert!(RangeWriteState::begin_transfer_drain(&lock, version).is_err());
-
         {
             let mut state = lock.lock();
             assert_eq!(state.transfer_draining, Some(version));
@@ -1860,7 +1801,6 @@ mod tests {
         drop(newer_guard);
         assert!(lock.lock().transfer_draining.is_none());
     }
-
     #[test]
     fn handoff_fence_survives_crash_and_prunes_when_superseded() {
         let dir = tempfile::tempdir().expect("");
@@ -1981,20 +1921,16 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[tokio::test]
     async fn ack_drained_notify_fires_deterministically_when_final_pending_ack_drops() {
         use std::future::Future;
         use std::task::{Context, Waker};
-
         let state = RangeWriteState::default();
         assert_eq!(state.awaiting_acks_count(), 0);
         let notify = state.ack_drained_notifier();
-
         let ack1 = state.await_ack();
         let ack2 = state.await_ack();
         assert_eq!(state.awaiting_acks_count(), 2);
-
         let mut cx = Context::from_waker(Waker::noop());
         let mut drained = std::pin::pin!(notify.notified());
         assert!(drained.as_mut().poll(&mut cx).is_pending());
@@ -2019,7 +1955,6 @@ mod tests {
         releaser.await.expect("");
         assert_eq!(state.awaiting_acks_count(), 0);
     }
-
     #[tokio::test]
     async fn catch_up_target_via_recovery_wal_converges_and_aborts_on_mismatch() {
         let coord = coordinator();
@@ -2072,22 +2007,18 @@ mod tests {
             .await
             .is_err());
     }
-
     fn run_transfer_drain_two_actor_sim(
         ctrl: &mut super::deterministic_sim::ChannelSimController,
         drive: impl FnOnce(&mut super::deterministic_sim::ChannelSimController) -> Result<(), String>,
     ) -> Result<(bool, bool, bool), String> {
         use super::deterministic_sim::{Decision, Point};
-
         let coord = coordinator();
         let initial = range(3, &["b", "c"]);
         let version = initial.version().value();
         let lock = coord.range_write_lock("orders", 1);
         let post_admitted = Arc::new(AtomicBool::new(false));
-
         let a_transfer = ctrl.actor(0);
         let a_writer = ctrl.actor(1);
-
         let lock0 = Arc::clone(&lock);
         let h0 = std::thread::spawn(move || -> Result<(), String> {
             let _ = a_transfer.arrive(Point::BeforeCutover)?;
@@ -2120,7 +2051,6 @@ mod tests {
             let _ = a_transfer.arrive(Point::BeforeVisibility)?;
             Ok(())
         });
-
         let coord1 = Arc::clone(&coord);
         let lock1 = Arc::clone(&lock);
         let initial1 = initial.clone();
@@ -2156,7 +2086,6 @@ mod tests {
             post1.store(admitted, Ordering::Release);
             Ok(())
         });
-
         let drive_res = drive(ctrl);
         if drive_res.is_err() {
             ctrl.release_all();
@@ -2166,7 +2095,6 @@ mod tests {
         drive_res?;
         r0?;
         r1?;
-
         let state = lock.lock();
         Ok((
             post_admitted.load(Ordering::Acquire),
@@ -2174,11 +2102,9 @@ mod tests {
             state.transfer_draining.is_some(),
         ))
     }
-
     #[test]
     fn m18_transfer_drain_abort_and_cutover_deterministic_sim() {
         use super::deterministic_sim::{ChannelSimController, Decision, Point, SimConfig, Step};
-
         let script = |c: &mut ChannelSimController, cutover: Decision| -> Result<(), String> {
             c.expect_and_decide(Step::new(1, Point::BeforeRemember, 0), Decision::Continue)?;
             c.wait_for_parked(Step::new(1, Point::BeforeSync, 0))?;
@@ -2205,7 +2131,6 @@ mod tests {
         assert!(admitted);
         assert!(!has_handoff);
         assert!(!has_drain);
-
         let abort_trace = abort_ctrl.trace("transfer_drain_abort_ok");
         let mut abort_replay = ChannelSimController::new(abort_trace.config.clone());
         assert_eq!(

@@ -44,7 +44,6 @@ impl StagedPageBatch {
         file.write_all(page.as_bytes())?;
         Ok(())
     }
-
     pub(crate) fn read<F: VfsFile>(
         &self,
         file: &mut F,
@@ -55,7 +54,6 @@ impl StagedPageBatch {
         };
         read_entry(file, index).map(|(_, page)| Some(page))
     }
-
     pub(crate) fn publish<F: VfsFile>(self, file: &mut F) -> Result<(), PagerIoError> {
         if self.pages.is_empty() {
             return Ok(());

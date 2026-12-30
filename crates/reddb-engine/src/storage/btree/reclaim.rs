@@ -13,11 +13,9 @@ impl<P: PageStore> BTree<P> {
             writer: parking_lot::ReentrantMutex::new(()),
         })
     }
-
     pub fn has_retirement_readers(&self) -> bool {
         Arc::strong_count(&self.retirement_pin) != 1
     }
-
     pub fn published_owned_pages(&self) -> BTreeResult<Option<Vec<u32>>> {
         let pages = self.pager.published_owned_pages()?;
         if let Some(pages) = &pages {
@@ -29,7 +27,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(pages)
     }
-
     pub fn reclaimable_pages(&self) -> BTreeResult<Vec<u32>> {
         let Ok(Some(pages)) = self.published_owned_pages() else {
             return self.retired_pages();
@@ -43,7 +40,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(pages)
     }
-
     pub fn retired_pages(&self) -> BTreeResult<Vec<u32>> {
         let mut pending = vec![self.root_page_id()];
         let mut seen = std::collections::HashSet::new();
@@ -98,7 +94,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(pages)
     }
-
     pub fn visit_recoverable_leaves<C, R>(
         &self,
         mut claim: C,

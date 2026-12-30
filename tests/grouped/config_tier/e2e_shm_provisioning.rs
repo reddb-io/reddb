@@ -27,25 +27,20 @@ fn provisioning_disabled_by_default() {
 fn provision_creates_shm_with_canonical_header() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-create");
-
     let handle = provision_shm(&data).expect("");
     let shm_path = shm_path_for(&data);
-
     assert_eq!(handle.state, ShmProvisionState::Created);
     assert!(shm_path.exists());
     let meta = std::fs::metadata(&shm_path).expect("");
     assert_eq!(meta.len(), SHM_FILE_SIZE);
-
     let bytes = std::fs::read(&shm_path).expect("");
     assert!(bytes.len() >= SHM_HEADER_SIZE);
     assert_eq!(&bytes[0..8], SHM_MAGIC);
-
     let header = read_shm_header(&data).expect("").expect("");
     assert_eq!(header.version, SHM_VERSION);
     assert_eq!(header.owner_pid, std::process::id());
     assert_eq!(header.generation, 1);
     assert_eq!(header.reader_count, 0);
-
     drop(handle);
 }
 
@@ -53,11 +48,9 @@ fn provision_creates_shm_with_canonical_header() {
 fn reopen_by_same_process_attaches_without_bumping_generation() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-reattach");
-
     let first = provision_shm(&data).expect("");
     let gen_after_create = first.generation();
     drop(first);
-
     let second = provision_shm(&data).expect("");
     assert_eq!(second.state, ShmProvisionState::AttachedToLiveOwner);
     assert_eq!(second.generation(), gen_after_create);
@@ -67,19 +60,15 @@ fn reopen_by_same_process_attaches_without_bumping_generation() {
 fn multiple_readers_can_attach_concurrently() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-readers");
-
     let mut owner = provision_shm(&data).expect("");
     let count_a = owner.attach_reader().expect("");
     let count_b = owner.attach_reader().expect("");
     let count_c = owner.attach_reader().expect("");
-
     assert_eq!(count_a, 1);
     assert_eq!(count_b, 2);
     assert_eq!(count_c, 3);
-
     let header = read_shm_header(&data).expect("").expect("");
     assert_eq!(header.reader_count, 3);
-
     let after_detach = owner.detach_reader().expect("");
     assert_eq!(after_detach, 2);
 }
@@ -119,11 +108,9 @@ fn corrupt_header_is_healed_in_place() {
     let data = support::temp_db_file("shm-corrupt");
     let shm_path = shm_path_for(&data);
     std::fs::write(&shm_path, b"not-a-valid-shm-header").expect("");
-
     let healed = provision_shm(&data).expect("");
     assert_eq!(healed.state, ShmProvisionState::HealedCorruptHeader);
     assert_eq!(healed.header.owner_pid, std::process::id());
-
     let header = read_shm_header(&data).expect("").expect("");
     assert_eq!(header.version, SHM_VERSION);
 }

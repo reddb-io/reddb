@@ -244,7 +244,6 @@ fn a_policy_that_names_the_caller_keeps_the_index() {
     use super::index_store::MutationTestPhase;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-
     let (runtime, _auth) = setup();
     let scanned = Arc::new(AtomicUsize::new(0));
     let rows = Arc::clone(&scanned);

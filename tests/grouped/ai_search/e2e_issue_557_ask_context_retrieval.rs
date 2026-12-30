@@ -22,7 +22,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
            ('INC-557', 'gateway latency spike', 'open'), \
            ('INC-558', 'unrelated drill', 'closed')",
     );
-
     exec(
         rt,
         "INSERT INTO runbooks DOCUMENT VALUES \
@@ -33,7 +32,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         "INSERT INTO runbooks DOCUMENT VALUES \
          ({\"title\":\"db rotation\",\"summary\":\"rotate credentials\"})",
     );
-
     exec(
         rt,
         "INSERT INTO settings KV (key, value) VALUES ('gateway timeout', '5000ms')",
@@ -42,7 +40,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         rt,
         "INSERT INTO settings KV (key, value) VALUES ('cache ttl', '60s')",
     );
-
     exec(
         rt,
         "INSERT INTO topology NODE (label, node_type, role) VALUES \
@@ -53,7 +50,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         "INSERT INTO topology NODE (label, node_type, role) VALUES \
            ('database', 'Host', 'storage')",
     );
-
     exec(
         rt,
         "INSERT INTO notes VECTOR (dense, content) VALUES \
@@ -86,7 +82,6 @@ fn issue_557_retrieval_surfaces_rows_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
     assert!(!result.tables.is_empty());
     let collections: Vec<_> = result
         .tables
@@ -101,7 +96,6 @@ fn issue_557_retrieval_surfaces_documents_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
     assert!(!result.documents.is_empty());
     let collections: Vec<_> = result
         .documents
@@ -116,7 +110,6 @@ fn issue_557_retrieval_surfaces_kv_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
     assert!(!result.key_values.is_empty());
     let collections: Vec<_> = result
         .key_values
@@ -131,7 +124,6 @@ fn issue_557_retrieval_surfaces_graph_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
     assert!(!result.graph.nodes.is_empty());
 }
 
@@ -140,7 +132,6 @@ fn issue_557_retrieval_surfaces_vectors_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
     assert!(!result.vectors.is_empty());
     let collections: Vec<_> = result
         .vectors
@@ -176,7 +167,6 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
         &rt,
         "INSERT INTO orders (id, amount) VALUES ('A', 10), ('B', 25), ('C', 7)",
     );
-
     let result = rt.exec("SELECT SUM(amount) AS total FROM orders");
     assert_eq!(result.engine, "runtime-table");
     let record = result.result.records.first().expect("");

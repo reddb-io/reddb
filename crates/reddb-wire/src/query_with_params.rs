@@ -77,7 +77,6 @@ impl QueryWithParamsOptions {
         self.commit_policy = Some(commit_policy.into());
         self
     }
-
     pub fn with_binary_result(mut self, binary_result: bool) -> Self {
         self.binary_result = binary_result;
         self
@@ -112,7 +111,6 @@ pub fn encode_query_with_params_request(
     if params.len() > MAX_PARAM_COUNT {
         return Err(ParamCodecError::ParamCountOverLimit(params.len() as u32));
     }
-
     let mut out = Vec::new();
     out.extend_from_slice(&(sql.len() as u32).to_le_bytes());
     out.extend_from_slice(sql.as_bytes());
@@ -404,12 +402,10 @@ fn ensure_remaining(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rqp2_round_trips_binary_result_with_and_without_commit_policy() {
         let sql = "SELECT id, amount FROM orders WHERE id = $1";
         let params = [ParamValue::Int(42)];
-
         let plain = encode_query_with_params_request(
             sql,
             &params,
@@ -421,7 +417,6 @@ mod tests {
         assert_eq!(decoded.params, params);
         assert!(decoded.options.binary_result);
         assert_eq!(decoded.options.commit_policy, None);
-
         let with_policy = encode_query_with_params_request(
             sql,
             &params,

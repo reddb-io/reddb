@@ -29,15 +29,12 @@ impl BackupTempJsonFile {
             end_lsn,
         )
     }
-
     pub fn json_object() -> Self {
         Self::new(BACKUP_JSON_OBJECT_TEMP_PREFIX, None, None)
     }
-
     pub fn json_object_read() -> Self {
         Self::new(BACKUP_JSON_OBJECT_READ_TEMP_PREFIX, None, None)
     }
-
     pub fn archived_change_records(start_lsn: u64, end_lsn: u64) -> Self {
         Self::new(
             ARCHIVED_CHANGE_RECORDS_TEMP_PREFIX,
@@ -45,11 +42,9 @@ impl BackupTempJsonFile {
             Some(end_lsn),
         )
     }
-
     pub fn archived_change_records_read() -> Self {
         Self::new(ARCHIVED_CHANGE_RECORDS_READ_TEMP_PREFIX, None, None)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn with_clock(
         temp_dir: &Path,
@@ -66,20 +61,16 @@ impl BackupTempJsonFile {
             ),
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn write_bytes(&self, bytes: &[u8]) -> RdbFileResult<u64> {
         fs::write(&self.path, bytes)?;
         Ok(fs::metadata(&self.path)?.len())
     }
-
     pub fn read_bytes(&self) -> RdbFileResult<Vec<u8>> {
         Ok(fs::read(&self.path)?)
     }
-
     pub fn cleanup(&self) -> RdbFileResult<()> {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
@@ -105,14 +96,12 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn temp_json_file_uses_canonical_layout_and_roundtrips_bytes() {
         let root =
             std::env::temp_dir().join(format!("reddb-file-backup-temp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("");
-
         let temp = BackupTempJsonFile::with_clock(
             &root,
             BACKUP_JSON_OBJECT_TEMP_PREFIX,
@@ -122,7 +111,6 @@ mod tests {
             Some(10),
             Some(20),
         );
-
         assert_eq!(
             temp.path(),
             root.join("reddb-json-object-7-10-20-99-3.json").as_path()
@@ -131,10 +119,8 @@ mod tests {
         assert_eq!(temp.read_bytes().expect(""), b"{\"ok\":true}");
         temp.cleanup().expect("");
         assert!(!temp.path().exists());
-
         let _ = fs::remove_dir_all(&root);
     }
-
     #[test]
     fn temp_json_cleanup_tolerates_missing_file() {
         let root = std::env::temp_dir().join(format!(
@@ -143,7 +129,6 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("");
-
         let temp = BackupTempJsonFile::with_clock(
             &root,
             BACKUP_JSON_OBJECT_TEMP_PREFIX,
@@ -153,20 +138,16 @@ mod tests {
             None,
             None,
         );
-
         temp.cleanup().expect("");
         assert!(!temp.path().exists());
-
         let _ = fs::remove_dir_all(&root);
     }
-
     #[test]
     fn temp_json_constructors_use_distinct_prefixes_and_cleanup_on_drop() {
         let object = BackupTempJsonFile::json_object();
         let object_read = BackupTempJsonFile::json_object_read();
         let archived = BackupTempJsonFile::archived_change_records(10, 20);
         let archived_read = BackupTempJsonFile::archived_change_records_read();
-
         assert!(object
             .path()
             .file_name()
@@ -191,13 +172,11 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with(ARCHIVED_CHANGE_RECORDS_READ_TEMP_PREFIX));
-
         object.write_bytes(b"drop").unwrap();
         let path = object.path().to_path_buf();
         drop(object);
         assert!(!path.exists());
     }
-
     #[test]
     fn same_lsn_range_stagings_get_distinct_paths() {
         let a = BackupTempJsonFile::archived_change_records(1, 5);

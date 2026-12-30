@@ -16,7 +16,6 @@ impl CellType {
             _ => None,
         }
     }
-
     pub fn to_char(self) -> char {
         match self {
             CellType::Text => 'T',
@@ -88,14 +87,12 @@ fn coerce_real(value: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn null_renders_as_keyword_for_every_type() {
         for ty in [CellType::Text, CellType::Integer, CellType::Real] {
             assert_eq!(render_cell(&Value::Null, ty), "NULL");
         }
     }
-
     #[test]
     fn text_empty_string_is_marked() {
         assert_eq!(
@@ -103,7 +100,6 @@ mod tests {
             "(empty)"
         );
     }
-
     #[test]
     fn text_passes_printable_through_and_scrubs_the_rest() {
         assert_eq!(
@@ -115,7 +111,6 @@ mod tests {
             "a@b"
         );
     }
-
     #[test]
     fn integer_coerces_and_prints_decimal() {
         assert_eq!(render_cell(&Value::Integer(42), CellType::Integer), "42");
@@ -125,13 +120,11 @@ mod tests {
         );
         assert_eq!(render_cell(&Value::Boolean(true), CellType::Integer), "1");
     }
-
     #[test]
     fn real_prints_three_decimals() {
         assert_eq!(render_cell(&Value::Float(1.5), CellType::Real), "1.500");
         assert_eq!(render_cell(&Value::Integer(2), CellType::Real), "2.000");
     }
-
     #[test]
     fn cell_type_round_trips_through_char() {
         for ty in [CellType::Text, CellType::Integer, CellType::Real] {

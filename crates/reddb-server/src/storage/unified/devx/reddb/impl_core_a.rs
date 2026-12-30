@@ -47,7 +47,6 @@ fn store_config_from_options(
         options.explicit_cache_pages(),
         disable_autotune,
     );
-
     let mut config = UnifiedStoreConfig::default()
         .with_durability_mode(options.durability_mode)
         .with_group_commit(options.group_commit)
@@ -74,7 +73,6 @@ fn store_config_from_options(
         config.manager_config.seal_between_batches = true;
         config.manager_config.max_sealed_segments = usize::MAX;
     }
-
     let mut group_commit = config.group_commit;
     if let Ok(value) = std::env::var("REDDB_DURABILITY") {
         if let Some((mode, parsed_window_ms)) = DurabilityMode::parse_spec(&value) {
@@ -84,7 +82,6 @@ fn store_config_from_options(
             }
         }
     }
-
     if let Ok(value) = std::env::var("REDDB_GROUP_COMMIT_WINDOW_MS") {
         if let Ok(parsed) = value.parse::<u64>() {
             group_commit.window_ms = parsed;
@@ -215,7 +212,6 @@ fn promote_ready_replica_rebootstrap(
         )
         .into()
     );
-
     let ready = reddb_file::read_rebootstrap_ready_marker(data_path).map_err(|err| {
         format!(
             "read pending replica rebootstrap marker {}: {err}",
@@ -234,7 +230,6 @@ fn promote_ready_replica_rebootstrap(
         )
         .into());
     }
-
     let artifact = crate::storage::EmbeddedRdbArtifact::open(&pending).map_err(|err| {
         format!(
             "open pending replica rebootstrap {}: {err}",
@@ -247,7 +242,6 @@ fn promote_ready_replica_rebootstrap(
             pending.display()
         )
     })?;
-
     reddb_file::promote_rebootstrap_pending_database(data_path)?;
     Ok(true)
 }
@@ -355,7 +349,6 @@ impl RedDB {
     fn remote_head_key(options: &RedDBOptions) -> String {
         options.default_backup_head_key()
     }
-
     fn parse_restore_timestamp(raw: &str) -> Option<u64> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -373,7 +366,6 @@ impl RedDB {
             _ => parsed,
         })
     }
-
     fn resolve_remote_bootstrap_key(
         options: &RedDBOptions,
         prefer_last_copy: bool,
@@ -392,7 +384,6 @@ impl RedDB {
         }
         Ok(options.remote_key.clone())
     }
-
     #[cfg(target_family = "wasm")]
     fn bootstrap_replica_snapshot(
         _primary_addr: &str,
@@ -402,7 +393,6 @@ impl RedDB {
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         Err("replica bootstrap requires a server transport".into())
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn bootstrap_replica_snapshot(
         primary_addr: &str,
@@ -412,7 +402,6 @@ impl RedDB {
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let endpoint = reddb_wire::grpc_endpoint(primary_addr)
             .map_err(|message| format!("address of the primary: {message}"))?;
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -455,26 +444,21 @@ impl RedDB {
             .snapshot_lsn
             .ok_or("replication snapshot omitted its WAL position")?;
         image.as_file().sync_all()?;
-
         let metadata_binary_path =
             crate::physical::PhysicalMetadataFile::metadata_binary_path_for(local_path);
         write_optional_snapshot_sidecar(copy.metadata_binary.as_deref(), &metadata_binary_path)?;
-
         let metadata_json_path =
             crate::physical::PhysicalMetadataFile::metadata_path_for(local_path);
         write_optional_snapshot_sidecar(copy.metadata_json.as_deref(), &metadata_json_path)?;
         image.persist_noclobber(local_path)?;
         Ok(Some(snapshot_lsn))
     }
-
     pub fn new() -> Self {
         Self::open_with_options(&RedDBOptions::temporary()).expect("failed to open ephemeral RedDB")
     }
-
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_with_options(&RedDBOptions::persistent(path.as_ref()))
     }
-
     pub fn open_with_options(options: &RedDBOptions) -> Result<Self, Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
             crate::bail_if!(
@@ -513,7 +497,6 @@ impl RedDB {
         if !require_existing {
             ensure_tier_support_dirs(options);
         }
-
         let local_path = options.resolved_path(reddb_file::default_database_path());
         let created_ancestor = require_existing
             .then(|| first_missing_ancestor(&local_path))
@@ -525,7 +508,6 @@ impl RedDB {
                 "promoted staged replica rebootstrap before opening database"
             );
         }
-
         let mut replica_bootstrap = None;
         if let ReplicationRole::Replica { primary_addr } = &options.replication.role {
             let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
@@ -620,7 +602,6 @@ impl RedDB {
                         .ok()
                         .and_then(|raw| Self::parse_restore_timestamp(&raw))
                         .unwrap_or(0);
-
                     let snapshot_prefix = options.default_snapshot_prefix();
                     let wal_prefix = options.default_wal_archive_prefix();
                     let recovery = crate::storage::wal::PointInTimeRecovery::new(
@@ -673,7 +654,6 @@ impl RedDB {
                         }
                     }
                 }
-
                 if !restored_via_pitr {
                     let remote_key =
                         Self::resolve_remote_bootstrap_key(options, !auto_restore_requested)
@@ -701,7 +681,6 @@ impl RedDB {
                 }
             }
         }
-
         let path_buf = options.resolved_path(reddb_file::default_database_path());
         if require_existing {
             if let Err(message) = crate::storage::existing_store::require_existing_store(&path_buf)
@@ -896,7 +875,6 @@ impl RedDB {
         } else {
             None
         };
-
         let embedded_writer_lock = embedded_writer_lock.filter(|_| embedded_open.is_some());
         let (store, path, paged_mode) = if let Some(opened) = embedded_open {
             opened
@@ -940,7 +918,6 @@ impl RedDB {
             }
             (store, Some(path_buf), true)
         };
-
         Self::finish_open(
             options,
             store,
@@ -950,7 +927,6 @@ impl RedDB {
             replica_bootstrap,
         )
     }
-
     fn finish_open(
         options: &RedDBOptions,
         store: UnifiedStore,
@@ -990,9 +966,7 @@ impl RedDB {
                 );
             }
         }
-
         let remote_key = options.remote_key.clone();
-
         let store = Arc::new(store);
         if let Some(pager) = store.pager() {
             let profile = options.storage_profile.deploy_profile;
@@ -1040,7 +1014,6 @@ impl RedDB {
             .filter(|path| should_cleanup_ephemeral_data_path(options, path))
             .cloned()
             .map(super::EphemeralDataPathCleanup::new);
-
         let db = Self {
             store,
             runtime: std::sync::OnceLock::new(),
@@ -1080,7 +1053,6 @@ impl RedDB {
         }
         Ok(db)
     }
-
     pub fn flush(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Ok(());
@@ -1089,11 +1061,9 @@ impl RedDB {
         self.upload_to_remote_backend()?;
         Ok(())
     }
-
     pub fn flush_local_only(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.flush_local_only_with(Default::default())
     }
-
     pub(crate) fn flush_local_only_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
@@ -1121,7 +1091,6 @@ impl RedDB {
         self.flush_local_data(false, None, deferral, None)?;
         self.finish_local_flush()
     }
-
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
@@ -1138,7 +1107,6 @@ impl RedDB {
         finish_cut();
         self.finish_local_flush()
     }
-
     fn flush_local_data(
         &self,
         runtime_snapshots_durable: bool,
@@ -1181,7 +1149,6 @@ impl RedDB {
         }
         Ok(())
     }
-
     fn append_only_block_policies(
         &self,
     ) -> crate::RedDBResult<
@@ -1189,7 +1156,6 @@ impl RedDB {
     > {
         use reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy;
         use std::num::NonZeroU64;
-
         let mut policies = HashMap::new();
         for contract in self.contract_cache_map().values() {
             if !contract.append_only
@@ -1227,7 +1193,6 @@ impl RedDB {
         }
         Ok(policies)
     }
-
     pub(crate) fn compact_embedded_snapshot(&self) -> crate::RedDBResult<bool> {
         if self.paged_mode
             || self.options.read_only
@@ -1248,7 +1213,6 @@ impl RedDB {
         snap_fence.commit_snapshot();
         Ok(true)
     }
-
     pub(super) fn write_embedded_snapshot(
         &self,
         path: &Path,
@@ -1273,7 +1237,6 @@ impl RedDB {
         );
         Ok(())
     }
-
     fn finish_local_flush(&self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(path) = &self.path {
             let _publication = self.store.vault_publication_lock.lock();
@@ -1294,7 +1257,6 @@ impl RedDB {
         }
         Ok(())
     }
-
     pub fn embedded_pending_wal_records(&self) -> Option<u64> {
         if self.paged_mode || !embedded_single_file_selected(&self.options) {
             return None;
@@ -1304,7 +1266,6 @@ impl RedDB {
         let payloads = crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact).ok()?;
         Some((payloads.len() as u64).saturating_add(self.store.embedded_async_buffered_count()))
     }
-
     pub(crate) fn dump_turbo_snapshots(&self, lsn: u64) {
         let Some(map) = self.turbo_collections.get() else {
             return;
@@ -1318,14 +1279,12 @@ impl RedDB {
             state.dump_snapshot_async(&self.store, &collection, lsn);
         }
     }
-
     pub fn upload_to_remote_backend(&self) -> Result<(), Box<dyn std::error::Error>> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         self.upload_checkpoint_to_remote_backend(path)
     }
-
     pub(crate) fn upload_checkpoint_to_remote_backend(
         &self,
         path: &Path,
@@ -1337,32 +1296,25 @@ impl RedDB {
         }
         Ok(())
     }
-
     pub fn collections(&self) -> Vec<String> {
         self.store.list_collections()
     }
-
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
-
     pub fn options(&self) -> &RedDBOptions {
         &self.options
     }
-
     pub fn is_paged(&self) -> bool {
         self.paged_mode
     }
-
     pub fn stats(&self) -> StoreStats {
         self.store.stats()
     }
-
     pub fn expected_native_header(&self) -> Option<PhysicalFileHeader> {
         self.physical_metadata()
             .map(|metadata| Self::native_header_from_metadata(&metadata))
     }
-
     pub fn inspect_native_header(&self) -> Option<NativeHeaderInspection> {
         let native = self.store.physical_file_header()?;
         let metadata = self.physical_metadata()?;
@@ -1370,60 +1322,51 @@ impl RedDB {
             native, &metadata,
         ))
     }
-
     pub fn native_collection_roots(&self) -> Option<BTreeMap<String, u64>> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_collection_roots(header.collection_roots_page)
             .ok()
     }
-
     pub fn native_manifest_summary(&self) -> Option<NativeManifestSummary> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_manifest_summary(header.manifest_page)
             .ok()
     }
-
     pub fn native_registry_summary(&self) -> Option<NativeRegistrySummary> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_registry_summary(header.registry_page)
             .ok()
     }
-
     pub fn native_recovery_summary(&self) -> Option<NativeRecoverySummary> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_recovery_summary(header.recovery_page)
             .ok()
     }
-
     pub fn native_catalog_summary(&self) -> Option<NativeCatalogSummary> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_catalog_summary(header.catalog_page)
             .ok()
     }
-
     pub fn native_metadata_state_summary(&self) -> Option<NativeMetadataStateSummary> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_metadata_state_summary(header.metadata_state_page)
             .ok()
     }
-
     pub fn native_physical_state(&self) -> Option<NativePhysicalState> {
         self.store.read_native_physical_state().ok()
     }
-
     pub fn native_vector_artifact_pages(&self) -> Option<Vec<NativeVectorArtifactPageSummary>> {
         let header = self.store.physical_file_header()?;
         self.store
             .read_native_vector_artifact_store(header.vector_artifact_page)
             .ok()
     }
-
     pub fn inspect_native_vector_artifact(
         &self,
         collection: &str,
@@ -1564,7 +1507,6 @@ impl RedDB {
             other => Err(format!("unsupported native vector artifact kind '{other}'")),
         }
     }
-
     pub fn warmup_native_vector_artifact(
         &self,
         collection: &str,
@@ -1572,7 +1514,6 @@ impl RedDB {
     ) -> Result<NativeVectorArtifactInspection, String> {
         self.inspect_native_vector_artifact(collection, artifact_kind)
     }
-
     pub fn inspect_native_vector_artifacts(
         &self,
     ) -> Result<NativeVectorArtifactBatchInspection, String> {
@@ -1596,13 +1537,11 @@ impl RedDB {
             failures,
         })
     }
-
     pub fn warmup_native_vector_artifacts(
         &self,
     ) -> Result<NativeVectorArtifactBatchInspection, String> {
         self.inspect_native_vector_artifacts()
     }
-
     pub fn physical_authority_status(&self) -> PhysicalAuthorityStatus {
         if self.options.mode != StorageMode::Persistent {
             return PhysicalAuthorityStatus {
@@ -1621,7 +1560,6 @@ impl RedDB {
                 native_metadata_generated_at_unix_ms: None,
             };
         }
-
         let native_state = self.native_physical_state();
         let native_header_repair_policy = self.native_header_repair_policy().map(|policy| {
             match policy {
@@ -1631,7 +1569,6 @@ impl RedDB {
             }
             .to_string()
         });
-
         let Some(path) = self.path() else {
             return PhysicalAuthorityStatus {
                 preference: "path_unavailable".into(),
@@ -1673,7 +1610,6 @@ impl RedDB {
                     .map(|summary| summary.generated_at_unix_ms),
             };
         };
-
         let sidecar = PhysicalMetadataFile::inspect_for_data_path_with_source(path).ok();
         PhysicalAuthorityStatus {
             preference: self
@@ -1722,33 +1658,27 @@ impl RedDB {
                 .map(|summary| summary.generated_at_unix_ms),
         }
     }
-
     pub fn native_header_repair_policy(&self) -> Option<NativeHeaderRepairPolicy> {
         let inspection = self.inspect_native_header()?;
         Some(Self::repair_policy_for_inspection(&inspection))
     }
-
     pub fn repair_native_header_from_metadata(
         &self,
     ) -> Result<NativeHeaderRepairPolicy, Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
             return Ok(NativeHeaderRepairPolicy::InSync);
         }
-
         let Some(inspection) = self.inspect_native_header() else {
             return Ok(NativeHeaderRepairPolicy::InSync);
         };
         let policy = Self::repair_policy_for_inspection(&inspection);
-
         if policy == NativeHeaderRepairPolicy::RepairNativeFromMetadata {
             self.store
                 .update_physical_file_header(inspection.expected)?;
             self.store.persist()?;
         }
-
         Ok(policy)
     }
-
     pub fn repair_native_physical_state_from_metadata(
         &self,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -1758,12 +1688,10 @@ impl RedDB {
         {
             return Ok(false);
         }
-
         let metadata = self.load_or_bootstrap_physical_metadata(true)?;
         self.persist_native_physical_header(&metadata)?;
         Ok(true)
     }
-
     pub fn catalog_snapshot(&self) -> CatalogSnapshot {
         let mut stats_by_collection = std::collections::BTreeMap::new();
         for name in self.store.list_collections() {
@@ -1784,7 +1712,6 @@ impl RedDB {
                 );
             }
         }
-
         CatalogSnapshot {
             name: "reddb".into(),
             total_entities: stats_by_collection
@@ -1796,17 +1723,14 @@ impl RedDB {
             updated_at: std::time::SystemTime::now(),
         }
     }
-
     pub fn catalog_model_snapshot(&self) -> CatalogModelSnapshot {
         self.model_snapshot(crate::catalog::resident_queue_policies(&self.store))
     }
-
     pub(crate) fn stored_catalog_model_snapshot(
         &self,
     ) -> Result<CatalogModelSnapshot, crate::storage::StoreError> {
         Ok(self.model_snapshot(crate::catalog::stored_queue_policies(&self.store)?))
     }
-
     fn model_snapshot(
         &self,
         queue_policies: HashMap<String, crate::catalog::QueuePolicySnapshot>,
@@ -1833,7 +1757,6 @@ impl RedDB {
             queue_policies,
         )
     }
-
     pub fn try_catalog_model_snapshot(
         &self,
         read_bytes_max: usize,
@@ -1860,7 +1783,6 @@ impl RedDB {
             read_bytes_max,
         )
     }
-
     pub fn try_catalog_model_snapshot_for_collections(
         &self,
         collection_names: Option<&std::collections::HashSet<String>>,
@@ -1891,41 +1813,33 @@ impl RedDB {
             read_bytes_max,
         )
     }
-
     pub fn catalog_consistency_report(&self) -> CatalogConsistencyReport {
         consistency_report(&self.catalog_model_snapshot())
     }
-
     pub fn readiness_for_query(&self) -> bool {
         let report = self.health();
         self.readiness_flags_from_health(&report).0
     }
-
     pub fn readiness_for_query_serverless(&self) -> bool {
         let report = self.health();
         self.readiness_flags_from_health_serverless(&report).0
     }
-
     pub fn readiness_for_write(&self) -> bool {
         let report = self.health();
         self.readiness_flags_from_health(&report).1
     }
-
     pub fn readiness_for_write_serverless(&self) -> bool {
         let report = self.health();
         self.readiness_flags_from_health_serverless(&report).1
     }
-
     pub fn readiness_for_repair(&self) -> bool {
         let report = self.health();
         self.readiness_flags_from_health(&report).2
     }
-
     pub fn readiness_for_repair_serverless(&self) -> bool {
         let report = self.health();
         self.readiness_flags_from_health_serverless(&report).2
     }
-
     pub(crate) fn readiness_flags_from_health(&self, report: &HealthReport) -> (bool, bool, bool) {
         let embedded_single_file = self.options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
@@ -1943,15 +1857,12 @@ impl RedDB {
         } else {
             report.allows_serving_traffic()
         };
-
         let write_allowed = !self.options.read_only && report.state != HealthState::Unhealthy;
         let repair_allowed = self.options.mode == StorageMode::Persistent
             && !self.options.read_only
             && report.state != HealthState::Unhealthy;
-
         (query_allowed, write_allowed, repair_allowed)
     }
-
     pub(crate) fn readiness_flags_from_health_serverless(
         &self,
         report: &HealthReport,
@@ -1960,7 +1871,6 @@ impl RedDB {
             let query_allowed = matches!(report.state, HealthState::Healthy);
             let write_allowed = !self.options.read_only && report.state != HealthState::Unhealthy;
             let repair_allowed = !self.options.read_only && report.state != HealthState::Unhealthy;
-
             return (query_allowed, write_allowed, repair_allowed);
         }
         let native_bootstrap_ready = self
@@ -1974,7 +1884,6 @@ impl RedDB {
         let repair_allowed = !self.options.read_only
             && native_bootstrap_ready
             && report.state != HealthState::Unhealthy;
-
         (query_allowed, write_allowed, repair_allowed)
     }
 }
@@ -1986,7 +1895,6 @@ thread_local! {
 #[cfg(test)]
 mod serverless_readiness_tests {
     use super::*;
-
     #[test]
     fn native_readiness_does_not_wait_for_metadata_publication() {
         let directory = tempfile::tempdir().expect("");
@@ -1999,7 +1907,6 @@ mod serverless_readiness_tests {
         let expected = runtime
             .db()
             .readiness_flags_from_health_serverless(&HealthReport::healthy());
-
         let store = runtime.db().store();
         let publication = store.vault_publication_lock.lock();
         let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -2020,18 +1927,15 @@ mod serverless_readiness_tests {
 #[cfg(test)]
 mod ephemeral_cleanup_tests {
     use super::*;
-
     #[test]
     fn in_memory_options_arm_ephemeral_cleanup_for_their_generated_path() {
         let options = RedDBOptions::in_memory();
         let path = options.data_path.as_ref().expect("");
-
         assert!(should_cleanup_ephemeral_data_path(&options, path));
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
     }
-
     #[test]
     fn persistent_options_do_not_arm_cleanup_for_matching_temp_path() {
         let path = std::env::temp_dir().join(format!(
@@ -2039,7 +1943,6 @@ mod ephemeral_cleanup_tests {
             std::process::id()
         ));
         let options = RedDBOptions::persistent(&path);
-
         assert!(!should_cleanup_ephemeral_data_path(&options, &path));
     }
 }
@@ -2062,7 +1965,6 @@ impl RedDB {
 #[cfg(test)]
 mod qualification_scope_tests {
     use super::*;
-
     #[test]
     fn qualification_factory_selection_is_nested_thread_local_and_unwind_safe() {
         let options = RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024);
@@ -2095,7 +1997,6 @@ mod b73_embedded_atomicity_tests {
     use crate::api::DurabilityMode;
     use crate::storage::EmbeddedRdbArtifact;
     use reddb_types::Value;
-
     fn query_count(rt: &crate::RedDBRuntime, table: &str) -> i64 {
         let res = rt.exec(&format!("SELECT COUNT(*) AS n FROM {table}"));
         match res.result.records[0].get("n") {
@@ -2103,7 +2004,6 @@ mod b73_embedded_atomicity_tests {
             other => panic!("unexpected count value: {other:?}"),
         }
     }
-
     fn verify_baseline_rows(rt: &crate::RedDBRuntime, table: &str, baseline: i64) {
         let res = rt.exec(&format!("SELECT id, val FROM {table} ORDER BY id"));
         assert_eq!(res.result.records.len(), baseline as usize);
@@ -2113,7 +2013,6 @@ mod b73_embedded_atomicity_tests {
             assert_eq!(row.get("val"), Some(&Value::Integer(expected_id * 10)));
         }
     }
-
     fn torn_cuts(diff_start: usize, diff_end: usize) -> Vec<(&'static str, usize)> {
         let mut cuts = Vec::new();
         let mut push_in_range = |label: &'static str, cut: usize| {
@@ -2132,7 +2031,6 @@ mod b73_embedded_atomicity_tests {
         push_in_range("len_minus_1", diff_end - 1);
         cuts
     }
-
     #[test]
     fn b73_embedded_multi_statement_txn_torn_prefix_is_strictly_atomic() {
         let dir = tempfile::tempdir().expect("");
@@ -2172,7 +2070,6 @@ mod b73_embedded_atomicity_tests {
             );
         }
         rt.exec("COMMIT");
-
         let baseline = 50_i64;
         let before_artifact = EmbeddedRdbArtifact::open(&path).expect("");
         let before_wal_frames = EmbeddedRdbArtifact::read_wal_payloads(&before_artifact)
@@ -2193,14 +2090,12 @@ mod b73_embedded_atomicity_tests {
             );
         }
         rt.exec("COMMIT");
-
         let after_artifact = EmbeddedRdbArtifact::open(&path).expect("");
         let after_wal_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
             .expect("")
             .len();
         let after = std::fs::read(&path).expect("");
         drop(rt);
-
         assert_eq!(before.len(), after.len());
         let diff_positions: Vec<usize> = before
             .iter()
@@ -2220,7 +2115,6 @@ mod b73_embedded_atomicity_tests {
             let mut torn = before.clone();
             torn[..cut].copy_from_slice(&after[..cut]);
             std::fs::write(&torn_path, &torn).expect("");
-
             let reopened = crate::RedDBRuntime::with_options(
                 RedDBOptions::persistent(&torn_path).with_bounded_disk_residency(false),
             )
@@ -2234,7 +2128,6 @@ mod b73_embedded_atomicity_tests {
             let mut corrupt = after.clone();
             corrupt[diff_end - 1] ^= 0xFF;
             std::fs::write(&corrupt_path, &corrupt).expect("");
-
             let reopened = crate::RedDBRuntime::with_options(
                 RedDBOptions::persistent(&corrupt_path).with_bounded_disk_residency(false),
             )
@@ -2252,7 +2145,6 @@ mod b73_embedded_atomicity_tests {
             assert_eq!(query_count(&reopened, "items"), baseline + 100);
         }
     }
-
     #[test]
     fn b73_embedded_strict_async_and_result_cache_modes_preserve_txn_atomicity() {
         {
@@ -2281,7 +2173,6 @@ mod b73_embedded_atomicity_tests {
             rt.exec("COMMIT");
             assert_eq!(query_count(&rt, "items"), 10);
             rt.checkpoint().expect("checkpoint seed");
-
             let before_frames = EmbeddedRdbArtifact::read_wal_payloads(
                 &EmbeddedRdbArtifact::open(&path).expect("open before"),
             )
@@ -2301,7 +2192,6 @@ mod b73_embedded_atomicity_tests {
                 );
             }
             rt.exec("COMMIT");
-
             let after_frames = EmbeddedRdbArtifact::read_wal_payloads(
                 &EmbeddedRdbArtifact::open(&path).expect("open after"),
             )
@@ -2309,7 +2199,6 @@ mod b73_embedded_atomicity_tests {
             .len();
             let after = std::fs::read(&path).expect("read after");
             drop(rt);
-
             assert_eq!(
                 after_frames,
                 before_frames + 1,
@@ -2367,7 +2256,6 @@ mod b73_embedded_atomicity_tests {
             }
             rt.exec("COMMIT");
             rt.checkpoint().expect("checkpoint seed");
-
             let before = std::fs::read(&path).expect("read before async");
             for tx in 0..2_i64 {
                 rt.exec("BEGIN");
@@ -2388,7 +2276,6 @@ mod b73_embedded_atomicity_tests {
                 .store()
                 .flush_embedded_async_buffer(&path)
                 .expect("flush async wal");
-
             let after_artifact = EmbeddedRdbArtifact::open(&path).expect("open async after");
             let after_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
                 .expect("read async wal")
@@ -2396,7 +2283,6 @@ mod b73_embedded_atomicity_tests {
             assert!((1..=2).contains(&after_frames), "{after_frames} V3 frames");
             let after = std::fs::read(&path).expect("read after async");
             drop(rt);
-
             let diff_positions: Vec<usize> = before
                 .iter()
                 .zip(after.iter())
@@ -2429,7 +2315,6 @@ mod b73_embedded_atomicity_tests {
             assert_eq!(query_count(&reopened, "items"), 70);
         }
     }
-
     #[test]
     fn b73_embedded_multi_statement_txn_wal_ring_wraparound_is_atomic() {
         let dir = tempfile::tempdir().expect("");
@@ -2464,7 +2349,6 @@ mod b73_embedded_atomicity_tests {
             next_id += 1;
         }
         rt.checkpoint().expect("");
-
         let baseline = next_id - 1;
         let before_open = EmbeddedRdbArtifact::open(&path).expect("");
         assert_eq!(before_open.manifest.wal_live_bytes, 0);
@@ -2487,7 +2371,6 @@ mod b73_embedded_atomicity_tests {
             );
         }
         rt.exec("COMMIT");
-
         let after_open = EmbeddedRdbArtifact::open(&path).expect("");
         let after_boundary = after_open.manifest.wal_recovery_boundary as usize;
         assert!(after_boundary < tail_start);
@@ -2532,7 +2415,6 @@ mod b73_embedded_atomicity_tests {
                 img
             }),
         ];
-
         for (label, img) in tear_cases {
             let torn_path = dir.path().join(format!("wrap_torn_{label}.rdb"));
             std::fs::write(&torn_path, &img).expect("");
@@ -2551,7 +2433,6 @@ mod b73_embedded_atomicity_tests {
         .expect("");
         assert_eq!(query_count(&reopened, "items"), baseline + 100);
     }
-
     #[test]
     fn b73_embedded_oversized_multi_statement_txn_overflow_and_reopen() {
         for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Strict] {
@@ -2598,7 +2479,6 @@ mod b73_embedded_atomicity_tests {
                 }
                 rt.exec("COMMIT");
             }
-
             let open = EmbeddedRdbArtifact::open(&path).expect("open after oversized");
             assert!(
                 open.manifest.wal_region_bytes > 64 * 1024,
@@ -2611,12 +2491,10 @@ mod b73_embedded_atomicity_tests {
             assert_eq!(query_count(&reopened, "blobs"), 140, "{mode:?}");
         }
     }
-
     #[test]
     fn b73_embedded_legacy_single_frame_wal_replays_alongside_tx_batch_envelope() {
         use crate::storage::{EntityId, UnifiedEntity};
         use reddb_engine::storage::store_wal::StoreWalAction;
-
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("legacy_compat.rdb");
         let format_version = {
@@ -2673,7 +2551,6 @@ mod b73_embedded_atomicity_tests {
         assert_eq!(query_count(&rt, "items"), 5);
         verify_baseline_rows(&rt, "items", 5);
     }
-
     #[test]
     fn b72b_embedded_200_multi_row_txns_amortize_wal_growth_and_preserve_b73_atomicity() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2701,7 +2578,6 @@ mod b73_embedded_atomicity_tests {
         }
         rt.exec(&seed_sql);
         rt.checkpoint().expect("checkpoint baseline");
-
         let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
         for batch in 0..200_i64 {
             rt.exec("BEGIN");
@@ -2755,7 +2631,6 @@ mod b73_embedded_atomicity_tests {
         rt.exec("COMMIT");
         let after = std::fs::read(&path).expect("read after 201st txn");
         drop(rt);
-
         assert_eq!(before.len(), after.len());
         let diff_positions: Vec<usize> = before
             .iter()
@@ -2796,7 +2671,6 @@ mod b73_embedded_atomicity_tests {
         .expect("reopen intact");
         assert_eq!(query_count(&reopened, "accounts"), 26_100);
     }
-
     #[test]
     fn b72b_embedded_strict_mode_multi_row_burst_amortizes_wal_growth() {
         let dir = tempfile::tempdir().expect("");
@@ -2810,7 +2684,6 @@ mod b73_embedded_atomicity_tests {
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)");
         rt.checkpoint().expect("");
-
         let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
         for batch in 0..40_i64 {
             rt.exec("BEGIN");
@@ -2834,7 +2707,6 @@ mod b73_embedded_atomicity_tests {
             .embedded_wal_overflow_checkpoint_count()
             .saturating_sub(overflows_before);
         drop(rt);
-
         assert!(overflows <= 2);
         let reopened = crate::RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -2842,13 +2714,11 @@ mod b73_embedded_atomicity_tests {
         .expect("");
         assert_eq!(query_count(&reopened, "items"), 4_000);
     }
-
     #[test]
     fn b88d_fresh_embedded_single_file_opens_v14_inserts_ts_fields_and_survives_abrupt_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b88d_embedded.rdb");
         let options = RedDBOptions::embedded_single_file(&path).expect("embedded options");
-
         {
             let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open fresh");
             assert_eq!(
@@ -2860,7 +2730,6 @@ mod b73_embedded_atomicity_tests {
             rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 1.0, 1700000000000000000, 'a', 40)",
             );
-
             let live = rt.exec("SELECT metric, value, region, units FROM ticks");
             assert_eq!(live.result.records.len(), 1);
             assert_eq!(
@@ -2882,7 +2751,6 @@ mod b73_embedded_atomicity_tests {
             );
             rt.db().mark_embedded_snapshot_clean_for_close();
         }
-
         let reopened = crate::RedDBRuntime::with_options(options).expect("abrupt reopen");
         assert_eq!(
             reopened.db().store().format_version(),
@@ -2903,7 +2771,6 @@ mod b73_embedded_atomicity_tests {
             Some(&Value::Integer(40))
         );
     }
-
     #[test]
     fn b88d_fresh_persistent_non_paged_primary_opens_v14_and_inserts_ts_fields() {
         let dir = tempfile::tempdir().expect("");
@@ -2912,7 +2779,6 @@ mod b73_embedded_atomicity_tests {
             .with_memory_budget(1 << 30)
             .with_bounded_disk_residency(false)
             .with_replication(crate::replication::ReplicationConfig::primary());
-
         let rt = crate::RedDBRuntime::with_options(options.clone()).expect("");
         assert_eq!(
             rt.db().store().format_version(),
@@ -2922,10 +2788,8 @@ mod b73_embedded_atomicity_tests {
         rt.exec(
             "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('mem', 2.5, 1700000000000000001, 'eu', 80)",
         );
-
         rt.db().mark_embedded_snapshot_clean_for_close();
         drop(rt);
-
         let reopened = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             reopened.db().store().format_version(),
@@ -2942,12 +2806,10 @@ mod b73_embedded_atomicity_tests {
             Some(&Value::Integer(80))
         );
     }
-
     #[test]
     fn b88d_snapshotless_embedded_with_live_wal_is_not_blindly_promoted() {
         use crate::storage::{EntityId, UnifiedEntity};
         use reddb_engine::storage::store_wal::StoreWalAction;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b88d_legacy_wal_only.rdb");
         EmbeddedRdbArtifact::create_with_snapshot(&path, &[]).expect("create snapshotless");
@@ -2968,7 +2830,6 @@ mod b73_embedded_atomicity_tests {
             .expect("append legacy wal");
         assert_eq!(seeded.manifest.snapshot_bytes, 0);
         assert!(seeded.manifest.wal_live_bytes > 0);
-
         let options = RedDBOptions::embedded_single_file(&path).expect("embedded options");
         let db = RedDB::open_with_options(&options).expect("open snapshotless with live wal");
         assert_eq!(
@@ -2982,7 +2843,6 @@ mod b73_embedded_atomicity_tests {
         );
         db.mark_embedded_snapshot_clean_for_close();
     }
-
     #[test]
     fn b88d_in_memory_opens_v14_and_accepts_timeseries_extra_fields() {
         let rt = crate::RedDBRuntime::memory_only().expect("");

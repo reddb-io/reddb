@@ -9,7 +9,6 @@ fn select_acquires_intent_shared_locks() {
         &rt,
         "INSERT INTO orders (id, amount) VALUES (1, 100), (2, 200)",
     );
-
     let before = rt.lock_manager().stats();
     let _ = rt.exec("SELECT * FROM orders");
     let after = rt.lock_manager().stats();
@@ -22,11 +21,9 @@ fn disabling_concurrency_locking_skips_acquires() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT)");
     exec(&rt, "SET CONFIG concurrency.locking.enabled = false");
-
     let before = rt.lock_manager().stats();
     let _ = rt.exec("SELECT * FROM t");
     let after = rt.lock_manager().stats();
-
     assert_eq!(after.requests, before.requests);
 }
 

@@ -36,11 +36,9 @@ impl StoredRows {
                 .is_some_and(|contract| contract.declared_model == CollectionModel::Document),
         }
     }
-
     pub(crate) fn are_documents(&self) -> bool {
         self.documents
     }
-
     pub(crate) fn read<'a>(
         &self,
         entity: &'a UnifiedEntity,
@@ -54,7 +52,6 @@ impl StoredRows {
             _ => row,
         }
     }
-
     pub(crate) fn read_owned(&self, entity: UnifiedEntity) -> UnifiedEntity {
         let prepared = match self.read(&entity) {
             std::borrow::Cow::Owned(row) => Some(row),
@@ -129,7 +126,6 @@ pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str
 
 pub(super) fn record_document_scan(db: &RedDB, table: &str, materialized: usize, rejected: usize) {
     use reddb_engine::storage::scan_metrics::{self, DocumentScan};
-
     if scan_metrics::active()
         && db
             .collection_contract_arc(table)
@@ -155,7 +151,6 @@ pub(super) fn scan_runtime_table_source_records_limited(
     if let Some(limit) = limit {
         return scan_runtime_table_source_records_window(db, table, 0, limit);
     }
-
     let manager = db
         .store()
         .get_collection(table)
@@ -249,7 +244,6 @@ pub(super) fn scan_runtime_table_source_records_window(
         .take(limit)
         .collect());
     }
-
     scan_runtime_table_source_records_matching(db, table, offset, limit, |_| Ok(true))
 }
 
@@ -362,7 +356,6 @@ pub(super) fn scan_runtime_universal_source_records_limited(
         }
         return Ok(records);
     }
-
     let mut readers = HashMap::new();
     let records: Vec<UnifiedRecord> = db
         .store()
@@ -409,7 +402,6 @@ pub(crate) fn stream_runtime_table_source_scan(
     let table_name = table.to_string();
     let stored = StoredRows::of(db, table);
     let table_mask = crate::runtime::masking::active_plan_for_table(&table_name);
-
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if manager.has_backing() && !crate::runtime::function_budget::active() {
         let store = db.store();
@@ -500,7 +492,6 @@ pub(crate) fn stream_runtime_table_source_scan(
                 .collect()
         })
         .unwrap_or_default();
-
     let map_schema = schema.clone();
     let map_table = table_name.clone();
     let map_mask = table_mask.clone();
@@ -514,7 +505,6 @@ pub(crate) fn stream_runtime_table_source_scan(
         set_source_collection(&mut record, &map_table);
         Some(Ok(record))
     });
-
     Ok(super::query_exec::RowStream::from_lazy(
         columns,
         QueryStats::default(),
@@ -560,11 +550,9 @@ pub(super) fn runtime_filter_dsl_result(
                 .collect::<BTreeSet<_>>()
         })
         .filter(|items| !items.is_empty());
-
     if entity_types.is_none() && capabilities.is_none() {
         return;
     }
-
     result.matches.retain(|item| {
         let (entity_type, item_capabilities) = runtime_entity_type_and_capabilities(&item.entity);
         let type_ok = entity_types
@@ -577,7 +565,6 @@ pub(super) fn runtime_filter_dsl_result(
         });
         type_ok && capability_ok
     });
-
     normalize_runtime_dsl_result_scores(result);
 }
 
@@ -593,7 +580,6 @@ pub(super) fn normalize_runtime_dsl_result_scores(result: &mut DslQueryResult) {
             item.components.final_score = Some(item.score);
         }
     }
-
     result.matches.sort_by(|left, right| {
         right
             .score
@@ -658,7 +644,6 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
             RedDBError::Query("local embedding backend returned no vectors".into())
         });
     }
-
     let crate::ai::AiConnection { api_key, api_base } =
         crate::ai::resolve_connection_from_runtime(&provider, None, runtime)?;
     let transport = AiTransport::new(AiTransportConfig::default());
@@ -673,7 +658,6 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
         crate::ai::openai_embeddings_async(&transport, request).await
     })
     .and_then(|result| result)?;
-
     response
         .embeddings
         .into_iter()
@@ -689,7 +673,6 @@ fn resolve_runtime_vector_subquery(
     let record = records
         .first()
         .ok_or_else(|| RedDBError::Query("vector source subquery returned no rows".into()))?;
-
     extract_runtime_vector_from_record(runtime, record)?.ok_or_else(|| {
         RedDBError::Query(
             "vector source subquery must return a vector value, vector reference, or vector entity id"
@@ -728,7 +711,6 @@ fn extract_runtime_vector_from_record(
             }
         }
     }
-
     for key in ["rid", "entity_id", "vector_id", "id"] {
         if let Some(value) = record.get(key) {
             if let Some(vector) = resolve_runtime_vector_entity_value(runtime, value)? {
@@ -736,7 +718,6 @@ fn extract_runtime_vector_from_record(
             }
         }
     }
-
     if record.field_count() == 1 {
         if let Some((_, value)) = record.iter_fields().next() {
             if let Some(vector) = resolve_runtime_vector_value(runtime, value)? {
@@ -744,7 +725,6 @@ fn extract_runtime_vector_from_record(
             }
         }
     }
-
     for (_, value) in record.iter_fields() {
         match value {
             Value::Vector(vector) => return Ok(Some(vector.clone())),
@@ -756,7 +736,6 @@ fn extract_runtime_vector_from_record(
             _ => {}
         }
     }
-
     Ok(None)
 }
 
@@ -809,7 +788,6 @@ fn runtime_vector_entity_by_id(
     {
         return Ok(None);
     }
-
     match entity.data {
         EntityData::Vector(vector) => Ok(Some(vector.dense)),
         _ => Ok(None),
@@ -875,7 +853,6 @@ pub(super) fn runtime_vector_record_from_match(item: SimilarResult) -> UnifiedRe
     );
     set_runtime_entity_metadata(&mut record, entity_type, capabilities);
     apply_runtime_identity_hints(&mut record, &item.entity);
-
     match item.entity.data {
         EntityData::Vector(data) => {
             record.set("dimension", Value::UnsignedInteger(data.dense.len() as u64));
@@ -919,7 +896,6 @@ pub(super) fn runtime_vector_record_from_match(item: SimilarResult) -> UnifiedRe
             record.set("acked", Value::Boolean(msg.acked));
         }
     }
-
     record
 }
 
@@ -930,7 +906,6 @@ pub(super) fn hybrid_candidate_keys(
 ) -> Vec<String> {
     let structured_keys: BTreeSet<String> = structured.keys().cloned().collect();
     let vector_keys: BTreeSet<String> = vector.keys().cloned().collect();
-
     match fusion {
         FusionStrategy::Rerank { .. } => structured_keys.into_iter().collect(),
         FusionStrategy::FilterThenSearch
@@ -961,13 +936,11 @@ pub(super) fn runtime_record_identity_key(record: &UnifiedRecord) -> String {
             }
         }
     }
-
     if let Some(value) = record.get("entity_id").or_else(|| record.get("rid")) {
         if let Some(fragment) = runtime_identity_fragment(value) {
             return format!("entity:{fragment}");
         }
     }
-
     if let (Some(collection), Some(row_id)) = (
         record.get("red_collection").and_then(runtime_value_text),
         record.get("row_id").or_else(|| record.get("id")),
@@ -976,11 +949,9 @@ pub(super) fn runtime_record_identity_key(record: &UnifiedRecord) -> String {
             return format!("row:{collection}:{fragment}");
         }
     }
-
     if let Some((alias, node)) = record.nodes.iter().next() {
         return format!("node:{alias}:{}", node.id);
     }
-
     if let Some(value) = record
         .iter_fields()
         .find_map(|(key, value)| key.ends_with(".id").then_some(value))
@@ -989,17 +960,14 @@ pub(super) fn runtime_record_identity_key(record: &UnifiedRecord) -> String {
             return format!("ref:{fragment}");
         }
     }
-
     if let Some(value) = record.get("id") {
         if let Some(fragment) = runtime_identity_fragment(value) {
             return format!("id:{fragment}");
         }
     }
-
     if let Some(node) = record.paths.first().and_then(|path| path.nodes.first()) {
         return format!("path:{node}");
     }
-
     format!(
         "fingerprint:{:016x}",
         runtime_record_identity_fingerprint(record)
@@ -1014,7 +982,6 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
             *hash = hash.wrapping_mul(0x100000001b3);
         }
     };
-
     let mut value_keys: Vec<_> = record.iter_fields().collect();
     value_keys.sort_by(|left, right| left.0.cmp(right.0));
     for (key, value) in value_keys {
@@ -1024,7 +991,6 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         mix(&mut hash, &bytes);
         mix(&mut hash, b"|");
     }
-
     let mut nodes: Vec<_> = record.nodes.iter().collect();
     nodes.sort_by(|left, right| left.0.cmp(right.0));
     for (alias, node) in nodes {
@@ -1035,7 +1001,6 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         mix(&mut hash, node.node_label.as_bytes());
         mix(&mut hash, b"|");
     }
-
     let mut edges: Vec<_> = record.edges.iter().collect();
     edges.sort_by(|left, right| left.0.cmp(right.0));
     for (alias, edge) in edges {
@@ -1049,7 +1014,6 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         mix(&mut hash, format!("{:.8}", edge.weight).as_bytes());
         mix(&mut hash, b"|");
     }
-
     let mut paths: Vec<_> = record.paths.iter().collect();
     paths.sort_by(|left, right| {
         let left_node = left.nodes.first().map(|node| node.as_str()).unwrap_or("");
@@ -1074,7 +1038,6 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         }
         mix(&mut hash, b"|");
     }
-
     let mut vector_results: Vec<_> = record.vector_results.iter().collect();
     vector_results.sort_by(|left, right| {
         (left.collection.as_str(), left.id).cmp(&(right.collection.as_str(), right.id))
@@ -1086,7 +1049,6 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         mix(&mut hash, b"::");
         mix(&mut hash, format!("{:.8}", result.distance).as_bytes());
     }
-
     hash
 }
 
@@ -1193,7 +1155,6 @@ pub(super) fn runtime_structured_score(record: &UnifiedRecord, rank: Option<usiz
             return number;
         }
     }
-
     rank.map(|value| 1.0 / (value as f64 + 1.0)).unwrap_or(0.0)
 }
 
@@ -1214,7 +1175,6 @@ pub(super) fn merge_hybrid_records(
     vector: Option<&UnifiedRecord>,
 ) -> UnifiedRecord {
     let mut merged = structured.cloned().unwrap_or_default();
-
     if let Some(vector_record) = vector {
         let pairs: Vec<(std::sync::Arc<str>, Value)> = vector_record
             .iter_fields()
@@ -1230,7 +1190,6 @@ pub(super) fn merge_hybrid_records(
                 merged.set_arc(key, value);
             }
         }
-
         for (alias, node) in &vector_record.nodes {
             merged
                 .nodes
@@ -1248,7 +1207,6 @@ pub(super) fn merge_hybrid_records(
             .vector_results
             .extend(vector_record.vector_results.clone());
     }
-
     merged
 }
 
@@ -1293,7 +1251,6 @@ impl<'a> JoinRecordMerger<'a> {
             own: join_own_columns::current(),
         }
     }
-
     #[inline]
     fn can_use_columnar(record: &UnifiedRecord) -> bool {
         record.overflow().is_none()
@@ -1304,7 +1261,6 @@ impl<'a> JoinRecordMerger<'a> {
             && record.paths.is_empty()
             && record.vector_results.is_empty()
     }
-
     fn build_columnar_plan(
         left: &UnifiedRecord,
         right: &UnifiedRecord,
@@ -1316,7 +1272,6 @@ impl<'a> JoinRecordMerger<'a> {
             HashMap::with_capacity(left_cols.len() + right_cols.len());
         let mut merged_names = Vec::with_capacity(left_cols.len() + right_cols.len());
         let mut left_indices = Vec::with_capacity(left_cols.len());
-
         for (idx, col) in left_cols.iter().enumerate() {
             let k: &str = col;
             if k == JOIN_LEFT_AGGREGATE_INPUTS || k.starts_with(JOIN_ABSENT_RELATION) {
@@ -1333,7 +1288,6 @@ impl<'a> JoinRecordMerger<'a> {
             merged_names.push(Arc::clone(col));
             left_indices.push(idx);
         }
-
         let mut right_indices = Vec::with_capacity(right_cols.len());
         for (idx, col) in right_cols.iter().enumerate() {
             let k: &str = col;
@@ -1356,7 +1310,6 @@ impl<'a> JoinRecordMerger<'a> {
                 right_indices.push(idx);
             }
         }
-
         Some(ColumnarJoinPlan {
             left_schema_ptr: (left_cols.as_ptr(), left_cols.len()),
             right_schema_ptr: (right_cols.as_ptr(), right_cols.len()),
@@ -1365,7 +1318,6 @@ impl<'a> JoinRecordMerger<'a> {
             right_indices,
         })
     }
-
     #[inline]
     pub(super) fn merge(
         &mut self,
@@ -1400,11 +1352,9 @@ impl<'a> JoinRecordMerger<'a> {
                 }
             }
         }
-
         let cap = left.map_or(0, UnifiedRecord::field_count)
             + right.map_or(0, UnifiedRecord::field_count);
         let mut merged = UnifiedRecord::with_capacity(cap);
-
         if let Some(left_record) = left {
             if self.select_all_only {
                 merged.nodes = left_record.nodes.clone();
@@ -1453,7 +1403,6 @@ impl<'a> JoinRecordMerger<'a> {
                 Value::Null,
             );
         }
-
         if let Some(right_record) = right {
             for (key, value) in right_record.iter_fields() {
                 let key_str: &str = key;
@@ -1478,7 +1427,6 @@ impl<'a> JoinRecordMerger<'a> {
                     own.set(&mut merged, &value);
                 }
             }
-
             for (alias, node) in &right_record.nodes {
                 merged.nodes.insert(alias.clone(), node.clone());
             }
@@ -1496,7 +1444,6 @@ impl<'a> JoinRecordMerger<'a> {
         } else if let Some(prefix) = self.right_prefix {
             merged.set(&format!("{JOIN_ABSENT_RELATION}{prefix}"), Value::Null);
         }
-
         merged
     }
 }
@@ -1528,7 +1475,6 @@ pub(super) fn join_condition_matches(
         right_table_name,
         right_table_alias,
     );
-
     match (left_value.as_ref(), right_value.as_ref()) {
         (Some(left), Some(right)) => compare_runtime_values(left, right, CompareOp::Eq),
         _ => false,

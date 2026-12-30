@@ -22,27 +22,22 @@ impl QueryAuditRule {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn actor(mut self, actor: impl Into<String>) -> Self {
         self.actor = Some(actor.into());
         self
     }
-
     pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
         self.tenant = Some(tenant.into());
         self
     }
-
     pub fn collection(mut self, collection: impl Into<String>) -> Self {
         self.collection = Some(collection.into());
         self
     }
-
     pub fn action(mut self, action: impl Into<String>) -> Self {
         self.action = Some(action.into());
         self
     }
-
     fn matches(&self, event: &QueryAuditEvent) -> bool {
         self.actor
             .as_deref()
@@ -77,7 +72,6 @@ impl QueryAuditConfig {
             rules,
         }
     }
-
     pub fn regulated() -> Self {
         Self {
             enabled: true,
@@ -129,18 +123,15 @@ impl QueryAuditStream {
             has_active_rules: PaddedAtomicBool::new(has_active_rules),
         }
     }
-
     pub fn detach_store(&self) {
         *self.store.write() = None;
     }
-
     pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
         if self.enabled.0.load(Ordering::Acquire) {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
         *self.store.write() = Some(store);
     }
-
     pub fn enable_infrastructure(&self) {
         {
             let mut cfg = self.config.write();
@@ -154,21 +145,17 @@ impl QueryAuditStream {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
     }
-
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.enabled.0.load(Ordering::Acquire)
     }
-
     #[inline]
     pub fn has_rules(&self) -> bool {
         self.has_active_rules.0.load(Ordering::Acquire)
     }
-
     pub fn rules(&self) -> Vec<QueryAuditRule> {
         self.config.read().rules.clone()
     }
-
     pub fn add_rule(&self, rule: QueryAuditRule) {
         {
             let mut cfg = self.config.write();
@@ -181,7 +168,6 @@ impl QueryAuditStream {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
     }
-
     pub fn emit(&self, event: QueryAuditEvent) {
         if !self.has_rules() {
             return;
@@ -191,7 +177,6 @@ impl QueryAuditStream {
             return;
         }
         drop(cfg);
-
         let Some(store) = self.store.read().clone() else {
             return;
         };
@@ -201,7 +186,6 @@ impl QueryAuditStream {
             .saturating_mul(1_000_000)
             .min(i64::MAX as i128) as i64;
         let id = Uuid::new_v7().to_string();
-
         let mut named = HashMap::with_capacity(12);
         named.insert("id".into(), Value::text(id));
         named.insert("ts".into(), Value::Integer(ts_ns));
@@ -238,7 +222,6 @@ impl QueryAuditStream {
             "query_hash".into(),
             event.query_hash.map(Value::text).unwrap_or(Value::Null),
         );
-
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -258,7 +241,6 @@ impl QueryAuditStream {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-
     #[test]
     fn b105_query_audit_lockfree_has_rules_reflects_mutations_across_threads() {
         let store = Arc::new(UnifiedStore::new());
@@ -290,7 +272,6 @@ mod tests {
                 assert!(s.is_enabled());
             }));
         }
-
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(!saw_rule.load(Ordering::Acquire));
         stream.add_rule(QueryAuditRule::new().collection("orders"));

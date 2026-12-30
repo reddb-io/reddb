@@ -101,7 +101,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
         let rejected = send_method(&addr, method, path);
         assert!(rejected.starts_with("HTTP/1.1 503"));
     }
-
     server.set_test_slow_inject_ms(0);
     let health = held_health.join().expect("");
     assert!(health.starts_with("HTTP/1.1 2"));
@@ -169,12 +168,10 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
     let cap = 3;
     let (_db, addr, server) = boot_with_execution_workers(cap, 1, Duration::from_secs(30));
     server.set_test_slow_inject_ms(2_000);
-
     let mut held = Vec::new();
     for _ in 0..cap {
         held.push(spawn_slow_request(addr.clone()));
     }
-
     for _ in 0..100 {
         if server.http_limiter().current() == cap
             && server.http_execution_active() == 1
@@ -188,7 +185,6 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
     assert_eq!(server.http_execution_workers(), 1);
     assert_eq!(server.http_execution_active(), 1);
     assert_eq!(server.http_execution_queued(), 2);
-
     let rejected = send_request(&addr, "/__test/envelope-full");
     assert!(rejected.starts_with("HTTP/1.1 503"));
     server.set_test_slow_inject_ms(0);
@@ -196,7 +192,6 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
         let response = handle.join().expect("");
         assert!(response.starts_with("HTTP/1.1 404"));
     }
-
     for _ in 0..100 {
         if server.http_limiter().current() == 0
             && server.http_execution_active() == 0
@@ -215,7 +210,6 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
 fn queue_wait_consumes_the_total_handler_deadline() {
     let (_db, addr, server) = boot_with_execution_workers(2, 1, Duration::from_millis(100));
     server.set_test_slow_inject_ms(500);
-
     let active = spawn_slow_request(addr.clone());
     for _ in 0..100 {
         if server.http_execution_active() == 1 {
@@ -224,13 +218,11 @@ fn queue_wait_consumes_the_total_handler_deadline() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(server.http_execution_active(), 1);
-
     let queued = send_request(&addr, "/__test/queued-timeout");
     assert!(queued.starts_with("HTTP/1.1 503"));
     assert!(queued.contains("execution_queue_timeout"));
     assert!(queued.contains("request deadline expired while waiting to execute"));
     assert_eq!(server.http_execution_queued(), 0);
-
     let active_response = active.join().expect("");
     assert!(active_response.starts_with("HTTP/1.1 503"));
     assert!(active_response.contains("handler_deadline_exceeded"));

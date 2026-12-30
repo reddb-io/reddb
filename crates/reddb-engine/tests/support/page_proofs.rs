@@ -137,7 +137,6 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         })
         .expect("");
     let _ = durable(&pager);
-
     tree.upsert(&0_u64.to_be_bytes(), &[77; 128]).expect("");
     let prior = BTree::with_verified_root(Arc::clone(&pager), old_root, old_proof).expect("");
     assert_eq!(
@@ -179,7 +178,6 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
     let bytes = durable(&pager);
     drop(tree);
     drop(pager);
-
     let (healthy_pager, healthy) = restored(bytes.clone(), root, proof);
     assert_eq!(
         healthy.get(&999_u64.to_be_bytes()).expect(""),
@@ -205,7 +203,6 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
     drop(cursor);
     drop(healthy);
     drop(healthy_pager);
-
     let mut damaged_overflow = overflow;
     damaged_overflow.content_mut()[8] ^= 1;
     damaged_overflow.update_checksum();
@@ -232,7 +229,6 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
         );
         drop(reopened);
         drop(reopened_pager);
-
         let offset = usize::try_from(image.page_id()).expect("") * PAGE_SIZE;
         let current = Page::from_slice(&bytes[offset..offset + PAGE_SIZE]).expect("");
         let frame = reddb_file::encode_paged_dwb_frame([(image.page_id(), current.as_bytes())]);
@@ -332,7 +328,6 @@ fn catalog_publication_fences_fallback_headers_and_failed_updates() {
     pager.publish_manifest_reference(previous).expect("");
     let baseline = durable(&pager);
     drop(pager);
-
     let healthy = open(Some(baseline.clone()));
     healthy
         .with_file(|file| file.operations.borrow_mut().clear())
@@ -363,7 +358,6 @@ fn catalog_publication_fences_fallback_headers_and_failed_updates() {
             replacement.page_id
         );
     }
-
     for boundary in 1..=boundaries {
         for prefix in [0, 17, 273] {
             let writer = open(Some(baseline.clone()));

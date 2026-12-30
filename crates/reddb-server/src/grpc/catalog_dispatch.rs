@@ -329,11 +329,9 @@ where
     type Future = std::pin::Pin<
         Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>,
     >;
-
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         <RedDbServer<GrpcRuntime> as Service<http::Request<B>>>::poll_ready(&mut self.inner, cx)
     }
-
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         let peer = crate::runtime::execution_context::RequestPeer::from(peer_ip(&request));
         let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
@@ -400,7 +398,6 @@ fn count_call(
     metadata: &MetadataMap,
 ) -> Result<(), Status> {
     use crate::runtime::quota_bucket::{token_caller, user_caller, ANONYMOUS_CALLER};
-
     if matches!(binding.auth, GrpcAuthClass::Replication(_))
         || matches!(binding.rpc, "Health" | "Ready" | "Topology")
     {
@@ -445,7 +442,6 @@ fn authorize_binding(
             identity: Some(identity),
         });
     }
-
     let resolved = runtime.resolve_auth_with_identity(metadata);
     let auth = &resolved.result;
     let principal = resolved.identity.as_ref().map(|(id, _)| id);
@@ -470,7 +466,6 @@ fn authorize_binding(
             _ => {}
         }
     }
-
     let tenant = resolved
         .identity
         .as_ref()
@@ -504,7 +499,6 @@ fn authorize_binding(
             .check_write(crate::runtime::write_gate::WriteKind::Dml)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
     }
-
     Ok(GrpcDispatchContext {
         identity: resolved.identity,
     })
@@ -527,7 +521,6 @@ fn authorize_replication_capability(
         AuthResult::Denied(reason) => return Err(Status::unauthenticated(reason.clone())),
         AuthResult::Anonymous => return Err(Status::unauthenticated("authentication required")),
     }
-
     let (principal, role) = resolved
         .identity
         .clone()
@@ -547,7 +540,6 @@ fn authorize_replication_capability(
 
 fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-
     let extensions = request.extensions();
     extensions
         .get::<TcpConnectInfo>()
@@ -562,7 +554,6 @@ fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
 
 fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>, Status> {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-
     let Some(certs) = request
         .extensions()
         .get::<TlsConnectInfo<TcpConnectInfo>>()
@@ -609,7 +600,6 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
         {
             return false;
         }
-
         let principal = crate::auth::UserId::from_parts(self.tenant, username);
         let mut resource = ResourceRef::new(
             "command",
@@ -628,7 +618,6 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
         };
         let policies = self.auth_store.effective_policies(&principal);
         let policy_refs: Vec<_> = policies.iter().map(Arc::as_ref).collect();
-
         match policies::evaluate(&policy_refs, action, &resource, &context) {
             policies::Decision::Deny { .. } => false,
             policies::Decision::Allow { .. } => true,
@@ -689,7 +678,6 @@ struct AccountStream<T> {
 
 impl<T> tokio_stream::Stream for AccountStream<T> {
     type Item = Result<T, Status>;
-
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.ended.as_mut().poll(cx).is_ready() {
             let ended = Status::unauthenticated("stream closed: the user was removed or changed");
@@ -715,7 +703,6 @@ pub(super) fn account_stream<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn a_stream_ends_when_its_user_or_api_key_is_removed() {
         use tokio_stream::StreamExt;
@@ -742,7 +729,6 @@ mod tests {
         by_key.send(Ok(1)).await.unwrap();
         assert_eq!(password_stream.next().await.unwrap().unwrap(), 1);
         assert_eq!(key_stream.next().await.unwrap().unwrap(), 1);
-
         let ended = |item: Option<Result<u8, Status>>| {
             let status = item.expect("").expect_err("ended");
             assert_eq!(status.code(), tonic::Code::Unauthenticated);
@@ -763,13 +749,11 @@ mod tests {
         ReplicationStream,
         ReplicationAck,
     }
-
     macro_rules! guard {
         ($rpc:literal, $guard:ident) => {
             ($rpc, PrePrGuard::$guard)
         };
     }
-
     const PRE_PR_GRPC_GUARDS: &[(&str, PrePrGuard)] = &[
         guard!("Health", NoGuard),
         guard!("Ready", NoGuard),
@@ -913,7 +897,6 @@ mod tests {
         guard!("AuthChangePassword", NoGuard),
         guard!("AuthWhoAmI", NoGuard),
     ];
-
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Principal {
         Anonymous,
@@ -921,14 +904,12 @@ mod tests {
         Write,
         Admin,
     }
-
     const PRINCIPALS: &[Principal] = &[
         Principal::Anonymous,
         Principal::Read,
         Principal::Write,
         Principal::Admin,
     ];
-
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Outcome {
         Allow,
@@ -936,7 +917,6 @@ mod tests {
         PermissionDenied,
         Other,
     }
-
     fn expected_outcome(guard: PrePrGuard, principal: Principal) -> Outcome {
         match (guard, principal) {
             (PrePrGuard::NoGuard, _) => Outcome::Allow,
@@ -954,14 +934,12 @@ mod tests {
             }
         }
     }
-
     struct Harness {
         grpc: GrpcRuntime,
         read_key: String,
         write_key: String,
         admin_key: String,
     }
-
     impl Harness {
         fn new() -> Self {
             let runtime =
@@ -996,7 +974,6 @@ mod tests {
                 admin_key,
             }
         }
-
         fn metadata(&self, principal: Principal) -> MetadataMap {
             let mut metadata = MetadataMap::new();
             let key = match principal {
@@ -1008,7 +985,6 @@ mod tests {
             metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
             metadata
         }
-
         fn decide(&self, binding: &GrpcCommandBinding, principal: Principal) -> Outcome {
             outcome(authorize_binding(
                 &self.grpc,
@@ -1018,7 +994,6 @@ mod tests {
             ))
         }
     }
-
     #[test]
     fn tenant_bearer_remains_structured_in_grpc_dispatch() {
         let harness = Harness::new();
@@ -1035,7 +1010,6 @@ mod tests {
             .key;
         let mut metadata = MetadataMap::new();
         metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
-
         let context =
             authorize_binding(&harness.grpc, binding("Query"), &metadata, None).expect("");
         assert_eq!(
@@ -1043,7 +1017,6 @@ mod tests {
             Some((crate::auth::UserId::scoped("acme", "alice"), Role::Read))
         );
     }
-
     #[test]
     fn a_policy_gives_a_reader_no_writing_command() {
         use crate::auth::store::PrincipalRef;
@@ -1097,7 +1070,6 @@ mod tests {
             Outcome::Allow
         );
     }
-
     #[test]
     fn work_on_the_stored_files_needs_a_user_without_a_tenant() {
         let harness = Harness::new();
@@ -1127,7 +1099,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn work_on_the_stored_files_follows_the_same_rule_with_oauth_only() {
         let mut harness = Harness::new();
@@ -1190,7 +1161,6 @@ mod tests {
             assert_eq!(ask(rpc, None), Outcome::Unauthenticated);
         }
     }
-
     fn outcome(result: Result<GrpcDispatchContext, Status>) -> Outcome {
         match result {
             Ok(_) => Outcome::Allow,
@@ -1201,14 +1171,12 @@ mod tests {
             },
         }
     }
-
     fn binding(rpc: &str) -> &'static GrpcCommandBinding {
         GRPC_COMMAND_BINDINGS
             .iter()
             .find(|binding| binding.rpc == rpc)
             .unwrap_or_else(|| panic!("{rpc}"))
     }
-
     fn install_replication_policy(store: &AuthStore, username: &str, id: &str, action: &str) {
         let policy_json = format!(
             r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["cluster:replication"]}}]}}"#
@@ -1223,7 +1191,6 @@ mod tests {
             )
             .expect("");
     }
-
     fn exposed_rpc_names() -> Vec<&'static str> {
         include_str!("../../../reddb-grpc-proto/proto/reddb.proto")
             .lines()
@@ -1231,7 +1198,6 @@ mod tests {
             .filter_map(|line| line.split_once('(').map(|(name, _)| name))
             .collect()
     }
-
     #[test]
     fn grpc_catalog_bindings_cover_every_exposed_rpc() {
         let exposed = exposed_rpc_names();
@@ -1239,7 +1205,6 @@ mod tests {
             .iter()
             .map(|binding| binding.rpc)
             .collect();
-
         assert_eq!(bound, exposed);
         for binding in GRPC_COMMAND_BINDINGS {
             assert!(crate::server::command_catalog()
@@ -1247,7 +1212,6 @@ mod tests {
                 .is_some());
         }
     }
-
     #[test]
     fn pre_pr_guard_table_covers_every_binding() {
         let bound: Vec<&str> = GRPC_COMMAND_BINDINGS
@@ -1257,13 +1221,11 @@ mod tests {
         let recorded: Vec<&str> = PRE_PR_GRPC_GUARDS.iter().map(|(rpc, _)| *rpc).collect();
         assert_eq!(recorded, bound);
     }
-
     #[test]
     fn grpc_dispatch_matches_pre_pr_auth_matrix() {
         let harness = Harness::new();
         let mut checked = 0usize;
         let mut mismatches = Vec::new();
-
         for (rpc, guard) in PRE_PR_GRPC_GUARDS {
             let binding = binding(rpc);
             for principal in PRINCIPALS {
@@ -1277,11 +1239,9 @@ mod tests {
                 }
             }
         }
-
         assert!(mismatches.is_empty());
         assert_eq!(checked, GRPC_COMMAND_BINDINGS.len() * PRINCIPALS.len());
     }
-
     #[test]
     fn grpc_dispatch_preserves_tenant_scoped_identity() {
         let harness = Harness::new();
@@ -1298,7 +1258,6 @@ mod tests {
             .key;
         let mut metadata = MetadataMap::new();
         metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
-
         let context =
             authorize_binding(&harness.grpc, binding("AuthCreateUser"), &metadata, None).expect("");
         let (identity, role) = context.identity.expect("");
@@ -1306,7 +1265,6 @@ mod tests {
         assert_eq!(identity.tenant.as_deref(), Some("acme"));
         assert_eq!(role, Role::Admin);
     }
-
     #[test]
     fn replication_capabilities_are_policy_only_and_split() {
         let harness = Harness::new();
@@ -1317,7 +1275,6 @@ mod tests {
             REP_STREAM,
         );
         install_replication_policy(&harness.grpc.auth_store, "writer", "p_ack_only", REP_ACK);
-
         for rpc in [
             "ExchangeReplicaVolumes",
             "StreamWalRecords",
@@ -1344,7 +1301,6 @@ mod tests {
             Outcome::PermissionDenied,
         );
     }
-
     #[test]
     fn b290_a_statement_needs_no_second_right_for_its_command() {
         let harness = Harness::new();
@@ -1391,7 +1347,6 @@ mod tests {
             Outcome::Allow,
         );
     }
-
     #[test]
     fn replication_bindings_follow_explicit_no_auth_mode() {
         let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
@@ -1401,7 +1356,6 @@ mod tests {
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
         };
-
         for rpc in [
             "ExchangeReplicaVolumes",
             "StreamWalRecords",
@@ -1416,7 +1370,6 @@ mod tests {
             assert_eq!(context.identity, None);
         }
     }
-
     #[test]
     fn mtls_peer_identity_is_scoped_to_replication_bindings() {
         let peer_bound: Vec<&str> = GRPC_COMMAND_BINDINGS
@@ -1436,7 +1389,6 @@ mod tests {
                 "AckReplicaLsn",
             ]
         );
-
         let harness = Harness::new();
         let peer_auth = AuthResult::Authenticated {
             principal: crate::auth::UserId::platform("node-a"),

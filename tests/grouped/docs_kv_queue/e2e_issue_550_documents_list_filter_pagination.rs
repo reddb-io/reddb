@@ -65,9 +65,7 @@ fn sql_select_with_where_limit_offset_returns_expected_slice() {
 fn sql_create_index_on_document_attribute_registers_and_filters() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_indexed", 10);
-
     rt.exec("CREATE INDEX idx_issue550_event_type ON issue550_sql_indexed (event_type)");
-
     let indices = rt.exec(
         "SELECT name, collection, columns FROM red.indices \
              WHERE collection = 'issue550_sql_indexed'",
@@ -77,7 +75,6 @@ fn sql_create_index_on_document_attribute_registers_and_filters() {
         text_field(&indices.result.records[0], "name"),
         "idx_issue550_event_type"
     );
-
     let page = rt.exec(
         "SELECT event_type, seq FROM issue550_sql_indexed \
              WHERE event_type = 'logout' ORDER BY seq LIMIT 2 OFFSET 1",
@@ -92,7 +89,6 @@ fn sql_create_index_on_document_attribute_registers_and_filters() {
 fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_empty_filter", 4);
-
     let page = rt.exec(
         "SELECT event_type, seq FROM issue550_sql_empty_filter \
              WHERE event_type = 'never_inserted' LIMIT 5 OFFSET 0",
@@ -104,7 +100,6 @@ fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
 fn sql_select_beyond_end_offset_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_beyond_end", 3);
-
     let page = rt.exec(
         "SELECT event_type, seq FROM issue550_sql_beyond_end \
              ORDER BY seq LIMIT 10 OFFSET 100",
@@ -134,7 +129,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
     assert_eq!(status, 200);
     let second_items = second["items"].as_array().expect("");
     assert_eq!(second_items.len(), 2);
-
     let collect_ids = |array: &[JsonValue]| -> Vec<u64> {
         array
             .iter()
@@ -152,7 +146,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
 fn http_scan_beyond_end_offset_returns_empty_page() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_beyond", 3);
-
     let (status, page) = http_request(
         &addr,
         "GET",

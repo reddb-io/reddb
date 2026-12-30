@@ -21,19 +21,16 @@ struct TlsServer {
 async fn start_server(with_tls: bool) -> TlsServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     let dir = tempfile::tempdir().unwrap();
     let (cert_pem, key_pem) = generate_self_signed_cert("localhost").unwrap();
     let cert_path = dir.path().join("pg-tls-cert.pem");
     let key_path = dir.path().join("pg-tls-key.pem");
     std::fs::write(&cert_path, &cert_pem).unwrap();
     std::fs::write(&key_path, &key_pem).unwrap();
-
     let tls = with_tls.then(|| WireTlsConfig {
         cert_path,
         key_path,
     });
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
@@ -45,7 +42,6 @@ async fn start_server(with_tls: bool) -> TlsServer {
             .await
             .expect("");
     });
-
     TlsServer {
         addr,
         cert_pem,
@@ -165,7 +161,6 @@ where
         "{:?}",
         error_message(&frames)
     );
-
     write_query(stream, "INSERT INTO pg_tls_items (id) VALUES (1), (2), (3)").await;
     let frames = read_until_ready(stream).await;
     assert!(
@@ -173,7 +168,6 @@ where
         "{:?}",
         error_message(&frames)
     );
-
     write_query(stream, "SELECT id FROM pg_tls_items").await;
     let frames = read_until_ready(stream).await;
     assert!(
@@ -190,14 +184,11 @@ where
 async fn sslmode_require_negotiates_tls_and_runs_full_session() {
     let server = start_server(true).await;
     let mut tcp = TcpStream::connect(server.addr).await.unwrap();
-
     let verdict = send_ssl_request(&mut tcp).await;
     assert_eq!(verdict, b'S');
-
     let connector = client_connector(&server.cert_pem);
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let mut tls = connector.connect(server_name, tcp).await.expect("");
-
     write_startup(&mut tls).await;
     let ready = read_until_ready(&mut tls).await;
     assert!(
@@ -205,7 +196,6 @@ async fn sslmode_require_negotiates_tls_and_runs_full_session() {
         "{:?}",
         frame_tags(&ready)
     );
-
     assert_full_session(&mut tls).await;
 }
 
@@ -220,7 +210,6 @@ async fn plaintext_still_works_on_loopback_when_tls_configured() {
         "{:?}",
         frame_tags(&ready)
     );
-
     assert_full_session(&mut tcp).await;
 }
 
@@ -228,7 +217,6 @@ async fn plaintext_still_works_on_loopback_when_tls_configured() {
 async fn ssl_request_declined_when_no_tls_configured() {
     let server = start_server(false).await;
     let mut tcp = TcpStream::connect(server.addr).await.unwrap();
-
     let verdict = send_ssl_request(&mut tcp).await;
     assert_eq!(verdict, b'N');
     write_startup(&mut tcp).await;

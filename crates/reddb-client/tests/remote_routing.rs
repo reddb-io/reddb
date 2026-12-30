@@ -494,7 +494,6 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
         stale_term_bookmark,
         CausalReadOptions::with_deadline(Duration::from_millis(50)),
     );
-
     for protocol in ["red", "reds", "http", "https", "ws", "wss"] {
         let topology = Arc::new(RwLock::new(Topology {
             epoch: 2,
@@ -544,13 +543,11 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
         }
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
-
         let err = db
             .query_with_options("SELECT node FROM users", causal.clone())
             .await
             .expect_err("non-gRPC query_with_options must fail closed for Causal");
         assert_eq!(err.code, ErrorCode::ConsistencyUnsupported);
-
         let err_params = db
             .query_with_params_and_options(
                 "SELECT node FROM users WHERE id = $1",
@@ -560,7 +557,6 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             .await
             .expect_err("non-gRPC query_with_params_and_options must fail closed for Causal");
         assert_eq!(err_params.code, ErrorCode::ConsistencyUnsupported);
-
         let err_json = db
             .query_json(
                 "SELECT node FROM users WHERE id = $1",
@@ -570,10 +566,8 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             .await
             .expect_err("non-gRPC query_json must fail closed for Causal");
         assert_eq!(err_json.code, ErrorCode::ConsistencyUnsupported);
-
         assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
         assert_eq!(replica_queries.load(Ordering::SeqCst), 0);
-
         if protocol == "http" {
             let direct = Reddb::Http(
                 reddb_client::http::HttpClient::new(
@@ -588,7 +582,6 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             assert_eq!(direct_err.code, ErrorCode::ConsistencyUnsupported);
             assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
         }
-
         db.close().await.expect("");
         primary_task.abort();
         replica_task.abort();
@@ -633,7 +626,6 @@ async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
         let mut uri = url::Url::parse(&primary).expect("");
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
-
         let err = db
             .query("INSERT INTO users (id) VALUES (1)")
             .await
@@ -659,7 +651,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
             )
             .expect(""),
     );
-
     let topology = Arc::new(RwLock::new(Topology {
         epoch: 1,
         primary: Endpoint {
@@ -710,7 +701,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
             rebootstrapping: false,
         });
     }
-
     let mut uri = url::Url::parse(&primary).expect("");
     uri.query_pairs_mut().append_pair("token", "test-token");
     let db = Reddb::connect(uri.as_str()).await.expect("");
@@ -774,7 +764,6 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
     }
     assert_eq!(first_hits[0] + first_hits[1], 8);
     assert!(first_hits[0] >= 2 && first_hits[1] >= 2);
-
     primary_task.abort();
     r1_task.abort();
     r2_task.abort();
@@ -789,7 +778,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
     let replica_queries = Arc::new(AtomicU64::new(0));
     let saw_ro_hello_primary = Arc::new(AtomicBool::new(false));
     let saw_ro_hello_replica = Arc::new(AtomicBool::new(false));
-
     let topology = Arc::new(RwLock::new(Topology {
         epoch: 1,
         primary: Endpoint {
@@ -798,7 +786,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         },
         replicas: Vec::new(),
     }));
-
     async fn spawn_ro_wire_node(
         label: &'static str,
         topology: Membership,
@@ -884,7 +871,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         });
         (addr, task)
     }
-
     let (primary_addr, primary_task) = spawn_ro_wire_node(
         "primary",
         Arc::clone(&topology),
@@ -899,7 +885,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         Arc::clone(&saw_ro_hello_replica),
     )
     .await;
-
     {
         let mut t = topology.write().await;
         t.primary.addr = primary_addr.clone();
@@ -974,7 +959,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
     assert!(saw_ro_hello_primary.load(Ordering::SeqCst));
     assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
     fallback_db.close().await.expect("");
-
     primary_task.abort();
     replica_task.abort();
     let http_primary_hits = Arc::new(AtomicU64::new(0));
@@ -988,7 +972,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         },
         replicas: Vec::new(),
     }));
-
     async fn spawn_ro_http_node(
         label: &'static str,
         topology: Membership,
@@ -1064,7 +1047,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
         });
         (addr, task)
     }
-
     let (hp_addr, hp_task) = spawn_ro_http_node(
         "http-primary",
         Arc::clone(&http_topo),
@@ -1090,7 +1072,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
             ..Default::default()
         }];
     }
-
     let http_ro = Reddb::connect(&format!(
         "{hp_addr}?mode=read-only&routing=direct&maxLagMs=30"
     ))
@@ -1105,7 +1086,6 @@ async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_b
     assert_eq!(http_primary_hits.load(Ordering::SeqCst), 0);
     assert_eq!(http_replica_hits.load(Ordering::SeqCst), 1);
     http_ro.close().await.expect("");
-
     hp_task.abort();
     hr_task.abort();
 }
@@ -1128,7 +1108,6 @@ fn dummy_tls_server_config() -> Arc<rustls::ServerConfig> {
 #[tokio::test]
 async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
     use reddb_client::RoutingMode;
-
     let peer_dials = Arc::new(AtomicU64::new(0));
     let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
     let peer_wire_addr = format!("red://{}", peer_listener.local_addr().expect(""));
@@ -1140,7 +1119,6 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
             }
         }
     });
-
     let topology = Arc::new(RwLock::new(Topology {
         epoch: 1,
         primary: Endpoint {
@@ -1162,7 +1140,6 @@ async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
     )
     .await;
     topology.write().await.primary.addr = seed_addr.clone();
-
     let db = Reddb::connect(&format!(
         "{seed_addr}?token=test-token&routing=single-endpoint&mode=read-only"
     ))
@@ -1196,7 +1173,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         .map(|i| format!("k2-{i}"))
         .find(|k| reddb_wire::routing::hash_shard_key_to_slot(k.as_bytes()) >= 8192)
         .expect("");
-
     let owner_a_hits = Arc::new(AtomicU64::new(0));
     let owner_b_hits = Arc::new(AtomicU64::new(0));
     let mirror_b_hits = Arc::new(AtomicU64::new(0));
@@ -1204,7 +1180,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
     let moved_once_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drop_write_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let owner_a_addr_holder: Arc<RwLock<String>> = Arc::new(RwLock::new(String::new()));
-
     async fn spawn_shard_redwire(
         label: &'static str,
         hits: Arc<AtomicU64>,
@@ -1325,7 +1300,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         });
         (addr, task)
     }
-
     let (owner_a_addr, task_a) = spawn_shard_redwire(
         "owner-a",
         Arc::clone(&owner_a_hits),
@@ -1336,7 +1310,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
     )
     .await;
     *owner_a_addr_holder.write().await = format!("red://{owner_a_addr}");
-
     let (owner_b_addr, task_b) = spawn_shard_redwire(
         "owner-b",
         Arc::clone(&owner_b_hits),
@@ -1483,7 +1456,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
         reddb_client::ValueOut::String("mirror-b".into())
     );
     assert_eq!(mirror_b_hits.load(Ordering::SeqCst), 1);
-
     let hits_a_before = owner_a_hits.load(Ordering::SeqCst);
     let no_mirror_err = ro_db
         .query_for_key(
@@ -1499,7 +1471,6 @@ async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_r
     assert_eq!(no_mirror_err.code, ErrorCode::ReadOnly);
     assert_eq!(owner_a_hits.load(Ordering::SeqCst), hits_a_before);
     ro_db.close().await.expect("");
-
     task_a.abort();
     task_b.abort();
     task_m.abort();
@@ -1516,7 +1487,6 @@ async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable()
         .unwrap()
         .port();
     let unreachable_peer = format!("red://127.0.0.1:{dead_port}");
-
     let topology = Arc::new(RwLock::new(Topology {
         epoch: 1,
         primary: Endpoint {
@@ -1538,7 +1508,6 @@ async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable()
     )
     .await;
     topology.write().await.primary.addr = seed_addr.clone();
-
     let db = Reddb::connect(&format!("{seed_addr}?token=test-token&routing=auto"))
         .await
         .expect("");

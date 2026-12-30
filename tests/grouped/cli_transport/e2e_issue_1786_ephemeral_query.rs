@@ -88,7 +88,6 @@ fn red_query_csv_write_save_reopen_embedded_store() {
     let update_saved_str = update_saved.display().to_string();
     let insert_saved_str = insert_saved.display().to_string();
     let delete_saved_str = delete_saved.display().to_string();
-
     let (code, _stdout, stderr) = run_query(
         &fixture_str,
         "UPDATE people SET age = 31 WHERE name = 'Alice'",
@@ -96,7 +95,6 @@ fn red_query_csv_write_save_reopen_embedded_store() {
     );
     assert_eq!(code, 0);
     assert!(update_saved.exists());
-
     let (code, stdout, stderr) = run_red(&[
         "query",
         "--path",
@@ -107,7 +105,6 @@ fn red_query_csv_write_save_reopen_embedded_store() {
     assert_eq!(code, 0);
     assert!(stdout.contains("\"Alice\""));
     assert!(stdout.contains("\"age\":31"));
-
     let (code, _stdout, stderr) = run_query(
         &fixture_str,
         "INSERT INTO people (id, name, age) VALUES (3, 'Cara', 44)",
@@ -123,7 +120,6 @@ fn red_query_csv_write_save_reopen_embedded_store() {
     ]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"n\":3"));
-
     let (code, _stdout, stderr) = run_query(
         &fixture_str,
         "DELETE FROM people WHERE name = 'Bob'",
@@ -139,7 +135,6 @@ fn red_query_csv_write_save_reopen_embedded_store() {
     ]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"n\":1"));
-
     let (code, _stdout, stderr) = run_query(
         &fixture_str,
         "INSERT INTO people (id, name, age) VALUES (3, 'Cara', 44)",
@@ -155,14 +150,12 @@ fn red_query_csv_writes_without_save_leave_no_durable_artifact() {
     let path = dir.path().join("people.csv");
     fs::write(&path, "id,name,age\n1,Alice,30\n2,Bob,9\n").expect("");
     let path_str = path.display().to_string();
-
     let (code, _stdout, stderr) = run_query(
         &path_str,
         "DELETE FROM people WHERE name = 'Bob'",
         &["--json"],
     );
     assert_eq!(code, 0);
-
     let mut names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -176,7 +169,6 @@ fn red_query_dry_run_delete_prints_explain_and_keeps_rows() {
     let dir = temp_dir("dry-run-delete");
     let db = dir.path().join("people.rdb");
     let db_str = db.display().to_string();
-
     let (code, _stdout, stderr) = run_red(&[
         "query",
         "--path",
@@ -193,7 +185,6 @@ fn red_query_dry_run_delete_prints_explain_and_keeps_rows() {
         "--json",
     ]);
     assert_eq!(code, 0);
-
     let (code, stdout, stderr) = run_red(&[
         "query",
         "--path",
@@ -206,7 +197,6 @@ fn red_query_dry_run_delete_prints_explain_and_keeps_rows() {
     assert!(stdout.contains("\"ok\":true"));
     assert!(stdout.contains("\"statement\":\"explain\""));
     assert!(stdout.contains("DELETE FROM people"));
-
     let (code, stdout, stderr) = run_red(&[
         "query",
         "--path",
@@ -224,7 +214,6 @@ fn red_query_tsv_file_by_alias() {
     let path = dir.path().join("places.tsv");
     fs::write(&path, "id\tcity\n1\tLisbon\n2\tPorto\n").expect("");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_query(
         &path_str,
         "SELECT city FROM t WHERE city = 'Porto'",
@@ -244,7 +233,6 @@ fn red_query_multiple_files_join_by_alias_and_stem() {
     fs::write(&orders, "id,user_id,total\n10,1,25\n11,2,7\n").expect("");
     let users_str = users.display().to_string();
     let orders_str = orders.display().to_string();
-
     let (code, stdout, stderr) = run_query_files(
         &[&users_str, &orders_str],
         "SELECT t1.name, t2.total FROM t1 JOIN t2 ON t1.id = t2.user_id WHERE t2.total > 10",
@@ -254,7 +242,6 @@ fn red_query_multiple_files_join_by_alias_and_stem() {
     assert!(stdout.contains("\"Alice\""));
     assert!(stdout.contains("\"t2.total\":25"));
     assert!(!stdout.contains("\"Bob\""));
-
     let (code, stdout, stderr) = run_query_files(
         &[&users_str, &orders_str],
         "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id WHERE orders.total > 10",
@@ -263,13 +250,11 @@ fn red_query_multiple_files_join_by_alias_and_stem() {
     assert_eq!(code, 0);
     assert!(stdout.contains("\"users.name\":\"Alice\""));
     assert!(stdout.contains("\"orders.total\":25"));
-
     let (code, stdout, stderr) =
         run_query_files(&[&users_str, &orders_str], "SHOW STATS t1", &["--json"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("\"collection\":\"t1\""));
     assert!(stdout.contains("\"metric\":\"row_count\""));
-
     let (code, stdout, stderr) =
         run_query_files(&[&users_str, &orders_str], "SHOW STATS users", &["--json"]);
     assert_eq!(code, 0);
@@ -295,7 +280,6 @@ fn red_query_funnel_demo_load_stats_join_format_save_reopen() {
     let users_str = users.display().to_string();
     let orders_str = orders.display().to_string();
     let saved_str = saved.display().to_string();
-
     let (code, stdout, stderr) =
         run_query_files(&[&users_str, &orders_str], "SHOW STATS users", &["--json"]);
     assert_eq!(code, 0);
@@ -305,7 +289,6 @@ fn red_query_funnel_demo_load_stats_join_format_save_reopen() {
     assert!(
         stdout.contains("\"entity\":\"name\"") && stdout.contains("\"metric\":\"distinct_count\"")
     );
-
     let (code, stdout, stderr) =
         run_query_files(&[&users_str, &orders_str], "SHOW STATS orders", &["--json"]);
     assert_eq!(code, 0);
@@ -314,7 +297,6 @@ fn red_query_funnel_demo_load_stats_join_format_save_reopen() {
     assert!(
         stdout.contains("\"entity\":\"user_id\"") && stdout.contains("\"metric\":\"coverage\"")
     );
-
     let join_sql = "SELECT users.name AS name, orders.total AS total \
         FROM users JOIN orders ON users.id = orders.user_id \
         WHERE orders.total > 20";
@@ -322,7 +304,6 @@ fn red_query_funnel_demo_load_stats_join_format_save_reopen() {
         run_query_files(&[&users_str, &orders_str], join_sql, &["--format", "csv"]);
     assert_eq!(code, 0);
     assert_eq!(stdout, "name,total\nAda,42\n");
-
     let (code, _stdout, stderr) = run_query_files(
         &[&users_str, &orders_str],
         join_sql,
@@ -330,7 +311,6 @@ fn red_query_funnel_demo_load_stats_join_format_save_reopen() {
     );
     assert_eq!(code, 0);
     assert!(saved.exists());
-
     let (code, stdout, stderr) = run_red(&[
         "query",
         "--path",
@@ -343,7 +323,6 @@ fn red_query_funnel_demo_load_stats_join_format_save_reopen() {
     ]);
     assert_eq!(code, 0);
     assert_eq!(stdout, "[{\"name\":\"Ada\",\"total\":42}]\n");
-
     let (code, stdout, stderr) =
         run_red(&["query", "--path", &saved_str, "SHOW STATS orders", "--json"]);
     assert_eq!(code, 0);
@@ -361,7 +340,6 @@ fn red_query_multiple_files_collision_uses_deterministic_stems_and_aliases() {
     fs::write(&punctuated, "id,label\n1,second\n").expect("");
     let plain_str = plain.display().to_string();
     let punctuated_str = punctuated.display().to_string();
-
     let (code, stdout, stderr) = run_query_files(
         &[&plain_str, &punctuated_str],
         "SELECT t1.label, t2.label FROM t1 JOIN t2 ON t1.id = t2.id",
@@ -370,7 +348,6 @@ fn red_query_multiple_files_collision_uses_deterministic_stems_and_aliases() {
     assert_eq!(code, 0);
     assert!(stdout.contains("\"first\""));
     assert!(stdout.contains("\"second\""));
-
     let (code, stdout, stderr) = run_query_files(
         &[&plain_str, &punctuated_str],
         "SELECT items.label, items_2.label FROM items JOIN items_2 ON items.id = items_2.id",
@@ -391,7 +368,6 @@ fn red_query_ndjson_file_as_documents() {
     )
     .expect("");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_query(
         &path_str,
         "SELECT name FROM t WHERE UserId = 8",
@@ -408,7 +384,6 @@ fn red_query_json_array_file_as_documents() {
     let path = dir.path().join("products.json");
     fs::write(&path, r#"[{"sku":"A","qty":3},{"sku":"B","qty":10}]"#).expect("");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_query(
         &path_str,
         "SELECT sku FROM products WHERE qty > 5",
@@ -424,7 +399,6 @@ fn red_query_missing_file_errors_didactically() {
     let dir = temp_dir("missing");
     let path = dir.path().join("nope.csv");
     let path_str = path.display().to_string();
-
     let (code, _stdout, stderr) = run_query(&path_str, "SELECT * FROM t", &[]);
     assert_ne!(code, 0);
     assert!(stderr.contains("no such file"));

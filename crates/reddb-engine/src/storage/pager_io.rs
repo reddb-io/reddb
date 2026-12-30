@@ -263,7 +263,6 @@ pub fn write_pages<F: VfsFile, P: std::borrow::Borrow<Page>>(
         }
         return Ok(());
     }
-
     let mut authority = dwb_publication::authority(file)?;
     let protected = authority.is_some();
     for chunk in pages.chunks(DWB_MAX_PAGES_PER_FRAME.max(1)) {

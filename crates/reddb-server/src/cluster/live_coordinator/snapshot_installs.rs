@@ -33,7 +33,6 @@ impl SnapshotInstalls {
         self.state.write().pending = load_range_installs(path).map_err(|e| e.to_string())?;
         Ok(())
     }
-
     pub(super) fn incomplete_count(&self) -> usize {
         self.state
             .read()
@@ -42,11 +41,9 @@ impl SnapshotInstalls {
             .map(std::collections::BTreeMap::len)
             .sum()
     }
-
     pub(super) fn were_all_finished(&self) -> bool {
         self.all_finished.load(Ordering::Acquire)
     }
-
     pub(super) fn begin(
         &self,
         path: Option<&Path>,
@@ -76,7 +73,6 @@ impl SnapshotInstalls {
         }
         Ok(())
     }
-
     pub(super) fn finish(
         &self,
         path: Option<&Path>,
@@ -108,7 +104,6 @@ impl SnapshotInstalls {
         *state.generations.entry(collection.into()).or_default() += 1;
         Ok(())
     }
-
     pub(super) fn split(&self, retained: &WireRangeOwnership, moved: &WireRangeOwnership) {
         let mut durable = self.durable_at.lock();
         let mut state = self.state.write();
@@ -131,7 +126,6 @@ impl LiveClusterCoordinator {
             .get(collection)
             .is_some_and(|ranges| ranges.contains_key(&range_id))
     }
-
     pub(crate) fn collection_install_incomplete(&self, collection: &str) -> bool {
         self.snapshot_installs
             .state
@@ -139,7 +133,6 @@ impl LiveClusterCoordinator {
             .pending
             .contains_key(collection)
     }
-
     pub(super) fn only_displaced_installs(&self, collection: &CollectionId) -> bool {
         let catalog = self.catalog.read();
         let state = self.snapshot_installs.state.read();
@@ -154,7 +147,6 @@ impl LiveClusterCoordinator {
                 && !mirrors.contains_key(&(collection.as_str().to_owned(), id))
         })
     }
-
     pub(super) fn has_active_incomplete_snapshot_installs(&self) -> bool {
         let Some(state) = self.snapshot_installs.state.try_read() else {
             return true;
@@ -181,7 +173,6 @@ impl LiveClusterCoordinator {
             })
         })
     }
-
     pub(super) fn start_copies_done(&self) -> bool {
         let installs = &self.snapshot_installs;
         if !installs.were_all_finished() && !self.has_active_incomplete_snapshot_installs() {
@@ -189,7 +180,6 @@ impl LiveClusterCoordinator {
         }
         installs.were_all_finished()
     }
-
     pub(crate) fn collection_read_generation(&self, collection: &str) -> ReadGeneration {
         let state = self.snapshot_installs.state.read();
         ReadGeneration {
@@ -206,7 +196,6 @@ impl LiveClusterCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn only_a_matching_install_can_release_its_own_durable_fence() {
         let dir = tempfile::tempdir().unwrap();
@@ -223,7 +212,6 @@ mod tests {
         recovered.finish(Some(&path), "orders", 1, 512).unwrap();
         assert!(load_range_installs(&path).unwrap().is_empty());
     }
-
     #[test]
     fn reuse_only_an_unchanged_durable_install_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,7 +221,6 @@ mod tests {
         installs.begin(None, "orders", 2, 1024).unwrap();
         installs.begin(Some(&path), "orders", 1, 512).unwrap();
         installs.finish(Some(&path), "orders", 1, 512).unwrap();
-
         let file = reddb_file::primary_replica_root(&path).join("range-installs.json");
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         std::fs::File::options()
@@ -247,14 +234,12 @@ mod tests {
             std::fs::metadata(&file).unwrap().modified().unwrap(),
             modified
         );
-
         installs.begin(None, "orders", 3, 1536).unwrap();
         installs.begin(Some(&path), "orders", 2, 1024).unwrap();
         assert_eq!(load_range_installs(&path).unwrap()["orders"][&3], 1536);
         installs.begin(Some(&path), "orders", 2, 768).unwrap();
         assert_eq!(load_range_installs(&path).unwrap()["orders"][&2], 768);
     }
-
     #[test]
     fn publication_failure_keeps_the_mirror_fenced() {
         let dir = tempfile::tempdir().unwrap();
@@ -267,7 +252,6 @@ mod tests {
         assert!(installs.state.read().pending["orders"].contains_key(&1));
         assert!(SnapshotInstalls::default().load(&path).is_err());
     }
-
     #[test]
     fn a_truncated_marker_blocks_startup() {
         let dir = tempfile::tempdir().unwrap();

@@ -71,7 +71,6 @@ fn default_writes_binary_single_source_documents() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30,"city":"SP"}"#);
-
     let cols = stored_columns(&rt, "docs");
     assert!(cols.contains("body"));
     for promoted in ["name", "score", "city"] {
@@ -89,7 +88,6 @@ fn writes_do_not_materialise_promoted_columns() {
     rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30,"city":"SP"}"#);
     insert(&rt, "docs", r#"{"name":"bob","score":10,"city":"RJ"}"#);
-
     let cols = stored_columns(&rt, "docs");
     assert!(cols.contains("body"));
     for promoted in ["name", "score", "city"] {
@@ -103,7 +101,6 @@ fn live_predicates_read_binary_body_not_stale_materialised_columns() {
     rt.exec("CREATE DOCUMENT source");
     insert(&rt, "source", r#"{"name":"body","score":7}"#);
     let body = body_bytes(&rt, "source");
-
     rt.exec("CREATE DOCUMENT stale_docs");
     let row = RowData::with_names(
         vec![Value::Json(body), Value::text("stale"), Value::Integer(7)],
@@ -118,7 +115,6 @@ fn live_predicates_read_binary_body_not_stale_materialised_columns() {
         EntityData::Row(row),
     );
     rt.db().store().insert("stale_docs", entity).expect("");
-
     assert_eq!(
         texts(
             &rt,
@@ -193,7 +189,6 @@ fn update_keeps_single_source_and_refreshes_index() {
     rt.exec("CREATE DOCUMENT docs");
     insert(&rt, "docs", r#"{"name":"alice","score":30}"#);
     rt.exec("CREATE INDEX idx_score ON docs (score) USING BTREE");
-
     rt.exec("UPDATE docs SET score = 80 WHERE name = 'alice'");
     assert!(!stored_columns(&rt, "docs").contains("score"));
     assert_eq!(
@@ -230,15 +225,12 @@ fn versioned_document_as_of_projects_the_historical_body() {
     let rt = binary_runtime();
     let conn = 14_030_001;
     set_current_connection_id(conn);
-
     rt.exec("CREATE DOCUMENT vdocs");
     VcsUseCases::new(&rt)
         .set_versioned("vdocs", true)
         .expect("");
-
     insert(&rt, "vdocs", r#"{"name":"alice","score":1}"#);
     let p1 = commit(&rt, conn, "p1");
-
     rt.exec("UPDATE vdocs SET score = 2 WHERE name = 'alice'");
     let _p2 = commit(&rt, conn, "p2");
     let live = rt.exec("SELECT score FROM vdocs WHERE name = 'alice'");
@@ -249,6 +241,5 @@ fn versioned_document_as_of_projects_the_historical_body() {
     assert_eq!(historical.result.records.len(), 1);
     assert_eq!(as_int(historical.result.records[0].get("score")), 1);
     assert!(!stored_columns(&rt, "vdocs").contains("score"));
-
     clear_current_connection_id();
 }

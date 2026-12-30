@@ -21,9 +21,7 @@ async fn start_server_with_runtime(
         .await
         .expect("");
     let addr = listener.local_addr().expect("");
-
     runtime.exec("CREATE TABLE sink (id INTEGER, name TEXT)");
-
     let rt = Arc::clone(&runtime);
     tokio::spawn(async move {
         start_redwire_listener_on(listener, rt).await.expect("");
@@ -98,7 +96,6 @@ async fn streams_check_their_own_connections_transaction() {
             .await
             .expect("");
         assert_eq!(read_frame(&mut transaction).await.kind, MessageKind::Result);
-
         for frame in [
             open_input_frame(4, 7),
             open_output_frame(5, 9, "SELECT * FROM sink"),
@@ -189,7 +186,6 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
     use reddb::health::HealthProvider;
     use reddb::{EntityId, UnifiedEntity};
     use reddb_types::Value;
-
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("stream.rdb"))
         .with_storage_profile(reddb::storage::StorageProfileSelection {
@@ -307,7 +303,6 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
     let (addr, runtime) = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_input_frame(10, 7)))
         .await
         .unwrap();
@@ -341,7 +336,6 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
     )))
     .await
     .unwrap();
-
     let end = read_frame(&mut sock).await;
     assert_eq!(end.kind, MessageKind::StreamEnd);
     assert_eq!(end.stream_id, 7);
@@ -385,7 +379,6 @@ async fn ac2_input_and_output_stream_coexist() {
     )))
     .await
     .unwrap();
-
     let mut input_ended = false;
     let mut output_ended = false;
     let mut saw_output_chunk = false;
@@ -410,7 +403,6 @@ async fn ac3_error_on_chunk_emits_one_stream_error_prior_durable() {
     let (addr, runtime) = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_input_frame(10, 7)))
         .await
         .unwrap();
@@ -434,7 +426,6 @@ async fn ac3_error_on_chunk_emits_one_stream_error_prior_durable() {
     )))
     .await
     .unwrap();
-
     let err = read_frame(&mut sock).await;
     assert_eq!(err.kind, MessageKind::StreamError);
     assert_eq!(err.stream_id, 7);
@@ -454,7 +445,6 @@ async fn ac4_stream_cancel_keeps_prior_chunks_durable() {
     let (addr, runtime) = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_input_frame(10, 7)))
         .await
         .unwrap();
@@ -476,7 +466,6 @@ async fn ac4_stream_cancel_keeps_prior_chunks_durable() {
     )
     .with_stream(7);
     sock.write_all(&encode_frame(&cancel)).await.unwrap();
-
     let end = read_frame(&mut sock).await;
     assert_eq!(end.kind, MessageKind::StreamEnd);
     assert_eq!(end.stream_id, 7);

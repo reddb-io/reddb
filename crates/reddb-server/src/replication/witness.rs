@@ -17,11 +17,9 @@ impl RuntimeProfile {
     pub fn boots_data_plane(self) -> bool {
         matches!(self, RuntimeProfile::Data)
     }
-
     pub fn boots_supervisor(self) -> bool {
         true
     }
-
     pub fn member_kind(self) -> MemberKind {
         match self {
             RuntimeProfile::Data => MemberKind::Data,
@@ -40,23 +38,18 @@ impl<S: LastVoteStore> WitnessSupervisor<S> {
         let voter = Voter::new(identity.as_str(), store);
         Self { identity, voter }
     }
-
     pub fn profile(&self) -> RuntimeProfile {
         RuntimeProfile::Witness
     }
-
     pub fn boots_data_plane(&self) -> bool {
         false
     }
-
     pub fn identity(&self) -> &NodeIdentity {
         &self.identity
     }
-
     pub fn member(&self) -> Member {
         Member::witness(self.identity.as_str())
     }
-
     pub fn consider_vote(
         &self,
         req: &VoteRequest,
@@ -64,7 +57,6 @@ impl<S: LastVoteStore> WitnessSupervisor<S> {
     ) -> Result<VoteDecision, LastVoteError> {
         self.voter.consider(req, commit_watermark)
     }
-
     pub fn current_term(&self) -> Result<u64, LastVoteError> {
         self.voter.current_term()
     }

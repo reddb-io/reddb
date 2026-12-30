@@ -144,7 +144,6 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
     let is_compressed = codec_flag == value_codec::ValueFlag::Lz4;
     let chain = OverflowChain::new(pager);
     let (head, total_len) = chain.store(&codec_bytes)?;
-
     Ok(reddb_file::encode_btree_pointer(
         head,
         total_len,
@@ -227,7 +226,6 @@ fn encode_batch_inner<P: PageStore>(
             values.iter().map(|v| prepare_value_codec(v)).collect()
         }
     };
-
     let mut first_oversize: Option<usize> = None;
     let mut overflow_indices: Vec<(usize, bool)> = Vec::new();
     let mut overflow_payloads: Vec<&[u8]> = Vec::new();
@@ -248,14 +246,12 @@ fn encode_batch_inner<P: PageStore>(
             }
         }
     }
-
     let (overflow_heads, overflow_proofs) = if overflow_payloads.is_empty() {
         (Vec::new(), Vec::new())
     } else {
         let chain = OverflowChain::new(pager);
         chain.store_batch_with_digests(&overflow_payloads, collect_digests)?
     };
-
     let mut cells: Vec<(usize, Vec<u8>)> = Vec::with_capacity(values.len());
     let mut ov_iter = overflow_indices.into_iter().zip(overflow_heads);
     let mut next_ov = ov_iter.next();
@@ -275,7 +271,6 @@ fn encode_batch_inner<P: PageStore>(
             PreparedCodecItem::Oversize(_) => {}
         }
     }
-
     Ok(PrewrittenOverflowBatch {
         cells,
         overflow_proofs,
@@ -391,7 +386,6 @@ mod small_vector_tests {
     use crate::storage::entity::{EntityId, UnifiedEntity};
     use crate::storage::metadata_codec::serialize_paged_entity_record;
     use reddb_types::Value;
-
     #[test]
     fn partial_entity_headers_and_non_rows_stay_raw() {
         let magic = reddb_file::native_store::ENTITY_RECORD_MAGIC;
@@ -402,7 +396,6 @@ mod small_vector_tests {
             assert_eq!(cell.len(), projected_cell_len(raw));
         }
     }
-
     #[test]
     fn only_single_vector_rows_get_the_small_cell_trial() {
         let vector = Value::Vector(vec![0.5; 128]);

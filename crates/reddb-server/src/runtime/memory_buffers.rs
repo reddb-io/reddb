@@ -64,14 +64,12 @@ impl RedDBRuntime {
             _reservation: reservation,
         }))
     }
-
     pub(crate) fn serialize_query_json(
         &self,
         value: &crate::json::Value,
     ) -> Result<bytes::Bytes, QueryBufferError> {
         self.serialize_query_json_with(|out| value.write_compact_to(out))
     }
-
     pub(crate) fn serialize_query_json_with<F>(
         &self,
         render: F,
@@ -157,7 +155,6 @@ impl<F: Fn(&mut dyn fmt::Write) -> fmt::Result> QueryBufferWriter<'_, F> {
         });
         Ok(())
     }
-
     fn append(&mut self, text: &str) -> Result<(), QueryBufferError> {
         let length = self.buffer.as_ref().map_or(0, |buffer| buffer.value.len());
         let needed = length
@@ -205,7 +202,6 @@ mod tests {
     use crate::storage::memory_pools::MemoryPool;
     use crate::RedDBOptions;
     use std::fmt::Write;
-
     #[test]
     fn direct_scan_refuses_response_growth_beyond_shared_budget_and_retries() {
         let runtime =
@@ -258,7 +254,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn binary_committed_commands_do_not_receive_late_read_result_refusals() {
         let runtime = RedDBRuntime::with_pool_and_limits(
@@ -302,7 +297,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn binary_response_refuses_when_rows_fit_but_serialization_does_not() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
@@ -371,7 +365,6 @@ mod tests {
             crate::wire::listener::handle_execute_prepared(&runtime, &execute, &statements);
         assert_eq!(prepared_response[4], reddb_wire::legacy::MSG_RESULT);
     }
-
     #[test]
     fn exact_serialization_admits_copy_and_scratch_before_running_encoder() {
         let runtime =
@@ -419,7 +412,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn exact_serialization_unwind_releases_the_admitted_buffer() {
         let runtime =
@@ -442,7 +434,6 @@ mod tests {
             .serialize_query_buffer(4096, 0, |buffer| buffer.extend_from_slice(b"retry"))
             .expect("");
     }
-
     #[test]
     fn buffer_growth_admits_both_allocations_and_keeps_the_original_on_refusal() {
         let runtime =
@@ -495,7 +486,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn owned_json_preserves_the_canonical_encoding_and_outlives_the_runtime() {
         let runtime =
@@ -520,7 +510,6 @@ mod tests {
         drop(slice);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
     }
-
     #[test]
     fn tight_headroom_admits_the_final_size_without_repeated_tiny_reallocations() {
         let runtime =
@@ -552,7 +541,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn result_limit_includes_json_escaping_and_releases_partial_buffers() {
         let runtime = RedDBRuntime::with_pool_and_limits(
@@ -581,7 +569,6 @@ mod tests {
         );
         runtime.serialize_query_json(&fitting).expect("");
     }
-
     #[test]
     fn concurrent_serializers_share_admission_and_return_every_reservation() {
         let runtime =

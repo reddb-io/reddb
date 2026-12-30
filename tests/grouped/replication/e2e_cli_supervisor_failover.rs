@@ -37,7 +37,6 @@ impl ChildGuard {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-
     fn read_log(&self) -> String {
         std::fs::read_to_string(&self.log_path).unwrap_or_default()
     }
@@ -182,16 +181,13 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
     let ports = free_ports(5);
     let (p_http, p_grpc, r_http, r_grpc, w_grpc) =
         (ports[0], ports[1], ports[2], ports[3], ports[4]);
-
     let p_addr = format!("http://127.0.0.1:{p_grpc}");
     let r_addr = format!("http://127.0.0.1:{r_grpc}");
     let w_addr = format!("http://127.0.0.1:{w_grpc}");
     let peers = format!("cli-primary={p_addr},cli-replica={r_addr},cli-witness={w_addr}|witness");
-
     let witness_dir = dir.path().join("witness_state");
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -241,7 +237,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         dir.path().join("primary.log"),
     );
     wait_for_http_health(p_http, &mut primary, "primary");
-
     let mut replica = spawn_cli_data_node(
         "replica",
         "cli-replica",
@@ -262,7 +257,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
     )
     .expect("");
     assert_eq!(st, 200);
-
     for i in 1..=20 {
         let payload = format!(
             r#"{{"query":"INSERT INTO mp_orders (id, note) VALUES ({i}, 'mp-{i}')","commit_policy":"ack_n=1"}}"#
@@ -325,7 +319,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
     let elapsed = t_kill.elapsed();
     assert!(elapsed < Duration::from_secs(10));
     let post_write_ms = elapsed.as_millis();
-
     let (status_code, rows_body) = http_request(
         r_http,
         "POST",
@@ -347,11 +340,9 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         };
         assert_eq!(row["values"]["note"], expected);
     }
-
     println!(
         "[BENCHMARK][OS-MultiProcess-SIGKILL][2-Data+1-Witness] first_post_failover_http_write_ms={post_write_ms} new_term={new_term} rows_preserved=20/20"
     );
-
     replica.kill_hard();
     witness.kill_hard();
 }

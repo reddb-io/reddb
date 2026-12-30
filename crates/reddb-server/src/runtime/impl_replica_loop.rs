@@ -102,14 +102,12 @@ impl ReplicaHealthWriter {
             task,
         }
     }
-
     fn publisher(&self) -> ReplicaHealthPublisher {
         ReplicaHealthPublisher {
             pending: self.pending.clone(),
             published_healthy: Arc::clone(&self.published_healthy),
         }
     }
-
     fn publish(&self) {
         if !self.published_healthy.swap(true, AtomicOrdering::AcqRel) {
             assert!(
@@ -118,13 +116,11 @@ impl ReplicaHealthWriter {
             );
         }
     }
-
     fn discard_pending(&self) {
         self.published_healthy.store(false, AtomicOrdering::Release);
         self.pending.send_replace(false);
         let _finished = self.write_lock.lock();
     }
-
     async fn shutdown(self) {
         self.pending.send_replace(false);
         drop(self.pending);
@@ -156,7 +152,6 @@ impl UnusableCopies {
         self.failures = self.failures.saturating_add(1);
         wait.min(longest)
     }
-
     fn note(&mut self, error: &NewCopyError, poll_ms: u64) -> (&'static str, String, Duration) {
         let first = Duration::from_millis(poll_ms.max(250));
         let longest = match error {
@@ -369,7 +364,6 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
     const BIN_FLAG_OWNERSHIP_EPOCH: u16 = 1 << 6;
     const BIN_FLAG_CUSTOM_KIND: u16 = 1 << 7;
     const BIN_FLAG_KNOWN_MASK: u16 = 0x00ff;
-
     let rest =
         bytes.strip_prefix(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC)?;
     if rest.len() < 39 {
@@ -575,13 +569,11 @@ impl StageWalWorkerLoop {
         let res = err.map_or_else(|| Ok(self.staged_lsn.load(AtomicOrdering::Acquire)), Err);
         let _ = reply.send(res);
     }
-
     fn mark_fail(&mut self, msg: String) {
         self.failed = true;
         self.worker_error = Some(msg);
         self.has_error.store(true, AtomicOrdering::Release);
     }
-
     fn persist_batch(&mut self, batch: StageWalBatch) {
         let safe_reset = self.safe_reset_lsn.load(AtomicOrdering::Acquire);
         let stage_res = {
@@ -630,7 +622,6 @@ impl StageWalWorkerLoop {
             self.health_publisher.publish();
         }
     }
-
     fn run(mut self, rx: Receiver<StageWalMsg>) {
         const MAX_STAGE_COALESCE_RECORDS: usize = 512;
         let (mut deferred_msg, mut truncate_on_exit) = (None, false);
@@ -750,11 +741,9 @@ impl ReplicaStageWalWorker {
             join: Some(join),
         })
     }
-
     fn has_error(&self) -> bool {
         self.has_error.load(AtomicOrdering::Acquire)
     }
-
     async fn drain(&self) -> Result<u64, String> {
         drain_channel_worker(
             self.tx.clone(),
@@ -763,7 +752,6 @@ impl ReplicaStageWalWorker {
         )
         .await
     }
-
     async fn shutdown(mut self, truncate_if_clean: bool) {
         let _ = self.tx.send(StageWalMsg::Shutdown { truncate_if_clean });
         join_worker_thread(self.join.take()).await;
@@ -836,7 +824,6 @@ impl ApplyWorkerLoop {
         self.failed = true;
         *self.last_error.lock() = Some(err);
     }
-
     fn seal_if_buffered(&mut self) {
         if self.has_buffered && !self.failed {
             self.has_buffered = false;
@@ -848,7 +835,6 @@ impl ApplyWorkerLoop {
             }
         }
     }
-
     fn update_safe_reset(&self) {
         if !self.has_buffered {
             self.shared_safe_reset.fetch_max(
@@ -857,7 +843,6 @@ impl ApplyWorkerLoop {
             );
         }
     }
-
     fn finish_drain(&mut self, reply: SyncSender<Result<u64, String>>) {
         self.seal_if_buffered();
         self.update_safe_reset();
@@ -865,7 +850,6 @@ impl ApplyWorkerLoop {
         self.failed = false;
         let _ = reply.send(err.map_or(Ok(self.current_applied), Err));
     }
-
     fn apply_wave(
         &mut self,
         wave_changes: &[ChangeRecord],
@@ -950,7 +934,6 @@ impl ApplyWorkerLoop {
         self.update_safe_reset();
         Ok(())
     }
-
     fn run(mut self, rx: Receiver<StageApplyMsg>) {
         const MAX_COALESCED_RECORDS: usize = 512;
         const STAGE2_COALESCE_TARGET: usize = 64;
@@ -1124,7 +1107,6 @@ impl PipelinedReplicaApplier {
             join: Some(join),
         })
     }
-
     async fn drain(&self) -> Result<u64, String> {
         drain_channel_worker(
             self.tx.clone(),
@@ -1133,7 +1115,6 @@ impl PipelinedReplicaApplier {
         )
         .await
     }
-
     async fn shutdown(mut self) {
         let _ = self.drain().await;
         let _ = self.tx.send(StageApplyMsg::Shutdown);
@@ -1167,7 +1148,6 @@ impl ReplicaPipeline {
             inflight: false,
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn start_workers(
         &mut self,
@@ -1206,7 +1186,6 @@ impl ReplicaPipeline {
             )
         });
     }
-
     async fn drain_quiet(&mut self) {
         if !self.inflight {
             return;
@@ -1219,7 +1198,6 @@ impl ReplicaPipeline {
         }
         self.inflight = false;
     }
-
     async fn drain_for_error(&mut self, runtime: &RedDBRuntime, since_lsn: &mut u64) {
         if !self.inflight {
             return;
@@ -1238,7 +1216,6 @@ impl ReplicaPipeline {
         }
         self.inflight = false;
     }
-
     async fn stop_workers(&mut self, truncate_if_clean: bool) {
         if let Some(ref sw) = self.stage_worker {
             let _ = sw.drain().await;
@@ -1521,7 +1498,6 @@ impl WalStreamState {
         self.active = None;
         self.prefetched = None;
     }
-
     fn reset_for_reconnect(&mut self, clear_caps: bool) {
         self.reset_stream();
         self.await_data = false;
@@ -1753,14 +1729,11 @@ mod tests {
     use crate::storage::profile::StorageDeployPreset;
     use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions};
     use std::path::Path;
-
     struct DnsOverrideGuard(String);
-
     impl DnsOverrideGuard {
         fn new(dns: String) -> Self {
             Self(dns)
         }
-
         fn set(&self, target: String) {
             TEST_REPLICA_DNS_OVERRIDES
                 .get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
@@ -1768,7 +1741,6 @@ mod tests {
                 .insert(self.0.clone(), target);
         }
     }
-
     impl Drop for DnsOverrideGuard {
         fn drop(&mut self) {
             if let Some(map) = TEST_REPLICA_DNS_OVERRIDES.get() {
@@ -1776,7 +1748,6 @@ mod tests {
             }
         }
     }
-
     fn spawn_grpc_on(
         handle: &tokio::runtime::Handle,
         primary: &RedDBRuntime,
@@ -1797,26 +1768,22 @@ mod tests {
         });
         (addr, endpoint, task)
     }
-
     fn spawn_grpc(
         primary: &RedDBRuntime,
     ) -> (std::net::SocketAddr, String, tokio::task::JoinHandle<()>) {
         spawn_grpc_on(&tokio::runtime::Handle::current(), primary)
     }
-
     fn open_temp_primary() -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
         )
         .unwrap()
     }
-
     fn replica_cfg(endpoint: &str, poll_ms: u64) -> ReplicationConfig {
         let mut cfg = ReplicationConfig::replica(endpoint.to_string());
         cfg.poll_interval_ms = poll_ms;
         cfg
     }
-
     fn open_temp_replica(endpoint: &str, poll_ms: u64, max_batch: Option<usize>) -> RedDBRuntime {
         let mut cfg = replica_cfg(endpoint, poll_ms);
         if let Some(max) = max_batch {
@@ -1829,7 +1796,6 @@ mod tests {
         )
         .unwrap()
     }
-
     fn open_persistent(
         path: &Path,
         repl: ReplicationConfig,
@@ -1848,7 +1814,6 @@ mod tests {
         RedDBRuntime::with_options(opts.with_replication(repl).with_replica_loop_enabled(false))
             .unwrap()
     }
-
     fn start_persistent_pair(
         dir: &Path,
         prefix: &str,
@@ -1871,13 +1836,11 @@ mod tests {
         replica.start_replica_loop(endpoint);
         (primary, replica, task)
     }
-
     fn exec_ack1(p: &RedDBRuntime, sql: &str) {
         p.exec(sql);
         p.enforce_commit_policy_for_policy(p.primary_logical_head_lsn(), CommitPolicy::AckN(1))
             .unwrap();
     }
-
     async fn wait_until(secs: u64, poll_ms: u64, mut cond: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(secs), async {
             while !cond() {
@@ -1887,7 +1850,6 @@ mod tests {
         .await
         .unwrap();
     }
-
     async fn wait_replica_lsn(replica: &RedDBRuntime, lsn: u64, secs: u64) {
         let r = replica.clone();
         tokio::task::spawn_blocking(move || {
@@ -1898,7 +1860,6 @@ mod tests {
         .await
         .unwrap();
     }
-
     fn runtime_with_repl_cfg(cfg: JsonValue) -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.inner
@@ -1908,7 +1869,6 @@ mod tests {
             .set_config_tree("replication", &cfg);
         rt
     }
-
     #[tokio::test]
     async fn healthy_replica_progress_coalesces_without_blocking_cursor_publication() {
         let rt = RedDBRuntime::mem();
@@ -1935,14 +1895,12 @@ mod tests {
         assert_eq!(rt.config_u64("replication.last_seen_primary_lsn", 0), 12);
         assert_eq!(rt.config_u64("replication.last_seen_oldest_lsn", 0), 2);
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 10);
-
         writer.publish();
         writer.discard_pending();
         rt.persist_replication_health("ack_error", "ACK failed", None, None);
         assert!(!*writer.pending.borrow());
         assert_eq!(rt.config_string("replication.state", ""), "ack_error");
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejected_wal_keeps_apply_error_and_acks_only_the_valid_prefix() {
         let unknown = |lsn: u64| {
@@ -1971,7 +1929,6 @@ mod tests {
             log.append_logical_record(rejected, malformed(rejected));
             log.append_logical_record(rejected + 1, refresh(rejected + 1));
             assert_eq!(primary.primary_logical_head_lsn(), rejected + 1);
-
             replica.start_replica_loop(endpoint);
             let metrics = &replica.inner.replica_apply_metrics;
             let retried = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2001,7 +1958,6 @@ mod tests {
             assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
         }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chunks_that_wait_in_the_stream_are_all_applied() {
         let primary = open_temp_primary();
@@ -2063,7 +2019,6 @@ mod tests {
         assert_eq!(gaps.load(AtomicOrdering::Relaxed), 0);
         assert!(finished.is_ok(), "{} {last}", applied());
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stream_wal_bidi_delivers_chunks_and_acknowledges_inline_without_unary_ack() {
         let primary = open_temp_primary();
@@ -2072,7 +2027,6 @@ mod tests {
         primary.exec("INSERT INTO bidi_t (id, v) VALUES (1, 'a')");
         let head = primary.primary_logical_head_lsn();
         assert!(head >= 2);
-
         let channel = tonic::transport::Endpoint::from_shared(endpoint)
             .unwrap()
             .connect()
@@ -2097,7 +2051,6 @@ mod tests {
         })
         .await
         .unwrap();
-
         let mut inbound = client
             .stream_wal_bidi(tokio_stream::wrappers::ReceiverStream::new(rx))
             .await
@@ -2127,7 +2080,6 @@ mod tests {
         drop(tx);
         task.abort();
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b49_replica_re_resolves_endpoint_and_re_acks_after_primary_pod_ip_rotation() {
         let dir = tempfile::tempdir().unwrap();
@@ -2148,11 +2100,9 @@ mod tests {
         let primary1 = open_persistent(&primary_path, ReplicationConfig::primary(), false, false);
         let (addr1, target1, _) = spawn_grpc_on(rt1.handle(), &primary1);
         dns_guard.set(target1);
-
         let replica = open_persistent(&replica_path, replica_cfg(&dns, 25), false, false);
         replica.start_replica_loop(dns.clone());
         wait_until(5, 10, || !primary1.primary_replica_snapshots().is_empty()).await;
-
         let p1 = primary1.clone();
         let head1 = tokio::task::spawn_blocking(move || {
             p1.exec("CREATE TABLE b49_items (id INTEGER PRIMARY KEY, phase TEXT)");
@@ -2175,7 +2125,6 @@ mod tests {
         tokio::task::spawn_blocking(move || rt1.shutdown_timeout(Duration::from_secs(2)))
             .await
             .unwrap();
-
         let primary2 = open_persistent(&primary_path, ReplicationConfig::primary(), false, false);
         let (addr2, target2, task2) = spawn_grpc(&primary2);
         assert_ne!(addr1, addr2);
@@ -2187,7 +2136,6 @@ mod tests {
                 .any(|s| s.last_durable_lsn >= head1 || s.last_acked_lsn >= head1)
         })
         .await;
-
         let p2 = primary2.clone();
         let head2 = tokio::task::spawn_blocking(move || {
             for i in 4..=6i64 {
@@ -2209,7 +2157,6 @@ mod tests {
         replica.stop_replica_loop();
         task2.abort();
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b49_observe_volumes_re_resolves_rotated_primary_endpoint() {
         let dns = format!(
@@ -2220,7 +2167,6 @@ mod tests {
         let primary1 = open_temp_primary();
         let (_, target1, task1) = spawn_grpc(&primary1);
         dns_guard.set(target1);
-
         let replica = open_temp_replica(&dns, 25, None);
         let (client_tx, client_rx) =
             tokio::sync::watch::channel(connect_replica_client(&dns).await.unwrap());
@@ -2233,7 +2179,6 @@ mod tests {
         ));
         task1.abort();
         let _ = task1.await;
-
         let primary2 = open_temp_primary();
         primary2
             .primary_replication()
@@ -2243,7 +2188,6 @@ mod tests {
         let (_, target2, task2) = spawn_grpc(&primary2);
         dns_guard.set(target2);
         let _ = client_tx.send(connect_replica_client(&dns).await.unwrap());
-
         wait_until(5, 25, || {
             replica
                 .volume_topology("b49-vol-rep".to_string(), None)
@@ -2256,14 +2200,12 @@ mod tests {
         obs_task.abort();
         task2.abort();
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn wal_first_bidi_ack_and_wait_for_lsn_survives_promotion_with_zero_loss() {
         let dir = tempfile::tempdir().unwrap();
         let (primary, replica, task) = start_persistent_pair(dir.path(), "", false, false);
         let replica_id = replica.resolve_replica_id();
         wait_until(5, 10, || !primary.primary_replica_snapshots().is_empty()).await;
-
         let p = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p.exec("CREATE TABLE wf_items (id INTEGER PRIMARY KEY, val INTEGER)");
@@ -2279,7 +2221,6 @@ mod tests {
         .unwrap();
         assert!(head >= 41);
         wait_replica_lsn(&replica, head, 10).await;
-
         let rec = &replica.rows("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM wf_items")[0];
         assert_eq!(rec.get("cnt"), Some(&Value::Integer(40)));
         assert_eq!(rec.get("total"), Some(&Value::Integer(3 * (40 * 41 / 2))));
@@ -2296,14 +2237,12 @@ mod tests {
         );
         task.abort();
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b48_1p1r_native_kv_inserts_overwrites_incr_cas_stay_on_wal_first_fast_path() {
         let dir = tempfile::tempdir().unwrap();
         let (primary, replica, task) = start_persistent_pair(dir.path(), "b48_", true, true);
         let replica_id = replica.resolve_replica_id();
         wait_until(5, 10, || !primary.primary_replica_snapshots().is_empty()).await;
-
         let p = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p.exec("CREATE KV bench");
@@ -2336,7 +2275,6 @@ mod tests {
         .unwrap();
         assert!(head >= 240);
         wait_replica_lsn(&replica, head, 15).await;
-
         let manifest_path = replica
             .primary_replica_file_plan()
             .unwrap()
@@ -2379,12 +2317,10 @@ mod tests {
         assert_eq!(replica.rows("KV LIST bench").len(), 23);
         task.abort();
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replica_keeps_running_when_a_change_removes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (primary, replica, task) = start_persistent_pair(dir.path(), "", true, false);
-
         let (writer, reader) = (primary.clone(), replica.clone());
         tokio::task::spawn_blocking(move || {
             let run = |sql: &str| {
@@ -2421,7 +2357,6 @@ mod tests {
         replica.stop_replica_loop();
         task.abort();
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn primary_replicates_create_table_pk_index_and_secondary_index_to_replica() {
         let primary = open_temp_primary();
@@ -2431,7 +2366,6 @@ mod tests {
         primary
             .exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)");
         primary.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
-
         wait_until(10, 20, || {
             let indices = replica.index_store_ref().list_indices("accounts");
             replica
@@ -2471,7 +2405,6 @@ mod tests {
         replica.stop_replica_loop();
         task.abort();
     }
-
     #[test]
     fn legacy_wal_fallback_is_only_for_old_servers() {
         assert!(should_fallback_to_legacy_wal(
@@ -2486,7 +2419,6 @@ mod tests {
             assert!(!should_fallback_to_legacy_wal(&status));
         }
     }
-
     #[test]
     fn catchup_mode_from_wire_defaults_to_basebackup_then_wal() {
         assert_eq!(
@@ -2512,7 +2444,6 @@ mod tests {
             reddb_file::ReplicaCatchupMode::Reclone
         );
     }
-
     #[test]
     fn replication_health_persists_catchup_mode_for_operator_state() {
         let rt = RedDBRuntime::mem();
@@ -2533,7 +2464,6 @@ mod tests {
             "no usable basebackup is available"
         );
     }
-
     #[test]
     fn repeated_replication_health_does_not_persist_a_new_timestamp() {
         let rt = RedDBRuntime::mem();
@@ -2548,7 +2478,6 @@ mod tests {
         rt.persist_replication_health("healthy", "", Some(3), Some(1));
         assert_ne!(rt.config_u64("replication.updated_at_unix_ms", 0), 7);
     }
-
     #[test]
     fn reconnecting_replica_retains_the_last_observed_primary_frontier() {
         let rt = RedDBRuntime::mem();
@@ -2557,7 +2486,6 @@ mod tests {
         assert_eq!(rt.config_u64("replication.last_seen_primary_lsn", 0), 42);
         assert_eq!(rt.config_u64("replication.last_seen_oldest_lsn", 0), 7);
     }
-
     #[test]
     fn copies_that_fail_are_fetched_less_and_less_often() {
         let mut copies = UnusableCopies::default();
@@ -2568,13 +2496,11 @@ mod tests {
         assert_eq!(waits[..4], [0.25, 0.5, 1.0, 2.0]);
         assert_eq!(waits[13], 15.0 * 60.0);
         assert!(copies.needs_update.is_none());
-
         let mut copies = UnusableCopies::default();
         let lost = NewCopyError::Interrupted("connection reset".into());
         let (state, _, wait) = (0..40).map(|_| copies.note(&lost, 100)).last().unwrap();
         assert_eq!((state, wait.as_secs_f32()), ("rebootstrap_error", 60.0));
     }
-
     #[test]
     fn rebootstrap_ready_message_treats_reclone_as_executed_reclone_basebackup() {
         assert_eq!(
@@ -2586,7 +2512,6 @@ mod tests {
             "basebackup staged at checkpoint_lsn=42; restart or store swap required"
         );
     }
-
     #[test]
     fn rejoin_startup_consumes_follow_wal_plan() {
         let rt = runtime_with_repl_cfg(
@@ -2602,7 +2527,6 @@ mod tests {
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 950);
         assert_eq!(rt.config_string("replication.state", ""), "rejoining");
     }
-
     #[test]
     fn rejoin_startup_blocks_until_rewind_or_reclone_is_executed() {
         let rt = runtime_with_repl_cfg(crate::json!({
@@ -2618,7 +2542,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn rejoin_startup_does_not_trust_last_applied_lsn_without_rewind_confirmation() {
         let rt = runtime_with_repl_cfg(crate::json!({
@@ -2639,7 +2562,6 @@ mod tests {
             "rejoin_rewind_required"
         );
     }
-
     #[test]
     fn rejoin_startup_consumes_rewind_plan_after_confirmed_physical_rewind() {
         let rt = runtime_with_repl_cfg(crate::json!({
@@ -2659,7 +2581,6 @@ mod tests {
         assert_eq!(rt.config_string("replication.state", ""), "rejoining");
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 42);
     }
-
     #[test]
     fn rejoin_startup_schedules_reclone_without_wal_apply() {
         let rt = runtime_with_repl_cfg(
@@ -2678,7 +2599,6 @@ mod tests {
         );
         assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), 77);
     }
-
     #[test]
     fn causal_replay_condvar_wakes_immediately_on_watermark_publish() {
         let dir = tempfile::tempdir().unwrap();
@@ -2737,7 +2657,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn replica_runtime_drop_terminates_background_replica_loop_and_releases_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -2757,7 +2676,6 @@ mod tests {
         assert!(drop_start.elapsed() < Duration::from_secs(2));
         drop(RedDBRuntime::with_options(options).unwrap());
     }
-
     #[test]
     fn flow_control_engages_during_primary_writes_when_sync_replica_stalls() {
         let options = RedDBOptions::in_memory().with_replication(
@@ -2780,7 +2698,6 @@ mod tests {
                 || matches!(err, RedDBError::ReadOnly(_))
         );
     }
-
     #[test]
     fn peek_compact_change_header_matches_full_decode_across_flags_and_rejects_truncated() {
         let samples = [
@@ -2846,7 +2763,6 @@ mod tests {
         assert_eq!(peek_compact_change_header(&truncated), None);
         assert_eq!(peek_compact_change_header(b"RCB1short"), None);
     }
-
     #[test]
     fn wal_chunk_coalescing_merges_buffered_records_and_defers_rebootstrap_or_overflow() {
         let mk_chunk = |lsns: &[u64], current_lsn: u64, needs_rebootstrap: bool| WalStreamChunk {
@@ -2899,14 +2815,12 @@ mod tests {
         .unwrap();
         assert!(deferred_rb.0.needs_rebootstrap);
     }
-
     #[test]
     fn a_row_that_was_visible_twice_stays_repaired() {
         use crate::runtime::execution_context::{
             clear_current_connection_id, set_current_connection_id,
         };
         use crate::storage::unified::store::ROW_VERSION_WALKS;
-
         fn open(path: &Path, replication: ReplicationConfig) -> RedDBRuntime {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path)
@@ -2947,7 +2861,6 @@ mod tests {
             rows
         };
         const ALL: &str = "SELECT id, n FROM notes";
-
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("replica");
         std::fs::create_dir(&folder).unwrap();
@@ -3089,7 +3002,6 @@ impl RedDBRuntime {
                 .then_some(applied),
         )
     }
-
     pub(super) fn replica_cursor_config(
         lsn: u64,
         applied: Option<ReplicaReplayWatermark>,
@@ -3111,7 +3023,6 @@ impl RedDBRuntime {
         }
         Ok(cursor)
     }
-
     pub(crate) fn resolve_replica_id(&self) -> String {
         let configured = self.config_string("replication.replica_id", "");
         if !configured.is_empty() {
@@ -3125,7 +3036,6 @@ impl RedDBRuntime {
             .set_config_tree("replication", &crate::json!({ "replica_id": generated }));
         generated
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn state_after_failed_switch(
         &self,
@@ -3144,7 +3054,6 @@ impl RedDBRuntime {
             )
         }
     }
-
     fn persist_replication_health(
         &self,
         state: &str,
@@ -3160,7 +3069,6 @@ impl RedDBRuntime {
             None,
         );
     }
-
     fn persist_replication_health_with_catchup_mode(
         &self,
         state: &str,
@@ -3202,7 +3110,6 @@ impl RedDBRuntime {
             store.set_config_tree("replication", &health);
         }
     }
-
     pub(super) fn publish_replica_watermark(&self, watermark: Option<ReplicaReplayWatermark>) {
         self.inner
             .replica_watermark_signal
@@ -3212,7 +3119,6 @@ impl RedDBRuntime {
                 last_lsn: wm.last_lsn,
             }));
     }
-
     pub(crate) fn mark_replica_rejoin_rewind_confirmed(
         &self,
         target_timeline: u64,
@@ -3230,7 +3136,6 @@ impl RedDBRuntime {
         self.publish_replica_watermark(None);
         Ok(())
     }
-
     fn replica_rejoin_startup(&self, since_lsn: u64) -> ReplicaRejoinStartup {
         let enter_rejoining = |lsn: u64| {
             self.inner.db.snapshot().store().set_config_tree(
@@ -3275,13 +3180,11 @@ impl RedDBRuntime {
             },
         }
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn can_combine_publications(&self) -> bool {
         let store = self.inner.db.snapshot().store();
         store.config().embedded_wal_path.is_some() || store.wal_lane_count() > 0
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn spawn_relay_materializer(
         &self,
@@ -3310,7 +3213,6 @@ impl RedDBRuntime {
             }
         });
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[allow(clippy::too_many_arguments)]
     fn publish_sync_relay_progress(
@@ -3339,7 +3241,6 @@ impl RedDBRuntime {
         *progress_publication = Some(result.is_ok());
         result.map(|d| *relay_deferral = d)
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[allow(clippy::too_many_arguments)]
     fn apply_chunk_sync<'a>(
@@ -3362,7 +3263,6 @@ impl RedDBRuntime {
         let mut batch_fast_applied = false;
         let applier = shared_applier.lock();
         let mut replay_count = records.len();
-
         if !records.is_empty() {
             let changes: Vec<ChangeRecord> = records
                 .iter()
@@ -3422,7 +3322,6 @@ impl RedDBRuntime {
                     super::access_rules::metrics_replay_limit(&changes).unwrap_or(records.len());
             }
         }
-
         if !batch_fast_applied {
             for record in records.iter().take(replay_count) {
                 let Ok(change) = ChangeRecord::decode(&record.data) else {
@@ -3505,7 +3404,6 @@ impl RedDBRuntime {
             sync_progress_error,
         }
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn run_replica_loop(
         &self,
@@ -3581,7 +3479,6 @@ impl RedDBRuntime {
         else {
             return;
         };
-
         rt.block_on(async move {
             let mut client = loop {
                 let Some(res) = connect_cancellable(&endpoint, &stopped, &shutdown_notify).await
@@ -3612,7 +3509,6 @@ impl RedDBRuntime {
                     }
                 }
             };
-
             if force_reclone {
                 let reclone = Some(reddb_file::ReplicaCatchupMode::Reclone);
                 match self
@@ -3754,11 +3650,9 @@ impl ReplicaLoop {
     fn poll_wait(&self) -> Duration {
         Duration::from_millis(self.poll_ms)
     }
-
     fn backoff_wait(&self) -> Duration {
         Duration::from_millis(self.poll_ms.max(250))
     }
-
     fn start_pipeline(&mut self, truncate: bool) {
         self.pipeline.start_workers(
             &self.runtime,
@@ -3771,7 +3665,6 @@ impl ReplicaLoop {
             truncate,
         );
     }
-
     fn persist_health_catchup(
         &self,
         state: &str,
@@ -3789,7 +3682,6 @@ impl ReplicaLoop {
             catchup,
         );
     }
-
     fn persist_health(
         &self,
         state: &str,
@@ -3799,7 +3691,6 @@ impl ReplicaLoop {
     ) {
         self.persist_health_catchup(state, message, primary_lsn, oldest_lsn, None);
     }
-
     fn refuse_record(
         &self,
         state: &str,
@@ -3817,11 +3708,9 @@ impl ReplicaLoop {
         }
         self.persist_health(state, message, primary_lsn, oldest_lsn);
     }
-
     async fn sleep(&self, dur: Duration) -> bool {
         cancellable_sleep(dur, &self.stopped, &self.shutdown_notify).await
     }
-
     async fn handle_rebootstrap(
         &mut self,
         chunk: &WalStreamChunk,
@@ -3950,7 +3839,6 @@ impl ReplicaLoop {
         );
         self.sleep(self.backoff_wait()).await
     }
-
     async fn try_enqueue_wal_first(
         &mut self,
         records: &mut Vec<WalStreamRecord>,
@@ -4035,7 +3923,6 @@ impl ReplicaLoop {
             LoopStep::Break
         }
     }
-
     async fn drain_pipeline_before_sync(
         &mut self,
         current_lsn: Option<u64>,
@@ -4074,7 +3961,6 @@ impl ReplicaLoop {
         }
         LoopStep::Proceed
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn acknowledge_and_prefetch(
         &mut self,
@@ -4159,7 +4045,6 @@ impl ReplicaLoop {
             }
         }
     }
-
     async fn run(mut self) {
         macro_rules! sleep_or_break {
             ($label:lifetime, $dur:expr) => {
@@ -4168,7 +4053,6 @@ impl ReplicaLoop {
                 }
             };
         }
-
         'replay: loop {
             if self.stopped.load(AtomicOrdering::Acquire) {
                 break 'replay;
@@ -4275,7 +4159,6 @@ impl ReplicaLoop {
                     continue 'replay;
                 }
             };
-
             self.stream.await_data = true;
             if !chunk.needs_rebootstrap && !chunk.records.is_empty() {
                 #[cfg(test)]
@@ -4319,7 +4202,6 @@ impl ReplicaLoop {
                 }
                 self.installed_snapshot_token = None;
             }
-
             let behind_oldest = self.since_lsn > 0
                 && oldest_lsn.is_some_and(|oldest| oldest > self.since_lsn.saturating_add(1));
             if chunk.needs_rebootstrap || behind_oldest {
@@ -4331,7 +4213,6 @@ impl ReplicaLoop {
                 }
                 continue;
             }
-
             if let Some(applied_lsn) = self.pending_ack_lsn {
                 if applied_lsn > primary_lsn {
                     self.stream.active = None;
@@ -4370,7 +4251,6 @@ impl ReplicaLoop {
                 }
                 self.pending_ack_lsn = None;
             }
-
             if !chunk.records.is_empty() {
                 match self
                     .try_enqueue_wal_first(&mut chunk.records, primary_lsn, oldest_lsn)

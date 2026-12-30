@@ -15,7 +15,6 @@ fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {
         unified.columns,
         vec!["node_id".to_string(), "community_id".to_string()]
     );
-
     let mut map = BTreeMap::new();
     for rec in &unified.records {
         let node = match rec.get("node_id").expect("") {

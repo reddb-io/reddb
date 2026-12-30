@@ -7,7 +7,6 @@ impl TimelineId {
     pub const fn initial() -> Self {
         Self(1)
     }
-
     pub const fn next(self) -> Self {
         Self(self.0 + 1)
     }
@@ -32,7 +31,6 @@ impl TimelineHistoryEntry {
             reason: "initial".into(),
         }
     }
-
     pub fn fork(
         timeline: TimelineId,
         parent_timeline: TimelineId,
@@ -61,11 +59,9 @@ impl TimelineHistory {
             entries: vec![TimelineHistoryEntry::initial(initial_created_at_unix_ms)],
         }
     }
-
     pub fn current(&self) -> Option<TimelineId> {
         self.entries.last().map(|entry| entry.timeline)
     }
-
     pub fn fork(
         &mut self,
         new_timeline: TimelineId,
@@ -95,14 +91,12 @@ impl TimelineHistory {
         ));
         Ok(())
     }
-
     pub fn ancestor_lsn(&self, timeline: TimelineId) -> Option<u64> {
         self.entries
             .iter()
             .find(|entry| entry.timeline == timeline)
             .map(|entry| entry.fork_lsn)
     }
-
     pub fn descendant_chain_from(&self, timeline: TimelineId) -> Option<Vec<TimelineHistoryEntry>> {
         let index = self
             .entries
@@ -110,7 +104,6 @@ impl TimelineHistory {
             .position(|entry| entry.timeline == timeline)?;
         Some(self.entries[index.saturating_add(1)..].to_vec())
     }
-
     pub fn rejoin_decision(
         &self,
         node_timeline: TimelineId,
@@ -143,7 +136,6 @@ impl TimelineHistory {
             RejoinDecision::Reclone
         }
     }
-
     pub fn promotion_history(
         &self,
         candidate: &PromotionCandidate,
@@ -160,15 +152,12 @@ impl TimelineHistory {
         )?;
         Ok(next)
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes_atomically(path.as_ref(), &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(TIMELINE_HISTORY_MAGIC);
@@ -194,7 +183,6 @@ impl TimelineHistory {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes, "timeline history")?;
         let payload_end = bytes.len() - CHECKSUM_LEN;

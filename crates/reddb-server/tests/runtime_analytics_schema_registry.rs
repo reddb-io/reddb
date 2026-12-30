@@ -20,7 +20,6 @@ fn schema_persisted_and_surfaced_via_virtual_table() {
     let (v, schema) = registry::latest(store.as_ref(), "page_view").expect("");
     assert_eq!(v, 1);
     assert!(schema.contains("\"url\""));
-
     let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 1);
@@ -94,7 +93,6 @@ fn red_schema_registry_surfaces_every_version() {
     )
     .expect("");
     assert_eq!(v2, 2);
-
     let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 2);

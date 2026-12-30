@@ -67,21 +67,18 @@ pub fn decode_spill_file_frame(bytes: &[u8]) -> Result<Vec<u8>, SpillFileFrameEr
     if bytes[..4] != SPILL_FILE_MAGIC {
         return Err(SpillFileFrameError::BadMagic);
     }
-
     let version = bytes[4];
     let expected_checksum = u32::from_le_bytes(bytes[5..9].try_into().expect("checksum slice"));
     let payload_len_u64 = u64::from_le_bytes(bytes[9..17].try_into().expect("size slice"));
     let payload_len: usize = payload_len_u64
         .try_into()
         .map_err(|_| SpillFileFrameError::SizeOverflow)?;
-
     let payload_end = SPILL_FILE_HEADER_LEN
         .checked_add(payload_len)
         .ok_or(SpillFileFrameError::SizeOverflow)?;
     if bytes.len() < payload_end {
         return Err(SpillFileFrameError::Truncated);
     }
-
     let payload = &bytes[SPILL_FILE_HEADER_LEN..payload_end];
     let actual_checksum = match version {
         SPILL_FILE_VERSION_V1 => legacy_v1_checksum(payload),
@@ -94,7 +91,6 @@ pub fn decode_spill_file_frame(bytes: &[u8]) -> Result<Vec<u8>, SpillFileFrameEr
             actual: actual_checksum,
         });
     }
-
     Ok(payload.to_vec())
 }
 
@@ -112,16 +108,13 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn v2_round_trip() {
         let data: Vec<u8> = (0u8..=127).collect();
         let frame = encode_spill_file_frame(&data);
-
         assert_eq!(frame.len(), SPILL_FILE_HEADER_LEN + data.len());
         assert_eq!(decode_spill_file_frame(&frame).unwrap(), data);
     }
-
     #[test]
     fn reads_legacy_v1_checksum() {
         let data = b"legacy spill";
@@ -131,28 +124,23 @@ mod tests {
         frame.extend_from_slice(&legacy_v1_checksum(data).to_le_bytes());
         frame.extend_from_slice(&(data.len() as u64).to_le_bytes());
         frame.extend_from_slice(data);
-
         assert_eq!(decode_spill_file_frame(&frame).unwrap(), data);
     }
-
     #[test]
     fn rejects_single_byte_mutation() {
         let data = b"hello world mutation test data";
         let mut frame = encode_spill_file_frame(data);
         frame[SPILL_FILE_HEADER_LEN] ^= 0xff;
-
         assert!(matches!(
             decode_spill_file_frame(&frame),
             Err(SpillFileFrameError::ChecksumMismatch { .. })
         ));
     }
-
     #[test]
     fn rejects_byte_permutation() {
         let data = b"abcdefghij";
         let mut frame = encode_spill_file_frame(data);
         frame.swap(SPILL_FILE_HEADER_LEN, SPILL_FILE_HEADER_LEN + 1);
-
         assert!(matches!(
             decode_spill_file_frame(&frame),
             Err(SpillFileFrameError::ChecksumMismatch { .. })

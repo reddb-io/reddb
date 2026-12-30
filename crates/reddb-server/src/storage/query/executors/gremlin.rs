@@ -56,13 +56,11 @@ impl GremlinExecutor {
     pub fn new(graph: Arc<GraphStore>) -> Self {
         Self { graph }
     }
-
     pub fn execute(&self, query: &str) -> Result<UnifiedResult, ExecutionError> {
         let traversal =
             GremlinParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
         self.execute_traversal(&traversal)
     }
-
     pub fn execute_traversal(
         &self,
         traversal: &GremlinTraversal,
@@ -116,7 +114,6 @@ impl GremlinExecutor {
                 found_source = true;
                 continue;
             }
-
             traversers = self.execute_step(traversers, step, &mut stats)?;
             if traversers.is_empty() {
                 break;
@@ -124,7 +121,6 @@ impl GremlinExecutor {
         }
         self.traversers_to_result(traversers, stats)
     }
-
     fn execute_step(
         &self,
         traversers: Vec<Traverser>,
@@ -132,7 +128,6 @@ impl GremlinExecutor {
         stats: &mut QueryStats,
     ) -> Result<Vec<Traverser>, ExecutionError> {
         let mut result = Vec::new();
-
         match step {
             GremlinStep::V(_) | GremlinStep::E(_) => {
                 result = traversers;
@@ -593,10 +588,8 @@ impl GremlinExecutor {
                 result = traversers;
             }
         }
-
         Ok(result)
     }
-
     fn execute_inner_traversal(
         &self,
         traversers: Vec<Traverser>,
@@ -612,7 +605,6 @@ impl GremlinExecutor {
         }
         Ok(current)
     }
-
     fn edge_matches_label(&self, edge_label: &str, label: Option<&str>) -> bool {
         match label {
             None => true,
@@ -622,7 +614,6 @@ impl GremlinExecutor {
             }
         }
     }
-
     fn check_has(
         &self,
         t: &Traverser,
@@ -674,7 +665,6 @@ impl GremlinExecutor {
             false
         }
     }
-
     fn check_has_label(&self, t: &Traverser, label: &str, stats: &mut QueryStats) -> bool {
         if let Some(node_id) = t.current.as_node_id() {
             if let Some(node) = self.graph.get_node(node_id) {
@@ -689,7 +679,6 @@ impl GremlinExecutor {
             false
         }
     }
-
     fn get_property(&self, t: &Traverser, key: &str) -> Option<String> {
         if let Some(node_id) = t.current.as_node_id() {
             if let Some(node) = self.graph.get_node(node_id) {
@@ -706,7 +695,6 @@ impl GremlinExecutor {
             None
         }
     }
-
     fn traversers_to_result(
         &self,
         traversers: Vec<Traverser>,
@@ -714,7 +702,6 @@ impl GremlinExecutor {
     ) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
         result.stats = stats;
-
         for t in traversers {
             let mut record = UnifiedRecord::new();
             match &t.current {
@@ -775,7 +762,6 @@ impl GremlinExecutor {
                     .iter()
                     .filter_map(|elem| elem.as_node_id().map(|s| s.to_string()))
                     .collect();
-
                 if let Some(first_id) = node_ids.first() {
                     let mut path = GraphPath::start(first_id);
                     for id in node_ids.iter().skip(1) {
@@ -784,10 +770,8 @@ impl GremlinExecutor {
                     record.paths.push(path);
                 }
             }
-
             result.push(record);
         }
-
         Ok(result)
     }
 }
@@ -803,7 +787,6 @@ impl Traverser {
             sack: None,
         }
     }
-
     fn at_edge(from: &str, edge_label: impl Into<String>, to: &str, weight: f32) -> Self {
         Self {
             current: TraverserElement::Edge {
@@ -819,7 +802,6 @@ impl Traverser {
             sack: None,
         }
     }
-
     fn move_to_node(&self, id: &str) -> Self {
         let mut new_path = self.path.clone();
         new_path.push(TraverserElement::Node(id.to_string()));
@@ -832,7 +814,6 @@ impl Traverser {
             sack: self.sack.clone(),
         }
     }
-
     fn move_to_edge(
         &self,
         from: &str,
@@ -862,7 +843,6 @@ impl Traverser {
             sack: self.sack.clone(),
         }
     }
-
     fn with_value(&self, value: GremlinValue) -> Self {
         Self {
             current: TraverserElement::Value(value),
@@ -931,72 +911,57 @@ where
 mod tests {
     use super::*;
     use crate::storage::query::test_support::service_graph;
-
     fn create_test_graph() -> Arc<GraphStore> {
         service_graph()
     }
-
     #[test]
     fn test_gremlin_v() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor.execute("g.V()").unwrap();
         assert_eq!(result.records.len(), 4);
     }
-
     #[test]
     fn test_gremlin_v_out() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor.execute("g.V('host:10.0.0.1').out()").unwrap();
         assert_eq!(result.records.len(), 3);
     }
-
     #[test]
     fn test_gremlin_has_label() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor.execute("g.V().hasLabel('Host')").unwrap();
         assert_eq!(result.records.len(), 2);
     }
-
     #[test]
     fn test_gremlin_limit() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor.execute("g.V().limit(2)").unwrap();
         assert_eq!(result.records.len(), 2);
     }
-
     #[test]
     fn test_gremlin_count() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor.execute("g.V().count()").unwrap();
         assert_eq!(result.records.len(), 1);
     }
-
     #[test]
     fn test_gremlin_path() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor
             .execute("g.V('host:10.0.0.1').out().path()")
             .unwrap();
         assert_eq!(result.records.len(), 3);
     }
-
     #[test]
     fn test_gremlin_as_select() {
         let graph = create_test_graph();
         let executor = GremlinExecutor::new(graph);
-
         let result = executor
             .execute("g.V('host:10.0.0.1').as('a').out().as('b').select('a', 'b')")
             .unwrap();

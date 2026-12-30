@@ -82,12 +82,10 @@ impl ExactSumBound {
             types: None,
         }
     }
-
     fn include(&mut self, value: &Value) -> bool {
         self.include_type(value);
         field_as_f64(value).is_some_and(|v| self.include_number(v))
     }
-
     fn include_type(&mut self, value: &Value) {
         let t = if matches!(value, Value::Float(_)) {
             Svt::Floats
@@ -96,11 +94,9 @@ impl ExactSumBound {
         };
         self.types = Some(self.types.filter(|&s| s != t).map_or(t, |_| Svt::Mixed));
     }
-
     fn types(&self) -> Svt {
         self.types.unwrap_or(Svt::Mixed)
     }
-
     fn include_number(&mut self, value: f64) -> bool {
         if !value.is_finite() {
             return false;
@@ -217,7 +213,6 @@ impl RedDBRuntime {
         db.save_collection_contract(timeseries_collection_contract(query))
             .map_err(int_err)?;
         save_ts_meta(&st, query)?;
-
         let (tc, iv_ns, ttl_ns) = match &query.hypertable {
             Some(ht) => (
                 ht.time_column.as_str(),
@@ -247,7 +242,6 @@ impl RedDBRuntime {
             type_tags: Vec::new(),
             description: None,
         });
-
         let noun = if query.hypertable.is_some() {
             "hypertable"
         } else {
@@ -266,7 +260,6 @@ impl RedDBRuntime {
         }
         Ok(ok_msg(raw_query, &msg, "create"))
     }
-
     pub fn execute_drop_timeseries(
         &self,
         raw_query: &str,
@@ -316,12 +309,10 @@ impl RedDBRuntime {
             "drop",
         ))
     }
-
     pub fn seal_hypertable_chunks(&self, col: &str) -> RedDBResult<usize> {
         self.seal_chunks_inner(col, usize::MAX, true)
             .map(|o| o.columnar)
     }
-
     pub(super) fn forget_dropped_hypertables(&self) {
         let db = self.db();
         let hts = db.hypertables();
@@ -341,7 +332,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn seal_hypertable_chunks_for_checkpoint(&self, max: usize) -> RedDBResult<usize> {
         let (mut rem, mut sealed) = (max, 0usize);
         for col in self.inner.db.snapshot().hypertables().names() {
@@ -354,7 +344,6 @@ impl RedDBRuntime {
         }
         Ok(sealed)
     }
-
     fn seal_chunks_inner(&self, col: &str, max: usize, tail: bool) -> Res<SealOut> {
         if max == 0 || self.vcs_is_versioned(col)? {
             return Ok(SealOut::default());
@@ -487,7 +476,6 @@ impl RedDBRuntime {
         }
         Ok(out)
     }
-
     pub(super) fn revalidate_sealed_projections(&self, phase: ProjectionRefresh) -> bool {
         #[cfg(test)]
         REVALIDATE_SEALED_PROJECTIONS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
@@ -537,7 +525,6 @@ impl RedDBRuntime {
         }
         changed
     }
-
     pub(super) fn find_wanted_value_types(&self, stopped: &AtomicBool) {
         let db = self.db();
         let reg = db.hypertables();
@@ -562,7 +549,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn sealed_value_types(&self, name: &str, p: &SqlProjection, stop: &AtomicBool) -> Option<Svt> {
         let st = self.db().store();
         let mgr = st.get_collection(name)?;
@@ -586,7 +572,6 @@ impl RedDBRuntime {
         }
         (read == p.rows).then(|| sum.types())
     }
-
     pub(crate) fn hypertable_metrics_counters(&self) -> (u64, u64, u64, u64) {
         let s = hypertable_block_cache::telemetry_snapshot();
         (
@@ -596,7 +581,6 @@ impl RedDBRuntime {
             s.projection_rebuilds,
         )
     }
-
     pub fn columnar_chunk_count(&self, col: &str) -> usize {
         self.inner
             .db
@@ -607,7 +591,6 @@ impl RedDBRuntime {
             .filter(|m| m.columnar_page.is_some())
             .count()
     }
-
     fn columnar_chunk_bytes(&self, col: &str, start_ns: u64) -> Option<Vec<u8>> {
         if self.vcs_is_versioned(col).ok()? {
             return None;
@@ -618,7 +601,6 @@ impl RedDBRuntime {
         };
         self.inner.db.snapshot().hypertables().columnar_block(&id)
     }
-
     pub fn columnar_chunk_points(
         &self,
         col: &str,
@@ -634,7 +616,6 @@ impl RedDBRuntime {
                 .collect(),
         )
     }
-
     pub fn columnar_chunk_range_scan(
         &self,
         col: &str,
@@ -645,7 +626,6 @@ impl RedDBRuntime {
         let bytes = self.columnar_chunk_bytes(col, chunk)?;
         chunk::query_column_block_range(&bytes, s, e).ok()
     }
-
     pub fn columnar_chunk_value_eq_scan(
         &self,
         c: &str,
@@ -655,12 +635,10 @@ impl RedDBRuntime {
         let bytes = self.columnar_chunk_bytes(c, ch)?;
         chunk::query_column_block_value_eq(&bytes, v).ok()
     }
-
     pub fn read_bridge_points(&self, col: &str, s: u64, e: u64) -> RedDBResult<Vec<(u64, f64)>> {
         use crate::storage::unified::column_block::{
             peek_column_block_version, COLUMN_BLOCK_VERSION_V1,
         };
-
         let db = self.db();
         let reg = db.hypertables();
         let spec = reg.get(col);
@@ -872,7 +850,6 @@ impl TimeseriesBatchInterner {
         }
         Ok(id)
     }
-
     fn maintain_tag_index(&mut self, st: &Store, col: &str, id: u64, tags: &Tags) -> Res {
         let mgr = st.get_or_create_collection(TS_TAG_IDX);
         let idx = match &mut self.tag_index {
@@ -928,7 +905,6 @@ impl CachedSeriesCollection {
     fn lookup(&self, metric: &str, canonical: &str) -> Option<u64> {
         self.by_metric.get(metric)?.get(canonical).copied()
     }
-
     fn record_row(&mut self, row: &RowData) {
         self.count += 1;
         if let Some(id) = row_u64(row, "series_id") {
@@ -943,7 +919,6 @@ impl CachedSeriesCollection {
             }
         }
     }
-
     fn insert_new(&mut self, metric: &str, canonical: String, id: u64) {
         self.next_id = self.next_id.max(id.saturating_add(1));
         self.count += 1;
@@ -1001,14 +976,12 @@ struct ResolvedSeries {
 
 impl TimeseriesInsertBatch {
     const KEY_BYTES_MAX: usize = 1024;
-
     pub(super) fn prepare(
         &mut self,
         fields: Vec<(String, Value)>,
     ) -> RedDBResult<Option<&mut PreparedTimeseriesTags>> {
         use std::collections::hash_map::Entry;
         const TAG_SETS_MAX: usize = 64;
-
         let input = fields
             .into_iter()
             .find(|(n, _)| n.eq_ignore_ascii_case("tags"));
@@ -1254,7 +1227,6 @@ fn cached_series_tags(st: &Store, col: &str) -> Option<Arc<SeriesTags>> {
     const MAX_SERIES: usize = 8192;
     const MAX_LABELS: usize = 16384;
     const MAX_BYTES: usize = 1024 * 1024;
-
     let mgr = st.get_collection(TS_SERIES)?;
     if mgr.count() > MAX_SERIES || col.len() > 1024 {
         return None;
@@ -1638,7 +1610,6 @@ fn build_time_blocks<T>(
     mut build: impl FnMut(&ChunkMeta, Vec<(u64, f64)>) -> RedDBResult<T>,
 ) -> RedDBResult<(Vec<T>, usize)> {
     use TimeBlock as Tb;
-
     let mut build = |meta, mut pts: Vec<(u64, f64)>| {
         pts.sort_by_key(|p| p.0);
         build(meta, pts)
@@ -2069,12 +2040,10 @@ pub(crate) mod hypertable_block_cache {
     use reddb_types::Value;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock};
-
     const MAX_CACHED_FENCES: usize = 64;
     const MIN_BLOCKS_FOR_SKIP: usize = 4;
     const TOPK_AUTO_DISABLE_MIN_BLOCKS: usize = 8;
     const TOPK_AUTO_DISABLE_STREAK: u32 = 2;
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct PhysicalTimeBlock {
         pub first_id: EntityId,
@@ -2084,14 +2053,12 @@ pub(crate) mod hypertable_block_cache {
         pub prefix_max_ts: i64,
         pub row_count: u16,
     }
-
     #[derive(Debug)]
     struct SampleLocation {
         id: EntityId,
         timestamp: i64,
         series: Option<u64>,
     }
-
     #[derive(Debug)]
     pub(crate) struct HypertableBlockFence {
         pub blocks: Vec<PhysicalTimeBlock>,
@@ -2103,7 +2070,6 @@ pub(crate) mod hypertable_block_cache {
         top_k_low_prune_streak: AtomicU32,
         top_k_auto_disabled: AtomicBool,
     }
-
     impl HypertableBlockFence {
         pub(crate) fn recent_span(
             &self,
@@ -2136,7 +2102,6 @@ pub(crate) mod hypertable_block_cache {
             let first = rows.partition_point(|r| r.timestamp < kth.timestamp);
             Some((rows[first].id, last.id, kth.timestamp))
         }
-
         pub(crate) fn covers_count(&self, base: u64, snap: Option<&SnapshotContext>) -> bool {
             self.countable
                 && self.total_rows == base
@@ -2146,11 +2111,9 @@ pub(crate) mod hypertable_block_cache {
                     })
                 })
         }
-
         pub(crate) fn is_top_k_auto_disabled(&self) -> bool {
             self.top_k_auto_disabled.load(Ordering::Relaxed)
         }
-
         pub(crate) fn record_top_k_selectivity(&self, skipped: usize) -> bool {
             let total = self.blocks.len();
             if total < TOPK_AUTO_DISABLE_MIN_BLOCKS {
@@ -2169,7 +2132,6 @@ pub(crate) mod hypertable_block_cache {
             hit
         }
     }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct HypertableFenceKey {
         source_addr: usize,
@@ -2180,7 +2142,6 @@ pub(crate) mod hypertable_block_cache {
         total_entities: u64,
         sealed_image: (u32, [u8; 32]),
     }
-
     impl HypertableFenceKey {
         fn from_view(tbl: &str, tc: &str, v: &PinnedBackingView<'_>) -> Option<Self> {
             Some(Self {
@@ -2194,15 +2155,12 @@ pub(crate) mod hypertable_block_cache {
             })
         }
     }
-
     struct CachedFenceEntry {
         key: HypertableFenceKey,
         fence: Arc<HypertableBlockFence>,
     }
-
     static FENCE_CACHE: LazyLock<Mutex<Vec<CachedFenceEntry>>> =
         LazyLock::new(|| Mutex::new(Vec::new()));
-
     macro_rules! define_telemetry {
         ($($field:ident),+ $(,)?) => {
             struct TelemetryCounters { $($field: AtomicU64,)+ }
@@ -2214,7 +2172,6 @@ pub(crate) mod hypertable_block_cache {
             }
         };
     }
-
     define_telemetry!(
         agg_fences_learned,
         agg_fence_admitted,
@@ -2231,12 +2188,10 @@ pub(crate) mod hypertable_block_cache {
         projection_hits,
         projection_rebuilds,
     );
-
     impl TelemetrySnapshot {
         pub(crate) fn zone_blocks_total(&self) -> u64 {
             self.agg_blocks_total.saturating_add(self.topk_blocks_total)
         }
-
         pub(crate) fn zone_blocks_candidate_total(&self) -> u64 {
             self.agg_blocks_total
                 .saturating_sub(self.agg_blocks_skipped)
@@ -2246,30 +2201,24 @@ pub(crate) mod hypertable_block_cache {
                 )
         }
     }
-
     fn bump(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
     }
-
     pub(crate) fn note_projection_hit() {
         bump(&TELEMETRY.projection_hits, 1);
     }
-
     pub(crate) fn note_projection_rebuild() {
         bump(&TELEMETRY.projection_rebuilds, 1);
     }
-
     pub(crate) fn note_agg_admitted(total_blocks: usize, skipped_blocks: usize, seeks: usize) {
         bump(&TELEMETRY.agg_fence_admitted, 1);
         bump(&TELEMETRY.agg_blocks_total, total_blocks as u64);
         bump(&TELEMETRY.agg_blocks_skipped, skipped_blocks as u64);
         bump(&TELEMETRY.agg_cursor_seeks, seeks as u64);
     }
-
     pub(crate) fn note_agg_rejected_selectivity() {
         bump(&TELEMETRY.agg_fence_rejected_selectivity, 1);
     }
-
     pub(crate) fn note_topk_run(total_blocks: usize, skipped_blocks: usize, early_stopped: bool) {
         bump(&TELEMETRY.topk_admitted, 1);
         bump(&TELEMETRY.topk_blocks_total, total_blocks as u64);
@@ -2278,7 +2227,6 @@ pub(crate) mod hypertable_block_cache {
             bump(&TELEMETRY.topk_early_stops, 1);
         }
     }
-
     pub(crate) fn pruning_time_filter_for_query<'a>(
         spec: &'a HypertableSpec,
         query: &TableQuery,
@@ -2300,7 +2248,6 @@ pub(crate) mod hypertable_block_cache {
         pruning_time_filter(spec, query.alias.as_deref().unwrap_or(&query.table), filter)
             .map(|p| p.filter)
     }
-
     pub(crate) fn necessary_i64_time_window(
         filter: &Filter,
         tc: &str,
@@ -2313,7 +2260,6 @@ pub(crate) mod hypertable_block_cache {
         }
         Some(Some((low.clamp(mn, mx) as i64, high.clamp(mn, mx) as i64)))
     }
-
     #[inline]
     fn value_as_exact_i64(value: &Value) -> Option<i64> {
         match value {
@@ -2324,7 +2270,6 @@ pub(crate) mod hypertable_block_cache {
             _ => None,
         }
     }
-
     #[inline]
     pub(crate) fn extract_exact_i64_timestamp(e: &UnifiedEntity, tc: &str) -> Option<i64> {
         match &e.data {
@@ -2336,7 +2281,6 @@ pub(crate) mod hypertable_block_cache {
             _ => None,
         }
     }
-
     pub(crate) struct HypertableFenceLearner<'a> {
         time_column: &'a str,
         blocks: Vec<PhysicalTimeBlock>,
@@ -2353,7 +2297,6 @@ pub(crate) mod hypertable_block_cache {
         countable: bool,
         writers: Option<(u64, u64)>,
     }
-
     impl<'a> HypertableFenceLearner<'a> {
         pub(crate) fn new(time_column: &'a str) -> Self {
             Self {
@@ -2373,7 +2316,6 @@ pub(crate) mod hypertable_block_cache {
                 writers: None,
             }
         }
-
         #[inline]
         pub(crate) fn observe(&mut self, entity: &UnifiedEntity) {
             if !self.valid {
@@ -2407,13 +2349,11 @@ pub(crate) mod hypertable_block_cache {
             }
             self.observe_time(entity.id, ts, entity.xmin);
         }
-
         pub(super) fn observe_sql_row(&mut self, id: EntityId, ts: i64, xmin: u64, xmax: u64) {
             self.countable &= ts >= 0 && xmax == 0;
             self.recent.clear();
             self.observe_time(id, ts, xmin);
         }
-
         fn observe_time(&mut self, id: EntityId, ts: i64, xmin: u64) {
             if self.prev_id.is_some_and(|prev| id <= prev) {
                 self.valid = false;
@@ -2437,7 +2377,6 @@ pub(crate) mod hypertable_block_cache {
                 self.flush_block();
             }
         }
-
         fn flush_block(&mut self) {
             if let Some(first_id) = self.cur_first_id.take() {
                 let max_ts = self.cur_max_ts;
@@ -2453,15 +2392,12 @@ pub(crate) mod hypertable_block_cache {
                 (self.cur_min_ts, self.cur_max_ts, self.cur_count) = (i64::MAX, i64::MIN, 0);
             }
         }
-
         pub(crate) fn total_rows(&self) -> u64 {
             self.total_rows
         }
-
         pub(crate) fn finish(self, expected_rows: u64) -> Option<HypertableBlockFence> {
             self.finish_in_range(expected_rows, expected_rows)
         }
-
         pub(crate) fn finish_in_range(mut self, lo: u64, hi: u64) -> Option<HypertableBlockFence> {
             if !self.valid || self.total_rows < lo || self.total_rows > hi || self.total_rows == 0 {
                 return None;
@@ -2479,7 +2415,6 @@ pub(crate) mod hypertable_block_cache {
             })
         }
     }
-
     pub(crate) fn lookup_cached_fence(
         tbl: &str,
         tc: &str,
@@ -2495,7 +2430,6 @@ pub(crate) mod hypertable_block_cache {
         }
         hit
     }
-
     pub(crate) fn store_cached_fence(
         tbl: &str,
         tc: &str,
@@ -2517,7 +2451,6 @@ pub(crate) mod hypertable_block_cache {
         note_projection_rebuild();
         arc
     }
-
     pub(super) fn cache_verified_fence(
         tbl: &str,
         tc: &str,
@@ -2528,7 +2461,6 @@ pub(crate) mod hypertable_block_cache {
             cache_fence(key, Arc::new(f));
         }
     }
-
     fn cache_fence(key: HypertableFenceKey, fence: Arc<HypertableBlockFence>) {
         let mut cache = FENCE_CACHE.lock();
         cache.retain(|e| {
@@ -2542,7 +2474,6 @@ pub(crate) mod hypertable_block_cache {
         }
         cache.push(CachedFenceEntry { key, fence });
     }
-
     pub(super) fn recover_time_bounds(
         runtime: &crate::RedDBRuntime,
         spec: &HypertableSpec,
@@ -2579,7 +2510,6 @@ pub(crate) mod hypertable_block_cache {
             Ok(())
         });
     }
-
     pub(crate) fn get_or_build_fence_for_topk(
         table_name: &str,
         time_column: &str,
@@ -2594,14 +2524,12 @@ pub(crate) mod hypertable_block_cache {
                 .map(|fence| store_cached_fence(table_name, time_column, view, fence, false)),
         )
     }
-
     fn read_fence(
         view: &PinnedBackingView<'_>,
         mut learner: HypertableFenceLearner<'_>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Option<HypertableBlockFence>, StoreError> {
         use reddb_file::native_value::BorrowedGroupValue;
-
         let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
         agg_col_names[0] = "body";
         let spec = GroupAggProjectionSpec {
@@ -2648,7 +2576,6 @@ pub(crate) mod hypertable_block_cache {
         }
         Ok(learner.finish(view.total_entities()))
     }
-
     pub(crate) struct WindowedBlockPlan {
         pub spans: Vec<(EntityId, EntityId)>,
         pub counted_rows: u64,
@@ -2656,7 +2583,6 @@ pub(crate) mod hypertable_block_cache {
         pub intersected_blocks: usize,
         pub skipped_blocks: usize,
     }
-
     pub(crate) fn plan_windowed_block_spans(
         fence: &HypertableBlockFence,
         low_ts: i64,
@@ -2702,16 +2628,13 @@ mod hydration_tests {
     use hypertable_block_cache as ht_cache;
     use reddb_engine::storage::scan_metrics::capture;
     use std::time::{Duration, Instant};
-
     type Opts = RedDBOptions;
     type Jv = crate::serde_json::Value;
-
     const TS_BASE: u64 = 1_700_000_000_000_000_000;
     const SEC_NS: u64 = 1_000_000_000;
     const B78_BASE: u64 = 1_797_721_200_000_000_000;
     const B78_MIN: u64 = 60 * SEC_NS;
     const B78_STEP: u64 = 15 * SEC_NS;
-
     macro_rules! sql {
         ($rt:expr, $($a:tt)*) => { $rt.exec(&format!($($a)*)) };
     }
@@ -2729,29 +2652,24 @@ mod hydration_tests {
             ))
         };
     }
-
     fn open_opts(opts: &Opts) -> Rt {
         Rt::with_options(opts.clone()).unwrap()
     }
-
     fn open_no_cache(opts: &Opts) -> Rt {
         let rt = open_opts(opts);
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     }
-
     fn mem_no_cache() -> Rt {
         let rt = Rt::mem();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     }
-
     fn temp_opts(name: &str) -> (tempfile::TempDir, Opts) {
         let dir = tempfile::tempdir().unwrap();
         let opts = Opts::persistent(dir.path().join(name));
         (dir, opts)
     }
-
     fn bounded_opts(name: &str) -> (tempfile::TempDir, Opts) {
         let (dir, opts) = temp_opts(name);
         (
@@ -2760,7 +2678,6 @@ mod hydration_tests {
                 .with_auto_checkpoint(0),
         )
     }
-
     fn bounded_disk_opts(name: &str, budget: Option<u64>) -> (tempfile::TempDir, Opts) {
         let (dir, mut opts) = temp_opts(name);
         if let Some(b) = budget {
@@ -2769,46 +2686,38 @@ mod hydration_tests {
         opts.bounded_disk_residency = true;
         (dir, opts)
     }
-
     fn col(rt: &Rt, name: &str) -> Arc<Mgr> {
         rt.db().store().get_collection(name).unwrap()
     }
-
     fn proj(rt: &Rt, name: &str) -> Option<Arc<SqlProjection>> {
         rt.db().hypertables().sql_projection(name)
     }
-
     fn create_ht(rt: &Rt, name: &str, iv: &str) {
         sql!(
             rt,
             "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '{iv}'"
         );
     }
-
     fn ht_ins(rt: &Rt, tbl: &str, vals: &str) {
         sql!(rt, "INSERT INTO {tbl} (ts, value) VALUES {vals}");
     }
-
     fn count_of(rt: &Rt, sql: &str) -> i64 {
         match rt.rows(sql)[0].get("n") {
             Some(Value::Integer(n)) => *n,
             other => panic!("{sql} {other:?}"),
         }
     }
-
     fn win_cnt(rt: &Rt, tbl: &str, lo: u64, hi: u64) -> i64 {
         qcnt!(
             rt,
             "SELECT COUNT(*) AS n FROM {tbl} WHERE ts >= {lo} AND ts <= {hi}"
         )
     }
-
     fn u64_col(rows: &[UnifiedRecord], name: &str) -> Vec<u64> {
         rows.iter()
             .map(|r| field_as_u64(r.get(name).unwrap()).unwrap())
             .collect()
     }
-
     fn val_f64(v: Option<&Value>) -> f64 {
         match v {
             Some(Value::Float(f)) => *f,
@@ -2816,33 +2725,28 @@ mod hydration_tests {
             other => panic!("{other:?}"),
         }
     }
-
     fn val_i64(v: Option<&Value>) -> i64 {
         match v {
             Some(Value::Integer(n)) | Some(Value::BigInt(n)) | Some(Value::Timestamp(n)) => *n,
             other => panic!("{other:?}"),
         }
     }
-
     fn lcg(s: &mut u64) -> u64 {
         *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         *s
     }
-
     fn cached_fence(rt: &Rt, t: &str, c: &str) -> Option<Arc<ht_cache::HypertableBlockFence>> {
         col(rt, t)
             .try_with_pinned_backing(|v| Ok(ht_cache::lookup_cached_fence(t, c, v)))
             .unwrap()
             .unwrap()
     }
-
     fn insert_batches<T>(rt: &Rt, t: &str, xs: &[T], n: usize, f: impl Fn(&T) -> String) {
         for batch in xs.chunks(n) {
             let vals = batch.iter().map(&f).collect::<Vec<_>>().join(",");
             sql!(rt, "INSERT INTO {t} VALUES {vals}");
         }
     }
-
     fn insert_range(rt: &Rt, t: &str, tot: usize, step: usize, f: impl Fn(usize) -> String) {
         for s in (0..tot).step_by(step) {
             let vals = (s..(s + step).min(tot))
@@ -2852,13 +2756,11 @@ mod hydration_tests {
             sql!(rt, "INSERT INTO {t} VALUES {vals}");
         }
     }
-
     fn seed_ht3<D: std::fmt::Display>(rt: &Rt, n: &str, iv: &str, xs: &[(i64, D, i64)]) {
         create_ht(rt, n, iv);
         let t = format!("{n} (ts, device_id, metric_val)");
         insert_batches(rt, &t, xs, 250, |(ts, d, v)| format!("({ts},{d},{v})"));
     }
-
     fn edit_seal(rt: &Rt, table: &str, f: impl FnOnce(&mut ProjectionSeal)) {
         let db = rt.db();
         let mut seal = db.hypertables().projection_seal(table).unwrap();
@@ -2866,7 +2768,6 @@ mod hydration_tests {
         db.hypertables().remember_projection_seal(table, seal);
         db.persist_metadata().unwrap();
     }
-
     fn host_posting(rt: &Rt) -> Ue {
         let val = encoded_json_tag_probe("a");
         let mgr = col(rt, TS_TAG_IDX);
@@ -2875,7 +2776,6 @@ mod hydration_tests {
         assert_eq!(rows.len(), 1);
         rows.pop().unwrap()
     }
-
     fn posted_ids(rt: &Rt) -> Vec<u64> {
         series_ids_from_value(
             host_posting(rt)
@@ -2886,7 +2786,6 @@ mod hydration_tests {
                 .unwrap(),
         )
     }
-
     #[test]
     fn partial_legacy_tag_posting_cannot_hide_matches_after_reopen() {
         let (_d, opts) = temp_opts("legacy-posting.rdb");
@@ -2924,7 +2823,6 @@ mod hydration_tests {
         }
         assert_eq!(posted_ids(&rt), [0]);
     }
-
     #[test]
     fn shared_tag_keeps_all_series_after_reopen() {
         for cluster in [false, true] {
@@ -2961,7 +2859,6 @@ mod hydration_tests {
             );
         }
     }
-
     #[test]
     fn concurrent_series_ids_keep_their_tags_and_index_membership() {
         let store = Store::new();
@@ -2999,11 +2896,9 @@ mod hydration_tests {
             Some(distinct)
         );
     }
-
     #[test]
     fn ordinary_rows_borrow_and_interned_timeseries_tags_are_hydrated() {
         use crate::storage::unified::entity::{TimeSeriesData, TimeSeriesPointKind};
-
         let st = Store::new();
         let row = Ue::table_row(
             EntityId::new(1),
@@ -3050,7 +2945,6 @@ mod hydration_tests {
         };
         assert!(orig.tags.is_empty());
     }
-
     #[test]
     fn cached_tag_lookups_share_the_paged_dictionary_until_it_changes() {
         let (_d, opts) = temp_opts("tag-lookups.rdb");
@@ -3095,7 +2989,6 @@ mod hydration_tests {
         }
         assert!(lookup("host", "a").is_empty() && lookup("host", "new").is_empty());
     }
-
     #[test]
     fn cached_tag_lookups_are_scoped_and_accept_plain_labels() {
         let st = Store::new();
@@ -3111,7 +3004,6 @@ mod hydration_tests {
         assert!(value_to_tag_index_texts(&Value::Integer(1)).is_none());
         assert!(value_to_tag_index_texts(&Value::Boolean(true)).is_none());
     }
-
     #[test]
     fn repeated_points_reuse_paged_series_tags_until_the_dictionary_changes() {
         let (_d, opts) = temp_opts("point-tags.rdb");
@@ -3141,7 +3033,6 @@ mod hydration_tests {
         assert!(dict.delete(entries[0].id).unwrap());
         assert!(read(&pts[0]).is_empty());
     }
-
     #[test]
     fn live_series_cache_hits_and_auto_invalidates_on_stamp_change() {
         let st = Store::new();
@@ -3158,7 +3049,6 @@ mod hydration_tests {
         assert!(st.timeseries_series_cache.read().is_none());
         assert_eq!(intern(&tb), 0);
     }
-
     #[test]
     fn multi_row_insert_reuses_interleaved_tags_and_distinguishes_metrics_and_types() {
         let rt = Rt::mem();
@@ -3193,7 +3083,6 @@ mod hydration_tests {
             ]
         );
     }
-
     #[test]
     fn insert_batch_rechecks_ids_after_dictionary_rebuild() {
         let st = Store::new();
@@ -3214,7 +3103,6 @@ mod hydration_tests {
         );
         assert_eq!(intern(), 1);
     }
-
     #[test]
     fn invalid_tags_after_batch_hit_leave_no_points() {
         let rt = Rt::mem();
@@ -3225,7 +3113,6 @@ mod hydration_tests {
             .contains("timeseries tags must be valid JSON"));
         assert!(rt.rows("SELECT value FROM latency").is_empty());
     }
-
     #[test]
     fn multi_row_timeseries_insert_batches_wal_and_survives_reopen() {
         let (_d, opts) = temp_opts("ts-batch.rdb");
@@ -3246,14 +3133,12 @@ mod hydration_tests {
             5
         );
     }
-
     #[test]
     fn sealed_hypertable_one_bit_clock_count_parity_rollback_eviction_and_reopen() {
         use crate::storage::memory_pools::MemoryPool;
         use crate::storage::timeseries::chunk::{
             ts_clock_count_override_lock, ScopedTsClockCountOverride,
         };
-
         let _guard = ts_clock_count_override_lock();
         let (_d, opts) = bounded_opts("ts-clock-sql.rdb");
         let opts = opts.with_memory_budget(64 * 1024 * 1024);
@@ -3327,7 +3212,6 @@ mod hydration_tests {
         assert_eq!(win_cnt(&rt, "sensor_clock", lo, hi), exp);
         assert!(clock_stats().resolved_total > before_q2.resolved_total);
     }
-
     #[test]
     fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_survive_reopen() {
         std::thread::Builder::new()
@@ -3338,7 +3222,6 @@ mod hydration_tests {
             .join()
             .unwrap();
     }
-
     fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body() {
         let (_d, opts) = bounded_opts("b51-hypertable.rdb");
         const CHUNKS: u64 = 10;
@@ -3365,7 +3248,6 @@ mod hydration_tests {
         let (s_exp, t_exp) = (cnt_in(s_lo, s_hi), cnt_in(t_lo, t_hi));
         assert_eq!((s_exp, t_exp), (7_000, 4_510));
         let max_ts = TS_BASE + (CHUNKS - 1) * CHUNK + (TICKS - 1) * PERIOD;
-
         let check = |rt: &Rt, zero_scan: bool, exp_s: i64| {
             let (n, m) = capture(|| win_cnt(rt, "bench_ts", s_lo, s_hi));
             assert_eq!(n, exp_s);
@@ -3458,11 +3340,9 @@ mod hydration_tests {
             s_exp + 1
         );
     }
-
     #[test]
     fn saved_window_counts_only_decode_edges_and_recheck_writes() {
         use crate::storage::unified::ts_block_summary::TS_BLOCK_ROWS;
-
         let (_d, opts) = bounded_opts("windows.rdb");
         let opts = opts.with_checkpoint_columnar_emission_budget_chunks(1);
         let open = || {
@@ -3494,7 +3374,6 @@ mod hydration_tests {
         check(&format!("{win} AND meter = 0"), 1149);
         check(&format!("{win} AND ts != {t500}"), 2298);
         check(&format!("ts < {} OR ts >= {}", t(10), t(2490)), 20);
-
         let late = format!("INSERT INTO meters (ts, meter) VALUES ({}, 0)", t(501));
         rt.exec("BEGIN");
         rt.exec(&late);
@@ -3514,7 +3393,6 @@ mod hydration_tests {
             2298
         );
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn first_filtered_window_after_revalidation_skips_old_blocks_without_a_second_scan() {
@@ -3543,7 +3421,6 @@ mod hydration_tests {
         assert!(after.projection_hits > before.projection_hits);
         assert!(after.topk_blocks_skipped > before.topk_blocks_skipped);
     }
-
     #[test]
     fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
         let (_d, opts) = temp_opts("blocks.rdb");
@@ -3565,7 +3442,6 @@ mod hydration_tests {
             assert_eq!(reads() - before, 1);
         }
     }
-
     #[test]
     fn time_blocks_are_complete_with_a_full_buffer_and_a_wrong_counter() {
         let rt = Rt::mem();
@@ -3600,7 +3476,6 @@ mod hydration_tests {
             assert!(exp_reads.contains(&reads));
         }
     }
-
     #[test]
     fn low_memory_reopen_learns_only_time_bounds_without_sealing_unverified_data() {
         let (_d, opts) = bounded_opts("bounded-window.rdb");
@@ -3654,7 +3529,6 @@ mod hydration_tests {
         );
         assert!(Arc::ptr_eq(&fence, &cached_fence(&rt, name, "ts").unwrap()));
     }
-
     #[test]
     fn revalidation_rejects_a_backing_with_an_unreported_tail() {
         let (_d, opts) = bounded_disk_opts("short.rdb", None);
@@ -3719,7 +3593,6 @@ mod hydration_tests {
         assert_eq!(rows.len(), expected.len());
         assert_eq!(rows[0].get("value"), expected.first());
     }
-
     #[test]
     fn rechecking_a_seal_also_learns_the_physical_time_blocks() {
         let (_d, opts) = bounded_disk_opts("cold.rdb", None);
@@ -3743,14 +3616,12 @@ mod hydration_tests {
             (4, 1, 7)
         );
     }
-
     fn overflow_payload() -> String {
         let mut seed = 42_u64;
         (0..32768)
             .map(|_| char::from(b'A' + (lcg(&mut seed) >> 59) as u8))
             .collect()
     }
-
     #[test]
     fn cold_topk_matches_a_full_decode_and_never_caches_a_cancelled_scan() {
         let (_d, opts) = bounded_disk_opts("exact.rdb", None);
@@ -3801,7 +3672,6 @@ mod hydration_tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 1024]);
     }
-
     #[test]
     fn the_first_sum_finds_the_value_types_of_an_older_seal() {
         let (_d, opts) = temp_opts("older.rdb");
@@ -3871,7 +3741,6 @@ mod hydration_tests {
         assert_eq!(boot.projection_rows_checked, 0);
         check(&rt, known);
     }
-
     #[test]
     fn value_types_read_before_a_change_are_not_used_after_it() {
         const TABLE: &str = "CREATE HYPERTABLE m TIME_COLUMN ts CHUNK_INTERVAL '1h'";
@@ -3950,45 +3819,36 @@ mod hydration_tests {
             check(&open_no_cache(&opts));
         }
     }
-
     fn json_scalar(rt: &Rt, sql: &str) -> Jv {
         match rt.rows(sql)[0].get("j").unwrap() {
             Value::Text(s) => crate::serde_json::from_str(s.as_ref()).unwrap(),
             other => panic!("{sql} {other:?}"),
         }
     }
-
     fn served(v: &Jv) -> Option<&str> {
         v["served"].as_str()
     }
-
     fn jstr<'a>(v: &'a Jv, k: &str) -> Option<&'a str> {
         v[k].as_str()
     }
-
     fn ju64(v: &Jv, k: &str) -> u64 {
         v[k].as_u64().unwrap()
     }
-
     fn ar_set(rt: &Rt, k: &str, v: &str) {
         sql!(
             rt,
             "SET CONFIG runtime.timeseries.adaptive_regions.{k} = {v}"
         );
     }
-
     fn ar_win(rt: &Rt, args: &str) -> Jv {
         json_scalar(rt, &format!("SELECT TS_ADAPTIVE_WINDOW({args}) AS j"))
     }
-
     fn ar_win_s(rt: &Rt, tbl: &str, s: i64, lo: u64, hi: u64) -> Jv {
         ar_win(rt, &format!("'{tbl}','ts','series',{s},'val',{lo},{hi}"))
     }
-
     fn ar_stats(rt: &Rt) -> Jv {
         json_scalar(rt, "SELECT TS_ADAPTIVE_STATS() AS j")
     }
-
     #[test]
     fn b78_default_off_reference_mode_has_zero_slots_and_zero_shadow() {
         let rt = mem_no_cache();
@@ -4021,7 +3881,6 @@ mod hydration_tests {
         let cd = qrows!(rt, "SELECT COUNT(DISTINCT user_id) AS d FROM ts_ref WHERE series = 0 AND ts >= {B78_BASE} AND ts < {hi}");
         assert_eq!(cd[0].get("d"), Some(&Value::Integer(30)));
     }
-
     #[test]
     fn b78_admission_3_of_8_recency_2_and_explore_and_pairs_controls() {
         let rt = mem_no_cache();
@@ -4067,7 +3926,6 @@ mod hydration_tests {
         assert_eq!((ju64(&st, "admissions"), ju64(&st, "active_slots")), (2, 2));
         assert!(ju64(&st, "hits") >= 12);
     }
-
     #[test]
     fn b78_steady_late_arrivals_and_mutable_corrections_exact_parity_all_three_sources() {
         const WIN: u64 = 5 * B78_MIN;
@@ -4158,7 +4016,6 @@ mod hydration_tests {
             assert_eq!(opt_in.get(c), raw.get(c));
         }
     }
-
     #[test]
     fn b78_strict_fallback_controls_ttl_active_txn_non_integer_and_budget_eviction() {
         let rt = mem_no_cache();
@@ -4229,12 +4086,10 @@ mod hydration_tests {
         let _ = ar_win_s(&rt, "ts_tx", 0, B78_BASE, B78_BASE + 3 * B78_MIN);
         assert!(ju64(&ar_stats(&rt), "active_slots") <= 1);
     }
-
     #[test]
     fn b78_opt_in_dense_hll_threshold_sparse_control_and_sql_merge_eval() {
         use crate::storage::primitives::HyperLogLog;
         use crate::storage::timeseries::adaptive_regions::encode_hex_lower;
-
         let rt = mem_no_cache();
         for p in 4u8..=18u8 {
             let o = json_scalar(
@@ -4300,7 +4155,6 @@ mod hydration_tests {
         ar_set(&rt, "mode", "'off'");
         assert_eq!(cand["value"], hll(clo, clo + 2 * B78_MIN)["value"]);
     }
-
     #[test]
     fn b79b_hypertable_filtered_top10_matches_oracle_chronological_late_shuffle_ties_overlay_and_reopen(
     ) {
@@ -4403,7 +4257,6 @@ mod hydration_tests {
         assert_eq!(top10(&rt, "ht_chrono", 7), oracle(&chrono, 7, 10));
         assert!(col(&rt, "ht_chrono").backing_is_free());
     }
-
     #[test]
     fn b79b_two_device_same_ts_sealed_count_negative_control() {
         let (_d, opts) = bounded_disk_opts("b79b_sealed_neg.rdb", Some(64 * 1024 * 1024));
@@ -4427,7 +4280,6 @@ mod hydration_tests {
             20
         );
     }
-
     #[test]
     fn b79b_hypertable_windowed_group_by_exact_sql_parity_and_selectivity_gate() {
         let (_d, opts) = bounded_disk_opts("b79b_agg.rdb", Some(64 * 1024 * 1024));
@@ -4495,7 +4347,6 @@ mod hydration_tests {
             create_ht(&rt, "ht_mixed", "10s");
             sql!(rt, "INSERT INTO ht_mixed (ts,device_id,metric_val) VALUES ({t_lo},1,10),('not-an-int',1,20)");
             rt.checkpoint().unwrap();
-
             let (en, ew) = (oracle(&rows, t_lo, t_hi), oracle(&rows, wlo, whi));
             let t0 = snap();
             assert_eq!(groups(&rt, &narrow), en);
@@ -4527,11 +4378,9 @@ mod hydration_tests {
         assert_eq!(groups(&rt, &narrow), exp);
         assert!(col(&rt, "ht_agg").backing_is_free());
     }
-
     #[test]
     fn b113_prometheus_metrics_exposes_hypertable_zone_blocks_and_projection_cache() {
         use crate::server::RedDBServer;
-
         let (_d, opts) = bounded_disk_opts("b113_ht_metrics.rdb", Some(64 * 1024 * 1024));
         let rt = open_no_cache(&opts);
         let s = |k: &str| -> u64 {
@@ -4558,7 +4407,6 @@ mod hydration_tests {
             format!("({ts},{d},{v})")
         });
         rt.checkpoint().unwrap();
-
         let (lo, hi) = (base + 1_024 * step, base + 1_150 * step);
         let q = format!("SELECT COUNT(*) AS n, SUM(metric_val) AS s FROM b113_ht WHERE ts >= {lo} AND ts <= {hi}");
         let (b_reb, b_hits) = (s("projection_rebuilds"), s("projection_hits"));

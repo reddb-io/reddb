@@ -206,7 +206,6 @@ impl ScratchDir {
         SCRATCH_LIMIT.store(max_bytes.unwrap_or(0), Ordering::Relaxed);
         Ok(Self { path, _lock: lock })
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -266,7 +265,6 @@ fn set_private(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     static CLAIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir)
             .expect("")
@@ -275,7 +273,6 @@ mod tests {
         names.sort();
         names
     }
-
     #[test]
     fn claim_removes_only_engine_leftovers_and_excludes_a_second_owner() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,7 +285,6 @@ mod tests {
         fs::write(dir.join("reddb-agg-crashed").join("spill_0.bin"), b"x").expect("");
         fs::write(dir.join("reddb-json-object-1-2-3.json"), b"{}").expect("");
         fs::write(dir.join("operator-notes.txt"), b"keep").expect("");
-
         let claimed = ScratchDir::claim(&dir, &data, None).expect("");
         assert_eq!(names(&dir), [SCRATCH_MARKER_NAME, "operator-notes.txt"]);
         assert_eq!(scratch_dir(), dir);
@@ -298,14 +294,11 @@ mod tests {
             let mode = fs::metadata(&dir).expect("").permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
-
         let err = ScratchDir::claim(&dir, &data, None).expect_err("second owner");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-
         drop(claimed);
         assert_ne!(scratch_dir(), dir);
     }
-
     #[test]
     fn claim_refuses_the_database_directory_and_its_ancestors() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,7 +320,6 @@ mod tests {
         }
         assert_eq!(fs::read(&data).expect(""), b"database");
     }
-
     #[test]
     fn claim_refuses_a_shared_directory_with_foreign_files() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,7 +332,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(names(&shared), ["reddb-other-tool.sock"]);
     }
-
     #[cfg(unix)]
     #[test]
     fn claim_refuses_a_symlinked_directory() {
@@ -357,14 +348,12 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(target.join("reddb-agg-x").exists());
     }
-
     #[test]
     fn a_directory_owned_by_another_user_is_refused() {
         assert_eq!(owner_mismatch(1000, 1000), None);
         let reason = owner_mismatch(0, 1000).expect("");
         assert!(reason.contains("uid 0"));
     }
-
     #[test]
     fn env_root_gets_a_per_database_subdirectory() {
         let root = Path::new("/scratch");
@@ -377,7 +366,6 @@ mod tests {
             assert!(name.starts_with(SCRATCH_ENTRY_PREFIX));
         }
     }
-
     #[test]
     fn reservations_fail_past_the_cap_and_release_on_drop() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());

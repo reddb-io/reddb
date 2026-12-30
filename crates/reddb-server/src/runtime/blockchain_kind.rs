@@ -30,7 +30,6 @@ impl ChainTip {
             hash: GENESIS_PREV_HASH,
         }
     }
-
     pub fn next(&self) -> ([u8; 32], u64) {
         let next_height = self.height.map(|h| h + 1).unwrap_or(0);
         (self.hash, next_height)
@@ -407,7 +406,6 @@ pub fn genesis_fields(timestamp_ms: u64) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn reserved_columns_complete() {
         assert_eq!(RESERVED_COLUMNS.len(), 4);
@@ -416,7 +414,6 @@ mod tests {
         assert!(RESERVED_COLUMNS.contains(&COL_TIMESTAMP));
         assert!(RESERVED_COLUMNS.contains(&COL_HASH));
     }
-
     #[test]
     fn empty_tip_advances_to_genesis_height() {
         let tip = ChainTip::empty();
@@ -424,7 +421,6 @@ mod tests {
         assert_eq!(prev, GENESIS_PREV_HASH);
         assert_eq!(height, 0);
     }
-
     #[test]
     fn tip_with_height_advances_by_one() {
         let tip = ChainTip {
@@ -435,7 +431,6 @@ mod tests {
         assert_eq!(prev, [0xAB; 32]);
         assert_eq!(height, 8);
     }
-
     #[test]
     fn genesis_fields_carry_zero_prev_hash() {
         let fields = genesis_fields(1_700_000_000_000);
@@ -447,7 +442,6 @@ mod tests {
         let height = fields.iter().find(|(k, _)| k == COL_BLOCK_HEIGHT).unwrap();
         assert_eq!(height.1, Value::UnsignedInteger(0));
     }
-
     #[test]
     fn canonical_payload_is_order_independent() {
         let a = vec![
@@ -460,7 +454,6 @@ mod tests {
         ];
         assert_eq!(canonical_payload(&a), canonical_payload(&b));
     }
-
     #[test]
     fn canonical_payload_skips_reserved_columns() {
         let fields = vec![
@@ -472,7 +465,6 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert_eq!(s, "user=alice;");
     }
-
     #[test]
     fn block_hash_matches_recompute() {
         let (fields, hash) =

@@ -16,7 +16,6 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -27,7 +26,6 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
         let root = temp_root(point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         let backup = backup_plan();
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("primary_replica_basebackup_crash_child")
@@ -38,7 +36,6 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         assert!(!plan.basebackup_path(&backup).exists());
         if point != "basebackup_after_parts_dir_rename" {
             assert!(!plan.basebackup_parts_dir(&backup).exists());
@@ -51,7 +48,6 @@ fn basebackup_retry_crash_preserves_existing_parts() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     let root = temp_root("retry");
     let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
     let backup = backup_plan();
@@ -61,19 +57,16 @@ fn basebackup_retry_crash_preserves_existing_parts() {
     manifest
         .write_to_path(plan.basebackup_path(&backup))
         .expect("");
-
     let retried = plan
         .write_basebackup_snapshot_parts(backup, b"original-snapshot", 8)
         .expect("");
     assert_eq!(retried, manifest);
-
     let mismatch = plan
         .write_basebackup_snapshot_parts(backup, b"replacement-snapshot", 8)
         .expect_err("retry with mismatched snapshot must not replace published parts");
     assert!(
         mismatch.to_string().contains("checksum") || mismatch.to_string().contains("base backup")
     );
-
     let restored = manifest
         .read_snapshot_parts(plan.basebackup_dir())
         .expect("");
@@ -85,7 +78,6 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -98,7 +90,6 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
         let manifest = plan
             .write_basebackup_snapshot_parts(backup.clone(), b"manifest-snapshot", 8)
             .expect("");
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("primary_replica_basebackup_crash_child")
@@ -110,7 +101,6 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         if plan.basebackup_path(&backup).exists() {
             let published =
                 PrimaryReplicaBaseBackupManifest::read_from_path(plan.basebackup_path(&backup))

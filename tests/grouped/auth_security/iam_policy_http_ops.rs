@@ -39,7 +39,6 @@ fn spawn(tag: &str) -> Harness {
     }));
     store.create_user("alice", "p", Role::Admin).unwrap();
     let key = store.create_api_key("alice", "ci", Role::Admin).unwrap();
-
     let server = RedDBServer::new(rt).with_auth(store.clone());
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
@@ -146,7 +145,6 @@ fn allow_policy_grants_admin_status() {
         &["ops:read:cluster"],
         "admin-status",
     );
-
     let (status, body) = http(&h.addr, "GET", "/admin/status", Some(&h.token), None);
     assert_eq!(status, 200);
 }
@@ -167,7 +165,6 @@ fn allow_policy_grants_cluster_status_and_replication() {
             "p_cluster_wildcard",
         )
         .expect("");
-
     for path in [
         "/cluster/status",
         "/replication/status",
@@ -190,7 +187,6 @@ fn explicit_deny_blocks_admin_status_with_structured_body() {
         &["ops:read:cluster"],
         "admin-status",
     );
-
     let (status, body) = http(&h.addr, "GET", "/admin/status", Some(&h.token), None);
     assert_eq!(status, 403);
     assert!(body.contains("\"action\":\"ops:read:cluster\""));
@@ -212,7 +208,6 @@ fn explicit_deny_blocks_metrics_with_structured_body() {
         &["ops:read:cluster"],
         "metrics",
     );
-
     let (status, body) = http(&h.addr, "GET", "/metrics", Some(&h.token), None);
     assert_eq!(status, 403);
     assert!(body.contains("\"action\":\"ops:read:cluster\""));
@@ -229,7 +224,6 @@ fn admin_audit_denied_under_ops_read_cluster_only() {
         &["ops:read:cluster"],
         "*",
     );
-
     let (status, body) = http(&h.addr, "GET", "/admin/audit", Some(&h.token), None);
     if status == 403 {
         assert!(body.contains("\"action\":\"ops:admin\""));
@@ -243,7 +237,6 @@ fn admin_audit_denied_under_ops_read_cluster_only() {
 fn admin_audit_allowed_with_ops_admin_grant() {
     let h = spawn("allow_audit");
     install_ops_policy(&h.store, "p_ops_admin", "allow", &["ops:admin"], "audit");
-
     let (status, body) = http(&h.addr, "GET", "/admin/audit", Some(&h.token), None);
     assert_eq!(status, 200);
 }
@@ -258,7 +251,6 @@ fn unknown_token_returns_401_when_iam_active_on_ops_surface() {
         &["ops:read:cluster"],
         "admin-status",
     );
-
     let (status, _) = http(
         &h.addr,
         "GET",

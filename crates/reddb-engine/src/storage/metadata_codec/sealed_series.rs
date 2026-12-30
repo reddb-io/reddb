@@ -420,14 +420,12 @@ pub fn pack_checkpoint_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn checkpoint_packs_literal_and_interned_table_names_without_losing_fields() {
         use crate::storage::entity::{EntityId, RowData};
         use crate::storage::metadata_codec::{
             deserialize_entity_record, serialize_entity_record, serialize_paged_entity_record,
         };
-
         let policy = AppendOnlyBlockPolicy {
             tenant_column: Some("customer".into()),
             time_partition: Some(("ts".into(), NonZeroU64::new(100).unwrap())),
@@ -470,11 +468,9 @@ mod tests {
             assert_eq!(row.get_field("payload"), Some(&text));
         }
     }
-
     #[test]
     fn scrape_group_respects_source_and_day_boundaries() {
         use crate::storage::entity::{EntityId, EntityKind, TimeSeriesData, TimeSeriesPointKind};
-
         let mut point = TimeSeriesData {
             metric: "requests_total".into(),
             series_id: None,
@@ -512,7 +508,6 @@ mod tests {
         point.series_id = Some(1);
         assert!(matches!(group(&point), BlockGroup::Series(_)));
     }
-
     #[test]
     fn scan_cache_charges_hits_and_replaces_the_previous_stream() {
         let compress = |byte| {

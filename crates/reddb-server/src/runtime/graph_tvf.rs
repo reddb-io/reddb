@@ -25,7 +25,6 @@ fn analytics_view_algorithm(
     view: &AnalyticsViewDescriptor,
 ) -> RedDBResult<(String, Vec<(String, f64)>)> {
     use crate::catalog::AnalyticsOutput;
-
     let mut named_args: Vec<(String, f64)> = Vec::new();
     let algorithm = match view.output {
         AnalyticsOutput::Communities => {
@@ -226,21 +225,16 @@ impl RedDBRuntime {
             Query,
             "unknown table function: {name}"
         );
-
         let node_result = self.execute_query_expr(nodes_query.clone())?.result;
         let nodes = inline_node_ids(name, &node_result)?;
-
         let edge_result = self.execute_query_expr(edges_query.clone())?.result;
         let edges = inline_edges(name, &edge_result)?;
-
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
-
     pub(crate) fn materialize_whole_graph_abstract(
         &self,
     ) -> RedDBResult<(Vec<String>, Vec<(String, String, Weight)>)> {
         use crate::storage::engine::graph_algorithms;
-
         let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
@@ -250,7 +244,6 @@ impl RedDBRuntime {
             .collect();
         Ok((nodes, edges))
     }
-
     pub(crate) fn try_resolve_analytics_view(
         &self,
         table: &TableQuery,
@@ -275,7 +268,6 @@ impl RedDBRuntime {
         let Some(output) = crate::catalog::AnalyticsOutput::from_str(output_name) else {
             return Ok(None);
         };
-
         let contracts = self.inner.db.snapshot().collection_contracts();
         let Some(contract) = contracts.iter().find(|c| c.name == graph_name) else {
             return Ok(None);
@@ -294,13 +286,11 @@ impl RedDBRuntime {
         crate::bail_if!(self
             .authorize_relational_table_select(parent_query, frame)?
             .is_none(), Query, "permission denied: policy on graph '{graph_name}' denies analytics view '{output_name}'");
-
         let (algorithm, named_args) = analytics_view_algorithm(graph_name, view)?;
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
         let result = self.dispatch_graph_algorithm(&algorithm, nodes, edges, &named_args)?;
         Ok(Some(result))
     }
-
     pub(crate) fn dispatch_graph_algorithm(
         &self,
         name: &str,
@@ -311,7 +301,6 @@ impl RedDBRuntime {
         use crate::storage::engine::graph_algorithms;
         use crate::storage::query::unified::UnifiedResult;
         use reddb_types::Value;
-
         if name.eq_ignore_ascii_case("components") {
             reject_named_args(name, named_args)?;
             let assignment = graph_algorithms::connected_components(&nodes, &edges);
@@ -325,7 +314,6 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-
         if name.eq_ignore_ascii_case("louvain") {
             let resolution = louvain_resolution(named_args)?;
             let assignment = graph_algorithms::louvain(&nodes, &edges, resolution);
@@ -339,7 +327,6 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-
         if name.eq_ignore_ascii_case("degree_centrality") {
             reject_named_args(name, named_args)?;
             let assignment = abstract_degree_centrality(&nodes, &edges);
@@ -352,7 +339,6 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-
         if name.eq_ignore_ascii_case("shortest_path") {
             let mut src: Option<String> = None;
             let mut dst: Option<String> = None;
@@ -453,7 +439,6 @@ impl RedDBRuntime {
         }
         Err(crate::err!(Query, "unknown table function: {name}"))
     }
-
     fn centrality_result(
         rows: Vec<(String, f64)>,
     ) -> crate::storage::query::unified::UnifiedResult {
@@ -468,7 +453,6 @@ impl RedDBRuntime {
         }
         result
     }
-
     pub(crate) fn materialize_graph_with_rls(
         &self,
     ) -> RedDBResult<(
@@ -478,7 +462,6 @@ impl RedDBRuntime {
     )> {
         self.materialize_graph_filtered(None, true)
     }
-
     pub(super) fn materialize_graph_filtered(
         &self,
         projection: Option<&RuntimeGraphProjection>,
@@ -492,11 +475,9 @@ impl RedDBRuntime {
         use crate::storage::unified::entity::{EntityData, EntityKind};
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
         use std::collections::{HashMap, HashSet};
-
         let store = self.inner.db.snapshot().store();
         let snap_ctx = capture_current_snapshot();
         let role = current_auth_identity().map(|(_, r)| r.as_str().to_string());
-
         let graph = GraphStore::new();
         let mut node_properties: HashMap<String, HashMap<String, reddb_types::Value>> =
             HashMap::new();
@@ -505,11 +486,9 @@ impl RedDBRuntime {
         let mut endpoint_aliases: HashMap<String, Option<String>> = HashMap::new();
         let mut node_rls: HashMap<String, Option<Filter>> = HashMap::new();
         let mut edge_rls: HashMap<String, Option<Filter>> = HashMap::new();
-
         let mut collections = store.list_collections();
         self.retain_graph_readable(&mut collections);
         let _row_policies = self.prepare_read_policies(None)?;
-
         let node_labels =
             projection.and_then(|p| normalize_token_filter_list(p.node_labels.clone()));
         let node_types = projection.and_then(|p| normalize_token_filter_list(p.node_types.clone()));
@@ -661,7 +640,6 @@ impl RedDBRuntime {
             )?;
         }
         let _ = (PolicyAction::Select, PolicyTargetKind::Nodes);
-
         Ok((graph, node_properties, edge_properties))
     }
 }
@@ -758,7 +736,6 @@ fn visit_resident_graph_materialization_entities(
 mod pruning_tests {
     use super::*;
     use crate::storage::{EntityId, SegmentManager, UnifiedEntity};
-
     #[test]
     fn materialized_graph_reads_nodes_from_the_paged_checkpoint() {
         let directory = tempfile::tempdir().expect("");
@@ -819,7 +796,6 @@ mod pruning_tests {
         read(&reopened);
         check_join(&reopened);
     }
-
     #[test]
     fn graph_materialization_bounds_temporary_payloads_and_propagates_callback_errors() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -860,7 +836,6 @@ mod pruning_tests {
             "graph materialization temporary peak: {} -> {} bytes",
             baseline.peak_live_bytes, allocations.peak_live_bytes
         );
-
         let mut count = 0;
         let error = visit_resident_graph_materialization_entities(
             &manager,
@@ -877,7 +852,6 @@ mod pruning_tests {
             .to_string()
             .contains("injected materialization failure"));
     }
-
     #[test]
     fn historical_endpoint_probes_consume_call_work() {
         let runtime = RedDBRuntime::mem();
@@ -936,7 +910,6 @@ mod pruning_tests {
             );
         }
     }
-
     #[test]
     fn skipped_graph_segments_still_consume_call_work() {
         let manager = SegmentManager::new("vectors");

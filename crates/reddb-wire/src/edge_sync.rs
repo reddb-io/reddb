@@ -241,7 +241,6 @@ impl StreamIdentity {
         identity.validate()?;
         Ok(identity)
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_identifier("tenant", &self.tenant)?;
         validate_identifier("device", &self.device)?;
@@ -253,7 +252,6 @@ impl StreamIdentity {
         }
         Ok(())
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -266,7 +264,6 @@ impl StreamIdentity {
         );
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "stream identity must be a JSON object",
@@ -294,7 +291,6 @@ impl SampleIdentity {
         identity.validate()?;
         Ok(identity)
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         self.stream.validate()?;
         if self.sequence == 0 {
@@ -339,7 +335,6 @@ impl SampleRecord {
         );
         Ok(record)
     }
-
     pub fn verify_payload_hash(&self) -> Result<(), EdgeSyncError> {
         let actual = *blake3::hash(&self.payload).as_bytes();
         if actual != self.payload_blake3 {
@@ -349,7 +344,6 @@ impl SampleRecord {
         }
         Ok(())
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         if self.sequence == 0 {
             return Err(EdgeSyncError::InvalidSequence {
@@ -364,7 +358,6 @@ impl SampleRecord {
         }
         self.verify_payload_hash()
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -383,7 +376,6 @@ impl SampleRecord {
         );
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "sample record must be a JSON object",
@@ -436,7 +428,6 @@ impl SyncBatch {
         batch.validate()?;
         Ok(batch)
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_protocol_version(self.protocol_version)?;
         self.stream.validate()?;
@@ -462,7 +453,6 @@ impl SyncBatch {
         }
         Ok(())
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -478,7 +468,6 @@ impl SyncBatch {
         obj.insert("records".to_string(), Value::Array(records));
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "sync batch must be a JSON object",
@@ -532,7 +521,6 @@ impl GapRange {
         range.validate()?;
         Ok(range)
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         if self.start_seq == 0 || self.start_seq > self.end_seq_inclusive {
             return Err(EdgeSyncError::InvalidGapRange {
@@ -542,7 +530,6 @@ impl GapRange {
         }
         Ok(())
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -556,7 +543,6 @@ impl GapRange {
         );
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "gap range must be a JSON object",
@@ -581,21 +567,18 @@ impl CustodyTier {
             Self::RedundantGateway => allow_gateway_custody,
         }
     }
-
     pub fn min_durable_replica_count(&self) -> u16 {
         match self {
             Self::Cloud => 1,
             Self::RedundantGateway => 2,
         }
     }
-
     pub fn as_wire_str(&self) -> &'static str {
         match self {
             Self::Cloud => "cloud",
             Self::RedundantGateway => "redundant_gateway",
         }
     }
-
     pub fn from_wire_str(value: &str) -> Result<Self, EdgeSyncError> {
         match value {
             "cloud" => Ok(Self::Cloud),
@@ -605,14 +588,12 @@ impl CustodyTier {
             }),
         }
     }
-
     fn to_wire_byte(self) -> u8 {
         match self {
             Self::Cloud => CUSTODY_TIER_CLOUD_BYTE,
             Self::RedundantGateway => CUSTODY_TIER_REDUNDANT_GATEWAY_BYTE,
         }
     }
-
     fn from_wire_byte(byte: u8) -> Result<Self, EdgeSyncError> {
         match byte {
             CUSTODY_TIER_CLOUD_BYTE => Ok(Self::Cloud),
@@ -652,7 +633,6 @@ impl CustodyReceiptPayload {
         }
         Ok(())
     }
-
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, EdgeSyncError> {
         self.validate()?;
         let mut out = Vec::with_capacity(
@@ -678,7 +658,6 @@ impl CustodyReceiptPayload {
         write_receipt_payload_fields(&mut out, self)?;
         Ok(out)
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -710,7 +689,6 @@ impl CustodyReceiptPayload {
         );
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "custody receipt payload must be a JSON object",
@@ -754,7 +732,6 @@ impl CustodyReceipt {
         receipt.validate()?;
         Ok(receipt)
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         self.payload.validate()?;
         if self.signature.is_empty() || self.signature.len() > EDGE_SIGNATURE_BYTES_MAX {
@@ -765,13 +742,11 @@ impl CustodyReceipt {
         }
         Ok(())
     }
-
     pub fn authorizes_eviction(&self, allow_gateway_custody: bool) -> bool {
         self.payload
             .custody_tier
             .authorizes_eviction(allow_gateway_custody)
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -782,7 +757,6 @@ impl CustodyReceipt {
         );
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "custody receipt must be a JSON object",
@@ -813,13 +787,11 @@ impl RelayStatus {
     pub const fn authorizes_eviction(&self) -> bool {
         false
     }
-
     pub const fn as_wire_str(&self) -> &'static str {
         match self {
             Self::ForwardedOnly => "forwarded_only",
         }
     }
-
     pub fn from_wire_str(value: &str) -> Result<Self, EdgeSyncError> {
         match value {
             "forwarded_only" => Ok(Self::ForwardedOnly),
@@ -853,16 +825,13 @@ impl RelayEnvelope {
         envelope.validate()?;
         Ok(envelope)
     }
-
     pub const fn authorizes_eviction(&self) -> bool {
         self.status.authorizes_eviction()
     }
-
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_identifier("relay_peer_id", &self.relay_peer_id)?;
         self.batch.validate()
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -881,7 +850,6 @@ impl RelayEnvelope {
         );
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "relay envelope must be a JSON object",
@@ -927,7 +895,6 @@ impl StreamStatus {
         }
         Ok(())
     }
-
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -948,7 +915,6 @@ impl StreamStatus {
         obj.insert("read_only".to_string(), Value::Bool(self.read_only));
         Ok(Value::Object(obj))
     }
-
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "stream status must be a JSON object",
@@ -1231,11 +1197,9 @@ impl<'a> WireCursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
-
     fn remaining(&self) -> usize {
         self.bytes.len() - self.offset
     }
-
     fn expect_eof(&self) -> Result<(), EdgeSyncError> {
         let remaining_bytes = self.remaining();
         if remaining_bytes != 0 {
@@ -1243,7 +1207,6 @@ impl<'a> WireCursor<'a> {
         }
         Ok(())
     }
-
     fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], EdgeSyncError> {
         if self.remaining() < N {
             return Err(EdgeSyncError::TruncatedWireInput);
@@ -1254,7 +1217,6 @@ impl<'a> WireCursor<'a> {
             .try_into()
             .expect("invariant: checked remaining >= N before slicing"))
     }
-
     fn expect_magic(&mut self, expected: [u8; 4]) -> Result<(), EdgeSyncError> {
         let actual = self.read_exact::<4>()?;
         if actual != expected {
@@ -1262,32 +1224,25 @@ impl<'a> WireCursor<'a> {
         }
         Ok(())
     }
-
     fn read_u8(&mut self) -> Result<u8, EdgeSyncError> {
         Ok(self.read_exact::<1>()?[0])
     }
-
     fn read_u16(&mut self) -> Result<u16, EdgeSyncError> {
         Ok(u16::from_le_bytes(self.read_exact::<2>()?))
     }
-
     fn read_u32(&mut self) -> Result<u32, EdgeSyncError> {
         Ok(u32::from_le_bytes(self.read_exact::<4>()?))
     }
-
     fn read_u64(&mut self) -> Result<u64, EdgeSyncError> {
         Ok(u64::from_le_bytes(self.read_exact::<8>()?))
     }
-
     fn read_i64(&mut self) -> Result<i64, EdgeSyncError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>()?))
     }
-
     fn read_len_usize(&mut self, field: &'static str) -> Result<usize, EdgeSyncError> {
         let len_u32 = self.read_u32()?;
         usize::try_from(len_u32).map_err(|_| EdgeSyncError::IntegerOverflow { field })
     }
-
     fn read_identifier(&mut self, field: &'static str) -> Result<String, EdgeSyncError> {
         let len = self.read_len_usize(field)?;
         if len == 0 {
@@ -1311,7 +1266,6 @@ impl<'a> WireCursor<'a> {
         validate_identifier(field, text)?;
         Ok(text.to_string())
     }
-
     fn read_stream_identity(&mut self) -> Result<StreamIdentity, EdgeSyncError> {
         let tenant = self.read_identifier("tenant")?;
         let device = self.read_identifier("device")?;
@@ -1319,7 +1273,6 @@ impl<'a> WireCursor<'a> {
         let generation = self.read_u64()?;
         StreamIdentity::new(tenant, device, stream, generation)
     }
-
     fn read_payload_bytes(&mut self) -> Result<Vec<u8>, EdgeSyncError> {
         let len = self.read_len_usize("payload")?;
         if len > EDGE_SAMPLE_PAYLOAD_BYTES_MAX {
@@ -1335,7 +1288,6 @@ impl<'a> WireCursor<'a> {
         self.offset += len;
         Ok(slice.to_vec())
     }
-
     fn read_signature_bytes(&mut self) -> Result<Vec<u8>, EdgeSyncError> {
         let len = self.read_len_usize("signature")?;
         if len == 0 || len > EDGE_SIGNATURE_BYTES_MAX {

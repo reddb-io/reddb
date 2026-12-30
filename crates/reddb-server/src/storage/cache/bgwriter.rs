@@ -33,7 +33,6 @@ impl BgWriterStats {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-
     pub fn snapshot(&self) -> BgWriterStatsSnapshot {
         BgWriterStatsSnapshot {
             rounds: self.rounds.load(Ordering::Relaxed),
@@ -75,7 +74,6 @@ impl DirtyPageFlusher for PagerDirtyFlusher {
             None => 0.0,
         }
     }
-
     fn flush_some(&self, max: usize) -> usize {
         let Some(p) = self.pager.upgrade() else {
             return 0;
@@ -112,7 +110,6 @@ pub fn spawn(flusher: Arc<dyn DirtyPageFlusher>, config: BgWriterConfig) -> BgWr
     let stats = BgWriterStats::new();
     let stop_clone = Arc::clone(&stop);
     let stats_clone = Arc::clone(&stats);
-
     std::thread::spawn(move || loop {
         if stop_clone.load(Ordering::Acquire) {
             break;
@@ -121,14 +118,12 @@ pub fn spawn(flusher: Arc<dyn DirtyPageFlusher>, config: BgWriterConfig) -> BgWr
         stats_clone
             .last_dirty_fraction_milli
             .store((dirty * 1000.0) as u64, Ordering::Relaxed);
-
         let target_pages = if dirty > config.max_dirty_fraction {
             config.max_pages_per_round
         } else {
             ((config.max_pages_per_round as f64 / 4.0) * config.lru_multiplier) as usize
         };
         let target_pages = target_pages.min(config.max_pages_per_round);
-
         let flushed = flusher.flush_some(target_pages);
         stats_clone
             .pages_flushed
@@ -137,9 +132,7 @@ pub fn spawn(flusher: Arc<dyn DirtyPageFlusher>, config: BgWriterConfig) -> BgWr
         if flushed >= config.max_pages_per_round {
             stats_clone.max_round_hit.fetch_add(1, Ordering::Relaxed);
         }
-
         std::thread::sleep(config.delay);
     });
-
     BgWriterHandle { stop, stats }
 }

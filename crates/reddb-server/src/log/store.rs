@@ -69,7 +69,6 @@ impl LogCollection {
                 id_gen.restore(max_id);
             }
         }
-
         Self {
             config,
             id_gen,
@@ -77,7 +76,6 @@ impl LogCollection {
             write_buffer: std::sync::Mutex::new(Vec::new()),
         }
     }
-
     pub fn append(&self, fields: HashMap<String, Value>) -> LogId {
         let (id, entity) = self.make_entry(fields);
         let batch_size = self.config.batch_size;
@@ -86,14 +84,11 @@ impl LogCollection {
             buf.push(entity);
             buf.len() >= batch_size
         };
-
         if should_flush {
             self.flush_buffer();
         }
-
         id
     }
-
     pub(crate) fn append_checked(
         &self,
         fields: HashMap<String, Value>,
@@ -102,16 +97,13 @@ impl LogCollection {
         self.store.insert_auto(&self.config.name, entity)?;
         Ok(id)
     }
-
     fn make_entry(&self, fields: HashMap<String, Value>) -> (LogId, UnifiedEntity) {
         let id = self.id_gen.next();
-
         let mut named = HashMap::with_capacity(fields.len() + 1);
         named.insert("id".to_string(), Value::UnsignedInteger(id.raw()));
         for (k, v) in fields {
             named.insert(k, v);
         }
-
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -123,10 +115,8 @@ impl LogCollection {
                 ..Default::default()
             }),
         );
-
         (id, entity)
     }
-
     pub fn append_fields(&self, fields: Vec<(&str, Value)>) -> LogId {
         let map: HashMap<String, Value> = fields
             .into_iter()
@@ -134,43 +124,35 @@ impl LogCollection {
             .collect();
         self.append(map)
     }
-
     pub fn flush_buffer(&self) {
         let entities = {
             let mut buf = self.write_buffer.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *buf)
         };
-
         if entities.is_empty() {
             return;
         }
-
         for entity in entities {
             let _ = self.store.insert_auto(&self.config.name, entity);
         }
     }
-
     pub fn recent(&self, limit: usize) -> Vec<LogEntry> {
         self.or_empty(self.try_recent(limit))
     }
-
     pub fn range(&self, from_id: LogId, to_id: LogId, limit: usize) -> Vec<LogEntry> {
         self.or_empty(self.try_range(from_id, to_id, limit))
     }
-
     fn or_empty(&self, entries: Result<Vec<LogEntry>, StoreError>) -> Vec<LogEntry> {
         entries.unwrap_or_else(|error| {
             tracing::error!(%error, collection = self.config.name, "log query failed");
             Vec::new()
         })
     }
-
     pub(crate) fn try_recent(&self, limit: usize) -> Result<Vec<LogEntry>, StoreError> {
         let mut entries = self.select(0..=u64::MAX, limit, true)?;
         entries.reverse();
         Ok(entries)
     }
-
     pub(crate) fn try_range(
         &self,
         from_id: LogId,
@@ -179,7 +161,6 @@ impl LogCollection {
     ) -> Result<Vec<LogEntry>, StoreError> {
         self.select(from_id.raw()..=to_id.raw(), limit, false)
     }
-
     fn select(
         &self,
         range: RangeInclusive<u64>,
@@ -231,7 +212,6 @@ impl LogCollection {
         })?;
         Ok(kept.into_values().collect())
     }
-
     pub fn apply_retention(&self) -> u64 {
         match &self.config.retention {
             LogRetention::Forever => 0,
@@ -248,7 +228,6 @@ impl LogCollection {
                 let Some(manager) = self.store.get_collection(&self.config.name) else {
                     return 0;
                 };
-
                 let mut ids: Vec<(u64, EntityId)> = Vec::new();
                 manager.for_each_entity(|entity| {
                     if let Some(row) = entity.data.as_row() {
@@ -258,11 +237,9 @@ impl LogCollection {
                     }
                     true
                 });
-
                 if ids.len() as u64 <= *max {
                     return 0;
                 }
-
                 ids.sort_by_key(|(log_id, _)| *log_id);
                 let to_delete = ids.len() as u64 - max;
                 let mut deleted = 0u64;
@@ -299,9 +276,7 @@ impl LogCollection {
                     }
                     true
                 });
-
                 entries.sort_by_key(|(log_id, _, _)| *log_id);
-
                 let total_size: u64 = entries.iter().map(|(_, _, s)| s).sum();
                 if total_size <= *max_bytes {
                     return 0;
@@ -325,12 +300,10 @@ impl LogCollection {
             }
         }
     }
-
     fn delete_before(&self, cutoff: LogId) -> u64 {
         let Some(manager) = self.store.get_collection(&self.config.name) else {
             return 0;
         };
-
         let mut to_delete = Vec::new();
         manager.for_each_entity(|entity| {
             if let Some(row) = entity.data.as_row() {
@@ -342,7 +315,6 @@ impl LogCollection {
             }
             true
         });
-
         let mut deleted = 0u64;
         for entity_id in to_delete {
             if self
@@ -355,7 +327,6 @@ impl LogCollection {
         }
         deleted
     }
-
     pub fn len(&self) -> usize {
         self.flush_buffer();
         self.store
@@ -363,7 +334,6 @@ impl LogCollection {
             .map(|m| m.stats().total_entities)
             .unwrap_or(0)
     }
-
     pub fn config(&self) -> &LogCollectionConfig {
         &self.config
     }
@@ -391,16 +361,13 @@ impl Drop for LogCollection {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn test_store() -> Arc<UnifiedStore> {
         Arc::new(UnifiedStore::new())
     }
-
     #[test]
     fn test_append_and_query() {
         let store = test_store();
         let log = LogCollection::new(store, LogCollectionConfig::new("test_log"));
-
         let id1 = log.append_fields(vec![
             ("level", Value::text("info")),
             ("message", Value::text("hello")),
@@ -409,60 +376,48 @@ mod tests {
             ("level", Value::text("error")),
             ("message", Value::text("oops")),
         ]);
-
         assert!(id2.raw() > id1.raw());
-
         let recent = log.recent(10);
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].id, id2);
         assert_eq!(recent[1].id, id1);
     }
-
     #[test]
     fn test_retention_max_entries() {
         let store = test_store();
         let mut config = LogCollectionConfig::new("retention_test");
         config.retention = LogRetention::MaxEntries(3);
         config.batch_size = 1;
-
         let log = LogCollection::new(store, config);
-
         for i in 0..5 {
             log.append_fields(vec![("seq", Value::Integer(i))]);
         }
-
         assert_eq!(log.len(), 5);
         let deleted = log.apply_retention();
         assert_eq!(deleted, 2);
         assert_eq!(log.len(), 3);
     }
-
     #[test]
     fn test_retention_max_bytes() {
         let store = test_store();
         let mut config = LogCollectionConfig::new("bytes_retention_test");
         config.retention = LogRetention::MaxBytes(200);
         config.batch_size = 1;
-
         let log = LogCollection::new(store, config);
         for i in 0..10 {
             log.append_fields(vec![("msg", Value::text(format!("entry-{}", i)))]);
         }
-
         let before = log.len();
         assert_eq!(before, 10);
-
         let deleted = log.apply_retention();
         assert!(deleted > 0);
         assert!(log.len() < 10);
     }
-
     #[test]
     fn test_batch_buffering() {
         let store = test_store();
         let mut config = LogCollectionConfig::new("batch_test");
         config.batch_size = 4;
-
         let log = LogCollection::new(store.clone(), config);
         for _ in 0..3 {
             log.append_fields(vec![("msg", Value::text("buffered"))]);
@@ -470,16 +425,13 @@ mod tests {
         let entries = log.recent(10);
         assert_eq!(entries.len(), 3);
     }
-
     #[test]
     fn test_id_is_time_ordered() {
         let store = test_store();
         let log = LogCollection::new(store, LogCollectionConfig::new("time_test"));
-
         let ids: Vec<LogId> = (0..100)
             .map(|i| log.append_fields(vec![("i", Value::Integer(i))]))
             .collect();
-
         for i in 1..ids.len() {
             assert!(ids[i].raw() > ids[i - 1].raw());
             assert!(ids[i].timestamp_us() >= ids[i - 1].timestamp_us());

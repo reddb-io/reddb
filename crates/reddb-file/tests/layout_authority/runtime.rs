@@ -4,7 +4,6 @@ use crate::common::*;
 fn server_uses_reddb_file_for_logical_wal_spool_paths() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/replication/primary.rs"));
-
     for forbidden in [
         "format!(\"{file_name}.logical.wal\")",
         "with_extension(\"logical.wal.tmp\")",
@@ -19,7 +18,6 @@ fn server_uses_reddb_file_for_logical_wal_spool_paths() {
 fn server_does_not_redeclare_logical_wal_spool_format() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/replication/primary.rs"));
-
     for forbidden in [
         "const LOGICAL_WAL_SPOOL_MAGIC",
         "const LOGICAL_WAL_SPOOL_VERSION",
@@ -39,7 +37,6 @@ fn server_does_not_redeclare_logical_wal_spool_format() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     for required in [
         "reddb_file::encode_logical_wal_v3",
         "reddb_file::repair_and_index_logical_wal",
@@ -55,7 +52,6 @@ fn server_uses_reddb_file_for_relay_segment_names() {
     let root = repo_root();
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
     let relay_test = read(root.join("crates/reddb-server/tests/primary_replica_relay_runtime.rs"));
-
     assert!(!runtime.contains("relay-{start_lsn:020}-{end_lsn:020}.redwal"));
     assert!(!relay_test.contains("relay-00000000000000000002-00000000000000000002.redwal"));
     assert!(
@@ -68,7 +64,6 @@ fn server_uses_reddb_file_for_relay_segment_names() {
 fn primary_replica_crash_contract_tests_live_in_reddb_file() {
     let root = repo_root();
     let primary_replica = read(root.join("crates/reddb-file/src/primary_replica/mod.rs"));
-
     for required in [
         "basebackup_manifest_ignores_leftover_tmp_file_after_crash",
         "replication_slot_catalog_ignores_leftover_tmp_file_after_crash",
@@ -83,7 +78,6 @@ fn server_uses_reddb_file_for_backup_temp_json_names() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/wal/archiver.rs"));
     let non_test = text.split("#[cfg(test)]").next().expect("");
-
     for forbidden in [
         "format!(\"-{start}-{end}\")",
         "\"{prefix}-{}{}-{}.json\"",
@@ -99,7 +93,6 @@ fn server_uses_reddb_file_for_backup_temp_json_names() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     assert!(text.contains("reddb_file::BackupTempJsonFile"));
     for required in [
         "BackupTempJsonFile::json_object",
@@ -117,7 +110,6 @@ fn server_uses_reddb_file_for_serverless_roots_and_cache() {
     let text = read(root.join("crates/reddb-server/src/runtime/impl_serverless.rs"));
     let runtime_test = read(root.join("crates/reddb-server/tests/serverless_file_runtime.rs"));
     let test_support = read(root.join("crates/reddb-server/tests/support/primary_replica_file.rs"));
-
     for forbidden in [
         "with_extension(\"serverless\")",
         "file_stem()",
@@ -129,7 +121,6 @@ fn server_uses_reddb_file_for_serverless_roots_and_cache() {
     for forbidden in ["with_extension(\"serverless\")", ".join(\"cache\")"] {
         assert!(!runtime_test.contains(forbidden));
     }
-
     for required in [
         "reddb_file::ServerlessFilePlan::for_data_path",
         ".for_generation(generation)",
@@ -145,7 +136,6 @@ fn server_uses_reddb_file_for_serverless_roots_and_cache() {
 fn server_uses_reddb_file_for_local_backend_temp_names() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/backend/local.rs"));
-
     for forbidden in [
         ".cas.lock",
         ".tmp-{}-{unique}",
@@ -156,7 +146,6 @@ fn server_uses_reddb_file_for_local_backend_temp_names() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     for required in [
         "reddb_file::layout::local_cas_lock_path",
         "reddb_file::local_backend_download",
@@ -171,7 +160,6 @@ fn server_does_not_own_serverless_writer_lease_artifact() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/replication/lease.rs"));
     let failover = read(root.join("crates/reddb-server/src/server/handlers_failover.rs"));
-
     for forbidden in [
         "pub struct WriterLease",
         "fn to_json",
@@ -191,14 +179,12 @@ fn server_does_not_own_serverless_writer_lease_artifact() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     for forbidden in [
         "leases/{database_key}.lease.json",
         "leases/.{database_key}.lease.json.cas.lock",
     ] {
         assert!(!failover.contains(forbidden));
     }
-
     for required in [
         "pub use reddb_file::ServerlessWriterLease as WriterLease",
         "reddb_file::serverless_writer_lease_key",
@@ -208,7 +194,6 @@ fn server_does_not_own_serverless_writer_lease_artifact() {
     ] {
         assert!(text.contains(required));
     }
-
     assert!(failover.contains("reddb_file::serverless_writer_lease_key"));
 }
 
@@ -219,7 +204,6 @@ fn server_does_not_redeclare_election_or_fence_file_stores() {
         "crates/reddb-server/src/replication/election.rs",
         "crates/reddb-server/src/replication/fence.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -233,11 +217,9 @@ fn server_does_not_redeclare_election_or_fence_file_stores() {
             assert!(!text.contains(forbidden));
         }
     }
-
     let election = read(root.join("crates/reddb-server/src/replication/election.rs"));
     assert!(election.contains("pub use reddb_file::FileLastVoteStore"));
     assert!(election.contains("reddb_file::DurableLastVote"));
-
     let fence = read(root.join("crates/reddb-server/src/replication/fence.rs"));
     assert!(fence.contains("pub use reddb_file::FileTermStore"));
 }
@@ -246,7 +228,6 @@ fn server_does_not_redeclare_election_or_fence_file_stores() {
 fn server_does_not_redeclare_zone_map_file_format() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/index/zone_map_persist.rs"));
-
     for forbidden in [
         "const MAGIC",
         "const VERSION",
@@ -260,7 +241,6 @@ fn server_does_not_redeclare_zone_map_file_format() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     assert!(text.contains("reddb_file::{"));
 }
 
@@ -268,7 +248,6 @@ fn server_does_not_redeclare_zone_map_file_format() {
 fn server_does_not_redeclare_turboquant_snapshot_format() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/runtime/vector_turbo_kind.rs"));
-
     for forbidden in [
         ".TVSNAP",
         "const MAGIC",
@@ -281,7 +260,6 @@ fn server_does_not_redeclare_turboquant_snapshot_format() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     assert!(
         text.contains("reddb_file::{")
             && text.contains("read_turboquant_snapshot")
@@ -298,7 +276,6 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
         "crates/reddb-server/src/storage/cache/blob/l2.rs",
         "crates/reddb-server/src/storage/cache/blob/cache/tests.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -345,7 +322,6 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
             && !runtime.contains("\"result-cache.l2\"")
     );
     assert!(!runtime.contains("reddb_file::layout::result_cache_l2_path"));
-
     let l2 = read(root.join("crates/reddb-server/src/storage/cache/blob/l2.rs"));
     for required in [
         "reddb_file::{",
@@ -372,7 +348,6 @@ fn server_uses_reddb_file_for_replica_rebootstrap_paths() {
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
     let open = read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_core_a.rs"));
     let combined = format!("{text}\n{runtime}\n{open}");
-
     for forbidden in [
         "with_extension(\"rebootstrap.redbase\")",
         "with_extension(\"rebootstrap.pending.rdb\")",
@@ -395,7 +370,6 @@ fn server_uses_reddb_file_for_replica_rebootstrap_paths() {
     ] {
         assert!(!combined.contains(forbidden));
     }
-
     for required in [
         "reddb_file::layout::rebootstrap_staging_root",
         "reddb_file::layout::rebootstrap_pending_path",
@@ -415,7 +389,6 @@ fn server_uses_reddb_file_for_replica_rebootstrap_lifecycle() {
         read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_core_a.rs"));
     let listener = read(root.join("crates/reddb-server/src/wire/listener.rs"));
     let grpc = read(root.join("crates/reddb-server/src/grpc.rs"));
-
     for forbidden in [
         "std::fs::rename(data_path",
         "std::fs::rename(&pending",
@@ -430,7 +403,6 @@ fn server_uses_reddb_file_for_replica_rebootstrap_lifecycle() {
     ] {
         assert!(lifecycle.contains(required));
     }
-
     for text in [listener, grpc] {
         assert!(text.contains("reddb_file::cleanup_rebootstrap_artifacts(data_path)"));
         assert!(
@@ -447,7 +419,6 @@ fn server_uses_reddb_file_for_replica_basebackup_chunk_files() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/replication/replica.rs"));
     let non_test = text.split("#[cfg(test)]").next().expect("");
-
     for forbidden in [
         "fn write_chunk_atomically",
         "OpenOptions::new()",
@@ -459,7 +430,6 @@ fn server_uses_reddb_file_for_replica_basebackup_chunk_files() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     for required in ["stage_chunk_part", "recover_staged_chunk_parts"] {
         assert!(non_test.contains(required));
     }
@@ -472,7 +442,6 @@ fn server_uses_reddb_file_for_primary_replica_slot_paths() {
         "crates/reddb-server/src/replication/primary.rs",
         "crates/reddb-server/src/replication/primary/slots.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -483,11 +452,9 @@ fn server_uses_reddb_file_for_primary_replica_slot_paths() {
             assert!(!text.contains(forbidden));
         }
     }
-
     let primary = read(root.join("crates/reddb-server/src/replication/primary.rs"));
     assert!(primary.contains("reddb_file::layout::legacy_logical_slots_path"));
     assert!(primary.contains("reddb_file::layout::primary_replica_root"));
-
     let slots = read(root.join("crates/reddb-server/src/replication/primary/slots.rs"));
     assert!(slots.contains("read_legacy_json_from_path"));
     assert!(slots.contains("write_legacy_json_to_path"));
@@ -500,7 +467,6 @@ fn server_does_not_redeclare_replication_slot_file_contracts() {
         "crates/reddb-server/src/replication/primary.rs",
         "crates/reddb-server/src/replication/primary/slots.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -534,7 +500,6 @@ fn server_primary_replica_wal_segments_are_file_owned() {
         "crates/reddb-server/src/server/handlers_replication.rs",
         "crates/reddb-server/src/grpc/service_impl.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         let non_test = if file == "crates/reddb-server/src/replication/primary.rs" {
@@ -556,13 +521,11 @@ fn server_primary_replica_wal_segments_are_file_owned() {
             assert!(!non_test.contains(forbidden));
         }
     }
-
     let primary = read(root.join("crates/reddb-server/src/replication/primary.rs"));
     assert!(
         primary.contains("plan.append_wal_records(")
             || primary.contains("plan.append_wal_records_buffered(")
     );
-
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
     let runtime_non_test = non_test_source(&runtime);
     for required in [
@@ -571,7 +534,6 @@ fn server_primary_replica_wal_segments_are_file_owned() {
     ] {
         assert!(runtime_non_test.contains(required));
     }
-
     let file_wal = read(root.join("crates/reddb-file/src/primary_replica/wal.rs"));
     for required in [
         "pub fn append_wal_record",
@@ -591,7 +553,6 @@ fn server_primary_replica_wal_segments_are_file_owned() {
 fn server_operational_manifest_is_runtime_alias_only() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/operational_manifest.rs"));
-
     for forbidden in [
         "struct Manifest",
         "struct OperationalManifest",
@@ -610,7 +571,6 @@ fn server_ai_model_cache_uses_file_owned_manifest_contract() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/server/handlers_ai_model_cache.rs"));
     let file = read(root.join("crates/reddb-file/src/ai_model_cache.rs"));
-
     for forbidden in [
         "const CACHE_DIR_NAME",
         "const STAGING_DIR_NAME",
@@ -632,7 +592,6 @@ fn server_ai_model_cache_uses_file_owned_manifest_contract() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "AiModelCacheManifest as Manifest",
         "AiModelCacheManifestFile as ManifestFile",
@@ -648,7 +607,6 @@ fn server_ai_model_cache_uses_file_owned_manifest_contract() {
     ] {
         assert!(server.contains(required));
     }
-
     for required in [
         "pub struct AiModelCacheManifestFile",
         "pub struct AiModelCacheManifest",

@@ -29,7 +29,6 @@ impl UnifiedStore {
             offered: false,
         })
     }
-
     pub(crate) fn forget_blocks<E: From<StoreError>>(
         &self,
         pages: &[u32],
@@ -53,7 +52,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(super) fn settle_held_pages(&self) -> Result<(), StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(());
@@ -66,7 +64,6 @@ impl UnifiedStore {
         pager.name_pages(&named).map_err(pager_error)?;
         pager.release_pages(&held).map_err(pager_error)
     }
-
     fn pages_named_by_rows(&self) -> Result<Vec<u32>, StoreError> {
         let Some(metadata) = self.get_collection("red.storage.metadata") else {
             return Ok(Vec::new());
@@ -167,7 +164,6 @@ impl BlockPages<'_> {
         }
         Ok(locations)
     }
-
     fn take(&mut self, missing: usize, long: usize, replaced: &[u32]) -> Result<u32, StoreError> {
         let wanted = match missing {
             0 => 0,
@@ -198,7 +194,6 @@ impl BlockPages<'_> {
         self.replaced.extend(replaced);
         Ok(run.start)
     }
-
     fn next_publication_frees_what_is_missing(&self, wanted: usize) -> Result<bool, StoreError> {
         let free = self.pager.free_page_count().map_err(pager_error)?;
         if free as usize >= wanted {
@@ -213,11 +208,9 @@ impl BlockPages<'_> {
             .iter()
             .any(|page| held.binary_search(page).is_err()))
     }
-
     pub(crate) fn offer(&mut self) {
         self.offered = true;
     }
-
     pub(crate) fn publish<E: From<StoreError>>(
         mut self,
         row: impl FnOnce() -> Result<(), E>,
@@ -258,13 +251,11 @@ mod tests {
     use super::*;
     use crate::api::DurabilityMode;
     use crate::{RedDBOptions, RedDBRuntime};
-
     fn open(directory: &Path) -> RedDBRuntime {
         let options = RedDBOptions::persistent(directory.join("data.rdb"))
             .with_durability_mode(DurabilityMode::WalDurableGrouped);
         RedDBRuntime::with_options(options).expect("")
     }
-
     fn killed(directory: &Path) -> tempfile::TempDir {
         let copy = tempfile::tempdir().expect("");
         for entry in std::fs::read_dir(directory).expect("") {
@@ -276,12 +267,10 @@ mod tests {
         }
         copy
     }
-
     fn pages(locations: &[PageLocation]) -> Vec<u32> {
         let locations = locations.iter().copied();
         locations.flat_map(block_page_range).collect()
     }
-
     fn store_row(store: &UnifiedStore, pages: &[u32]) -> Result<(), StoreError> {
         let checksum = vec!["0"; 32].join(",");
         let row = format!(r#"[{{"pages":{pages:?},"size":1,"checksum":[{checksum}]}}]"#);
@@ -289,11 +278,9 @@ mod tests {
         let key = format!("{}t", crate::runtime::SEALED_TIMESERIES_PREFIX);
         store.try_set_storage_metadata(&key, &row).map(|_| ())
     }
-
     fn block(byte: u8, pages: usize) -> Vec<u8> {
         vec![byte; pages * CONTENT_SIZE - 7]
     }
-
     fn holds(store: &UnifiedStore, location: PageLocation, block: &[u8]) -> bool {
         let pager = store.pager().expect("");
         block_page_range(location)
@@ -303,7 +290,6 @@ mod tests {
                 &page.content()[..part.len()] == part
             })
     }
-
     fn free_pages(store: &UnifiedStore) -> std::collections::HashSet<u32> {
         for _ in 0..3 {
             store.flush_paged_registry().expect("");
@@ -313,7 +299,6 @@ mod tests {
         let free = pager.reserve_free_pages(usize::MAX).expect("");
         free.into_iter().collect()
     }
-
     #[test]
     fn a_kill_beside_the_row_leaves_every_page_with_one_owner() {
         let directory = tempfile::tempdir().expect("");
@@ -329,7 +314,6 @@ mod tests {
             .publish(|| store_row(&store, &pages(&old)))
             .expect("");
         rt.checkpoint().expect("");
-
         let new_blocks = [block(4, 2), block(5, 1)];
         let mut writer = store.block_pages().expect("");
         let new = writer.write(&new_blocks, &pages(&old)).expect("");
@@ -347,7 +331,6 @@ mod tests {
         let after = after.expect("");
         rt.checkpoint().expect("");
         let later = killed(directory.path());
-
         let first = open(without_a_row.path());
         let free = free_pages(&first.db().store());
         assert!(pages(&old).iter().all(|page| free.contains(page)));
@@ -366,7 +349,6 @@ mod tests {
             assert!(pages(lost).iter().all(|page| free.contains(page)));
         }
     }
-
     #[test]
     fn a_writer_that_gives_up_frees_the_new_blocks_and_keeps_the_old_ones() {
         let directory = tempfile::tempdir().expect("");
@@ -388,7 +370,6 @@ mod tests {
             assert!(holds(&store, *location, block));
         }
     }
-
     #[test]
     fn four_kills_in_the_same_save_need_no_more_room_than_one() {
         let blocks: Vec<_> = (0..200).map(|n| block(n as u8, 1)).collect();

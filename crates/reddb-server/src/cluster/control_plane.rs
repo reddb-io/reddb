@@ -5,7 +5,6 @@ pub struct ControlPlaneTerm(pub u64);
 
 impl ControlPlaneTerm {
     pub const GENESIS: ControlPlaneTerm = ControlPlaneTerm(0);
-
     pub fn next(self) -> ControlPlaneTerm {
         ControlPlaneTerm(self.0 + 1)
     }
@@ -76,15 +75,10 @@ impl std::error::Error for ControlPlaneError {}
 
 pub trait ControlPlaneConsensus {
     fn current_term(&self) -> ControlPlaneTerm;
-
     fn leader(&self) -> Option<ClusterVoterIdentity>;
-
     fn is_leader(&self) -> bool;
-
     fn durable_vote(&self) -> DurableVoteState;
-
     fn commit_index(&self) -> Option<ControlPlaneIndex>;
-
     fn append(&mut self, entry: ControlPlaneEntry) -> Result<ControlPlaneIndex, ControlPlaneError>;
 }
 
@@ -111,7 +105,6 @@ impl SingleNodeControlPlane {
             log: Vec::new(),
         }
     }
-
     pub fn entries(&self) -> &[ControlPlaneEntry] {
         &self.log
     }
@@ -121,26 +114,21 @@ impl ControlPlaneConsensus for SingleNodeControlPlane {
     fn current_term(&self) -> ControlPlaneTerm {
         self.term
     }
-
     fn leader(&self) -> Option<ClusterVoterIdentity> {
         self.is_leader.then(|| self.identity.clone())
     }
-
     fn is_leader(&self) -> bool {
         self.is_leader
     }
-
     fn durable_vote(&self) -> DurableVoteState {
         self.vote.clone()
     }
-
     fn commit_index(&self) -> Option<ControlPlaneIndex> {
         self.log
             .len()
             .checked_sub(1)
             .map(|i| ControlPlaneIndex(i as u64))
     }
-
     fn append(&mut self, entry: ControlPlaneEntry) -> Result<ControlPlaneIndex, ControlPlaneError> {
         if !self.is_leader {
             return Err(ControlPlaneError::NotLeader {
@@ -155,16 +143,13 @@ impl ControlPlaneConsensus for SingleNodeControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn voter(cn: &str) -> ClusterVoterIdentity {
         ClusterVoterIdentity::from_certificate_subject(cn).unwrap()
     }
-
     #[test]
     fn bootstrap_leader_elects_itself_in_term_one() {
         let id = voter("CN=node-a");
         let cp = SingleNodeControlPlane::bootstrap_leader(id.clone());
-
         assert_eq!(cp.current_term(), ControlPlaneTerm(1));
         assert!(cp.is_leader());
         assert_eq!(cp.leader(), Some(id.clone()));
@@ -177,11 +162,9 @@ mod tests {
         );
         assert_eq!(cp.commit_index(), None);
     }
-
     #[test]
     fn leader_appends_ownership_transition_and_commit_index_advances() {
         let mut cp = SingleNodeControlPlane::bootstrap_leader(voter("CN=node-a"));
-
         let idx = cp
             .append(ControlPlaneEntry::OwnershipTransition(
                 OwnershipTransition {
@@ -191,16 +174,13 @@ mod tests {
                 },
             ))
             .expect("");
-
         assert_eq!(idx, ControlPlaneIndex(0));
         assert_eq!(cp.commit_index(), Some(ControlPlaneIndex(0)));
         assert_eq!(cp.entries().len(), 1);
     }
-
     #[test]
     fn membership_and_leader_config_entries_are_ordered() {
         let mut cp = SingleNodeControlPlane::bootstrap_leader(voter("CN=node-a"));
-
         let first = cp
             .append(ControlPlaneEntry::LeaderConfiguration {
                 term: ControlPlaneTerm(1),
@@ -212,22 +192,18 @@ mod tests {
                 MembershipChange::Admit(voter("CN=node-b")),
             ))
             .unwrap();
-
         assert!(second > first);
         assert_eq!(cp.commit_index(), Some(second));
     }
-
     #[test]
     fn a_follower_may_not_append() {
         let mut cp = SingleNodeControlPlane::bootstrap_leader(voter("CN=node-a"));
         cp.is_leader = false;
-
         let err = cp
             .append(ControlPlaneEntry::MembershipChange(
                 MembershipChange::Remove(voter("CN=node-b")),
             ))
             .expect_err("a follower must not append");
-
         assert_eq!(err, ControlPlaneError::NotLeader { leader: None });
     }
 }

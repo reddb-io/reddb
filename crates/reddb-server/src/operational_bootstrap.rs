@@ -22,7 +22,6 @@ impl OperationalTopology {
             _ => None,
         }
     }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Standalone => "standalone",
@@ -57,7 +56,6 @@ impl OperationalNodeRole {
             _ => None,
         }
     }
-
     pub const fn process_role(self) -> &'static str {
         match self {
             Self::Primary => "primary",
@@ -67,7 +65,6 @@ impl OperationalNodeRole {
             Self::Standalone | Self::Serverless | Self::ClusterMember => "standalone",
         }
     }
-
     pub const fn implied_topology(self) -> OperationalTopology {
         match self {
             Self::Standalone => OperationalTopology::Standalone,
@@ -76,7 +73,6 @@ impl OperationalNodeRole {
             Self::ClusterMember | Self::Router => OperationalTopology::Cluster,
         }
     }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Standalone => "standalone",
@@ -146,15 +142,11 @@ pub fn resolve_operational_bootstrap(
             .or(topology_node_role)
             .unwrap_or(OperationalNodeRole::Standalone)
     };
-
     let topology = topology.unwrap_or_else(|| node_role.implied_topology());
     validate_topology_node_role(topology, node_role)?;
-
     let process_role = node_role.process_role().to_string();
-
     let storage_profile = resolve_storage_selection(&input, topology)?;
     let config_file_path = resolve_config_file_path(input.config_file_path.as_deref());
-
     Ok(OperationalBootstrapPlan {
         topology,
         node_role,
@@ -283,7 +275,6 @@ fn resolve_storage_selection(
     } else {
         default_storage_selection(topology)
     };
-
     if let Some(raw) = input
         .storage_profile
         .as_deref()
@@ -295,7 +286,6 @@ fn resolve_storage_selection(
             )
         })?;
     }
-
     if let Some(raw) = input
         .storage_packaging
         .as_deref()
@@ -307,7 +297,6 @@ fn resolve_storage_selection(
             )
         })?;
     }
-
     if let Some(raw) = input
         .replica_count
         .as_deref()
@@ -317,14 +306,12 @@ fn resolve_storage_selection(
             .parse::<u16>()
             .map_err(|_| format!("replica-count must be a non-negative integer, got {raw:?}"))?;
     }
-
     if input.managed_backup {
         selection.managed_backup = true;
     }
     if input.wal_retention {
         selection.wal_retention = true;
     }
-
     selection.validate()
 }
 
@@ -340,7 +327,6 @@ fn default_storage_selection(topology: OperationalTopology) -> StorageProfileSel
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn serverless_topology_defaults_to_serverless_storage_and_standalone_process() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -348,7 +334,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         assert_eq!(plan.topology, OperationalTopology::Serverless);
         assert_eq!(plan.node_role, OperationalNodeRole::Serverless);
         assert_eq!(plan.process_role, "standalone");
@@ -357,7 +342,6 @@ mod tests {
             DeployProfile::Serverless
         );
     }
-
     #[test]
     fn primary_replica_node_role_selects_process_role() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -366,7 +350,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         assert_eq!(plan.node_role, OperationalNodeRole::Replica);
         assert_eq!(plan.process_role, "replica");
         assert_eq!(
@@ -374,7 +357,6 @@ mod tests {
             DeployProfile::PrimaryReplica
         );
     }
-
     #[test]
     fn cluster_member_uses_cluster_storage_but_standalone_process_role() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -383,13 +365,11 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         assert_eq!(plan.topology, OperationalTopology::Cluster);
         assert_eq!(plan.node_role, OperationalNodeRole::ClusterMember);
         assert_eq!(plan.process_role, "standalone");
         assert_eq!(plan.storage_profile.deploy_profile, DeployProfile::Cluster);
     }
-
     #[test]
     fn standalone_process_role_does_not_hide_cluster_topology_default() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -398,12 +378,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         assert_eq!(plan.node_role, OperationalNodeRole::ClusterMember);
         assert_eq!(plan.process_role, "standalone");
         assert_eq!(plan.storage_profile.deploy_profile, DeployProfile::Cluster);
     }
-
     #[test]
     fn explicit_storage_preset_wins_over_topology_default() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -412,11 +390,9 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         assert_eq!(plan.topology, OperationalTopology::Serverless);
         assert_eq!(plan.storage_profile.deploy_profile, DeployProfile::Embedded);
     }
-
     #[test]
     fn incompatible_topology_and_node_role_is_rejected() {
         let err = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -425,17 +401,13 @@ mod tests {
             ..Default::default()
         })
         .unwrap_err();
-
         assert!(err.contains("not valid for topology"));
     }
-
     #[test]
     fn config_file_path_defaults_to_container_path() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput::default()).unwrap();
-
         assert_eq!(plan.config_file_path, DEFAULT_CONFIG_FILE_PATH);
     }
-
     #[test]
     fn explicit_config_file_path_wins() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -443,14 +415,11 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         assert_eq!(plan.config_file_path, "/custom/reddb.json");
     }
-
     #[test]
     fn b118e_router_role_survives_cli_schema_defaults() {
         use crate::cli::{commands, schema::SchemaParser, token, types::FlagValue};
-
         for flag in [Some("--role"), Some("--node-role"), None] {
             let mut args = vec!["server".to_string()];
             if let Some(flag) = flag {
@@ -475,7 +444,6 @@ mod tests {
             assert_eq!(plan.process_role, "router");
         }
     }
-
     #[test]
     fn b137_role_flag_overrides_node_role() {
         let resolve = |topology: Option<&str>, role: Option<&str>, node_role: Option<&str>| {
@@ -510,7 +478,6 @@ mod tests {
         let err = resolve(Some("cluster"), Some("primary"), Some("cluster-member")).unwrap_err();
         assert!(err.contains("not valid for topology"));
     }
-
     #[test]
     fn b118e_router_role_requires_a_sharded_cluster() {
         let cluster_plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -522,7 +489,6 @@ mod tests {
         assert_eq!(cluster_plan.topology, OperationalTopology::Cluster);
         assert_eq!(cluster_plan.node_role, OperationalNodeRole::Router);
         assert_eq!(cluster_plan.process_role, "router");
-
         let flag_plan = resolve_operational_bootstrap(OperationalBootstrapInput {
             role_flag: Some("router".to_string()),
             ..Default::default()
@@ -530,7 +496,6 @@ mod tests {
         .unwrap();
         assert_eq!(flag_plan.topology, OperationalTopology::Cluster);
         assert_eq!(flag_plan.process_role, "router");
-
         for topology in ["primary-replica", "standalone", "serverless"] {
             let err = resolve_operational_bootstrap(OperationalBootstrapInput {
                 topology: Some(topology.to_string()),

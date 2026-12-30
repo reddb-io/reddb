@@ -47,7 +47,6 @@ fn registrations_are_there_after_a_restart() {
             assert_eq!(scalar(runtime, &call), Value::Boolean(true));
         };
         let class = "ML_CLASSIFY('side', [3.0, 0.1])";
-
         let runtime = open();
         for sql in [
             "CREATE TABLE cpu (id INT, ts BIGINT, load FLOAT)",
@@ -79,7 +78,6 @@ fn registrations_are_there_after_a_restart() {
             }
             stop(runtime);
         }
-
         let runtime = open();
         assert_eq!(scalar(&runtime, &model(0)), Value::Integer(3));
         scalar(&runtime, "CA_DROP('one')");
@@ -98,7 +96,6 @@ fn registrations_are_there_after_a_restart() {
 #[test]
 fn ca_lookback_never_publishes_a_rolled_back_sample() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     let rt = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(41);
     for sql in [
@@ -119,7 +116,6 @@ fn ca_lookback_never_publishes_a_rolled_back_sample() {
     let before = scalar(&rt, "CA_STATE('total')");
     let bucket = "CA_QUERY('total', 0, 's')";
     assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
-
     rt.execute_query("BEGIN").expect("");
     rt.execute_query("INSERT INTO readings (id, ts, val) VALUES (2, 2000000000, 90.0)")
         .expect("");
@@ -208,7 +204,6 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
     );
     rt.checkpoint().expect("");
     drop(rt);
-
     let rt = open();
     let query = |ts| scalar(&rt, &format!("CA_QUERY('total', {ts}, 's')"));
     assert_eq!(query(START), Value::Null);
@@ -217,7 +212,6 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
     }
     assert_eq!(scalar(&rt, "CA_REFRESH('total', '2m')"), Value::Integer(2));
     assert_eq!(query(START + MINUTE), Value::Float(10.0));
-
     let end = START + 3 * MINUTE;
     let now = end + MINUTE;
     insert(&rt, START + 1, 99);

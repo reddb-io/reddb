@@ -150,7 +150,6 @@ fn valid_jwt_is_accepted_via_oauth_validator() {
     let validator = build_oauth_validator();
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(validator));
     let addr = spawn_http(rt, auth_store);
-
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
     let payload = format!(
@@ -159,7 +158,6 @@ fn valid_jwt_is_accepted_via_oauth_validator() {
         nbf = now - 60,
     );
     let token = make_jwt(header, &payload);
-
     let (status, body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(status, 200);
     assert!(body.contains("\"username\":\"alice\""));
@@ -172,12 +170,10 @@ fn oauth_only_server_fails_closed_and_preserves_tenant_identity() {
     let (_db, rt) = support::persistent_runtime("http-oauth-only");
     rt.set_oauth_validator(Some(validator));
     let addr = spawn_http_oauth_only(rt);
-
     let (missing_status, _) = http_get(&addr, "/collections", None);
     assert_eq!(missing_status, 401);
     let (invalid_status, _) = http_get(&addr, "/collections", Some("invalid-token"));
     assert_eq!(invalid_status, 401);
-
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
     let payload = format!(
@@ -185,10 +181,8 @@ fn oauth_only_server_fails_closed_and_preserves_tenant_identity() {
         exp = now + 3600,
     );
     let token = make_jwt(header, &payload);
-
     let (collections_status, body) = http_get(&addr, "/collections", Some(&token));
     assert_eq!(collections_status, 200);
-
     let (whoami_status, body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(whoami_status, 200);
     assert!(body.contains("\"username\":\"alice\""));
@@ -200,7 +194,6 @@ fn expired_jwt_rejected_with_401() {
     let validator = build_oauth_validator();
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(validator));
     let addr = spawn_http(rt, auth_store);
-
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
     let payload = format!(
@@ -209,7 +202,6 @@ fn expired_jwt_rejected_with_401() {
         nbf = now - 7200,
     );
     let token = make_jwt(header, &payload);
-
     let (status, _body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(status, 401);
 }
@@ -219,7 +211,6 @@ fn wrong_issuer_jwt_rejected() {
     let validator = build_oauth_validator();
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(validator));
     let addr = spawn_http(rt, auth_store);
-
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
     let payload = format!(
@@ -227,7 +218,6 @@ fn wrong_issuer_jwt_rejected() {
         exp = now + 3600,
     );
     let token = make_jwt(header, &payload);
-
     let (status, _body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(status, 401);
 }
@@ -237,7 +227,6 @@ fn wrong_audience_jwt_rejected() {
     let validator = build_oauth_validator();
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(validator));
     let addr = spawn_http(rt, auth_store);
-
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
     let payload = format!(
@@ -245,7 +234,6 @@ fn wrong_audience_jwt_rejected() {
         exp = now + 3600,
     );
     let token = make_jwt(header, &payload);
-
     let (status, _body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(status, 401);
 }
@@ -255,7 +243,6 @@ fn unknown_kid_jwt_rejected() {
     let validator = build_oauth_validator();
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(validator));
     let addr = spawn_http(rt, auth_store);
-
     let now = now_secs();
     let header = r#"{"alg":"RS256","kid":"revoked","typ":"JWT"}"#;
     let payload = format!(
@@ -263,7 +250,6 @@ fn unknown_kid_jwt_rejected() {
         exp = now + 3600,
     );
     let token = make_jwt(header, &payload);
-
     let (status, _body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(status, 401);
 }
@@ -273,12 +259,10 @@ fn opaque_api_key_still_works_with_oauth_configured() {
     let validator = build_oauth_validator();
     let (_db, rt, auth_store) = build_runtime_with_oauth(Some(validator));
     let addr = spawn_http(rt.clone(), auth_store.clone());
-
     let api_key = auth_store
         .create_api_key("alice", "ci-token", Role::Write)
         .expect("");
     assert!(api_key.key.starts_with("rk_"));
-
     let (status, body) = http_get(&addr, "/auth/whoami", Some(&api_key.key));
     assert_eq!(status, 200);
     assert!(body.contains("\"username\":\"alice\""));
@@ -288,11 +272,9 @@ fn opaque_api_key_still_works_with_oauth_configured() {
 fn jwt_shaped_token_falls_back_to_authstore_when_no_oauth_configured() {
     let (_db, rt, auth_store) = build_runtime_with_oauth(None);
     let addr = spawn_http(rt, auth_store);
-
     let header = r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#;
     let payload = r#"{"iss":"x","sub":"y","aud":"z"}"#;
     let token = make_jwt(header, payload);
-
     let (status, _body) = http_get(&addr, "/auth/whoami", Some(&token));
     assert_eq!(status, 401);
 }

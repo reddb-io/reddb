@@ -30,7 +30,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         runtime.execute_query(sql).expect(sql);
     };
     run("KV PUT cache.old = 'a'");
-
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -52,7 +51,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         }
     }
     runtime.set_auth_store(Arc::clone(&auth));
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let port = listener.local_addr().expect("").port();
     let server = RedDBGrpcServer::with_options(
@@ -67,7 +65,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         server.serve_on(listener).await.expect("");
     });
     let mut client = connect(port).await;
-
     let mut watches = Vec::new();
     for (name, key) in [
         ("loses_right", "open"),
@@ -88,7 +85,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
     let mut loses_right_all = watches.pop().expect("");
     let mut gets_deleted = watches.pop().expect("");
     let mut loses_right_one = watches.pop().expect("");
-
     run("KV PUT cache.open = 'before'");
     for watch in [
         &mut stays,
@@ -114,6 +110,5 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
     run("KV PUT cache.secret = 'hidden'");
     run("KV PUT cache.open = 'shown'");
     assert_eq!(next(&mut stays).await.expect(""), "open");
-
     server.abort();
 }

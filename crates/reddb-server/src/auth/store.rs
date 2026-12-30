@@ -214,7 +214,6 @@ struct UnsavedLogins {
 
 impl UnsavedLogins {
     const MAX: usize = 1_024;
-
     fn keep(&mut self, key: &str, grant: &SessionGrant, now: u128) -> bool {
         self.grants.retain(|_, grant| grant.expires_ms > now);
         if self.grants.len() >= Self::MAX {
@@ -263,7 +262,6 @@ impl ConnectionLease {
     pub(crate) fn bind_bearer(&mut self, token: &str) {
         self.account.bind_bearer(token);
     }
-
     pub(crate) fn account(&self) -> AccountWatch {
         self.account.clone()
     }
@@ -287,12 +285,10 @@ impl AccountWatch {
             self.read_expiry();
         }
     }
-
     fn read_expiry(&mut self) {
         let key = self.api_key.as_deref();
         self.expires_at = self.store.login_expires_at(&self.principal, key);
     }
-
     pub(crate) fn ended(&mut self) -> bool {
         if !self.ended && self.changes.has_changed().unwrap_or(true) {
             self.changes.mark_unchanged();
@@ -306,7 +302,6 @@ impl AccountWatch {
         }
         self.ended || self.expires_at.is_some_and(|expiry| now_ms() >= expiry)
     }
-
     pub(crate) async fn until_ended(&mut self) {
         while !self.ended() {
             let expiry = self.expires_at;
@@ -536,15 +531,12 @@ impl AuthStore {
             unsaved_logins: parking_lot::Mutex::default(),
         }
     }
-
     pub fn login_rate_limiter(&self) -> Arc<LoginRateLimiter> {
         Arc::clone(&self.login_rate_limiter.read())
     }
-
     pub fn set_login_rate_limiter(&self, limiter: LoginRateLimiter) {
         *self.login_rate_limiter.write() = Arc::new(limiter);
     }
-
     pub fn apply_login_settings(&self, resolved: super::login_config::Resolved) {
         self.login_rate_limiter().reconfigure(resolved.limiter);
         self.login_guard().reconfigure(resolved.guard);
@@ -552,27 +544,21 @@ impl AuthStore {
             .store(resolved.session_ttl_secs, Ordering::Relaxed);
         *self.login_settings.write() = Arc::new(resolved.effective);
     }
-
     pub fn login_settings(&self) -> Arc<Vec<super::login_config::Effective>> {
         Arc::clone(&self.login_settings.read())
     }
-
     pub fn default_session_ttl_secs(&self) -> u64 {
         self.config.session_ttl_secs
     }
-
     pub fn session_ttl_secs(&self) -> u64 {
         self.session_ttl_secs.load(Ordering::Relaxed)
     }
-
     pub fn login_guard(&self) -> Arc<LoginGuard> {
         Arc::clone(&self.login_guard.read())
     }
-
     pub fn set_login_guard(&self, guard: LoginGuard) {
         *self.login_guard.write() = Arc::new(guard);
     }
-
     pub fn admit_login(
         &self,
         tenant_id: Option<&str>,
@@ -586,7 +572,6 @@ impl AuthStore {
             .map_err(AuthError::RateLimited)?;
         Ok(attempt)
     }
-
     pub fn admit_scram_login(
         &self,
         tenant_id: Option<&str>,
@@ -600,7 +585,6 @@ impl AuthStore {
             .map_err(AuthError::RateLimited)?;
         Ok(attempt)
     }
-
     fn admit_guarded(
         &self,
         tenant_id: Option<&str>,
@@ -629,7 +613,6 @@ impl AuthStore {
             settled: false,
         })
     }
-
     pub fn record_login_outcome<T>(
         &self,
         mut attempt: LoginAttempt,
@@ -654,7 +637,6 @@ impl AuthStore {
             Err(_) => guard.release(attempt.reservation),
         }
     }
-
     pub fn guarded_password_login<T>(
         &self,
         tenant_id: Option<&str>,
@@ -667,7 +649,6 @@ impl AuthStore {
         self.record_login_outcome(attempt, &outcome);
         outcome
     }
-
     fn emit_configured_security_event(
         &self,
         actor: ActorRef<'_>,
@@ -688,7 +669,6 @@ impl AuthStore {
             tracing::warn!(target: "reddb::security", error = %err, "{warn_msg}");
         }
     }
-
     pub fn report_login_guard_release(
         &self,
         actor: Option<&UserId>,
@@ -720,7 +700,6 @@ impl AuthStore {
             "control-event ledger refused a login ban release event",
         );
     }
-
     fn report_login_ban(&self, ban: &LoginBan, id: &UserId) {
         let (scope, resource) = match ban.target {
             LoginBanTarget::Source(ip) => ("source", format!("source:{ip}")),
@@ -782,7 +761,6 @@ impl AuthStore {
             "control-event ledger refused a login ban event",
         );
     }
-
     fn durable_revocation_count(&self, id: &UserId) -> u64 {
         self.durable_revocations
             .lock()
@@ -794,7 +772,6 @@ impl AuthStore {
     pub fn password_verification_count(&self) -> u64 {
         self.password_verifications.load(Ordering::Relaxed)
     }
-
     pub fn configure_control_events(
         &self,
         ledger: Arc<dyn ControlEventLedger>,
@@ -802,17 +779,14 @@ impl AuthStore {
     ) {
         *wlock(&self.control_events) = Some(AuthStoreControlEvents { ledger, config });
     }
-
     fn configured_control_events(&self) -> Option<AuthStoreControlEvents> {
         rlock(&self.control_events).clone()
     }
-
     fn attach_vault_pager(&mut self, pager: Arc<Pager>) {
         *self.credential_registry.get_mut() =
             Some(Arc::new(CredentialRegistry::local(pager.path())));
         *self.pager.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(pager);
     }
-
     pub fn with_vault(config: AuthConfig, pager: Arc<Pager>) -> Result<Self, AuthError> {
         let certificate = crate::utils::env_with_file_fallback("REDDB_CERTIFICATE");
         let passphrase =
@@ -827,7 +801,6 @@ impl AuthStore {
             }
         }
     }
-
     pub fn with_vault_certificate(
         config: AuthConfig,
         pager: Arc<Pager>,
@@ -835,7 +808,6 @@ impl AuthStore {
     ) -> Result<Self, AuthError> {
         Self::with_vault_optional_certificate(config, pager, Some(certificate_hex))
     }
-
     fn with_vault_loaded(
         config: AuthConfig,
         pager: Arc<Pager>,
@@ -853,7 +825,6 @@ impl AuthStore {
         store.provided_certificate = provided_certificate;
         Ok(store)
     }
-
     pub fn with_vault_passphrase(
         config: AuthConfig,
         pager: Arc<Pager>,
@@ -862,7 +833,6 @@ impl AuthStore {
         let vault = Vault::with_passphrase(&pager, passphrase)?;
         Self::with_vault_loaded(config, pager, Some(vault), None)
     }
-
     fn with_vault_optional_certificate(
         config: AuthConfig,
         pager: Arc<Pager>,
@@ -885,34 +855,27 @@ impl AuthStore {
             certificate_hex.map(|c| c.trim().to_ascii_lowercase()),
         )
     }
-
     pub fn config(&self) -> &AuthConfig {
         &self.config
     }
-
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
     }
-
     pub fn needs_bootstrap(&self) -> bool {
         !self.bootstrapped.load(Ordering::Acquire)
             && self.users.read().map(|u| u.is_empty()).unwrap_or(true)
     }
-
     fn get_user_cloned(&self, id: &UserId) -> Option<User> {
         self.users.read().ok().and_then(|m| m.get(id).cloned())
     }
-
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrapped.load(Ordering::Acquire)
     }
-
     pub fn bootstrap(&self, username: &str, password: &str) -> Result<BootstrapResult, AuthError> {
         self.run_with_default_control(true, |control| {
             self.bootstrap_inner(username, password, control, None)
         })
     }
-
     pub fn bootstrap_with_certificate_delivery(
         &self,
         username: &str,
@@ -924,7 +887,6 @@ impl AuthStore {
             self.bootstrap_inner(username, password, control, Some(delivery))
         })
     }
-
     pub fn bootstrap_with_control_events(
         &self,
         username: &str,
@@ -946,7 +908,6 @@ impl AuthStore {
         };
         self.bootstrap_inner(username, password, Some(&control), None)
     }
-
     pub fn bootstrap_system_admin(
         &self,
         username: &str,
@@ -954,7 +915,6 @@ impl AuthStore {
     ) -> Result<BootstrapResult, AuthError> {
         self.bootstrap(username, password)
     }
-
     fn bootstrap_inner(
         &self,
         username: &str,
@@ -1040,7 +1000,6 @@ impl AuthStore {
             |_| self.rollback_bootstrap(&id),
         )
     }
-
     pub fn bootstrap_from_env(&self) -> Option<BootstrapResult> {
         use std::io::Write;
         if !self.needs_bootstrap() {
@@ -1082,7 +1041,6 @@ impl AuthStore {
         } else {
             None
         };
-
         let mut certificate_staged = false;
         let bootstrap_result = match certificate_output.as_mut() {
             Some((path, file)) => {
@@ -1099,7 +1057,6 @@ impl AuthStore {
             }
             None => self.bootstrap(&username, &password),
         };
-
         match bootstrap_result {
             Ok(result) => {
                 tracing::info!(
@@ -1140,19 +1097,15 @@ impl AuthStore {
             }
         }
     }
-
     fn pager(&self) -> Option<Arc<Pager>> {
         rlock(&self.pager).clone()
     }
-
     fn runtime(&self) -> Option<RedDBRuntime> {
         rlock(&self.runtime).as_ref()?.upgrade()
     }
-
     fn data_store(&self) -> Option<Arc<UnifiedStore>> {
         self.runtime().map(|runtime| runtime.db().store())
     }
-
     pub(crate) fn attach_runtime(&self, runtime: crate::runtime::WeakRuntime) -> bool {
         let mut attached = wlock(&self.runtime);
         if attached.as_ref().is_some_and(|old| old.is(&runtime)) {
@@ -1161,7 +1114,6 @@ impl AuthStore {
         *attached = Some(runtime);
         true
     }
-
     pub(crate) fn persist_to_vault_result(&self) -> Result<(), AuthError> {
         self.account_changes.send_replace(());
         let runtime = self.runtime();
@@ -1192,7 +1144,6 @@ impl AuthStore {
         }
         Ok(())
     }
-
     fn undo_unsaved(&self, pager: &Pager) {
         if !Vault::has_saved_state(pager) {
             self.restore_from_vault(VaultState::default());
@@ -1200,7 +1151,6 @@ impl AuthStore {
             tracing::error!(err = %error, "could not undo a user change");
         }
     }
-
     pub(crate) fn as_one_change<T>(
         &self,
         change: impl FnOnce() -> Result<T, AuthError>,
@@ -1211,7 +1161,6 @@ impl AuthStore {
                 *self.0.lock() = None;
             }
         }
-
         self.refuse_on_replica()?;
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -1235,7 +1184,6 @@ impl AuthStore {
         }
         result
     }
-
     fn save_vault(
         &self,
         pager: &Pager,
@@ -1257,7 +1205,6 @@ impl AuthStore {
         sealed.write(pager)?;
         Ok(sealed)
     }
-
     fn refuse_on_replica(&self) -> Result<(), AuthError> {
         let runtime = self.runtime().filter(|_| self.is_vault_backed());
         if runtime.is_some_and(|runtime| runtime.is_replica()) {
@@ -1265,7 +1212,6 @@ impl AuthStore {
         }
         Ok(())
     }
-
     pub(crate) fn install_sealed_vault(
         &self,
         sealed: &SealedVault,
@@ -1277,21 +1223,18 @@ impl AuthStore {
         }
         self.load_vault(pager)
     }
-
     pub(crate) fn publish_saved_vault(&self) -> Result<(), AuthError> {
         match self.pager() {
             Some(pager) if Vault::has_saved_state(&pager) => self.persist_to_vault_result(),
             _ => Ok(()),
         }
     }
-
     pub(crate) fn reload_vault(&self) -> Result<(), AuthError> {
         match self.pager() {
             Some(pager) => self.load_vault(&pager),
             None => Ok(()),
         }
     }
-
     fn load_vault(&self, pager: &Pager) -> Result<(), AuthError> {
         if !Vault::has_saved_state(pager) {
             return Ok(());
@@ -1310,7 +1253,6 @@ impl AuthStore {
         }
         Ok(())
     }
-
     pub(crate) fn replace_pager(&self, pager: Arc<Pager>) -> Result<(), AuthError> {
         if self.pager().is_none() {
             return Ok(());
@@ -1318,11 +1260,9 @@ impl AuthStore {
         *wlock(&self.pager) = Some(pager);
         self.reload_vault()
     }
-
     pub fn set_vault_persist_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *wlock(&self.vault_persist_hook) = Some(hook);
     }
-
     fn persist_to_vault(&self) -> Result<(), AuthError> {
         if let Err(e) = self.persist_to_vault_result() {
             tracing::error!(err = %e, "vault persist failed");
@@ -1335,11 +1275,9 @@ impl AuthStore {
         }
         Ok(())
     }
-
     pub fn is_vault_backed(&self) -> bool {
         self.pager().is_some() && self.vault.read().map(|g| g.is_some()).unwrap_or(false)
     }
-
     fn require_vault_backed(&self, op: &str) -> Result<(), AuthError> {
         if self.is_vault_backed() {
             Ok(())
@@ -1349,19 +1287,15 @@ impl AuthStore {
             )))
         }
     }
-
     pub fn bootstrap_requires_certificate_delivery(&self) -> bool {
         self.pager().is_some() && self.vault.read().map(|v| v.is_none()).unwrap_or(true)
     }
-
     pub fn vault_kv_get(&self, key: &str) -> Option<String> {
         kv_get(&self.vault_kv, key)
     }
-
     pub fn vault_kv_snapshot(&self) -> HashMap<String, String> {
         kv_snapshot(&self.vault_kv)
     }
-
     pub fn vault_kv_export_encrypted(&self) -> Result<Option<String>, AuthError> {
         self.require_vault_backed("vault KV export")?;
         let kv = self.vault_kv_snapshot();
@@ -1377,7 +1311,6 @@ impl AuthStore {
             ..Default::default()
         })?))
     }
-
     pub fn vault_kv_try_import(
         &self,
         entries: HashMap<String, String>,
@@ -1393,11 +1326,9 @@ impl AuthStore {
         self.persist_to_vault_result()?;
         Ok(count)
     }
-
     pub fn vault_kv_try_import_placeholders(&self, keys: &[String]) -> Result<usize, AuthError> {
         self.vault_kv_try_import(keys.iter().map(|k| (k.clone(), "false".into())).collect())
     }
-
     pub fn vault_kv_set(&self, key: String, value: String) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -1406,7 +1337,6 @@ impl AuthStore {
         }
         let _ = self.persist_to_vault();
     }
-
     fn vault_kv_replace(
         &self,
         prefix: &str,
@@ -1415,13 +1345,11 @@ impl AuthStore {
         self.set_vault_kv(prefix, entries);
         self.persist_to_vault()
     }
-
     fn set_vault_kv(&self, prefix: &str, entries: Vec<(String, String)>) {
         let mut kv = wlock(&self.vault_kv);
         kv.retain(|key, _| !key.starts_with(prefix));
         kv.extend(entries);
     }
-
     pub fn vault_kv_try_set(&self, key: String, value: String) -> Result<(), AuthError> {
         self.require_vault_backed("SET SECRET")?;
         let store = self.data_store();
@@ -1429,7 +1357,6 @@ impl AuthStore {
         self.vault_kv.write().map_err(lock_err)?.insert(key, value);
         self.persist_to_vault_result()
     }
-
     pub fn vault_kv_delete(&self, key: &str) -> bool {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -1443,7 +1370,6 @@ impl AuthStore {
         }
         existed
     }
-
     pub fn vault_kv_try_delete(&self, key: &str) -> Result<bool, AuthError> {
         self.require_vault_backed("DELETE SECRET")?;
         let store = self.data_store();
@@ -1460,47 +1386,38 @@ impl AuthStore {
         self.persist_to_vault_result()?;
         Ok(true)
     }
-
     pub fn vault_kv_keys(&self) -> Vec<String> {
         kv_keys(&self.vault_kv)
     }
-
     pub fn plain_kv_get(&self, key: &str) -> Option<String> {
         kv_get(&self.plain_kv, key)
     }
-
     pub fn plain_kv_snapshot(&self) -> HashMap<String, String> {
         kv_snapshot(&self.plain_kv)
     }
-
     pub fn plain_kv_set(&self, key: String, value: String) {
         if let Ok(mut kv) = self.plain_kv.write() {
             kv.insert(key, value);
         }
     }
-
     pub fn plain_kv_delete(&self, key: &str) -> bool {
         self.plain_kv
             .write()
             .map(|mut kv| kv.remove(key).is_some())
             .unwrap_or(false)
     }
-
     pub fn plain_kv_keys(&self) -> Vec<String> {
         kv_keys(&self.plain_kv)
     }
-
     pub fn vault_secret_key(&self) -> Option<[u8; 32]> {
         let bytes = hex::decode(self.vault_kv_get("red.secret.aes_key")?).ok()?;
         bytes.try_into().ok()
     }
-
     pub fn ensure_vault_secret_key(&self) {
         if let Err(err) = self.ensure_vault_secret_key_result() {
             tracing::error!(error = %err, "vault secret key initialization failed");
         }
     }
-
     pub(crate) fn ensure_vault_secret_key_result(&self) -> Result<(), AuthError> {
         if self.vault_secret_key().is_some() {
             return Ok(());
@@ -1527,7 +1444,6 @@ impl AuthStore {
             Ok(())
         }
     }
-
     fn snapshot(&self) -> VaultState {
         let users: Vec<User> = rlock(&self.users).values().cloned().collect();
         let api_keys = users
@@ -1552,7 +1468,6 @@ impl AuthStore {
             kv: self.vault_kv_snapshot(),
         }
     }
-
     fn restore_from_vault(&self, state: VaultState) {
         self.bootstrapped
             .store(state.bootstrapped, Ordering::Release);
@@ -1560,7 +1475,6 @@ impl AuthStore {
         *wlock(&self.vault_kv) = state.kv;
         self.rehydrate_acl();
         self.rehydrate_iam();
-
         let mut restored = HashMap::new();
         let mut index = HashMap::new();
         for mut user in state.users {
@@ -1594,7 +1508,6 @@ impl AuthStore {
         self.invalidate_visible_collections_cache();
         self.account_changes.send_replace(());
     }
-
     pub fn create_user(
         &self,
         username: &str,
@@ -1603,7 +1516,6 @@ impl AuthStore {
     ) -> Result<User, AuthError> {
         self.create_user_in_tenant(None, username, password, role)
     }
-
     pub fn create_user_with_control_events(
         &self,
         username: &str,
@@ -1617,7 +1529,6 @@ impl AuthStore {
             None, username, password, role, ctx, ledger, config,
         )
     }
-
     pub fn create_user_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -1629,7 +1540,6 @@ impl AuthStore {
             self.create_user_in_tenant_inner(tenant_id, username, password, role, control)
         })
     }
-
     pub fn create_user_in_tenant_with_control_events(
         &self,
         tenant_id: Option<&str>,
@@ -1647,7 +1557,6 @@ impl AuthStore {
         };
         self.create_user_in_tenant_inner(tenant_id, username, password, role, Some(&control))
     }
-
     pub fn create_admin_user(
         &self,
         username: &str,
@@ -1657,7 +1566,6 @@ impl AuthStore {
     ) -> Result<User, AuthError> {
         self.create_user_in_tenant(tenant_id, username, password, role)
     }
-
     fn create_user_in_tenant_unaudited(
         &self,
         tenant_id: Option<&str>,
@@ -1692,7 +1600,6 @@ impl AuthStore {
         if users.contains_key(&id) {
             return Err(AuthError::UserExists(id.to_string()));
         }
-
         let now = now_ms();
         let user = User {
             username: username.to_string(),
@@ -1710,7 +1617,6 @@ impl AuthStore {
         self.persist_to_vault()?;
         Ok(user)
     }
-
     fn create_user_in_tenant_inner(
         &self,
         tenant_id: Option<&str>,
@@ -1730,7 +1636,6 @@ impl AuthStore {
             |_| self.rollback_create_user(&id),
         )
     }
-
     pub fn lookup_scram_verifier(&self, id: &UserId) -> Option<ScramVerifier> {
         if crate::auth::self_lock_guard::is_synthetic_principal(&id.username) {
             return None;
@@ -1742,15 +1647,12 @@ impl AuthStore {
             .filter(|u| u.enabled)
             .and_then(|u| u.scram_verifier.clone())
     }
-
     pub fn lookup_scram_verifier_global(&self, username: &str) -> Option<ScramVerifier> {
         self.lookup_scram_verifier(&UserId::platform(username))
     }
-
     pub fn list_users(&self) -> Vec<User> {
         self.list_users_scoped(None)
     }
-
     pub fn list_users_scoped(&self, tenant_filter: Option<Option<&str>>) -> Vec<User> {
         let Ok(users) = self.users.read() else {
             return Vec::new();
@@ -1765,7 +1667,6 @@ impl AuthStore {
             })
             .collect()
     }
-
     pub fn user_lifecycle_resource(uid: &UserId) -> ResourceRef {
         let resource = ResourceRef::new("user", uid.username.clone());
         match &uid.tenant {
@@ -1773,7 +1674,6 @@ impl AuthStore {
             None => resource,
         }
     }
-
     pub fn eval_context_for_principal(
         &self,
         principal: &UserId,
@@ -1789,7 +1689,6 @@ impl AuthStore {
             ..Default::default()
         }
     }
-
     pub fn check_user_lifecycle_authz(
         &self,
         actor: &UserId,
@@ -1808,7 +1707,6 @@ impl AuthStore {
         actor_role.can_admin()
             || self.check_policy_authz_with_role(actor, action, &resource, &ctx, actor_role)
     }
-
     pub fn has_explicit_user_lifecycle_deny(
         &self,
         actor: &UserId,
@@ -1823,7 +1721,6 @@ impl AuthStore {
             iam_policies::Decision::Deny { .. }
         )
     }
-
     pub fn get_user(&self, tenant_id: Option<&str>, username: &str) -> Option<User> {
         let id = UserId::from_parts(tenant_id, username);
         self.get_user_cloned(&id).map(|u| User {
@@ -1831,11 +1728,9 @@ impl AuthStore {
             ..u
         })
     }
-
     pub fn delete_user(&self, username: &str) -> Result<(), AuthError> {
         self.delete_user_in_tenant(None, username)
     }
-
     pub fn delete_user_with_control_events(
         &self,
         username: &str,
@@ -1845,7 +1740,6 @@ impl AuthStore {
     ) -> Result<(), AuthError> {
         self.delete_user_in_tenant_with_control_events(None, username, ctx, ledger, config)
     }
-
     pub fn delete_user_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -1855,7 +1749,6 @@ impl AuthStore {
             self.delete_user_in_tenant_inner(tenant_id, username, control)
         })
     }
-
     pub fn delete_user_in_tenant_with_control_events(
         &self,
         tenant_id: Option<&str>,
@@ -1871,7 +1764,6 @@ impl AuthStore {
         };
         self.delete_user_in_tenant_inner(tenant_id, username, Some(&control))
     }
-
     fn delete_user_in_tenant_inner(
         &self,
         tenant_id: Option<&str>,
@@ -1912,7 +1804,6 @@ impl AuthStore {
             },
         )
     }
-
     pub fn change_password(
         &self,
         username: &str,
@@ -1921,7 +1812,6 @@ impl AuthStore {
     ) -> Result<(), AuthError> {
         self.change_password_in_tenant(None, username, old_password, new_password)
     }
-
     pub fn change_password_with_control_events(
         &self,
         username: &str,
@@ -1941,7 +1831,6 @@ impl AuthStore {
             config,
         )
     }
-
     pub fn change_password_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -1959,7 +1848,6 @@ impl AuthStore {
             )
         })
     }
-
     pub fn change_password_in_tenant_with_control_events(
         &self,
         tenant_id: Option<&str>,
@@ -1983,7 +1871,6 @@ impl AuthStore {
             Some(&control),
         )
     }
-
     pub fn set_password_by_admin(&self, id: &UserId, new_password: &str) -> Result<(), AuthError> {
         if new_password.is_empty() {
             return Err(AuthError::Forbidden("password cannot be empty".to_string()));
@@ -2008,7 +1895,6 @@ impl AuthStore {
         self.purge_sessions_for(id);
         self.persist_to_vault()
     }
-
     fn change_password_in_tenant_inner(
         &self,
         tenant_id: Option<&str>,
@@ -2064,11 +1950,9 @@ impl AuthStore {
             |_| self.restore_user_snapshot(&id, previous),
         )
     }
-
     pub fn change_role(&self, username: &str, new_role: Role) -> Result<(), AuthError> {
         self.change_role_in_tenant(None, username, new_role)
     }
-
     pub fn change_role_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -2079,7 +1963,6 @@ impl AuthStore {
             self.change_role_in_tenant_inner(tenant_id, username, new_role, control)
         })
     }
-
     pub fn change_role_in_tenant_with_control_events(
         &self,
         tenant_id: Option<&str>,
@@ -2096,7 +1979,6 @@ impl AuthStore {
         };
         self.change_role_in_tenant_inner(tenant_id, username, new_role, Some(&control))
     }
-
     fn change_role_in_tenant_inner(
         &self,
         tenant_id: Option<&str>,
@@ -2157,11 +2039,9 @@ impl AuthStore {
             |_| self.restore_user_snapshot(&id, previous),
         )
     }
-
     pub fn authenticate(&self, username: &str, password: &str) -> Result<Session, AuthError> {
         self.authenticate_in_tenant(None, username, password)
     }
-
     pub fn authenticate_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -2170,7 +2050,6 @@ impl AuthStore {
     ) -> Result<Session, AuthError> {
         self.password_login(tenant_id, username, password, true)
     }
-
     fn password_login(
         &self,
         tenant_id: Option<&str>,
@@ -2212,7 +2091,6 @@ impl AuthStore {
             }
         }
     }
-
     fn emit_auth_event(
         &self,
         kind: EventKind,
@@ -2259,7 +2137,6 @@ impl AuthStore {
             }
         }
     }
-
     fn authenticate_in_tenant_unaudited(
         &self,
         tenant_id: Option<&str>,
@@ -2300,7 +2177,6 @@ impl AuthStore {
             Some(signed_token) => signed_token,
             None => generate_session_token(),
         };
-
         let registry = if issue_bearer {
             self.credential_registry.read().clone()
         } else {
@@ -2377,15 +2253,12 @@ impl AuthStore {
                 let _ = self.persist_to_vault();
             }
         }
-
         Ok(session)
     }
-
     pub fn validate_token(&self, token: &str) -> Option<(String, Role)> {
         self.validate_token_full(token)
             .map(|(id, role)| (id.username, role))
     }
-
     pub fn validate_token_full(&self, token: &str) -> Option<(UserId, Role)> {
         let resolved = self.resolve_token_unchecked(token)?;
         if !self.principal_is_active(&resolved.0) {
@@ -2393,7 +2266,6 @@ impl AuthStore {
         }
         Some(resolved)
     }
-
     fn resolve_token_unchecked(&self, token: &str) -> Option<(UserId, Role)> {
         if token.starts_with("rs_") {
             if let Some(registry) = self.credential_registry.read().as_ref() {
@@ -2438,10 +2310,8 @@ impl AuthStore {
             }
             return Some((owner, role));
         }
-
         None
     }
-
     fn api_key_expired(&self, owner: &UserId, id: &str) -> bool {
         let Ok(users) = self.users.read() else {
             return true;
@@ -2452,22 +2322,18 @@ impl AuthStore {
             .map(|key| key.expires_at.is_some_and(|deadline| now_ms() >= deadline))
             .unwrap_or(true)
     }
-
     pub(crate) fn credential_account_stamp(&self, id: &UserId) -> Option<String> {
         self.users.read().ok()?.get(id).map(account_stamp)
     }
-
     fn account_login(&self, id: &UserId) -> Option<(String, Role)> {
         let users = self.users.read().ok()?;
         users.get(id).map(|user| (account_stamp(user), user.role))
     }
-
     fn has_api_key(&self, id: &str) -> bool {
         self.api_key_index
             .read()
             .is_ok_and(|index| index.contains_key(id))
     }
-
     fn login_expires_at(&self, id: &UserId, key: Option<&str>) -> Option<u128> {
         let user = self.user_attributes(id).valid_until;
         let key = key.and_then(|key| {
@@ -2477,7 +2343,6 @@ impl AuthStore {
         });
         [user, key].into_iter().flatten().min()
     }
-
     fn watch_account(self: &Arc<Self>, principal: &UserId) -> AccountWatch {
         let changes = self.account_changes.subscribe();
         AccountWatch {
@@ -2490,7 +2355,6 @@ impl AuthStore {
             ended: false,
         }
     }
-
     pub(crate) fn follow_account(
         self: &Arc<Self>,
         user: &UserId,
@@ -2501,14 +2365,12 @@ impl AuthStore {
         account.bind_bearer(token.unwrap_or_default());
         Some(account)
     }
-
     pub fn active_user_role(&self, id: &UserId) -> Option<Role> {
         if !self.principal_is_active(id) {
             return None;
         }
         self.users.read().ok()?.get(id).map(|user| user.role)
     }
-
     fn principal_is_active(&self, id: &UserId) -> bool {
         let enabled = match self.users.read() {
             Ok(users) => users.get(id).map(|u| u.enabled).unwrap_or(false),
@@ -2522,7 +2384,6 @@ impl AuthStore {
             None => true,
         }
     }
-
     pub fn create_api_key(
         &self,
         username: &str,
@@ -2531,7 +2392,6 @@ impl AuthStore {
     ) -> Result<ApiKey, AuthError> {
         self.create_api_key_in_tenant(None, username, name, role)
     }
-
     pub fn create_api_key_with_control_events(
         &self,
         username: &str,
@@ -2545,7 +2405,6 @@ impl AuthStore {
             None, username, name, role, ctx, ledger, config,
         )
     }
-
     pub fn create_api_key_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -2555,7 +2414,6 @@ impl AuthStore {
     ) -> Result<ApiKey, AuthError> {
         self.create_api_key_in_tenant_expiring(tenant_id, username, name, role, None)
     }
-
     pub fn create_api_key_in_tenant_expiring(
         &self,
         tenant_id: Option<&str>,
@@ -2570,7 +2428,6 @@ impl AuthStore {
             )
         })
     }
-
     pub fn create_api_key_in_tenant_with_control_events(
         &self,
         tenant_id: Option<&str>,
@@ -2588,7 +2445,6 @@ impl AuthStore {
         };
         self.create_api_key_in_tenant_inner(tenant_id, username, name, role, None, Some(&control))
     }
-
     fn create_api_key_in_tenant_unaudited(
         &self,
         tenant_id: Option<&str>,
@@ -2630,7 +2486,6 @@ impl AuthStore {
             ..stored
         })
     }
-
     fn create_api_key_in_tenant_inner(
         &self,
         tenant_id: Option<&str>,
@@ -2658,7 +2513,6 @@ impl AuthStore {
             |api_key| self.rollback_create_api_key(&id, &api_key.key),
         )
     }
-
     pub fn api_key_owner(&self, key: &str) -> Option<UserId> {
         let key_id = api_key_credential_id(key);
         self.api_key_index
@@ -2666,11 +2520,9 @@ impl AuthStore {
             .ok()
             .and_then(|index| index.get(&key_id).map(|(id, _)| id.clone()))
     }
-
     pub fn revoke_api_key(&self, key: &str) -> Result<(), AuthError> {
         self.run_with_default_control(false, |control| self.revoke_api_key_inner(key, control))
     }
-
     pub fn revoke_api_key_with_control_events(
         &self,
         key: &str,
@@ -2685,7 +2537,6 @@ impl AuthStore {
         };
         self.revoke_api_key_inner(key, Some(&control))
     }
-
     fn revoke_api_key_inner(
         &self,
         key: &str,
@@ -2749,7 +2600,6 @@ impl AuthStore {
             },
         )
     }
-
     pub fn revoke_session(&self, token: &str) -> Result<(), AuthError> {
         if let (Some(registry), Some((owner, key))) = (
             self.credential_registry.read().as_ref(),
@@ -2769,14 +2619,12 @@ impl AuthStore {
         }
         Ok(())
     }
-
     fn take_counted_session(&self, token: &str) -> bool {
         self.counted_session_tokens
             .write()
             .map(|mut tokens| tokens.remove(token))
             .unwrap_or(false)
     }
-
     pub fn purge_expired_sessions(&self) -> usize {
         let now = now_ms();
         self.unsaved_logins
@@ -2801,7 +2649,6 @@ impl AuthStore {
         }
         0
     }
-
     pub fn grant(
         &self,
         granter: &UserId,
@@ -2866,7 +2713,6 @@ impl AuthStore {
                  time, network or MFA conditions and without a deny on the same object"
             )));
         }
-
         let normalized_columns = columns.and_then(|cols| {
             let cleaned: Vec<String> = cols
                 .into_iter()
@@ -2885,7 +2731,6 @@ impl AuthStore {
             tenant,
             columns: normalized_columns,
         };
-
         let store = self.data_store();
         let _change = lock_changes(&store);
         match &principal {
@@ -2909,7 +2754,6 @@ impl AuthStore {
         self.invalidate_visible_collections_for_tenant(g.tenant.as_deref());
         self.persist_acl_to_kv()
     }
-
     fn may_delegate(
         &self,
         granter: &UserId,
@@ -2959,7 +2803,6 @@ impl AuthStore {
             !denied && (allowed || role_allows)
         })
     }
-
     pub fn revoke(
         &self,
         granter: &UserId,
@@ -2979,7 +2822,6 @@ impl AuthStore {
             scope,
         )
     }
-
     pub fn revoke_with_columns(
         &self,
         granter: &UserId,
@@ -3004,7 +2846,6 @@ impl AuthStore {
                 )));
             }
         }
-
         let revoke_cols = columns.filter(|cols| !cols.is_empty());
         let apply_revoke = |list: &mut Vec<Grant>| -> usize {
             let mut changed = 0usize;
@@ -3046,7 +2887,6 @@ impl AuthStore {
             });
             changed
         };
-
         let store = self.data_store();
         let _change = lock_changes(&store);
         let removed = match principal {
@@ -3076,7 +2916,6 @@ impl AuthStore {
         }
         Ok(removed)
     }
-
     pub fn can_unmask_column(
         &self,
         principal: &UserId,
@@ -3116,7 +2955,6 @@ impl AuthStore {
                 .ok()
                 .is_some_and(|list| list.iter().any(covers))
     }
-
     pub fn visible_collections_for_scope(
         &self,
         tenant: Option<&str>,
@@ -3148,19 +2986,15 @@ impl AuthStore {
             .insert(key, of, version, visible.clone());
         visible
     }
-
     pub fn auth_cache_stats(&self) -> super::scope_cache::AuthCacheStats {
         self.visible_collections_cache.stats()
     }
-
     pub fn invalidate_visible_collections_cache(&self) {
         self.visible_collections_cache.invalidate_all();
     }
-
     pub fn invalidate_visible_collections_for_tenant(&self, tenant: Option<&str>) {
         self.visible_collections_cache.invalidate_tenant(tenant);
     }
-
     pub fn effective_grants(&self, uid: &UserId) -> Vec<Grant> {
         let mut out = Vec::new();
         if let Ok(g) = self.grants.read() {
@@ -3173,7 +3007,6 @@ impl AuthStore {
         }
         out
     }
-
     pub fn check_grant(
         &self,
         ctx: &AuthzContext<'_>,
@@ -3231,7 +3064,6 @@ impl AuthStore {
         }
         result
     }
-
     pub fn set_user_attributes(
         &self,
         uid: &UserId,
@@ -3246,7 +3078,6 @@ impl AuthStore {
         self.invalidate_iam_cache(Some(uid));
         self.persist_acl_to_kv()
     }
-
     pub fn user_attributes(&self, uid: &UserId) -> UserAttributes {
         self.user_attributes
             .read()
@@ -3254,7 +3085,6 @@ impl AuthStore {
             .and_then(|m| m.get(uid).cloned())
             .unwrap_or_default()
     }
-
     pub fn add_user_to_group(&self, uid: &UserId, group: &str) -> Result<(), AuthError> {
         if group.trim().is_empty() {
             return Err(AuthError::Forbidden("group name cannot be empty".into()));
@@ -3266,19 +3096,16 @@ impl AuthStore {
         }
         self.set_user_attributes(uid, attrs)
     }
-
     pub fn remove_user_from_group(&self, uid: &UserId, group: &str) -> Result<(), AuthError> {
         let mut attrs = self.user_attributes(uid);
         attrs.groups.retain(|g| g != group);
         self.set_user_attributes(uid, attrs)
     }
-
     pub fn set_user_enabled(&self, uid: &UserId, enabled: bool) -> Result<(), AuthError> {
         self.run_with_default_control(false, |control| {
             self.set_user_enabled_inner(uid, enabled, control)
         })
     }
-
     pub fn disable_user(
         &self,
         username: &str,
@@ -3288,7 +3115,6 @@ impl AuthStore {
     ) -> Result<(), AuthError> {
         self.disable_user_in_tenant(None, username, ctx, ledger, config)
     }
-
     pub fn disable_user_in_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -3305,7 +3131,6 @@ impl AuthStore {
         };
         self.set_user_enabled_inner(&uid, false, Some(&control))
     }
-
     fn revoke_durable_grants(&self, id: &UserId) -> Result<(), AuthError> {
         if let Some(registry) = self.credential_registry.read().as_ref() {
             *self
@@ -3322,7 +3147,6 @@ impl AuthStore {
         }
         Ok(())
     }
-
     fn keep_unsaved_login(
         &self,
         key: &str,
@@ -3342,13 +3166,11 @@ impl AuthStore {
         }
         Ok(())
     }
-
     fn report_saved_login(&self) {
         if std::mem::take(&mut self.unsaved_logins.lock().reported) {
             tracing::info!("logins are saved again");
         }
     }
-
     fn purge_sessions_for(&self, uid: &UserId) {
         if let Ok(mut sessions) = self.sessions.write() {
             let tokens: Vec<String> = sessions
@@ -3367,7 +3189,6 @@ impl AuthStore {
             }
         }
     }
-
     fn set_user_enabled_inner(
         &self,
         uid: &UserId,
@@ -3412,7 +3233,6 @@ impl AuthStore {
             |_| self.restore_user_snapshot(uid, previous),
         )
     }
-
     fn run_with_default_control<T>(
         &self,
         bootstrap: bool,
@@ -3438,7 +3258,6 @@ impl AuthStore {
         };
         run(Some(&control))
     }
-
     fn run_user_mutation<T>(
         &self,
         control: Option<&UserLifecycleControl<'_>>,
@@ -3460,7 +3279,6 @@ impl AuthStore {
             rollback,
         )
     }
-
     fn run_controlled_mutation<T>(
         &self,
         control: Option<&UserLifecycleControl<'_>>,
@@ -3517,7 +3335,6 @@ impl AuthStore {
             }
         }
     }
-
     fn rollback_create_user(&self, id: &UserId) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -3526,7 +3343,6 @@ impl AuthStore {
         }
         let _ = self.persist_to_vault();
     }
-
     fn rollback_bootstrap(&self, id: &UserId) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -3536,7 +3352,6 @@ impl AuthStore {
         self.refresh_iam_kv();
         self.rollback_create_user(id);
     }
-
     fn attach_first_admin_policy(&self, admin: &UserId) -> Result<(), AuthError> {
         self.policies.write().map_err(lock_err)?.insert(
             FIRST_ADMIN_ALLOW_ALL_POLICY.to_string(),
@@ -3551,13 +3366,11 @@ impl AuthStore {
         self.refresh_iam_kv();
         Ok(())
     }
-
     fn refresh_iam_kv(&self) {
         self.invalidate_all_iam_cache();
         self.invalidate_visible_collections_cache();
         self.set_vault_kv("red.iam.", self.iam_kv_entries());
     }
-
     fn user_rights(&self, id: &UserId) -> UserRights {
         UserRights {
             grants: rlock(&self.grants).get(id).cloned(),
@@ -3565,7 +3378,6 @@ impl AuthStore {
             policies: rlock(&self.user_attachments).get(id).cloned(),
         }
     }
-
     fn set_user_rights(&self, id: &UserId, rights: UserRights) {
         fn set<T>(map: &RwLock<HashMap<UserId, T>>, id: &UserId, value: Option<T>) {
             let mut map = wlock(map);
@@ -3581,7 +3393,6 @@ impl AuthStore {
         self.set_vault_kv("red.acl.", self.acl_kv_entries());
         self.refresh_iam_kv();
     }
-
     fn restore_user_snapshot(&self, id: &UserId, previous: Option<User>) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -3593,7 +3404,6 @@ impl AuthStore {
         self.index_user_api_keys(id, &user);
         let _ = self.persist_to_vault();
     }
-
     fn user_delete_rollback_snapshot(
         &self,
         id: &UserId,
@@ -3614,7 +3424,6 @@ impl AuthStore {
             .unwrap_or_default();
         Some((user, sessions, self.user_rights(id)))
     }
-
     fn restore_deleted_user(
         &self,
         id: &UserId,
@@ -3632,7 +3441,6 @@ impl AuthStore {
         }
         let _ = self.persist_to_vault();
     }
-
     fn rollback_create_api_key(&self, id: &UserId, key: &str) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -3648,7 +3456,6 @@ impl AuthStore {
         }
         let _ = self.persist_to_vault();
     }
-
     fn api_key_rollback_snapshot(&self, key: &str) -> Option<(UserId, ApiKey)> {
         let key = api_key_credential_id(key);
         let users = self.users.read().ok()?;
@@ -3660,7 +3467,6 @@ impl AuthStore {
                 .map(|api_key| (id.clone(), api_key))
         })
     }
-
     fn restore_api_key(&self, id: &UserId, api_key: ApiKey) {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -3677,7 +3483,6 @@ impl AuthStore {
         }
         let _ = self.persist_to_vault();
     }
-
     fn remove_api_key_index_entries(&self, user: &User) {
         if let Ok(mut idx) = self.api_key_index.write() {
             for api_key in &user.api_keys {
@@ -3685,7 +3490,6 @@ impl AuthStore {
             }
         }
     }
-
     fn index_user_api_keys(&self, id: &UserId, user: &User) {
         if let Ok(mut idx) = self.api_key_index.write() {
             for api_key in &user.api_keys {
@@ -3693,7 +3497,6 @@ impl AuthStore {
             }
         }
     }
-
     pub fn authenticate_with_attrs(
         &self,
         tenant_id: Option<&str>,
@@ -3712,7 +3515,6 @@ impl AuthStore {
         wlock(&self.counted_session_tokens).insert(session.token.clone());
         Ok(session)
     }
-
     pub fn authenticate_active(
         &self,
         tenant_id: Option<&str>,
@@ -3729,7 +3531,6 @@ impl AuthStore {
         }
         self.authenticate_in_tenant(tenant_id, username, password)
     }
-
     pub fn authenticate_connection(
         self: &Arc<Self>,
         tenant_id: Option<&str>,
@@ -3747,7 +3548,6 @@ impl AuthStore {
         };
         Ok((session, lease))
     }
-
     pub(crate) fn finish_pg_scram(
         self: &Arc<Self>,
         id: &UserId,
@@ -3778,7 +3578,6 @@ impl AuthStore {
             }
         }
     }
-
     pub fn acquire_connection_lease(
         self: &Arc<Self>,
         principal: &UserId,
@@ -3794,7 +3593,6 @@ impl AuthStore {
             account,
         })
     }
-
     fn reserve_connection_slot(&self, uid: &UserId) -> Result<(), AuthError> {
         let attrs = self.user_attributes(uid);
         if let Some(deadline) = attrs.valid_until {
@@ -3819,7 +3617,6 @@ impl AuthStore {
         counts.insert(uid.clone(), current.saturating_add(1));
         Ok(())
     }
-
     pub fn decrement_session_count(&self, uid: &UserId) {
         if let Ok(mut counts) = self.session_count_by_user.write() {
             if let Some(c) = counts.get_mut(uid) {
@@ -3827,7 +3624,6 @@ impl AuthStore {
             }
         }
     }
-
     pub fn rehydrate_acl(&self) {
         let kv_snapshot: Vec<(String, String)> = self
             .vault_kv
@@ -3843,7 +3639,6 @@ impl AuthStore {
                     .collect()
             })
             .unwrap_or_default();
-
         let (mut public_grants, mut grants, mut attributes) =
             (Vec::new(), HashMap::new(), HashMap::new());
         for (k, v) in kv_snapshot {
@@ -3869,11 +3664,9 @@ impl AuthStore {
         *wlock(&self.user_attributes) = attributes;
         wlock(&self.permission_cache).clear();
     }
-
     fn persist_acl_to_kv(&self) -> Result<(), AuthError> {
         self.vault_kv_replace("red.acl.", self.acl_kv_entries())
     }
-
     fn acl_kv_entries(&self) -> Vec<(String, String)> {
         let mut entries = vec![(
             "red.acl.public_grants".to_string(),
@@ -3893,11 +3686,9 @@ impl AuthStore {
         }
         entries
     }
-
     fn invalidate_permission_cache(&self, uid: Option<&UserId>) {
         invalidate_user_cache(&self.permission_cache, uid);
     }
-
     pub fn put_policy_with_control_events(
         &self,
         p: Policy,
@@ -3942,7 +3733,6 @@ impl AuthStore {
             let _ = self.invalidate_and_persist_iam();
         })
     }
-
     pub fn delete_policy_with_control_events(
         &self,
         id: &str,
@@ -3970,7 +3760,6 @@ impl AuthStore {
             }
         })
     }
-
     pub fn attach_policy_with_control_events(
         &self,
         principal: PrincipalRef,
@@ -4002,7 +3791,6 @@ impl AuthStore {
             self.restore_policy_attachments(ua, ga)
         })
     }
-
     pub fn detach_policy_with_control_events(
         &self,
         principal: PrincipalRef,
@@ -4030,7 +3818,6 @@ impl AuthStore {
             self.restore_policy_attachments(ua, ga)
         })
     }
-
     fn check_managed_policy_mutation(
         &self,
         control: &PolicyMutationControl<'_>,
@@ -4069,7 +3856,6 @@ impl AuthStore {
         }
         Ok(())
     }
-
     fn finish_policy_mutation(
         &self,
         control: &PolicyMutationControl<'_>,
@@ -4093,7 +3879,6 @@ impl AuthStore {
             }
         }
     }
-
     fn check_self_lock_invariant_for_attach(&self, _policy_id: &str) -> Option<String> {
         use crate::auth::self_lock_guard::{
             check_self_lock_invariant, format_block_error, InvariantOutcome,
@@ -4105,7 +3890,6 @@ impl AuthStore {
             InvariantOutcome::Blocked { .. } => format_block_error(&outcome),
         }
     }
-
     fn emit_policy_event(
         &self,
         control: &PolicyMutationControl<'_>,
@@ -4135,7 +3919,6 @@ impl AuthStore {
             outcome == Outcome::Allowed && control.config.require_persistence(),
         )
     }
-
     fn snapshot_policy_attachments(
         &self,
     ) -> (HashMap<UserId, Vec<String>>, HashMap<String, Vec<String>>) {
@@ -4150,13 +3933,11 @@ impl AuthStore {
                 .unwrap_or_default(),
         )
     }
-
     fn invalidate_and_persist_iam(&self) -> Result<(), AuthError> {
         wlock(&self.iam_effective_cache).clear();
         self.invalidate_visible_collections_cache();
         self.persist_iam_to_kv()
     }
-
     fn restore_policy_attachments(
         &self,
         user_attachments: HashMap<UserId, Vec<String>>,
@@ -4166,7 +3947,6 @@ impl AuthStore {
         *wlock(&self.group_attachments) = group_attachments;
         let _ = self.invalidate_and_persist_iam();
     }
-
     pub fn put_policy(&self, p: Policy) -> Result<(), AuthError> {
         if p.id.starts_with("_grant_") || p.id.starts_with("_default_") {
             return Err(AuthError::Forbidden(format!(
@@ -4176,15 +3956,12 @@ impl AuthStore {
         }
         self.put_policy_internal(p)
     }
-
     pub fn put_policy_internal(&self, p: Policy) -> Result<(), AuthError> {
         self.store_policy(p, true)
     }
-
     pub(crate) fn ensure_rest_insert_policy(&self, p: Policy) -> Result<(), AuthError> {
         self.store_policy(p, false)
     }
-
     fn store_policy(&self, p: Policy, replace: bool) -> Result<(), AuthError> {
         p.validate()
             .map_err(|e| AuthError::Forbidden(format!("invalid policy `{}`: {e}", p.id)))?;
@@ -4210,11 +3987,9 @@ impl AuthStore {
             .store(true, Ordering::Release);
         self.invalidate_and_persist_iam()
     }
-
     pub fn iam_authorization_enabled(&self) -> bool {
         self.iam_authorization_enabled.load(Ordering::Acquire)
     }
-
     pub fn delete_policy(&self, id: &str) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -4225,7 +4000,6 @@ impl AuthStore {
         prune_policy_attachments(&self.group_attachments, id);
         self.invalidate_and_persist_iam()
     }
-
     pub fn list_policies(&self) -> Vec<Arc<Policy>> {
         let Ok(map) = self.policies.read() else {
             return Vec::new();
@@ -4234,11 +4008,9 @@ impl AuthStore {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
-
     pub fn get_policy(&self, id: &str) -> Option<Arc<Policy>> {
         self.policies.read().ok().and_then(|m| m.get(id).cloned())
     }
-
     pub fn group_policies(&self, group: &str) -> Vec<Arc<Policy>> {
         let (Ok(p_map), Ok(ga_map)) = (self.policies.read(), self.group_attachments.read()) else {
             return Vec::new();
@@ -4252,7 +4024,6 @@ impl AuthStore {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
-
     pub(crate) fn delete_unattached_grant_policies(
         &self,
         revoker_tenant: Option<&str>,
@@ -4278,7 +4049,6 @@ impl AuthStore {
         }
         Ok(())
     }
-
     pub fn revoke_synthetic_grant_policies(
         &self,
         principal: &GrantPrincipal,
@@ -4333,7 +4103,6 @@ impl AuthStore {
         }
         Ok(count)
     }
-
     pub fn apply_policy_break_glass(&self, boot_ts_ms: u128) -> Result<(), AuthError> {
         use crate::auth::self_lock_guard::{
             break_glass_audit_fields, unlock_policy, PLATFORM_OWNER_UNLOCK_POLICY_ID,
@@ -4392,7 +4161,6 @@ impl AuthStore {
         );
         Ok(())
     }
-
     pub fn attach_policy(&self, principal: PrincipalRef, policy_id: &str) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -4425,7 +4193,6 @@ impl AuthStore {
         }
         self.persist_iam_to_kv()
     }
-
     pub fn detach_policy(&self, principal: PrincipalRef, policy_id: &str) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -4455,7 +4222,6 @@ impl AuthStore {
         }
         self.persist_iam_to_kv()
     }
-
     fn collect_user_policies(&self, user: &UserId, include_public: bool) -> Vec<Arc<Policy>> {
         let (Ok(policies), Ok(ua), Ok(ga)) = (
             self.policies.read(),
@@ -4476,7 +4242,6 @@ impl AuthStore {
             .filter_map(|id| policies.get(id).cloned())
             .collect()
     }
-
     pub fn effective_policies(&self, user: &UserId) -> Arc<[Arc<Policy>]> {
         use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
         if VisitorInsert::active() {
@@ -4502,11 +4267,9 @@ impl AuthStore {
         }
         out
     }
-
     pub(super) fn own_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
         self.collect_user_policies(user, false)
     }
-
     pub(crate) fn may_replicate(&self, principal: &UserId, action: &str) -> bool {
         principal.tenant.is_none()
             && matches!(
@@ -4520,7 +4283,6 @@ impl AuthStore {
                 iam_policies::Decision::Allow { .. } | iam_policies::Decision::AdminBypass
             )
     }
-
     pub fn simulate(
         &self,
         principal: &UserId,
@@ -4546,7 +4308,6 @@ impl AuthStore {
         let refs: Vec<&Policy> = pols.iter().map(|p| p.as_ref()).collect();
         iam_policies::simulate(&refs, action, resource, &ctx)
     }
-
     fn evaluate_policy(
         &self,
         principal: &UserId,
@@ -4558,7 +4319,6 @@ impl AuthStore {
         let refs: Vec<&Policy> = pols.iter().map(|p| p.as_ref()).collect();
         iam_policies::evaluate(&refs, action, resource, ctx)
     }
-
     pub fn check_policy_authz(
         &self,
         principal: &UserId,
@@ -4571,7 +4331,6 @@ impl AuthStore {
             iam_policies::Decision::Allow { .. } | iam_policies::Decision::AdminBypass
         )
     }
-
     pub fn check_policy_authz_with_role(
         &self,
         principal: &UserId,
@@ -4596,13 +4355,11 @@ impl AuthStore {
             },
         }
     }
-
     pub fn role_permits(&self, role: Role, action: &str) -> bool {
         (!self.iam_authorization_enabled()
             || self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac)
             && legacy_rbac_decision(role, action)
     }
-
     pub fn role_opens_table(&self, ctx: &AuthzContext<'_>, table: &str) -> bool {
         self.role_permits(ctx.effective_role, "select")
             && (self.iam_authorization_enabled()
@@ -4610,17 +4367,14 @@ impl AuthStore {
                     .check_grant(ctx, Action::Select, &Resource::table_from_name(table))
                     .is_ok())
     }
-
     pub fn enforcement_mode(&self) -> PolicyEnforcementMode {
         *rlock(&self.enforcement_mode)
     }
-
     pub fn set_enforcement_mode(&self, mode: PolicyEnforcementMode) -> PolicyEnforcementMode {
         let previous = self.enforcement_mode();
         let _ = self.try_set_enforcement_mode(mode);
         previous
     }
-
     pub fn try_set_enforcement_mode(&self, mode: PolicyEnforcementMode) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -4631,14 +4385,12 @@ impl AuthStore {
             .insert(ENFORCEMENT_MODE_KEY.into(), mode.as_str().into());
         self.persist_to_vault()
     }
-
     pub fn take_legacy_rbac_warn_once(&self) -> bool {
         self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac
             && !self
                 .legacy_rbac_boot_warn_emitted
                 .swap(true, Ordering::AcqRel)
     }
-
     pub fn check_column_projection_authz(
         &self,
         principal: &UserId,
@@ -4649,15 +4401,12 @@ impl AuthStore {
         let refs: Vec<&Policy> = pols.iter().map(|p| p.as_ref()).collect();
         ColumnPolicyGate::new(&refs).evaluate(request, ctx)
     }
-
     fn invalidate_iam_cache(&self, uid: Option<&UserId>) {
         invalidate_user_cache(&self.iam_effective_cache, uid);
     }
-
     pub fn invalidate_all_iam_cache(&self) {
         self.invalidate_iam_cache(None);
     }
-
     pub fn rehydrate_iam(&self) {
         let stored_enabled = self.vault_kv_get("red.iam.enabled").map(|v| v == "true");
         let mut enabled = stored_enabled.unwrap_or(false);
@@ -4703,13 +4452,11 @@ impl AuthStore {
             );
         }
     }
-
     fn persist_iam_to_kv(&self) -> Result<(), AuthError> {
         let store = self.data_store();
         let _change = lock_changes(&store);
         self.vault_kv_replace("red.iam.", self.iam_kv_entries())
     }
-
     fn iam_kv_entries(&self) -> Vec<(String, String)> {
         let enabled = if self.iam_authorization_enabled() {
             "true"
@@ -5281,13 +5028,11 @@ pub(crate) const LOGIN_ENDINGS: [(&str, fn(&AuthStore)); 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-
     type Hook = (&'static str, Box<dyn FnOnce()>);
     thread_local! {
         static RIGHTS_WERE_READ: std::cell::RefCell<Option<Hook>> =
             const { std::cell::RefCell::new(None) };
     }
-
     pub(super) fn rights_were_read(kind: &'static str) {
         let hook = RIGHTS_WERE_READ.with(|hook| {
             let mut hook = hook.borrow_mut();
@@ -5297,7 +5042,6 @@ mod tests {
             hook();
         }
     }
-
     fn change_while_asking(
         kind: &'static str,
         change: impl FnOnce() + Send + 'static,
@@ -5318,9 +5062,7 @@ mod tests {
         let changing = thread.try_recv().expect("");
         changing.join().unwrap();
     }
-
     struct AnnReadsOrders(Arc<AuthStore>);
-
     impl AnnReadsOrders {
         fn new() -> Self {
             let store = Arc::new(store_with_user("ann", "made-up pass", Role::Read));
@@ -5335,7 +5077,6 @@ mod tests {
             );
             Self(store)
         }
-
         fn has_the_grant(&self) -> bool {
             let ctx = AuthzContext {
                 principal: "ann",
@@ -5346,18 +5087,15 @@ mod tests {
                 .check_grant(&ctx, Action::Select, &tbl("orders"))
                 .is_ok()
         }
-
         fn sees_the_table(&self) -> bool {
             !self
                 .0
                 .visible_collections_for_scope(None, Role::Read, "ann", &["orders".to_string()])
                 .is_empty()
         }
-
         fn has_the_policy(&self) -> bool {
             !self.0.effective_policies(&uid("ann")).is_empty()
         }
-
         fn loses(
             &self,
             kind: &'static str,
@@ -5369,7 +5107,6 @@ mod tests {
             assert!(!has(self));
         }
     }
-
     fn revoke_from_ann(store: &AuthStore) {
         let removed = store.revoke(
             &uid("root"),
@@ -5380,14 +5117,12 @@ mod tests {
         );
         assert_eq!(removed.unwrap(), 1);
     }
-
     fn another_ann(store: &AuthStore) {
         store.delete_user("ann").unwrap();
         store
             .create_user("ann", "another pass", Role::Read)
             .unwrap();
     }
-
     fn read_rights_without_ann(store: &AuthStore) {
         let grants = format!("red.acl.grants.{}", encode_uid(&uid("ann")));
         let without = |entries: Vec<(String, String)>| {
@@ -5401,12 +5136,10 @@ mod tests {
         store.rehydrate_acl();
         store.rehydrate_iam();
     }
-
     #[test]
     fn a_grant_taken_away_during_a_check_does_not_come_back() {
         AnnReadsOrders::new().loses("grants", AnnReadsOrders::has_the_grant, revoke_from_ann);
     }
-
     #[test]
     fn a_table_taken_away_during_a_check_does_not_come_back() {
         AnnReadsOrders::new().loses(
@@ -5415,7 +5148,6 @@ mod tests {
             revoke_from_ann,
         );
     }
-
     #[test]
     fn a_policy_taken_away_during_a_check_does_not_come_back() {
         AnnReadsOrders::new().loses("policies", AnnReadsOrders::has_the_policy, |store| {
@@ -5424,17 +5156,14 @@ mod tests {
                 .unwrap()
         });
     }
-
     #[test]
     fn a_later_user_does_not_get_the_grant_of_a_deleted_one() {
         AnnReadsOrders::new().loses("grants", AnnReadsOrders::has_the_grant, another_ann);
     }
-
     #[test]
     fn a_later_user_does_not_get_the_policy_of_a_deleted_one() {
         AnnReadsOrders::new().loses("policies", AnnReadsOrders::has_the_policy, another_ann);
     }
-
     #[test]
     fn a_grant_that_a_replica_reads_as_gone_does_not_come_back() {
         AnnReadsOrders::new().loses(
@@ -5443,7 +5172,6 @@ mod tests {
             read_rights_without_ann,
         );
     }
-
     #[test]
     fn a_policy_that_a_replica_reads_as_gone_does_not_come_back() {
         AnnReadsOrders::new().loses(
@@ -5452,7 +5180,6 @@ mod tests {
             read_rights_without_ann,
         );
     }
-
     fn test_config() -> AuthConfig {
         AuthConfig {
             enabled: true,
@@ -5464,25 +5191,20 @@ mod tests {
             oauth: Default::default(),
         }
     }
-
     fn new_store() -> AuthStore {
         AuthStore::new(test_config())
     }
-
     fn store_with_user(username: &str, password: &str, role: Role) -> AuthStore {
         let store = new_store();
         store.create_user(username, password, role).unwrap();
         store
     }
-
     fn uid(name: &str) -> UserId {
         UserId::platform(name)
     }
-
     fn tbl(name: &str) -> Resource {
         Resource::table_from_name(name)
     }
-
     fn grant_select(
         store: &AuthStore,
         principal: GrantPrincipal,
@@ -5501,30 +5223,25 @@ mod tests {
             )
             .unwrap();
     }
-
     fn policy_json(id: &str, effect: &str, actions: &str, resources: &str) -> String {
         format!(
             r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}","actions":[{actions}],"resources":[{resources}]}}]}}"#
         )
     }
-
     fn put_policy_json(store: &AuthStore, json: &str) {
         store
             .put_policy(Policy::from_json_str(json).unwrap())
             .unwrap();
     }
-
     fn attach_policy_json(store: &AuthStore, id_ref: &UserId, policy_id: &str, json: &str) {
         put_policy_json(store, json);
         store
             .attach_policy(PrincipalRef::User(id_ref.clone()), policy_id)
             .unwrap();
     }
-
     fn assert_invalid_creds<T>(res: Result<T, AuthError>) {
         assert!(matches!(res, Err(AuthError::InvalidCredentials)));
     }
-
     fn vault_fixture() -> (tempfile::TempDir, Arc<Pager>, impl Fn() -> AuthStore) {
         use crate::storage::engine::pager::PagerConfig;
         let dir = tempfile::tempdir().unwrap();
@@ -5540,13 +5257,11 @@ mod tests {
         };
         (dir, pager, open)
     }
-
     fn attach_ledger(store: &AuthStore) -> Arc<RecordingLedger> {
         let ledger = Arc::new(RecordingLedger(std::sync::Mutex::new(Vec::new())));
         store.configure_control_events(ledger.clone(), ControlEventConfig::default());
         ledger
     }
-
     #[test]
     fn test_create_and_list_users() {
         let store = store_with_user("alice", "pass1", Role::Admin);
@@ -5557,16 +5272,13 @@ mod tests {
             assert!(u.password_hash.is_empty());
         }
     }
-
     #[test]
     fn test_create_duplicate_user() {
         let store = store_with_user("alice", "pass", Role::Admin);
         let err = store.create_user("alice", "pass2", Role::Read).unwrap_err();
         assert!(matches!(err, AuthError::UserExists(_)));
     }
-
     struct RecordingLedger(std::sync::Mutex<Vec<(String, String)>>);
-
     impl ControlEventLedger for RecordingLedger {
         fn emit(
             &self,
@@ -5583,7 +5295,6 @@ mod tests {
             Ok(crate::runtime::control_events::EventId("evt".to_string()))
         }
     }
-
     #[test]
     fn logins_land_in_the_control_event_ledger() {
         let store = store_with_user("dave", "pw", Role::Read);
@@ -5602,7 +5313,6 @@ mod tests {
             2
         );
     }
-
     #[test]
     fn api_keys_are_hashed_at_rest_and_expire() {
         let store = store_with_user("erin", "pw", Role::Write);
@@ -5611,7 +5321,6 @@ mod tests {
             .create_api_key_in_tenant_expiring(None, "erin", "ci", Role::Read, Some(u128::MAX))
             .unwrap();
         assert!(key.key.starts_with("rk_"));
-
         let stored = store.users.read().unwrap()[&owner].api_keys[0].clone();
         assert_eq!(stored.expires_at, Some(u128::MAX));
         assert!(stored.key.starts_with("rkh_"));
@@ -5630,7 +5339,6 @@ mod tests {
         store.revoke_api_key(&stored.key).unwrap();
         assert!(store.revoke_api_key(&key.key).is_err());
     }
-
     #[test]
     fn revoke_is_clamped_to_the_granter_tenant() {
         let store = new_store();
@@ -5656,7 +5364,6 @@ mod tests {
             )
             .unwrap();
     }
-
     #[test]
     fn b178_permission_cache_keeps_other_tenants_public_grants_out() {
         let store = new_store();
@@ -5677,7 +5384,6 @@ mod tests {
         assert!(select("orders") && select("orders"));
         assert!(!select("acme_catalog"));
     }
-
     #[test]
     fn b393_only_a_grant_that_opens_an_object_ends_the_role_rights() {
         let store = new_store();
@@ -5707,7 +5413,6 @@ mod tests {
         grant(vec![Action::Select, Action::Unmask], None);
         assert!(!ben(Action::Select) && !ben(Action::Update));
     }
-
     #[test]
     fn role_change_revokes_sessions_minted_under_the_old_role() {
         let store = store_with_user("carol", "pw", Role::Write);
@@ -5716,7 +5421,6 @@ mod tests {
         store.change_role("carol", Role::Read).unwrap();
         assert!(store.validate_token(&session.token).is_none());
     }
-
     #[test]
     fn test_authenticate_and_validate() {
         let store = store_with_user("alice", "secret", Role::Write);
@@ -5727,14 +5431,12 @@ mod tests {
             ("alice".to_string(), Role::Write)
         );
     }
-
     #[test]
     fn test_authenticate_wrong_password() {
         assert_invalid_creds(
             store_with_user("alice", "secret", Role::Read).authenticate("alice", "wrong"),
         );
     }
-
     #[test]
     fn unknown_disabled_and_wrong_password_logins_share_the_public_error() {
         let store = store_with_user("alice", "secret", Role::Read);
@@ -5748,7 +5450,6 @@ mod tests {
             assert_invalid_creds(store.authenticate(u, p));
         }
     }
-
     #[test]
     fn test_api_key_lifecycle() {
         let store = store_with_user("alice", "pass", Role::Admin);
@@ -5763,7 +5464,6 @@ mod tests {
         store.revoke_api_key(&key.key).unwrap();
         assert!(store.validate_token(&key.key).is_none());
     }
-
     #[test]
     fn test_api_key_role_exceeded() {
         let store = store_with_user("bob", "pass", Role::Read);
@@ -5772,7 +5472,6 @@ mod tests {
             Err(AuthError::RoleExceeded { .. })
         ));
     }
-
     #[test]
     fn test_change_password() {
         let store = store_with_user("alice", "old", Role::Write);
@@ -5780,7 +5479,6 @@ mod tests {
         assert!(store.authenticate("alice", "old").is_err());
         assert!(store.authenticate("alice", "new").is_ok());
     }
-
     #[test]
     fn test_change_role() {
         let store = store_with_user("alice", "pass", Role::Admin);
@@ -5791,7 +5489,6 @@ mod tests {
         assert_eq!(alice.role, Role::Read);
         assert_eq!(alice.api_keys[0].role, Role::Read);
     }
-
     #[test]
     fn test_admin_user_mutations_are_policy_controlled_not_flag_guarded() {
         let store = new_store();
@@ -5812,7 +5509,6 @@ mod tests {
         assert!(store.validate_token(&key.key).is_none());
         store.delete_user("system").unwrap();
     }
-
     #[test]
     fn test_user_lifecycle_deny_policy_blocks_cloud_admin_deletion() {
         let store = store_with_user("cloud-admin", "pass", Role::Admin);
@@ -5858,7 +5554,6 @@ mod tests {
             &uid("someone-else"),
         ));
     }
-
     #[test]
     fn admin_user_lifecycle_keeps_role_baseline_in_policy_only_mode() {
         let store = store_with_user("admin", "pass", Role::Admin);
@@ -5871,7 +5566,6 @@ mod tests {
             &uid("alice"),
         ));
     }
-
     #[test]
     fn test_regular_user_mutations_still_work() {
         let store = store_with_user("alice", "old", Role::Admin);
@@ -5884,7 +5578,6 @@ mod tests {
         store.delete_user("alice").unwrap();
         assert_invalid_creds(store.authenticate("alice", "new"));
     }
-
     #[test]
     fn test_delete_user() {
         let store = store_with_user("alice", "pass", Role::Admin);
@@ -5895,7 +5588,6 @@ mod tests {
         assert!(store.validate_token(&session.token).is_none());
         assert!(store.list_users().is_empty());
     }
-
     #[test]
     fn a_new_user_does_not_get_the_rights_of_a_deleted_one() {
         let (_dir, _pager, open) = vault_fixture();
@@ -5942,7 +5634,6 @@ mod tests {
             assert_eq!(rights(&store, &other_ann), (true, 1, 1));
         }
     }
-
     #[test]
     fn test_revoke_session() {
         let store = store_with_user("alice", "pass", Role::Read);
@@ -5950,7 +5641,6 @@ mod tests {
         store.revoke_session(&session.token).unwrap();
         assert!(store.validate_token(&session.token).is_none());
     }
-
     #[test]
     fn test_password_hash_format() {
         let hash = hash_password("test");
@@ -5962,7 +5652,6 @@ mod tests {
         assert!(!verify_password("wrong", &hash));
         assert!(!password_hash_needs_upgrade(&hash));
     }
-
     #[test]
     fn legacy_password_hashes_still_verify_and_upgrade_on_login() {
         let salt = random_bytes(16);
@@ -5971,7 +5660,6 @@ mod tests {
         assert!(verify_password("hunter2", &legacy));
         assert!(!verify_password("wrong", &legacy));
         assert!(password_hash_needs_upgrade(&legacy));
-
         let store = store_with_user("erin", "placeholder", Role::Write);
         let erin = UserId::platform("erin");
         store
@@ -5986,14 +5674,12 @@ mod tests {
         assert!(stored.starts_with("$argon2id$v=19$"));
         assert!(store.authenticate("erin", "hunter2").is_ok());
     }
-
     #[test]
     fn test_constant_time_eq() {
         assert!(constant_time_eq(b"hello", b"hello"));
         assert!(!constant_time_eq(b"hello", b"world"));
         assert!(!constant_time_eq(b"short", b"longer"));
     }
-
     #[test]
     fn test_bootstrap_seals_permanently() {
         let store = new_store();
@@ -6011,7 +5697,6 @@ mod tests {
         assert_eq!(store.list_users().len(), 1);
         assert_eq!(store.list_users()[0].username, "admin");
     }
-
     #[test]
     fn first_admin_policy_is_saved_with_policy_checks_still_off() {
         let (_dir, _pager, open) = vault_fixture();
@@ -6039,7 +5724,6 @@ mod tests {
         assert!(restarted.iam_authorization_enabled());
         assert!(may_write_config(&restarted, "admin"));
     }
-
     #[test]
     fn certificate_delivery_failure_precedes_vault_activation() {
         use crate::storage::engine::pager::PagerConfig;
@@ -6064,7 +5748,6 @@ mod tests {
         assert!(store.list_users().is_empty());
         assert!(!Vault::has_saved_state(&pager));
     }
-
     #[test]
     fn open_connections_end_when_their_account_changes() {
         let store = Arc::new(new_store());
@@ -6073,7 +5756,6 @@ mod tests {
         }
         let id = UserId::platform("alice");
         let connect = || store.acquire_connection_lease(&id).unwrap();
-
         let lease = connect();
         let mut account = lease.account();
         store.delete_user("bob").unwrap();
@@ -6082,11 +5764,9 @@ mod tests {
         store.set_password_by_admin(&id, "new-pass").unwrap();
         assert!(account.ended());
         assert!(!connect().account().ended());
-
         let lease = connect();
         store.change_role("alice", Role::Read).unwrap();
         assert!(lease.account().ended());
-
         let key = store.create_api_key("alice", "app", Role::Read).unwrap();
         let (mut with_key, without_key) = (connect(), connect());
         with_key.bind_bearer(&key.key);
@@ -6096,7 +5776,6 @@ mod tests {
         store.delete_user("alice").unwrap();
         assert!(without_key.account().ended());
     }
-
     #[tokio::test]
     async fn open_connections_end_when_their_login_expires() {
         let store = Arc::new(store_with_user("alice", "pass", Role::Write));
@@ -6120,7 +5799,6 @@ mod tests {
                 .unwrap();
             assert!(account.ended());
         }
-
         let (mut with_key, without_key) = (connect(), connect());
         let key = store
             .create_api_key_in_tenant_expiring(None, "alice", "app", Role::Read, Some(soon()))
@@ -6139,7 +5817,6 @@ mod tests {
         expire_user_at(Some(1));
         assert!(account.ended());
     }
-
     #[test]
     fn revoking_a_key_with_a_vault_returns_and_survives_a_reopen() {
         let (_dir, _pager, open) = vault_fixture();
@@ -6163,13 +5840,11 @@ mod tests {
             assert!(store.validate_token(&kept.key).is_some());
         }
     }
-
     #[test]
     fn test_bootstrap_after_manual_user_creation() {
         let store = store_with_user("existing", "pass", Role::Read);
         assert!(!store.needs_bootstrap());
     }
-
     #[test]
     fn test_same_username_two_tenants_distinct() {
         let store = new_store();
@@ -6193,7 +5868,6 @@ mod tests {
             .authenticate_in_tenant(Some("globex"), "alice", "pw-acme")
             .is_err());
     }
-
     #[test]
     fn test_session_carries_tenant() {
         let store = new_store();
@@ -6210,7 +5884,6 @@ mod tests {
             (Some("acme"), "alice", Role::Admin)
         );
     }
-
     #[test]
     fn test_platform_user_has_no_tenant() {
         let store = store_with_user("admin", "pw", Role::Admin);
@@ -6223,7 +5896,6 @@ mod tests {
             .tenant
             .is_none());
     }
-
     #[test]
     fn test_lookup_scram_verifier_global_resolves_platform() {
         let store = store_with_user("admin", "pw", Role::Admin);
@@ -6236,7 +5908,6 @@ mod tests {
             .unwrap();
         assert_ne!(v.salt, v_acme.salt);
     }
-
     #[test]
     fn test_delete_in_tenant_does_not_touch_other_tenant() {
         let store = new_store();
@@ -6253,13 +5924,11 @@ mod tests {
             .authenticate_in_tenant(Some("acme"), "alice", "pw")
             .is_err());
     }
-
     #[test]
     fn test_user_id_display() {
         assert_eq!(UserId::platform("admin").to_string(), "admin");
         assert_eq!(UserId::scoped("acme", "alice").to_string(), "acme/alice");
     }
-
     fn enforcement_eval_ctx(role: Role) -> EvalContext {
         EvalContext {
             now_ms: 1_700_000_000_000,
@@ -6268,14 +5937,12 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn install_unrelated_policy(store: &AuthStore) {
         put_policy_json(
             store,
             r#"{"id":"p-unrelated","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.other"]}]}"#,
         );
     }
-
     fn check_table_authz(store: &AuthStore, uid: &UserId, action: &str, role: Role) -> bool {
         let resource = ResourceRef::new("table", "public.t");
         store.check_policy_authz_with_role(
@@ -6286,7 +5953,6 @@ mod tests {
             role,
         )
     }
-
     #[test]
     fn enforcement_mode_default_for_new_store_is_legacy_rbac() {
         assert_eq!(
@@ -6294,7 +5960,6 @@ mod tests {
             PolicyEnforcementMode::LegacyRbac
         );
     }
-
     #[test]
     fn enforcement_mode_set_round_trips_and_returns_previous() {
         let store = new_store();
@@ -6308,7 +5973,6 @@ mod tests {
             PolicyEnforcementMode::PolicyOnly
         );
     }
-
     #[test]
     fn policy_only_mode_treats_no_matching_policy_as_deny() {
         let store = store_with_user("alice", "p", Role::Admin);
@@ -6321,7 +5985,6 @@ mod tests {
             Role::Admin
         ));
     }
-
     #[test]
     fn legacy_rbac_mode_falls_back_to_role_decision() {
         let store = store_with_user("alice", "p", Role::Read);
@@ -6332,7 +5995,6 @@ mod tests {
         assert!(!check_table_authz(&store, &uid, "insert", Role::Read));
         assert!(check_table_authz(&store, &uid, "insert", Role::Admin));
     }
-
     #[test]
     fn explicit_deny_wins_irrespective_of_mode_or_role() {
         let store = store_with_user("alice", "p", Role::Admin);
@@ -6351,7 +6013,6 @@ mod tests {
             assert!(!check_table_authz(&store, &uid, "select", Role::Admin));
         }
     }
-
     #[test]
     fn explicit_allow_wins_irrespective_of_mode_or_role() {
         let store = store_with_user("alice", "p", Role::Read);
@@ -6365,7 +6026,6 @@ mod tests {
         store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         assert!(check_table_authz(&store, &uid, "create", Role::Read));
     }
-
     #[test]
     fn take_legacy_rbac_warn_once_is_at_most_once_per_boot() {
         let store = new_store();
@@ -6374,7 +6034,6 @@ mod tests {
             assert!(!store.take_legacy_rbac_warn_once());
         }
     }
-
     #[test]
     fn take_legacy_rbac_warn_once_is_silent_under_policy_only() {
         let store = new_store();
@@ -6384,7 +6043,6 @@ mod tests {
         assert!(store.take_legacy_rbac_warn_once());
         assert!(!store.take_legacy_rbac_warn_once());
     }
-
     #[test]
     fn strict_check_policy_authz_ignores_enforcement_mode() {
         let store = store_with_user("alice", "p", Role::Admin);
@@ -6397,7 +6055,6 @@ mod tests {
             &enforcement_eval_ctx(Role::Admin),
         ));
     }
-
     #[test]
     fn disabling_a_user_invalidates_its_api_keys_and_sessions() {
         let store = store_with_user("carol", "pw", Role::Write);
@@ -6414,7 +6071,6 @@ mod tests {
         assert!(store.validate_token(&session.token).is_none());
         assert!(store.lookup_scram_verifier(&uid).is_none());
     }
-
     #[test]
     fn admin_password_reset_applies_and_revokes_sessions() {
         let store = store_with_user("dave", "old", Role::Write);
@@ -6426,7 +6082,6 @@ mod tests {
         assert!(store.authenticate("dave", "rotated").is_ok());
         assert!(store.validate_token(&session.token).is_none());
     }
-
     fn shared_store(durable: bool) -> Arc<AuthStore> {
         let store = Arc::new(new_store());
         if durable {
@@ -6434,7 +6089,6 @@ mod tests {
         }
         store
     }
-
     fn login_racing_with(
         store: &Arc<AuthStore>,
         username: &'static str,
@@ -6450,7 +6104,6 @@ mod tests {
         change(store);
         login.join().unwrap()
     }
-
     #[test]
     fn role_change_during_password_verification_is_reflected() {
         for durable in [false, true] {
@@ -6466,7 +6119,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn delete_and_recreate_during_password_verification_issues_no_stale_role() {
         for durable in [false, true] {
@@ -6481,7 +6133,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn password_reset_during_password_verification_leaves_no_usable_session() {
         for durable in [false, true] {
@@ -6496,7 +6147,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn overlong_login_names_are_refused_before_the_buckets() {
         use crate::auth::login_rate_limit::LoginRateScope;
@@ -6516,7 +6166,6 @@ mod tests {
             .unwrap();
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
     }
-
     mod login_guard_integration {
         use super::*;
         use crate::auth::login_guard::{
@@ -6529,11 +6178,9 @@ mod tests {
         };
         use std::net::{IpAddr, Ipv4Addr};
         use std::time::Duration;
-
         fn src(last: u8) -> Option<IpAddr> {
             Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, last)))
         }
-
         fn store_with_guard(
             clock: Arc<ManualClock>,
             source_max_retry: u32,
@@ -6567,7 +6214,6 @@ mod tests {
             let ledger = attach_ledger(&store);
             (store, ledger)
         }
-
         fn login(
             store: &AuthStore,
             user: &str,
@@ -6578,14 +6224,12 @@ mod tests {
                 store.authenticate_active(None, user, password)
             })
         }
-
         fn refusal_scope<T>(result: Result<T, AuthError>) -> Option<LoginRateScope> {
             match result {
                 Err(AuthError::RateLimited(limited)) => Some(limited.scope),
                 _ => None,
             }
         }
-
         #[test]
         fn account_delay_refuses_before_the_hash_and_the_ledger() {
             let clock = ManualClock::new();
@@ -6612,7 +6256,6 @@ mod tests {
             login(&store, "alice", "right", src(1)).unwrap();
             login(&store, "alice", "right", src(1)).unwrap();
         }
-
         #[test]
         fn successful_logins_are_never_punished() {
             let (store, _) = store_with_guard(ManualClock::new(), 3, 3);
@@ -6621,7 +6264,6 @@ mod tests {
             }
             assert_eq!(store.login_guard().counter(LoginGuardCounter::Failures), 0);
         }
-
         #[test]
         fn source_ban_spans_accounts_and_is_audited_once() {
             let clock = ManualClock::new();
@@ -6652,7 +6294,6 @@ mod tests {
             clock.advance(Duration::from_secs(600));
             login(&store, "bob", "right", src(7)).unwrap();
         }
-
         #[test]
         fn unknown_accounts_are_delayed_exactly_like_existing_ones() {
             let (store, _) = store_with_guard(ManualClock::new(), 0, 3);
@@ -6663,7 +6304,6 @@ mod tests {
             };
             assert_eq!(trace("alice"), trace("nobody"));
         }
-
         #[test]
         fn errors_other_than_bad_credentials_are_not_failures() {
             let (store, _) = store_with_guard(ManualClock::new(), 1, 1);
@@ -6678,12 +6318,9 @@ mod tests {
             }
             login(&store, "alice", "right", src(1)).unwrap();
         }
-
         mod review_3281_delta {
             use super::*;
-
             const SRC: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
-
             fn store(bucket_burst: u32) -> AuthStore {
                 let store = store_with_user("svc", "right", Role::Read);
                 store.set_login_rate_limiter(LoginRateLimiter::new(LoginRateLimitConfig {
@@ -6702,7 +6339,6 @@ mod tests {
                 }));
                 store
             }
-
             #[test]
             fn review_scram_pool_vs_default_bucket() {
                 let store = store_with_user("svc", "right", Role::Read);
@@ -6723,7 +6359,6 @@ mod tests {
                 let burst = crate::auth::login_rate_limit::DEFAULT_SCRAM_BURST;
                 assert!((burst..burst + 3).contains(&failures));
             }
-
             #[test]
             fn review_pool_refused_by_its_own_in_flight_attempts() {
                 let store = store(1000);
@@ -6732,7 +6367,6 @@ mod tests {
                     .collect();
                 assert_eq!(pool.len(), 20);
             }
-
             #[test]
             fn review_phantom_pending_from_bucket_refusals() {
                 let store = store(1);
@@ -6745,7 +6379,6 @@ mod tests {
                 }
                 assert_eq!(store.login_guard().counter(LoginGuardCounter::Failures), 0);
             }
-
             #[test]
             fn review_phantom_pending_from_non_credential_errors() {
                 let store = store(1000);
@@ -6762,7 +6395,6 @@ mod tests {
                     drop(store.admit_scram_login(None, "svc", SRC).unwrap());
                 }
             }
-
             #[test]
             fn adv_parallel_burst_below_threshold_then_reset() {
                 let store = new_store();
@@ -6787,7 +6419,6 @@ mod tests {
                 assert!(drain().is_empty());
             }
         }
-
         #[test]
         fn tenant_and_platform_namesakes_never_share_guard_state() {
             let (store, _) = store_with_guard(ManualClock::new(), 0, 2);
@@ -6815,7 +6446,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn create_user_refuses_names_with_a_special_meaning() {
         let store = new_store();
@@ -6832,7 +6462,6 @@ mod tests {
                 .unwrap();
         }
     }
-
     #[test]
     fn create_user_refuses_names_that_could_never_log_in() {
         let store = new_store();
@@ -6853,7 +6482,6 @@ mod tests {
             .create_user(&"u".repeat(MAX_LOGIN_USERNAME_BYTES), "pw", Role::Read)
             .unwrap();
     }
-
     mod out_of_lock_grant_races {
         use super::*;
         use crate::storage::backend::{
@@ -6869,7 +6497,6 @@ mod tests {
             full: AtomicBool,
         }
         struct Gated(Arc<Gate>);
-
         impl RemoteBackend for Gated {
             fn name(&self) -> &str {
                 "gated"
@@ -6929,7 +6556,6 @@ mod tests {
                 LocalBackend.delete_conditional(k, c)
             }
         }
-
         fn setup() -> (Arc<AuthStore>, Arc<Gate>, tempfile::TempDir) {
             let dir = tempfile::tempdir().unwrap();
             let gate = Arc::new(Gate::default());
@@ -6941,7 +6567,6 @@ mod tests {
             )));
             (store, gate, dir)
         }
-
         fn park_login(
             store: &Arc<AuthStore>,
             gate: &Gate,
@@ -6958,12 +6583,10 @@ mod tests {
             }
             h
         }
-
         fn release(gate: &Gate) {
             gate.state.lock().unwrap().1 = true;
             gate.cv.notify_all();
         }
-
         fn race_and_check(
             user: &'static str,
             role: Role,
@@ -6981,7 +6604,6 @@ mod tests {
                 assert!(store.validate_token(&session.token).is_none());
             }
         }
-
         #[test]
         fn disable_between_read_and_write_does_not_resurrect_after_enable() {
             let id = uid("dave");
@@ -6992,7 +6614,6 @@ mod tests {
                 |s| s.set_user_enabled(&id, true).unwrap(),
             );
         }
-
         #[test]
         fn role_flip_between_read_and_write_does_not_resurrect_old_grant() {
             race_and_check(
@@ -7002,7 +6623,6 @@ mod tests {
                 |s| s.change_role("erin", Role::Admin).unwrap(),
             );
         }
-
         #[test]
         fn a_login_works_while_the_disk_is_full() {
             let dir = tempfile::tempdir().unwrap();
@@ -7054,7 +6674,6 @@ mod tests {
                 assert_eq!(works(&saved), name == "logout");
                 store.delete_user("gail").unwrap();
             }
-
             store.create_user("gail", "pw", Role::Write).unwrap();
             let session = store.authenticate("gail", "pw").unwrap();
             let expire = |at: u128| {
@@ -7098,7 +6717,6 @@ mod tests {
             assert!(works(&session));
             store.set_user_enabled(&uid("gail"), false).unwrap();
         }
-
         #[test]
         fn password_change_between_read_and_write_keeps_late_grant_dead() {
             race_and_check(

@@ -78,11 +78,9 @@ impl HardwareGreedMode {
             Self::Greedy => "greedy",
         }
     }
-
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
-
     const fn from_u8(code: u8) -> Self {
         match code {
             0 => Self::Yielding,
@@ -266,15 +264,12 @@ impl HardwareGovernor {
             }),
         }
     }
-
     pub fn write_governor_snapshot(&self) -> reddb_file::WriteGovernorSnapshot {
         reddb_file::global_write_governor().snapshot()
     }
-
     pub fn oom_rescue_snapshot(&self) -> OomRescueSnapshot {
         global_oom_rescue().snapshot()
     }
-
     pub fn pagegive_stats_snapshot(&self) -> reddb_file::PageGiveStatsSnapshot {
         reddb_file::pagegive_stats_snapshot()
     }
@@ -290,11 +285,9 @@ impl HardwareGovernor {
     pub fn pressure_trim_requested(&self) -> bool {
         self.pressure_trim.load(Ordering::Relaxed)
     }
-
     pub fn snapshot(&self) -> HardwareGovernorSnapshot {
         self.inner.lock().snapshot
     }
-
     pub fn tick_live(&self, memory_utilization_ratio: f64) -> Option<HardwareGovernorPosture> {
         let now = Instant::now();
         let elapsed_secs = {
@@ -311,14 +304,12 @@ impl HardwareGovernor {
                 GOVERNOR_SAMPLE_INTERVAL.as_secs_f64()
             }
         };
-
         let sample = sample_live_host_pressure();
         if !sample.has_any_signal() {
             return None;
         }
         Some(self.evaluate_sample(sample, memory_utilization_ratio, elapsed_secs))
     }
-
     #[cfg(test)]
     pub(crate) fn stay_balanced_for_test(&self) {
         let mut inner = self.inner.lock();
@@ -327,7 +318,6 @@ impl HardwareGovernor {
         self.mode_code
             .store(HardwareGreedMode::Balanced.as_u8(), Ordering::Relaxed);
     }
-
     #[cfg(test)]
     pub(crate) fn stay_busy_for_test(&self) {
         let busy = PsiMetric {
@@ -345,7 +335,6 @@ impl HardwareGovernor {
         );
         assert!(self.should_shed_background());
     }
-
     pub fn evaluate_sample(
         &self,
         sample: HostPressureSample,
@@ -376,7 +365,6 @@ impl HardwareGovernor {
         if sample.cgroup_cpu.is_some() {
             inner.prev_cpu_tick = sample.cgroup_cpu;
         }
-
         let cpu_psi_some = sample.cpu_psi.map_or(0.0, |p| p.some_avg10);
         let mem_psi_some = sample.memory_psi.map_or(0.0, |p| p.some_avg10);
         let mem_psi_full = sample.memory_psi.map_or(0.0, |p| p.full_avg10);
@@ -386,7 +374,6 @@ impl HardwareGovernor {
             (l.load_1m, l.runnable_tasks, l.total_tasks)
         });
         let runnable_ratio = runnable as f64 / self.physical_cpus as f64;
-
         let desired = classify_desired_mode(
             cpu_psi_some,
             mem_psi_some,
@@ -397,7 +384,6 @@ impl HardwareGovernor {
             runnable_ratio,
             mem_util,
         );
-
         let prev_mode = inner.mode;
         let next_mode = match (prev_mode, desired) {
             (HardwareGreedMode::Greedy, HardwareGreedMode::Yielding)
@@ -433,10 +419,8 @@ impl HardwareGovernor {
                 same
             }
         };
-
         let transitioned = next_mode != prev_mode;
         inner.mode = next_mode;
-
         let mut posture = posture_for_mode(
             next_mode,
             self.base_io_concurrency,
@@ -447,7 +431,6 @@ impl HardwareGovernor {
             && (mem_psi_some >= 5.0 || mem_psi_full >= 2.0 || mem_util >= 0.80);
         posture.pressure_trim_requested = memory_pressure_yielding;
         posture.pause_elastic_borrowing = self.is_serverless || memory_pressure_yielding;
-
         let hint = classify_bottleneck_hint(
             cpu_psi_some,
             mem_psi_some,
@@ -458,13 +441,11 @@ impl HardwareGovernor {
             mem_util,
             sample.cgroup_cpu.is_some(),
         );
-
         let samples_collected = inner.snapshot.samples_collected.saturating_add(1);
         let mode_transitions = inner
             .snapshot
             .mode_transitions
             .saturating_add(u64::from(transitioned));
-
         inner.snapshot = HardwareGovernorSnapshot {
             mode: next_mode,
             bottleneck_hint: hint,
@@ -487,7 +468,6 @@ impl HardwareGovernor {
             samples_collected,
             mode_transitions,
         };
-
         self.mode_code.store(next_mode.as_u8(), Ordering::Relaxed);
         self.shed_background
             .store(posture.shed_background_maintenance, Ordering::Relaxed);
@@ -511,7 +491,6 @@ impl HardwareGovernor {
         {
             let _ = global_oom_rescue().rearm_reserve();
         }
-
         if transitioned {
             tracing::info!(
                 from = prev_mode.as_str(),
@@ -525,7 +504,6 @@ impl HardwareGovernor {
                 "hardware governor mode transition"
             );
         }
-
         posture
     }
 }
@@ -552,7 +530,6 @@ fn classify_desired_mode(
     {
         return HardwareGreedMode::Yielding;
     }
-
     if cpu_psi_some < 5.0
         && mem_psi_some < 2.0
         && mem_psi_full < 1.0
@@ -563,7 +540,6 @@ fn classify_desired_mode(
     {
         return HardwareGreedMode::Greedy;
     }
-
     HardwareGreedMode::Balanced
 }
 
@@ -772,17 +748,14 @@ fn sample_live_host_pressure() -> HostPressureSample {
             (None, None) => None,
         }
     };
-
     let load_avg = std::fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|raw| parse_proc_loadavg(&raw));
-
     let cgroup_cpu = cgroup_dir
         .as_deref()
         .and_then(|dir| std::fs::read_to_string(dir.join("cpu.stat")).ok())
         .or_else(|| std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok())
         .and_then(|raw| parse_cgroup_cpu_stat_tick(&raw));
-
     HostPressureSample {
         cpu_psi: read_psi("cpu"),
         memory_psi: read_psi("memory"),
@@ -827,10 +800,8 @@ mod tests {
     use crate::storage::memory_budget::{MemoryBudget, MemoryBudgetSource};
     use crate::utils::cgroup_cpu::CpuQuotaSource;
     use crate::utils::hardware_envelope::StorageHardwareProbe;
-
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
-
     fn test_governor(vcpus: f64, phys: usize, profile: DeployProfile) -> HardwareGovernor {
         let budget = MemoryBudget {
             resolved_bytes: if matches!(profile, DeployProfile::Serverless) {
@@ -850,7 +821,6 @@ mod tests {
         let plan = env.derive_tuning_plan(profile);
         HardwareGovernor::new(&env, &plan, profile)
     }
-
     fn calm_sample(usage_usec: u64, throttled_usec: u64) -> HostPressureSample {
         HostPressureSample {
             cpu_psi: Some(PsiMetric {
@@ -881,7 +851,6 @@ mod tests {
             }),
         }
     }
-
     #[test]
     fn parses_linux_psi_loadavg_and_cgroup_cpu_stat() {
         let psi_cpu =
@@ -889,7 +858,6 @@ mod tests {
         assert!((psi_cpu.some_avg10 - 12.34).abs() < 1e-6);
         assert_eq!(psi_cpu.some_total_us, 987_654);
         assert_eq!(psi_cpu.full_avg10, 0.0);
-
         let psi_mem = parse_psi_file(
             "some avg10=8.50 avg60=3.10 avg300=1.00 total=50000\n\
              full avg10=2.25 avg60=0.90 avg300=0.20 total=12000\n",
@@ -898,12 +866,10 @@ mod tests {
         assert!((psi_mem.some_avg10 - 8.50).abs() < 1e-6);
         assert!((psi_mem.full_avg10 - 2.25).abs() < 1e-6);
         assert_eq!(psi_mem.full_total_us, 12_000);
-
         let load = parse_proc_loadavg("1.42 0.98 0.77 5/412 19843\n").expect("");
         assert!((load.load_1m - 1.42).abs() < 1e-6);
         assert_eq!(load.runnable_tasks, 5);
         assert_eq!(load.total_tasks, 412);
-
         let tick = parse_cgroup_cpu_stat_tick(
             "usage_usec 4500000\nuser_usec 3800000\nsystem_usec 700000\n\
              nr_periods 100\nnr_throttled 4\nthrottled_usec 250000\n",
@@ -913,7 +879,6 @@ mod tests {
         assert_eq!(tick.throttled_usec, 250_000);
         assert_eq!(tick.nr_throttled, 4);
     }
-
     #[test]
     fn solo_uncontended_host_promotes_to_greedy_after_hysteresis_and_flags_underutilization() {
         let gov = test_governor(3.0, 4, DeployProfile::Embedded);
@@ -927,14 +892,12 @@ mod tests {
         assert_eq!(p3.elastic_reserve_bp, GREEDY_RESERVE_BP);
         assert!(!p3.pause_elastic_borrowing);
         assert!(!p3.shed_background_maintenance);
-
         let snap = gov.snapshot();
         assert_eq!(snap.mode, HardwareGreedMode::Greedy);
         assert_eq!(snap.bottleneck_hint, BottleneckHint::UnderutilizedHardware);
         assert_eq!(snap.samples_collected, 3);
         assert_eq!(snap.mode_transitions, 1);
     }
-
     #[test]
     fn noisy_neighbor_cpu_or_memory_psi_downshifts_immediately_and_recovers_smoothly() {
         let gov = test_governor(3.0, 4, DeployProfile::PrimaryReplica);
@@ -997,7 +960,6 @@ mod tests {
             HardwareGreedMode::Greedy
         );
     }
-
     #[test]
     fn cfs_throttling_triggers_yielding_with_cpu_throttled_hint() {
         let gov = test_governor(2.0, 8, DeployProfile::Cluster);
@@ -1009,7 +971,6 @@ mod tests {
         assert!(!p.pressure_trim_requested);
         assert!(!p.pause_elastic_borrowing);
     }
-
     #[test]
     fn serverless_keeps_elastic_borrowing_paused_even_in_greedy_mode() {
         let gov = test_governor(2.0, 4, DeployProfile::Serverless);
@@ -1019,12 +980,10 @@ mod tests {
         }
         assert_eq!(gov.mode(), HardwareGreedMode::Greedy);
     }
-
     #[test]
     fn write_governor_params_adapt_across_postures_and_storage_tiers() {
         const MIB: u64 = 1024 * 1024;
         let budget = 2 * 1024 * MIB;
-
         let (bal_c, bal_k) = write_governor_params_for_mode(
             HardwareGreedMode::Balanced,
             budget,
@@ -1043,7 +1002,6 @@ mod tests {
             StorageTier::Nvme,
             false,
         );
-
         assert_eq!(bal_c, 64 * MIB);
         assert_eq!(grd_c, 64 * MIB);
         assert_eq!(grd_k, 16 * MIB);

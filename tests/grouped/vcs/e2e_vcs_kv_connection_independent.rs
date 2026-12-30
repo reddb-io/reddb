@@ -9,7 +9,6 @@ use reddb_types::Value;
 #[test]
 fn alternating_committers_keep_one_branch_history() {
     use reddb::application::{Author, CreateCommitInput};
-
     let rt = rt();
     let commit = |connection_id, message: &str| {
         vcs(&rt)
@@ -129,7 +128,6 @@ fn commit_on_other_connection_captures_writer_head() {
     rt.exec("KV PUT spike.'k' = 'v2'");
     assert_eq!(as_of_live(&rt, "spike", "k"), Some("v2".to_string()));
     assert_eq!(as_of_value(&rt, "spike", "k", &c1), Some("v1".to_string()));
-
     clear_current_connection_id();
 }
 
@@ -150,24 +148,19 @@ fn as_of_live(rt: &RedDBRuntime, collection: &str, key: &str) -> Option<String> 
 fn cross_connection_multi_version_chain() {
     let rt = rt();
     const COMMITTER: u64 = 5000;
-
     set_current_connection_id(4001);
     rt.exec("KV PUT xconn.'k' = 'seed'");
     vcs(&rt).set_versioned("xconn", true).unwrap();
     rt.exec("KV PUT xconn.'k' = 'v1'");
     let p1 = checkpoint_on(&rt, COMMITTER, "v1");
-
     set_current_connection_id(4002);
     rt.exec("KV PUT xconn.'k' = 'v2'");
     let p2 = checkpoint_on(&rt, COMMITTER, "v2");
-
     set_current_connection_id(4003);
     rt.exec("KV PUT xconn.'k' = 'v3'");
     let p3 = checkpoint_on(&rt, COMMITTER, "v3");
-
     assert_eq!(as_of_value(&rt, "xconn", "k", &p1), Some("v1".to_string()));
     assert_eq!(as_of_value(&rt, "xconn", "k", &p2), Some("v2".to_string()));
     assert_eq!(as_of_value(&rt, "xconn", "k", &p3), Some("v3".to_string()));
-
     clear_current_connection_id();
 }

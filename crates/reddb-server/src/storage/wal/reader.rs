@@ -40,25 +40,21 @@ impl WalReader {
             format_version: decoded.version,
         })
     }
-
     pub(crate) fn open_at<P: AsRef<Path>>(path: P, offset: u64) -> io::Result<Self> {
         let mut wal = Self::open(path)?;
         wal.frames.resume_at(offset)?;
         Ok(wal)
     }
-
     pub fn iter(self) -> WalIterator {
         WalIterator {
             frames: self.frames,
             format_version: self.format_version,
         }
     }
-
     pub(crate) fn iter_until(mut self, end: u64) -> WalIterator {
         self.frames.stop_at(end);
         self.iter()
     }
-
     #[cfg(test)]
     pub(crate) fn append_offset_for_test(self) -> io::Result<u64> {
         let mut records = self.iter();
@@ -67,7 +63,6 @@ impl WalReader {
         }
         Ok(records.next_record_lsn())
     }
-
     pub fn collect_full_page_images<P: AsRef<Path>>(
         path: P,
     ) -> io::Result<std::collections::BTreeMap<u32, (u64, Vec<u8>)>> {
@@ -101,12 +96,10 @@ impl WalIterator {
     pub fn next_record_lsn(&self) -> u64 {
         self.frames.records_end()
     }
-
     #[cfg(test)]
     pub(crate) fn frame_position_for_test(&self) -> u64 {
         self.frames.position()
     }
-
     pub(crate) fn incomplete_frame_is_written_before_its_effects(&mut self) -> io::Result<bool> {
         use reddb_file::MainWalRecordType as Type;
         if self.frames.unfinished() {
@@ -132,7 +125,6 @@ impl WalIterator {
 
 impl Iterator for WalIterator {
     type Item = io::Result<(u64, WalRecord)>;
-
     fn next(&mut self) -> Option<Self::Item> {
         let found = self.frames.next()?;
         Some(found.map(|(lsn, frame)| (lsn, WalRecord::from_file_frame(frame))))
@@ -144,17 +136,14 @@ mod tests {
     use super::super::writer::WalWriter;
     use super::*;
     use std::path::PathBuf;
-
     struct FileGuard {
         path: PathBuf,
     }
-
     impl Drop for FileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
-
     fn temp_wal(name: &str) -> (FileGuard, PathBuf) {
         let path = reddb_file::layout::wal_component_temp_path(
             &std::env::temp_dir(),
@@ -166,7 +155,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         (guard, path)
     }
-
     #[test]
     fn test_read_empty_wal() {
         let (_guard, path) = temp_wal("empty");
@@ -177,7 +165,6 @@ mod tests {
         let records: Vec<_> = reader.iter().collect();
         assert!(records.is_empty());
     }
-
     #[test]
     fn test_read_single_record() {
         let (_guard, path) = temp_wal("single");
@@ -187,13 +174,11 @@ mod tests {
         }
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
-
         assert_eq!(records.len(), 1);
         let (lsn, record) = records[0].as_ref().unwrap();
         assert_eq!(*lsn, 8);
         assert_eq!(*record, WalRecord::Begin { tx_id: 42 });
     }
-
     #[test]
     fn test_read_multiple_records() {
         let (_guard, path) = temp_wal("multi");
@@ -211,7 +196,6 @@ mod tests {
         }
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
-
         assert_eq!(records.len(), 3);
         match &records[0].as_ref().unwrap().1 {
             WalRecord::Begin { tx_id } => assert_eq!(*tx_id, 1),
@@ -234,7 +218,6 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn test_lsn_tracking() {
         let (_guard, path) = temp_wal("lsn");
@@ -247,13 +230,11 @@ mod tests {
         }
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
-
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].as_ref().unwrap().0, lsn1);
         assert_eq!(records[1].as_ref().unwrap().0, lsn2);
         assert_eq!(records[2].as_ref().unwrap().0, lsn3);
     }
-
     #[test]
     fn a_torn_first_image_is_after_the_wave_mark() {
         let (_guard, path) = temp_wal("torn-first-image");
@@ -271,13 +252,11 @@ mod tests {
         reddb_file::complete_wal_wave_mark(&mut log[mark..], mark as u64).unwrap();
         log[512..].fill(0);
         std::fs::write(&path, &log).unwrap();
-
         let mut records = WalReader::open(&path).unwrap().iter();
         assert!(records.next().unwrap().is_err());
         assert_eq!(records.next_record_lsn() as usize, mark);
         assert_eq!(records.frame_position_for_test() as usize, image);
     }
-
     #[test]
     fn a_log_without_a_header_is_empty() {
         let (_guard, path) = temp_wal("noheader");
@@ -294,31 +273,25 @@ mod tests {
             assert_eq!(WalReader::open(&path).unwrap().iter().count(), 1);
         }
     }
-
     #[test]
     fn test_invalid_magic() {
         let (_guard, path) = temp_wal("badmagic");
         std::fs::write(&path, b"BAAD0000").unwrap();
-
         let result = WalReader::open(&path);
         assert!(result.is_err());
     }
-
     #[test]
     fn test_invalid_version() {
         let (_guard, path) = temp_wal("badver");
         let mut header = reddb_file::encode_wal_file_header();
         header[4] = 99;
         std::fs::write(&path, header).unwrap();
-
         let result = WalReader::open(&path);
         assert!(result.is_err());
     }
-
     #[test]
     fn test_read_large_page_write() {
         let (_guard, path) = temp_wal("large");
-
         let large_data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
         {
             let mut writer = WalWriter::open(&path).unwrap();
@@ -332,7 +305,6 @@ mod tests {
         }
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
-
         assert_eq!(records.len(), 1);
         match &records[0].as_ref().unwrap().1 {
             WalRecord::PageWrite { data, .. } => {

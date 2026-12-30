@@ -41,7 +41,6 @@ fn a_failed_read_fails_one_statement_only() {
     ));
     let mut runtime = RedDBRuntime::with_options(options).expect("");
     runtime.stop_background_tasks_for_test();
-
     let mut failed = 0;
     for id in (0..ROWS).step_by(397) {
         let sql = format!("SELECT n FROM numbers WHERE id = {id}");
@@ -60,7 +59,6 @@ fn a_failed_read_fails_one_statement_only() {
         assert_eq!(n, Some(ROWS));
     }
     assert_eq!(number(&runtime, count), Ok(Some(ROWS)));
-
     for id in (100..ROWS).step_by(1_999) {
         let update = format!("UPDATE numbers SET n = -1 WHERE id = {id}");
         let read = format!("SELECT n FROM numbers WHERE id = {id}");
@@ -115,7 +113,6 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
     let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
         &first.join("reads.rdb"),
     ));
-
     let check = |runtime: &RedDBRuntime, may_fail: bool, step: &str| {
         for (condition, expected) in [
             ("id >= 0", ROWS + 50),

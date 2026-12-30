@@ -32,7 +32,6 @@ impl Random {
         self.0 ^= self.0 << 17;
         self.0 % end
     }
-
     fn vector(&mut self) -> Vec<f32> {
         (0..8)
             .map(|_| self.below(2001) as f32 / 1000.0 - 1.0)

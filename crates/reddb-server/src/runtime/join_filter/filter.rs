@@ -72,14 +72,12 @@ impl crate::storage::query::evaluator::Row for RecordRow<'_> {
             table_alias: self.table_alias,
         })
     }
-
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.resolve(
             field,
             &crate::runtime::execution_context::secret_query_input,
         )
     }
-
     fn try_get(
         &self,
         field: &FieldRef,
@@ -95,11 +93,9 @@ impl crate::storage::query::evaluator::Row for RecordRow<'_> {
                 },
             )
     }
-
     fn regex_cache(&self) -> Option<&RegexCache> {
         self.regex_cache
     }
-
     fn evaluate_exists(
         &self,
         query: &QueryExpr,
@@ -322,7 +318,6 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
             )),
         }
     }
-
     fn reject_non_boolean_predicate(&self) -> crate::RedDBResult<Option<bool>> {
         Err(crate::RedDBError::Query(
             "WHERE requires a boolean expression".into(),

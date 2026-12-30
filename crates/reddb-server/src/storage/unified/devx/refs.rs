@@ -15,7 +15,6 @@ impl TableRef {
             row_id,
         }
     }
-
     pub fn to_metadata(&self) -> MetadataValue {
         MetadataValue::Object(HashMap::from([
             (
@@ -44,7 +43,6 @@ impl NodeRef {
             node_id,
         }
     }
-
     pub fn to_metadata(&self) -> MetadataValue {
         MetadataValue::Object(HashMap::from([
             (
@@ -76,7 +74,6 @@ impl VectorRef {
             vector_id,
         }
     }
-
     pub fn to_metadata(&self) -> MetadataValue {
         MetadataValue::Object(HashMap::from([
             (

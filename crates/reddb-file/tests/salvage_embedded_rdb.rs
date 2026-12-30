@@ -23,14 +23,11 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
     let destination = dir.path().join("recovered.rdb");
     let snapshot = native_snapshot();
     let wal_payloads = vec![b"insert-events-1".to_vec(), b"insert-events-2".to_vec()];
-
     EmbeddedRdbArtifact::create_with_snapshot(&source, &snapshot).expect("");
     EmbeddedRdbArtifact::append_wal_payloads(&source, &wal_payloads).expect("");
-
     let before = fs::read(&source).expect("");
     let report = salvage_embedded_store(&source, &destination).expect("");
     let after = fs::read(&source).expect("");
-
     assert_eq!(before, after);
     assert_eq!(report.mode, StorageSalvageMode::Manifest);
     assert_eq!(report.skipped_regions.len(), 0);
@@ -38,7 +35,6 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
     assert_eq!(report.collections[0].collection, "embedded_snapshot");
     assert_eq!(report.collections[0].recovered_entities, 3);
     assert_eq!(report.collections[0].skipped_entities, 0);
-
     let recovered = EmbeddedRdbArtifact::open(&destination).expect("");
     assert_eq!(
         EmbeddedRdbArtifact::read_snapshot(&recovered).expect(""),
@@ -48,7 +44,6 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
         EmbeddedRdbArtifact::read_wal_payloads(&recovered).expect(""),
         wal_payloads
     );
-
     let machine = serde_json::to_value(&report).expect("");
     assert_eq!(machine["schema_version"], 1);
     assert_eq!(machine["mode"], "manifest");
@@ -56,7 +51,6 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
         machine["collections"][0]["collection"],
         serde_json::Value::String("embedded_snapshot".into())
     );
-
     let summary = report.human_summary();
     assert!(summary.contains("embedded_snapshot"));
     assert!(summary.contains("recovered 3"));
@@ -85,7 +79,6 @@ fn salvage_keeps_the_commits_before_damaged_wal() {
             .expect("");
         bytes[at + 150] ^= 0xFF;
         fs::write(&source, &bytes).expect("");
-
         let report = salvage_embedded_store(&source, &destination).expect("");
         assert_eq!(report.skipped_regions.len(), 1);
         assert_eq!(report.skipped_regions[0].zone_kind, "wal");
@@ -117,7 +110,6 @@ fn salvage_recovers_a_log_larger_than_a_new_file_starts_with() {
             EmbeddedRdbArtifact::append_wal_payloads(&source, std::slice::from_ref(commit))
                 .expect("");
         }
-
         let report = salvage_embedded_store(&source, &destination).expect("");
         assert!(report.skipped_regions.is_empty());
         let recovered = EmbeddedRdbArtifact::open(&destination).expect("");
@@ -140,7 +132,6 @@ fn salvage_carves_snapshot_when_superblocks_and_manifest_are_destroyed() {
     let source = dir.path().join("source.rdb");
     let destination = dir.path().join("recovered.rdb");
     let snapshot = native_snapshot();
-
     EmbeddedRdbArtifact::create_with_snapshot(&source, &snapshot).expect("");
     zero_region(
         &source,
@@ -162,12 +153,10 @@ fn salvage_carves_snapshot_when_superblocks_and_manifest_are_destroyed() {
         EMBEDDED_RDB_MANIFEST_1_OFFSET,
         EMBEDDED_RDB_MANIFEST_SLOT_SIZE,
     );
-
     EmbeddedRdbArtifact::open(&source).expect_err("destroyed roots must not open normally");
     let before = fs::read(&source).expect("");
     let report = salvage_embedded_store(&source, &destination).expect("");
     let after = fs::read(&source).expect("");
-
     assert_eq!(before, after);
     assert_eq!(report.mode, StorageSalvageMode::Carving);
     assert_eq!(report.collections[0].collection, "embedded_snapshot");
@@ -180,13 +169,11 @@ fn salvage_carves_snapshot_when_superblocks_and_manifest_are_destroyed() {
         .skipped_regions
         .iter()
         .any(|region| region.zone_kind == "manifest"));
-
     let recovered = EmbeddedRdbArtifact::open(&destination).expect("");
     assert_eq!(
         EmbeddedRdbArtifact::read_snapshot(&recovered).expect(""),
         Some(snapshot)
     );
-
     let machine = serde_json::to_value(&report).expect("");
     assert_eq!(machine["mode"], "carving");
 }
@@ -197,15 +184,12 @@ fn salvage_skips_checksum_failed_snapshot_and_still_writes_fresh_store() {
     let source = dir.path().join("source.rdb");
     let destination = dir.path().join("recovered.rdb");
     let snapshot = native_snapshot();
-
     let open = EmbeddedRdbArtifact::create_with_snapshot(&source, &snapshot).expect("");
     flip_byte(&source, open.manifest.snapshot_offset + 4);
-
     EmbeddedRdbArtifact::open(&source).expect_err("snapshot corruption must fail normal open");
     let before = fs::read(&source).expect("");
     let report = salvage_embedded_store(&source, &destination).expect("");
     let after = fs::read(&source).expect("");
-
     assert_eq!(before, after);
     assert_eq!(report.mode, StorageSalvageMode::Manifest);
     assert_eq!(report.collections[0].recovered_entities, 0);
@@ -214,7 +198,6 @@ fn salvage_skips_checksum_failed_snapshot_and_still_writes_fresh_store() {
         .skipped_regions
         .iter()
         .any(|region| region.zone_kind == "page" && region.reason == "checksum mismatch"));
-
     let recovered = EmbeddedRdbArtifact::open(&destination).expect("");
     assert_eq!(
         EmbeddedRdbArtifact::read_snapshot(&recovered).expect(""),

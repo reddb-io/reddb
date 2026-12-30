@@ -16,14 +16,12 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
     let source_path = primary_replica_file::temp_data_path("replica_rebootstrap_source");
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
-
     {
         let old_runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         old_runtime.exec("INSERT INTO old_items (id, name) VALUES (1, 'old')");
         old_runtime.flush().expect("");
     }
-
     let (checkpoint_lsn, post_checkpoint_records) = {
         let source_runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
@@ -62,7 +60,6 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
         assert!(!post_checkpoint_records.is_empty());
         (checkpoint_lsn, post_checkpoint_records)
     };
-
     let promoted = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = promoted.exec("SELECT id, name FROM new_items WHERE id = 7");
     assert_eq!(result.result.len(), 1);
@@ -125,14 +122,12 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
         primary_replica_file::temp_data_path("replica_rebootstrap_marker_after_rename_source");
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
-
     {
         let old_runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         old_runtime.exec("INSERT INTO old_items (id, name) VALUES (1, 'old')");
         old_runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     let checkpoint_lsn = {
         let source_runtime = RedDBRuntime::with_options(
@@ -163,13 +158,11 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
         .expect("");
         checkpoint_lsn
     };
-
     let previous_path = reddb_file::layout::rebootstrap_previous_path(&data_path);
     let _ = fs::remove_file(&previous_path);
     fs::rename(&data_path, &previous_path).expect("");
     fs::rename(&pending_path, &data_path).expect("");
     assert!(reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
-
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM promoted_items WHERE id = 7");
     assert_eq!(result.result.len(), 1);
@@ -178,7 +171,6 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
     assert!(config_value.contains(&checkpoint_lsn.to_string()));
     assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
     assert!(previous_path.exists());
-
     let _ = fs::remove_file(previous_path);
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
@@ -188,7 +180,6 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
 fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() {
     let data_path = primary_replica_file::temp_data_path("replica_rebootstrap_missing_pending");
     primary_replica_file::cleanup(&data_path);
-
     {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
@@ -197,7 +188,6 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     let _ = fs::remove_file(&pending_path);
     reddb_file::write_rebootstrap_ready_marker(
@@ -209,7 +199,6 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
         },
     )
     .expect("");
-
     let err = match RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
     ) {
@@ -221,7 +210,6 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
     assert!(data_path.exists());
     assert!(reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
     assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
-
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
@@ -231,7 +219,6 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
     .expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -239,22 +226,18 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
 fn runtime_ignores_incomplete_rebootstrap_staging_without_ready_marker() {
     let data_path = primary_replica_file::temp_data_path("replica_rebootstrap_incomplete_staging");
     primary_replica_file::cleanup(&data_path);
-
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("");
     }
-
     let staging_root = reddb_file::layout::rebootstrap_staging_root(&data_path);
     fs::create_dir_all(&staging_root).expect("");
     fs::write(staging_root.join("partial.chunk"), b"incomplete").expect("");
-
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
     assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -262,13 +245,11 @@ fn runtime_ignores_incomplete_rebootstrap_staging_without_ready_marker() {
 fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
     let data_path = primary_replica_file::temp_data_path("replica_rebootstrap_corrupt_pending");
     primary_replica_file::cleanup(&data_path);
-
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     fs::write(&pending_path, b"not an embedded rdb").expect("");
     reddb_file::write_rebootstrap_ready_marker(
@@ -280,7 +261,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
         },
     )
     .expect("");
-
     let err = match RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)) {
         Ok(_) => panic!(),
         Err(err) => err,
@@ -289,7 +269,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
     assert!(message.contains("pending replica rebootstrap"));
     assert!(data_path.exists());
     assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
-
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
@@ -297,7 +276,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -308,13 +286,11 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
         primary_replica_file::temp_data_path("replica_rebootstrap_corrupt_marker_source");
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
-
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
         runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     {
         let source_runtime = RedDBRuntime::with_options(
@@ -340,7 +316,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
         b"not json",
     )
     .expect("");
-
     let err = match RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)) {
         Ok(_) => panic!(),
         Err(err) => err,
@@ -350,7 +325,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
     assert!(data_path.exists());
     assert!(pending_path.exists());
     assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
-
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
@@ -358,7 +332,6 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
-
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
 }
@@ -403,7 +376,6 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
         reddb_file::promote_rebootstrap_pending_database(&data_path).expect("");
         assert!(RedDBRuntime::with_options(options(&data_path)).is_err());
         reddb_file::undo_rebootstrap_promotion(&data_path).expect("");
-
         let started = RedDBRuntime::with_options(options(&data_path))
             .unwrap_or_else(|error| panic!("{name} {error}"));
         let rows = started

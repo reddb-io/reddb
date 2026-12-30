@@ -40,7 +40,6 @@ impl super::keyed_spine::KeyedVersion for ConfigVersion {
     fn key(&self) -> &str {
         &self.key
     }
-
     fn version(&self) -> i64 {
         self.version
     }
@@ -155,7 +154,6 @@ impl RedDBRuntime {
         }
         result
     }
-
     fn execute_config_command_versioned(
         &self,
         raw_query: &str,
@@ -178,14 +176,12 @@ impl RedDBRuntime {
         }
         self.execute_config_command_inner(raw_query, cmd)
     }
-
     fn execute_config_command_inner(
         &self,
         raw_query: &str,
         cmd: &reddb_rql::ast::ConfigCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::ConfigCommand;
-
         match cmd {
             ConfigCommand::Put {
                 collection,
@@ -246,7 +242,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn validate_config_command_before_auth(
         &self,
         cmd: &reddb_rql::ast::ConfigCommand,
@@ -297,7 +292,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn config_resolve_result(
         &self,
         raw_query: &str,
@@ -315,7 +309,6 @@ impl RedDBRuntime {
             );
             return Err(RedDBError::Query(reason));
         }
-
         let Some(version) = latest else {
             let reason = "not_found";
             self.audit_config_resolve(
@@ -338,7 +331,6 @@ impl RedDBRuntime {
             );
             crate::bail!(NotFound, "config '{}.{}' is deleted", collection, key);
         }
-
         let secret_ref = parse_config_secret_ref(&version.value).inspect_err(|err| {
             self.audit_config_resolve(
                 collection,
@@ -348,7 +340,6 @@ impl RedDBRuntime {
                 &err.to_string(),
             );
         })?;
-
         match self.resolve_vault_secret_value(&secret_ref.collection, &secret_ref.key) {
             Ok(value) => {
                 if value_looks_like_secret_ref(&value) {
@@ -411,7 +402,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn config_write_result(
         &self,
         raw_query: &str,
@@ -618,7 +608,6 @@ impl RedDBRuntime {
             1,
         ))
     }
-
     fn config_delete_result(
         &self,
         raw_query: &str,
@@ -763,7 +752,6 @@ impl RedDBRuntime {
             1,
         ))
     }
-
     fn config_get_result(
         &self,
         raw_query: &str,
@@ -816,7 +804,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     fn config_history_result(
         &self,
         raw_query: &str,
@@ -866,7 +853,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     fn config_list_result(
         &self,
         raw_query: &str,
@@ -925,7 +911,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     fn config_watch_result(
         &self,
         raw_query: &str,
@@ -976,7 +961,6 @@ impl RedDBRuntime {
             "stream",
         ))
     }
-
     pub(crate) fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
@@ -1010,13 +994,11 @@ impl RedDBRuntime {
                 created_at_unix_ms: now as u128,
                 updated_at_unix_ms: now as u128,
                 vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-
                 ..Default::default()
             })
             .map(|_| ())
             .map_err(RedDBError::internal)
     }
-
     fn append_config_version(
         &self,
         collection: &str,
@@ -1072,12 +1054,10 @@ impl RedDBRuntime {
         self.announce_new_row(collection, "config_row", id, records)?;
         Ok(id)
     }
-
     fn remove_config_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
         let (removed, records) = self.remove_rows(collection, "config_row", ids)?;
         self.announce_removed_rows(collection, "config_row", &removed, records)
     }
-
     fn latest_config_version(
         &self,
         collection: &str,
@@ -1089,7 +1069,6 @@ impl RedDBRuntime {
         })?;
         Ok(latest)
     }
-
     fn config_versions(&self, collection: &str, key: &str) -> RedDBResult<Vec<ConfigVersion>> {
         let mut versions = Vec::new();
         self.visit_config_versions(collection, Some(key), true, |version| {
@@ -1097,7 +1076,6 @@ impl RedDBRuntime {
         })?;
         Ok(versions)
     }
-
     fn latest_config_versions(
         &self,
         collection: &str,
@@ -1111,7 +1089,6 @@ impl RedDBRuntime {
         })?;
         Ok(latest.into_values().collect())
     }
-
     fn visit_config_versions(
         &self,
         collection: &str,
@@ -1168,7 +1145,6 @@ impl RedDBRuntime {
         )?;
         Ok(())
     }
-
     fn prune_config_history(&self, collection: &str, key: &str) -> RedDBResult<()> {
         if self.vcs_is_versioned(collection)? {
             return Ok(());
@@ -1189,7 +1165,6 @@ impl RedDBRuntime {
             .collect();
         self.remove_config_rows(collection, &old)
     }
-
     fn authorize_config_write_for_event(&self, collection: &str, key: &str) -> ConfigMutationAuthz {
         let default_evidence = self.default_config_mutation_evidence(collection, key);
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
@@ -1261,7 +1236,6 @@ impl RedDBRuntime {
             }
             ManagedConfigDecision::PassThrough { .. } => {}
         }
-
         let mut resource = ResourceRef::new("config", config_target_resource(collection, key));
         if let Some(ref tenant) = tenant {
             resource = resource.with_tenant(tenant.clone());
@@ -1285,7 +1259,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn default_config_mutation_evidence(
         &self,
         collection: &str,
@@ -1306,7 +1279,6 @@ impl RedDBRuntime {
             payload: None,
         }
     }
-
     fn emit_config_mutation_event(
         &self,
         kind: crate::runtime::control_events::EventKind,
@@ -1320,7 +1292,6 @@ impl RedDBRuntime {
         use crate::runtime::control_events::{
             ActorRef, ControlEvent, ControlEventCtx, Sensitivity,
         };
-
         let tenant = current_tenant();
         let principal = current_auth_identity();
         let actor_user = principal
@@ -1341,7 +1312,6 @@ impl RedDBRuntime {
             ))),
             trace_id: None,
         };
-
         let mut fields = HashMap::new();
         fields.insert("id".to_string(), Sensitivity::raw(evidence.id.clone()));
         fields.insert(
@@ -1383,7 +1353,6 @@ impl RedDBRuntime {
                 config_payload_sensitivity(&evidence.resource_type, "payload", payload),
             );
         }
-
         let event = ControlEvent {
             kind,
             outcome,
@@ -1405,7 +1374,6 @@ impl RedDBRuntime {
             Err(_) => Ok(()),
         }
     }
-
     pub(crate) fn check_config_capability(
         &self,
         action: &str,
@@ -1459,7 +1427,6 @@ impl RedDBRuntime {
             ))
         }
     }
-
     fn check_system_config_capability(
         &self,
         action: &str,
@@ -1471,7 +1438,6 @@ impl RedDBRuntime {
         }
         self.check_config_capability(action, collection, key)
     }
-
     pub fn config_watch_events_since(
         &self,
         collection: &str,
@@ -1486,7 +1452,6 @@ impl RedDBRuntime {
         .map(|event| self.policy_filter_config_watch_event(event))
         .collect()
     }
-
     pub fn config_watch_events_since_prefix(
         &self,
         collection: &str,
@@ -1501,7 +1466,6 @@ impl RedDBRuntime {
         .map(|event| self.policy_filter_config_watch_event(event))
         .collect()
     }
-
     fn policy_filter_config_watch_event(
         &self,
         mut event: crate::replication::cdc::KvWatchEvent,
@@ -1515,7 +1479,6 @@ impl RedDBRuntime {
         }
         event
     }
-
     fn secret_ref_guard_write_check(
         &self,
         collection: &str,
@@ -1543,7 +1506,6 @@ impl RedDBRuntime {
         }
         None
     }
-
     fn audit_config_resolve(
         &self,
         collection: &str,

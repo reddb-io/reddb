@@ -254,7 +254,6 @@ fn a_checkpoint_beside_it(bounded: bool, end: &'static str, during: bool) {
         "COMMIT" => after_its_commit(&before),
         _ => before.clone(),
     };
-
     let answered = Arc::new(AtomicBool::new(false));
     let ending = Rc::new(RefCell::new(None));
     let seen = Rc::new(RefCell::new(Vec::new()));

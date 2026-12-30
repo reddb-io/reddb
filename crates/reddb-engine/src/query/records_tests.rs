@@ -6,7 +6,6 @@ use std::sync::Arc;
 #[test]
 fn timeseries_tags_match_canonical_json_bytes() {
     use std::collections::HashMap;
-
     let mut tags = HashMap::new();
     let check = |tags: &HashMap<String, String>| {
         let expected = crate::json::Value::Object(

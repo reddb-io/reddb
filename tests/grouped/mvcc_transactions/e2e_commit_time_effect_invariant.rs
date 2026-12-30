@@ -19,14 +19,12 @@ fn subscription_events_are_observable_only_after_commit() {
         "CREATE TABLE users (id INT, email TEXT) WITH EVENTS TO users_events",
     );
     exec(&rt, "QUEUE GROUP CREATE users_events readers");
-
     set_current_connection_id(179001);
     exec(&rt, "BEGIN");
     exec(
         &rt,
         "INSERT INTO users (id, email) VALUES (1, 'abort@example.com')",
     );
-
     set_current_connection_id(179002);
     assert_eq!(
         read_count(
@@ -35,10 +33,8 @@ fn subscription_events_are_observable_only_after_commit() {
         ),
         0
     );
-
     set_current_connection_id(179001);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(179002);
     assert_eq!(
         read_count(
@@ -47,7 +43,6 @@ fn subscription_events_are_observable_only_after_commit() {
         ),
         0
     );
-
     set_current_connection_id(179001);
     exec(&rt, "BEGIN");
     exec(
@@ -55,7 +50,6 @@ fn subscription_events_are_observable_only_after_commit() {
         "INSERT INTO users (id, email) VALUES (2, 'commit@example.com')",
     );
     exec(&rt, "COMMIT");
-
     set_current_connection_id(179002);
     assert_eq!(
         read_count(
@@ -64,7 +58,6 @@ fn subscription_events_are_observable_only_after_commit() {
         ),
         1
     );
-
     clear_current_connection_id();
 }
 
@@ -73,37 +66,30 @@ fn queue_messages_are_observable_only_after_commit() {
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE jobs");
     exec(&rt, "QUEUE GROUP CREATE jobs workers");
-
     set_current_connection_id(179011);
     exec(&rt, "BEGIN");
     exec(&rt, "QUEUE PUSH jobs 'abort'");
-
     set_current_connection_id(179012);
     assert_eq!(
         read_count(&rt, "QUEUE READ jobs GROUP workers CONSUMER c1 COUNT 1"),
         0
     );
-
     set_current_connection_id(179011);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(179012);
     assert_eq!(
         read_count(&rt, "QUEUE READ jobs GROUP workers CONSUMER c1 COUNT 1"),
         0
     );
-
     set_current_connection_id(179011);
     exec(&rt, "BEGIN");
     exec(&rt, "QUEUE PUSH jobs 'commit'");
     exec(&rt, "COMMIT");
-
     set_current_connection_id(179012);
     assert_eq!(
         read_count(&rt, "QUEUE READ jobs GROUP workers CONSUMER c1 COUNT 1"),
         1
     );
-
     clear_current_connection_id();
 }
 
@@ -112,7 +98,6 @@ fn queue_wait_notifications_fire_only_after_commit() {
     let rt = Arc::new(open_runtime());
     exec(&rt, "CREATE QUEUE wakeups");
     exec(&rt, "QUEUE GROUP CREATE wakeups workers");
-
     let producer_rt = Arc::clone(&rt);
     let producer = thread::spawn(move || {
         set_current_connection_id(179021);
@@ -122,16 +107,13 @@ fn queue_wait_notifications_fire_only_after_commit() {
         exec(&producer_rt, "ROLLBACK");
         clear_current_connection_id();
     });
-
     set_current_connection_id(179022);
     let started = Instant::now();
     let rolled_back = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 350ms");
     let elapsed = started.elapsed();
     producer.join().expect("");
-
     assert!(rolled_back.result.records.is_empty());
     assert!(elapsed >= Duration::from_millis(300));
-
     let producer_rt = Arc::clone(&rt);
     let producer = thread::spawn(move || {
         set_current_connection_id(179023);
@@ -141,14 +123,11 @@ fn queue_wait_notifications_fire_only_after_commit() {
         exec(&producer_rt, "COMMIT");
         clear_current_connection_id();
     });
-
     let started = Instant::now();
     let committed = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
     producer.join().expect("");
-
     assert_eq!(committed.result.records.len(), 1);
     assert!(elapsed < Duration::from_secs(2));
-
     clear_current_connection_id();
 }

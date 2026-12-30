@@ -295,7 +295,6 @@ impl GeoQueryRegion {
             max_biased: hi.map(bias_i64_clamped),
         })
     }
-
     pub fn from_bbox(min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64) -> Option<Self> {
         if !min_lat.is_finite()
             || !min_lon.is_finite()
@@ -318,7 +317,6 @@ impl GeoQueryRegion {
         ];
         Self::from_polygon(&corners)
     }
-
     pub fn from_radius_km(center_lat: f64, center_lon: f64, radius_km: f64) -> Option<Self> {
         if !center_lat.is_finite()
             || !center_lon.is_finite()
@@ -419,19 +417,16 @@ impl H3CellLeafBloom {
 mod tests {
     use super::*;
     use reddb_engine::geo::{haversine_km, point_in_polygon_even_odd};
-
     #[test]
     fn structs_are_exactly_32_bytes() {
         assert_eq!(std::mem::size_of::<GeoPageEnvelope>(), 32);
         assert_eq!(std::mem::size_of::<H3CellLeafBloom>(), 32);
     }
-
     #[test]
     fn eight_sided_envelope_prunes_diagonal_two_city_clusters_where_bbox_fails() {
         let mut env = GeoPageEnvelope::empty();
         env.add_degrees(-23.40, -46.80);
         env.add_degrees(-23.70, -46.45);
-
         let query_ne = GeoQueryRegion::from_bbox(-23.44, -46.49, -23.41, -46.46).expect("");
         assert!(unpack_min(env.0[0]) <= query_ne.max_biased[0]);
         assert!(unpack_max(env.0[0]) >= query_ne.min_biased[0]);
@@ -441,7 +436,6 @@ mod tests {
         let query_nw = GeoQueryRegion::from_bbox(-23.42, -46.82, -23.38, -46.78).expect("");
         assert!(env.intersects(&query_nw));
     }
-
     #[test]
     fn hollow_surrounding_clusters_remain_conservative_with_zero_false_negatives() {
         let mut env = GeoPageEnvelope::empty();
@@ -452,7 +446,6 @@ mod tests {
         let center = GeoQueryRegion::from_bbox(-23.56, -46.64, -23.54, -46.62).expect("");
         assert!(env.intersects(&center));
     }
-
     #[test]
     fn randomized_100k_inclusion_probes_have_zero_false_negatives() {
         let mut rng = 0x517c_c1b7_2722_0a95u64;
@@ -462,7 +455,6 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-
         let poly = [
             (-23.560, -46.645),
             (-23.540, -46.650),
@@ -471,7 +463,6 @@ mod tests {
             (-23.562, -46.620),
         ];
         let poly_region = GeoQueryRegion::from_polygon(&poly).expect("");
-
         let radius_cases = [
             (-23.5505, -46.6333, 5.0),
             (0.0, 0.0, 25.0),
@@ -482,7 +473,6 @@ mod tests {
             .iter()
             .map(|&(lat, lon, r)| GeoQueryRegion::from_radius_km(lat, lon, r).expect(""))
             .collect();
-
         for i in 0..100_000usize {
             let (lat, lon) = if i < 25_000 {
                 let dy = ((next_u64() % 100_000) as f64 / 1_000_000.0) - 0.05;
@@ -497,10 +487,8 @@ mod tests {
                     (clon + dx).clamp(-179.0, 179.0),
                 )
             };
-
             let mut env = GeoPageEnvelope::empty();
             env.add_degrees(lat, lon);
-
             if point_in_polygon_even_odd(lat, lon, &poly) {
                 assert!(env.intersects(&poly_region));
             }
@@ -515,7 +503,6 @@ mod tests {
         assert!(GeoQueryRegion::from_radius_km(0.0, 0.0, -1.0).is_none());
         assert!(GeoQueryRegion::from_radius_km(f64::NAN, 0.0, 5.0).is_none());
     }
-
     #[test]
     fn h3_leaf_bloom_reuses_stored_cells_and_saturates_safely() {
         let sp = crate::geo::h3::lat_lng_to_cell(-23.5505, -46.6333, 7);
@@ -523,7 +510,6 @@ mod tests {
         let ny = crate::geo::h3::lat_lng_to_cell(40.7128, -74.0060, 7);
         assert!(crate::geo::h3::is_valid_cell(sp));
         assert!(!crate::geo::h3::is_valid_cell(42));
-
         let mut bloom = H3CellLeafBloom::empty();
         bloom.add_value(Some(&Value::Integer(sp as i64)));
         bloom.add_value(Some(&Value::UnsignedInteger(rj)));
@@ -536,7 +522,6 @@ mod tests {
         bloom.add_value(Some(&Value::text("unexpected".to_string())));
         assert!(bloom.may_contain(ny));
     }
-
     #[test]
     fn rollback_switch_override_toggles_geo_envelope_enabled() {
         let _lock = geo_envelope_override_lock();

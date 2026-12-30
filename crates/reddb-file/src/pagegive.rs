@@ -120,7 +120,6 @@ pub fn plan_pmd_safe_dontneed_ranges(
     if aligned_start >= aligned_end {
         return PageGivePlan::default();
     }
-
     let valid_pmd = pmd_size >= page_size.saturating_mul(2) && pmd_size.is_power_of_two();
     if !valid_pmd {
         let total = aligned_end - aligned_start;
@@ -133,12 +132,10 @@ pub fn plan_pmd_safe_dontneed_ranges(
             total_bytes: total,
         };
     }
-
     let half_pmd = pmd_size / 2;
     let mut ranges = Vec::new();
     let mut pmd_splits = 0usize;
     let mut cur = aligned_start;
-
     while cur < aligned_end {
         let rem = aligned_end - cur;
         let offset_in_pmd = cur & (pmd_size - 1);
@@ -163,7 +160,6 @@ pub fn plan_pmd_safe_dontneed_ranges(
             cur += chunk;
         }
     }
-
     PageGivePlan {
         ranges,
         pmd_splits,
@@ -184,7 +180,6 @@ pub unsafe fn madvise_dontneed_pmd_safe(
     if plan.ranges.is_empty() {
         return Ok(PageGiveReport::default());
     }
-
     let mut advised = 0usize;
     let mut issued = 0usize;
     for r in &plan.ranges {
@@ -198,11 +193,9 @@ pub unsafe fn madvise_dontneed_pmd_safe(
         issued += 1;
         advised += r.len;
     }
-
     PAGEGIVE_CALLS_TOTAL.fetch_add(1, Ordering::Relaxed);
     PAGEGIVE_PMD_SPLITS_TOTAL.fetch_add(plan.pmd_splits as u64, Ordering::Relaxed);
     PAGEGIVE_BYTES_ADVISED_TOTAL.fetch_add(advised as u64, Ordering::Relaxed);
-
     Ok(PageGiveReport {
         ranges_issued: issued,
         pmd_splits_applied: plan.pmd_splits,
@@ -235,7 +228,6 @@ fn os_page_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn assert_plan_invariants(
         base: usize,
         len: usize,
@@ -263,7 +255,6 @@ mod tests {
         }
         assert_eq!(cursor, aligned_end);
     }
-
     #[test]
     fn exact_single_pmd_splits_at_half_pmd() {
         let base = 4 * LINUX_PMD_SIZE;
@@ -291,7 +282,6 @@ mod tests {
             &plan,
         );
     }
-
     #[test]
     fn unaligned_head_multiple_pmds_and_tail_split_cleanly() {
         let base = LINUX_PMD_SIZE + 123;
@@ -301,7 +291,6 @@ mod tests {
         assert_eq!(plan.ranges.len(), 6);
         assert_plan_invariants(base, len, DEFAULT_PAGE_SIZE, LINUX_PMD_SIZE, &plan);
     }
-
     #[test]
     fn sub_page_range_produces_empty_plan_safely() {
         let plan =
@@ -310,7 +299,6 @@ mod tests {
         assert_eq!(plan.total_bytes, 0);
         assert_eq!(plan.pmd_splits, 0);
     }
-
     #[test]
     fn safe_slice_wrapper_runs_without_error() {
         let mut scratch = vec![0x55u8; 64 * 1024];
@@ -320,7 +308,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(report.bytes_advised <= scratch.len());
     }
-
     #[test]
     fn pagegive_rollback_switch_disables_advisory_calls_cleanly() {
         assert!(parse_pagegive_disabled_flag("1"));
@@ -330,7 +317,6 @@ mod tests {
         assert!(!parse_pagegive_disabled_flag("0"));
         assert!(!parse_pagegive_disabled_flag("false"));
         assert!(!parse_pagegive_disabled_flag(""));
-
         struct ResetGuard;
         impl Drop for ResetGuard {
             fn drop(&mut self) {
@@ -338,14 +324,12 @@ mod tests {
             }
         }
         let _guard = ResetGuard;
-
         TEST_PAGEGIVE_DISABLED.with(|cell| cell.set(Some(true)));
         assert!(!pagegive_enabled());
         assert!(!pagegive_stats_snapshot().enabled);
         let mut scratch = vec![0xAAu8; 64 * 1024];
         let report = advise_discardable_slice_pmd_safe(&mut scratch).expect("");
         assert_eq!(report, PageGiveReport::default());
-
         TEST_PAGEGIVE_DISABLED.with(|cell| cell.set(Some(false)));
         assert!(pagegive_enabled());
         assert!(pagegive_stats_snapshot().enabled);

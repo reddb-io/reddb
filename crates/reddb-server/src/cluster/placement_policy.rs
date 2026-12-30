@@ -127,17 +127,14 @@ impl EffectivePlacementPolicy {
             .is_none_or(|allowed| allowed.contains(region));
         owner_ok && self.is_replica_region_permitted(region)
     }
-
     pub fn is_replica_region_permitted(&self, region: &str) -> bool {
         self.replica_regions
             .as_ref()
             .is_none_or(|allowed| allowed.contains(region))
     }
-
     pub fn replication_factor(&self) -> usize {
         self.min_replicas
     }
-
     pub fn spread_level(&self) -> Option<SpreadLevel> {
         self.spread_key
             .as_deref()
@@ -384,7 +381,6 @@ pub fn validate_policy_against_topology(
         )));
     }
     ensure_unique_node_ids(members)?;
-
     let replica_pool: Vec<&MemberLayoutView> = members
         .iter()
         .filter(|m| m.is_active_data_member() && region_matches(m, policy.replica_regions.as_ref()))
@@ -423,7 +419,6 @@ pub fn validate_policy_against_topology(
         }
     }
     validate_recovery_members(policy, members)?;
-
     let owner_pool: Vec<&MemberLayoutView> = replica_pool
         .iter()
         .copied()
@@ -440,7 +435,6 @@ pub fn validate_policy_against_topology(
             )));
         }
     }
-
     validate_collection_placement(
         members,
         policy.min_replicas,
@@ -448,7 +442,6 @@ pub fn validate_policy_against_topology(
         policy.replica_regions.as_ref(),
     )
     .map_err(layout_rejection_to_violation)?;
-
     select_legal_plan(
         policy,
         members,
@@ -510,11 +503,9 @@ impl PlacementPolicyStore {
             colocate_with: BTreeMap::new(),
         }
     }
-
     pub fn database_policy(&self, database: &str) -> Option<&PlacementPolicyLayer> {
         self.databases.get(database)
     }
-
     pub fn collection_policy(
         &self,
         database: &str,
@@ -524,7 +515,6 @@ impl PlacementPolicyStore {
             .get(database)
             .and_then(|collections| collections.get(collection))
     }
-
     pub fn partition_policy(
         &self,
         database: &str,
@@ -536,14 +526,12 @@ impl PlacementPolicyStore {
             .and_then(|collections| collections.get(collection))
             .and_then(|partitions| partitions.get(partition))
     }
-
     pub fn colocate_with(&self, database: &str, collection: &str) -> Option<&str> {
         self.colocate_with
             .get(database)
             .and_then(|links| links.get(collection))
             .map(String::as_str)
     }
-
     pub fn set_database_policy(
         &mut self,
         database: impl Into<String>,
@@ -557,7 +545,6 @@ impl PlacementPolicyStore {
         *self = candidate;
         Ok(effective)
     }
-
     pub fn set_collection_policy(
         &mut self,
         database: impl Into<String>,
@@ -577,7 +564,6 @@ impl PlacementPolicyStore {
         *self = candidate;
         Ok(effective)
     }
-
     pub fn set_partition_policy(
         &mut self,
         database: impl Into<String>,
@@ -601,7 +587,6 @@ impl PlacementPolicyStore {
         *self = candidate;
         Ok(effective)
     }
-
     pub fn set_colocate_with(
         &mut self,
         database: impl Into<String>,
@@ -622,7 +607,6 @@ impl PlacementPolicyStore {
         *self = candidate;
         Ok(())
     }
-
     pub fn set_colocate_with_validated(
         &mut self,
         database: impl Into<String>,
@@ -652,7 +636,6 @@ impl PlacementPolicyStore {
         *self = candidate;
         Ok(())
     }
-
     pub fn validate_colocation_targets(
         &self,
         database: &str,
@@ -672,7 +655,6 @@ impl PlacementPolicyStore {
         }
         Ok(())
     }
-
     pub fn clear_colocate_with(&mut self, database: &str, collection: &str) -> Option<String> {
         let removed = self
             .colocate_with
@@ -687,7 +669,6 @@ impl PlacementPolicyStore {
         }
         removed
     }
-
     pub fn resolve_colocation_root(
         &self,
         database: &str,
@@ -698,7 +679,6 @@ impl PlacementPolicyStore {
         };
         detect_colocation_root(database, collection, links)
     }
-
     pub fn colocation_group_members(
         &self,
         database: &str,
@@ -718,7 +698,6 @@ impl PlacementPolicyStore {
         }
         Ok(members)
     }
-
     pub fn resolve_effective_policy(
         &self,
         database: &str,
@@ -731,7 +710,6 @@ impl PlacementPolicyStore {
         let part_layer = partition.and_then(|p| self.partition_policy(database, collection, p));
         resolve_effective_policy(db_layer, coll_layer, part_layer)
     }
-
     pub fn validate_all(&self) -> Result<(), PolicyViolation> {
         let mut all_databases: BTreeSet<&str> = BTreeSet::new();
         for db in self.databases.keys() {
@@ -768,7 +746,6 @@ impl PlacementPolicyStore {
         }
         Ok(())
     }
-
     pub fn encode_json_bytes(&self) -> Result<Vec<u8>, PolicyStoreCodecError> {
         if self.schema_version != POLICY_STORE_SCHEMA_VERSION {
             return Err(PolicyStoreCodecError::UnsupportedSchemaVersion {
@@ -781,7 +758,6 @@ impl PlacementPolicyStore {
         ::serde_json::to_vec(self)
             .map_err(|err| PolicyStoreCodecError::EncodeFailed(err.to_string()))
     }
-
     pub fn decode_json_bytes(bytes: &[u8]) -> Result<Self, PolicyStoreCodecError> {
         let store: Self = ::serde_json::from_slice(bytes)
             .map_err(|err| PolicyStoreCodecError::DecodeFailed(err.to_string()))?;
@@ -796,7 +772,6 @@ impl PlacementPolicyStore {
             .map_err(PolicyStoreCodecError::InvalidStoreState)?;
         Ok(store)
     }
-
     fn validate_database_state(&self, database: &str) -> Result<(), PolicyViolation> {
         if let Some(db_layer) = self.databases.get(database) {
             resolve_effective_policy(db_layer, None, None)?;
@@ -1039,7 +1014,6 @@ impl PolicyAccumulator {
         }
         self.apply_homes_and_spread(level, layer)
     }
-
     fn apply_required_and_preferred_regions(
         &mut self,
         level: PolicyLevel,
@@ -1084,7 +1058,6 @@ impl PolicyAccumulator {
         }
         Ok(())
     }
-
     fn apply_homes_and_spread(
         &mut self,
         level: PolicyLevel,
@@ -1118,7 +1091,6 @@ impl PolicyAccumulator {
         }
         Ok(())
     }
-
     fn finalize(self) -> Result<EffectivePlacementPolicy, PolicyViolation> {
         let min_durability = self.min_durability.unwrap_or(DurabilityFloor::Local);
         let base_min_regions = if min_durability == DurabilityFloor::GlobalStrict {
@@ -1412,7 +1384,6 @@ fn order_owner_candidates<'a>(
         pinned.sort_by(|l, r| l.node_id.cmp(&r.node_id));
         return pinned;
     }
-
     let mut region_order: Vec<&str> = Vec::with_capacity(eligible_owner_regions.len());
     if let Some(preferred) = policy.preferred_home.as_deref() {
         if eligible_owner_regions.contains(preferred) {
@@ -1431,7 +1402,6 @@ fn order_owner_candidates<'a>(
             region_order.push(region.as_str());
         }
     }
-
     let mut ordered: Vec<&'a MemberLayoutView> = Vec::with_capacity(owner_pool.len());
     for region in region_order {
         let mut group: Vec<&'a MemberLayoutView> = owner_pool
@@ -1471,7 +1441,6 @@ fn plan_mirrors_for_owner<'a>(
         policy.replica_regions.as_ref(),
     )
     .map_err(|rejection| rejection.to_string())?;
-
     let covered = covered_regions(owner, &strict_mirrors, &by_id);
     let required_satisfied = policy
         .required_regions
@@ -1481,7 +1450,6 @@ fn plan_mirrors_for_owner<'a>(
     if required_satisfied && min_regions_satisfied {
         return Ok((strict_mirrors, covered));
     }
-
     let multi_mirrors = select_multi_region_mirrors(owner, replica_pool, policy)?;
     let multi_covered = covered_regions(owner, &multi_mirrors, &by_id);
     if policy.min_regions > 1 && multi_covered.len() < policy.min_regions {
@@ -1539,7 +1507,6 @@ fn select_multi_region_mirrors<'a>(
         .filter(|m| m.node_id != owner.node_id)
         .collect();
     candidates.sort_by(|l, r| l.node_id.cmp(&r.node_id));
-
     let mut chosen_ids: BTreeSet<&str> = BTreeSet::from([owner.node_id.as_str()]);
     let mut used_regions: BTreeSet<&str> = owner.failure_domains.region().into_iter().collect();
     let mut used_spread: BTreeSet<&str> = spread_key
@@ -1554,7 +1521,6 @@ fn select_multi_region_mirrors<'a>(
     let mut used_hosts: BTreeSet<&str> = owner.failure_domains.host().into_iter().collect();
     let mut used_disks: BTreeSet<&str> = owner.failure_domains.disk().into_iter().collect();
     let mut chosen = Vec::with_capacity(needed);
-
     let missing_required: Vec<&str> = policy
         .required_regions
         .as_ref()
@@ -1565,7 +1531,6 @@ fn select_multi_region_mirrors<'a>(
                 .collect()
         })
         .unwrap_or_default();
-
     for req_region in missing_required {
         if chosen.len() >= needed {
             return Err(format!(
@@ -1598,7 +1563,6 @@ fn select_multi_region_mirrors<'a>(
             &mut chosen,
         );
     }
-
     while chosen.len() < needed && policy.min_regions > 1 && used_regions.len() < policy.min_regions
     {
         let selected = pick_mirror_candidate(
@@ -1629,7 +1593,6 @@ fn select_multi_region_mirrors<'a>(
             &mut chosen,
         );
     }
-
     while chosen.len() < needed {
         let selected = pick_mirror_candidate(
             &candidates,
@@ -1769,11 +1732,9 @@ fn join_regions(regions: &BTreeSet<String>) -> String {
 mod tests {
     use super::*;
     use crate::cluster::failure_domain::FailureDomainMap;
-
     fn regions(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|r| (*r).to_owned()).collect()
     }
-
     fn member(node_id: &str, port: u16, spec: &str, is_witness: bool) -> MemberLayoutView {
         MemberLayoutView {
             node_id: node_id.to_owned(),
@@ -1785,7 +1746,6 @@ mod tests {
             failure_domains: FailureDomainMap::parse_member_spec(spec).expect(""),
         }
     }
-
     fn layer(
         owner: Option<&[&str]>,
         replica: Option<&[&str]>,
@@ -1800,7 +1760,6 @@ mod tests {
             ..PlacementPolicyLayer::default()
         }
     }
-
     #[test]
     fn durability_floor_ordering_matches_adr0089() {
         assert!(DurabilityFloor::Local < DurabilityFloor::RemoteWal);
@@ -1808,7 +1767,6 @@ mod tests {
         assert!(DurabilityFloor::RegionalQuorum < DurabilityFloor::GlobalAsync);
         assert!(DurabilityFloor::GlobalAsync < DurabilityFloor::GlobalStrict);
     }
-
     #[test]
     fn resolve_policy_allows_narrowing_and_strengthening_across_hierarchy() {
         let mut db = layer(
@@ -1821,7 +1779,6 @@ mod tests {
         db.recovery_regions = Some(regions(&["us-east", "eu-west"]));
         db.preferred_home = Some("us-east".to_owned());
         db.spread_key = Some("zone".to_owned());
-
         let mut coll = layer(
             Some(&["us-east", "eu-west"]),
             Some(&["us-east", "eu-west"]),
@@ -1830,7 +1787,6 @@ mod tests {
         );
         coll.recovery_regions = Some(regions(&["eu-west"]));
         coll.preferred_home = Some("eu-west".to_owned());
-
         let mut part = layer(
             Some(&["eu-west"]),
             None,
@@ -1839,7 +1795,6 @@ mod tests {
         );
         part.snapshot_regions = Some(regions(&["eu-west"]));
         part.fixed_home = Some("eu-west".to_owned());
-
         let eff = resolve_effective_policy(&db, Some(&coll), Some(&part)).expect("");
         assert_eq!(eff.owner_regions, Some(regions(&["eu-west"])));
         assert_eq!(eff.replica_regions, Some(regions(&["us-east", "eu-west"])));
@@ -1853,7 +1808,6 @@ mod tests {
         assert!(!eff.is_owner_region_permitted("us-east"));
         assert!(eff.is_replica_region_permitted("us-east"));
     }
-
     #[test]
     fn resolve_policy_rejects_widening_weakening_and_home_violations() {
         let mut base = layer(
@@ -1863,7 +1817,6 @@ mod tests {
             Some(3),
         );
         base.fixed_home = Some("eu-west".to_owned());
-
         assert_eq!(
             resolve_effective_policy(&layer(Some(&[]), None, None, None), None, None),
             Err(PolicyViolation::EmptyPermittedRegions {
@@ -1914,7 +1867,6 @@ mod tests {
                 child: 2,
             })
         );
-
         let moved_fixed = PlacementPolicyLayer {
             fixed_home: Some("eu-central".to_owned()),
             ..PlacementPolicyLayer::default()
@@ -1926,7 +1878,6 @@ mod tests {
                 child_home: "eu-central".to_owned(),
             })
         );
-
         let mut bad_fixed = layer(Some(&["eu-west"]), None, None, None);
         bad_fixed.fixed_home = Some("us-east".to_owned());
         assert_eq!(
@@ -1936,7 +1887,6 @@ mod tests {
                 allowed_owner_regions: regions(&["eu-west"]),
             })
         );
-
         let mut bad_pref = layer(Some(&["eu-west"]), None, None, None);
         bad_pref.preferred_home = Some("us-east".to_owned());
         assert_eq!(
@@ -1946,7 +1896,6 @@ mod tests {
                 allowed_owner_regions: regions(&["eu-west"]),
             })
         );
-
         let single_strict = layer(
             None,
             Some(&["eu-west"]),
@@ -1960,7 +1909,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn validate_topology_enforces_global_strict_witness_drain_and_home_rules() {
         let mut draining = member("zz-drain", 5005, "region=eu-west,zone=eu-b,host=h5", false);
@@ -1998,7 +1946,6 @@ mod tests {
                 true,
             ),
         ];
-
         let mut strict_layer = layer(
             Some(&["us-east", "eu-west"]),
             Some(&["us-east", "eu-west"]),
@@ -2008,7 +1955,6 @@ mod tests {
         strict_layer.preferred_home = Some("us-east".to_owned());
         strict_layer.spread_key = Some("zone".to_owned());
         let strict = resolve_effective_policy(&strict_layer, None, None).expect("");
-
         let plan = validate_policy_against_topology(&strict, &members).expect("");
         assert_eq!(plan.owner_node_id, "aa-1");
         assert!(plan.mirror_node_ids.iter().any(|id| id == "zz-1"));
@@ -2055,7 +2001,6 @@ mod tests {
         )
         .expect("");
         assert_eq!(fallback.owner_region.as_deref(), Some("eu-west"));
-
         let mut pinned = layer(
             Some(&["ap-south", "eu-west"]),
             Some(&["ap-south", "eu-west"]),
@@ -2071,7 +2016,6 @@ mod tests {
             Err(PolicyViolation::ImpossibleAgainstTopology { .. })
         ));
     }
-
     #[test]
     fn placement_policy_rejects_impossible_placement_after_region_kill() {
         let mut members = [
@@ -2112,7 +2056,6 @@ mod tests {
                 true,
             ),
         ];
-
         let mut strict_layer = layer(
             Some(&["us-east", "eu-west"]),
             Some(&["us-east", "eu-west", "ap-south"]),
@@ -2122,7 +2065,6 @@ mod tests {
         strict_layer.preferred_home = Some("us-east".to_owned());
         strict_layer.spread_key = Some("zone".to_owned());
         let global_strict = resolve_effective_policy(&strict_layer, None, None).expect("");
-
         let mut eu_layer = layer(
             Some(&["eu-west"]),
             Some(&["eu-west", "us-east"]),
@@ -2131,7 +2073,6 @@ mod tests {
         );
         eu_layer.fixed_home = Some("eu-west".to_owned());
         let eu_pinned = resolve_effective_policy(&eu_layer, None, None).expect("");
-
         assert_eq!(
             validate_policy_against_topology(&global_strict, &members)
                 .expect("")
@@ -2161,7 +2102,6 @@ mod tests {
             Err(PolicyViolation::ImpossibleAgainstTopology { .. })
         ));
     }
-
     #[test]
     fn policy_store_resolves_hierarchy_and_enforces_fail_closed_colocation() {
         let mut store = PlacementPolicyStore::new();
@@ -2180,7 +2120,6 @@ mod tests {
             .set_database_policy("prod", db_layer.clone())
             .expect("");
         assert_eq!(store.database_policy("prod"), Some(&db_layer));
-
         let coll_layer = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west"])),
             replica_regions: Some(regions(&["us-east", "eu-west"])),
@@ -2199,7 +2138,6 @@ mod tests {
             store.collection_policy("prod", "accounts"),
             Some(&coll_layer)
         );
-
         let part_layer = PlacementPolicyLayer {
             owner_regions: Some(regions(&["eu-west"])),
             fixed_home: Some("eu-west".to_owned()),
@@ -2212,7 +2150,6 @@ mod tests {
             store.partition_policy("prod", "accounts", "eu:2026"),
             Some(&part_layer)
         );
-
         let eff = store
             .resolve_effective_policy("prod", "accounts", Some("eu:2026"))
             .expect("");
@@ -2297,7 +2234,6 @@ mod tests {
             store.set_colocate_with("prod", "high_rf", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
         ));
-
         let diff_required = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west", "ap-south"])),
             replica_regions: Some(regions(&["us-east", "eu-west", "ap-south"])),
@@ -2313,7 +2249,6 @@ mod tests {
             store.set_colocate_with("prod", "ap_ledger", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
         ));
-
         let diff_min_regions = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west", "ap-south"])),
             replica_regions: Some(regions(&["us-east", "eu-west", "ap-south"])),
@@ -2348,14 +2283,12 @@ mod tests {
                 .replication_factor(),
             3
         );
-
         assert_eq!(
             store.clear_colocate_with("prod", "settlements"),
             Some("ai_credit_ledger".to_owned())
         );
         assert_eq!(store.colocate_with("prod", "settlements"), None);
     }
-
     #[test]
     fn policy_store_json_codec_is_deterministic_and_fail_closed() {
         let base_db = PlacementPolicyLayer {
@@ -2366,7 +2299,6 @@ mod tests {
             min_regions: Some(2),
             ..PlacementPolicyLayer::default()
         };
-
         let mut store_a = PlacementPolicyStore::new();
         store_a
             .set_database_policy("alpha", base_db.clone())
@@ -2385,11 +2317,9 @@ mod tests {
         store_b
             .set_colocate_with("alpha", "ai_credit_ledger", "accounts")
             .expect("");
-
         let bytes_a = store_a.encode_json_bytes().expect("");
         let bytes_b = store_b.encode_json_bytes().expect("");
         assert_eq!(bytes_a, bytes_b);
-
         let decoded = PlacementPolicyStore::decode_json_bytes(&bytes_a).expect("");
         assert_eq!(decoded, store_a);
         let cyclic_json = br#"{
@@ -2420,7 +2350,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn required_regions_and_min_regions_enforce_residency_without_degradation() {
         let members = [
@@ -2449,7 +2378,6 @@ mod tests {
                 false,
             ),
         ];
-
         let policy = resolve_effective_policy(
             &PlacementPolicyLayer {
                 replica_regions: Some(regions(&["us-east", "eu-west", "ap-south"])),
@@ -2464,7 +2392,6 @@ mod tests {
             None,
         )
         .expect("");
-
         let plan = validate_policy_against_topology(&policy, &members).expect("");
         assert_eq!(plan.owner_region.as_deref(), Some("us-east"));
         assert_eq!(

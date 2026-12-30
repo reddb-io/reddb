@@ -33,7 +33,6 @@ impl RedDBRuntime {
         self.db().persist_metadata().map_err(RedDBError::internal)?;
         self.publish_definition(name)
     }
-
     pub(crate) fn drop_named_collection(&self, name: &str) -> RedDBResult<()> {
         let quoted = name.replace('\\', "\\\\").replace('"', "\"\"");
         let statement = format!("DROP COLLECTION \"{quoted}\"");
@@ -46,7 +45,6 @@ impl RedDBRuntime {
         self.db().clear_collection_default_ttl_ms(name);
         self.db().persist_metadata().map_err(RedDBError::internal)
     }
-
     pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
         let collections = match collection {
             Some(collection) => vec![collection.to_string()],
@@ -64,7 +62,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn authorize_named_index_maintenance(&self, index: &str) -> RedDBResult<()> {
         for state in self.declared_indexes() {
             if state.name == index {
@@ -81,7 +78,6 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let Some(name) = payload.get("name").and_then(JsonValue::as_str) else {
             return json_error(400, "field 'name' must be a string");
         };
@@ -96,7 +92,6 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_serverless_attach(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -112,7 +107,6 @@ impl RedDBServer {
         {
             return json_error(503, err.to_string());
         }
-
         let readiness = self.native_use_cases().readiness();
         let (query_ready, write_ready, repair_ready) = (
             readiness.query_serverless,
@@ -147,13 +141,11 @@ impl RedDBServer {
             json_response(503, payload)
         }
     }
-
     pub(crate) fn handle_serverless_warmup(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let force = json_bool_field(&payload, "force").unwrap_or(false);
         let dry_run = json_bool_field(&payload, "dry_run").unwrap_or(false);
         let scopes = match parse_serverless_warmup_scopes(&payload) {
@@ -215,7 +207,6 @@ impl RedDBServer {
         {
             return json_error(503, err.to_string());
         }
-
         let plan = self.admin_use_cases().build_serverless_warmup_plan(
             &self.runtime.index_statuses(),
             &self.runtime.graph_projection_statuses(),
@@ -234,7 +225,6 @@ impl RedDBServer {
         let mut failed_jobs: Vec<JsonValue> = Vec::new();
         let mut native_artifacts = None;
         let mut failed_reasons = Vec::new();
-
         if !dry_run {
             for name in &plan.indexes {
                 match self.admin_use_cases().warmup_index(name) {
@@ -252,7 +242,6 @@ impl RedDBServer {
                     }
                 }
             }
-
             for name in &plan.graph_projections {
                 if let Err(err) = self
                     .admin_use_cases()
@@ -267,7 +256,6 @@ impl RedDBServer {
                     failed_reasons.push(failure);
                     continue;
                 }
-
                 match self.admin_use_cases().materialize_graph_projection(name) {
                     Ok(projection) => ready_graph.push(
                         crate::presentation::admin_json::graph_projection_json(&projection),
@@ -284,7 +272,6 @@ impl RedDBServer {
                     }
                 }
             }
-
             for job in &plan.analytics_jobs {
                 let metadata = crate::application::graph_payload::analytics_metadata(vec![(
                     "source",
@@ -316,7 +303,6 @@ impl RedDBServer {
                     }
                 }
             }
-
             if plan.includes_native_artifacts {
                 match self.native_use_cases().warmup_vector_artifacts() {
                     Ok(batch) => {
@@ -337,7 +323,6 @@ impl RedDBServer {
                 }
             }
         }
-
         if native_artifacts.is_none() && plan.includes_native_artifacts {
             let status = if dry_run { "not_executed" } else { "failed" };
             native_artifacts = Some(crate::json!({
@@ -349,7 +334,6 @@ impl RedDBServer {
                 },
             }));
         }
-
         let mut object = Map::new();
         object.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
         object.insert("force".to_string(), JsonValue::Bool(force));
@@ -390,13 +374,11 @@ impl RedDBServer {
             json_response(200, JsonValue::Object(object))
         }
     }
-
     pub(crate) fn handle_serverless_reclaim(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let dry_run = json_bool_field(&payload, "dry_run").unwrap_or(false);
         let operations = match parse_serverless_reclaim_operations(&payload) {
             Ok(operations) => operations,
@@ -431,7 +413,6 @@ impl RedDBServer {
                 }),
             );
         }
-
         let mut operations_executed = Vec::new();
         let mut failures = Vec::new();
         if !dry_run {
@@ -504,7 +485,6 @@ impl RedDBServer {
                 }
             }
         }
-
         let mut object = Map::new();
         object.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
         object.insert(
@@ -551,7 +531,6 @@ impl RedDBServer {
         object.insert("ok".to_string(), JsonValue::Bool(failures.is_empty()));
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_rebuild_indexes(
         &self,
         body: Vec<u8>,
@@ -568,11 +547,9 @@ impl RedDBServer {
         } else {
             None
         };
-
         let collection = path_collection
             .map(|value| value.to_string())
             .or(body_collection);
-
         if let Err(err) = self
             .runtime
             .authorize_index_maintenance(collection.as_deref())
@@ -591,13 +568,11 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_create_collection(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let Some(name) = payload.get("name").and_then(JsonValue::as_str) else {
             return json_error(400, "field 'name' must be a string");
         };
@@ -608,7 +583,6 @@ impl RedDBServer {
             Ok(default_ttl_ms) => default_ttl_ms,
             Err(err) => return json_error(400, err.to_string()),
         };
-
         match self.runtime.create_untyped_collection(name, default_ttl_ms) {
             Ok(()) => {
                 let mut object = crate::json_map!({ "ok": true, "collection": name.to_string() });
@@ -630,12 +604,10 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_drop_collection(&self, name: &str) -> HttpResponse {
         if name.trim().is_empty() {
             return json_error(400, "collection name cannot be empty");
         }
-
         match self.runtime.drop_named_collection(name) {
             Ok(()) => json_response(
                 200,
@@ -647,7 +619,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_collection_ui_metadata(
         &self,
         name: &str,
@@ -680,7 +651,6 @@ impl RedDBServer {
         );
         json_response(200, crate::json!({ "ok": true, "collection": body }))
     }
-
     fn resolve_ui_principal(
         &self,
         headers: &std::collections::BTreeMap<String, String>,
@@ -704,7 +674,6 @@ impl RedDBServer {
             None => (None, true),
         }
     }
-
     pub(crate) fn handle_describe_collection(&self, name: &str) -> HttpResponse {
         let store = self.runtime.db().store();
         match store.get_collection(name) {
@@ -756,9 +725,7 @@ mod b146_tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-
     const CANARY: &str = "B146_PRIVATE_CANARY";
-
     fn on_large_stack(body: fn()) {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
@@ -767,7 +734,6 @@ mod b146_tests {
             .join()
             .expect("");
     }
-
     fn call(
         server: &RedDBServer,
         token: &str,
@@ -803,7 +769,6 @@ mod b146_tests {
             .expect("");
         (status, body.to_string())
     }
-
     struct Fixture {
         server: RedDBServer,
         refused: Vec<(&'static str, String)>,
@@ -811,11 +776,9 @@ mod b146_tests {
         admin: String,
         _dir: tempfile::TempDir,
     }
-
     fn sql(runtime: &RedDBRuntime, statement: &str) {
         runtime.exec(statement);
     }
-
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b146.rdb"));
@@ -835,7 +798,6 @@ mod b146_tests {
             &runtime,
             "CREATE TREE org IN b146_tree ROOT LABEL company MAX_CHILDREN 4",
         );
-
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (name, role) in [
             ("denied", Role::Write),
@@ -892,11 +854,9 @@ mod b146_tests {
             _dir: dir,
         }
     }
-
     fn refused(status: u16) -> bool {
         matches!(status, 401 | 403)
     }
-
     #[test]
     fn b146_collection_routes_enforce_the_callers_privileges() {
         on_large_stack(|| {
@@ -1000,7 +960,6 @@ mod b146_tests {
             assert!(rows("b146_t").is_none());
         });
     }
-
     #[test]
     fn b146_log_routes_protect_system_and_row_restricted_collections() {
         on_large_stack(|| {
@@ -1040,7 +999,6 @@ mod b146_tests {
             assert!(!text.contains(CANARY));
         });
     }
-
     #[test]
     fn b146_drop_by_name_targets_only_that_collection() {
         on_large_stack(|| {

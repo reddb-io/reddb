@@ -332,14 +332,12 @@ impl RedDBRuntime {
             ResetInput, ResetMode,
         };
         use crate::application::VcsUseCases;
-
         let conn_id = super::request_connection::lasting_connection_id();
         let vcs = VcsUseCases::new(self);
         let default_author = || Author {
             name: "rql".into(),
             email: "rql@reddb.io".into(),
         };
-
         match cmd {
             RuntimeVcsCommand::Checkpoint { message, author } => {
                 let author = author
@@ -468,7 +466,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn execute_vcs_diff_tvf(
         &self,
         args: &[String],
@@ -477,7 +474,6 @@ impl RedDBRuntime {
         use crate::application::vcs::{DiffChange, DiffInput};
         use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
         use reddb_types::Value;
-
         crate::bail_if!(
             !named_args.is_empty(),
             RedDBError::query("red.diff takes only positional commit arguments")
@@ -488,7 +484,6 @@ impl RedDBRuntime {
             "red.diff takes exactly 2 commit arguments, got {}",
             args.len()
         );
-
         let diff = self.vcs_diff(DiffInput {
             from: args[0].clone(),
             to: args[1].clone(),
@@ -533,7 +528,6 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn multibyte_text_never_panics_the_vcs_keyword_matcher() {
         for pad in 0..24 {
@@ -548,7 +542,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn vcs_keywords_still_match_case_insensitively() {
         assert!(parse_runtime_vcs_command("checkpoint 'msg'").is_some());

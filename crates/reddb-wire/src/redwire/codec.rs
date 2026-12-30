@@ -303,45 +303,37 @@ mod tests {
         assert_eq!(decoded.stream_id, frame.stream_id);
         assert_eq!(decoded.correlation_id, frame.correlation_id);
     }
-
     use super::*;
-
     fn round_trip(frame: Frame) {
         let bytes = encode_frame(&frame);
         let (decoded, consumed) = decode_frame(&bytes).expect("");
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn round_trip_empty_payload() {
         round_trip(Frame::new(MessageKind::Ping, 1, vec![]));
     }
-
     #[test]
     fn frame_len_from_header_validates_bounds() {
         let mut header = [0u8; FRAME_HEADER_SIZE];
         header[..4].copy_from_slice(&(FRAME_HEADER_SIZE as u32).to_le_bytes());
         assert_eq!(frame_len_from_header(&header).unwrap(), FRAME_HEADER_SIZE);
-
         header[..4].copy_from_slice(&15u32.to_le_bytes());
         assert_eq!(
             frame_len_from_header(&header),
             Err(FrameError::InvalidLength(15))
         );
-
         header[..4].copy_from_slice(&(MAX_FRAME_SIZE + 1).to_le_bytes());
         assert_eq!(
             frame_len_from_header(&header),
             Err(FrameError::InvalidLength(MAX_FRAME_SIZE + 1))
         );
     }
-
     #[test]
     fn round_trip_with_payload() {
         round_trip(Frame::new(MessageKind::Query, 42, b"SELECT 1".to_vec()));
     }
-
     #[test]
     fn decode_frame_parts_matches_full_buffer_decode() {
         let frame = Frame::new(MessageKind::Result, 42, br#"{"ok":true}"#.to_vec());
@@ -349,11 +341,9 @@ mod tests {
         let mut header = [0u8; FRAME_HEADER_SIZE];
         header.copy_from_slice(&bytes[..FRAME_HEADER_SIZE]);
         let payload = &bytes[FRAME_HEADER_SIZE..];
-
         let decoded = decode_frame_parts(&header, payload).expect("");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn round_trip_with_stream_and_flags() {
         let frame = Frame::new(MessageKind::Result, 999, vec![0xab; 256])
@@ -361,13 +351,11 @@ mod tests {
             .with_flags(Flags::COMPRESSED | Flags::MORE_FRAMES);
         round_trip(frame);
     }
-
     #[test]
     fn truncated_header_rejected() {
         assert_eq!(decode_frame(&[]), Err(FrameError::Truncated));
         assert_eq!(decode_frame(&[0; 15]), Err(FrameError::Truncated));
     }
-
     #[test]
     fn length_below_header_rejected() {
         let mut bytes = vec![0u8; 16];
@@ -377,7 +365,6 @@ mod tests {
             Err(FrameError::InvalidLength(15))
         ));
     }
-
     #[test]
     fn unknown_kind_rejected() {
         let mut bytes = vec![0u8; 16];
@@ -385,7 +372,6 @@ mod tests {
         bytes[4] = 0xff;
         assert_eq!(decode_frame(&bytes), Err(FrameError::UnknownKind(0xff)));
     }
-
     #[test]
     fn unknown_flag_bits_rejected() {
         let mut bytes = vec![0u8; 16];
@@ -397,7 +383,6 @@ mod tests {
             Err(FrameError::UnknownFlags(_))
         ));
     }
-
     #[test]
     fn flags_not_allowed_for_kind_rejected() {
         let mut bytes = vec![0u8; 16];
@@ -412,7 +397,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn streaming_decode_two_frames_back_to_back() {
         let f1 = Frame::new(MessageKind::Query, 1, b"a".to_vec());
@@ -424,7 +408,6 @@ mod tests {
         assert_eq!(got1, f1);
         assert_eq!(got2, f2);
     }
-
     #[test]
     fn compressed_round_trip_recovers_plaintext() {
         let payload = b"abcabcabcabc".repeat(100);
@@ -436,7 +419,6 @@ mod tests {
         assert_eq!(decoded.payload, payload);
         assert!(decoded.flags.contains(Flags::COMPRESSED));
     }
-
     #[test]
     fn output_stream_lifecycle_envelopes_round_trip() {
         let open = Frame::new(
@@ -447,7 +429,6 @@ mod tests {
         .with_stream(7);
         round_trip(open.clone());
         assert_eq!(encode_frame(&open)[4], 0x29);
-
         let ack = Frame::new(
             MessageKind::OpenAck,
             10,
@@ -456,7 +437,6 @@ mod tests {
         .with_stream(7);
         round_trip(ack.clone());
         assert_eq!(encode_frame(&ack)[4], 0x2A);
-
         let chunk = Frame::new(
             MessageKind::StreamChunk,
             10,
@@ -465,7 +445,6 @@ mod tests {
         .with_stream(7);
         round_trip(chunk.clone());
         assert_eq!(encode_frame(&chunk)[4], 0x2B);
-
         let serr = Frame::new(
             MessageKind::StreamError,
             10,
@@ -474,7 +453,6 @@ mod tests {
         .with_stream(7);
         round_trip(serr.clone());
         assert_eq!(encode_frame(&serr)[4], 0x2C);
-
         let end = Frame::new(
             MessageKind::StreamEnd,
             10,
@@ -483,7 +461,6 @@ mod tests {
         .with_stream(7);
         round_trip(end.clone());
         assert_eq!(encode_frame(&end)[4], 0x25);
-
         let cancel = Frame::new(
             MessageKind::StreamCancel,
             10,
@@ -493,7 +470,6 @@ mod tests {
         round_trip(cancel.clone());
         assert_eq!(encode_frame(&cancel)[4], 0x2D);
     }
-
     #[test]
     fn input_stream_envelopes_round_trip() {
         let open_in = Frame::new(
@@ -537,7 +513,6 @@ mod tests {
         round_trip(serr.clone());
         assert_eq!(encode_frame(&serr)[4], 0x2C);
     }
-
     #[test]
     fn queue_wait_envelopes_round_trip() {
         let open = Frame::new(
@@ -548,7 +523,6 @@ mod tests {
         .with_stream(3);
         round_trip(open.clone());
         assert_eq!(encode_frame(&open)[4], 0x2E);
-
         let push = Frame::new(
             MessageKind::QueueEventPush,
             10,
@@ -559,7 +533,6 @@ mod tests {
         round_trip(push.clone());
         assert_eq!(encode_frame(&push)[4], 0x2F);
     }
-
     #[test]
     fn uncompressed_frame_decodes_unchanged_when_flag_unset() {
         let payload = b"hello world".to_vec();
@@ -569,13 +542,11 @@ mod tests {
         assert_eq!(decoded.payload, payload);
         assert!(!decoded.flags.contains(Flags::COMPRESSED));
     }
-
     #[test]
     fn compressed_payload_that_inflates_past_the_cap_is_refused() {
         let plain = vec![0u8; MAX_DECOMPRESSED_PAYLOAD + 1024];
         let compressed = zstd::stream::encode_all(plain.as_slice(), 1).expect("");
         assert!(compressed.len() < MAX_FRAME_SIZE as usize);
-
         let total = (FRAME_HEADER_SIZE + compressed.len()) as u32;
         let mut bytes = Vec::with_capacity(total as usize);
         bytes.extend_from_slice(&total.to_le_bytes());
@@ -584,7 +555,6 @@ mod tests {
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.extend_from_slice(&compressed);
-
         match decode_frame(&bytes) {
             Err(FrameError::DecompressedTooLarge { limit }) => {
                 assert_eq!(limit as usize, MAX_DECOMPRESSED_PAYLOAD);

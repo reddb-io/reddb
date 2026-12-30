@@ -43,7 +43,6 @@ pub fn encode_logical_wal_v3(
             ),
         ));
     }
-
     let mut frame = Vec::with_capacity(
         LOGICAL_WAL_V3_HEADER_LEN as usize + data.len() + LOGICAL_WAL_CRC_LEN as usize,
     );
@@ -78,7 +77,6 @@ pub fn encode_logical_wal_v2_for_compat(
             "logical WAL v2 payload exceeds 4 GiB framing limit",
         ));
     }
-
     let mut frame = Vec::with_capacity(4 + 1 + 8 + 8 + 4 + data.len() + 4);
     frame.extend_from_slice(LOGICAL_WAL_SPOOL_MAGIC);
     frame.push(LOGICAL_WAL_SPOOL_VERSION_V2);
@@ -127,7 +125,6 @@ impl<R: Read> SpoolReader<R> {
             file_len,
         }
     }
-
     fn each(&mut self, mut visit: impl FnMut(u64, LogicalWalEntry)) -> io::Result<u64> {
         let mut end = self.position;
         while let Some(entry) = read_logical_wal_frame(self)? {
@@ -275,11 +272,9 @@ impl LogicalWalCopy {
             index: LogicalWalSpoolIndex::default(),
         })
     }
-
     pub fn copied_to(&self) -> u64 {
         self.copied_to
     }
-
     pub fn copy_until(
         &mut self,
         end_offset: u64,
@@ -325,7 +320,6 @@ impl LogicalWalCopy {
         self.synced = true;
         Ok(())
     }
-
     pub fn replace_log(mut self) -> io::Result<LogicalWalSpoolIndex> {
         if !self.synced {
             self.temp.sync_all()?;
@@ -488,7 +482,6 @@ fn compute_logical_v3_crc(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
-
     fn temp_path(name: &str) -> std::path::PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -496,13 +489,11 @@ mod tests {
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-file-logical-wal-{name}-{suffix}.wal"))
     }
-
     #[test]
     fn v3_roundtrip_preserves_framing_term_and_timestamp() {
         let path = temp_path("v3");
         let frame = encode_logical_wal_v3(7, None, 42, 99, b"payload").expect("");
         std::fs::write(&path, frame).expect("");
-
         let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 7);
@@ -510,10 +501,8 @@ mod tests {
         assert_eq!(entries[0].timestamp_ms, 99);
         assert_eq!(entries[0].data, b"payload");
         assert_eq!(entries[0].version, LOGICAL_WAL_SPOOL_VERSION_V3);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn bounded_reader_stops_at_payload_budget_and_surfaces_oversized_first_record() {
         let path = temp_path("bounded");
@@ -525,7 +514,6 @@ mod tests {
             );
         }
         std::fs::write(&path, bytes).expect("");
-
         let first = read_logical_wal_entries_from_bounded(&path, 0, 0, 10, 1000).expect("");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].lsn, 1);
@@ -533,10 +521,8 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].lsn, 2);
         assert!(second[0].data.len() > 500);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn repair_truncates_torn_tail_to_last_valid_record() {
         let path = temp_path("repair");
@@ -544,7 +530,6 @@ mod tests {
         let mut bytes = first.clone();
         bytes.extend_from_slice(&encode_logical_wal_v3(1, None, 2, 11, b"torn").expect("")[..12]);
         std::fs::write(&path, bytes).expect("");
-
         let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].lsn, 1);
@@ -552,33 +537,27 @@ mod tests {
             std::fs::metadata(&path).expect("").len(),
             first.len() as u64
         );
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn v2_compat_roundtrip_marks_missing_framing_term() {
         let path = temp_path("v2");
         let frame = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("");
         std::fs::write(&path, frame).expect("");
-
         let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 0);
         assert_eq!(entries[0].lsn, 3);
         assert_eq!(entries[0].timestamp_ms, 44);
         assert_eq!(entries[0].version, LOGICAL_WAL_SPOOL_VERSION_V2);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn mixed_v2_v3_readback_surfaces_framing_term_and_epoch() {
         let path = temp_path("mixed-v2-v3-authority");
         let mut frames = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("");
         frames.extend_from_slice(&encode_logical_wal_v3(7, Some(11), 4, 45, b"current").expect(""));
         std::fs::write(&path, frames).expect("");
-
         let entries = read_and_repair_logical_wal_entries(&path).expect("");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].term, 0);
@@ -589,10 +568,8 @@ mod tests {
         assert_eq!(entries[1].lsn, 4);
         assert_eq!(entries[1].data, b"current");
         assert_eq!(entries[1].version, LOGICAL_WAL_SPOOL_VERSION_V3);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn one_pass_repairs_and_indexes_like_two() {
         let mut bytes = Vec::new();
@@ -630,7 +607,6 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
     }
-
     #[test]
     fn many_records_come_with_one_read_and_a_failed_read_is_no_torn_record() {
         struct Disk {
@@ -664,7 +640,6 @@ mod tests {
         assert_eq!(found.expect(""), end);
         assert_eq!(records, 1000);
         assert!(disk.reads <= 3);
-
         disk.bytes.set_position(0);
         disk.fails = true;
         let failed = SpoolReader::new(&mut disk, 0, file_len).each(|_, _| {});
@@ -673,7 +648,6 @@ mod tests {
             "the disk does not answer"
         );
     }
-
     #[test]
     fn missing_paths_read_as_empty_wal() {
         let path = temp_path("missing");
@@ -686,7 +660,6 @@ mod tests {
             (Vec::new(), 0, 0)
         );
     }
-
     #[test]
     fn read_from_seek_index_starts_at_a_checkpoint() {
         let path = temp_path("index");
@@ -702,19 +675,15 @@ mod tests {
             );
         }
         std::fs::write(&path, bytes).unwrap();
-
         let (index, write_offset, ordinal) = build_logical_wal_seek_index(&path).unwrap();
         assert_eq!(ordinal, 70);
         assert_eq!(write_offset, std::fs::metadata(&path).unwrap().len());
         assert_eq!(index, vec![(1, 0), (65, offset_64)]);
-
         let tail = read_logical_wal_entries_from(&path, offset_64).unwrap();
         assert_eq!(tail.first().unwrap().lsn, 65);
         assert_eq!(tail.len(), 6);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn a_copy_follows_the_log_and_replaces_it() {
         let path = temp_path("copy");
@@ -729,7 +698,6 @@ mod tests {
         }
         std::fs::write(&path, &bytes).unwrap();
         std::fs::write(&copy_path, b"left from a crash").unwrap();
-
         let complete = |entry: &mut LogicalWalEntry| {
             entry.term = entry.term.max(1);
             entry.timestamp_ms = entry.timestamp_ms.max(1);
@@ -748,7 +716,6 @@ mod tests {
         copy.copy_until(bytes.len() as u64, u64::MAX, complete)
             .unwrap();
         let index = copy.replace_log().unwrap();
-
         assert!(!copy_path.exists());
         assert_eq!(index, repair_and_index_logical_wal(&path).unwrap());
         assert_eq!(index.record_count, 147);
@@ -759,10 +726,8 @@ mod tests {
         assert_eq!(entries[0].data, b"old");
         assert_eq!(entries[2].ownership_epoch, Some(9));
         assert_eq!(entries[2].data, [7; 50]);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn a_copy_never_skips_a_damaged_record() {
         let path = temp_path("copy-damaged");
@@ -774,7 +739,6 @@ mod tests {
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xff;
         std::fs::write(&path, &bytes).unwrap();
-
         let mut copy = LogicalWalCopy::begin(&path, &copy_path, 0, 1).unwrap();
         assert!(copy
             .copy_until(bytes.len() as u64, u64::MAX, |_| {})
@@ -782,10 +746,8 @@ mod tests {
         drop(copy);
         assert!(!copy_path.exists());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn v1_legacy_frame_decodes_with_zero_term_and_timestamp() {
         let path = temp_path("v1");
@@ -796,7 +758,6 @@ mod tests {
         frame.extend_from_slice(&3u64.to_le_bytes());
         frame.extend_from_slice(b"old");
         std::fs::write(&path, frame).unwrap();
-
         let entries = read_and_repair_logical_wal_entries(&path).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 0);
@@ -804,14 +765,11 @@ mod tests {
         assert_eq!(entries[0].lsn, 42);
         assert_eq!(entries[0].data, b"old");
         assert_eq!(entries[0].version, LOGICAL_WAL_SPOOL_VERSION_V1);
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn corruption_modes_truncate_to_last_good_record() {
         let valid = encode_logical_wal_v3(1, None, 1, 1, b"ok").unwrap();
-
         for (name, tail) in [
             ("bad-magic", b"NOPE".to_vec()),
             (
@@ -831,11 +789,9 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
     }
-
     #[test]
     fn checksum_and_implausible_payload_are_repaired_away() {
         let valid = encode_logical_wal_v3(1, None, 1, 1, b"ok").unwrap();
-
         let path = temp_path("bad-crc");
         let mut bad_crc = valid.clone();
         let mut corrupt = encode_logical_wal_v3(1, None, 2, 2, b"bad").unwrap();
@@ -847,7 +803,6 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
         let _ = std::fs::remove_file(&path);
-
         let path = temp_path("implausible");
         let mut implausible = valid.clone();
         implausible.extend_from_slice(LOGICAL_WAL_SPOOL_MAGIC);

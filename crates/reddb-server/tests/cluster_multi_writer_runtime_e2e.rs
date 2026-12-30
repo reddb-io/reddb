@@ -115,7 +115,6 @@ fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
     let runtime_b = open(&path_b);
     let (catalog, collection) = cluster_catalog();
     let catalog = Arc::new(catalog);
-
     let start = Arc::new(Barrier::new(2));
     let lower = spawn_routed_write(
         catalog.clone(),
@@ -141,7 +140,6 @@ fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
         assert!(result.admission.is_ok());
         assert!(matches!(result.write, Some(Ok(()))));
     }
-
     let mut transferred = (*catalog).clone();
     let before = transferred
         .range(&collection, RangeId::new(1))
@@ -156,7 +154,6 @@ fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
         .expect("")
         .epoch();
     let transferred = Arc::new(transferred);
-
     let start = Arc::new(Barrier::new(2));
     let stale = spawn_routed_write(
         transferred.clone(),
@@ -184,12 +181,10 @@ fn disjoint_range_writers_commit_concurrently_and_stale_owner_is_fenced() {
     assert!(stale.write.is_none());
     assert!(current.admission.is_ok());
     assert!(matches!(current.write, Some(Ok(()))));
-
     runtime_a.checkpoint().expect("");
     runtime_b.checkpoint().expect("");
     drop(runtime_a);
     drop(runtime_b);
-
     let reopened_a = open(&path_a);
     let reopened_b = open(&path_b);
     assert_eq!(rows(&reopened_a), 1);

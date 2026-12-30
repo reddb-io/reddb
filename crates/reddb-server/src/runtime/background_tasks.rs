@@ -33,11 +33,9 @@ impl RuntimeBackgroundTasks {
         tasks.stopped.store(!enabled, Ordering::Release);
         tasks
     }
-
     pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
-
     fn ensure_publication_queue(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -94,7 +92,6 @@ impl RuntimeBackgroundTasks {
         *slot = Some(Arc::clone(&queue));
         Some(queue)
     }
-
     pub(super) fn enqueue_first_publication(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -109,7 +106,6 @@ impl RuntimeBackgroundTasks {
         queue.notify.notify_one();
         Ok(())
     }
-
     pub(super) fn enqueue_volume_delta(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -131,7 +127,6 @@ impl RuntimeBackgroundTasks {
         }
         self.shutdown_hooks.lock().push(Box::new(hook));
     }
-
     pub(super) fn spawn(
         &self,
         builder: Builder,
@@ -139,7 +134,6 @@ impl RuntimeBackgroundTasks {
     ) {
         self.spawn_cancellable(builder, move |stopped, _notify| work(stopped));
     }
-
     pub(super) fn spawn_cancellable(
         &self,
         builder: Builder,
@@ -155,7 +149,6 @@ impl RuntimeBackgroundTasks {
             workers.push(worker);
         }
     }
-
     pub(super) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
@@ -239,7 +232,6 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use std::sync::mpsc;
     use std::time::Duration;
-
     #[test]
     fn last_foreground_handle_drains_a_worker_that_owns_the_storage_lock() {
         let directory = tempfile::tempdir().expect("");
@@ -265,19 +257,16 @@ mod tests {
             },
         );
         ready.recv_timeout(Duration::from_secs(5)).expect("");
-
         let clone = runtime.clone();
         let stopped = Arc::clone(&runtime.background_tasks.as_ref().unwrap().stopped);
         drop(runtime);
         assert!(!stopped.load(Ordering::Acquire));
         drop(clone);
         assert!(stopped.load(Ordering::Acquire));
-
         let reopened = RedDBRuntime::with_options(options).expect("");
         let result = reopened.exec("SELECT * FROM close_rows");
         assert_eq!(result.result.len(), 1);
     }
-
     #[test]
     fn graceful_shutdown_drains_workers_before_the_final_checkpoint() {
         let directory = tempfile::tempdir().expect("");
@@ -298,7 +287,6 @@ mod tests {
                 worker_exited.store(true, Ordering::Release);
             },
         );
-
         runtime.graceful_shutdown(false).expect("");
         assert!(runtime
             .background_tasks
@@ -310,7 +298,6 @@ mod tests {
         drop(runtime);
         RedDBRuntime::with_options(options).expect("");
     }
-
     #[test]
     fn blob_cache_worker_reclaims_unread_expired_entries() {
         let runtime = RedDBRuntime::mem();
@@ -328,14 +315,12 @@ mod tests {
             .expect("");
         assert_eq!(runtime.result_blob_cache().stats().entries(), 0);
         assert!(runtime.result_blob_cache().stats().l2_bytes_in_use() > 0);
-
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while runtime.result_blob_cache().stats().l2_bytes_in_use() != 0
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));
         }
-
         let stats = runtime.result_blob_cache().stats();
         assert_eq!(stats.entries(), 0);
         assert_eq!(stats.bytes_in_use(), 0);

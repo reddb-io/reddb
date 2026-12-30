@@ -71,7 +71,6 @@ pub(crate) fn config_sql_value_to_json(value: &Value) -> RedDBResult<crate::serd
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn set_config_refuses_values_that_it_would_lose() {
         let runtime = RedDBRuntime::mem();
@@ -93,7 +92,6 @@ mod tests {
         }
         let stored = runtime.db().store().get_config("app.token");
         assert_eq!(stored, Some(Value::text("first")));
-
         for (value, expected) in [
             ("[1, 2]", "[1, 2]"),
             (r#"'{"k": "five"}'"#, r#"{"k": "five"}"#),
@@ -105,7 +103,6 @@ mod tests {
             assert_eq!(stored, Some(Value::text(expected)));
         }
     }
-
     #[test]
     fn show_secrets_allows_only_user_managed_keys() {
         assert!(!show_secrets_allows_key("red.secret.aes_key"));
@@ -115,7 +112,6 @@ mod tests {
         assert!(!show_secrets_allows_key("red.config.ai.default.provider"));
         assert!(show_secrets_allows_key("acme.key"));
     }
-
     #[test]
     fn typed_config_readers_preserve_cold_values_and_live_updates() {
         let directory = tempfile::tempdir().expect("");
@@ -154,7 +150,6 @@ mod tests {
         assert_eq!(runtime.config_u64("probe.integer", 9), 73);
         assert_eq!(runtime.config_u64("probe.missing", 9), 9);
     }
-
     #[test]
     fn show_config_lists_values_that_are_on_disk() {
         let directory = tempfile::tempdir().expect("");
@@ -181,7 +176,6 @@ mod tests {
         runtime.exec("SET CONFIG probe.string = 'newer'");
         assert_eq!(shown(&runtime), vec![Value::text("newer")]);
     }
-
     #[test]
     fn boot_defaults_and_overlay_preserve_cold_operator_configuration() {
         let directory = tempfile::tempdir().expect("");
@@ -216,7 +210,6 @@ mod tests {
             Some(Value::Boolean(false))
         );
     }
-
     #[test]
     fn fresh_boot_never_persists_a_redundant_red_config_prefix() {
         let runtime = RedDBRuntime::mem();
@@ -234,7 +227,6 @@ mod tests {
         });
         assert!(invalid.is_empty());
     }
-
     #[test]
     fn sql_config_surfaces_reject_redundant_red_prefixes() {
         let runtime = RedDBRuntime::mem();
@@ -271,11 +263,9 @@ fn insert_config_json_segments(
         *root = value;
         return;
     }
-
     if !matches!(root, crate::serde_json::Value::Object(_)) {
         *root = crate::serde_json::Value::Object(crate::serde_json::Map::new());
     }
-
     let crate::serde_json::Value::Object(map) = root else {
         return;
     };
@@ -345,7 +335,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(())
     }
-
     pub fn vault_kv_get(&self, key: &str) -> Option<String> {
         self.inner
             .auth_store
@@ -353,7 +342,6 @@ impl RedDBRuntime {
             .as_ref()
             .and_then(|store| store.vault_kv_get(key))
     }
-
     pub fn vault_kv_try_set(&self, key: String, value: String) -> RedDBResult<()> {
         let store = self.inner.auth_store.read().clone().ok_or_else(|| {
             RedDBError::query("secret storage requires an enabled, unsealed vault")
@@ -362,12 +350,10 @@ impl RedDBRuntime {
             .vault_kv_try_set(key, value)
             .map_err(RedDBError::query)
     }
-
     pub(crate) fn secret_aes_key(&self) -> Option<[u8; 32]> {
         let guard = self.inner.auth_store.read();
         guard.as_ref().and_then(|s| s.vault_secret_key())
     }
-
     pub(crate) fn config_bool(&self, key: &str, default: bool) -> bool {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Some(reddb_types::Value::Boolean(b)) =
@@ -383,11 +369,9 @@ impl RedDBRuntime {
             _ => default,
         }
     }
-
     pub(crate) fn binary_document_body_enabled(&self) -> bool {
         self.config_bool("storage.binary_document_body", true)
     }
-
     pub(crate) fn config_u64(&self, key: &str, default: u64) -> u64 {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Some(Value::UnsignedInteger(value)) =
@@ -403,7 +387,6 @@ impl RedDBRuntime {
             _ => default,
         }
     }
-
     pub(crate) fn config_f64(&self, key: &str, default: f64) -> f64 {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Ok(value) = raw.parse::<f64>() {
@@ -418,7 +401,6 @@ impl RedDBRuntime {
             _ => default,
         }
     }
-
     pub(crate) fn config_string(&self, key: &str, default: &str) -> String {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             return raw.clone();
@@ -428,7 +410,6 @@ impl RedDBRuntime {
             _ => default.to_string(),
         }
     }
-
     pub(crate) fn secret_auto_encrypt(&self) -> bool {
         self.config_bool("secret.auto_encrypt", true)
     }

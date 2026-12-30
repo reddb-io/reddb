@@ -65,7 +65,6 @@ fn bool_col(row: &UnifiedRecord, col: &str) -> bool {
 #[test]
 fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE STREAM orders_s PARTITIONS 4 RETENTION 7 d MAX_EVENTS 5000 CLEANUP COMPACT_DELETE DEDUP_WINDOW 2 m DESCRIPTION 'orders log'",
@@ -98,7 +97,6 @@ fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
     exec(&rt, "TRUNCATE STREAM orders_s");
     let after_trunc = exec(&rt, "STREAM READ orders_s FROM 1 LIMIT 10");
     assert!(after_trunc.result.records.is_empty());
-
     exec(&rt, "DROP STREAM orders_s");
     exec(&rt, "DROP STREAM IF EXISTS orders_s");
     assert!(rt.execute_query("STREAM LEN orders_s").is_err());
@@ -194,7 +192,6 @@ fn universal_payloads_vectors_blobs_rows_and_strings() {
 fn durability_persists_events_offsets_groups_and_dedup_across_reopen() {
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("durable_streams.rdb");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         exec(
@@ -207,13 +204,11 @@ fn durability_persists_events_offsets_groups_and_dedup_across_reopen() {
         );
         assert_eq!(u64_col(&r1.result.records[0], "offset"), 1);
         assert!(!bool_col(&r1.result.records[0], "deduplicated"));
-
         let r2 = exec(
             &rt,
             "STREAM APPEND persist_s PARTITION 0 DEDUP 'msg-2' 'beta'",
         );
         assert_eq!(u64_col(&r2.result.records[0], "offset"), 2);
-
         exec(&rt, "STREAM GROUP CREATE persist_s billing FROM EARLIEST");
         exec(
             &rt,
@@ -280,10 +275,8 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
     let tx2_append =
         exec_on_conn(&rt, 101, "STREAM APPEND vis_s PARTITION 0 'tx2-aborted'").expect("");
     assert_eq!(u64_col(&tx2_append.result.records[0], "offset"), 3);
-
     let c2_append_4 = exec_on_conn(&rt, 102, "STREAM APPEND vis_s PARTITION 0 'auto-4'").expect("");
     assert_eq!(u64_col(&c2_append_4.result.records[0], "offset"), 4);
-
     let during_tx2 =
         exec_on_conn(&rt, 103, "STREAM READ vis_s PARTITION 0 FROM 3 LIMIT 10").expect("");
     assert!(during_tx2.result.records.is_empty());
@@ -300,7 +293,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
     let writers = 4usize;
     let per_writer = 25usize;
     let expected_total = (writers * per_writer) as u64;
-
     let mut handles = Vec::new();
     for w in 0..writers {
         let rt_w = Arc::clone(&rt);
@@ -311,7 +303,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
             }
         }));
     }
-
     let mut next_expected = 1u64;
     let deadline = Instant::now() + Duration::from_secs(15);
     while next_expected <= expected_total {
@@ -366,7 +357,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
             ),
         );
     }
-
     exec(&rt, "STREAM GROUP CREATE pstream workers FROM EARLIEST");
     let w1_solo = exec(
         &rt,
@@ -409,7 +399,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     );
     assert_eq!(u64_col(&c1.result.records[0], "committed_offset"), 2);
     assert!(bool_col(&c1.result.records[0], "advanced"));
-
     let stale = exec(&rt, "STREAM SAVE OFFSET pstream workers PARTITION 0 1");
     assert_eq!(u64_col(&stale.result.records[0], "committed_offset"), 2);
     assert!(!bool_col(&stale.result.records[0], "advanced"));
@@ -419,7 +408,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     );
     let got_off = exec(&rt, "STREAM GET OFFSET pstream GROUP workers PARTITION 1");
     assert_eq!(u64_col(&got_off.result.records[0], "committed_offset"), 1);
-
     exec(
         &rt,
         "STREAM SEEK pstream GROUP workers PARTITION 2 TO TIMESTAMP 25000",
@@ -435,7 +423,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
         "STREAM READ pstream GROUP workers PARTITION 2 LIMIT 10",
     );
     assert!(after_auto.result.records.is_empty());
-
     exec(&rt, "STREAM GROUP DROP pstream workers");
 }
 
@@ -494,7 +481,6 @@ fn retention_compaction_introspection_views_and_expired_gap() {
     exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u2' 'v2'");
     let compacted = exec(&rt, "STREAM TRIM comp_s PARTITION 0 COMPACT");
     assert_eq!(u64_col(&compacted.result.records[0], "trimmed_events"), 2);
-
     let after_compact = exec(&rt, "STREAM READ comp_s PARTITION 0 FROM 1 LIMIT 10");
     let surviving: Vec<(u64, String)> = after_compact
         .result
@@ -555,7 +541,6 @@ fn atomic_transactional_cdc_target_stream() {
     )
     .expect("");
     exec_on_conn(&rt, 301, "ROLLBACK").expect("");
-
     let empty_cdc = exec(&rt, "STREAM READ cdc_orders_stream FROM 1 LIMIT 10");
     assert!(empty_cdc.result.records.is_empty());
     exec_on_conn(&rt, 301, "BEGIN").expect("");
@@ -573,7 +558,6 @@ fn atomic_transactional_cdc_target_stream() {
     .expect("");
     exec_on_conn(&rt, 301, "DELETE FROM cdc_orders WHERE id = 2").expect("");
     exec_on_conn(&rt, 301, "COMMIT").expect("");
-
     let cdc_rows = exec(&rt, "STREAM READ cdc_orders_stream FROM 1 LIMIT 10");
     assert_eq!(cdc_rows.result.records.len(), 3);
     let ops: Vec<String> = cdc_rows
@@ -604,7 +588,6 @@ async fn connect_redwire_anonymous(addr: std::net::SocketAddr) -> TcpStream {
         .and_then(|f| f.as_u64())
         .unwrap_or(0) as u32;
     assert_ne!(features & FEATURE_DURABLE_STREAM, 0);
-
     let auth = build_request_frame(
         2,
         MessageKind::AuthResponse,
@@ -626,7 +609,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
     let server = tokio::spawn(async move {
         let _ = start_redwire_listener_on(listener, rt_srv).await;
     });
-
     let mut client = connect_redwire_anonymous(addr).await;
     for (cid, sql) in [
         (10, "CREATE STREAM rw_stream PARTITIONS 1"),
@@ -754,7 +736,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
     )
     .expect("");
     write_frame_async(&mut client, &sub_frame).await.expect("");
-
     let open_ack = read_frame_async(&mut client).await.expect("");
     assert_eq!(open_ack.kind, MessageKind::OpenAck);
     assert_eq!(open_ack.stream_id, 9);
@@ -788,7 +769,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
     write_frame_async(&mut client, &commit_frame)
         .await
         .expect("");
-
     let mut saw_commit_ok = false;
     let mut b2_offsets = Vec::new();
     for _ in 0..2 {
@@ -836,7 +816,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
         .expect("");
     assert_eq!(end.kind, MessageKind::StreamEnd);
     assert_eq!(end.stream_id, 9);
-
     server.abort();
 }
 

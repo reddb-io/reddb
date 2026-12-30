@@ -30,7 +30,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     if effective_table_having_filter(query).is_some() {
         return Ok(None);
     }
-
     let group_by = effective_table_group_by_exprs(query);
     if group_by.len() != 1 {
         return Ok(None);
@@ -38,14 +37,12 @@ pub(super) fn try_execute_pushdown_aggregate(
     let Some(group_column) = simple_column_group_by(&group_by[0]) else {
         return Ok(None);
     };
-
     let projections = effective_table_projections(query);
     let Some(plan_pieces) = lower_projections(&projections, group_column) else {
         return Ok(None);
     };
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
-
     let group_field = FieldRef::TableColumn {
         table: String::new(),
         column: group_column.to_owned(),
@@ -54,7 +51,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     if !is_fast_kind(&group_kind) {
         return Ok(None);
     }
-
     let mut aggregates = Vec::with_capacity(plan_pieces.aggregates.len());
     let mut input_kinds = Vec::new();
     for mut piece in plan_pieces.aggregates {
@@ -80,7 +76,6 @@ pub(super) fn try_execute_pushdown_aggregate(
         .store()
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-
     let compiled_filter = super::bound_table_filter(db, query)
         .as_ref()
         .map(|f| CompiledEntityFilter::compile(f, table_name, table_alias));
@@ -90,7 +85,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     {
         return Ok(None);
     }
-
     let groups_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let mut planner = AggregateQueryPlanner::new(&ast, groups_max).map_err(planner_error)?;
     let mut agg_inputs = Vec::with_capacity(input_kinds.len());
@@ -207,7 +201,6 @@ pub(super) fn try_execute_pushdown_aggregate(
             }
         }
     }
-
     if !elastic_handled {
         let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
         crate::runtime::function_budget::try_scan_result(
@@ -273,7 +266,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     if let Some(limit) = query.limit {
         records.truncate(limit as usize);
     }
-
     Ok(Some(UnifiedResult {
         columns,
         records,
@@ -293,7 +285,6 @@ struct LoweredPlan {
 fn lower_projections(projections: &[Projection], group_column: &str) -> Option<LoweredPlan> {
     let mut aggregates: Vec<LoweredPiece> = Vec::new();
     let mut saw_group_column = false;
-
     for proj in projections {
         match proj {
             Projection::Column(name) if name == group_column => {
@@ -322,14 +313,12 @@ fn lower_projections(projections: &[Projection], group_column: &str) -> Option<L
             _ => return None,
         }
     }
-
     if !saw_group_column {
         return None;
     }
     if aggregates.is_empty() {
         return None;
     }
-
     Some(LoweredPlan { aggregates })
 }
 
@@ -352,7 +341,6 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
         "MAX" => AggregateOp::Max,
         _ => return None,
     };
-
     let input_column = match op {
         AggregateOp::CountStar => None,
         _ => simple_column_arg(args.first()?)?,
@@ -360,7 +348,6 @@ fn lower_aggregate_function(name: &str, args: &[Projection]) -> Option<LoweredPi
     if matches!(op, AggregateOp::CountColumn) {
         input_column.as_ref()?;
     }
-
     let output_name = name
         .split_once(':')
         .map(|(_, alias)| alias.to_string())

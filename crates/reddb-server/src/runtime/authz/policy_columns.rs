@@ -14,14 +14,11 @@ pub(crate) fn grant_to_iam_policy(
         compile_action, ActionPattern, Effect, Policy, ResourcePattern, Statement,
     };
     use crate::auth::privileges::{Action, GrantPrincipal, Resource};
-
     if matches!(principal, GrantPrincipal::Group(_)) {
         return None;
     }
-
     let now = crate::auth::now_ms();
     let id = grant_policy_id(now);
-
     let resource_str = match resource {
         Resource::Database => "table:*".to_string(),
         Resource::Schema(s) => format!("table:{s}.*"),
@@ -58,7 +55,6 @@ pub(crate) fn grant_to_iam_policy(
     } else {
         vec![ResourcePattern::Wildcard]
     };
-
     let policy = Policy {
         id,
         version: 1,
@@ -327,7 +323,6 @@ pub(crate) fn collect_clause_columns(
     use reddb_rql::sql_lowering::{
         effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
     };
-
     let table_name = table.table.as_str();
     let table_alias = table.alias.as_deref();
     if let Some(filter) = effective_table_filter(table) {
@@ -379,7 +374,6 @@ pub(crate) fn write_read_columns(
     expr: &QueryExpr,
 ) -> Option<(&str, BTreeSet<String>, &[ReturningItem])> {
     use reddb_rql::ast::{OnConflictAction, OnConflictClause};
-
     let mut columns = BTreeSet::new();
     let (table, filter, predicate, assignments, returning) = match expr {
         QueryExpr::Update(update) if update.source.is_none() => {
@@ -622,7 +616,6 @@ pub(crate) fn legacy_resource_to_iam(
     tenant: Option<&str>,
 ) -> ResourceRef {
     use crate::auth::privileges::Resource;
-
     let (kind, name) = match resource {
         Resource::Database => ("database".to_string(), "*".to_string()),
         Resource::Schema(s) => ("schema".to_string(), format!("{s}.*")),
@@ -641,7 +634,6 @@ pub(crate) fn legacy_resource_to_iam(
             },
         ),
     };
-
     let mut out = ResourceRef::new(kind, name);
     if let Some(t) = tenant {
         out = out.with_tenant(t.to_string());
@@ -662,7 +654,6 @@ pub(crate) fn join_tables<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>
 
 pub(crate) fn is_stored_table(table: &TableQuery) -> bool {
     use reddb_rql::ast::TableSource;
-
     !matches!(
         table.source,
         Some(
@@ -789,7 +780,6 @@ pub(crate) fn runtime_iam_context(
 
 pub(crate) fn explicit_graph_projection_properties(query: &GraphQuery) -> Vec<String> {
     use reddb_rql::ast::{FieldRef, Projection};
-
     let mut columns = Vec::new();
     for projection in &query.return_ {
         match projection {
@@ -805,7 +795,6 @@ pub(crate) fn explicit_graph_projection_properties(query: &GraphQuery) -> Vec<St
 
 pub(crate) fn graph_query_properties(query: &GraphQuery) -> Vec<String> {
     use reddb_rql::ast::Expr;
-
     let mut columns: Vec<String> = Vec::new();
     let mut read = |field: &FieldRef| match field {
         FieldRef::NodeProperty { property, .. } | FieldRef::EdgeProperty { property, .. } => {

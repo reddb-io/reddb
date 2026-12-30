@@ -21,7 +21,6 @@ pub(crate) fn parse_serverless_readiness_requirements(
     let value = payload
         .get("require")
         .or_else(|| payload.get("require_readiness"));
-
     let mut requirements = match value {
         None => Vec::new(),
         Some(JsonValue::Null) => Vec::new(),
@@ -37,11 +36,9 @@ pub(crate) fn parse_serverless_readiness_requirements(
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("field 'require' must be an array, a string, or omitted".to_string()),
     };
-
     if requirements.is_empty() {
         return Ok(requirements);
     }
-
     let mut normalized = Vec::new();
     for requirement in requirements.drain(..) {
         match normalize_serverless_readiness_requirement(&requirement) {
@@ -57,7 +54,6 @@ pub(crate) fn parse_serverless_readiness_requirements(
             None => return Err(format!("invalid readiness requirement '{requirement}'")),
         }
     }
-
     normalized.sort();
     normalized.dedup();
     Ok(normalized)
@@ -88,11 +84,9 @@ pub(crate) fn parse_serverless_reclaim_operations(
             return Err("field 'operations' must be an array, a string, or omitted".to_string())
         }
     };
-
     if operations.is_empty() {
         return Ok(operations);
     }
-
     let mut normalized = Vec::new();
     for operation in operations.drain(..) {
         match normalize_serverless_reclaim_operation(&operation)? {
@@ -109,7 +103,6 @@ pub(crate) fn parse_serverless_reclaim_operations(
             None => return Err(format!("invalid reclaim operation '{operation}'")),
         }
     }
-
     normalized.sort();
     normalized.dedup();
     Ok(normalized)
@@ -134,7 +127,6 @@ pub(crate) fn parse_serverless_warmup_scopes(
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("field 'scopes' must be an array, a string, or omitted".to_string()),
     };
-
     if scopes.is_empty() {
         return Ok(vec![
             ServerlessWarmupScopeToken::Indexes,
@@ -143,7 +135,6 @@ pub(crate) fn parse_serverless_warmup_scopes(
             ServerlessWarmupScopeToken::NativeArtifacts,
         ]);
     }
-
     let mut normalized = Vec::new();
     let mut includes_all = false;
     for scope in scopes.drain(..) {
@@ -162,7 +153,6 @@ pub(crate) fn parse_serverless_warmup_scopes(
             None => return Err(format!("invalid warmup scope '{scope}'")),
         }
     }
-
     if includes_all {
         return Ok(vec![
             ServerlessWarmupScopeToken::Indexes,
@@ -171,7 +161,6 @@ pub(crate) fn parse_serverless_warmup_scopes(
             ServerlessWarmupScopeToken::NativeArtifacts,
         ]);
     }
-
     Ok(normalized)
 }
 
@@ -245,7 +234,6 @@ fn normalize_serverless_reclaim_operation(value: &str) -> Result<Option<String>,
     if normalize_serverless_token(value).is_empty() {
         return Err("invalid reclaim operation".to_string());
     }
-
     match normalize_serverless_token(value).as_str() {
         "maintenance" => Ok(Some("maintenance".to_string())),
         "maintain" | "maintenance_run" | "runmaintenance" => Ok(Some("maintenance".to_string())),
@@ -262,7 +250,6 @@ fn normalize_serverless_scope(
     if normalize_serverless_token(value).is_empty() {
         return Err("invalid serverless scope".to_string());
     }
-
     match normalize_serverless_token(value).as_str() {
         "index" | "indexes" => Ok(Some(vec![ServerlessWarmupScopeToken::Indexes])),
         "graph" | "graphprojection" | "graphprojections" | "projection" | "projections" => {

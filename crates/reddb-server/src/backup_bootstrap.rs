@@ -57,13 +57,10 @@ where
         .iter()
         .map(|name| (*name, env(name).filter(|v| !v.trim().is_empty())))
         .collect();
-
     let present_count = presence.iter().filter(|(_, v)| v.is_some()).count();
-
     if present_count == 0 && credentials_file.is_none() {
         return Ok(None);
     }
-
     if present_count < required_vars.len() {
         let missing: Vec<&str> = presence
             .iter()
@@ -74,22 +71,18 @@ where
             missing.join(", ")
         ));
     }
-
     let mut required = presence.into_iter().map(|(_, v)| v.unwrap());
     let endpoint = required.next().unwrap();
     let bucket = required.next().unwrap();
     let prefix = required.next().unwrap();
     let access_key_id = required.next().unwrap_or_default();
     let secret_access_key = required.next().unwrap_or_default();
-
     let region = env(REGION_VAR)
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_REGION.to_string());
-
     let checkpoint_interval_secs = parse_interval(&env, CHECKPOINT_VAR, DEFAULT_CHECKPOINT_SECS)?;
     let wal_flush_interval_secs = parse_interval(&env, WAL_FLUSH_VAR, DEFAULT_WAL_FLUSH_SECS)?;
     let pause_on_lag_secs = parse_pause_on_lag(&env, DEFAULT_PAUSE_ON_LAG_SECS)?;
-
     Ok(Some(BackupConfig {
         endpoint,
         bucket,
@@ -148,12 +141,10 @@ where
 mod tests {
     use super::*;
     use std::collections::HashMap;
-
     #[cfg(windows)]
     const TEST_CREDENTIALS_PATH: &str = r"C:\var\run\secrets\backup\credentials.json";
     #[cfg(not(windows))]
     const TEST_CREDENTIALS_PATH: &str = "/var/run/secrets/backup/credentials.json";
-
     #[test]
     fn mounted_credentials_replace_static_keys_without_fallback() {
         let mut map: HashMap<&str, &str> = [
@@ -183,7 +174,6 @@ mod tests {
         map.remove("REDDB_BACKUP_S3_BUCKET");
         assert!(from_env(|key| map.get(key).map(|v| v.to_string())).is_err());
     }
-
     #[test]
     fn credentials_file_alone_is_partial_configuration() {
         assert!(
@@ -191,20 +181,17 @@ mod tests {
                 .is_err()
         );
     }
-
     fn lookup<'a>(
         map: &'a HashMap<&'static str, &'static str>,
     ) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| map.get(k).map(|s| s.to_string())
     }
-
     #[test]
     fn none_present_yields_none() {
         let map: HashMap<&'static str, &'static str> = HashMap::new();
         let got = from_env(lookup(&map)).unwrap();
         assert!(got.is_none());
     }
-
     #[test]
     fn all_required_present_yields_config_with_defaults() {
         let map: HashMap<&'static str, &'static str> = [
@@ -227,7 +214,6 @@ mod tests {
         assert_eq!(cfg.wal_flush_interval_secs, DEFAULT_WAL_FLUSH_SECS);
         assert_eq!(cfg.pause_on_lag_secs, DEFAULT_PAUSE_ON_LAG_SECS);
     }
-
     #[test]
     fn pause_on_lag_is_parsed_when_present() {
         let map: HashMap<&'static str, &'static str> = [
@@ -243,7 +229,6 @@ mod tests {
         let cfg = from_env(lookup(&map)).unwrap().expect("");
         assert_eq!(cfg.pause_on_lag_secs, 300);
     }
-
     #[test]
     fn pause_on_lag_zero_is_disabled() {
         let map: HashMap<&'static str, &'static str> = [
@@ -259,7 +244,6 @@ mod tests {
         let cfg = from_env(lookup(&map)).unwrap().expect("");
         assert_eq!(cfg.pause_on_lag_secs, 0);
     }
-
     #[test]
     fn pause_on_lag_negative_is_error() {
         let map: HashMap<&'static str, &'static str> = [
@@ -275,7 +259,6 @@ mod tests {
         let err = from_env(lookup(&map)).unwrap_err();
         assert!(err.contains("REDDB_BACKUP_PAUSE_ON_LAG_SECS"));
     }
-
     #[test]
     fn pause_on_lag_non_numeric_is_error() {
         let map: HashMap<&'static str, &'static str> = [
@@ -292,7 +275,6 @@ mod tests {
         assert!(err.contains("REDDB_BACKUP_PAUSE_ON_LAG_SECS"));
         assert!(err.contains("non-negative"));
     }
-
     #[test]
     fn all_required_present_with_explicit_overrides() {
         let map: HashMap<&'static str, &'static str> = [
@@ -312,7 +294,6 @@ mod tests {
         assert_eq!(cfg.checkpoint_interval_secs, 60);
         assert_eq!(cfg.wal_flush_interval_secs, 5);
     }
-
     #[test]
     fn partial_config_names_missing_var() {
         let map: HashMap<&'static str, &'static str> = [
@@ -326,7 +307,6 @@ mod tests {
         assert!(err.contains("REDDB_BACKUP_S3_ACCESS_KEY_ID"));
         assert!(err.contains("REDDB_BACKUP_S3_SECRET_ACCESS_KEY"));
     }
-
     #[test]
     fn whitespace_only_required_treated_as_missing() {
         let map: HashMap<&'static str, &'static str> = [
@@ -341,7 +321,6 @@ mod tests {
         let err = from_env(lookup(&map)).unwrap_err();
         assert!(err.contains("REDDB_BACKUP_S3_ENDPOINT"));
     }
-
     #[test]
     fn non_numeric_interval_is_error() {
         let map: HashMap<&'static str, &'static str> = [
@@ -358,7 +337,6 @@ mod tests {
         assert!(err.contains("REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS"));
         assert!(err.contains("positive integer"));
     }
-
     #[test]
     fn zero_interval_is_error() {
         let map: HashMap<&'static str, &'static str> = [
@@ -375,7 +353,6 @@ mod tests {
         assert!(err.contains("REDDB_BACKUP_WAL_FLUSH_INTERVAL_SECS"));
         assert!(err.contains("> 0"));
     }
-
     #[test]
     fn negative_interval_is_error() {
         let map: HashMap<&'static str, &'static str> = [

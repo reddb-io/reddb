@@ -123,11 +123,9 @@ impl FsProfile {
             recommended_group_commit_window_ms,
         }
     }
-
     pub fn unknown() -> Self {
         Self::from_kind(FsKind::Unknown, "unknown", 4096)
     }
-
     pub fn from_fs_name(name: &str, physical_sector_bytes: u32, is_remote: bool) -> Self {
         let trimmed = name.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -172,7 +170,6 @@ impl FsProfile {
         };
         Self::from_kind(kind, trimmed, physical_sector_bytes)
     }
-
     pub fn from_linux_magic(f_type: i64, block_size: u32) -> Self {
         const EXT4_SUPER_MAGIC: i64 = 0xEF53;
         const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
@@ -188,7 +185,6 @@ impl FsProfile {
         const RAMFS_MAGIC: i64 = 0x8584_58F6;
         const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
         const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
-
         let kind = match f_type {
             EXT4_SUPER_MAGIC => FsKind::Ext4,
             XFS_SUPER_MAGIC => FsKind::Xfs,
@@ -205,7 +201,6 @@ impl FsProfile {
         };
         Self::from_kind(kind, kind.as_str(), block_size)
     }
-
     pub fn probe_path(path: &Path) -> Self {
         let mut cursor = Some(path);
         while let Some(candidate) = cursor {
@@ -216,11 +211,9 @@ impl FsProfile {
         }
         Self::unknown()
     }
-
     pub fn probe_file(file: &std::fs::File) -> Self {
         probe_open_file(file)
     }
-
     pub fn diagnostic_warnings(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         match self.kind {
@@ -249,7 +242,6 @@ impl FsProfile {
         }
         out
     }
-
     pub fn summary(&self) -> String {
         let mut flags = Vec::with_capacity(5);
         flags.push(if self.is_local { "local" } else { "network" });
@@ -457,7 +449,6 @@ fn probe_windows_handle(file: &std::fs::File, is_remote: bool) -> FsProfile {
     } else {
         String::new()
     };
-
     let mut storage_info: FILE_STORAGE_INFO = unsafe { std::mem::zeroed() };
     let storage_ok = unsafe {
         GetFileInformationByHandleEx(
@@ -474,7 +465,6 @@ fn probe_windows_handle(file: &std::fs::File, is_remote: bool) -> FsProfile {
     } else {
         4096
     };
-
     if fs_name.is_empty() {
         let mut profile = FsProfile::unknown();
         profile.physical_sector_bytes = sector;
@@ -541,7 +531,6 @@ impl StorageHardwareProbe {
             available_disk_bytes: 0,
         }
     }
-
     pub fn classify_tier(
         fs: &FsProfile,
         is_nvme: bool,
@@ -565,7 +554,6 @@ impl StorageHardwareProbe {
         }
         StorageTier::Ssd
     }
-
     pub fn probe_path(path: &Path, run_fsync_probe: bool) -> Self {
         let fs = FsProfile::probe_path(path);
         let existing = nearest_existing_dir(path);
@@ -627,7 +615,6 @@ fn nearest_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
 #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 fn fastest_write_us(mut write: impl FnMut(u64) -> Option<std::time::Duration>) -> Option<u64> {
     use std::time::Duration;
-
     let mut fastest = Duration::MAX;
     let mut total = Duration::ZERO;
     for number in 1..=8 {
@@ -649,9 +636,7 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
-
     const MAX_CACHED_DIRS: usize = 64;
-
     static CACHE_DISABLED: OnceLock<bool> = OnceLock::new();
     let cache_enabled = !*CACHE_DISABLED.get_or_init(|| {
         std::env::var("REDDB_DISABLE_FSYNC_PROBE_CACHE")
@@ -663,7 +648,6 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
                 )
             })
     });
-
     static FSYNC_CACHE: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
     if cache_enabled {
         let cache = FSYNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -673,11 +657,9 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
             }
         }
     }
-
     static PROBE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_path = dir.join(format!(".reddb-hw-probe-{}-{seq}", std::process::id()));
-
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -685,7 +667,6 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         }
     }
     let _cleanup = Cleanup(probe_path.clone());
-
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -698,7 +679,6 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         file.write_all(&page).ok()?;
     }
     file.sync_data().ok()?;
-
     let fastest_us = fastest_write_us(|number| {
         file.seek(SeekFrom::Start(number % 4 * 4096)).ok()?;
         let started = Instant::now();
@@ -706,7 +686,6 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         file.sync_data().ok()?;
         Some(started.elapsed())
     })?;
-
     if cache_enabled {
         let cache = FSYNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = cache.lock() {
@@ -845,7 +824,6 @@ fn probe_block_device_info(_dir: &Path) -> BlockDeviceInfo {
 mod tests {
     use super::*;
     use std::time::Duration;
-
     #[test]
     fn a_busy_moment_does_not_make_a_disk_slow() {
         let tier = |times_us: &[u64]| {
@@ -869,28 +847,23 @@ mod tests {
         assert_eq!(tier(&[60_000]), (StorageTier::SdOrNetwork, 3));
         assert_eq!(fastest_write_us(|_| None), None);
     }
-
     #[test]
     fn linux_magic_classification_sets_expected_capabilities() {
         let ext4 = FsProfile::from_linux_magic(0xEF53, 4096);
         assert_eq!(ext4.kind, FsKind::Ext4);
         assert!(ext4.is_local && ext4.fua_write_through_safe && !ext4.is_cow);
         assert!(ext4.diagnostic_warnings().is_empty());
-
         let xfs = FsProfile::from_linux_magic(0x5846_5342, 4096);
         assert_eq!(xfs.kind, FsKind::Xfs);
         assert!(xfs.fua_write_through_safe && xfs.supports_fallocate);
-
         let btrfs = FsProfile::from_linux_magic(0x9123_683E, 4096);
         assert_eq!(btrfs.kind, FsKind::Btrfs);
         assert!(btrfs.is_cow && !btrfs.fua_write_through_safe);
         assert!(!btrfs.diagnostic_warnings().is_empty());
-
         let zfs = FsProfile::from_linux_magic(0x2FC1_2FC1, 16384);
         assert_eq!(zfs.kind, FsKind::Zfs);
         assert!(zfs.is_cow && !zfs.fua_write_through_safe);
         assert_eq!(zfs.physical_sector_bytes, 16384);
-
         let fat32 = FsProfile::from_linux_magic(0x4D44, 4096);
         assert_eq!(fat32.kind, FsKind::Fat32);
         assert_eq!(fat32.max_file_bytes, Some(FAT32_MAX_FILE_BYTES));
@@ -899,38 +872,31 @@ mod tests {
             fat32.recommended_wal_prealloc_cap,
             Some(crate::wal_header::PREALLOC_WAL_INITIAL_BYTES)
         );
-
         let nfs = FsProfile::from_linux_magic(0x6969, 4096);
         assert_eq!(nfs.kind, FsKind::Nfs);
         assert!(!nfs.is_local && !nfs.fua_write_through_safe);
         assert_eq!(nfs.recommended_group_commit_window_ms, Some(2));
-
         let tmpfs = FsProfile::from_linux_magic(0x0102_1994, 4096);
         assert_eq!(tmpfs.kind, FsKind::Tmpfs);
         assert!(tmpfs.is_volatile && !tmpfs.supports_dir_sync);
-
         let overlay = FsProfile::from_linux_magic(0x794C_7630, 4096);
         assert_eq!(overlay.kind, FsKind::OverlayFs);
         assert!(overlay.is_overlay && !overlay.fua_write_through_safe);
         assert!(overlay.diagnostic_warnings()[0].contains("overlayfs"));
     }
-
     #[test]
     fn fs_name_classification_handles_windows_and_macos_mounts() {
         let ntfs = FsProfile::from_fs_name("NTFS", 4096, false);
         assert_eq!(ntfs.kind, FsKind::Ntfs);
         assert!(ntfs.fua_write_through_safe && ntfs.is_local && !ntfs.supports_dir_sync);
-
         let apfs = FsProfile::from_fs_name("apfs", 4096, false);
         assert_eq!(apfs.kind, FsKind::Apfs);
         assert!(apfs.is_cow && !apfs.fua_write_through_safe);
-
         let smb = FsProfile::from_fs_name("NTFS", 4096, true);
         assert_eq!(smb.kind, FsKind::Smb);
         assert!(!smb.is_local && !smb.fua_write_through_safe);
         assert_eq!(smb.recommended_group_commit_window_ms, Some(2));
     }
-
     #[test]
     fn probes_host_temp_directory_and_nonexistent_child() {
         let dir = tempfile::tempdir().expect("");
@@ -941,13 +907,11 @@ mod tests {
         assert_ne!(profile.kind, FsKind::Unknown);
         assert!(!profile.summary().is_empty());
     }
-
     #[test]
     fn storage_tier_classification_handles_nvme_ssd_sd_network_and_tmpfs() {
         let ext4 = FsProfile::from_linux_magic(0xEF53, 4096);
         let tmpfs = FsProfile::from_linux_magic(0x0102_1994, 4096);
         let nfs = FsProfile::from_linux_magic(0x6969, 4096);
-
         assert_eq!(
             StorageHardwareProbe::classify_tier(&tmpfs, false, None, false, 10),
             StorageTier::Tmpfs
@@ -985,7 +949,6 @@ mod tests {
             StorageTier::SdOrNetwork
         );
     }
-
     #[test]
     fn storage_hardware_probe_measures_temp_dir_and_leaves_no_probe_file() {
         let dir = tempfile::tempdir().expect("");
@@ -1001,7 +964,6 @@ mod tests {
         assert_eq!(second.baseline_fsync_us, probe.baseline_fsync_us);
         assert_eq!(second.tier, probe.tier);
     }
-
     #[test]
     fn linux_dev_major_minor_decodes_standard_and_extended_devices() {
         assert_eq!(linux_dev_major_minor((259u64 << 8) | 2), (259, 2));

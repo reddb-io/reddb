@@ -21,7 +21,6 @@ struct FaultConfig {
 fn run_seed(seed: u64, cfg: FaultConfig) -> (RecoveryReport, std::process::ExitStatus) {
     let dir = tempfile::tempdir().unwrap();
     let status = spawn_workload(seed, dir.path(), cfg);
-
     match recover_and_check(dir.path()) {
         Ok(report) => (report, status),
         Err(err) => panic!(

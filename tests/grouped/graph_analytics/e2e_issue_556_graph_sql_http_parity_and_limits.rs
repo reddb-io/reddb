@@ -42,7 +42,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -52,7 +51,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -69,7 +67,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
 fn match_query_returns_same_envelope_via_sql_dsl_and_http() {
     let rt = runtime();
     let (_db, http) = spawn_http_server();
-
     let seeds = [
         "INSERT INTO social NODE (label, name) VALUES ('alice', 'Alice')",
         "INSERT INTO social NODE (label, name) VALUES ('bob', 'Bob')",
@@ -80,11 +77,9 @@ fn match_query_returns_same_envelope_via_sql_dsl_and_http() {
         exec(&rt, stmt);
         post_query(&http, stmt);
     }
-
     let query = "MATCH (a)-[r:knows]->(b) \
                  WHERE a.label = 'alice' \
                  RETURN a.name, b.name, r.evidence";
-
     let sql_result = exec(&rt, query);
     let http_result = post_query(&http, query);
     let sql_columns: Vec<String> = sql_result
@@ -103,7 +98,6 @@ fn match_query_returns_same_envelope_via_sql_dsl_and_http() {
     assert_eq!(sql_result.result.records.len(), 1);
     let http_records = http_result["result"]["records"].as_array().expect("");
     assert_eq!(http_records.len(), 1);
-
     let sql_row = &sql_result.result.records[0];
     let http_row = &http_records[0]["values"];
     assert_eq!(text(sql_row, "a.name"), "Alice");
@@ -150,7 +144,6 @@ fn graph_centrality_implicit_top_100_cap_is_enforced_at_runtime() {
             ),
         );
     }
-
     let result = exec(&rt, "GRAPH CENTRALITY ALGORITHM degree");
     assert!(result.result.records.len() <= 100);
     let zero = exec(&rt, "GRAPH CENTRALITY ALGORITHM degree LIMIT 0");

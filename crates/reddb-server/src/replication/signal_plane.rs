@@ -79,9 +79,7 @@ pub struct ReceivedSignal {
 
 pub trait SignalPlane {
     fn set_members(&mut self, members: Vec<MemberId>);
-
     fn publish(&mut self, from: MemberId, message: SignalPlaneMessage);
-
     fn drain_received(&mut self, member: &MemberId) -> Vec<ReceivedSignal>;
 }
 
@@ -164,29 +162,24 @@ impl IntraClusterSignalBus {
             metrics,
         }
     }
-
     pub fn set_limits(&mut self, limits: SignalPlaneLimits) {
         self.limits = limits;
         self.metrics.fanout_cap = limits.fanout;
         self.metrics.payload_cap = limits.max_payload_messages;
     }
-
     pub fn set_admitted_members(&mut self, members: Vec<MemberId>) {
         self.admitted = members.into_iter().collect();
         self.endpoints
             .retain(|member, _| self.admitted.contains(member));
     }
-
     pub fn register_endpoint(&mut self, member: MemberId) {
         if self.admitted.is_empty() || self.admitted.contains(&member) {
             self.endpoints.entry(member).or_default();
         }
     }
-
     pub fn unregister_endpoint(&mut self, member: &MemberId) {
         self.endpoints.remove(member);
     }
-
     pub fn send(&mut self, frame: SignalFrame) -> Result<(), SignalTransportError> {
         if frame.authenticated_peer != frame.from {
             self.metrics.rejected_frames_total += 1;
@@ -211,7 +204,6 @@ impl IntraClusterSignalBus {
                 max: self.limits.max_payload_messages,
             });
         }
-
         let message_count = frame.messages.len() as u64;
         let Some(endpoint) = self.endpoints.get_mut(&frame.to) else {
             self.metrics.dropped_frames_total += 1;
@@ -222,14 +214,12 @@ impl IntraClusterSignalBus {
         self.metrics.sent_messages_total += message_count;
         Ok(())
     }
-
     pub fn drain(&mut self, member: MemberId) -> Vec<SignalFrame> {
         let Some(endpoint) = self.endpoints.get_mut(&member) else {
             return Vec::new();
         };
         endpoint.drain(..).collect()
     }
-
     pub fn metrics(&self) -> SignalPlaneMetrics {
         self.metrics.clone()
     }
@@ -247,42 +237,36 @@ impl SharedSignalTransport {
             .expect("signal transport mutex poisoned")
             .set_limits(limits);
     }
-
     pub fn set_admitted_members(&self, members: Vec<MemberId>) {
         self.bus
             .lock()
             .expect("signal transport mutex poisoned")
             .set_admitted_members(members);
     }
-
     pub fn register_endpoint(&self, member: MemberId) {
         self.bus
             .lock()
             .expect("signal transport mutex poisoned")
             .register_endpoint(member);
     }
-
     pub fn unregister_endpoint(&self, member: &MemberId) {
         self.bus
             .lock()
             .expect("signal transport mutex poisoned")
             .unregister_endpoint(member);
     }
-
     pub fn send(&self, frame: SignalFrame) -> Result<(), SignalTransportError> {
         self.bus
             .lock()
             .expect("signal transport mutex poisoned")
             .send(frame)
     }
-
     pub fn drain(&self, member: MemberId) -> Vec<SignalFrame> {
         self.bus
             .lock()
             .expect("signal transport mutex poisoned")
             .drain(member)
     }
-
     pub fn metrics(&self) -> SignalPlaneMetrics {
         self.bus
             .lock()
@@ -327,21 +311,17 @@ impl TransportSignalPlane {
             metrics,
         }
     }
-
     pub fn advance_round(&mut self) {
         self.receive_frames();
         self.send_round();
         self.round += 1;
     }
-
     pub fn knows(&self, message: &SignalPlaneMessage) -> bool {
         self.known.contains(message)
     }
-
     pub fn metrics(&self) -> SignalPlaneMetrics {
         self.metrics.clone()
     }
-
     fn receive_frames(&mut self) {
         let frames = self.transport.drain(self.local_member.clone());
         for frame in frames {
@@ -361,12 +341,10 @@ impl TransportSignalPlane {
             }
         }
     }
-
     fn send_round(&mut self) {
         if self.known.is_empty() {
             return;
         }
-
         let payload = self
             .known
             .iter()
@@ -376,7 +354,6 @@ impl TransportSignalPlane {
         if self.known.len() > payload.len() {
             self.metrics.payload_cap_hits_total += 1;
         }
-
         for peer in self.sample_peers() {
             let message_count = payload.len() as u64;
             let frame = SignalFrame {
@@ -399,12 +376,10 @@ impl TransportSignalPlane {
             }
         }
     }
-
     fn sample_peers(&self) -> Vec<MemberId> {
         if self.limits.fanout == 0 {
             return Vec::new();
         }
-
         let peers = self
             .members
             .iter()
@@ -414,7 +389,6 @@ impl TransportSignalPlane {
         if peers.len() <= self.limits.fanout {
             return peers;
         }
-
         let start = (self.round + stable_member_hash(&self.local_member)) as usize % peers.len();
         (0..self.limits.fanout)
             .map(|offset| peers[(start + offset) % peers.len()].clone())
@@ -430,7 +404,6 @@ impl SignalPlane for TransportSignalPlane {
             self.transport.register_endpoint(self.local_member.clone());
         }
     }
-
     fn publish(&mut self, from: MemberId, message: SignalPlaneMessage) {
         if from == self.local_member && self.members.contains(&from) {
             self.known.insert(message);
@@ -438,7 +411,6 @@ impl SignalPlane for TransportSignalPlane {
             self.metrics.rejected_frames_total += 1;
         }
     }
-
     fn drain_received(&mut self, member: &MemberId) -> Vec<ReceivedSignal> {
         if member == &self.local_member {
             self.receive_frames();
@@ -466,12 +438,10 @@ impl SignalPlaneSchedule {
     pub fn drop_delivery(&mut self, round: u64, from: MemberId, to: MemberId) {
         self.dropped.insert(ScheduledLink { round, from, to });
     }
-
     pub fn delay_delivery(&mut self, round: u64, from: MemberId, to: MemberId, extra_rounds: u64) {
         self.delays
             .insert(ScheduledLink { round, from, to }, extra_rounds);
     }
-
     pub fn partition_between(
         &mut self,
         start_round: u64,
@@ -486,7 +456,6 @@ impl SignalPlaneSchedule {
             b,
         });
     }
-
     fn is_dropped(&self, round: u64, from: &MemberId, to: &MemberId) -> bool {
         self.dropped.contains(&ScheduledLink {
             round,
@@ -494,7 +463,6 @@ impl SignalPlaneSchedule {
             to: to.clone(),
         })
     }
-
     fn delay(&self, round: u64, from: &MemberId, to: &MemberId) -> u64 {
         self.delays
             .get(&ScheduledLink {
@@ -505,7 +473,6 @@ impl SignalPlaneSchedule {
             .copied()
             .unwrap_or(0)
     }
-
     fn is_partitioned(&self, round: u64, from: &MemberId, to: &MemberId) -> bool {
         self.partitions
             .iter()
@@ -527,21 +494,17 @@ impl SimulatedSignalPlane {
         plane.set_members(members);
         plane
     }
-
     pub fn schedule_mut(&mut self) -> &mut SignalPlaneSchedule {
         &mut self.schedule
     }
-
     pub fn round(&self) -> u64 {
         self.round
     }
-
     pub fn advance_round(&mut self) {
         self.queue_known_signals();
         self.deliver_due_signals();
         self.round += 1;
     }
-
     pub fn members_with_signal(&self, message: &SignalPlaneMessage) -> Vec<MemberId> {
         self.members
             .iter()
@@ -549,11 +512,9 @@ impl SimulatedSignalPlane {
             .map(|(member, _)| member.clone())
             .collect()
     }
-
     fn queue_known_signals(&mut self) {
         let members = self.members.keys().cloned().collect::<Vec<_>>();
         let mut queued = Vec::new();
-
         for from in &members {
             let Some(peer) = self.members.get(from) else {
                 continue;
@@ -580,10 +541,8 @@ impl SimulatedSignalPlane {
                 }
             }
         }
-
         self.pending.extend(queued);
     }
-
     fn deliver_due_signals(&mut self) {
         let mut pending = Vec::new();
         for signal in self.pending.drain(..) {
@@ -608,13 +567,11 @@ impl SignalPlane for SimulatedSignalPlane {
             self.members.entry(member).or_default();
         }
     }
-
     fn publish(&mut self, from: MemberId, message: SignalPlaneMessage) {
         if let Some(peer) = self.members.get_mut(&from) {
             peer.known.insert(message);
         }
     }
-
     fn drain_received(&mut self, member: &MemberId) -> Vec<ReceivedSignal> {
         self.members
             .get_mut(member)
@@ -642,7 +599,6 @@ impl Partition {
     fn contains(&self, round: u64) -> bool {
         self.start_round <= round && round <= self.end_round
     }
-
     fn matches_members(&self, from: &MemberId, to: &MemberId) -> bool {
         (&self.a == from && &self.b == to) || (&self.a == to && &self.b == from)
     }
@@ -663,11 +619,9 @@ struct PendingSignal {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn member(id: &str) -> MemberId {
         id.to_string()
     }
-
     fn liveness(observer: &str, observed: &str) -> SignalPlaneMessage {
         SignalPlaneMessage::LivenessObservation(LivenessObservation {
             observer: member(observer),
@@ -676,7 +630,6 @@ mod tests {
             status: LivenessStatus::Alive,
         })
     }
-
     #[test]
     fn message_set_is_closed_over_signal_plane_only() {
         let messages = [
@@ -714,7 +667,6 @@ mod tests {
                 failure_domain: "rack-1".to_string(),
             }),
         ];
-
         for message in messages {
             match message {
                 SignalPlaneMessage::LivenessObservation(_)
@@ -725,17 +677,14 @@ mod tests {
             }
         }
     }
-
     struct FakeSignalPlane {
         members: Vec<MemberId>,
         inbox: Vec<ReceivedSignal>,
     }
-
     impl SignalPlane for FakeSignalPlane {
         fn set_members(&mut self, members: Vec<MemberId>) {
             self.members = members;
         }
-
         fn publish(&mut self, from: MemberId, message: SignalPlaneMessage) {
             for member in &self.members {
                 if member != &from {
@@ -747,7 +696,6 @@ mod tests {
                 }
             }
         }
-
         fn drain_received(&mut self, member: &MemberId) -> Vec<ReceivedSignal> {
             let mut drained = Vec::new();
             self.inbox.retain(|signal| {
@@ -761,7 +709,6 @@ mod tests {
             drained
         }
     }
-
     #[test]
     fn fake_signal_plane_exercises_the_narrow_trait() {
         let mut plane = FakeSignalPlane {
@@ -769,13 +716,10 @@ mod tests {
             inbox: Vec::new(),
         };
         plane.set_members(vec![member("a"), member("b")]);
-
         plane.publish(member("a"), liveness("a", "b"));
-
         assert!(plane.drain_received(&member("a")).is_empty());
         assert_eq!(plane.drain_received(&member("b")).len(), 1);
     }
-
     #[test]
     fn simulated_peers_converge_with_loss_delay_and_temporary_partition() {
         let mut plane =
@@ -789,10 +733,8 @@ mod tests {
         plane
             .schedule_mut()
             .partition_between(0, 1, member("a"), member("d"));
-
         let observation = liveness("a", "b");
         plane.publish(member("a"), observation.clone());
-
         let bound = 6;
         for _ in 0..bound {
             if plane.members_with_signal(&observation).len() == 4 {
@@ -800,11 +742,9 @@ mod tests {
             }
             plane.advance_round();
         }
-
         assert_eq!(plane.members_with_signal(&observation).len(), 4);
         assert!(plane.round() <= bound);
     }
-
     #[test]
     fn simulated_partition_limits_convergence_to_connected_members() {
         let mut plane =
@@ -818,27 +758,22 @@ mod tests {
         plane
             .schedule_mut()
             .partition_between(0, 10, member("b"), member("d"));
-
         let observation = liveness("a", "b");
         plane.publish(member("a"), observation.clone());
-
         for _ in 0..4 {
             plane.advance_round();
         }
-
         assert_eq!(
             plane.members_with_signal(&observation),
             vec![member("a"), member("b"), member("c")]
         );
     }
-
     #[test]
     fn secured_transport_rejects_signal_from_unadmitted_peer_before_delivery() {
         let mut bus = IntraClusterSignalBus::new(SignalPlaneLimits::default());
         bus.set_admitted_members(vec![member("a"), member("b")]);
         bus.register_endpoint(member("a"));
         bus.register_endpoint(member("b"));
-
         let err = bus
             .send(SignalFrame {
                 authenticated_peer: member("stranger"),
@@ -847,7 +782,6 @@ mod tests {
                 messages: vec![liveness("stranger", "a")],
             })
             .expect_err("unadmitted sender must be rejected");
-
         assert_eq!(
             err,
             SignalTransportError::SenderNotAdmitted(member("stranger"))
@@ -855,7 +789,6 @@ mod tests {
         assert_eq!(bus.drain(member("a")).len(), 0);
         assert_eq!(bus.metrics().rejected_frames_total, 1);
     }
-
     #[test]
     fn three_node_gossip_converges_over_secured_transport_with_one_member_down() {
         let transport = SharedSignalTransport::default();
@@ -864,16 +797,13 @@ mod tests {
             max_payload_messages: 2,
         };
         let members = vec![member("a"), member("b"), member("c")];
-
         let mut node_a = TransportSignalPlane::new(member("a"), transport.clone(), limits);
         let mut node_b = TransportSignalPlane::new(member("b"), transport.clone(), limits);
         let mut node_c = TransportSignalPlane::new(member("c"), transport.clone(), limits);
-
         node_a.set_members(members.clone());
         node_b.set_members(members.clone());
         node_c.set_members(members);
         transport.unregister_endpoint(&member("c"));
-
         let observation = SignalPlaneMessage::LivenessObservation(LivenessObservation {
             observer: member("a"),
             observed: member("c"),
@@ -881,7 +811,6 @@ mod tests {
             status: LivenessStatus::Unreachable,
         });
         node_a.publish(member("a"), observation.clone());
-
         let bound = 6;
         for _ in 0..bound {
             node_a.advance_round();
@@ -891,11 +820,9 @@ mod tests {
                 break;
             }
         }
-
         assert!(node_a.knows(&observation));
         assert!(node_b.knows(&observation));
         assert!(!node_c.knows(&observation));
-
         let metrics = node_a.metrics();
         assert!(metrics.sent_frames_total > 0);
         assert!(metrics.sent_messages_total > 0);

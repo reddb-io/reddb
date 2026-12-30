@@ -66,7 +66,6 @@ impl DrainPlan {
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty() && self.blocked.is_empty()
     }
-
     pub fn is_complete(&self) -> bool {
         self.blocked.is_empty()
     }
@@ -80,11 +79,9 @@ pub fn plan_drain(
 ) -> DrainPlan {
     let mut steps = Vec::new();
     let mut blocked = Vec::new();
-
     for range in ownership.entries() {
         let collection = range.collection().clone();
         let range_id = range.range_id();
-
         if range.owner() == member {
             let watermark = signals.commit_watermark(&collection, range_id);
             match select_handoff_target(range, member, membership, watermark, signals) {
@@ -146,7 +143,6 @@ pub fn plan_drain(
             }
         }
     }
-
     DrainPlan {
         member: member.clone(),
         steps,
@@ -177,7 +173,6 @@ pub fn run_drain(
     let plan = plan_drain(member, membership, ownership, signals);
     let mut handoffs = Vec::new();
     let mut evacuations = Vec::new();
-
     for step in plan.steps {
         match step {
             DrainStep::Handoff(handoff) => {
@@ -190,7 +185,6 @@ pub fn run_drain(
             }
         }
     }
-
     DrainOutcome {
         member: member.clone(),
         handoffs,
@@ -258,7 +252,6 @@ pub fn commit_drain_removal(
         }
         Some(_) => {}
     }
-
     let (owned, replicated) = range_dependencies(member, ownership);
     if !owned.is_empty() {
         return Err(RemovalRejection::StillOwnsRanges {
@@ -272,7 +265,6 @@ pub fn commit_drain_removal(
             ranges: replicated,
         });
     }
-
     Ok(membership
         .remove(member)
         .expect("membership presence checked above"))
@@ -289,7 +281,6 @@ impl ForceCapability {
             holder: holder.into(),
         }
     }
-
     pub fn holder(&self) -> &str {
         &self.holder
     }
@@ -333,15 +324,12 @@ impl ForceRemoveOrder {
             reason,
         })
     }
-
     pub fn member(&self) -> &NodeIdentity {
         &self.member
     }
-
     pub fn reason(&self) -> &str {
         &self.reason
     }
-
     pub fn capability(&self) -> &ForceCapability {
         &self.capability
     }
@@ -385,11 +373,9 @@ pub fn plan_force_remove(
     let mut promotions = Vec::new();
     let mut replica_drops = Vec::new();
     let mut unrecoverable = Vec::new();
-
     for range in ownership.entries() {
         let collection = range.collection().clone();
         let range_id = range.range_id();
-
         if range.owner() == member {
             let watermark = signals.commit_watermark(&collection, range_id);
             match select_force_target(range, member, membership, watermark, signals) {
@@ -416,7 +402,6 @@ pub fn plan_force_remove(
             replica_drops.push(range.update_replicas(without(range.replicas(), member)));
         }
     }
-
     ForceRemovePlan {
         member: member.clone(),
         reason: order.reason().to_string(),
@@ -477,7 +462,6 @@ pub fn run_force_remove(
     signals: &impl ClusterSignals,
 ) -> ForceRemoveResult {
     let plan = plan_force_remove(order, membership, ownership, signals);
-
     let mut promotion_outcomes = Vec::new();
     let mut audit_promotions = Vec::new();
     for promotion in &plan.promotions {
@@ -514,16 +498,13 @@ pub fn run_force_remove(
             });
         }
     }
-
     let mut replica_copies_dropped = 0;
     for drop in &plan.replica_drops {
         if ownership.apply_update(drop.clone()).is_ok() {
             replica_copies_dropped += 1;
         }
     }
-
     let removed = membership.remove(order.member());
-
     let audit = ForceRemoveAudit {
         member: order.member().clone(),
         capability_holder: plan.capability_holder,
@@ -536,7 +517,6 @@ pub fn run_force_remove(
             .collect(),
         replica_copies_dropped,
     };
-
     ForceRemoveResult {
         audit,
         promotions: promotion_outcomes,
@@ -569,7 +549,6 @@ pub fn drain_status(
     let (owned_ranges, replicated_ranges) = range_dependencies(member, ownership);
     let plan = plan_drain(member, membership, ownership, signals);
     let removable = is_draining && owned_ranges.is_empty() && replicated_ranges.is_empty();
-
     DrainStatus {
         member: member.clone(),
         is_member,
@@ -701,26 +680,21 @@ mod tests {
         OwnershipEpoch, PlacementMetadata, RangeBounds, RangeRole, RangeWriteReject, ShardKeyMode,
     };
     use std::collections::HashMap;
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn data_member(cn: &str) -> ClusterMember {
         ClusterMember::joined_empty(ident(cn), MemberKind::Data)
     }
-
     fn membership(members: &[&str]) -> MembershipCatalog {
         MembershipCatalog::new(
             ClusterId::new("cluster-x").unwrap(),
             members.iter().map(|m| data_member(m)),
         )
     }
-
     fn catalog_with_rf(
         owner: &str,
         replicas: &[&str],
@@ -741,16 +715,13 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         catalog_with_rf(owner, replicas, 3)
     }
-
     struct FakeSignals {
         watermark: CommitWatermark,
         catch_up: HashMap<NodeIdentity, CatchUpEvidence>,
     }
-
     impl FakeSignals {
         fn new(watermark: CommitWatermark) -> Self {
             Self {
@@ -758,7 +729,6 @@ mod tests {
                 catch_up: HashMap::new(),
             }
         }
-
         fn with_catch_up(mut self, cn: &str, applied_term: u64, applied_lsn: u64) -> Self {
             self.catch_up.insert(
                 ident(cn),
@@ -767,7 +737,6 @@ mod tests {
             self
         }
     }
-
     impl ClusterSignals for FakeSignals {
         fn member_signals(
             &self,
@@ -775,7 +744,6 @@ mod tests {
         ) -> crate::cluster::supervisor::MemberSignals {
             crate::cluster::supervisor::MemberSignals::healthy()
         }
-
         fn commit_watermark(
             &self,
             _collection: &CollectionId,
@@ -783,7 +751,6 @@ mod tests {
         ) -> CommitWatermark {
             self.watermark
         }
-
         fn catch_up(
             &self,
             _collection: &CollectionId,
@@ -793,7 +760,6 @@ mod tests {
             self.catch_up.get(candidate).cloned()
         }
     }
-
     #[test]
     fn begin_drain_marks_member_and_excludes_from_placement() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -801,7 +767,6 @@ mod tests {
             .member(&ident("CN=node-a"))
             .unwrap()
             .is_placement_eligible());
-
         let changed = members.begin_drain(&ident("CN=node-a"));
         assert_eq!(changed, Some(true));
         assert!(members.member(&ident("CN=node-a")).unwrap().is_draining());
@@ -817,7 +782,6 @@ mod tests {
         assert_eq!(eligible, vec![ident("CN=node-b")]);
         assert_eq!(members.begin_drain(&ident("CN=ghost")), None);
     }
-
     #[test]
     fn successful_drain_moves_all_ranges_then_allows_removal() {
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
@@ -846,12 +810,10 @@ mod tests {
                 PlacementMetadata::with_replication_factor(1),
             ))
             .unwrap();
-
         members.begin_drain(&ident("CN=node-a")).unwrap();
         let signals = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_catch_up("CN=node-b", 1, 10)
             .with_catch_up("CN=node-c", 1, 10);
-
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         assert!(outcome.is_drained());
         assert_eq!(outcome.handoffs.len(), 1);
@@ -878,7 +840,6 @@ mod tests {
             RangeWriteReject::NotOwner { .. } | RangeWriteReject::StaleEpoch { .. }
         ));
     }
-
     #[test]
     fn drain_blocked_by_unmoved_range_refuses_removal() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -886,7 +847,6 @@ mod tests {
         members.begin_drain(&ident("CN=node-a")).unwrap();
         let signals =
             FakeSignals::new(CommitWatermark::new(2, 50)).with_catch_up("CN=node-b", 2, 49);
-
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         assert!(!outcome.is_drained());
         assert!(outcome.handoffs.is_empty());
@@ -907,14 +867,12 @@ mod tests {
         }
         assert!(members.is_authorized(&ident("CN=node-a")));
     }
-
     #[test]
     fn drain_blocked_when_replica_evac_would_drop_below_rf() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
         let (mut catalog, _orders) = catalog_with_rf("CN=node-b", &["CN=node-a"], 2);
         members.begin_drain(&ident("CN=node-a")).unwrap();
         let signals = FakeSignals::new(CommitWatermark::new(1, 10));
-
         let outcome = run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         assert_eq!(outcome.blocked.len(), 1);
         assert_eq!(
@@ -922,14 +880,12 @@ mod tests {
             DrainBlockReason::NoReplacementReplica
         );
     }
-
     #[test]
     fn replica_evac_assigns_replacement_to_preserve_rf() {
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (mut catalog, orders) = catalog_with_rf("CN=node-b", &["CN=node-a"], 2);
         members.begin_drain(&ident("CN=node-a")).unwrap();
         let signals = FakeSignals::new(CommitWatermark::new(1, 10));
-
         let plan = plan_drain(&ident("CN=node-a"), &members, &catalog, &signals);
         assert_eq!(plan.steps.len(), 1);
         match &plan.steps[0] {
@@ -938,7 +894,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-
         run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert!(!r1.replicas().contains(&ident("CN=node-a")));
@@ -946,7 +901,6 @@ mod tests {
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert_eq!(r1.epoch(), OwnershipEpoch::initial());
     }
-
     #[test]
     fn draining_member_is_never_a_handoff_or_replacement_target() {
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
@@ -956,18 +910,15 @@ mod tests {
         let signals = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_catch_up("CN=node-b", 1, 10)
             .with_catch_up("CN=node-c", 1, 10);
-
         let plan = plan_drain(&ident("CN=node-a"), &members, &catalog, &signals);
         match &plan.steps[0] {
             DrainStep::Handoff(h) => assert_eq!(h.target, ident("CN=node-c")),
             other => panic!("{other:?}"),
         }
-
         run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-c"));
     }
-
     #[test]
     fn force_remove_promotes_surviving_replica_and_fences_dead_owner() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -980,7 +931,6 @@ mod tests {
             "node-a hardware failure, unrecoverable",
         )
         .unwrap();
-
         let result = run_force_remove(&order, &mut members, &mut catalog, &signals);
         assert_eq!(result.promotions.len(), 1);
         assert_eq!(result.promotions[0].new_owner, ident("CN=node-b"));
@@ -998,7 +948,6 @@ mod tests {
         assert!(line.contains("ops:alice"));
         assert!(line.contains("hardware failure"));
     }
-
     #[test]
     fn force_remove_proceeds_with_behind_replica_and_records_write_loss() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -1011,7 +960,6 @@ mod tests {
             "node-a disk destroyed",
         )
         .unwrap();
-
         let result = run_force_remove(&order, &mut members, &mut catalog, &signals);
         assert_eq!(result.promotions.len(), 1);
         assert!(!result.audit.promotions[0].3);
@@ -1020,7 +968,6 @@ mod tests {
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
     }
-
     #[test]
     fn force_remove_records_unrecoverable_range_with_no_replica() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -1032,7 +979,6 @@ mod tests {
             "node-a lost, no replicas existed",
         )
         .unwrap();
-
         let result = run_force_remove(&order, &mut members, &mut catalog, &signals);
         assert!(result.promotions.is_empty());
         assert_eq!(result.unrecoverable.len(), 1);
@@ -1043,7 +989,6 @@ mod tests {
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-a"));
     }
-
     #[test]
     fn force_remove_drops_dead_members_stale_replica_copies() {
         let mut members = membership(&["CN=node-a", "CN=node-b"]);
@@ -1055,7 +1000,6 @@ mod tests {
             "node-a gone",
         )
         .unwrap();
-
         let result = run_force_remove(&order, &mut members, &mut catalog, &signals);
         assert!(result.promotions.is_empty());
         assert_eq!(result.audit.replica_copies_dropped, 1);
@@ -1064,7 +1008,6 @@ mod tests {
         assert!(!r1.replicas().contains(&ident("CN=node-a")));
         assert_eq!(r1.epoch(), OwnershipEpoch::initial());
     }
-
     #[test]
     fn force_remove_order_requires_explicit_reason() {
         let err = ForceRemoveOrder::new(
@@ -1075,7 +1018,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ForceRemoveOrderError::EmptyReason);
     }
-
     #[test]
     fn drain_status_reports_dependencies_and_removability() {
         let mut members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
@@ -1098,7 +1040,6 @@ mod tests {
         assert!(status.replicated_ranges.is_empty());
         assert!(status.removable);
     }
-
     #[test]
     fn removing_a_non_member_or_non_draining_member_is_refused() {
         let mut members = membership(&["CN=node-a"]);

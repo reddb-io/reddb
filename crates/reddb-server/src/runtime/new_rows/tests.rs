@@ -207,7 +207,6 @@ fn the_edges_of_a_new_node_reach_the_replicas() {
         .collect();
     assert!(new.contains(&linked.raw()));
     assert_eq!(sent, new);
-
     let labelled = |label: &str| {
         let sql = format!("SELECT * FROM t WHERE label = '{label}'");
         run(&runtime, &sql)

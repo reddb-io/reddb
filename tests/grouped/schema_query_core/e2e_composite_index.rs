@@ -38,7 +38,6 @@ fn composite_index_matches_and_eq_range() {
     let rt = open_runtime();
     rt.exec("CREATE TABLE users (id INT, city TEXT, age INT, score FLOAT)");
     rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
-
     let cities = ["NYC", "LA", "CHI", "HOU", "PHX"];
     for i in 0..500 {
         let city = cities[i % cities.len()];
@@ -62,7 +61,6 @@ fn composite_index_matches_and_eq_gt() {
     let rt = open_runtime();
     rt.exec("CREATE TABLE users (id INT, city TEXT, age INT)");
     rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
-
     let cities = ["NYC", "LA", "CHI"];
     for i in 0..300 {
         let city = cities[i % cities.len()];
@@ -88,7 +86,6 @@ fn composite_returns_same_rows_as_no_index_baseline() {
     rt_comp.exec("CREATE INDEX idx_city_age ON t (city, age) USING BTREE");
     let rt_plain = open_runtime();
     rt_plain.exec("CREATE TABLE t (id INT, city TEXT, age INT)");
-
     let cities = ["NYC", "LA"];
     for i in 0..200 {
         let city = cities[i % cities.len()];

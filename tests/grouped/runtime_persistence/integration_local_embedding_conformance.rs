@@ -129,7 +129,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         ("REDDB_AI_PROVIDER", "local".to_string()),
         ("REDDB_AI_MODEL", "mini-en".to_string()),
     ]);
-
     let calls = Arc::new(Mutex::new(0_usize));
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
@@ -202,7 +201,6 @@ fn local_provider_conformance_all_surfaces_offline() {
     assert_eq!(auto.result.records.len(), 1);
     let total_calls = *calls.lock().unwrap();
     assert!(total_calls >= 4);
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -213,7 +211,6 @@ fn local_provider_http_requires_explicit_model_name() {
         vector: vec![1.0, 0.0],
         calls: Arc::new(Mutex::new(0)),
     }));
-
     let (_db, http_rt) = support::persistent_runtime("local-embedding-http-missing-model");
     let addr = spawn_http_server(http_rt);
     let (status, body) = post_json(
@@ -224,6 +221,5 @@ fn local_provider_http_requires_explicit_model_name() {
     assert_eq!(status, 400);
     let lower = body.to_ascii_lowercase();
     assert!(lower.contains("model") && lower.contains("required"));
-
     clear_local_embedding_backend_for_tests();
 }

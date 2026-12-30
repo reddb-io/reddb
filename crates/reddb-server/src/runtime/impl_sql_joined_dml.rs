@@ -49,11 +49,9 @@ impl Relation {
             read_columns: BTreeSet::new(),
         })
     }
-
     fn has_column(&self, name: &str) -> bool {
         name == "rid" || self.documents || self.columns.iter().any(|column| column == name)
     }
-
     fn validate_assignments<'a>(&self, columns: impl Iterator<Item = &'a str>) -> RedDBResult<()> {
         let mut seen = HashSet::new();
         for column in columns {
@@ -70,7 +68,6 @@ impl Relation {
         }
         Ok(())
     }
-
     fn query(&self) -> TableQuery {
         let mut query = TableQuery::new(&self.table);
         query.columns = self
@@ -86,7 +83,6 @@ impl Relation {
         }
         query
     }
-
     fn returning(&self, returning: Option<&[ReturningItem]>) -> RedDBResult<Vec<ReturningItem>> {
         if returning
             .is_some_and(|items| items.iter().any(|item| matches!(item, ReturningItem::All)))
@@ -126,7 +122,6 @@ impl JoinedRelations {
         );
         Ok(Self { target, source })
     }
-
     fn side(&self, table: &str, column: &str) -> RedDBResult<Side> {
         let target =
             (table.is_empty() || table == self.target.name) && self.target.has_column(column);
@@ -150,7 +145,6 @@ impl JoinedRelations {
             )),
         }
     }
-
     fn read_expr(&mut self, expr: &Expr, source_only: bool) -> RedDBResult<()> {
         let mut result = Ok(());
         visit_expr(expr, &mut |part| {
@@ -184,7 +178,6 @@ impl JoinedRelations {
         });
         result
     }
-
     fn refuse_unreadable(
         &self,
         runtime: &RedDBRuntime,
@@ -195,7 +188,6 @@ impl JoinedRelations {
         super::text_comparison::refuse_joined_write(&runtime.db(), predicate, tables)
             .map_or(Ok(()), Err)
     }
-
     fn read_returning(&mut self, returning: &[ReturningItem]) -> RedDBResult<()> {
         for item in returning {
             if let ReturningItem::Column(column) = item {
@@ -234,7 +226,6 @@ impl JoinedRow<'_> {
     fn evaluate(&self, expression: &Expr) -> RedDBResult<Value> {
         evaluate(expression, self).map_err(RedDBError::query)
     }
-
     fn assignment_values(&self, query: &UpdateQuery) -> RedDBResult<Vec<(String, Expr)>> {
         query
             .assignment_exprs
@@ -313,7 +304,6 @@ impl RedDBRuntime {
         }
         Ok(result.records)
     }
-
     fn joined_mutation_transaction<T>(
         &self,
         execute: impl FnOnce() -> RedDBResult<T>,
@@ -343,7 +333,6 @@ impl RedDBRuntime {
         };
         outcome
     }
-
     pub(super) fn execute_joined_update(
         &self,
         sql: &str,
@@ -425,7 +414,6 @@ impl RedDBRuntime {
             Ok(response)
         })
     }
-
     pub(super) fn execute_joined_delete(
         &self,
         sql: &str,
@@ -503,7 +491,6 @@ impl RedDBRuntime {
             Ok(response)
         })
     }
-
     fn execute_sql_merge(
         &self,
         sql: &str,
@@ -628,11 +615,9 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const MERGE: &str = "MERGE INTO stock s USING arrivals a ON s.id = a.id \
         WHEN MATCHED THEN UPDATE SET code = a.code \
         WHEN NOT MATCHED THEN INSERT (id, code) VALUES (a.id, a.code)";
-
     fn stock(source: &str) -> RedDBRuntime {
         let db = RedDBRuntime::mem();
         for sql in [
@@ -647,7 +632,6 @@ mod tests {
         }
         db
     }
-
     fn assert_stock(db: &RedDBRuntime, code: i64) {
         let result = db.exec("SELECT id, code FROM stock");
         let rows = &result.result.records;
@@ -655,7 +639,6 @@ mod tests {
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
         assert_eq!(rows[0].get("code"), Some(&Value::Integer(code)));
     }
-
     #[test]
     fn repeated_merge_errors_return_to_the_callers_savepoint() {
         let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (1, 60)");
@@ -664,7 +647,6 @@ mod tests {
         let writer = db.current_xid().unwrap();
         assert_ne!(writer, parent);
         db.exec("UPDATE stock SET code = 41 WHERE id = 1");
-
         for _ in 0..2 {
             let error = db.exec_err(MERGE).to_string();
             assert!(error.contains("cannot affect row a second time"));
@@ -679,7 +661,6 @@ mod tests {
         assert_eq!(db.current_xid(), Some(parent));
         db.exec("COMMIT");
     }
-
     #[test]
     fn failed_merge_insert_undoes_only_the_statement_update() {
         let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (2, 50)");
@@ -691,7 +672,6 @@ mod tests {
         db.exec("COMMIT");
         assert_stock(&db, 41);
     }
-
     #[test]
     fn refused_joined_cascade_leaves_the_previous_delete_in_the_user_savepoint() {
         let db = RedDBRuntime::mem();
@@ -717,7 +697,6 @@ mod tests {
         let error = delete(22).unwrap_err().to_string();
         assert!(error.contains("foreign key"));
         assert_eq!(db.current_xid(), Some(writer));
-
         let ids = |table: &str| {
             db.rows(&format!("SELECT id FROM {table} ORDER BY id"))
                 .iter()

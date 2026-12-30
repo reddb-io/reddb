@@ -168,7 +168,6 @@ pub(in crate::runtime) fn collect_nested_read_tables(expr: &QueryExpr, out: &mut
 
 pub(in crate::runtime) fn collect_nested_reads(expr: &QueryExpr, out: &mut Vec<String>) {
     use reddb_rql::ast::{Expr, OnConflictAction, SelectItem, TableSource};
-
     fn push_table(name: &str, out: &mut Vec<String>) {
         if !name.is_empty() && !name.starts_with("__subq_") && !out.iter().any(|s| s == name) {
             out.push(name.to_string());
@@ -445,7 +444,6 @@ impl UniversalCollectionReader {
             )
         })
     }
-
     pub(in crate::runtime) fn admits_columns(&self, record: &UnifiedRecord) -> bool {
         let Some(gate) = &self.columns else {
             return true;
@@ -988,7 +986,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(crate) fn check_insert_columns<'a>(
         &self,
         collection: &str,
@@ -1008,7 +1005,6 @@ impl RedDBRuntime {
                 .collect()
         })
     }
-
     pub(in crate::runtime) fn check_update_columns(
         &self,
         collection: &str,
@@ -1016,7 +1012,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.refuse_denied_columns("update", collection, || columns.iter().cloned().collect())
     }
-
     fn refuse_denied_columns(
         &self,
         action: &str,
@@ -1036,7 +1031,6 @@ impl RedDBRuntime {
             None => Ok(()),
         }
     }
-
     pub(in crate::runtime) fn write_column_outcome(
         &self,
         action: &str,
@@ -1061,7 +1055,6 @@ impl RedDBRuntime {
             auth_store.check_column_projection_authz(&principal, &req, &ctx),
         ))
     }
-
     pub(crate) fn check_collection_privilege(
         &self,
         action: PolicyAction,
@@ -1120,7 +1113,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(in crate::runtime) fn check_stored_lists(&self, name: &str) -> Result<(), String> {
         let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
         let is_name = |list: &&str| list.eq_ignore_ascii_case(name);
@@ -1131,7 +1123,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(in crate::runtime) fn closed_stored_lists(&self) -> Vec<&'static str> {
         if current_auth_identity().is_none() {
             return Vec::new();
@@ -1172,7 +1163,6 @@ impl RedDBRuntime {
         }
         lists
     }
-
     fn check_config_entries(&self, collections: &[&str]) -> Result<(), String> {
         let (Some(auth_store), Some((username, role))) = (
             self.inner.auth_store.read().clone(),
@@ -1239,7 +1229,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn check_view_tenant(&self, names: &[&str]) -> Result<(), String> {
         if self.authentication_enabled().is_none() {
             return Ok(());
@@ -1251,7 +1240,6 @@ impl RedDBRuntime {
             .next()
             .map_or(Ok(()), |(_, reason)| Err(reason))
     }
-
     fn check_keyed_privilege(
         &self,
         auth_store: &AuthStore,
@@ -1282,12 +1270,10 @@ impl RedDBRuntime {
             _ => Err(iam_denied(ctx.principal, act, "collection", collection)),
         }
     }
-
     pub(crate) fn authorize_graph_command(&self, command: GraphCommand) -> RedDBResult<()> {
         self.check_query_privilege(&QueryExpr::GraphCommand(command))
             .map_err(perm_denied)
     }
-
     pub(crate) fn authorize_graph_traversal(&self) -> RedDBResult<()> {
         self.authorize_graph_command(GraphCommand::Neighborhood {
             source: String::new(),
@@ -1296,7 +1282,6 @@ impl RedDBRuntime {
             edge_labels: None,
         })
     }
-
     pub(in crate::runtime) fn retain_graph_readable(&self, collections: &mut Vec<String>) {
         let (Some(auth), Some((username, role))) = (
             self.inner.auth_store.read().clone(),
@@ -1336,7 +1321,6 @@ impl RedDBRuntime {
             }
         });
     }
-
     fn materializes_universal_source(&self, expr: &QueryExpr) -> bool {
         use crate::runtime::impl_core_result_cache_scopes::{
             collect_table_refs, reads_universal_source,
@@ -1368,7 +1352,6 @@ impl RedDBRuntime {
         }
         false
     }
-
     pub(in crate::runtime) fn universal_collection_reader(
         &self,
         collection: &str,
@@ -1435,7 +1418,6 @@ impl RedDBRuntime {
             denied,
         })
     }
-
     #[inline(never)]
     fn check_collection_iam_privilege(
         &self,
@@ -1482,7 +1464,6 @@ impl RedDBRuntime {
             Err(deny_err())
         }
     }
-
     pub(in crate::runtime) fn validate_vault_table_access(
         &self,
         expr: &QueryExpr,
@@ -1513,11 +1494,9 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(crate) fn importing_dump(&self, table: &str) -> bool {
         DUMP_IMPORT.with(|slot| slot.borrow().as_ref().is_some_and(|row| row.0 == table))
     }
-
     pub(crate) fn importing_own_expiry(&self, table: &str) -> bool {
         DUMP_IMPORT.with(|slot| {
             slot.borrow()
@@ -1525,7 +1504,6 @@ impl RedDBRuntime {
                 .is_some_and(|row| row.0 == table && row.1)
         })
     }
-
     pub fn import_dump_row(
         &self,
         row: InsertQuery,
@@ -1544,16 +1522,13 @@ impl RedDBRuntime {
         let _reset = Reset(DUMP_IMPORT.with(|s| s.replace(Some((row.table.clone(), own_expiry)))));
         self.execute_query_expr(QueryExpr::Insert(row))
     }
-
     pub(crate) fn authorize_statement(&self, expr: &QueryExpr) -> RedDBResult<()> {
         self.check_query_privilege(expr).map_err(perm_denied)
     }
-
     pub(crate) fn check_query_privilege(&self, expr: &QueryExpr) -> Result<(), String> {
         self.check_statement_privilege(expr)?;
         self.check_masked_columns(expr)
     }
-
     pub(crate) fn check_plan_privilege(&self, expr: &QueryExpr) -> Result<(), String> {
         self.check_query_privilege(expr)?;
         crate::bail_if!(
@@ -1562,7 +1537,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     fn check_administrator_statement(
         &self,
         auth_store: &AuthStore,
@@ -1611,7 +1585,6 @@ impl RedDBRuntime {
         };
         self.check_guarded_change(auth_store, action, &collections, change)
     }
-
     pub(in crate::runtime) fn check_guarded_change(
         &self,
         auth_store: &AuthStore,
@@ -1686,7 +1659,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn check_statement_privilege(&self, expr: &QueryExpr) -> Result<(), String> {
         use QueryExpr as Q;
         let auth_store = self.inner.auth_store.read().clone();
@@ -1834,7 +1806,6 @@ impl RedDBRuntime {
                 ))
             }
         };
-
         let (action, resource) = match expr {
             Q::Function(cmd) => {
                 use reddb_rql::stored_function::FunctionCommand as F;
@@ -2274,7 +2245,6 @@ impl RedDBRuntime {
             | Q::CopyFrom { .. }
             | Q::VcsCommand { .. } => return Ok(()),
         };
-
         let mut nested_tables = Vec::new();
         collect_nested_read_tables(expr, &mut nested_tables);
         for table in nested_tables {
@@ -2319,7 +2289,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn check_upsert_privilege(&self, insert: &InsertQuery, iam: bool) -> Result<(), String> {
         let Some(update) = update_of_upsert(insert) else {
             return Ok(());
@@ -2338,7 +2307,6 @@ impl RedDBRuntime {
         self.check_insert_conflict_select_columns(&insert.table, columns)
             .map_err(|e| e.to_string())
     }
-
     pub(crate) fn check_table_column_projection_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2356,7 +2324,6 @@ impl RedDBRuntime {
         self.check_denied_columns(&table.table, table.alias.as_deref(), &cols, false, &[])
             .map_err(gate_reason)?;
         cols.extend(whole);
-
         let req = crate::auth::ColumnAccessRequest::select(table.table.clone(), cols);
         let out = auth_store.check_column_projection_authz(principal, &req, ctx);
         if out.allowed() {
@@ -2384,7 +2351,6 @@ impl RedDBRuntime {
             None => Ok(()),
         }
     }
-
     pub(crate) fn check_graph_property_projection_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2411,7 +2377,6 @@ impl RedDBRuntime {
             auth_store, principal, role, tenant, "graph", &columns,
         )
     }
-
     pub(crate) fn check_table_like_column_projection_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2434,7 +2399,6 @@ impl RedDBRuntime {
             .unwrap_or_else(|| format!("{table}.<unknown>"));
         Err(iam_denied(principal, "select", "column", &denied))
     }
-
     pub(crate) fn check_policy_management_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2480,7 +2444,6 @@ impl RedDBRuntime {
             resource_name,
         )
     }
-
     pub(crate) fn check_managed_config_write_for_set_config(&self, key: &str) -> RedDBResult<()> {
         let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
@@ -2499,7 +2462,6 @@ impl RedDBRuntime {
             )),
         }
     }
-
     pub(crate) fn check_secret_write_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2520,11 +2482,9 @@ impl RedDBRuntime {
         )
         .map_err(perm_denied)
     }
-
     pub(crate) fn check_config_write_privilege(&self, key: &str) -> RedDBResult<()> {
         self.check_config_write_privilege_on(key, key)
     }
-
     pub(crate) fn check_config_write_privilege_on(
         &self,
         key: &str,
@@ -2599,7 +2559,6 @@ impl RedDBRuntime {
             ))
         }
     }
-
     pub(crate) fn check_config_read_privilege(&self) -> RedDBResult<()> {
         let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
@@ -2614,7 +2573,6 @@ impl RedDBRuntime {
         check_iam_res(&auth, &p, role, t.as_deref(), "config:read", "config", "*")
             .map_err(perm_denied)
     }
-
     pub(crate) fn check_vcs_command_privilege(
         &self,
         command: &super::super::vcs_command::RuntimeVcsCommand,
@@ -2646,7 +2604,6 @@ impl RedDBRuntime {
             ))
         }
     }
-
     pub(crate) fn check_version_control_scope(&self) -> RedDBResult<()> {
         check_login("use version control")?;
         crate::bail_if!(
@@ -2655,7 +2612,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(crate) fn check_server_administrator(&self, what: &str) -> RedDBResult<()> {
         if self.inner.auth_store.read().is_none() || caller_is_platform_admin() {
             return Ok(());
@@ -2665,18 +2621,15 @@ impl RedDBRuntime {
             "permission denied: only an administrator without a tenant can {what}"
         ))
     }
-
     pub(crate) fn check_copy_from_privilege(&self, table: &str) -> RedDBResult<()> {
         if self.inner.auth_store.read().is_none() || caller_is_platform_admin() {
             return Ok(());
         }
         Err(crate::err!(Query, "permission denied: cannot COPY `{table}` FROM a server file; only an administrator without a tenant can"))
     }
-
     pub(crate) fn check_set_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
         self.check_scope_tenant_privilege(target)
     }
-
     pub(crate) fn check_scope_override_privilege(&self, scope: &ScopeOverride) -> RedDBResult<()> {
         use crate::runtime::within_clause::FieldOverride as FO;
         match &scope.tenant {
@@ -2729,7 +2682,6 @@ impl RedDBRuntime {
         )
         .map_err(perm_denied)
     }
-
     pub(crate) fn check_scope_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
         if self.inner.auth_store.read().is_none() {
             return Ok(());
@@ -2766,7 +2718,6 @@ impl RedDBRuntime {
         )
         .map_err(perm_denied)
     }
-
     pub(crate) fn check_kv_write_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2779,7 +2730,6 @@ impl RedDBRuntime {
         check_iam_res(auth_store, &p, role, t.as_deref(), "kv:write", "kv", key)
             .map_err(perm_denied)
     }
-
     pub(crate) fn check_queue_op_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2800,7 +2750,6 @@ impl RedDBRuntime {
         }
         check_iam_res(auth_store, principal, role, tenant, action, "queue", queue)
     }
-
     fn check_dead_letter_queue(
         &self,
         auth: &Arc<AuthStore>,
@@ -2816,7 +2765,6 @@ impl RedDBRuntime {
         }
         self.check_ddl_collection_privilege(auth, p, role, tenant, user, "create", queue)
     }
-
     pub(crate) fn check_graph_op_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2830,7 +2778,6 @@ impl RedDBRuntime {
         }
         check_iam_res(auth_store, principal, role, tenant, action, "graph", "*")
     }
-
     pub(crate) fn check_vector_op_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2847,7 +2794,6 @@ impl RedDBRuntime {
             auth_store, principal, role, tenant, action, "vector", collection,
         )
     }
-
     pub(crate) fn check_ddl_collection_privilege(
         &self,
         auth_store: &Arc<AuthStore>,
@@ -2870,7 +2816,6 @@ impl RedDBRuntime {
             Role::Write,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_ddl_object_privilege(
         &self,
@@ -2924,13 +2869,10 @@ mod test_support {
     pub(super) use crate::runtime::execution_context::{
         with_snapshot_bundle, RequestPeer, SnapshotBundle,
     };
-
     pub(super) const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
-
     pub(super) fn except(actions: &str, resources: &str) -> String {
         format!(r#"{ALL},{{"effect":"deny","actions":[{actions}],"resources":[{resources}]}}"#)
     }
-
     pub(super) fn bundle(tenant: Option<&str>, user: &str, role: Role) -> SnapshotBundle {
         SnapshotBundle {
             auth: Some((user.to_string(), role)),
@@ -2940,12 +2882,10 @@ mod test_support {
             ..Default::default()
         }
     }
-
     pub(super) struct Env {
         pub(super) rt: RedDBRuntime,
         pub(super) auth: Arc<AuthStore>,
     }
-
     impl Env {
         pub(super) fn new(policy_only: bool) -> Self {
             Self::seeded(policy_only, &[])
@@ -3035,7 +2975,6 @@ mod test_support {
 mod collection_boundary_tests {
     use super::test_support::*;
     use crate::application::ports::RuntimeEntityPort;
-
     #[test]
     fn system_collection_alias_cannot_bypass_prefix_deny() {
         let e = Env::new(false);
@@ -3050,7 +2989,6 @@ mod collection_boundary_tests {
                 .is_err());
         });
     }
-
     #[test]
     fn shared_collection_boundary_enforces_role_and_tenant_aware_iam() {
         let e = Env::seeded(
@@ -3095,7 +3033,6 @@ mod collection_boundary_tests {
 #[cfg(test)]
 mod b155_tests {
     use super::test_support::*;
-
     const CANARY: &str = "B155_PRIVATE_CANARY";
     const VALUE_READS: &[&str] = &[
         "KV GET b155_kv.token",
@@ -3142,7 +3079,6 @@ mod b155_tests {
         "DROP SKETCH b155_sketch",
         "DROP FILTER b155_filter",
     ];
-
     fn seed(policy_only: bool) -> Env {
         Env::seeded(
             policy_only,
@@ -3161,7 +3097,6 @@ mod b155_tests {
             ],
         )
     }
-
     fn assert_refused(e: &Env, tenant: Option<&str>, user: &str) {
         for s in VALUE_READS {
             let seen = e.ok("writer", s);
@@ -3181,7 +3116,6 @@ mod b155_tests {
             );
         }
     }
-
     #[test]
     fn b155_keyed_and_probabilistic_commands_follow_the_collection_policy() {
         let e = seed(true);
@@ -3214,7 +3148,6 @@ mod b155_tests {
         }
         e.user(None, "no_policy", Role::Write, None);
         e.user(Some("acme"), "outsider", Role::Write, None);
-
         assert_refused(&e, None, "deny_collection");
         assert_refused(&e, None, "no_policy");
         assert_refused(&e, Some("acme"), "outsider");
@@ -3247,11 +3180,9 @@ mod b155_tests {
             e.ok("writer", s);
         }
     }
-
     #[test]
     fn b808_a_subquery_in_any_part_needs_the_rights_on_its_table() {
         use crate::auth::privileges::GrantPrincipal;
-
         let sub = "(SELECT max(pin) FROM b808_secret)";
         let asks = format!("CASE WHEN {sub} > 5 THEN id ELSE 0 END");
         let reads = [
@@ -3323,7 +3254,6 @@ mod b155_tests {
                 .is_err());
         }
     }
-
     #[test]
     fn b312_rankings_and_analytics_sources_follow_the_rights_on_their_table() {
         let e = Env::new(true);
@@ -3361,13 +3291,11 @@ mod b155_tests {
         let own = e.ok("limited", "SHOW RANKINGS");
         assert!(own.contains("r_open") && !own.contains("r_first") && !own.contains("b312_hidden"));
     }
-
     #[test]
     fn b339_a_put_needs_the_right_to_change_what_is_there() {
         use crate::application::entity::CreateKvInput;
         use crate::application::ports::RuntimeEntityPort;
         use crate::runtime::impl_kv::KvAtomicOps;
-
         let allow = |a: &str| {
             format!(
                 r#"{{"effect":"allow","actions":[{a}],"resources":["collection:b339_kv","table:b339_kv"]}}"#
@@ -3473,11 +3401,9 @@ mod b155_tests {
         e.ok("changer", "KV INCR b339_kv.hits");
         assert!(stored("hits").contains("700002"));
     }
-
     #[test]
     fn b155_keyed_reads_follow_table_grants_without_policies() {
         use crate::auth::privileges::GrantPrincipal;
-
         let e = seed(false);
         for u in ["writer", "stranger"] {
             e.user(None, u, Role::Write, None);
@@ -3510,10 +3436,8 @@ mod b163_tests {
         GraphTopologicalSortInput, GraphUseCases,
     };
     use crate::runtime::{RuntimeGraphDirection, RuntimeGraphPathAlgorithm};
-
     const HIDDEN: &str = "b163_hidden_node";
     const OPEN: &str = "b163_open_node";
-
     fn call_as<T>(
         e: &Env,
         t: Option<&str>,
@@ -3522,7 +3446,6 @@ mod b163_tests {
     ) -> Result<T, String> {
         e.with(t, u, Role::Write, f).map_err(|err| err.to_string())
     }
-
     fn reads(
         e: &Env,
         t: Option<&str>,
@@ -3585,14 +3508,12 @@ mod b163_tests {
         ));
         out
     }
-
     fn node_count(e: &Env, u: &str) -> Result<usize, String> {
         call_as(e, None, u, || {
             GraphUseCases::new(&e.rt).properties(GraphPropertiesInput { projection: None })
         })
         .map(|r| r.node_count)
     }
-
     #[test]
     fn b163_graph_reads_follow_the_collection_policy() {
         let rt = RedDBRuntime::mem();
@@ -3629,7 +3550,6 @@ mod b163_tests {
             e.writer(u, &p);
         }
         e.user(None, "no_policy", Role::Write, None);
-
         for (read, seen) in reads(&e, None, "full", &pair) {
             let seen = seen.unwrap_or_else(|err| panic!("{read} {err}"));
             assert!(seen.contains(if read.contains("topological") {
@@ -3664,7 +3584,6 @@ mod b163_tests {
 #[cfg(test)]
 mod b186_tests {
     use super::test_support::*;
-
     const COLLECTIONS: [(&str, &str); 8] = [
         ("b186_pii", "MARKSSN"),
         ("b186_plain", "MARKPLAIN"),
@@ -3690,7 +3609,6 @@ mod b186_tests {
         "SELECT * FROM any ORDER BY rid",
         "SELECT * FROM (SELECT * FROM ANY) nested",
     ];
-
     fn callers() -> Vec<(Option<&'static str>, &'static str, Option<String>)> {
         let d = |res: &str| Some(except(r#""select""#, res));
         vec![
@@ -3705,7 +3623,6 @@ mod b186_tests {
             (Some("acme"), "recipe", Some(r#"{"effect":"allow","actions":["select"],"resources":["table:*"],"condition":{"tenant_match":true}}"#.into())),
         ]
     }
-
     fn seed() -> Env {
         let e = Env::seeded(
             true,
@@ -3735,7 +3652,6 @@ mod b186_tests {
         }
         e
     }
-
     #[test]
     fn b186_universal_reads_show_what_the_direct_reads_show() {
         let e = seed();
@@ -3781,7 +3697,6 @@ mod b186_tests {
         }
         assert!(e.ok("full", "SELECT * FROM any").contains("MARKSHOWN"));
     }
-
     #[test]
     fn b186_filters_joins_and_groups_over_the_universal_source_are_scoped() {
         let e = seed();
@@ -3824,7 +3739,6 @@ mod b186_tests {
             .ok("full", "SELECT * WHERE note = 'MARKPLAIN'")
             .contains("MARKPLAIN"));
     }
-
     #[test]
     fn b186_universal_results_are_not_cached() {
         let e = seed();
@@ -3842,7 +3756,6 @@ mod b186_tests {
         e.rt.exec("INSERT INTO b186_late (id) VALUES (77)");
         assert!(e.ok("deny_any_note", s).contains("77"));
     }
-
     #[test]
     fn b186_a_materialized_view_cannot_store_the_universal_source() {
         let e = seed();
@@ -3887,7 +3800,6 @@ mod b186_tests {
                 .contains("universal source"));
         }
     }
-
     #[test]
     fn b186_scalars_need_no_grant_and_a_scan_needs_a_statement() {
         let e = seed();
@@ -3914,7 +3826,6 @@ mod b186_tests {
 #[cfg(test)]
 mod b187_tests {
     use super::test_support::*;
-
     fn run(e: &Env, t: Option<&str>, u: &str, sql: &str) -> Result<String, String> {
         e.run(
             t,
@@ -3927,7 +3838,6 @@ mod b187_tests {
             sql,
         )
     }
-
     fn seed() -> Env {
         let e = Env::seeded(
             true,
@@ -3961,13 +3871,11 @@ mod b187_tests {
         }
         e
     }
-
     fn refresh(e: &Env, v: &str) -> Result<(), String> {
         e.rt.execute_query(&format!("REFRESH MATERIALIZED VIEW {v}"))
             .map(drop)
             .map_err(|err| err.to_string())
     }
-
     #[test]
     fn b187_creating_a_view_needs_the_rights_to_read_its_sources() {
         let e = seed();
@@ -3994,7 +3902,6 @@ mod b187_tests {
         refresh(&e, "b187_ok").expect("");
         assert!(e.ok("writer", "SELECT * FROM b187_ok").contains("MARKOPEN"));
     }
-
     #[test]
     fn b187_every_refresh_uses_the_current_rights_of_the_owner() {
         let e = seed();
@@ -4053,7 +3960,6 @@ mod b187_tests {
             .expect_err("no owner")
             .contains("no longer an enabled user"));
     }
-
     #[test]
     fn b187_a_tenant_view_holds_only_its_owners_rows() {
         let e = seed();
@@ -4080,7 +3986,6 @@ mod b187_tests {
             check();
         }
     }
-
     #[test]
     fn b187_a_refresh_has_no_more_than_the_role_of_the_creating_credential() {
         let e = seed();
@@ -4093,11 +3998,9 @@ mod b187_tests {
         let seen = run(&e, None, "root", "SELECT * FROM b187_role").expect("");
         assert!(seen.contains("\"write\"") && !seen.contains("\"admin\""));
     }
-
     #[test]
     fn b187_a_replaced_view_never_runs_with_the_previous_owners_rights() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
         let e = seed();
         let create = |t: &str, u: &str| {
             run(&e, Some(t), u, &format!("CREATE OR REPLACE MATERIALIZED VIEW b187_race AS SELECT note, 'BY{t}' AS made FROM b187_orders")).expect("");
@@ -4139,7 +4042,6 @@ mod b187_tests {
             assert!(refreshed.load(Ordering::Acquire) > 0);
         });
     }
-
     #[test]
     fn b187_a_view_without_a_recorded_owner_stops_refreshing_until_recreated() {
         let e = Env::seeded(
@@ -4181,9 +4083,7 @@ mod b187_tests {
 mod b192_tests {
     use super::test_support::*;
     use crate::application::{CreateRowInput, EntityUseCases};
-
     const CATALOG: &str = "red.materialized_view.definitions";
-
     fn seed() -> Env {
         let e = Env::seeded(
             true,
@@ -4202,7 +4102,6 @@ mod b192_tests {
         }
         e
     }
-
     fn stored(e: &Env) -> String {
         let mut rows = Vec::new();
         e.rt.db()
@@ -4216,11 +4115,9 @@ mod b192_tests {
             .expect("scan");
         rows.join("\n")
     }
-
     #[test]
     fn b192_a_refused_keyed_write_leaves_no_collection() {
         use crate::runtime::impl_kv::KvAtomicOps;
-
         let e = seed();
         let ops = KvAtomicOps::new(&e.rt);
         let writes = |name: &str| {
@@ -4270,7 +4167,6 @@ mod b192_tests {
         }
         assert!(e.rt.db().collections().contains(&"b192_kv".to_string()));
     }
-
     #[test]
     fn b192_only_an_offline_restore_imports_system_rows() {
         let e = seed();
@@ -4305,12 +4201,10 @@ mod b192_tests {
             .expect_err("statement");
         assert!(!stored(&e).contains("forged"));
     }
-
     #[test]
     fn b192_vault_commands_keep_their_own_gate() {
         use CollectionModel as M;
         use KvCommand as K;
-
         let e = seed();
         let kv = |c: K| QueryExpr::KvCommand(c);
         let put = |model, col: &str| {
@@ -4400,7 +4294,6 @@ mod b192_tests {
             assert!(err.contains("platform administrator") || err.contains("read-only"));
         }
     }
-
     #[test]
     fn b192_no_request_writes_a_system_collection() {
         let e = seed();
@@ -4473,7 +4366,6 @@ mod b192_tests {
         assert_eq!(stored(&e), before);
         assert!(e.rt.db().store().get_collection("red.b192_new").is_none());
     }
-
     #[test]
     fn b192_only_an_administrator_reads_what_the_catalogs_store() {
         let e = seed();
@@ -4516,7 +4408,6 @@ mod b192_tests {
 #[cfg(test)]
 mod b196_tests {
     use super::test_support::*;
-
     type User = (&'static str, Option<&'static str>, Role);
     const ANN: User = ("ann", Some("acme"), Role::Write);
     const BOB: User = ("bob", Some("acme"), Role::Read);
@@ -4524,15 +4415,12 @@ mod b196_tests {
     const CHIEF: User = ("chief", Some("victim"), Role::Admin);
     const PLAIN: User = ("plain", None, Role::Write);
     const ROOT: User = ("root", None, Role::Admin);
-
     fn run(e: &Env, (u, t, r): User, s: &str) -> Result<String, String> {
         e.run(t, u, r, s)
     }
-
     fn ok(e: &Env, u: User, s: &str) -> String {
         run(e, u, s).unwrap_or_else(|err| panic!("{}: {s}: {err}", u.0))
     }
-
     fn seed(mode: PolicyEnforcementMode) -> Env {
         let e = Env::new(false);
         for (u, t, r) in [ANN, BOB, VIC, CHIEF, PLAIN, ROOT] {
@@ -4564,7 +4452,6 @@ mod b196_tests {
         e.auth.invalidate_visible_collections_cache();
         e
     }
-
     #[test]
     fn b196_only_the_owners_tenant_and_platform_admins_use_a_view() {
         for mode in [
@@ -4639,7 +4526,6 @@ mod b196_tests {
             assert!(ok(&e, BOB, read).contains("MARKACME"));
         }
     }
-
     #[test]
     fn b196_listings_and_the_universal_source_leave_out_another_tenants_view() {
         let e = seed(PolicyEnforcementMode::PolicyOnly);
@@ -4673,7 +4559,6 @@ mod b196_tests {
             }
         }
     }
-
     #[test]
     fn b198_statistics_carry_no_values_of_rows_the_caller_cannot_read() {
         let e = seed(PolicyEnforcementMode::PolicyOnly);
@@ -4709,7 +4594,6 @@ mod b196_tests {
         );
         assert!(ok(&e, ROOT, "SHOW STATS b198_masked").contains("MARKMASK"));
     }
-
     #[test]
     fn b196_stored_rows_do_not_outlive_their_definition_or_owner() {
         let read = "SELECT * FROM b196_mv";
@@ -4748,11 +4632,9 @@ mod b196_tests {
         assert!(ok(&e, VIC, read).contains("MARKVICTIM"));
         assert!(run(&e, ANN, read).is_err());
     }
-
     #[test]
     fn b196_no_tenant_uses_a_view_without_a_recorded_owner() {
         use crate::runtime::continuous_materialized_view::{load_all, persist_descriptor};
-
         let e = seed(PolicyEnforcementMode::PolicyOnly);
         let store = e.rt.db().store();
         for mut v in load_all(&store).expect("") {
@@ -4777,7 +4659,6 @@ mod b196_tests {
         ok(&e, ROOT, replace);
         assert!(!ok(&e, VIC, "SELECT * FROM b196_mv").contains("MARKACME"));
     }
-
     #[test]
     fn b196_a_view_cannot_take_over_a_collection_and_platform_views_stay_shared() {
         let e = seed(PolicyEnforcementMode::PolicyOnly);
@@ -4808,9 +4689,7 @@ mod b196_tests {
 #[cfg(test)]
 mod b189_tests {
     use super::test_support::*;
-
     const CANARY: &str = "MARKCONFIG";
-
     #[test]
     fn b189_a_denied_entry_is_not_readable_as_a_table() {
         let e = Env::seeded(
@@ -4868,16 +4747,13 @@ mod b189_tests {
 #[cfg(test)]
 mod b204_tests {
     use super::test_support::*;
-
     type Caller = (&'static str, Option<&'static str>, Role);
     const ROOT: Caller = ("root", None, Role::Admin);
     const CHIEF: Caller = ("chief", Some("acme"), Role::Admin);
     const WRITER: Caller = ("writer", None, Role::Write);
-
     fn run(e: &Env, (u, t, r): Caller, s: &str) -> Result<String, String> {
         e.run(t, u, r, s)
     }
-
     #[test]
     fn b204_a_foreign_table_stays_inside_the_directory_of_its_server() {
         let root = tempfile::tempdir().expect("directory");

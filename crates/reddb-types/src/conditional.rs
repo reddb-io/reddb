@@ -21,14 +21,12 @@ impl ConditionalFunction {
             None
         }
     }
-
     pub fn accepts_arity(self, count: usize) -> bool {
         match self {
             Self::NullIf => count == 2,
             Self::Greatest | Self::Least => count > 0,
         }
     }
-
     pub fn result_type(self, arguments: impl IntoIterator<Item = DataType>) -> Option<DataType> {
         let mut arguments = arguments.into_iter();
         let first = arguments.next()?;
@@ -47,7 +45,6 @@ impl ConditionalFunction {
         }
         common_expression_type(std::iter::once(first).chain(arguments))
     }
-
     pub fn evaluate(self, arguments: &[Value]) -> Option<Value> {
         let target = self.result_type(arguments.iter().map(Value::data_type))?;
         match self {
@@ -147,7 +144,6 @@ fn compare(left: &Value, right: &Value) -> Option<Ordering> {
 #[cfg(test)]
 mod tests {
     use super::{ConditionalFunction::*, DataType, Value};
-
     #[test]
     fn returns_the_type_selected_by_the_kind_of_comparison() {
         let integer_and_bigint = [DataType::Integer, DataType::BigInt];
@@ -168,7 +164,6 @@ mod tests {
             Some(Value::BigInt(3))
         );
     }
-
     #[test]
     fn keeps_exact_numeric_comparisons_and_rejects_incompatible_arguments() {
         let large = Value::BigInt(9_007_199_254_740_993);

@@ -321,10 +321,8 @@ pub fn evaluate_metadata_field_compare(
                 _ => false,
             });
         }
-
         return None;
     }
-
     let capability = runtime_value_text(value)?;
     let capabilities = runtime_value_text(candidate)?;
     let capabilities = capabilities
@@ -333,7 +331,6 @@ pub fn evaluate_metadata_field_compare(
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>();
     let target = capability.trim().to_ascii_lowercase();
-
     match op {
         CompareOp::Eq => Some(capabilities.iter().any(|value| value == &target)),
         CompareOp::Ne => Some(!capabilities.iter().any(|value| value == &target)),
@@ -351,9 +348,7 @@ pub fn evaluate_metadata_field_in(
         if !column.eq_ignore_ascii_case("red_entity_type") {
             return None;
         }
-
         let candidate = runtime_value_text(candidate).map(|item| item.to_ascii_lowercase())?;
-
         for value in values {
             let Some(value) = runtime_value_text(value) else {
                 continue;
@@ -362,20 +357,16 @@ pub fn evaluate_metadata_field_in(
                 return Some(true);
             }
         }
-
         return Some(false);
     }
-
     let capabilities = runtime_value_text(candidate)?
         .split(',')
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>();
-
     if capabilities.is_empty() {
         return Some(false);
     }
-
     for value in values {
         let Some(value) = runtime_value_text(value) else {
             continue;
@@ -428,7 +419,6 @@ fn ilike_matches(text: &str, pattern: &str) -> Option<bool> {
             other => Pattern::Literal(other),
         });
     }
-
     let (mut text_index, mut pattern_index) = (0, 0);
     let mut wildcard = None;
     let mut comparisons_left = 1_000_000usize;
@@ -476,7 +466,6 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
         [byte, ..] => Some((*byte, 1)),
         [] => None,
     };
-
     while vi < value.len() {
         if pi < pattern.len() && pattern[pi] == b'%' {
             star_vi = vi;

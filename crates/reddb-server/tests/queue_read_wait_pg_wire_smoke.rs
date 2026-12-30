@@ -19,7 +19,6 @@ struct ServerHandle {
 async fn start_server() -> ServerHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
@@ -83,10 +82,8 @@ fn command_complete_tags(frames: &[(u8, Vec<u8>)]) -> Vec<String> {
 async fn pg_wire_wait_returns_empty_after_budget_when_queue_stays_empty() {
     let h = start_server().await;
     let mut stream = connect(h.addr).await;
-
     exec_ok(&mut stream, "CREATE QUEUE qpg_empty").await;
     exec_ok(&mut stream, "QUEUE GROUP CREATE qpg_empty workers").await;
-
     let started = Instant::now();
     let frames = exec_ok(
         &mut stream,
@@ -94,7 +91,6 @@ async fn pg_wire_wait_returns_empty_after_budget_when_queue_stays_empty() {
     )
     .await;
     let elapsed = started.elapsed();
-
     assert_eq!(data_row_count(&frames), 0, "{:?}", frame_tags(&frames));
     assert!(
         command_complete_tags(&frames)
@@ -111,17 +107,14 @@ async fn pg_wire_wait_returns_empty_after_budget_when_queue_stays_empty() {
 async fn pg_wire_enqueue_during_wait_delivers_message_to_waiter() {
     let h = start_server().await;
     let mut waiter = connect(h.addr).await;
-
     exec_ok(&mut waiter, "CREATE QUEUE qpg_wake").await;
     exec_ok(&mut waiter, "QUEUE GROUP CREATE qpg_wake workers").await;
-
     let producer_addr = h.addr;
     let producer = tokio::spawn(async move {
         let mut producer = connect(producer_addr).await;
         sleep(Duration::from_millis(150)).await;
         exec_ok(&mut producer, "QUEUE PUSH qpg_wake 'wakeup'").await;
     });
-
     let started = Instant::now();
     let frames = exec_ok(
         &mut waiter,
@@ -130,7 +123,6 @@ async fn pg_wire_enqueue_during_wait_delivers_message_to_waiter() {
     .await;
     let elapsed = started.elapsed();
     producer.await.expect("");
-
     assert_eq!(data_row_count(&frames), 1, "{:?}", frame_tags(&frames));
     let delivered = frames
         .iter()
@@ -145,10 +137,8 @@ async fn pg_wire_enqueue_during_wait_delivers_message_to_waiter() {
 async fn pg_wire_wait_above_cap_is_rejected_with_explicit_error() {
     let h = start_server().await;
     let mut stream = connect(h.addr).await;
-
     exec_ok(&mut stream, "CREATE QUEUE qpg_cap").await;
     exec_ok(&mut stream, "QUEUE GROUP CREATE qpg_cap workers").await;
-
     let started = Instant::now();
     let frames = simple_query(
         &mut stream,
@@ -156,7 +146,6 @@ async fn pg_wire_wait_above_cap_is_rejected_with_explicit_error() {
     )
     .await;
     let elapsed = started.elapsed();
-
     let msg = error_message(&frames).unwrap_or_else(|| panic!("{:?}", frame_tags(&frames)));
     assert!(msg.contains("queue.max_wait_ms"));
     assert!(msg.contains("60000"));
@@ -167,7 +156,6 @@ async fn pg_wire_wait_above_cap_is_rejected_with_explicit_error() {
 async fn pg_wire_wait_cancellation_returns_explicit_error_not_empty_timeout() {
     let h = start_server().await;
     let mut stream = connect(h.addr).await;
-
     exec_ok(&mut stream, "CREATE QUEUE qpg_cancel").await;
     exec_ok(&mut stream, "QUEUE GROUP CREATE qpg_cancel workers").await;
     let registry = Arc::clone(&h.runtime.queue_wait_registry());
@@ -175,14 +163,12 @@ async fn pg_wire_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         sleep(Duration::from_millis(150)).await;
         registry.cancel_all();
     });
-
     let frames = simple_query(
         &mut stream,
         "QUEUE READ qpg_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s",
     )
     .await;
     canceler.await.expect("");
-
     let msg = error_message(&frames).unwrap_or_else(|| panic!("{:?}", frame_tags(&frames)));
     assert!(msg.contains("WAIT cancelled") || msg.contains("shutting down"));
     assert_eq!(data_row_count(&frames), 0, "{:?}", frame_tags(&frames));

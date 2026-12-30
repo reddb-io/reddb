@@ -53,7 +53,6 @@ pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String>
     }
     let targets = definitions::parents_first(&rt, targets);
     let definitions = Definitions::of(&rt, &targets)?;
-
     let mut summary = Summary {
         path: super::flag_string(flags, "output").filter(|path| !path.is_empty()),
         collections: targets.len(),
@@ -482,7 +481,6 @@ pub(super) fn entity_type(line: &Map<String, JsonValue>) -> Result<InsertEntityT
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn values_that_json_would_change_come_back_the_same() {
         let values = [
@@ -503,7 +501,6 @@ mod tests {
         let nan = decode_value(&encode_value(&Value::Float(f64::NAN), &[]));
         assert!(matches!(nan, Ok(Value::Float(number)) if number.is_nan()));
     }
-
     #[test]
     fn the_numbers_of_a_document_stay_numbers() {
         let fields = [
@@ -514,7 +511,6 @@ mod tests {
         let mut body = Vec::new();
         let named: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
         reddb_types::document_body_codec::encode(&named, &mut body).expect("");
-
         let line = encode_value(&Value::Json(body), &[]).to_string_compact();
         let expected = r#"{"n":18446744073709551615,"safe":9007199254740993,"small":7}"#;
         assert_eq!(line, expected);
@@ -522,7 +518,6 @@ mod tests {
         let restored = decode_value(&json).expect("");
         assert_eq!(restored, Value::Json(expected.as_bytes().to_vec()));
     }
-
     #[test]
     fn a_secret_is_only_marked_and_comes_back_empty() {
         let secret = || Value::Secret(b"hidden".to_vec());
@@ -537,7 +532,6 @@ mod tests {
         assert_eq!(decode_value(&json), Ok(empty));
         assert_eq!(decode_value(&encode_value(&secret(), &[])), Ok(Value::Null));
     }
-
     #[test]
     fn a_failed_dump_leaves_the_earlier_file() {
         let directory = tempfile::tempdir().expect("");

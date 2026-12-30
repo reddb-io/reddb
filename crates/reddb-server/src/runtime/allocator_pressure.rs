@@ -168,7 +168,6 @@ impl AllocatorPressure {
         let index_target = accounting.working_set_target(index_share);
         let total_used = accounting.total_used_bytes();
         let total_budget = accounting.budget().resolved_bytes;
-
         let level = classify_checkpoint_pressure(
             segment_used,
             segment_share,
@@ -242,7 +241,6 @@ impl AllocatorPressure {
             }
         }
     }
-
     fn sample_file_refault_delta(&mut self, current: Option<u64>) -> u64 {
         let Some(now_count) = current else {
             return 0;
@@ -253,7 +251,6 @@ impl AllocatorPressure {
         self.last_workingset_refault_file = Some(now_count);
         delta
     }
-
     #[cfg(test)]
     fn adjust_with_pressure(
         &mut self,
@@ -263,7 +260,6 @@ impl AllocatorPressure {
     ) {
         self.adjust_with_pressure_and_refaults(runtime, external, governor_trim, 0);
     }
-
     fn adjust_with_pressure_and_refaults(
         &mut self,
         runtime: &RedDBRuntime,
@@ -291,7 +287,6 @@ impl AllocatorPressure {
                 "adjusted memory working set"
             );
         }
-
         let db = runtime.db();
         let hypertables = db.hypertables();
         if quarters < 4 {
@@ -317,7 +312,6 @@ impl AllocatorPressure {
             governor_trim,
             file_refault_delta,
         );
-
         let cache = runtime.result_blob_cache();
         cache.retarget_l1(
             accounting.working_set_target(cache.config().l1_bytes_max() as u64) as usize,
@@ -332,7 +326,6 @@ impl AllocatorPressure {
             pager.retarget_cache(target as usize);
         }
     }
-
     fn next_quarters(
         &mut self,
         current: u64,
@@ -360,7 +353,6 @@ impl AllocatorPressure {
         }
         current
     }
-
     fn check(
         &mut self,
         now: Instant,
@@ -545,7 +537,6 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::fs;
-
     #[test]
     fn adaptive_targets_resize_caches_without_changing_admission_or_decode_limits() {
         let dir = tempfile::tempdir().expect("");
@@ -573,7 +564,6 @@ mod tests {
         pressure.adjust_with_pressure(&runtime, Some((10, 100)), true);
         assert_eq!(accounting.working_set_target(1024), 768);
     }
-
     #[test]
     fn adaptive_targets_shrink_hold_and_recover_without_flapping() {
         let mut pressure = AllocatorPressure::default();
@@ -587,7 +577,6 @@ mod tests {
         assert_eq!(pressure.next_quarters(1, (65, 100), None), 2);
         assert_eq!(pressure.next_quarters(4, (0, 100), None), 4);
     }
-
     #[test]
     fn pressure_reclaims_unused_pages_without_polling_on_every_maintenance_tick() {
         let now = Instant::now();
@@ -608,7 +597,6 @@ mod tests {
         );
         assert_eq!(releases.get(), 2);
     }
-
     #[test]
     fn missing_unbounded_or_low_usage_never_requests_reclamation() {
         for usage in [None, Some((74, 100)), Some((0, 0)), Some((1, u64::MAX))] {
@@ -623,7 +611,6 @@ mod tests {
         );
         assert!(trimmed.get());
     }
-
     #[test]
     fn reads_the_process_controller_and_the_container_namespace_fallback() {
         let usage = |root, membership| usage_at(root, membership, FilePages::UnwrittenCount);
@@ -676,7 +663,6 @@ RssAnon:	       3 kB
         assert_eq!(usage(root, "0::/\n"), Some((300, 400)));
         assert_eq!(usage(root, "0::/../../outside\n"), None);
     }
-
     #[test]
     fn b35b_pressure_classification_separates_proactive_from_critical_and_paces_ineffective_trims()
     {
@@ -750,7 +736,6 @@ RssAnon:	       3 kB
             Duration::from_secs(60)
         );
     }
-
     #[test]
     fn workingset_refault_file_gives_back_free_elastic_slabs_before_evicting_live_tiles() {
         let temp = tempfile::tempdir().expect("");
@@ -766,12 +751,10 @@ RssAnon:	       3 kB
             workingset_refault_file_at(root, "0::/user.slice/reddb.service\n"),
             Some(42)
         );
-
         let mut pressure = AllocatorPressure::default();
         assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
         assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
         assert_eq!(pressure.sample_file_refault_delta(Some(57)), 15);
-
         let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("refault.rdb"))
             .with_memory_budget(512 * 1024 * 1024);
@@ -792,11 +775,9 @@ RssAnon:	       3 kB
         assert_eq!(pool.stats().live_tiles, 1);
         assert!(!pool.stats().frozen);
         assert!(live_tile.len() == crate::storage::elastic_slab::ELASTIC_TILE_BYTES);
-
         pool.retire_tile(live_tile);
         pool.drain_all_unpinned();
     }
-
     #[test]
     fn b46b_registered_allocator_trim_hook_dispatches_on_all_targets() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -804,7 +785,6 @@ RssAnon:	       3 kB
         fn test_trim() {
             CALLS.fetch_add(1, Ordering::SeqCst);
         }
-
         let before = CALLS.load(Ordering::SeqCst);
         assert!(release_unused_pages_with(128, 256, Some(test_trim)));
         assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);

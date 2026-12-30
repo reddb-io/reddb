@@ -222,7 +222,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -239,19 +238,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(
         runtime.clone(),
@@ -262,12 +258,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -319,7 +313,6 @@ async fn boot_zoned_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("");
         let (listener, port) = bind_free_tcp();
@@ -331,7 +324,6 @@ async fn boot_zoned_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -354,7 +346,6 @@ async fn boot_zoned_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -379,7 +370,6 @@ async fn boot_and_join_replacement(
         ClusterPeerInfo::data(node_id, grpc_addr, "", "").with_failure_domains(fd.as_map().clone());
     peers.push(peer.clone());
     domains.insert(node_id.to_owned(), fd);
-
     let new_node = boot_single_node(NodeBootParams {
         cluster_id: cluster_id.to_owned(),
         node_id: node_id.to_owned(),
@@ -397,14 +387,11 @@ async fn boot_and_join_replacement(
         lease_safety_margin_ms: 2_200,
     })
     .await;
-
     let leader = find_leader(existing_nodes);
     leader.coordinator.join_member(peer).await.expect("");
     existing_nodes.push(new_node);
-
     let expected_remote = u32::try_from(existing_nodes.len().saturating_sub(1)).expect("");
     wait_for_cluster_ready(existing_nodes, expected_remote).await;
-
     let sync_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < sync_deadline {
         let all_synced = existing_nodes.iter().all(|n| {
@@ -493,7 +480,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         10_000,
     )
     .await;
-
     let err_wrong_zone = find_leader(&nodes)
         .coordinator
         .drain_member("node-3")
@@ -519,7 +505,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     let stop_live = Arc::new(AtomicBool::new(false));
     let rf_dropped = Arc::new(AtomicBool::new(false));
     let live_committed = Arc::new(Mutex::new(BTreeMap::<i64, String>::new()));
-
     let stop_observer = Arc::clone(&stop_live);
     let rf_dropped_observer = Arc::clone(&rf_dropped);
     let observer_coord = Arc::clone(&find_leader(&nodes).coordinator);
@@ -537,7 +522,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
-
     let stop_writer = Arc::clone(&stop_live);
     let writer_rt = nodes[0].runtime.clone();
     let writer_committed = Arc::clone(&live_committed);
@@ -577,14 +561,11 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
             std::thread::sleep(Duration::from_millis(15));
         }
     });
-
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
     let report = leader_coord.drain_member("node-3").await.expect("");
-
     stop_live.store(true, Ordering::Release);
     writer_task.await.expect("");
     observer_task.await.expect("");
-
     assert!(!rf_dropped.load(Ordering::Acquire));
     assert!(report.status.is_draining);
     assert!(report.status.owned_ranges.is_empty());
@@ -609,7 +590,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     let node3_idx = nodes.iter().position(|n| n.node_id == "node-3").expect("");
     let removed_node3 = nodes.remove(node3_idx);
     removed_node3.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 3).await;
     let expected_zones: BTreeSet<String> =
         ["z1", "z2", "z3"].into_iter().map(str::to_owned).collect();
@@ -654,7 +634,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     let node2_port = node2.grpc_port;
     let node2_path = node2.db_path.clone();
     node2.kill_and_release().await;
-
     let listener2 = bind_tcp_with_retry(node2_port).await;
     let restarted_node2 = boot_single_node(NodeBootParams {
         cluster_id: "step2-drain-replace-cluster".to_owned(),
@@ -675,7 +654,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     .await;
     nodes.push(restarted_node2);
     wait_for_cluster_ready(&nodes, 3).await;
-
     let node2_ref = nodes.iter().find(|n| n.node_id == "node-2").expect("");
     node2_ref.coordinator.sync_from_supervisor_log();
     assert!(node2_ref.coordinator.peer_info("node-3").is_none());
@@ -698,13 +676,11 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     })
     .await
     .expect("");
-
     let rt_read = nodes[0].runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_orders(&rt_read, "orders"))
         .await
         .expect("");
     assert_eq!(observed, expected_rows);
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -742,7 +718,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
     })
     .await
     .expect("");
-
     let leader = find_leader(&nodes);
     let err_not_draining = leader
         .coordinator
@@ -783,7 +758,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
     })
     .await
     .expect("");
-
     let t_after_coll = CollectionId::new("t_after").expect("");
     let snap = leader.coordinator.catalog_snapshot();
     assert_eq!(snap.ranges_for(&t_after_coll).count(), 4);
@@ -811,7 +785,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
     let _http_handle =
         RedDBServer::new(leader.runtime.clone()).serve_in_background_on(http_listener);
     tokio::time::sleep(Duration::from_millis(80)).await;
-
     let (st_status, body_status, st_v1, st_rem, st_force_blank, st_bad_fd) =
         tokio::task::spawn_blocking(move || {
             let (s1, b1) =
@@ -843,7 +816,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         })
         .await
         .expect("");
-
     assert_eq!(st_status, 200);
     assert_eq!(st_v1, 200);
     let parsed_status: serde_json::Value = serde_json::from_str(&body_status).expect("");
@@ -852,7 +824,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
     assert_eq!(st_rem, 409);
     assert_eq!(st_force_blank, 400);
     assert_eq!(st_bad_fd, 400);
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -982,7 +953,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     assert!(report.status.owned_ranges.is_empty());
     assert!(report.status.replicated_ranges.is_empty());
     assert!(report.status.removable);
-
     let survivor_coord = Arc::clone(
         &nodes
             .iter()
@@ -994,14 +964,12 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         .remove_drained_member(&drain_target)
         .await
         .expect("");
-
     let drained_idx = nodes
         .iter()
         .position(|n| n.node_id == drain_target)
         .expect("");
     let drained_node = nodes.remove(drained_idx);
     drained_node.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 2).await;
     for id in 25..=32i64 {
         expected_rows.insert(id, format!("post-{id}"));
@@ -1018,13 +986,11 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     })
     .await
     .expect("");
-
     let rt_read = nodes[0].runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_orders(&rt_read, "orders"))
         .await
         .expect("");
     assert_eq!(observed, expected_rows);
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1065,7 +1031,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
     })
     .await
     .expect("");
-
     let coll_id = CollectionId::new("orders").expect("");
     let snap_before = nodes[0].coordinator.catalog_snapshot();
     let node3_owned: Vec<(u64, u64)> = snap_before
@@ -1197,7 +1162,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         .await
         .expect("");
     assert_eq!(observed, expected_rows);
-
     restarted_node3.kill_and_release().await;
     for node in nodes {
         node.kill_and_release().await;

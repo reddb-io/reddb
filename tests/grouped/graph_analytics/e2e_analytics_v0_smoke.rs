@@ -148,7 +148,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
 fn analytics_v0_raw_collection_to_metric_to_slo_smoke() {
     let path = PersistentDbPath::new("analytics_v0_smoke");
     let rt = path.open_runtime();
-
     seed_catalog(&rt);
     let raw = exec(&rt, "SELECT event_name FROM events");
     assert_eq!(raw.result.records.len(), 1);

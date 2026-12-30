@@ -71,7 +71,6 @@ impl BlobCacheKey {
             key: key.into(),
         }
     }
-
     pub(super) fn borrowed<'a>(namespace: &'a str, key: &'a str) -> BlobCacheKeyRef<'a> {
         BlobCacheKeyRef { namespace, key }
     }
@@ -134,7 +133,6 @@ impl BlobCacheHit {
             stale_window_remaining_ms: None,
         }
     }
-
     pub(crate) fn new_stale(
         bytes: Arc<[u8]>,
         content_metadata: Option<Arc<BTreeMap<String, String>>>,
@@ -150,37 +148,29 @@ impl BlobCacheHit {
             stale_window_remaining_ms: Some(window_remaining_ms),
         }
     }
-
     pub fn bytes(&self) -> &Arc<[u8]> {
         &self.bytes
     }
-
     pub fn value(&self) -> &[u8] {
         &self.bytes
     }
-
     pub fn content_metadata(&self) -> &BTreeMap<String, String> {
         static EMPTY: BTreeMap<String, String> = BTreeMap::new();
         self.content_metadata.as_deref().unwrap_or(&EMPTY)
     }
-
     pub fn version(&self) -> Option<u64> {
         self.version
     }
-
     pub fn expires_at_unix_ms(&self) -> Option<u64> {
         self.expires_at_unix_ms
     }
-
     pub fn remaining_ttl_ms_at(&self, now_ms: u64) -> Option<u64> {
         self.expires_at_unix_ms
             .map(|expires_at| expires_at.saturating_sub(now_ms))
     }
-
     pub fn is_stale(&self) -> bool {
         self.stale_window_remaining_ms.is_some()
     }
-
     pub fn stale_window_remaining_ms(&self) -> Option<u64> {
         self.stale_window_remaining_ms
     }
@@ -203,17 +193,14 @@ impl BlobCachePut {
             ..Default::default()
         }
     }
-
     pub fn with_content_metadata(mut self, content_metadata: BTreeMap<String, String>) -> Self {
         self.content_metadata = content_metadata;
         self
     }
-
     pub fn with_tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tags = tags.into_iter().map(Into::into).collect();
         self
     }
-
     pub fn with_dependencies(
         mut self,
         dependencies: impl IntoIterator<Item = impl Into<String>>,
@@ -221,7 +208,6 @@ impl BlobCachePut {
         self.dependencies = dependencies.into_iter().map(Into::into).collect();
         self
     }
-
     pub fn with_policy(mut self, policy: BlobCachePolicy) -> Self {
         self.policy = policy;
         self
@@ -282,61 +268,48 @@ impl BlobCachePolicy {
         self.ttl_ms = Some(ttl_ms);
         self
     }
-
     pub fn expires_at_unix_ms(mut self, expires_at_unix_ms: u64) -> Self {
         self.expires_at_unix_ms = Some(expires_at_unix_ms);
         self
     }
-
     pub fn max_blob_bytes(mut self, max_blob_bytes: usize) -> Self {
         self.max_blob_bytes = Some(max_blob_bytes);
         self
     }
-
     pub fn l1_admission(mut self, l1_admission: L1Admission) -> Self {
         self.l1_admission = l1_admission;
         self
     }
-
     pub fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
-
     pub fn version(mut self, version: u64) -> Self {
         self.version = Some(version);
         self
     }
-
     pub fn extended(mut self, extended: ExtendedTtlPolicy) -> Self {
         self.extended = extended;
         self
     }
-
     pub fn ttl_ms_value(&self) -> Option<u64> {
         self.ttl_ms
     }
-
     pub fn expires_at_unix_ms_value(&self) -> Option<u64> {
         self.expires_at_unix_ms
     }
-
     pub fn max_blob_bytes_value(&self) -> Option<usize> {
         self.max_blob_bytes
     }
-
     pub fn l1_admission_value(&self) -> L1Admission {
         self.l1_admission
     }
-
     pub fn priority_value(&self) -> u8 {
         self.priority
     }
-
     pub fn version_value(&self) -> Option<u64> {
         self.version
     }
-
     pub fn extended_value(&self) -> ExtendedTtlPolicy {
         self.extended
     }
@@ -381,122 +354,93 @@ impl BlobCacheStats {
     pub fn hits(&self) -> u64 {
         self.hits
     }
-
     pub fn misses(&self) -> u64 {
         self.misses
     }
-
     pub fn insertions(&self) -> u64 {
         self.insertions
     }
-
     pub fn evictions(&self) -> u64 {
         self.evictions
     }
-
     pub fn expirations(&self) -> u64 {
         self.expirations
     }
-
     pub fn invalidations(&self) -> u64 {
         self.invalidations
     }
-
     pub fn namespace_flushes(&self) -> u64 {
         self.namespace_flushes
     }
-
     pub fn version_mismatches(&self) -> u64 {
         self.version_mismatches
     }
-
     pub fn entries(&self) -> usize {
         self.entries
     }
-
     pub fn bytes_in_use(&self) -> u64 {
         self.bytes_in_use as u64
     }
-
     pub fn l1_bytes_max(&self) -> usize {
         self.l1_bytes_max
     }
-
     pub fn namespace_bytes_max(&self) -> usize {
         self.namespace_bytes_max
     }
-
     pub fn l2_bytes_in_use(&self) -> u64 {
         self.l2_bytes_in_use
     }
-
     pub fn l2_bytes_max(&self) -> u64 {
         self.l2_bytes_max
     }
-
     pub fn l2_full_rejections(&self) -> u64 {
         self.l2_full_rejections
     }
-
     pub fn l2_metadata_reads(&self) -> u64 {
         self.l2_metadata_reads
     }
-
     pub fn l2_negative_skips(&self) -> u64 {
         self.l2_negative_skips
     }
-
     pub fn synopsis_metadata_reads(&self) -> u64 {
         self.synopsis_metadata_reads
     }
-
     pub fn synopsis_bytes(&self) -> u64 {
         self.synopsis_bytes
     }
-
     pub fn namespaces(&self) -> usize {
         self.namespaces
     }
-
     pub fn max_namespaces(&self) -> usize {
         self.max_namespaces
     }
-
     pub fn promotion_queued(&self) -> u64 {
         self.promotion_queued
     }
-
     pub fn promotion_dropped(&self) -> u64 {
         self.promotion_dropped
     }
-
     pub fn promotion_completed(&self) -> u64 {
         self.promotion_completed
     }
-
     pub fn promotion_queue_depth(&self) -> usize {
         self.promotion_queue_depth
     }
-
     pub fn l2_compression_ratio_observed(&self) -> f64 {
         if self.l2_compression_stored_bytes == 0 {
             return 1.0;
         }
         self.l2_compression_original_bytes as f64 / self.l2_compression_stored_bytes as f64
     }
-
     pub fn l2_compression_skipped_total(&self) -> u64 {
         self.l2_compression_skipped_total
     }
-
     pub fn l2_bytes_saved_total(&self) -> u64 {
         self.l2_bytes_saved_total
     }
-
     pub fn l1_stale_serves_total(&self) -> u64 {
         self.l1_stale_serves_total
     }
-
     pub fn l1_idle_evicts_total(&self) -> u64 {
         self.l1_idle_evicts_total
     }
@@ -570,11 +514,9 @@ impl BlobCache {
     pub fn new(config: BlobCacheConfig) -> Self {
         Self::try_new(config).expect("open blob-cache L2")
     }
-
     pub fn open_with_l2(config: BlobCacheConfig) -> Result<Self, CacheError> {
         Self::try_new(config)
     }
-
     pub fn open_with_internal_l2(
         config: BlobCacheConfig,
         store: Arc<UnifiedStore>,
@@ -586,7 +528,6 @@ impl BlobCache {
         let internal_store = l2.as_ref().map(|_| store);
         Self::with_backend(config, l2, internal_store)
     }
-
     fn try_new(config: BlobCacheConfig) -> Result<Self, CacheError> {
         let l2 = config
             .l2_path
@@ -596,7 +537,6 @@ impl BlobCache {
             .map(|backend| Arc::new(backend) as Arc<dyn BlobCacheL2Backend>);
         Self::with_backend(config, l2, None)
     }
-
     fn with_backend(
         config: BlobCacheConfig,
         l2: Option<Arc<dyn BlobCacheL2Backend>>,
@@ -629,25 +569,20 @@ impl BlobCache {
             promotion_pool: OnceLock::new(),
         })
     }
-
     pub fn with_defaults() -> Self {
         Self::new(BlobCacheConfig::default())
     }
-
     pub fn l2_path(&self) -> Option<&std::path::Path> {
         self.config.l2_path.as_deref()
     }
-
     #[inline]
     fn l2_handle(&self) -> Option<Arc<dyn BlobCacheL2Backend>> {
         self.l2.read().as_ref().map(Arc::clone)
     }
-
     #[inline]
     fn internal_store_handle(&self) -> Option<Arc<UnifiedStore>> {
         self.internal_store.read().as_ref().map(Arc::clone)
     }
-
     pub(crate) fn detach_internal_l2(&self) {
         *self.l2.write() = None;
         *self.internal_store.write() = None;
@@ -662,7 +597,6 @@ impl BlobCache {
         self.dependency_index.write().clear();
         self.namespace_bytes_in_use.write().clear();
     }
-
     pub(crate) fn rebind_internal_l2(&self, store: Arc<UnifiedStore>) -> Result<(), CacheError> {
         let l2 = (self.config.l2_bytes_max > 0)
             .then(|| StoreBlobCacheL2::open(Arc::clone(&store), self.config.l2_bytes_max))
@@ -673,7 +607,6 @@ impl BlobCache {
         *self.internal_store.write() = internal_store;
         Ok(())
     }
-
     pub fn put(
         &self,
         namespace: impl Into<String>,
@@ -682,7 +615,6 @@ impl BlobCache {
     ) -> Result<(), CacheError> {
         self.put_at(namespace, key, input, unix_now_ms())
     }
-
     fn put_at(
         &self,
         namespace: impl Into<String>,
@@ -718,7 +650,6 @@ impl BlobCache {
         let namespace_generation = self.current_generation(&namespace);
         let tags = input.tags.clone();
         let dependencies = input.dependencies.clone();
-
         let shard_idx = self.shard_index(&key);
         if l2_backend.is_some() {
             self.check_version(
@@ -795,7 +726,6 @@ impl BlobCache {
             self.index_entry(&key, &tags, &dependencies);
         }
         drop(shard);
-
         self.stats.insertions.fetch_add(1, Ordering::Relaxed);
         if outcome.admitted {
             self.evict_namespace_until_within_budget(&namespace, shard_idx);
@@ -803,11 +733,9 @@ impl BlobCache {
         }
         Ok(())
     }
-
     pub fn get(&self, namespace: &str, key: &str) -> Option<BlobCacheHit> {
         self.get_at(namespace, key, unix_now_ms())
     }
-
     fn get_at(&self, namespace: &str, key: &str, now_ms: u64) -> Option<BlobCacheHit> {
         let namespace_generation = self.current_generation(namespace);
         let shard_idx = self.shard_index_parts(namespace, key);
@@ -894,16 +822,13 @@ impl BlobCache {
             Lookup::Present => unreachable!("get cannot return presence-only lookup"),
         }
     }
-
     pub fn exists(&self, namespace: &str, key: &str) -> CachePresence {
         self.exists_at(namespace, key, unix_now_ms())
     }
-
     pub fn expire(&self, namespace: &str, key: &str, ttl_ms: u64) -> Result<bool, CacheError> {
         let now_ms = unix_now_ms();
         self.update_expiry(namespace, key, Some(now_ms.saturating_add(ttl_ms)), now_ms)
     }
-
     pub fn expire_at(
         &self,
         namespace: &str,
@@ -912,11 +837,9 @@ impl BlobCache {
     ) -> Result<bool, CacheError> {
         self.update_expiry(namespace, key, Some(expires_at_unix_ms), unix_now_ms())
     }
-
     pub fn persist(&self, namespace: &str, key: &str) -> Result<bool, CacheError> {
         self.update_expiry(namespace, key, None, unix_now_ms())
     }
-
     fn update_expiry(
         &self,
         namespace: &str,
@@ -947,7 +870,6 @@ impl BlobCache {
         }
         Ok(l1_live || l2_updated)
     }
-
     fn exists_at(&self, namespace: &str, key: &str, now_ms: u64) -> CachePresence {
         let namespace_generation = self.current_generation(namespace);
         let shard_idx = self.shard_index_parts(namespace, key);
@@ -1004,7 +926,6 @@ impl BlobCache {
             Lookup::Hit(_) => unreachable!("exists cannot return a hit payload"),
         }
     }
-
     pub fn invalidate_key(&self, namespace: &str, key: &str) -> usize {
         let internal_store = self.internal_store_handle();
         let _publication = internal_store
@@ -1017,7 +938,6 @@ impl BlobCache {
         let shard_idx = self.shard_index(&cache_key);
         let mut shard = self.shards[shard_idx].write();
         let removed = shard.remove(&cache_key);
-
         if let Some(entry) = removed {
             self.record_invalidated_entry(&cache_key, &entry);
             drop(shard);
@@ -1033,7 +953,6 @@ impl BlobCache {
                 .unwrap_or(0)
         }
     }
-
     pub fn invalidate_prefix(&self, namespace: &str, prefix: &str) -> usize {
         let internal_store = self.internal_store_handle();
         let _publication = internal_store
@@ -1042,7 +961,6 @@ impl BlobCache {
         if !self.namespace_exists(namespace) {
             return 0;
         }
-
         let mut count = 0usize;
         for shard in &self.shards {
             let mut shard = shard.write();
@@ -1055,7 +973,6 @@ impl BlobCache {
                 }
             }
         }
-
         let l2_count = self
             .l2_handle()
             .map_or(0, |l2| l2.delete_prefix(namespace, prefix));
@@ -1066,11 +983,9 @@ impl BlobCache {
         }
         count.max(l2_count)
     }
-
     pub fn invalidate_tags(&self, namespace: &str, tags: &[&str]) -> usize {
         self.invalidate_indexed_many(namespace, tags, IndexedKind::Tag)
     }
-
     pub fn invalidate_dependencies(&self, namespace: &str, dependencies: &[&str]) -> usize {
         self.invalidate_indexed_many(namespace, dependencies, IndexedKind::Dependency)
     }
@@ -1088,7 +1003,6 @@ impl BlobCache {
     pub fn invalidate_dependency(&self, namespace: &str, dependency: &str) -> usize {
         self.invalidate_indexed_many(namespace, &[dependency], IndexedKind::Dependency)
     }
-
     pub fn invalidate_namespace(&self, namespace: &str) -> bool {
         match self.try_invalidate_namespace(namespace) {
             Ok(flushed) => flushed,
@@ -1102,7 +1016,6 @@ impl BlobCache {
             }
         }
     }
-
     pub(crate) fn invalidate_namespace_in_memory(&self, namespace: &str) {
         if !self.namespace_exists(namespace) {
             return;
@@ -1116,7 +1029,6 @@ impl BlobCache {
             .insert(namespace.to_string());
         self.namespace_flush_epoch.fetch_add(1, Ordering::Release);
     }
-
     pub(crate) fn try_invalidate_namespace(&self, namespace: &str) -> Result<bool, CacheError> {
         if !self.namespace_exists(namespace)
             && !self.pending_namespace_fences.read().contains(namespace)
@@ -1148,7 +1060,6 @@ impl BlobCache {
         self.stats.namespace_flushes.fetch_add(1, Ordering::Relaxed);
         persisted.map(|()| true)
     }
-
     pub fn ram_bytes_in_use(&self) -> u64 {
         let l1 = self.bytes_in_use.load(Ordering::Relaxed) as u64;
         let l2 = self
@@ -1156,7 +1067,6 @@ impl BlobCache {
             .map_or(0, |l2| l2.resident_metadata_bytes());
         l1.saturating_add(l2)
     }
-
     pub fn stats(&self) -> BlobCacheStats {
         let l2 = self.l2_handle();
         BlobCacheStats {
@@ -1213,7 +1123,6 @@ impl BlobCache {
             l1_idle_evicts_total: self.stats.l1_idle_evicts.load(Ordering::Relaxed),
         }
     }
-
     pub(crate) fn sweep_expired_l1(
         &self,
         entries_limit: Option<usize>,
@@ -1234,7 +1143,6 @@ impl BlobCache {
             self.namespace_reclaimed_epoch.load(Ordering::Acquire) < flush_epoch;
         let mut outcome = BlobCacheSweepOutcome::default();
         let mut completed_all_shards = true;
-
         for offset in 0..shard_count {
             if outcome.entries_scanned >= hard_entries_limit
                 || time_limit.is_some_and(|limit| started.elapsed() >= limit)
@@ -1256,7 +1164,6 @@ impl BlobCache {
             );
             completed_all_shards &= sweep.completed_cycle;
             self.record_sweep(sweep, &mut outcome);
-
             if stale_cleanup_pending
                 && outcome.entries_scanned < hard_entries_limit
                 && time_limit.is_none_or(|limit| started.elapsed() < limit)
@@ -1274,7 +1181,6 @@ impl BlobCache {
             }
             drop(shard);
         }
-
         if stale_cleanup_pending
             && self
                 .shards
@@ -1284,7 +1190,6 @@ impl BlobCache {
             self.namespace_reclaimed_epoch
                 .fetch_max(flush_epoch, Ordering::Release);
         }
-
         if outcome.expirations > 0 {
             let expirations = u64::try_from(outcome.expirations).unwrap_or(u64::MAX);
             self.stats
@@ -1295,7 +1200,6 @@ impl BlobCache {
         outcome.elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         outcome
     }
-
     pub(crate) fn sweep_expired_l2(
         &self,
         entries_limit: usize,
@@ -1320,7 +1224,6 @@ impl BlobCache {
         }
         outcome
     }
-
     fn record_sweep(&self, sweep: ShardSweep, outcome: &mut BlobCacheSweepOutcome) {
         let l2 = self.l2_handle();
         for (key, entry, _) in &sweep.removed {
@@ -1352,7 +1255,6 @@ impl BlobCache {
             outcome.bytes_reclaimed = outcome.bytes_reclaimed.saturating_add(entry_charge_bytes);
         }
     }
-
     pub fn enable_async_promotion(self: &Arc<Self>, opts: PoolOpts) -> Arc<AsyncPromotionPool> {
         let weak: Weak<Self> = Arc::downgrade(self);
         let executor: PromotionExecutor = Arc::new(move |req| {
@@ -1374,18 +1276,15 @@ impl BlobCache {
             }
         }
     }
-
     pub fn shutdown_async_promotion(&self) {
         if let Some(pool) = self.promotion_pool.get() {
             Arc::clone(pool).shutdown();
         }
     }
-
     #[cfg(test)]
     fn promotion_pool_handle(&self) -> Option<Arc<AsyncPromotionPool>> {
         self.promotion_pool.get().cloned()
     }
-
     #[cfg(test)]
     fn enable_async_promotion_with_executor(
         self: &Arc<Self>,
@@ -1396,25 +1295,21 @@ impl BlobCache {
         let _ = self.promotion_pool.set(Arc::clone(&pool));
         pool
     }
-
     pub fn config(&self) -> &BlobCacheConfig {
         &self.config
     }
-
     #[cfg(test)]
     fn inject_l2_fault_after_blob_write_once(&self) {
         self.l2_handle()
             .expect("")
             .inject_fault_after_blob_write_once();
     }
-
     #[cfg(test)]
     fn inject_l2_synopsis_maybe_present(&self, namespace: &str, key: &str) {
         self.l2_handle()
             .expect("L2 enabled")
             .inject_synopsis_maybe_present(namespace, key);
     }
-
     #[cfg(test)]
     fn inject_l2_v1_entry(
         &self,
@@ -1426,7 +1321,6 @@ impl BlobCache {
         let cache_key = BlobCacheKey::new(namespace, key);
         l2.inject_v1_entry(&cache_key, payload)
     }
-
     fn validate_blob_size(&self, size: usize, policy: BlobCachePolicy) -> Result<(), CacheError> {
         let max = policy
             .max_blob_bytes_value()
@@ -1437,7 +1331,6 @@ impl BlobCache {
             Ok(())
         }
     }
-
     fn validate_metadata(&self, metadata: &BTreeMap<String, String>) -> Result<(), CacheError> {
         let keys = metadata.len();
         let bytes = metadata
@@ -1457,7 +1350,6 @@ impl BlobCache {
             Ok(())
         }
     }
-
     fn rehydrate_l2_entry(
         &self,
         key: &BlobCacheKey,
@@ -1474,7 +1366,6 @@ impl BlobCache {
         }
         Some(hit)
     }
-
     fn fits_l1(&self, entry: &Entry) -> bool {
         entry.l1_charge_bytes
             <= self
@@ -1482,7 +1373,6 @@ impl BlobCache {
                 .load(Ordering::Relaxed)
                 .min(self.config.namespace_bytes_max)
     }
-
     fn should_promote_l2_hit(&self, key: &BlobCacheKey, shard_idx: usize, entry: &Entry) -> bool {
         if !self.fits_l1(entry) {
             return false;
@@ -1494,7 +1384,6 @@ impl BlobCache {
                 .l2_hit_should_promote_on_second_hit(key),
         }
     }
-
     fn do_l1_promotion_sync(
         &self,
         key: &BlobCacheKey,
@@ -1547,7 +1436,6 @@ impl BlobCache {
         self.evict_namespace_until_within_budget(&key.namespace, shard_idx);
         self.evict_until_within_budget(shard_idx);
     }
-
     fn promote_from_l2(&self, req: &PromotionRequest) -> Result<(), String> {
         let l2 = self
             .l2_handle()
@@ -1565,7 +1453,6 @@ impl BlobCache {
         }
         Ok(())
     }
-
     fn ensure_namespace(&self, namespace: &str) -> Result<(), CacheError> {
         {
             let namespaces = self.namespaces.read();
@@ -1594,14 +1481,12 @@ impl BlobCache {
             .or_insert(0);
         Ok(())
     }
-
     pub(crate) fn namespace_exists(&self, namespace: &str) -> bool {
         self.namespaces.read().contains(namespace)
             || self
                 .l2_handle()
                 .is_some_and(|l2| l2.has_namespace(namespace))
     }
-
     pub(crate) fn current_generation(&self, namespace: &str) -> u64 {
         if let Some(generation) = self.namespace_generations.read().get(namespace).copied() {
             return generation;
@@ -1628,7 +1513,6 @@ impl BlobCache {
             generation
         }
     }
-
     fn index_entry(
         &self,
         key: &BlobCacheKey,
@@ -1657,12 +1541,10 @@ impl BlobCache {
             }
         }
     }
-
     fn deindex_entry(&self, key: &BlobCacheKey, entry: &Entry) {
         Self::remove_indexed_labels(&self.tag_index, key, &entry.tags);
         Self::remove_indexed_labels(&self.dependency_index, key, &entry.dependencies);
     }
-
     fn remove_indexed_labels(
         index: &RwLock<HashMap<ScopedLabel, HashSet<BlobCacheKey>>>,
         key: &BlobCacheKey,
@@ -1685,14 +1567,12 @@ impl BlobCache {
             }
         }
     }
-
     fn record_removed_entry(&self, key: &BlobCacheKey, entry: &Entry) {
         self.bytes_in_use
             .fetch_sub(entry.l1_charge_bytes, Ordering::Relaxed);
         self.adjust_namespace_bytes(&key.namespace, entry.l1_charge_bytes, 0);
         self.deindex_entry(key, entry);
     }
-
     fn record_invalidated_entry(&self, key: &BlobCacheKey, entry: &Entry) {
         self.record_removed_entry(key, entry);
         if let Some(l2) = self.l2_handle() {
@@ -1700,7 +1580,6 @@ impl BlobCache {
         }
         self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
     }
-
     fn invalidate_indexed_many(
         &self,
         namespace: &str,
@@ -1740,7 +1619,6 @@ impl BlobCache {
                 .or_default()
                 .push((key, matched_labels));
         }
-
         let mut count = 0usize;
         for (shard_idx, keys) in by_shard {
             let mut shard = self.shards[shard_idx].write();
@@ -1769,18 +1647,15 @@ impl BlobCache {
         }
         count.saturating_add(l2_count)
     }
-
     fn shard_index(&self, key: &BlobCacheKey) -> usize {
         self.shard_index_parts(&key.namespace, &key.key)
     }
-
     fn shard_index_parts(&self, namespace: &str, key: &str) -> usize {
         let mut hasher = DefaultHasher::new();
         namespace.hash(&mut hasher);
         key.hash(&mut hasher);
         (hasher.finish() as usize) % self.shards.len()
     }
-
     fn check_version(
         &self,
         shard: &Shard,
@@ -1806,17 +1681,14 @@ impl BlobCache {
             Ok(())
         }
     }
-
     pub(crate) fn retarget_l1(&self, bytes: usize) {
         let target = bytes.min(self.config.l1_bytes_max);
         self.l1_target.store(target, Ordering::Relaxed);
         self.evict_to_target(0, 256);
     }
-
     fn evict_until_within_budget(&self, preferred_start: usize) {
         self.evict_to_target(preferred_start, 2);
     }
-
     fn evict_to_target(&self, preferred_start: usize, mut remaining: usize) {
         loop {
             let used = self.bytes_in_use.load(Ordering::Relaxed);
@@ -1849,7 +1721,6 @@ impl BlobCache {
             }
         }
     }
-
     fn evict_namespace_until_within_budget(&self, namespace: &str, preferred_start: usize) {
         while self.namespace_bytes(namespace) > self.config.namespace_bytes_max {
             let mut evicted = false;
@@ -1869,7 +1740,6 @@ impl BlobCache {
             }
         }
     }
-
     fn namespace_bytes(&self, namespace: &str) -> usize {
         self.namespace_bytes_in_use
             .read()
@@ -1877,7 +1747,6 @@ impl BlobCache {
             .copied()
             .unwrap_or(0)
     }
-
     fn adjust_namespace_bytes(&self, namespace: &str, old_charge: usize, new_charge: usize) {
         let mut usage = self.namespace_bytes_in_use.write();
         let bytes = usage.entry(namespace.to_string()).or_insert(0);

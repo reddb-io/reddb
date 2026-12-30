@@ -49,7 +49,6 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
     ] {
         runtime.execute_query(statement).expect(statement);
     }
-
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -77,7 +76,6 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         }
     }
     runtime.set_auth_store(Arc::clone(&auth));
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let port = listener.local_addr().expect("").port();
     let server = RedDBGrpcServer::with_options(
@@ -92,7 +90,6 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         server.serve_on(listener).await.expect("");
     });
     let mut client = connect(port).await;
-
     let count = |table: &str| {
         runtime
             .db()

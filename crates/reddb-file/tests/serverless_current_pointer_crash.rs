@@ -14,7 +14,6 @@ fn current_pointer_publish_survives_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "current_pointer_after_tmp_write",
         "current_pointer_after_tmp_sync",
@@ -26,7 +25,6 @@ fn current_pointer_publish_survives_crash_points() {
         let first_pointer = first
             .publish_core_generation(&extent_index(1, b"first"), b"first", b"secondary")
             .expect("");
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("serverless_current_pointer_crash_child")
@@ -37,7 +35,6 @@ fn current_pointer_publish_survives_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let current = first.read_current_pointer().expect("");
         assert!(current.generation == 1 || current.generation == 2);
         if current.generation == 1 {
@@ -55,7 +52,6 @@ fn generation_pack_publish_does_not_advance_current_on_crash() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "serverless_pack_after_tmp_write",
         "serverless_pack_after_tmp_sync",
@@ -67,7 +63,6 @@ fn generation_pack_publish_does_not_advance_current_on_crash() {
         let first_pointer = first
             .publish_core_generation(&extent_index(1, b"first"), b"first", b"secondary")
             .expect("");
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("serverless_current_pointer_crash_child")
@@ -78,7 +73,6 @@ fn generation_pack_publish_does_not_advance_current_on_crash() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let current = first.read_current_pointer_verified().expect("");
         assert_eq!(current, first_pointer);
     }

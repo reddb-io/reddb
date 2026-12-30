@@ -188,7 +188,6 @@ fn read_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn prepare_payload_round_trips() {
         let bytes = encode_prepare_payload(42, "SELECT * FROM users WHERE id = ?").unwrap();
@@ -200,7 +199,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn execute_prepared_payload_round_trips_wire_values() {
         let params = vec![WireValue::I64(7), WireValue::Text("ada".to_string())];
@@ -210,7 +208,6 @@ mod tests {
             ExecutePreparedPayload { stmt_id: 9, params }
         );
     }
-
     #[test]
     fn deallocate_payload_round_trips() {
         let bytes = encode_deallocate_payload(11);
@@ -219,7 +216,6 @@ mod tests {
             DeallocatePayload { stmt_id: 11 }
         );
     }
-
     #[test]
     fn prepared_errors_preserve_legacy_messages() {
         assert_eq!(

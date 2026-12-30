@@ -55,12 +55,10 @@ mod tests {
     use crate::api::RedDBOptions;
     use crate::health::HealthReport;
     use crate::transport::{TransportListenerFailure, TransportListenerState, TransportReadiness};
-
     #[test]
     fn server_options_default_http_body_limit_is_32_mib() {
         assert_eq!(ServerOptions::default().max_body_bytes, 32 * 1024 * 1024);
     }
-
     #[test]
     fn health_json_reports_transport_listeners() {
         let runtime = RedDBRuntime::mem();
@@ -79,7 +77,6 @@ mod tests {
             }],
         };
         let server = RedDBServer::with_options(runtime, options);
-
         let payload = server.health_json_with_transport(&HealthReport::healthy());
         let JsonValue::Object(root) = payload else {
             panic!();
@@ -93,7 +90,6 @@ mod tests {
         let Some(JsonValue::Array(failed)) = listeners.get("failed") else {
             panic!();
         };
-
         assert_eq!(active.len(), 1);
         assert_eq!(failed.len(), 1);
     }
@@ -320,7 +316,6 @@ impl RedDBServer {
     pub fn new(runtime: RedDBRuntime) -> Self {
         Self::with_options(runtime, ServerOptions::default())
     }
-
     pub fn from_database_options(
         db_options: RedDBOptions,
         server_options: ServerOptions,
@@ -328,7 +323,6 @@ impl RedDBServer {
         let runtime = RedDBRuntime::with_options(db_options)?;
         Ok(Self::with_options(runtime, server_options))
     }
-
     pub fn with_options(runtime: RedDBRuntime, options: ServerOptions) -> Self {
         let http_limits = HttpLimitsResolved::from_tuning_plan(&runtime.auto_tuning_plan());
         let execution_admission = runtime.configure_execution_admission(
@@ -398,7 +392,6 @@ impl RedDBServer {
         );
         self
     }
-
     pub fn with_http_limits(mut self, limits: HttpLimitsResolved) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(limits.max_handlers);
         self.buffered_pool = Arc::default();
@@ -429,7 +422,6 @@ impl RedDBServer {
     pub fn http_limiter(&self) -> &HttpConnectionLimiter {
         &self.http_limiter
     }
-
     pub(crate) fn execution_admission(&self) -> &ExecutionAdmission {
         &self.execution_admission
     }
@@ -484,7 +476,6 @@ impl RedDBServer {
     pub fn set_test_slow_inject_ms(&self, ms: u64) {
         self.slow_inject_ms.store(ms, Ordering::Release);
     }
-
     fn apply_test_slow_inject(&self) {
         let inject_ms = self.slow_inject_ms.load(Ordering::Acquire);
         if inject_ms == 0 {
@@ -498,40 +489,32 @@ impl RedDBServer {
             thread::park_timeout(Duration::from_millis(1));
         }
     }
-
     fn test_slow_inject_is_blocking_gate(&self) -> bool {
         self.slow_inject_ms.load(Ordering::Acquire) == u64::MAX
     }
-
     pub fn with_auth(mut self, auth_store: Arc<AuthStore>) -> Self {
         self.runtime.set_auth_store(Arc::clone(&auth_store));
         self.auth_store = Some(auth_store);
         self
     }
-
     pub fn with_replication(mut self, state: Arc<ServerReplicationState>) -> Self {
         self.replication = Some(state);
         self
     }
-
     pub fn with_websocket_allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.options.websocket_allowed_origins = origins;
         self
     }
-
     pub(crate) fn websocket_allowed_origins(&self) -> &[String] {
         &self.options.websocket_allowed_origins
     }
-
     pub fn with_ui_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.options.ui_dir = Some(dir);
         self
     }
-
     pub(crate) fn ui_dir(&self) -> Option<&std::path::Path> {
         self.options.ui_dir.as_deref()
     }
-
     pub fn with_browser_token_authority(
         self,
         authority: Arc<crate::auth::browser_token::BrowserTokenAuthority>,
@@ -539,19 +522,15 @@ impl RedDBServer {
         self.runtime.set_browser_token_authority(Some(authority));
         self
     }
-
     pub fn runtime(&self) -> &RedDBRuntime {
         &self.runtime
     }
-
     pub fn options(&self) -> &ServerOptions {
         &self.options
     }
-
     pub(crate) fn auth_store(&self) -> Option<&Arc<AuthStore>> {
         self.auth_store.as_ref()
     }
-
     pub(crate) fn edge_custody_authority(
         &self,
     ) -> Result<
@@ -573,27 +552,21 @@ impl RedDBServer {
         *guard = Some(Arc::clone(&receiver));
         Ok(receiver)
     }
-
     fn admin_use_cases(&self) -> AdminUseCases<'_, RedDBRuntime> {
         AdminUseCases::new(&self.runtime)
     }
-
     fn entity_use_cases(&self) -> EntityUseCases<'_, RedDBRuntime> {
         EntityUseCases::new(&self.runtime)
     }
-
     fn graph_use_cases(&self) -> GraphUseCases<'_, RedDBRuntime> {
         GraphUseCases::new(&self.runtime)
     }
-
     fn native_use_cases(&self) -> NativeUseCases<'_, RedDBRuntime> {
         NativeUseCases::new(&self.runtime)
     }
-
     fn tree_use_cases(&self) -> TreeUseCases<'_, RedDBRuntime> {
         TreeUseCases::new(&self.runtime)
     }
-
     fn transport_readiness_json(&self) -> JsonValue {
         let active = self
             .options
@@ -622,13 +595,11 @@ impl RedDBServer {
                 })
             })
             .collect();
-
         crate::json!({
             "active": JsonValue::Array(active),
             "failed": JsonValue::Array(failed),
         })
     }
-
     fn handle_grpc_discovery(&self) -> HttpResponse {
         let methods = crate::json_map!({
             "query": "reddb.v1.RedDB/Query",
@@ -637,13 +608,11 @@ impl RedDBServer {
             "prepare": "reddb.v1.RedDB/Prepare",
             "execute_prepared": "reddb.v1.RedDB/ExecutePrepared",
         });
-
         let examples = crate::json_map!({
             "query": "grpcurl -plaintext -d '{\"query\":\"SELECT 1\"}' 127.0.0.1:5000 reddb.v1.RedDB/Query",
             "query_with_params": "grpcurl -plaintext -d '{\"query\":\"SELECT $1 AS value\",\"params\":[{\"intValue\":42}]}' 127.0.0.1:5000 reddb.v1.RedDB/Query",
             "health": "grpcurl -plaintext -d '{}' 127.0.0.1:5000 reddb.v1.RedDB/Health",
         });
-
         json_response(
             200,
             crate::json!({
@@ -658,23 +627,19 @@ impl RedDBServer {
             }),
         )
     }
-
     fn handle_query_contract(&self) -> HttpResponse {
         let examples = crate::json_map!({
             "raw_sql": "curl -sS http://127.0.0.1:5000/query -d 'SELECT 1'",
             "json_query": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT 1\"}'",
             "json_query_with_params": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT $1 AS value\",\"params\":[42]}'",
         });
-
         let request_body =
             crate::json_map!({ "query": "required string", "params": "optional array" });
-
         let response_shape = crate::json_map!({
             "columns": "projected column names",
             "records[].values": "only projected values",
             "records[].meta": "internal metadata when present",
         });
-
         json_response(
             405,
             crate::json!({
@@ -692,7 +657,6 @@ impl RedDBServer {
         )
         .with_header("Allow", http::HeaderValue::from_static("POST"))
     }
-
     fn handle_root_discovery(&self) -> HttpResponse {
         let endpoints = crate::json_map!({
             "health": "GET /health",
@@ -702,13 +666,11 @@ impl RedDBServer {
             "catalog": "GET /catalog",
             "deployment_profiles": "GET /deployment/profiles",
         });
-
         let examples = crate::json_map!({
             "http_raw_sql": "curl -sS http://127.0.0.1:5000/query -d 'SELECT 1'",
             "http_json_query": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT 1\"}'",
             "http_json_query_with_params": "curl -sS http://127.0.0.1:5000/query -H 'content-type: application/json' -d '{\"query\":\"SELECT $1 AS value\",\"params\":[42]}'",
         });
-
         json_response(
             200,
             crate::json!({
@@ -722,7 +684,6 @@ impl RedDBServer {
             }),
         )
     }
-
     fn health_json_with_transport(&self, report: &HealthReport) -> JsonValue {
         let mut value = crate::presentation::ops_json::health_json(report);
         if let JsonValue::Object(ref mut object) = value {
@@ -733,12 +694,10 @@ impl RedDBServer {
         }
         value
     }
-
     pub fn serve(&self) -> io::Result<()> {
         let listener = TcpListener::bind(&self.options.bind_addr)?;
         self.serve_on(listener)
     }
-
     pub fn serve_on(&self, listener: TcpListener) -> io::Result<()> {
         let runtime = axum_edge::build_edge_runtime()?;
         runtime.block_on(
@@ -746,7 +705,6 @@ impl RedDBServer {
                 .serve_edge_on_std(listener, HttpTransport::Http),
         )
     }
-
     pub fn serve_one_on(&self, listener: TcpListener) -> io::Result<()> {
         let runtime = axum_edge::build_background_edge_runtime()?;
         let server = self.clone();
@@ -758,12 +716,10 @@ impl RedDBServer {
             Ok(())
         })
     }
-
     pub fn serve_in_background(&self) -> thread::JoinHandle<io::Result<()>> {
         let server = self.clone();
         thread::spawn(move || server.serve())
     }
-
     pub fn serve_in_background_on(
         &self,
         listener: TcpListener,
@@ -774,12 +730,10 @@ impl RedDBServer {
             runtime.block_on(server.serve_edge_on_std(listener, HttpTransport::Http))
         })
     }
-
     pub fn serve_tls(&self, tls_config: std::sync::Arc<rustls::ServerConfig>) -> io::Result<()> {
         let listener = TcpListener::bind(&self.options.bind_addr)?;
         self.serve_tls_on(listener, tls_config)
     }
-
     pub fn serve_tls_on(
         &self,
         listener: TcpListener,
@@ -793,7 +747,6 @@ impl RedDBServer {
             HttpTransport::Https,
         ))
     }
-
     pub fn serve_tls_in_background(
         &self,
         tls_config: std::sync::Arc<rustls::ServerConfig>,
@@ -801,7 +754,6 @@ impl RedDBServer {
         let server = self.clone();
         thread::spawn(move || server.serve_tls(tls_config))
     }
-
     pub fn serve_tls_in_background_on(
         &self,
         listener: TcpListener,
@@ -814,7 +766,6 @@ impl RedDBServer {
             runtime.block_on(server.serve_edge_tls_on_std(listener, acceptor, HttpTransport::Https))
         })
     }
-
     fn handle_connection(&self, stream: TcpStream) -> io::Result<()> {
         let started = Instant::now();
         let result = self.handle_connection_inner(stream);
@@ -823,12 +774,10 @@ impl RedDBServer {
             .record_duration(HttpTransport::Http, elapsed);
         result
     }
-
     fn handle_connection_inner(&self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_millis(self.options.read_timeout_ms)))?;
         stream.set_write_timeout(Some(Duration::from_millis(self.options.write_timeout_ms)))?;
         let deadline = HandlerDeadline::arm(Arc::clone(&self.handler_clock), self.handler_timeout);
-
         let request = HttpRequest::read_from(&mut stream, self.options.max_body_bytes)?;
         if deadline.expired() {
             self.http_metrics
@@ -836,7 +785,6 @@ impl RedDBServer {
             Self::write_handler_timeout_503(&mut stream);
             return Ok(());
         }
-
         if self.try_route_streaming(&request, &mut stream)? {
             return Ok(());
         }
@@ -848,12 +796,10 @@ impl RedDBServer {
             Self::write_handler_timeout_503(&mut stream);
             return Ok(());
         }
-
         response.write_to(&mut stream)?;
         stream.flush()?;
         Ok(())
     }
-
     fn write_handler_timeout_503<S: Write>(stream: &mut S) {
         const RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
             Connection: close\r\n\
@@ -871,13 +817,11 @@ mod b84_server_tests {
     use crate::transport::execution_admission::{
         ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY, OLTP_RESERVED_SLOTS_CONFIG_KEY,
     };
-
     fn metrics_text(server: &RedDBServer) -> String {
         let resp = server.handle_metrics();
         assert_eq!(resp.status, 200);
         String::from_utf8(resp.body.to_vec()).expect("")
     }
-
     fn parse_prom_u64(metrics: &str, name: &str) -> u64 {
         metrics
             .lines()
@@ -888,7 +832,6 @@ mod b84_server_tests {
             })
             .unwrap_or_else(|| panic!("{name}"))
     }
-
     #[test]
     fn b84_server_restart_preserves_admission_reserve_and_dashboard_dedupe_in_metrics() {
         let dir = tempfile::tempdir().expect("");
@@ -899,7 +842,6 @@ mod b84_server_tests {
             let server = RedDBServer::with_options(rt, ServerOptions::default())
                 .with_http_limiter_cap(32)
                 .with_http_execution_workers(8);
-
             server.runtime.exec(&format!(
                 "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 2"
             ));
@@ -909,7 +851,6 @@ mod b84_server_tests {
             server.runtime.exec(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
             ));
-
             let body = metrics_text(&server);
             assert_eq!(
                 parse_prom_u64(&body, "reddb_execution_admission_analytics_reserve_enabled"),
@@ -930,7 +871,6 @@ mod b84_server_tests {
                 1
             );
             assert_eq!(parse_prom_u64(&body, "reddb_dashboard_dedupe_mode"), 2);
-
             server.runtime.checkpoint().expect("");
         }
         let rt = RedDBRuntime::with_options(make_opts()).expect("");
@@ -963,7 +903,6 @@ mod b84_server_tests {
             .with_http_limits(limits)
             .with_http_limiter_cap(24)
             .with_http_execution_workers(6);
-
         let body_after_builders = metrics_text(&server);
         assert_eq!(
             parse_prom_u64(
@@ -999,7 +938,6 @@ mod b84_server_tests {
         server.runtime.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
         ));
-
         let body_live = metrics_text(&server);
         assert_eq!(
             parse_prom_u64(
@@ -1017,14 +955,12 @@ mod b84_server_tests {
         );
         assert_eq!(parse_prom_u64(&body_live, "reddb_dashboard_dedupe_mode"), 1);
     }
-
     #[test]
     fn b84_server_builder_clamps_policy_on_shrink_and_preserves_dedupe() {
         let rt = RedDBRuntime::mem();
         let server = RedDBServer::with_options(rt, ServerOptions::default())
             .with_http_limiter_cap(16)
             .with_http_execution_workers(6);
-
         server.runtime.exec(&format!(
             "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 4"
         ));

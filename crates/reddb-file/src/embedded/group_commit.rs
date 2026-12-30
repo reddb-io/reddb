@@ -168,7 +168,6 @@ impl GroupCommit {
         after_enqueue();
         self.wait(&completion, write)
     }
-
     fn enqueue(
         &self,
         payloads: &[Vec<u8>],
@@ -176,7 +175,6 @@ impl GroupCommit {
     ) -> RdbFileResult<Completion> {
         self.enqueue_owned(payloads.to_vec(), options)
     }
-
     fn enqueue_owned(
         &self,
         payloads: Vec<Vec<u8>>,
@@ -223,7 +221,6 @@ impl GroupCommit {
         self.changed.notify_all();
         Ok(completion)
     }
-
     fn wait(
         &self,
         completion: &Completion,
@@ -377,7 +374,6 @@ impl EmbeddedGroupCommitSession {
         }
         Ok(())
     }
-
     pub fn enqueue(
         &self,
         payloads: &[Vec<u8>],
@@ -391,7 +387,6 @@ impl EmbeddedGroupCommitSession {
             path: self.path.clone(),
         })
     }
-
     pub fn enqueue_owned(
         &self,
         payloads: Vec<Vec<u8>>,
@@ -404,7 +399,6 @@ impl EmbeddedGroupCommitSession {
             path: self.path.clone(),
         })
     }
-
     pub fn append(
         &self,
         payloads: &[Vec<u8>],
@@ -499,7 +493,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
-
     fn options() -> EmbeddedGroupCommitOptions {
         EmbeddedGroupCommitOptions {
             window: Duration::ZERO,
@@ -507,7 +500,6 @@ mod tests {
             max_wal_bytes: 1024 * 1024,
         }
     }
-
     #[test]
     fn grouped_crash_recovers_whole_publications() {
         const CHILD: &str = "REDDB_GROUP_CRASH_PATH";
@@ -549,11 +541,9 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn solitary_writer_enters_publication_before_its_coalescing_deadline() {
         use std::sync::mpsc;
-
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("solo.rdb");
         EmbeddedRdbArtifact::create(&path).expect("");
@@ -568,7 +558,6 @@ mod tests {
         };
         let first = group.enqueue(&[vec![1]], limits).expect("");
         let (started, observed) = mpsc::channel();
-
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 group
@@ -590,7 +579,6 @@ mod tests {
             [vec![1]]
         );
     }
-
     #[test]
     fn queued_writer_can_gather_previous_publisher_after_its_original_deadline() {
         let directory = tempfile::tempdir().expect("");
@@ -657,7 +645,6 @@ mod tests {
             [vec![1], vec![2], vec![3]]
         );
     }
-
     #[test]
     fn concurrent_group_members_wait_for_one_durable_publication() {
         let directory = tempfile::tempdir().expect("");
@@ -713,7 +700,6 @@ mod tests {
             (0_u8..8).map(|value| vec![value]).collect::<Vec<_>>()
         );
     }
-
     #[test]
     fn failed_publication_rejects_every_group_member_and_poisoned_retries() {
         let group = GroupCommit::default();
@@ -764,7 +750,6 @@ mod tests {
             )
             .expect("");
     }
-
     #[test]
     fn checkpoint_drains_queued_publications_before_replacing_wal() {
         let directory = tempfile::tempdir().expect("");
@@ -791,7 +776,6 @@ mod tests {
             .expect("")
             .is_empty());
     }
-
     #[test]
     fn checkpoint_fence_drains_retryable_full_requests_without_inheriting_their_error() {
         let directory = tempfile::tempdir().expect("");
@@ -821,7 +805,6 @@ mod tests {
             .is_empty());
         session.append(&[vec![3]], options()).expect("");
     }
-
     #[test]
     fn writer_panic_wakes_waiters_and_rejects_pending_work() {
         let group = GroupCommit::default();
@@ -834,7 +817,6 @@ mod tests {
         assert!(group.wait(&second, |_| panic!()).is_err());
         assert!(!lock(&group.state).flushing);
     }
-
     #[test]
     fn batch_limits_preserve_indivisible_operations() {
         let directory = tempfile::tempdir().expect("");
@@ -860,7 +842,6 @@ mod tests {
             })
             .expect("");
     }
-
     #[test]
     fn byte_limit_allows_one_oversized_operation_without_splitting_it() {
         let directory = tempfile::tempdir().expect("");
@@ -886,7 +867,6 @@ mod tests {
             })
             .expect("");
     }
-
     #[test]
     fn uncertain_publication_fences_later_writes_and_checkpoints_until_session_closes() {
         let directory = tempfile::tempdir().expect("");
@@ -928,7 +908,6 @@ mod tests {
         )
         .expect("");
     }
-
     #[test]
     fn a_fenced_session_cannot_ack_a_concurrent_publication() {
         let directory = tempfile::tempdir().expect("");
@@ -947,17 +926,14 @@ mod tests {
         assert!(result.is_err());
         assert!(session.check().is_err());
     }
-
     #[test]
     fn xlog_flush_pipelined_32_writers_preserves_every_payload_strict_acid() {
         use std::sync::Barrier;
-
         assert!(std::mem::align_of::<GroupCommit>() >= 128);
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("pipelined_32t.rdb");
         EmbeddedRdbArtifact::create(&path).expect("");
         let _session = EmbeddedRdbArtifact::group_commit_session(&path);
-
         const WRITERS: usize = 32;
         const ROUNDS: usize = 8;
         let barrier = Arc::new(Barrier::new(WRITERS));
@@ -977,7 +953,6 @@ mod tests {
         for handle in handles {
             handle.join().expect("");
         }
-
         let reopened = EmbeddedRdbArtifact::open(&path).expect("");
         let recovered = EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("");
         assert_eq!(recovered.len(), WRITERS * ROUNDS);

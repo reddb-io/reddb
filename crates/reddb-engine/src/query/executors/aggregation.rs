@@ -5,13 +5,9 @@ use super::value_compare::total_compare_values;
 
 pub trait Aggregator: Send + Sync {
     fn accumulate(&mut self, value: Option<&Value>);
-
     fn finalize(&self) -> Value;
-
     fn reset(&mut self);
-
     fn new_instance(&self) -> Box<dyn Aggregator>;
-
     fn name(&self) -> &'static str;
 }
 
@@ -28,7 +24,6 @@ impl CountAggregator {
             count_all: true,
         }
     }
-
     pub fn count_column() -> Self {
         Self {
             count: 0,
@@ -43,22 +38,18 @@ impl Aggregator for CountAggregator {
             self.count += 1;
         }
     }
-
     fn finalize(&self) -> Value {
         Value::Integer(self.count)
     }
-
     fn reset(&mut self) {
         self.count = 0;
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self {
             count: 0,
             count_all: self.count_all,
         })
     }
-
     fn name(&self) -> &'static str {
         "COUNT"
     }
@@ -85,19 +76,15 @@ impl Aggregator for CountDistinctAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         Value::Integer(self.seen.len() as i64)
     }
-
     fn reset(&mut self) {
         self.seen.clear();
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "COUNT_DISTINCT"
     }
@@ -138,7 +125,6 @@ impl Aggregator for SumAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         if self.has_value {
             match reddb_types::types::f64_to_i64(self.sum) {
@@ -151,17 +137,14 @@ impl Aggregator for SumAggregator {
             Value::Null
         }
     }
-
     fn reset(&mut self) {
         self.sum = 0.0;
         self.has_value = false;
         self.all_integers = true;
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "SUM"
     }
@@ -188,7 +171,6 @@ impl Aggregator for AvgAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         if self.count > 0 {
             Value::Float(self.sum / self.count as f64)
@@ -196,16 +178,13 @@ impl Aggregator for AvgAggregator {
             Value::Null
         }
     }
-
     fn reset(&mut self) {
         self.sum = 0.0;
         self.count = 0;
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "AVG"
     }
@@ -238,19 +217,15 @@ impl Aggregator for MinAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         self.min.clone().unwrap_or(Value::Null)
     }
-
     fn reset(&mut self) {
         self.min = None;
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "MIN"
     }
@@ -283,19 +258,15 @@ impl Aggregator for MaxAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         self.max.clone().unwrap_or(Value::Null)
     }
-
     fn reset(&mut self) {
         self.max = None;
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "MAX"
     }
@@ -323,19 +294,15 @@ impl Aggregator for SampleAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         self.value.clone().unwrap_or(Value::Null)
     }
-
     fn reset(&mut self) {
         self.value = None;
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "SAMPLE"
     }
@@ -364,7 +331,6 @@ impl Aggregator for GroupConcatAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         if self.values.is_empty() {
             Value::Null
@@ -372,15 +338,12 @@ impl Aggregator for GroupConcatAggregator {
             Value::String(self.values.join(&self.separator))
         }
     }
-
     fn reset(&mut self) {
         self.values.clear();
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new(Some(self.separator.clone())))
     }
-
     fn name(&self) -> &'static str {
         "GROUP_CONCAT"
     }
@@ -405,27 +368,21 @@ impl Aggregator for StdDevAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         if self.values.is_empty() {
             return Value::Null;
         }
-
         let n = self.values.len() as f64;
         let mean = self.values.iter().sum::<f64>() / n;
         let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-
         Value::Float(variance.sqrt())
     }
-
     fn reset(&mut self) {
         self.values.clear();
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "STDDEV"
     }
@@ -450,27 +407,21 @@ impl Aggregator for VarianceAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         if self.values.is_empty() {
             return Value::Null;
         }
-
         let n = self.values.len() as f64;
         let mean = self.values.iter().sum::<f64>() / n;
         let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-
         Value::Float(variance)
     }
-
     fn reset(&mut self) {
         self.values.clear();
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new())
     }
-
     fn name(&self) -> &'static str {
         "VARIANCE"
     }
@@ -489,7 +440,6 @@ impl PercentileAggregator {
             percentile: percentile.clamp(0.0, 1.0),
         }
     }
-
     pub fn median() -> Self {
         Self::new(0.5)
     }
@@ -503,27 +453,21 @@ impl Aggregator for PercentileAggregator {
             }
         }
     }
-
     fn finalize(&self) -> Value {
         if self.values.is_empty() {
             return Value::Null;
         }
-
         let mut sorted = self.values.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
         let index = (self.percentile * (sorted.len() - 1) as f64).round() as usize;
         Value::Float(sorted[index])
     }
-
     fn reset(&mut self) {
         self.values.clear();
     }
-
     fn new_instance(&self) -> Box<dyn Aggregator> {
         Box::new(Self::new(self.percentile))
     }
-
     fn name(&self) -> &'static str {
         "PERCENTILE"
     }
@@ -558,7 +502,6 @@ pub fn execute_group_by(
 ) -> Vec<Binding> {
     let mut groups: HashMap<String, (Binding, Vec<Box<dyn Aggregator>>)> = HashMap::new();
     let mut scratch = String::with_capacity(64);
-
     for binding in &bindings {
         scratch.clear();
         write_group_key(binding, group_vars, &mut scratch);
@@ -582,7 +525,6 @@ pub fn execute_group_by(
         for (i, agg_def) in aggregations.iter().enumerate() {
             entry.1[i].accumulate(binding.get(&agg_def.source_var));
         }
-
         #[cfg(debug_assertions)]
         if groups.len() * AVG_GROUP_ENTRY_BYTES > WORK_MEM_BYTES {
             static WARNED: std::sync::atomic::AtomicBool =
@@ -697,22 +639,17 @@ pub fn create_aggregator(name: &str) -> Option<Box<dyn Aggregator>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_binding(pairs: &[(&str, Value)]) -> Binding {
         if pairs.is_empty() {
             return Binding::empty();
         }
-
         let mut result = Binding::one(Var::new(pairs[0].0), pairs[0].1.clone());
-
         for (k, v) in pairs.iter().skip(1) {
             let next = Binding::one(Var::new(k), v.clone());
             result = result.merge(&next).unwrap_or(result);
         }
-
         result
     }
-
     #[test]
     fn test_count() {
         let mut counter = CountAggregator::count_all();
@@ -720,10 +657,8 @@ mod tests {
         counter.accumulate(Some(&Value::Integer(2)));
         counter.accumulate(None);
         counter.accumulate(Some(&Value::Null));
-
         assert_eq!(counter.finalize(), Value::Integer(4));
     }
-
     #[test]
     fn test_count_column() {
         let mut counter = CountAggregator::count_column();
@@ -731,48 +666,39 @@ mod tests {
         counter.accumulate(None);
         counter.accumulate(Some(&Value::Null));
         counter.accumulate(Some(&Value::Integer(2)));
-
         assert_eq!(counter.finalize(), Value::Integer(2));
     }
-
     #[test]
     fn test_sum() {
         let mut sum = SumAggregator::new();
         sum.accumulate(Some(&Value::Integer(10)));
         sum.accumulate(Some(&Value::Float(5.5)));
         sum.accumulate(Some(&Value::Integer(4)));
-
         assert_eq!(sum.finalize(), Value::Float(19.5));
         let mut sum = SumAggregator::new();
         sum.accumulate(Some(&Value::Integer(i64::MAX)));
         sum.accumulate(Some(&Value::Integer(i64::MAX)));
         assert_eq!(sum.finalize(), Value::Float(18_446_744_073_709_551_616.0));
     }
-
     #[test]
     fn test_avg() {
         let mut avg = AvgAggregator::new();
         avg.accumulate(Some(&Value::Integer(10)));
         avg.accumulate(Some(&Value::Integer(20)));
         avg.accumulate(Some(&Value::Integer(30)));
-
         assert_eq!(avg.finalize(), Value::Float(20.0));
     }
-
     #[test]
     fn test_min_max() {
         let mut min = MinAggregator::new();
         let mut max = MaxAggregator::new();
-
         for val in [5, 2, 8, 1, 9] {
             min.accumulate(Some(&Value::Integer(val)));
             max.accumulate(Some(&Value::Integer(val)));
         }
-
         assert_eq!(min.finalize(), Value::Integer(1));
         assert_eq!(max.finalize(), Value::Integer(9));
     }
-
     #[test]
     fn test_count_distinct() {
         let mut distinct = CountDistinctAggregator::new();
@@ -780,10 +706,8 @@ mod tests {
         distinct.accumulate(Some(&Value::String("b".into())));
         distinct.accumulate(Some(&Value::String("a".into())));
         distinct.accumulate(Some(&Value::String("c".into())));
-
         assert_eq!(distinct.finalize(), Value::Integer(3));
     }
-
     #[test]
     fn test_group_by() {
         let bindings = vec![
@@ -804,7 +728,6 @@ mod tests {
                 ("salary", Value::Integer(90000)),
             ]),
         ];
-
         let aggs = vec![
             AggregationDef {
                 source_var: Var::new("salary"),
@@ -817,19 +740,15 @@ mod tests {
                 aggregator: Box::new(CountAggregator::count_all()),
             },
         ];
-
         let results = execute_group_by(bindings, &[Var::new("dept")], &aggs);
-
         assert_eq!(results.len(), 2);
         let sales = results
             .iter()
             .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".into())))
             .expect("");
-
         assert_eq!(sales.get(&Var::new("total")), Some(&Value::Integer(110000)));
         assert_eq!(sales.get(&Var::new("count")), Some(&Value::Integer(2)));
     }
-
     #[test]
     fn test_percentile() {
         let mut p50 = PercentileAggregator::median();

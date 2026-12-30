@@ -80,11 +80,9 @@ impl Checkpointer {
     pub fn new(mode: CheckpointMode) -> Self {
         Self { mode }
     }
-
     pub fn default_mode() -> Self {
         Self::new(CheckpointMode::Full)
     }
-
     pub fn checkpoint(
         &self,
         pager: &Pager,
@@ -102,12 +100,10 @@ impl Checkpointer {
         let mut records_processed: u64 = 0;
         let mut last_lsn: u64 = 0;
         let mut max_transaction_id: u64 = 0;
-
         for record_result in wal_reader.iter() {
             let (lsn, record) = record_result.map_err(CheckpointError::Io)?;
             records_processed += 1;
             last_lsn = lsn;
-
             match record {
                 WalRecord::PageOwnership { .. } => {
                     return Err(CheckpointError::Io(io::Error::other(
@@ -160,7 +156,6 @@ impl Checkpointer {
             .map(|(tx_id, _)| *tx_id)
             .collect();
         let mut latest_writes: HashMap<u32, Vec<u8>> = HashMap::new();
-
         for write in pending_writes {
             if committed_txs.contains(&write.tx_id) {
                 latest_writes.insert(write.page_id, write.data);
@@ -172,7 +167,6 @@ impl Checkpointer {
                 .map_err(|e| CheckpointError::Pager(e.to_string()))?;
         }
         let mut pages_checkpointed: u64 = 0;
-
         for (page_id, data) in &latest_writes {
             if data.len() != PAGE_SIZE {
                 return Err(CheckpointError::CorruptedWal(format!(
@@ -182,14 +176,12 @@ impl Checkpointer {
                     PAGE_SIZE
                 )));
             }
-
             let mut page_data = [0u8; PAGE_SIZE];
             page_data.copy_from_slice(data);
             let page = Page::from_bytes(page_data);
             pager
                 .write_page(*page_id, page)
                 .map_err(|e| CheckpointError::Pager(e.to_string()))?;
-
             pages_checkpointed += 1;
         }
         pager
@@ -204,7 +196,6 @@ impl Checkpointer {
             self.mode,
             CheckpointMode::Restart | CheckpointMode::Truncate
         );
-
         if wal_truncated {
             let mut wal_writer = WalWriter::open(wal_path)?;
             wal_writer.truncate()?;
@@ -212,7 +203,6 @@ impl Checkpointer {
             wal_writer.append(&checkpoint_record)?;
             wal_writer.sync()?;
         }
-
         Ok(CheckpointResult {
             transactions_processed: committed_txs.len() as u64,
             max_transaction_id,
@@ -222,7 +212,6 @@ impl Checkpointer {
             wal_truncated,
         })
     }
-
     pub fn recover(pager: &Pager, wal_path: &Path) -> Result<CheckpointResult, CheckpointError> {
         if let Ok(header) = pager.header() {
             if header.checkpoint_in_progress {
@@ -240,7 +229,6 @@ mod tests {
     use crate::storage::engine::{PageType, HEADER_SIZE};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
-
     fn temp_dir() -> std::path::PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -248,21 +236,17 @@ mod tests {
             .as_nanos();
         std::env::temp_dir().join(format!("reddb_checkpoint_test_{}", timestamp))
     }
-
     fn cleanup(dir: &Path) {
         let _ = fs::remove_dir_all(dir);
     }
-
     fn temp_wal_path(dir: &Path, name: &str) -> std::path::PathBuf {
         reddb_file::layout::wal_component_temp_path(dir, "checkpoint", name, std::process::id())
     }
-
     fn page_image(page_id: u32, marker: u8) -> Vec<u8> {
         let mut page = Page::new(PageType::BTreeLeaf, page_id);
         page.as_bytes_mut()[HEADER_SIZE] = marker;
         page.as_bytes().to_vec()
     }
-
     #[test]
     fn test_checkpoint_empty_wal() {
         let dir = temp_dir();
@@ -274,10 +258,8 @@ mod tests {
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
         assert_eq!(result.transactions_processed, 0);
         assert_eq!(result.pages_checkpointed, 0);
-
         cleanup(&dir);
     }
-
     #[test]
     fn test_checkpoint_committed_transaction() {
         let dir = temp_dir();
@@ -298,21 +280,17 @@ mod tests {
                 })
                 .unwrap();
             wal_writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
-
             wal_writer.sync().unwrap();
         }
         let checkpointer = Checkpointer::new(CheckpointMode::Full);
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
-
         assert_eq!(result.transactions_processed, 1);
         assert_eq!(result.pages_checkpointed, 1);
         assert_eq!(result.records_processed, 3);
         let read_page = pager.read_page(page_id).unwrap();
         assert_eq!(read_page.as_bytes()[HEADER_SIZE], 0x42);
-
         cleanup(&dir);
     }
-
     #[test]
     fn test_checkpoint_aborted_transaction() {
         let dir = temp_dir();
@@ -335,7 +313,6 @@ mod tests {
             wal_writer
                 .append(&WalRecord::Rollback { tx_id: 1 })
                 .unwrap();
-
             wal_writer.sync().unwrap();
         }
         let checkpointer = Checkpointer::new(CheckpointMode::Full);
@@ -344,10 +321,8 @@ mod tests {
         assert_eq!(result.pages_checkpointed, 0);
         let read_page = pager.read_page(page_id).unwrap();
         assert_ne!(read_page.as_bytes()[HEADER_SIZE], 0x42);
-
         cleanup(&dir);
     }
-
     #[test]
     fn test_checkpoint_mixed_transactions() {
         let dir = temp_dir();
@@ -390,7 +365,6 @@ mod tests {
                 })
                 .unwrap();
             wal_writer.append(&WalRecord::Commit { tx_id: 3 }).unwrap();
-
             wal_writer.sync().unwrap();
         }
         let checkpointer = Checkpointer::new(CheckpointMode::Full);
@@ -400,13 +374,10 @@ mod tests {
         assert_eq!(result.pages_checkpointed, 2);
         let read_page1 = pager.read_page(page1_id).unwrap();
         assert_eq!(read_page1.as_bytes()[HEADER_SIZE], 0x11);
-
         let read_page2 = pager.read_page(page2_id).unwrap();
         assert_eq!(read_page2.as_bytes()[HEADER_SIZE], 0x33);
-
         cleanup(&dir);
     }
-
     #[test]
     fn test_checkpoint_truncate() {
         let dir = temp_dir();
@@ -422,9 +393,7 @@ mod tests {
         }
         let checkpointer = Checkpointer::new(CheckpointMode::Truncate);
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
-
         assert!(result.wal_truncated);
-
         let records: Vec<_> = WalReader::open(&wal_path)
             .unwrap()
             .iter()
@@ -437,7 +406,6 @@ mod tests {
                 lsn: result.checkpoint_lsn
             }
         );
-
         cleanup(&dir);
     }
 }

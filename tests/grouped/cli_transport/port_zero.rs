@@ -42,7 +42,6 @@ fn the_log_names_the_port_that_each_listener_got() {
             .spawn()
             .expect(""),
     );
-
     let deadline = Instant::now() + Duration::from_secs(60);
     let found = loop {
         let text = std::fs::read_to_string(&log).expect("");

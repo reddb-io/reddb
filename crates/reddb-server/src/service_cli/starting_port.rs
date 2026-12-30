@@ -37,11 +37,9 @@ impl StartingPort {
             thread: Some(thread),
         })
     }
-
     pub(super) fn finish(mut self) -> Vec<TcpStream> {
         self.stop()
     }
-
     fn stop(&mut self) -> Vec<TcpStream> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
@@ -113,14 +111,12 @@ fn answer(mut stream: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn the_answer_has_the_length_it_says() {
         let text = std::str::from_utf8(ANSWER).expect("");
         let (head, body) = text.split_once("\r\n\r\n").expect("");
         assert!(head.contains(&format!("content-length: {}\r\n", body.len())));
     }
-
     #[test]
     fn it_answers_the_check_after_more_connections_than_it_keeps() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -142,7 +138,6 @@ mod tests {
         assert_eq!(&start, b"HTTP/1.1 200");
         assert!(port.finish().len() <= MOST_CONNECTIONS);
     }
-
     #[test]
     fn questions_whether_it_is_ready_get_no_answer_yet() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -165,13 +160,11 @@ mod tests {
         }
         assert_eq!(port.finish().len(), 4);
     }
-
     #[test]
     fn it_answers_the_check_and_keeps_every_other_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().expect("");
         let port = StartingPort::answer(&listener).expect("");
-
         let mut silent = TcpStream::connect(address).expect("");
         let mut query = TcpStream::connect(address).expect("");
         query.write_all(b"POST /query HTTP/1.1\r\n").expect("");
@@ -187,7 +180,6 @@ mod tests {
         check.read_to_string(&mut answer).expect("");
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(answer.ends_with(r#""phase":"starting"}"#));
-
         let mut kept = port.finish();
         assert_eq!(kept.len(), 2);
         silent.write_all(b"later").expect("");
@@ -206,7 +198,6 @@ mod tests {
         let _late = TcpStream::connect(address).expect("");
         listener.accept().expect("");
     }
-
     #[test]
     fn a_failed_start_gives_the_port_back() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");

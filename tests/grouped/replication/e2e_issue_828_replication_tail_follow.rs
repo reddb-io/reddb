@@ -196,7 +196,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
     )
     .expect("");
     primary.exec("CREATE TABLE issue_828_tail (id INTEGER, name TEXT)");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -207,7 +206,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         .create_api_key("replica_a", "replication-a", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_a");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -221,7 +219,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let registered = client
         .pull_wal_records(pull_request("replica_a", &replica_key.key, 0, false))
@@ -230,7 +227,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         .into_inner();
     let registered_body: serde_json::Value = serde_json::from_str(&registered.payload).expect("");
     let slot_lsn = registered_body["current_lsn"].as_u64().expect("");
-
     let token = replica_key.key.clone();
     let mut tail_client = connect_client(port).await;
     let pending = tokio::spawn(async move {
@@ -242,7 +238,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!pending.is_finished());
-
     primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
@@ -252,13 +247,11 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
     let records = parse_records(&pushed_body);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn, slot_lsn + 1);
-
     let replica = RedDB::new();
     let applier = LogicalChangeApplier::new(slot_lsn);
     applier
         .apply(&replica, &records[0], ApplyMode::Replica)
         .expect("");
-
     client
         .ack_replica_lsn(ack_request("replica_a", &replica_key.key, records[0].lsn))
         .await
@@ -272,7 +265,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         ),
         0
     );
-
     primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (2, 'two')");
     let resumed = client
         .pull_wal_records(pull_request("replica_a", &replica_key.key, 0, false))
@@ -286,7 +278,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
     applier
         .apply(&replica, &resumed_records[0], ApplyMode::Replica)
         .expect("");
-
     handle.abort();
 }
 
@@ -297,7 +288,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     )
     .expect("");
     primary.exec("CREATE TABLE issue_828_binary_tail (id INTEGER, name TEXT)");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -310,7 +300,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         .create_api_key("replica_binary", "replication-binary", Role::Read)
         .expect("");
     install_replication_policy(&store, "replica_binary");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -324,7 +313,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let registered = first_binary_chunk(
         &mut client,
@@ -332,7 +320,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     )
     .await;
     let slot_lsn = registered.current_lsn;
-
     let token = replica_key.key.clone();
     let mut tail_client = connect_client(port).await;
     let pending = tokio::spawn(async move {
@@ -344,7 +331,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!pending.is_finished());
-
     primary.exec("INSERT INTO issue_828_binary_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
@@ -353,7 +339,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     let records = decode_binary_records(&pushed);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn, slot_lsn + 1);
-
     let replica = RedDB::new();
     let applier = LogicalChangeApplier::new(slot_lsn);
     assert_eq!(
@@ -376,7 +361,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
             .expect(""),
         ApplyOutcome::Idempotent
     );
-
     client
         .ack_replica_lsn(ack_request(
             "replica_binary",
@@ -394,6 +378,5 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         ),
         0
     );
-
     handle.abort();
 }

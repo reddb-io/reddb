@@ -107,14 +107,12 @@ impl RowReservationState {
             })
             && !(locking_read && self.has_locked(owner, row))
     }
-
     fn has_locked(&self, owner: Owner, row: &(Arc<str>, EntityId)) -> bool {
         self.owners.get(row).is_some_and(|held| {
             held.iter()
                 .any(|(other, locked)| *locked && owner.same_transaction(*other))
         })
     }
-
     fn locked_rows(&self, owner: Owner, rows: &StatementRows<'_>) -> Vec<(Arc<str>, EntityId)> {
         let in_tables = self
             .owners
@@ -127,7 +125,6 @@ impl RowReservationState {
             .cloned()
             .collect()
     }
-
     fn table_is_locked(&self, owner: Owner, table: &str) -> bool {
         self.locking_read_count > 0
             && self.owners.iter().any(|((name, _), held)| {
@@ -137,7 +134,6 @@ impl RowReservationState {
                         .any(|(other, locked)| *locked && !owner.same_transaction(*other))
             })
     }
-
     fn reserve(&mut self, owner: Owner, row: &(Arc<str>, EntityId), locking_read: bool) {
         let held = self.owners.entry(row.clone()).or_default();
         if !held.contains(&(owner, locking_read)) {
@@ -164,7 +160,6 @@ impl Owner {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self::Statement(NEXT.fetch_add(1, Ordering::Relaxed))
     }
-
     fn same_transaction(self, other: Self) -> bool {
         matches!(
             (self, other),
@@ -245,7 +240,6 @@ impl RowReservations {
         self.changed.wait_until(state, deadline);
         true
     }
-
     pub(super) fn release(&self, conn: u64, since: u64) {
         let mut state = self.state.lock();
         let mut released = false;
@@ -280,7 +274,6 @@ impl RedDBRuntime {
             |(owner, _)| matches!(owner, Owner::Transaction { connection, .. } if *connection == conn),
         )
     }
-
     fn row_owner(&self) -> Owner {
         match self.current_xid().map(OpenXid::for_bookkeeping) {
             Some(xid) => Owner::Transaction {
@@ -290,7 +283,6 @@ impl RedDBRuntime {
             None => Owner::statement(),
         }
     }
-
     pub(super) fn again_after_locked_rows<T>(
         &self,
         query: &str,
@@ -331,7 +323,6 @@ impl RedDBRuntime {
             drop(held.replace(rows));
         }
     }
-
     fn wait_for_rows(
         &self,
         wanted: &[WantedRows],
@@ -404,7 +395,6 @@ impl RedDBRuntime {
         drop(state);
         Ok(rows)
     }
-
     pub(super) fn reserve_table_bulk_write(&self, table: &str) -> RedDBResult<StatementRows<'_>> {
         debug_assert!(self.current_xid().is_none());
         let owner = Owner::statement();
@@ -433,7 +423,6 @@ impl RedDBRuntime {
             transient_tables: vec![table],
         })
     }
-
     pub(crate) fn reserve_row(
         &self,
         collection: &str,
@@ -441,7 +430,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<StatementRows<'_>> {
         self.reserve_table_rows(collection, vec![id], false, false)
     }
-
     pub(crate) fn hold_row<'a>(
         &self,
         collection: &str,
@@ -451,7 +439,6 @@ impl RedDBRuntime {
         let locks = super::delete_publication::lock_delete_rows(self, collection, &[id])?;
         Ok(HeldRow { locks, reservation })
     }
-
     pub(super) fn reserve_table_rows(
         &self,
         table: &str,
@@ -516,7 +503,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<super::RuntimeQueryResult> {
         use reddb_rql::ast::{Expr, FieldRef, Projection, QueryExpr, SelectItem, TableSource};
         use reddb_types::Value;
-
         self.check_transaction_write()?;
         let unsupported =
             || RedDBError::query("FOR UPDATE requires SELECT * on one declared table");
@@ -612,7 +598,6 @@ impl RedDBRuntime {
             after != ids,
             RedDBError::query("concurrent row change during locking lookup")
         );
-
         let columns: Vec<_> = match expr {
             QueryExpr::Join(_) => result
                 .result
@@ -650,7 +635,6 @@ fn joined_lock_target<'a>(
     name: &str,
 ) -> RedDBResult<&'a reddb_rql::ast::TableQuery> {
     use reddb_rql::ast::{JoinType, QueryExpr, TableSource};
-
     let mut inputs = vec![(expr, false)];
     let mut table = None;
     while let Some((input, nullable)) = inputs.pop() {

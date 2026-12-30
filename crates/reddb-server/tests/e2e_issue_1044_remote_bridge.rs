@@ -40,7 +40,6 @@ async fn spawn_remote_tls() -> (SocketAddr, Vec<u8>) {
         cert_path,
         key_path,
     };
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
     let addr = listener.local_addr().expect("");
     let rt = remote_runtime();
@@ -59,7 +58,6 @@ async fn assert_query_round_trip(ws: &mut WsStream, buf: &mut Vec<u8>) {
     .await;
     let created = next_frame(ws, buf).await;
     assert_eq!(created.kind, MessageKind::Result);
-
     send_frame(
         ws,
         &build_query_frame(11, "INSERT INTO widgets (id, name) VALUES (1, 'alpha')").expect(""),
@@ -69,7 +67,6 @@ async fn assert_query_round_trip(ws: &mut WsStream, buf: &mut Vec<u8>) {
     assert_eq!(inserted.kind, MessageKind::Result);
     let insert_body = String::from_utf8_lossy(&inserted.payload);
     assert!(insert_body.contains("\"affected\":1"));
-
     send_frame(
         ws,
         &build_query_frame(12, "SELECT id, name FROM widgets WHERE id = 1").expect(""),
@@ -82,7 +79,6 @@ async fn assert_query_round_trip(ws: &mut WsStream, buf: &mut Vec<u8>) {
 #[tokio::test]
 async fn bridge_runs_query_over_remote_tcp() {
     let remote = spawn_remote_tcp().await;
-
     let bridge = spawn_ui_bridge_remote(
         RemoteRedwireTarget {
             host: remote.ip().to_string(),
@@ -95,14 +91,11 @@ async fn bridge_runs_query_over_remote_tcp() {
     .expect("");
     let ws_url = bridge.ws_url();
     assert!(ws_url.starts_with(&format!("ws://127.0.0.1:{}", bridge.local_addr().port())));
-
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let (mut ws, _resp) = connect_async(ws_request(&ws_url, &origin)).await.expect("");
     let mut buf = Vec::new();
-
     anonymous_handshake(&mut ws, &mut buf).await;
     assert_query_round_trip(&mut ws, &mut buf).await;
-
     let _ = ws.close(None).await;
     bridge.shutdown().await;
 }
@@ -110,7 +103,6 @@ async fn bridge_runs_query_over_remote_tcp() {
 #[tokio::test]
 async fn bridge_runs_query_over_remote_tls() {
     let (remote, ca_pem) = spawn_remote_tls().await;
-
     let bridge = spawn_ui_bridge_remote(
         RemoteRedwireTarget {
             host: remote.ip().to_string(),
@@ -122,16 +114,13 @@ async fn bridge_runs_query_over_remote_tls() {
     )
     .await
     .expect("");
-
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let (mut ws, _resp) = connect_async(ws_request(&bridge.ws_url(), &origin))
         .await
         .expect("");
     let mut buf = Vec::new();
-
     anonymous_handshake(&mut ws, &mut buf).await;
     assert_query_round_trip(&mut ws, &mut buf).await;
-
     let _ = ws.close(None).await;
     bridge.shutdown().await;
 }

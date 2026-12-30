@@ -31,31 +31,25 @@ impl KvQueryBuilder {
             filters: Vec::new(),
         }
     }
-
     pub fn get(mut self, key: impl Into<String>) -> Self {
         self.operation = KvOperation::Get(key.into());
         self
     }
-
     pub fn set(mut self, key: impl Into<String>, value: Value) -> Self {
         self.operation = KvOperation::Set(key.into(), value);
         self
     }
-
     pub fn delete(mut self, key: impl Into<String>) -> Self {
         self.operation = KvOperation::Delete(key.into());
         self
     }
-
     pub fn list(mut self) -> Self {
         self.operation = KvOperation::List;
         self
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_kv_query(self, store)
     }
@@ -72,7 +66,6 @@ fn execute_kv_query(
     store: &Arc<UnifiedStore>,
 ) -> Result<QueryResult, ExecutionError> {
     let start = std::time::Instant::now();
-
     match query.operation {
         KvOperation::Get(key) => {
             let mut matches = Vec::new();
@@ -128,7 +121,6 @@ fn execute_kv_query(
             }
             use crate::storage::unified::entity::{EntityKind, RowData, UnifiedEntity};
             use std::collections::HashMap;
-
             let id = store.next_entity_id();
             let kind = EntityKind::TableRow {
                 table: Arc::from(query.collection.as_str()),
@@ -141,12 +133,10 @@ fn execute_kv_query(
             named.insert("value".to_string(), value);
             let mut row_data = RowData::new(columns);
             row_data.named = Some(Box::new(named));
-
             let entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
             let inserted_id = store
                 .insert_auto(&query.collection, entity)
                 .map_err(|e| ExecutionError::new(format!("{e:?}")))?;
-
             let inserted_entity = store.get_any(inserted_id).map(|(_, e)| e);
             let mut matches = Vec::new();
             if let Some(entity) = inserted_entity {
@@ -162,7 +152,6 @@ fn execute_kv_query(
                     path: None,
                 });
             }
-
             Ok(QueryResult {
                 matches,
                 scanned: 0,

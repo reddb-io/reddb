@@ -22,7 +22,6 @@ impl Instant {
     pub(crate) fn now() -> Self {
         Self(performance_now())
     }
-
     pub(crate) fn elapsed(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64((performance_now() - self.0).max(0.0) / 1000.0)
     }

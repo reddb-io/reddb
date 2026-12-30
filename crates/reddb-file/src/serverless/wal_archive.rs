@@ -30,7 +30,6 @@ impl ServerlessGenerationRef {
             .find(|claim| claim.start_lsn <= lsn)
             .map(|claim| claim.epoch)
     }
-
     pub fn owned_end(&self, epoch: u64) -> Option<u64> {
         let index = self.wal_epochs.iter().position(|e| e.epoch == epoch)?;
         self.wal_epochs.get(index + 1).map(|next| next.start_lsn)
@@ -244,7 +243,6 @@ impl ServerlessGenerationFileRole {
             Self::MetadataBinary => "meta-binary",
         }
     }
-
     pub fn parse(raw: &str) -> Option<Self> {
         Some(match raw {
             "data" => Self::Data,
@@ -529,7 +527,6 @@ fn invalid(message: &str) -> RdbFileError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn segment(first: u64, frames: &[&[u8]], prev: Option<[u8; 32]>) -> (Vec<u8>, [u8; 32]) {
         let mut payload = Vec::new();
         for frame in frames {
@@ -548,7 +545,6 @@ mod tests {
         )
         .expect("")
     }
-
     #[test]
     fn segment_round_trips_and_links_previous_digest() {
         let (first, first_sha) = segment(1, &[b"alpha", b"beta"], None);
@@ -563,7 +559,6 @@ mod tests {
         assert_eq!(decoded_second.header.prev_sha256, Some(first_sha));
         assert_eq!(decoded_second.header.first_lsn, 3);
     }
-
     #[test]
     fn corrupted_segment_fails_closed() {
         let (mut bytes, _) = segment(1, &[b"alpha", b"beta"], None);
@@ -574,7 +569,6 @@ mod tests {
         let (bytes, _) = segment(1, &[b"alpha"], None);
         assert!(decode_serverless_wal_segment(&bytes[..bytes.len() - 1]).is_err());
     }
-
     #[test]
     fn segment_keys_sort_and_parse() {
         let key = serverless_wal_segment_key("db/main.rdb", 7, 11, 42);
@@ -586,7 +580,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn generation_manifest_round_trips_and_rejects_escape() {
         let manifest = ServerlessGenerationManifest {
@@ -622,7 +615,6 @@ mod tests {
         assert!(validate_serverless_generation_relative_path("/etc/passwd").is_err());
         assert!(validate_serverless_generation_relative_path("a//b").is_err());
     }
-
     #[test]
     fn epoch_ownership_selects_the_latest_claim() {
         let generation = ServerlessGenerationRef {

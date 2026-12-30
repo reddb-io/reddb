@@ -3,7 +3,6 @@ use crate::common::*;
 #[test]
 fn reddb_file_owns_native_artifact_codecs() {
     let root = repo_root();
-
     let hnsw = read(root.join("crates/reddb-file/src/vector_hnsw_index.rs"));
     for required in [
         "pub const HNSW_INDEX_MAGIC",
@@ -16,7 +15,6 @@ fn reddb_file_owns_native_artifact_codecs() {
     ] {
         assert!(hnsw.contains(required));
     }
-
     let ivf = read(root.join("crates/reddb-file/src/vector_ivf_index.rs"));
     for required in [
         "pub const IVF_INDEX_MAGIC",
@@ -28,7 +26,6 @@ fn reddb_file_owns_native_artifact_codecs() {
     ] {
         assert!(ivf.contains(required));
     }
-
     let native = read(root.join("crates/reddb-file/src/native_index_artifact.rs"));
     for required in [
         "pub const NATIVE_GRAPH_ADJACENCY_MAGIC",
@@ -47,7 +44,6 @@ fn reddb_file_owns_native_artifact_codecs() {
     ] {
         assert!(native.contains(required));
     }
-
     let table = read(root.join("crates/reddb-file/src/table_def.rs"));
     for required in [
         "pub const TABLE_DEF_MAGIC",
@@ -66,19 +62,16 @@ fn reddb_file_owns_native_artifact_codecs() {
 #[test]
 fn server_does_not_redeclare_native_artifact_payload_formats() {
     let root = repo_root();
-
     let hnsw = read(root.join("crates/reddb-server/src/storage/engine/hnsw.rs"));
     let ivf = read(root.join("crates/reddb-server/src/storage/engine/ivf.rs"));
     let impl_access =
         read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_access.rs"));
     let table = read(root.join("crates/reddb-types/src/table.rs"));
     let catalog = read(root.join("crates/reddb-engine/src/catalog/codec.rs"));
-
     let hnsw_src = non_test_source(&hnsw);
     let ivf_src = non_test_source(&ivf);
     let impl_access_src = non_test_source(&impl_access);
     let table_src = non_test_source(&table);
-
     for (label, src, forbidden) in [
         ("hnsw.rs", hnsw_src, "extend_from_slice(b\"HNSW\")"),
         ("hnsw.rs", hnsw_src, "&bytes[0..4] != b\"HNSW\""),

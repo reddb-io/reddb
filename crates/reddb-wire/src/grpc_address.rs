@@ -26,7 +26,6 @@ pub fn grpc_max_message_bytes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::grpc_endpoint;
-
     #[test]
     fn a_scheme_never_becomes_the_host() {
         for (address, endpoint) in [

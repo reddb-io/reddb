@@ -61,7 +61,6 @@ impl SlowQueryStore {
             cap,
         })
     }
-
     pub fn push(&self, event: SlowQueryEvent) {
         if let Ok(mut ring) = self.ring.lock() {
             if ring.len() >= self.cap {
@@ -70,13 +69,11 @@ impl SlowQueryStore {
             ring.push_back(event);
         }
     }
-
     pub fn read(&self, filter: &SlowQueryFilter) -> Vec<SlowQueryEvent> {
         let limit = filter.limit.unwrap_or(DEFAULT_READ_LIMIT);
         let Ok(ring) = self.ring.lock() else {
             return vec![];
         };
-
         ring.iter()
             .rev()
             .filter(|e| {
@@ -101,11 +98,9 @@ impl SlowQueryStore {
             .cloned()
             .collect()
     }
-
     pub fn len(&self) -> usize {
         self.ring.lock().map(|r| r.len()).unwrap_or(0)
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -114,7 +109,6 @@ impl SlowQueryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn event(ts_ms: u64, kind: &'static str, duration_ms: u64) -> SlowQueryEvent {
         SlowQueryEvent {
             ts_ms,
@@ -125,7 +119,6 @@ mod tests {
             identity_hash: hash_label_with_key("user_1", 0xdead_beef),
         }
     }
-
     fn filled(events: &[(u64, &'static str, u64)]) -> Arc<SlowQueryStore> {
         let store = SlowQueryStore::new(DEFAULT_CAP);
         for &(ts, kind, dur) in events {
@@ -133,13 +126,11 @@ mod tests {
         }
         store
     }
-
     #[test]
     fn empty_store_returns_empty() {
         let store = SlowQueryStore::new(DEFAULT_CAP);
         assert!(store.read(&SlowQueryFilter::default()).is_empty());
     }
-
     #[test]
     fn results_most_recent_first() {
         let store = filled(&[
@@ -152,7 +143,6 @@ mod tests {
         assert!(result[0].ts_ms >= result[1].ts_ms);
         assert!(result[1].ts_ms >= result[2].ts_ms);
     }
-
     #[test]
     fn limit_returns_n_most_recent() {
         let store = filled(&[
@@ -170,7 +160,6 @@ mod tests {
         assert_eq!(result[0].ts_ms, 5000);
         assert_eq!(result[1].ts_ms, 4000);
     }
-
     #[test]
     fn since_ms_excludes_older_events() {
         let store = filled(&[
@@ -187,7 +176,6 @@ mod tests {
             assert!(e.ts_ms >= 2000);
         }
     }
-
     #[test]
     fn min_duration_ms_excludes_fast_queries() {
         let store = filled(&[
@@ -204,7 +192,6 @@ mod tests {
             assert!(e.duration_ms >= 200);
         }
     }
-
     #[test]
     fn kind_filter_returns_only_matching() {
         let store = filled(&[
@@ -222,7 +209,6 @@ mod tests {
             assert_eq!(e.kind, "select");
         }
     }
-
     #[test]
     fn combined_filters_are_conjunctive() {
         let store = filled(&[
@@ -244,7 +230,6 @@ mod tests {
             assert!(e.duration_ms >= 300);
         }
     }
-
     #[test]
     fn ring_evicts_oldest_on_overflow() {
         let store = SlowQueryStore::new(3);
@@ -258,7 +243,6 @@ mod tests {
         assert!(!tss.contains(&1000));
         assert!(tss.contains(&4000));
     }
-
     #[test]
     fn default_limit_caps_read() {
         let store = SlowQueryStore::new(DEFAULT_CAP);
@@ -270,7 +254,6 @@ mod tests {
             DEFAULT_READ_LIMIT
         );
     }
-
     #[test]
     fn hash_stable_same_key() {
         assert_eq!(
@@ -278,7 +261,6 @@ mod tests {
             hash_label_with_key("my-tenant", 0xdead_beef),
         );
     }
-
     #[test]
     fn hash_different_inputs_differ() {
         assert_ne!(
@@ -286,7 +268,6 @@ mod tests {
             hash_label_with_key("tenant_b", 0xdead_beef),
         );
     }
-
     #[test]
     fn hash_different_keys_differ() {
         assert_ne!(

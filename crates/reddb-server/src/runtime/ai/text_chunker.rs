@@ -47,7 +47,6 @@ pub fn apply_mode(chunks: Vec<String>, mode: ChunkMode) -> Vec<String> {
 fn split_into_chunks(text: &str, max_bytes: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
-
     for paragraph in split_paragraphs(text) {
         if paragraph.is_empty() {
             continue;
@@ -86,15 +85,12 @@ fn split_into_chunks(text: &str, max_bytes: usize) -> Vec<String> {
             }
         }
     }
-
     if !current.is_empty() {
         chunks.push(current);
     }
-
     if chunks.is_empty() {
         chunks.push(String::new());
     }
-
     chunks
 }
 
@@ -154,7 +150,6 @@ fn hard_split(text: &str, max_bytes: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn short_text_not_chunked() {
         let text = "hello world";
@@ -162,7 +157,6 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0], text);
     }
-
     #[test]
     fn long_text_chunked_single_mode() {
         let long_text = "word ".repeat(10_000);
@@ -172,7 +166,6 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].len() <= 8192 * 4 + 1);
     }
-
     #[test]
     fn long_text_multi_mode_returns_all() {
         let long_text = "word ".repeat(10_000);
@@ -181,7 +174,6 @@ mod tests {
         let all = apply_mode(chunk(&long_text, 8192), ChunkMode::Multi);
         assert_eq!(all.len(), n);
     }
-
     #[test]
     fn paragraph_split_preference() {
         let text = "First paragraph with some content.\n\nSecond paragraph with more text.";
@@ -191,14 +183,12 @@ mod tests {
             assert!(c.len() <= 8 * 4 + 10);
         }
     }
-
     #[test]
     fn chunk_mode_from_str() {
         assert_eq!(ChunkMode::from_str("multi"), ChunkMode::Multi);
         assert_eq!(ChunkMode::from_str("single"), ChunkMode::Single);
         assert_eq!(ChunkMode::from_str("unknown"), ChunkMode::Single);
     }
-
     #[test]
     fn hard_split_handles_multibyte_utf8() {
         let text = "café ".repeat(2000);

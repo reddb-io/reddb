@@ -55,7 +55,6 @@ pub fn simd_level() -> SimdLevel {
 #[inline]
 pub fn l2_squared_simd(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector dimensions must match");
-
     match simd_level() {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::AvxFma => unsafe { l2_squared_avx_fma(a, b) },
@@ -83,7 +82,6 @@ fn l2_squared_scalar(a: &[f32], b: &[f32]) -> f32 {
 #[target_feature(enable = "sse")]
 unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = a.len();
     let mut sum = _mm_setzero_ps();
     let chunks = len / 4;
@@ -100,7 +98,6 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
         let d = a[i] - b[i];
         result += d * d;
     }
-
     result
 }
 
@@ -120,7 +117,6 @@ unsafe fn horizontal_sum_sse(v: std::arch::x86_64::__m128) -> f32 {
 #[target_feature(enable = "avx")]
 unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
     let chunks = len / 8;
@@ -137,7 +133,6 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
         let d = a[i] - b[i];
         result += d * d;
     }
-
     result
 }
 
@@ -156,7 +151,6 @@ unsafe fn horizontal_sum_avx(v: std::arch::x86_64::__m256) -> f32 {
 #[target_feature(enable = "avx", enable = "fma")]
 unsafe fn l2_squared_avx_fma(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
     let chunks = len / 8;
@@ -172,14 +166,12 @@ unsafe fn l2_squared_avx_fma(a: &[f32], b: &[f32]) -> f32 {
         let d = a[i] - b[i];
         result += d * d;
     }
-
     result
 }
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn l2_squared_neon(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::aarch64::*;
-
     let len = a.len();
     let mut sum = vdupq_n_f32(0.0);
     let chunks = len / 4;
@@ -190,7 +182,6 @@ unsafe fn l2_squared_neon(a: &[f32], b: &[f32]) -> f32 {
         let diff = vsubq_f32(va, vb);
         sum = vfmaq_f32(sum, diff, diff);
     }
-
     let mut result = vaddvq_f32(sum);
     for i in (chunks * 4)..len {
         let d = a[i] - b[i];
@@ -202,7 +193,6 @@ unsafe fn l2_squared_neon(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 pub fn dot_product_simd(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector dimensions must match");
-
     match simd_level() {
         #[cfg(target_arch = "x86_64")]
         SimdLevel::AvxFma => unsafe { dot_product_avx_fma(a, b) },
@@ -229,7 +219,6 @@ fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
 #[target_feature(enable = "sse")]
 unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = a.len();
     let mut sum = _mm_setzero_ps();
     let chunks = len / 4;
@@ -244,7 +233,6 @@ unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
     for i in (chunks * 4)..len {
         result += a[i] * b[i];
     }
-
     result
 }
 
@@ -252,7 +240,6 @@ unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
 #[target_feature(enable = "avx")]
 unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
     let chunks = len / 8;
@@ -267,7 +254,6 @@ unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
     for i in (chunks * 8)..len {
         result += a[i] * b[i];
     }
-
     result
 }
 
@@ -275,7 +261,6 @@ unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
 #[target_feature(enable = "avx", enable = "fma")]
 unsafe fn dot_product_avx_fma(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
     let chunks = len / 8;
@@ -289,14 +274,12 @@ unsafe fn dot_product_avx_fma(a: &[f32], b: &[f32]) -> f32 {
     for i in (chunks * 8)..len {
         result += a[i] * b[i];
     }
-
     result
 }
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn dot_product_neon(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::aarch64::*;
-
     let len = a.len();
     let mut sum = vdupq_n_f32(0.0);
     let chunks = len / 4;
@@ -306,7 +289,6 @@ unsafe fn dot_product_neon(a: &[f32], b: &[f32]) -> f32 {
         let vb = vld1q_f32(b.as_ptr().add(idx));
         sum = vfmaq_f32(sum, va, vb);
     }
-
     let mut result = vaddvq_f32(sum);
     for i in (chunks * 4)..len {
         result += a[i] * b[i];
@@ -330,7 +312,6 @@ fn cosine_from_parts(dot: f32, norm_a: f32, norm_b: f32) -> f32 {
     if norm_a == 0.0 || norm_b == 0.0 {
         return 1.0;
     }
-
     let similarity = (dot / (norm_a * norm_b)).clamp(-1.0, 1.0);
     1.0 - similarity
 }
@@ -426,7 +407,6 @@ impl<'a> PreparedQuery<'a> {
             self.distance(targets[3]),
         ]
     }
-
     pub(crate) fn score_candidates<'b, Id: Copy>(
         &self,
         targets: impl Iterator<Item = (Id, &'b [f32])>,
@@ -473,11 +453,9 @@ impl<'a> PreparedQuery<'a> {
         }
         targets.map(|(id, v)| (id, self.distance(v))).collect()
     }
-
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     fn cosine_four(&self, targets: [&[f32]; 4]) -> [f32; 4] {
         use std::arch::wasm32::*;
-
         for target in targets {
             assert_eq!(
                 self.vector.len(),
@@ -519,7 +497,6 @@ fn dot_and_squared_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
     {
         return unsafe { dot_and_squared_norm_neon(a, b) };
     }
-
     #[allow(unreachable_code)]
     {
         let (mut dot, mut squared) = (0.0, 0.0);
@@ -556,7 +533,6 @@ unsafe fn dot_and_squared_norm_avx_fma(a: &[f32], b: &[f32]) -> (f32, f32) {
 #[cfg(target_arch = "aarch64")]
 unsafe fn dot_and_squared_norm_neon(a: &[f32], b: &[f32]) -> (f32, f32) {
     use std::arch::aarch64::*;
-
     let len = a.len();
     let chunks = len / 4;
     let mut ab = vdupq_n_f32(0.0);
@@ -582,20 +558,17 @@ unsafe fn dot_and_squared_norm_neon(a: &[f32], b: &[f32]) -> (f32, f32) {
 #[target_feature(enable = "avx,fma")]
 unsafe fn tile4_l2_squared_avx_fma(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
     use std::arch::x86_64::*;
-
     let len = q.len();
     let chunks = len / 8;
     let mut s0 = _mm256_setzero_ps();
     let mut s1 = _mm256_setzero_ps();
     let mut s2 = _mm256_setzero_ps();
     let mut s3 = _mm256_setzero_ps();
-
     let qp = q.as_ptr();
     let p0 = t[0].as_ptr();
     let p1 = t[1].as_ptr();
     let p2 = t[2].as_ptr();
     let p3 = t[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 8;
         let vq = _mm256_loadu_ps(qp.add(idx));
@@ -608,7 +581,6 @@ unsafe fn tile4_l2_squared_avx_fma(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
         s2 = _mm256_fmadd_ps(d2, d2, s2);
         s3 = _mm256_fmadd_ps(d3, d3, s3);
     }
-
     let mut out = [
         horizontal_sum_avx(s0),
         horizontal_sum_avx(s1),
@@ -633,20 +605,17 @@ unsafe fn tile4_l2_squared_avx_fma(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
 #[target_feature(enable = "avx,fma")]
 unsafe fn tile4_dot_avx_fma(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
     use std::arch::x86_64::*;
-
     let len = q.len();
     let chunks = len / 8;
     let mut s0 = _mm256_setzero_ps();
     let mut s1 = _mm256_setzero_ps();
     let mut s2 = _mm256_setzero_ps();
     let mut s3 = _mm256_setzero_ps();
-
     let qp = q.as_ptr();
     let p0 = t[0].as_ptr();
     let p1 = t[1].as_ptr();
     let p2 = t[2].as_ptr();
     let p3 = t[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 8;
         let vq = _mm256_loadu_ps(qp.add(idx));
@@ -655,7 +624,6 @@ unsafe fn tile4_dot_avx_fma(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
         s2 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(p2.add(idx)), s2);
         s3 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(p3.add(idx)), s3);
     }
-
     let mut out = [
         horizontal_sum_avx(s0),
         horizontal_sum_avx(s1),
@@ -676,7 +644,6 @@ unsafe fn tile4_dot_avx_fma(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
 #[target_feature(enable = "avx,fma")]
 unsafe fn tile4_dot_and_norm_sq_avx_fma(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4], [f32; 4]) {
     use std::arch::x86_64::*;
-
     let len = q.len();
     let chunks = len / 8;
     let mut ab0 = _mm256_setzero_ps();
@@ -687,13 +654,11 @@ unsafe fn tile4_dot_and_norm_sq_avx_fma(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4],
     let mut bb1 = _mm256_setzero_ps();
     let mut bb2 = _mm256_setzero_ps();
     let mut bb3 = _mm256_setzero_ps();
-
     let qp = q.as_ptr();
     let p0 = t[0].as_ptr();
     let p1 = t[1].as_ptr();
     let p2 = t[2].as_ptr();
     let p3 = t[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 8;
         let vq = _mm256_loadu_ps(qp.add(idx));
@@ -710,7 +675,6 @@ unsafe fn tile4_dot_and_norm_sq_avx_fma(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4],
         ab3 = _mm256_fmadd_ps(vq, v3, ab3);
         bb3 = _mm256_fmadd_ps(v3, v3, bb3);
     }
-
     let mut dots = [
         horizontal_sum_avx(ab0),
         horizontal_sum_avx(ab1),
@@ -737,20 +701,17 @@ unsafe fn tile4_dot_and_norm_sq_avx_fma(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4],
 #[cfg(target_arch = "aarch64")]
 unsafe fn tile4_l2_squared_neon(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
     use std::arch::aarch64::*;
-
     let len = q.len();
     let chunks = len / 4;
     let mut s0 = vdupq_n_f32(0.0);
     let mut s1 = vdupq_n_f32(0.0);
     let mut s2 = vdupq_n_f32(0.0);
     let mut s3 = vdupq_n_f32(0.0);
-
     let qp = q.as_ptr();
     let p0 = t[0].as_ptr();
     let p1 = t[1].as_ptr();
     let p2 = t[2].as_ptr();
     let p3 = t[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 4;
         let vq = vld1q_f32(qp.add(idx));
@@ -763,7 +724,6 @@ unsafe fn tile4_l2_squared_neon(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
         s2 = vfmaq_f32(s2, d2, d2);
         s3 = vfmaq_f32(s3, d3, d3);
     }
-
     let mut out = [
         vaddvq_f32(s0),
         vaddvq_f32(s1),
@@ -783,20 +743,17 @@ unsafe fn tile4_l2_squared_neon(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
 #[cfg(target_arch = "aarch64")]
 unsafe fn tile4_dot_neon(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
     use std::arch::aarch64::*;
-
     let len = q.len();
     let chunks = len / 4;
     let mut s0 = vdupq_n_f32(0.0);
     let mut s1 = vdupq_n_f32(0.0);
     let mut s2 = vdupq_n_f32(0.0);
     let mut s3 = vdupq_n_f32(0.0);
-
     let qp = q.as_ptr();
     let p0 = t[0].as_ptr();
     let p1 = t[1].as_ptr();
     let p2 = t[2].as_ptr();
     let p3 = t[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 4;
         let vq = vld1q_f32(qp.add(idx));
@@ -805,7 +762,6 @@ unsafe fn tile4_dot_neon(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
         s2 = vfmaq_f32(s2, vq, vld1q_f32(p2.add(idx)));
         s3 = vfmaq_f32(s3, vq, vld1q_f32(p3.add(idx)));
     }
-
     let mut out = [
         vaddvq_f32(s0),
         vaddvq_f32(s1),
@@ -824,7 +780,6 @@ unsafe fn tile4_dot_neon(q: &[f32], t: [&[f32]; 4]) -> [f32; 4] {
 #[cfg(target_arch = "aarch64")]
 unsafe fn tile4_dot_and_norm_sq_neon(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4], [f32; 4]) {
     use std::arch::aarch64::*;
-
     let len = q.len();
     let chunks = len / 4;
     let mut ab0 = vdupq_n_f32(0.0);
@@ -835,13 +790,11 @@ unsafe fn tile4_dot_and_norm_sq_neon(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4], [f
     let mut bb1 = vdupq_n_f32(0.0);
     let mut bb2 = vdupq_n_f32(0.0);
     let mut bb3 = vdupq_n_f32(0.0);
-
     let qp = q.as_ptr();
     let p0 = t[0].as_ptr();
     let p1 = t[1].as_ptr();
     let p2 = t[2].as_ptr();
     let p3 = t[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 4;
         let vq = vld1q_f32(qp.add(idx));
@@ -858,7 +811,6 @@ unsafe fn tile4_dot_and_norm_sq_neon(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4], [f
         ab3 = vfmaq_f32(ab3, vq, v3);
         bb3 = vfmaq_f32(bb3, v3, v3);
     }
-
     let mut dots = [
         vaddvq_f32(ab0),
         vaddvq_f32(ab1),
@@ -912,7 +864,6 @@ pub fn batch_distances(
         });
         results.truncate(top_k);
     }
-
     results.sort_by(|a, b| {
         a.1.partial_cmp(&b.1)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -924,7 +875,6 @@ pub fn batch_distances(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_simd_level_detection() {
         let level = simd_level();
@@ -938,7 +888,6 @@ mod tests {
                 | SimdLevel::Neon
         ));
     }
-
     #[test]
     fn tiled_four_way_kernel_matches_single_simd_bit_exactly_across_metrics_and_dims() {
         for metric in [
@@ -970,32 +919,26 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_l2_squared_simd_identical() {
         let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let b = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         assert!((l2_squared_simd(&a, &b) - 0.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_l2_squared_simd_simple() {
         let a = vec![0.0, 0.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0, 0.0];
         assert!((l2_squared_simd(&a, &b) - 1.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_l2_squared_simd_vs_scalar() {
         let a: Vec<f32> = (0..256).map(|i| i as f32 * 0.1).collect();
         let b: Vec<f32> = (0..256).map(|i| (i + 1) as f32 * 0.1).collect();
-
         let simd_result = l2_squared_simd(&a, &b);
         let scalar_result = l2_squared_scalar(&a, &b);
-
         assert!((simd_result - scalar_result).abs() < 1e-3);
     }
-
     #[test]
     fn test_dot_product_simd() {
         let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -1003,38 +946,31 @@ mod tests {
         let result = dot_product_simd(&a, &b);
         assert!((result - 36.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_dot_product_simd_vs_scalar() {
         let a: Vec<f32> = (0..256).map(|i| i as f32 * 0.1).collect();
         let b: Vec<f32> = (0..256).map(|i| (i + 1) as f32 * 0.1).collect();
-
         let simd_result = dot_product_simd(&a, &b);
         let scalar_result = dot_product_scalar(&a, &b);
-
         assert!((simd_result - scalar_result).abs() < 1.0);
     }
-
     #[test]
     fn test_l2_norm_simd() {
         let v = vec![3.0, 4.0, 0.0, 0.0];
         assert!((l2_norm_simd(&v) - 5.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_cosine_distance_simd_identical() {
         let a = vec![1.0, 0.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0, 0.0];
         assert!((cosine_distance_simd(&a, &b) - 0.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_cosine_distance_simd_orthogonal() {
         let a = vec![1.0, 0.0, 0.0, 0.0];
         let b = vec![0.0, 1.0, 0.0, 0.0];
         assert!((cosine_distance_simd(&a, &b) - 1.0).abs() < 1e-6);
     }
-
     #[test]
     fn prepared_cosine_preserves_distance_bits_and_near_tie_order() {
         for dim in [0, 1, 3, 7, 8, 9, 15, 16, 17, 63, 384, 767, 768, 769, 1536] {
@@ -1069,7 +1005,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     #[should_panic(expected = "Vector dimensions must match")]
     fn prepared_cosine_rejects_a_mismatched_candidate() {
@@ -1077,7 +1012,6 @@ mod tests {
         targets[2].pop();
         batch_distances(&[1.0; 8], &targets, DistanceMetric::Cosine, 1);
     }
-
     #[test]
     fn test_batch_distances() {
         let query = vec![0.0, 0.0, 0.0, 0.0];
@@ -1086,31 +1020,25 @@ mod tests {
             vec![2.0, 0.0, 0.0, 0.0],
             vec![0.5, 0.0, 0.0, 0.0],
         ];
-
         let results = batch_distances(&query, &targets, DistanceMetric::L2, 2);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].0, 2);
         assert_eq!(results[1].0, 0);
     }
-
     #[test]
     fn test_odd_length_vectors() {
         let a = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         let b = vec![5.0, 4.0, 3.0, 2.0, 1.0];
-
         let simd_result = l2_squared_simd(&a, &b);
         let expected = 16.0 + 4.0 + 0.0 + 4.0 + 16.0;
         assert!((simd_result - expected).abs() < 1e-6);
     }
-
     #[test]
     fn test_large_vectors() {
         let a: Vec<f32> = (0..1536).map(|i| (i as f32).sin()).collect();
         let b: Vec<f32> = (0..1536).map(|i| (i as f32).cos()).collect();
-
         let simd_result = l2_squared_simd(&a, &b);
         let scalar_result = l2_squared_scalar(&a, &b);
-
         assert!((simd_result - scalar_result).abs() / scalar_result.abs() < 1e-5);
     }
 }

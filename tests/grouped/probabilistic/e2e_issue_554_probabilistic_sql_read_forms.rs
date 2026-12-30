@@ -17,10 +17,8 @@ fn select_cardinality_returns_hll_count() {
     let rt = runtime();
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice' 'bob' 'alice' 'carol'");
-
     let command = exec(&rt, "HLL COUNT visitors");
     let sql = exec(&rt, "SELECT CARDINALITY FROM visitors");
-
     assert_eq!(sql.result.columns, vec!["cardinality"]);
     assert_eq!(
         uint_value(only_record(&sql), "cardinality"),
@@ -35,10 +33,8 @@ fn select_freq_returns_sketch_estimate() {
     exec(&rt, "CREATE SKETCH clicks");
     exec(&rt, "SKETCH ADD clicks 'signup' 7");
     exec(&rt, "SKETCH ADD clicks 'login' 2");
-
     let command = exec(&rt, "SKETCH COUNT clicks 'signup'");
     let sql = exec(&rt, "SELECT FREQ('signup') FROM clicks");
-
     assert_eq!(sql.result.columns, vec!["freq"]);
     assert_eq!(
         uint_value(only_record(&sql), "freq"),
@@ -52,7 +48,6 @@ fn select_contains_returns_filter_membership() {
     let rt = runtime();
     exec(&rt, "CREATE FILTER sessions");
     exec(&rt, "FILTER ADD sessions 'sess:abc'");
-
     let command_hit = exec(&rt, "FILTER CHECK sessions 'sess:abc'");
     let sql_hit = exec(&rt, "SELECT CONTAINS('sess:abc') FROM sessions");
     assert_eq!(sql_hit.result.columns, vec!["contains"]);
@@ -61,7 +56,6 @@ fn select_contains_returns_filter_membership() {
         bool_value(only_record(&command_hit), "exists"),
     );
     assert!(bool_value(only_record(&sql_hit), "contains"));
-
     let sql_miss = exec(&rt, "SELECT CONTAINS('sess:never') FROM sessions");
     assert!(!bool_value(only_record(&sql_miss), "contains"));
 }
@@ -75,15 +69,12 @@ fn select_read_forms_preserve_user_alias() {
     exec(&rt, "SKETCH ADD clicks 'signup' 5");
     exec(&rt, "CREATE FILTER sessions");
     exec(&rt, "FILTER ADD sessions 'sess:abc'");
-
     let card = exec(&rt, "SELECT CARDINALITY AS uniques FROM visitors");
     assert_eq!(card.result.columns, vec!["uniques"]);
     assert_eq!(uint_value(only_record(&card), "uniques"), 3);
-
     let freq = exec(&rt, "SELECT FREQ('signup') AS signups FROM clicks");
     assert_eq!(freq.result.columns, vec!["signups"]);
     assert_eq!(uint_value(only_record(&freq), "signups"), 5);
-
     let contains = exec(&rt, "SELECT CONTAINS('sess:abc') AS seen FROM sessions");
     assert_eq!(contains.result.columns, vec!["seen"]);
     assert!(bool_value(only_record(&contains), "seen"));

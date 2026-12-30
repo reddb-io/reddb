@@ -75,26 +75,22 @@ impl Reddb {
     pub async fn connect(uri: &str) -> Result<Self> {
         Ok(Self::from_transport(remote_routing::connect(uri).await?))
     }
-
     pub async fn connect_with_options(uri: &str, options: ClientConnectOptions) -> Result<Self> {
         Ok(Self::from_transport(
             remote_routing::connect_with_options(uri, Some(options)).await?,
         ))
     }
-
     pub fn connection_mode(&self) -> ConnectionMode {
         self.transport
             .as_deref()
             .map(|t| t.connection_mode())
             .unwrap_or(ConnectionMode::ReadWrite)
     }
-
     pub fn effective_routing_mode(&self) -> Option<RoutingMode> {
         self.transport
             .as_deref()
             .and_then(|t| t.effective_routing_mode())
     }
-
     pub async fn query_for_key<P: IntoParams>(
         &self,
         collection: &str,
@@ -113,7 +109,6 @@ impl Reddb {
             .query_for_key(collection, shard_key, sql, &values)
             .await
     }
-
     pub async fn query_for_key_json(
         &self,
         collection: &str,
@@ -131,38 +126,32 @@ impl Reddb {
             .query_for_key_json(collection, shard_key, sql, params)
             .await
     }
-
     fn from_transport(transport: transport::DynTransport) -> Self {
         Self {
             transport: Some(transport),
             unavailable: None,
         }
     }
-
     fn transport(&self) -> Result<&dyn transport::Transport> {
         self.transport
             .as_deref()
             .ok_or_else(|| ClientError::feature_disabled(self.unavailable.unwrap_or("transport")))
     }
-
     #[cfg(feature = "embedded")]
     #[allow(non_snake_case)]
     pub fn Embedded(client: embedded::EmbeddedClient) -> Self {
         Self::from_transport(transport::embedded(client))
     }
-
     #[cfg(feature = "grpc")]
     #[allow(non_snake_case)]
     pub fn Grpc(client: grpc::GrpcClient) -> Self {
         Self::from_transport(transport::grpc(client))
     }
-
     #[cfg(feature = "http")]
     #[allow(non_snake_case)]
     pub fn Http(client: http::HttpClient) -> Self {
         Self::from_transport(transport::http(client))
     }
-
     #[allow(non_snake_case)]
     pub fn Unavailable(name: &'static str) -> Self {
         Self {
@@ -170,7 +159,6 @@ impl Reddb {
             unavailable: Some(name),
         }
     }
-
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         if sql.trim().is_empty() {
             return Err(ClientError::new(
@@ -180,11 +168,9 @@ impl Reddb {
         }
         self.transport()?.query(sql).await
     }
-
     pub async fn health_json(&self) -> Result<serde_json::Value> {
         self.transport()?.health_json().await
     }
-
     pub async fn query_with_options(
         &self,
         sql: &str,
@@ -198,7 +184,6 @@ impl Reddb {
         }
         self.transport()?.query_with_options(sql, options).await
     }
-
     pub async fn query_with_params_and_options<P: IntoParams>(
         &self,
         sql: &str,
@@ -216,7 +201,6 @@ impl Reddb {
             .query_with_params_and_options(sql, &values, options)
             .await
     }
-
     pub async fn query_json(
         &self,
         sql: &str,
@@ -231,7 +215,6 @@ impl Reddb {
         }
         self.transport()?.query_json(sql, params, options).await
     }
-
     pub async fn bulk_insert_json(
         &self,
         collection: &str,
@@ -252,20 +235,16 @@ impl Reddb {
         }
         self.transport()?.bulk_insert_json(collection, rows).await
     }
-
     pub async fn query_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         let values = params.into_params();
         self.transport()?.query_with(sql, &values).await
     }
-
     pub async fn execute_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         self.query_with(sql, params).await
     }
-
     pub async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         self.transport()?.insert(collection, payload).await
     }
-
     pub async fn bulk_insert(
         &self,
         collection: &str,
@@ -273,45 +252,36 @@ impl Reddb {
     ) -> Result<BulkInsertResult> {
         self.transport()?.bulk_insert(collection, payloads).await
     }
-
     pub async fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
         self.transport()?.delete(collection, rid).await
     }
-
     pub fn documents(&self) -> DocumentClient<'_> {
         DocumentClient { db: self }
     }
-
     pub fn queue(&self) -> QueueClient<'_> {
         QueueClient { db: self }
     }
-
     pub fn queue_scope<'a>(&'a self, queue: &'a str) -> Result<ScopedQueueClient<'a>> {
         Ok(ScopedQueueClient {
             queue: self.queue(),
             name: sql_identifier(queue)?,
         })
     }
-
     pub fn kv_collection<'a>(&'a self, collection: &'a str) -> KvClient<'a> {
         KvClient {
             db: self,
             collection,
         }
     }
-
     pub async fn begin(&self) -> Result<QueryResult> {
         self.query("BEGIN").await
     }
-
     pub async fn commit(&self) -> Result<QueryResult> {
         self.query("COMMIT").await
     }
-
     pub async fn rollback(&self) -> Result<QueryResult> {
         self.query("ROLLBACK").await
     }
-
     pub async fn close(&self) -> Result<()> {
         if let Some(transport) = &self.transport {
             transport.close().await
@@ -319,36 +289,30 @@ impl Reddb {
             Ok(())
         }
     }
-
     pub fn kv(&self) -> KvClient<'_> {
         KvClient {
             db: self,
             collection: "kv_default",
         }
     }
-
     pub fn config(&self) -> ConfigClient<'_> {
         self.config_collection("red.config")
     }
-
     pub fn vault(&self) -> VaultClient<'_> {
         self.vault_collection("red.vault")
     }
-
     pub fn config_collection<'a>(&'a self, collection: &'a str) -> ConfigClient<'a> {
         ConfigClient {
             db: self,
             collection,
         }
     }
-
     pub fn vault_collection<'a>(&'a self, collection: &'a str) -> VaultClient<'a> {
         VaultClient {
             db: self,
             collection,
         }
     }
-
     pub fn secrets<'a>(&'a self, collection: &'a str) -> Result<VaultClient<'a>> {
         kv_collection_identifier(collection)?;
         Ok(self.vault_collection(collection))
@@ -376,7 +340,6 @@ impl<'a> DocumentClient<'a> {
             .await?;
         document_item_from_first_row(result)
     }
-
     pub async fn get(&self, collection: &str, rid: &str) -> Result<DocumentItem> {
         let collection = sql_identifier(collection)?;
         let result = self
@@ -388,7 +351,6 @@ impl<'a> DocumentClient<'a> {
             .await?;
         document_item_from_first_row(result)
     }
-
     pub async fn list(&self, collection: &str, options: ListOptions<'_>) -> Result<ListResult> {
         let collection = sql_identifier(collection)?;
         let result = self
@@ -400,12 +362,10 @@ impl<'a> DocumentClient<'a> {
             items: result.rows,
         })
     }
-
     pub async fn filter(&self, collection: &str, filter: &str) -> Result<ListResult> {
         self.list(collection, ListOptions::new().filter(filter))
             .await
     }
-
     pub async fn patch(
         &self,
         collection: &str,
@@ -445,7 +405,6 @@ impl<'a> DocumentClient<'a> {
             .await?;
         document_item_from_first_row(result)
     }
-
     pub async fn delete(&self, collection: &str, rid: &str) -> Result<DeleteResult> {
         let collection = sql_identifier(collection)?;
         let result = self
@@ -496,27 +455,22 @@ impl QueuePushOptions {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn priority(mut self, priority: i32) -> Self {
         self.priority = Some(priority);
         self
     }
-
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
     }
-
     pub fn dedup(mut self, dedup: impl Into<String>) -> Self {
         self.dedup = Some(dedup.into());
         self
     }
-
     pub fn delay(mut self, delay: impl Into<String>) -> Self {
         self.delay = Some(delay.into());
         self
     }
-
     pub fn at(mut self, at: u64) -> Self {
         self.at = Some(at);
         self
@@ -532,7 +486,6 @@ impl<'a> QueueClient<'a> {
             ))
             .await
     }
-
     pub async fn push(
         &self,
         queue: &str,
@@ -554,7 +507,6 @@ impl<'a> QueueClient<'a> {
             ))
             .await
     }
-
     pub async fn peek(&self, queue: &str, limit: Option<u64>) -> Result<ListResult> {
         let mut sql = format!("QUEUE PEEK {}", sql_identifier(queue)?);
         if let Some(limit) = limit {
@@ -566,7 +518,6 @@ impl<'a> QueueClient<'a> {
             items: result.rows,
         })
     }
-
     pub async fn pop(&self, queue: &str) -> Result<ListResult> {
         let result = self
             .db
@@ -577,7 +528,6 @@ impl<'a> QueueClient<'a> {
             items: result.rows,
         })
     }
-
     pub async fn len(&self, queue: &str) -> Result<u64> {
         let result = self
             .db
@@ -587,7 +537,6 @@ impl<'a> QueueClient<'a> {
             .and_then(value_as_u64)
             .ok_or_else(|| ClientError::new(ErrorCode::InvalidResponse, "QUEUE LEN missing len"))
     }
-
     pub async fn purge(&self, queue: &str) -> Result<DeleteResult> {
         let result = self
             .db
@@ -598,7 +547,6 @@ impl<'a> QueueClient<'a> {
             deleted: result.affected > 0,
         })
     }
-
     pub async fn read_wait(
         &self,
         queue: &str,
@@ -612,7 +560,6 @@ impl<'a> QueueClient<'a> {
             items: messages.into_iter().map(|message| message.raw).collect(),
         })
     }
-
     pub async fn read_wait_entries(
         &self,
         queue: &str,
@@ -699,37 +646,30 @@ impl QueueWorkerOptions {
             handler_timeout: None,
         }
     }
-
     pub fn group(mut self, group: impl Into<String>) -> Self {
         self.group = Some(group.into());
         self
     }
-
     pub fn wait(mut self, wait: std::time::Duration) -> Self {
         self.wait = wait;
         self
     }
-
     pub fn retry_delay(mut self, retry_delay: impl Into<String>) -> Self {
         self.retry_delay = Some(retry_delay.into());
         self
     }
-
     pub fn concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency;
         self
     }
-
     pub fn receive_backoff(mut self, receive_backoff: QueueReceiveBackoff) -> Self {
         self.receive_backoff = receive_backoff;
         self
     }
-
     pub fn lease_heartbeat(mut self, lease_heartbeat: std::time::Duration) -> Self {
         self.lease_heartbeat = Some(lease_heartbeat);
         self
     }
-
     pub fn handler_timeout(mut self, handler_timeout: std::time::Duration) -> Self {
         self.handler_timeout = Some(handler_timeout);
         self
@@ -785,7 +725,6 @@ impl QueueWorkerControl {
             );
         }
     }
-
     pub fn resume(&self) {
         use std::sync::atomic::Ordering;
         if self.shared.paused.swap(false, Ordering::AcqRel) {
@@ -796,7 +735,6 @@ impl QueueWorkerControl {
             self.shared.changed.notify_waiters();
         }
     }
-
     pub fn stop(&self) {
         use std::sync::atomic::Ordering;
         self.shared.stopping.store(true, Ordering::Release);
@@ -813,13 +751,11 @@ impl QueueWorkerControl {
         }
         self.shared.changed.notify_waiters();
     }
-
     pub fn abort(&self) {
         use std::sync::atomic::Ordering;
         self.shared.aborted.store(true, Ordering::Release);
         self.stop();
     }
-
     pub fn status(&self) -> QueueWorkerStatus {
         use std::sync::atomic::Ordering;
         let state = queue_worker_state(self.shared.state.load(Ordering::Acquire));
@@ -866,15 +802,12 @@ impl<'a> ScopedQueueClient<'a> {
     pub fn name(&self) -> &str {
         &self.name
     }
-
     pub async fn push(&self, value: &JsonValue, options: QueuePushOptions) -> Result<QueryResult> {
         self.queue.push(&self.name, value, options).await
     }
-
     pub async fn len(&self) -> Result<u64> {
         self.queue.len(&self.name).await
     }
-
     pub async fn read_wait_entries(
         &self,
         consumer: &str,
@@ -885,7 +818,6 @@ impl<'a> ScopedQueueClient<'a> {
             .read_wait_entries(&self.name, consumer, wait, options)
             .await
     }
-
     pub async fn ack(&self, delivery_id: &str) -> Result<QueryResult> {
         if delivery_id.is_empty() {
             return Err(ClientError::new(
@@ -902,7 +834,6 @@ impl<'a> ScopedQueueClient<'a> {
             ))
             .await
     }
-
     pub async fn nack(&self, delivery_id: &str, retry_delay: Option<&str>) -> Result<QueryResult> {
         if delivery_id.is_empty() {
             return Err(ClientError::new(
@@ -929,7 +860,6 @@ impl<'a> ScopedQueueClient<'a> {
             ))
             .await
     }
-
     pub async fn extend(&self, delivery_id: &str) -> Result<QueryResult> {
         if delivery_id.is_empty() {
             return Err(ClientError::new(
@@ -946,7 +876,6 @@ impl<'a> ScopedQueueClient<'a> {
             ))
             .await
     }
-
     pub fn worker(&self, options: QueueWorkerOptions) -> Result<QueueWorker<'a>> {
         sql_identifier(&options.consumer)?;
         if let Some(group) = options.group.as_deref() {
@@ -1012,7 +941,6 @@ impl<'a> ScopedQueueClient<'a> {
             control: QueueWorkerControl { shared },
         })
     }
-
     pub async fn consume<F, Fut>(
         &self,
         options: QueueConsumerOptions<'_>,
@@ -1064,11 +992,9 @@ impl QueueWorker<'_> {
     pub fn control(&self) -> QueueWorkerControl {
         self.control.clone()
     }
-
     pub fn status(&self) -> QueueWorkerStatus {
         self.control.status()
     }
-
     pub async fn run<H, HF>(&self, handle: H) -> Result<()>
     where
         H: Fn(QueueMessage) -> HF + Sync,
@@ -1077,7 +1003,6 @@ impl QueueWorker<'_> {
         self.run_with_error_handler(handle, |error, _message| async move { Err(error) })
             .await
     }
-
     pub async fn run_with_error_handler<H, HF, E, EF>(&self, handle: H, on_error: E) -> Result<()>
     where
         H: Fn(QueueMessage) -> HF + Sync,
@@ -1087,7 +1012,6 @@ impl QueueWorker<'_> {
     {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         use std::sync::atomic::Ordering;
-
         if self.control.shared.started.swap(true, Ordering::AcqRel) {
             return Err(ClientError::new(
                 ErrorCode::InvalidArgument,
@@ -1098,7 +1022,6 @@ impl QueueWorker<'_> {
             queue_worker_state_code(QueueWorkerState::Running),
             Ordering::Release,
         );
-
         let mut lanes = FuturesUnordered::new();
         for _ in 0..self.options.concurrency {
             lanes.push(self.run_lane(&handle, &on_error));
@@ -1125,7 +1048,6 @@ impl QueueWorker<'_> {
             None => Ok(()),
         }
     }
-
     async fn run_lane<H, HF, E, EF>(&self, handle: &H, on_error: &E) -> Result<()>
     where
         H: Fn(QueueMessage) -> HF + Sync,
@@ -1134,7 +1056,6 @@ impl QueueWorker<'_> {
         EF: std::future::Future<Output = Result<()>>,
     {
         use std::sync::atomic::Ordering;
-
         let mut receive_failures = 0_u32;
         loop {
             if !self.wait_until_ready().await {
@@ -1177,7 +1098,6 @@ impl QueueWorker<'_> {
             }
         }
     }
-
     async fn process_message<H, HF, E, EF>(
         &self,
         message: QueueMessage,
@@ -1191,14 +1111,12 @@ impl QueueWorker<'_> {
         EF: std::future::Future<Output = Result<()>>,
     {
         use std::sync::atomic::Ordering;
-
         enum HandlerOutcome {
             Settled(Result<()>),
             LeaseLost(ClientError),
             TimedOut,
             Aborted,
         }
-
         self.control.shared.in_flight.fetch_add(1, Ordering::AcqRel);
         let outcome = {
             let handler = handle(message.clone());
@@ -1242,7 +1160,6 @@ impl QueueWorker<'_> {
             }
         };
         self.control.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
-
         match outcome {
             HandlerOutcome::Settled(Ok(())) => {
                 if let Err(error) = self.queue.ack(&message.delivery_id).await {
@@ -1286,10 +1203,8 @@ impl QueueWorker<'_> {
         }
         Ok(())
     }
-
     async fn wait_until_ready(&self) -> bool {
         use std::sync::atomic::Ordering;
-
         loop {
             if self.control.shared.stopping.load(Ordering::Acquire) {
                 return false;
@@ -1304,10 +1219,8 @@ impl QueueWorker<'_> {
             changed.await;
         }
     }
-
     async fn receive_backoff(&self, failures: u32) -> bool {
         use std::sync::atomic::Ordering;
-
         let options = self.options.receive_backoff;
         let exponent = i32::try_from(failures.saturating_sub(1)).unwrap_or(i32::MAX);
         let multiplier = options.multiplier.powi(exponent);
@@ -1340,7 +1253,6 @@ impl<'a> KvClient<'a> {
     pub async fn set(&self, key: &str, value: JsonValue) -> Result<QueryResult> {
         self.put(key, value, &[]).await
     }
-
     pub async fn put(&self, key: &str, value: JsonValue, tags: &[&str]) -> Result<QueryResult> {
         let tag_clause = if tags.is_empty() {
             String::new()
@@ -1363,7 +1275,6 @@ impl<'a> KvClient<'a> {
             ))
             .await
     }
-
     pub async fn get(&self, key: &str) -> Result<Option<KvItem>> {
         let result = self
             .db
@@ -1375,13 +1286,11 @@ impl<'a> KvClient<'a> {
             .await?;
         Ok(kv_item_from_rows(&result.rows))
     }
-
     pub async fn exists(&self, key: &str) -> Result<ExistsResult> {
         Ok(ExistsResult {
             exists: self.get(key).await?.is_some(),
         })
     }
-
     pub async fn delete(&self, key: &str) -> Result<DeleteResult> {
         let result = self
             .db
@@ -1396,7 +1305,6 @@ impl<'a> KvClient<'a> {
             deleted: result.affected > 0,
         })
     }
-
     pub async fn list(&self, options: ListOptions<'_>) -> Result<ListResult> {
         let collection = sql_identifier(self.collection)?;
         let result = self
@@ -1408,7 +1316,6 @@ impl<'a> KvClient<'a> {
             items: result.rows,
         })
     }
-
     pub async fn invalidate_tags(&self, tags: &[&str]) -> Result<u64> {
         let result = self
             .db
@@ -1423,11 +1330,9 @@ impl<'a> KvClient<'a> {
             .await?;
         Ok(result.affected)
     }
-
     pub async fn watch(&self, key: &str) -> Result<Vec<KvWatchEvent>> {
         self.watch_from_lsn(key, None).await
     }
-
     pub async fn watch_from_lsn(
         &self,
         key: &str,
@@ -1438,11 +1343,9 @@ impl<'a> KvClient<'a> {
             .watch_kv(self.collection, key, from_lsn)
             .await
     }
-
     pub async fn watch_prefix(&self, prefix: &str) -> Result<Vec<KvWatchEvent>> {
         self.watch_prefix_from_lsn(prefix, None).await
     }
-
     pub async fn watch_prefix_from_lsn(
         &self,
         prefix: &str,
@@ -1470,7 +1373,6 @@ impl<'a> ConfigClient<'a> {
         append_tag_clause(&mut sql, tags);
         self.db.query(&sql).await
     }
-
     pub async fn put_secret_ref(
         &self,
         key: &str,
@@ -1488,7 +1390,6 @@ impl<'a> ConfigClient<'a> {
         append_tag_clause(&mut sql, tags);
         self.db.query(&sql).await
     }
-
     pub async fn get(&self, key: &str) -> Result<QueryResult> {
         self.db
             .query(&format!(
@@ -1498,7 +1399,6 @@ impl<'a> ConfigClient<'a> {
             ))
             .await
     }
-
     pub async fn resolve(&self, key: &str) -> Result<QueryResult> {
         self.db
             .query(&format!(
@@ -1527,7 +1427,6 @@ impl<'a> VaultClient<'a> {
         append_tag_clause(&mut sql, tags);
         self.db.query(&sql).await
     }
-
     pub async fn get(&self, key: &str) -> Result<QueryResult> {
         self.db
             .query(&format!(
@@ -1537,11 +1436,9 @@ impl<'a> VaultClient<'a> {
             ))
             .await
     }
-
     pub async fn unseal(&self, key: &str) -> Result<QueryResult> {
         self.reveal(key).await
     }
-
     pub async fn reveal(&self, key: &str) -> Result<QueryResult> {
         self.db
             .query(&format!(
@@ -1822,7 +1719,6 @@ pub const HELPER_SPEC_VERSION: &str = "1.0";
 #[cfg(test)]
 mod helper_spec_tests {
     use super::HELPER_SPEC_VERSION;
-
     #[test]
     fn helper_spec_version_is_pinned() {
         assert_eq!(HELPER_SPEC_VERSION, "1.0");

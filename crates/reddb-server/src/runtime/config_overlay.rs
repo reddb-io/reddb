@@ -66,7 +66,6 @@ pub fn apply_config_file(store: &UnifiedStore, path: &str, first_start: bool) ->
         );
         return 0;
     };
-
     let mut written = 0;
     let mut flat: Vec<(String, JsonValue)> = Vec::new();
     flatten_json("", &parsed, &mut flat);
@@ -202,7 +201,6 @@ fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValu
 
 pub fn coerce_env_value(key: &str, raw: &str) -> Option<reddb_types::Value> {
     use reddb_types::Value;
-
     let default = default_for(key)?;
     match default {
         JsonValue::Bool(_) => match raw.to_ascii_lowercase().as_str() {
@@ -225,7 +223,6 @@ pub fn coerce_env_value(key: &str, raw: &str) -> Option<reddb_types::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn env_name_follows_convention() {
         assert_eq!(env_name_for("durability.mode"), "REDDB_DURABILITY_MODE");
@@ -238,7 +235,6 @@ mod tests {
             "REDDB_STORAGE_BULK_INSERT_MAX_BUFFERED_ROWS"
         );
     }
-
     #[test]
     fn coerce_bool_accepts_common_forms() {
         use reddb_types::Value;
@@ -260,7 +256,6 @@ mod tests {
         );
         assert!(coerce_env_value("concurrency.locking.enabled", "maybe").is_none());
     }
-
     #[test]
     fn coerce_number_rejects_garbage() {
         use reddb_types::Value;
@@ -270,7 +265,6 @@ mod tests {
         );
         assert!(coerce_env_value("storage.wal.max_interval_ms", "fast").is_none());
     }
-
     #[test]
     fn a_setting_that_asks_for_a_login_is_found() {
         let directory = tempfile::tempdir().expect("");
@@ -301,7 +295,6 @@ mod tests {
         let expected = ("auth.require_auth".to_string(), "the stored settings");
         assert_eq!(found(), Some(expected));
     }
-
     #[test]
     fn settings_of_the_file_that_do_not_count_are_named() {
         let directory = tempfile::tempdir().expect("");
@@ -315,7 +308,6 @@ mod tests {
             assert_eq!(warnings.len(), 1);
             assert!(warnings[0].contains("isn't a JSON object"));
         }
-
         std::fs::write(
             path,
             r#"{
@@ -366,7 +358,6 @@ mod tests {
         assert_eq!(store.get_config("policy.enforcement_mode"), None);
         assert_eq!(unused_settings(&store, path).len(), 3);
     }
-
     #[test]
     fn unknown_key_returns_none() {
         assert!(coerce_env_value("nonexistent.key", "42").is_none());

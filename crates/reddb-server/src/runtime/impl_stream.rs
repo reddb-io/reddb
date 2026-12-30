@@ -131,7 +131,6 @@ fn build_stream_entity(
         payload,
         Value::UnsignedInteger(timestamp_ms),
     ];
-
     let mut entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::TableRow { table, row_id: 0 },
@@ -191,15 +190,12 @@ impl RedDBRuntime {
     pub(crate) fn stream_coordinator(&self) -> Arc<StreamCoordinator> {
         Arc::clone(&self.inner.stream_coordinator)
     }
-
     pub(crate) fn finalize_pending_stream_tx(&self, conn_id: u64) {
         self.inner.stream_coordinator.finalize_tx(conn_id);
     }
-
     pub(crate) fn discard_pending_stream_tx(&self, conn_id: u64) {
         self.inner.stream_coordinator.discard_tx(conn_id);
     }
-
     pub(crate) fn stream_max_wait_ms(&self) -> u64 {
         let store = self.inner.db.snapshot().store();
         match store.get_config(STREAM_MAX_WAIT_MS_CONFIG_KEY) {
@@ -209,7 +205,6 @@ impl RedDBRuntime {
             _ => STREAM_MAX_WAIT_MS_DEFAULT,
         }
     }
-
     fn stream_select_rls_gate(&self, stream: &str) -> RedDBResult<StreamRlsGate> {
         if !super::execution_context::row_policies_limit_caller()
             || !super::rls_injection::rls_is_enabled(self, stream)
@@ -226,7 +221,6 @@ impl RedDBRuntime {
             None => Ok(StreamRlsGate::DenyAll),
         }
     }
-
     fn require_stream_contract(
         &self,
         stream: &str,
@@ -246,7 +240,6 @@ impl RedDBRuntime {
         );
         Ok(contract)
     }
-
     pub fn execute_create_stream(
         &self,
         raw_query: &str,
@@ -262,7 +255,6 @@ impl RedDBRuntime {
             Query,
             "stream partitions must be between 1 and {STREAM_PARTITIONS_MAX}"
         );
-
         let db = self.inner.db.snapshot();
         let store = db.store();
         if store.get_collection(&query.name).is_some() {
@@ -276,12 +268,10 @@ impl RedDBRuntime {
             crate::bail!(Query, "stream '{}' already exists", query.name);
         }
         self.refuse_name_of_a_view(&query.name)?;
-
         store
             .create_collection(&query.name)
             .map_err(RedDBError::internal)?;
         stream_storage_index::prepare_stream_store(store.as_ref(), &query.name)?;
-
         let config = StreamConfig {
             partitions: query.partitions,
             max_events: query.max_events,
@@ -299,7 +289,6 @@ impl RedDBRuntime {
             .map_err(RedDBError::internal)?;
         db.persist_metadata().map_err(RedDBError::internal)?;
         self.definition_changed(&query.name);
-
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!(
@@ -311,7 +300,6 @@ impl RedDBRuntime {
             "create",
         ))
     }
-
     pub fn execute_alter_stream(
         &self,
         raw_query: &str,
@@ -321,7 +309,6 @@ impl RedDBRuntime {
         let existing = self.require_stream_contract(&query.name)?;
         let mut contract = (*existing).clone();
         let mut cfg = contract.effective_stream_config();
-
         if let Some(new_partitions) = query.partitions {
             crate::bail_if!(new_partitions < cfg.partitions, InvalidOperation, "cannot decrease partitions on stream '{}' from {} to {} (partition count is monotonically increasing)",
                     query.name, cfg.partitions, new_partitions);
@@ -350,24 +337,20 @@ impl RedDBRuntime {
         if let Some(description) = &query.description {
             contract.description = Some(description.clone());
         }
-
         contract.stream_config = Some(cfg);
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = now_unix_ms() as u128;
-
         let db = self.inner.db.snapshot();
         db.save_collection_contract(contract)
             .map_err(RedDBError::internal)?;
         db.persist_metadata().map_err(RedDBError::internal)?;
         self.definition_changed(&query.name);
-
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!("altered stream '{}'", query.name),
             "alter",
         ))
     }
-
     pub fn execute_drop_stream(
         &self,
         raw_query: &str,
@@ -385,13 +368,11 @@ impl RedDBRuntime {
         self.inner.stream_coordinator.drop_stream(&query.name);
         Ok(res)
     }
-
     pub(crate) fn cleanup_dropped_stream_state(&self, stream: &str) {
         let store = self.inner.db.snapshot().store();
         let _ = stream_storage_index::meta_delete_all_for_stream(store.as_ref(), stream);
         self.inner.stream_coordinator.drop_stream(stream);
     }
-
     pub fn execute_stream_command(
         &self,
         raw_query: &str,
@@ -416,7 +397,6 @@ impl RedDBRuntime {
             };
             self.check_write(kind)?;
         }
-
         match cmd {
             StreamCommand::Append {
                 stream,
@@ -944,7 +924,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn stream_append_direct(
         &self,
         stream: &str,
@@ -957,7 +936,6 @@ impl RedDBRuntime {
         let cfg = contract.effective_stream_config();
         let store = self.inner.db.snapshot().store();
         stream_storage_index::prepare_stream_store(store.as_ref(), stream)?;
-
         let now = now_unix_ms();
         let scope = stream_wait_scope();
         let xid = self.write_xid(stream);
@@ -967,7 +945,6 @@ impl RedDBRuntime {
             .unwrap_or(STREAM_DEDUP_WINDOW_MS_DEFAULT);
         let mut receipts: Vec<Option<StreamAppendReceipt>> = vec![None; entries.len()];
         let mut by_partition: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-
         for (idx, entry) in entries.iter().enumerate() {
             if let Some(p) = entry.partition {
                 validate_partition(stream, p, cfg.partitions)?;
@@ -1002,7 +979,6 @@ impl RedDBRuntime {
             }
             by_partition.entry(partition).or_default().push(idx);
         }
-
         if by_partition.is_empty() {
             return Ok(receipts
                 .into_iter()
@@ -1022,7 +998,6 @@ impl RedDBRuntime {
                 mgr.set_column_schema_if_empty(schema.as_ref().clone());
             }
         }
-
         for (partition, indices) in &by_partition {
             let count =
                 u64::try_from(indices.len()).expect("invariant: batch entry count fits u64");
@@ -1049,7 +1024,6 @@ impl RedDBRuntime {
                 autocommit_guards.push(guard);
                 first
             };
-
             for (pos, &idx) in indices.iter().enumerate() {
                 let entry = &entries[idx];
                 let offset = first_offset.saturating_add(pos as u64);
@@ -1108,7 +1082,6 @@ impl RedDBRuntime {
                 &indexed,
             );
         }
-
         let dedup_expires = now.saturating_add(dedup_window_ms);
         for (partition, dedup_key, offset) in dedups_to_record {
             stream_storage_index::meta_record_dedup(
@@ -1123,7 +1096,6 @@ impl RedDBRuntime {
         for guard in autocommit_guards {
             guard.commit(&scope);
         }
-
         self.inner
             .stream_coordinator
             .telemetry
@@ -1152,9 +1124,7 @@ impl RedDBRuntime {
                 }
             }
         }
-
         self.invalidate_result_cache_for_table(stream);
-
         Ok(receipts
             .into_iter()
             .map(|r| r.expect("invariant: receipt populated for every entry"))
@@ -1203,7 +1173,6 @@ impl RedDBRuntime {
             } else {
                 None
             };
-
         let first = self.stream_read_once(
             stream,
             cfg.partitions,
@@ -1220,16 +1189,13 @@ impl RedDBRuntime {
         if !first.events.is_empty() || wait_ms.unwrap_or(0) == 0 {
             return Ok(first);
         }
-
         let wait_budget = Duration::from_millis(wait_ms.unwrap_or(0));
         let deadline = Instant::now() + wait_budget;
         let scope = stream_wait_scope();
         let registry = Arc::clone(&self.inner.stream_coordinator.wait_registry);
         let telemetry = Arc::clone(&self.inner.stream_coordinator.telemetry);
-
         telemetry.wait_started_total.fetch_add(1, Ordering::Relaxed);
         telemetry.wait_active.fetch_add(1, Ordering::Relaxed);
-
         struct ActiveWaitGuard(Arc<super::stream_coordinator::StreamTelemetry>);
         impl Drop for ActiveWaitGuard {
             fn drop(&mut self) {
@@ -1237,7 +1203,6 @@ impl RedDBRuntime {
             }
         }
         let _active = ActiveWaitGuard(Arc::clone(&telemetry));
-
         loop {
             let (slot, generation) = registry.snapshot_generation(&scope, stream);
             let probe = self.stream_read_once(
@@ -1278,7 +1243,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn stream_read_snapshot(&self, refresh_live: bool) -> Option<SnapshotContext> {
         if !refresh_live {
             return capture_current_snapshot();
@@ -1319,11 +1283,9 @@ impl RedDBRuntime {
         let snap = self.stream_read_snapshot(refresh_live_snapshot);
         let rls_gate = self.stream_select_rls_gate(stream)?;
         let now = now_unix_ms();
-
         if let Some(group_name) = group {
             stream_storage_index::meta_ensure_group(store.as_ref(), stream, group_name, now)?;
         }
-
         let target_partitions: Vec<u32> = match (explicit_partition, group, consumer) {
             (Some(p), _, _) => vec![p],
             (None, Some(g), Some(c)) => self
@@ -1333,12 +1295,10 @@ impl RedDBRuntime {
             (None, Some(_), None) => (0..partition_count).collect(),
             (None, None, _) => (0..partition_count).collect(),
         };
-
         let mut all_events = Vec::new();
         let mut high_watermarks = BTreeMap::new();
         let mut remaining_limit = limit;
         let mut remaining_bytes = max_bytes;
-
         for p in target_partitions {
             let lso = self
                 .inner
@@ -1407,7 +1367,6 @@ impl RedDBRuntime {
             }
             all_events.extend(batch);
         }
-
         if auto_commit {
             if let Some(group_name) = group {
                 let mut highest_per_partition: BTreeMap<u32, u64> = BTreeMap::new();
@@ -1422,13 +1381,11 @@ impl RedDBRuntime {
                 }
             }
         }
-
         self.inner
             .stream_coordinator
             .telemetry
             .reads_total
             .fetch_add(all_events.len() as u64, Ordering::Relaxed);
-
         Ok(StreamFetchOutput {
             events: all_events,
             high_watermarks,
@@ -1473,7 +1430,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn stream_commit_offset_direct(
         &self,
         stream: &str,
@@ -1484,7 +1440,6 @@ impl RedDBRuntime {
         let contract = self.require_stream_contract(stream)?;
         let cfg = contract.effective_stream_config();
         validate_partition(stream, partition, cfg.partitions)?;
-
         let store = self.inner.db.snapshot().store();
         let now = now_unix_ms();
         stream_storage_index::meta_ensure_group(store.as_ref(), stream, group, now)?;
@@ -1505,7 +1460,6 @@ impl RedDBRuntime {
         )?;
         Ok((offset, true))
     }
-
     pub(crate) fn trim_stream_partition(
         &self,
         stream: &str,
@@ -1526,7 +1480,6 @@ impl RedDBRuntime {
         .into_iter()
         .filter(|e| e.offset <= lso)
         .collect();
-
         let to_delete: Vec<(u64, EntityId)> = match mode {
             StreamTrimMode::MinOffset(min_offset) => events
                 .iter()
@@ -1575,7 +1528,6 @@ impl RedDBRuntime {
                     .collect()
             }
         };
-
         let mut removed = 0u64;
         let mut removed_offsets = Vec::with_capacity(to_delete.len());
         for (offset, id) in to_delete {
@@ -1604,7 +1556,6 @@ impl RedDBRuntime {
         }
         Ok(removed)
     }
-
     pub(crate) fn sweep_stream_policies(&self, stream: &str, cfg: &StreamConfig) {
         for p in 0..cfg.partitions {
             if let Some(max_events) = cfg.max_events {
@@ -1622,7 +1573,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn append_cdc_event_to_stream(
         &self,
         stream: &str,
@@ -1659,7 +1609,6 @@ impl RedDBRuntime {
             .next()
             .expect("invariant: 1 entry produces 1 receipt"))
     }
-
     pub(crate) fn stream_group_lag_snapshot(
         &self,
         visible_collections: Option<&HashSet<String>>,
@@ -1674,10 +1623,8 @@ impl RedDBRuntime {
             .filter(|c| visible_collections.is_none_or(|vis| vis.contains(&c.name)))
             .map(|c| (c.name.as_str(), c.effective_stream_config()))
             .collect();
-
         let all_groups = stream_storage_index::meta_list_groups(store.as_ref(), None);
         let all_offsets = stream_storage_index::meta_list_offsets(store.as_ref(), None);
-
         let mut offset_map: HashMap<(String, String, u32), (u64, u64)> = HashMap::new();
         let mut group_names: BTreeMap<String, HashSet<String>> = BTreeMap::new();
         for g in all_groups {
@@ -1697,7 +1644,6 @@ impl RedDBRuntime {
                 );
             }
         }
-
         let mut out = Vec::new();
         for (stream_name, groups) in group_names {
             let Some(cfg) = stream_contracts.get(stream_name.as_str()) else {
@@ -1751,7 +1697,6 @@ impl RedDBRuntime {
         }
         out
     }
-
     pub(crate) fn stream_partition_rows(
         &self,
         stream: &str,
@@ -1771,7 +1716,6 @@ impl RedDBRuntime {
             })
             .collect()
     }
-
     pub(crate) fn prepare_stream_sql_insert_rows(
         &self,
         stream: &str,
@@ -1787,7 +1731,6 @@ impl RedDBRuntime {
         let cfg = contract.effective_stream_config();
         let store = self.inner.db.snapshot().store();
         stream_storage_index::prepare_stream_store(store.as_ref(), stream)?;
-
         let now = now_unix_ms();
         let scope = stream_wait_scope();
         let xid = self.write_xid(stream);
@@ -1815,7 +1758,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut by_partition: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (idx, row) in rows.iter().enumerate() {
             let explicit_partition = row.fields.iter().find_map(|(k, v)| {
@@ -1850,7 +1792,6 @@ impl RedDBRuntime {
             );
             by_partition.entry(partition).or_default().push(idx);
         }
-
         let mut autocommit_guards = Vec::with_capacity(by_partition.len());
         let mut row_coords = vec![(0u32, 0u64); rows.len()];
         for (partition, indices) in by_partition {
@@ -1878,7 +1819,6 @@ impl RedDBRuntime {
                 autocommit_guards.push(guard);
                 first
             };
-
             for (pos, idx) in indices.into_iter().enumerate() {
                 let offset = first_offset.saturating_add(pos as u64);
                 row_coords[idx] = (partition, offset);
@@ -1912,7 +1852,6 @@ impl RedDBRuntime {
         }
         Ok((autocommit_guards, row_coords))
     }
-
     pub(crate) fn register_stream_sql_insert_ids(
         &self,
         stream: &str,
@@ -1932,7 +1871,6 @@ impl RedDBRuntime {
             .stream_coordinator
             .record_appended_entities(store.as_ref(), stream, &records);
     }
-
     pub(crate) fn stream_subscribe_initial_cursors(
         &self,
         stream: &str,
@@ -1946,7 +1884,6 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let snap = capture_current_snapshot();
         let now = now_unix_ms();
-
         let partitions: Vec<u32> = if let Some(p) = partition {
             validate_partition(stream, p, cfg.partitions)?;
             vec![p]
@@ -1957,7 +1894,6 @@ impl RedDBRuntime {
         } else {
             (0..cfg.partitions).collect()
         };
-
         let mut cursors = BTreeMap::new();
         for p in partitions {
             let lso = self
@@ -1993,7 +1929,6 @@ impl RedDBRuntime {
             };
             cursors.insert(p, next_offset);
         }
-
         Ok((stream_wait_scope(), cursors))
     }
     #[allow(clippy::too_many_arguments)]
@@ -2015,7 +1950,6 @@ impl RedDBRuntime {
         let snap = self.stream_read_snapshot(true);
         let rls_gate = self.stream_select_rls_gate(stream)?;
         let now = now_unix_ms();
-
         let active_partitions: Vec<u32> = if let Some(p) = partition {
             validate_partition(stream, p, cfg.partitions)?;
             vec![p]
@@ -2037,12 +1971,10 @@ impl RedDBRuntime {
                 }
             });
         }
-
         let mut events = Vec::new();
         let mut high_watermarks = BTreeMap::new();
         let mut used_bytes = 0u64;
         let mut remaining = limit.max(1);
-
         for p in active_partitions {
             let lso = self
                 .inner
@@ -2113,7 +2045,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         if !events.is_empty() {
             self.inner
                 .stream_coordinator
@@ -2135,7 +2066,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         Ok((
             StreamFetchOutput {
                 events,
@@ -2144,7 +2074,6 @@ impl RedDBRuntime {
             cursors,
         ))
     }
-
     pub(crate) fn commit_stream_sql_insert_guards(
         &self,
         stream: &str,

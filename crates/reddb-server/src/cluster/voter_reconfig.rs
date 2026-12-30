@@ -29,11 +29,9 @@ impl VoterMember {
     pub fn data_voter(node_id: impl Into<String>, region: impl Into<String>) -> Self {
         Self::make(node_id.into(), region.into(), false, false)
     }
-
     pub fn witness_voter(node_id: impl Into<String>, region: impl Into<String>) -> Self {
         Self::make(node_id.into(), region.into(), true, false)
     }
-
     pub fn learner(
         node_id: impl Into<String>,
         region: impl Into<String>,
@@ -41,7 +39,6 @@ impl VoterMember {
     ) -> Self {
         Self::make(node_id.into(), region.into(), is_witness, true)
     }
-
     pub fn from_failure_domains(
         node_id: impl Into<String>,
         domains: &FailureDomainMap,
@@ -52,7 +49,6 @@ impl VoterMember {
         let region = extract_region_from_domains(&node_id, domains)?;
         Ok(Self::make(node_id, region, is_witness, catching_up))
     }
-
     fn make(node_id: String, region: String, is_witness: bool, catching_up: bool) -> Self {
         Self {
             node_id,
@@ -61,15 +57,12 @@ impl VoterMember {
             catching_up,
         }
     }
-
     pub fn is_active_voter(&self) -> bool {
         !self.catching_up
     }
-
     pub fn is_electable_leader(&self) -> bool {
         !self.is_witness && !self.catching_up
     }
-
     pub fn to_election_member(&self) -> ElectionMember {
         let kind = if self.is_witness {
             ElectionMemberKind::Witness
@@ -114,11 +107,9 @@ impl VoterConfig {
         config.verify_quorum_intersection()?;
         Ok(config)
     }
-
     pub fn has_voting_quorum(&self, acked_node_ids: &BTreeSet<String>) -> bool {
         self.all_sets(|voters| voter_set_has_majority(voters, acked_node_ids))
     }
-
     pub fn verify_quorum_intersection(&self) -> Result<(), VoterReconfigError> {
         match self {
             Self::Single(voters) => {
@@ -136,26 +127,21 @@ impl VoterConfig {
         }
         Ok(())
     }
-
     pub fn is_electable_leader(&self, node_id: &str) -> bool {
         !self.is_witness(node_id) && self.any_member(node_id, VoterMember::is_electable_leader)
     }
-
     pub fn is_witness(&self, node_id: &str) -> bool {
         self.any_member(node_id, |m| m.is_witness)
     }
-
     pub fn active_voter_ids(&self) -> BTreeSet<String> {
         self.collect_union(active_voter_ids_in_set)
     }
-
     pub fn surviving_voters_after_region_loss(
         &self,
         removed_regions: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         self.collect_union(|voters| surviving_voter_ids_in_set(voters, removed_regions))
     }
-
     pub fn has_surviving_voting_quorum(&self, removed_regions: &BTreeSet<String>) -> bool {
         let quorum_holds = self.all_sets(|voters| {
             voter_set_has_majority(voters, &surviving_voter_ids_in_set(voters, removed_regions))
@@ -166,7 +152,6 @@ impl VoterConfig {
                 .iter()
                 .any(|id| self.is_electable_leader(id))
     }
-
     fn all_sets(&self, pred: impl Fn(&BTreeMap<String, VoterMember>) -> bool) -> bool {
         match self {
             Self::Single(voters) => pred(voters),
@@ -176,7 +161,6 @@ impl VoterConfig {
             } => pred(old_voters) && pred(new_voters),
         }
     }
-
     fn any_member(&self, node_id: &str, pred: impl Fn(&VoterMember) -> bool) -> bool {
         match self {
             Self::Single(voters) => voters.get(node_id).is_some_and(pred),
@@ -189,7 +173,6 @@ impl VoterConfig {
             }
         }
     }
-
     fn collect_union(
         &self,
         extract: impl Fn(&BTreeMap<String, VoterMember>) -> BTreeSet<String>,
@@ -385,7 +368,6 @@ impl VoterReconfigMachine {
         let cfg = VoterConfig::Single(initial_voters);
         Self::recover_from_durable_state(cfg, initial_index, None, policy)
     }
-
     pub fn recover_from_durable_state(
         committed_config: VoterConfig,
         committed_index: u64,
@@ -418,35 +400,27 @@ impl VoterReconfigMachine {
             policy,
         })
     }
-
     pub fn active_config(&self) -> &VoterConfig {
         &self.active_config
     }
-
     pub fn config_index(&self) -> u64 {
         self.config_index
     }
-
     pub fn committed_index(&self) -> u64 {
         self.committed_index
     }
-
     pub fn phase(&self) -> VoterReconfigPhase {
         self.phase
     }
-
     pub fn pending_learners(&self) -> &BTreeMap<String, VoterMember> {
         &self.pending_learners
     }
-
     pub fn current_leader(&self) -> Option<&str> {
         self.current_leader.as_deref()
     }
-
     pub fn has_in_flight_reconfig(&self) -> bool {
         self.committed_index < self.config_index || self.phase != VoterReconfigPhase::Stable
     }
-
     pub fn elect_leader(
         &mut self,
         candidate_id: &str,
@@ -463,7 +437,6 @@ impl VoterReconfigMachine {
         self.current_leader = Some(candidate_id.to_owned());
         Ok(())
     }
-
     pub fn verify_leader_in_config(&self, leader_id: &str) -> Result<(), VoterReconfigError> {
         if !self.active_config.is_electable_leader(leader_id) {
             return Err(VoterReconfigError::LeaderNotInNewConfig {
@@ -473,7 +446,6 @@ impl VoterReconfigMachine {
         }
         Ok(())
     }
-
     pub fn register_learner(&mut self, learner: VoterMember) -> Result<(), VoterReconfigError> {
         validate_member_fields(&learner.node_id, &learner)?;
         if self
@@ -487,7 +459,6 @@ impl VoterReconfigMachine {
             .insert(learner.node_id.clone(), learner);
         Ok(())
     }
-
     pub fn mark_learner_caught_up(&mut self, node_id: &str) -> Result<(), VoterReconfigError> {
         let Some(learner) = self.pending_learners.get_mut(node_id) else {
             return Err(invalid_member(node_id.to_owned(), "learner not registered"));
@@ -495,7 +466,6 @@ impl VoterReconfigMachine {
         learner.catching_up = false;
         Ok(())
     }
-
     pub fn propose_as_leader(
         &mut self,
         leader_id: &str,
@@ -504,7 +474,6 @@ impl VoterReconfigMachine {
         self.verify_leader_in_config(leader_id)?;
         self.propose(transition)
     }
-
     pub fn propose(
         &mut self,
         transition: VoterReconfigTransition,
@@ -549,7 +518,6 @@ impl VoterReconfigMachine {
             warnings,
         )
     }
-
     pub fn commit_config(
         &mut self,
         index: u64,
@@ -573,7 +541,6 @@ impl VoterReconfigMachine {
         if !self.active_config.has_voting_quorum(acked_node_ids) {
             return Err(VoterReconfigError::InsufficientQuorum);
         }
-
         self.committed_index = index;
         let mut leader_step_down = None;
         if self.committed_index == self.config_index {
@@ -593,7 +560,6 @@ impl VoterReconfigMachine {
             leader_step_down,
         })
     }
-
     pub fn finalize_joint_to_new(&mut self) -> Result<ReconfigProposalOutcome, VoterReconfigError> {
         if self.phase == VoterReconfigPhase::JointPendingCommit
             || self.committed_index < self.config_index
@@ -611,7 +577,6 @@ impl VoterReconfigMachine {
             warnings,
         )
     }
-
     pub fn rollback_uncommitted(&mut self) -> Result<VoterConfig, VoterReconfigError> {
         if self.committed_index >= self.config_index {
             return Err(invalid_transition("cannot roll back committed config"));
@@ -625,7 +590,6 @@ impl VoterReconfigMachine {
         self.step_down_if_excluded();
         Ok(self.active_config.clone())
     }
-
     fn step_down_if_excluded(&mut self) -> Option<String> {
         let excluded = self
             .current_leader
@@ -637,7 +601,6 @@ impl VoterReconfigMachine {
             None
         }
     }
-
     fn in_flight_err(&self) -> VoterReconfigError {
         VoterReconfigError::ConcurrentReconfigInFlight {
             config_index: self.config_index,
@@ -645,7 +608,6 @@ impl VoterReconfigMachine {
             phase: self.phase,
         }
     }
-
     fn require_caught_up_learner(&self, node_id: &str) -> Result<&VoterMember, VoterReconfigError> {
         match self.pending_learners.get(node_id) {
             Some(learner) if !learner.catching_up => Ok(learner),
@@ -654,7 +616,6 @@ impl VoterReconfigMachine {
             }),
         }
     }
-
     fn propose_replace_joint(
         &mut self,
         old_voters: BTreeMap<String, VoterMember>,
@@ -687,7 +648,6 @@ impl VoterReconfigMachine {
         };
         self.append_config(joint, VoterReconfigPhase::JointPendingCommit, warnings)
     }
-
     fn append_config(
         &mut self,
         next_config: VoterConfig,
@@ -739,7 +699,6 @@ impl RegionalDataMember {
             is_active: true,
         }
     }
-
     pub fn from_failure_domains(
         node_id: impl Into<String>,
         domains: &FailureDomainMap,
@@ -757,7 +716,6 @@ impl RegionalDataMember {
             is_active,
         })
     }
-
     pub fn is_eligible_strict_data_copy(&self) -> bool {
         self.is_active
             && !self.is_witness
@@ -819,7 +777,6 @@ pub fn evaluate_regional_survival(
         })
         .map(|(region, _)| region.clone())
         .collect();
-
     let strict_data_regions_available = surviving_data_regions.len();
     let strict_writes_verdict = if !voting_quorum_available {
         StrictWritesVerdict::HaltStrictWrites {
@@ -833,7 +790,6 @@ pub fn evaluate_regional_survival(
     } else {
         StrictWritesVerdict::ResumeStrict
     };
-
     assert_eq!(
         strict_writes_verdict == StrictWritesVerdict::ResumeStrict,
         voting_quorum_available && strict_data_regions_available >= MIN_STRICT_DATA_REGIONS,
@@ -1085,41 +1041,33 @@ fn surviving_voter_ids_in_set(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn id_set(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|&id| id.to_owned()).collect()
     }
-
     fn data_voters(pairs: &[(&str, &str)]) -> BTreeMap<String, VoterMember> {
         pairs
             .iter()
             .map(|&(id, reg)| (id.to_owned(), VoterMember::data_voter(id, reg)))
             .collect()
     }
-
     fn dom(spec: &str) -> FailureDomainMap {
         FailureDomainMap::parse_member_spec(spec).expect("")
     }
-
     fn add_voter(id: &str) -> VoterReconfigTransition {
         VoterReconfigTransition::AddSingleVoter { node_id: id.into() }
     }
-
     fn rm_voter(id: &str) -> VoterReconfigTransition {
         VoterReconfigTransition::RemoveSingleVoter { node_id: id.into() }
     }
-
     fn three_region_voters() -> BTreeMap<String, VoterMember> {
         data_voters(&[("a", "us-east"), ("b", "eu-west"), ("c", "ap-south")])
     }
-
     fn strict_policy() -> VoterReconfigPolicy {
         VoterReconfigPolicy {
             require_odd_voters: true,
             require_single_region_survival: true,
         }
     }
-
     fn register_caught_up(machine: &mut VoterReconfigMachine, learners: &[(&str, &str, bool)]) {
         for &(id, region, is_witness) in learners {
             machine
@@ -1128,7 +1076,6 @@ mod tests {
             machine.mark_learner_caught_up(id).expect("");
         }
     }
-
     fn quorum_masks(nodes: &[String], config: &VoterConfig) -> Vec<usize> {
         assert!(nodes.len() <= 8);
         let shift = u32::try_from(nodes.len()).expect("");
@@ -1145,13 +1092,11 @@ mod tests {
             })
             .collect()
     }
-
     fn assert_no_disjoint_quorums(config: &VoterConfig) {
         let nodes: Vec<String> = config.active_voter_ids().into_iter().collect();
         assert!(!quorum_masks(&nodes, config).is_empty());
         assert!(!has_disjoint_cross_quorum_pair(config, config));
     }
-
     fn has_disjoint_cross_quorum_pair(left: &VoterConfig, right: &VoterConfig) -> bool {
         let nodes: Vec<String> = left
             .active_voter_ids()
@@ -1161,11 +1106,9 @@ mod tests {
         let (lq, rq) = (quorum_masks(&nodes, left), quorum_masks(&nodes, right));
         lq.iter().any(|&l| rq.iter().any(|&r| (l & r) == 0))
     }
-
     fn assert_no_quorum<T: fmt::Debug + PartialEq>(res: Result<T, VoterReconfigError>) {
         assert_eq!(res, Err(VoterReconfigError::InsufficientQuorum));
     }
-
     fn assert_halt_insufficient_data(res: &RegionalSurvivalAssessment, surviving: usize) {
         assert!(res.voting_quorum_available);
         assert_eq!(res.strict_data_regions_available, surviving);
@@ -1177,7 +1120,6 @@ mod tests {
             StrictWritesVerdict::HaltStrictWrites { reason }
         );
     }
-
     fn voters_from_specs(specs: &[(&str, &str, bool)]) -> VoterConfig {
         let members: Vec<VoterMember> = specs
             .iter()
@@ -1187,7 +1129,6 @@ mod tests {
             .collect();
         VoterConfig::single_from_members(members).expect("")
     }
-
     fn two_data_plus_witness_fixture() -> (VoterConfig, BTreeMap<String, Vec<RegionalDataMember>>) {
         let voters = voters_from_specs(&[
             ("us-1", "region=us-east,zone=us-a", false),
@@ -1233,14 +1174,12 @@ mod tests {
         .collect();
         (voters, group_regional_data_members(&members))
     }
-
     #[test]
     fn single_server_add_and_remove_require_catchup_and_commit_serialization() {
         let mut m =
             VoterReconfigMachine::new(three_region_voters(), 1, VoterReconfigPolicy::default())
                 .expect("");
         m.elect_leader("a", &id_set(&["a", "b"])).expect("");
-
         assert!(matches!(
             m.propose(add_voter("d")),
             Err(VoterReconfigError::LearnerNotCaughtUp { .. })
@@ -1252,7 +1191,6 @@ mod tests {
             Err(VoterReconfigError::LearnerNotCaughtUp { .. })
         ));
         m.mark_learner_caught_up("d").expect("");
-
         let old_cfg = m.active_config().clone();
         let added = m.propose(add_voter("d")).expect("");
         assert_eq!(
@@ -1274,7 +1212,6 @@ mod tests {
         assert_no_quorum(m.commit_config(2, &id_set(&["a", "b"])));
         m.commit_config(2, &id_set(&["a", "b", "d"])).expect("");
         assert!(m.pending_learners().is_empty());
-
         let rm = m.propose_as_leader("a", rm_voter("a")).expect("");
         assert!(!has_disjoint_cross_quorum_pair(
             &added.active_config,
@@ -1292,14 +1229,12 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn joint_consensus_replaces_dead_voter_atomically_without_split_brain() {
         let initial = three_region_voters();
         let mut m = VoterReconfigMachine::new(initial.clone(), 1, strict_policy()).expect("");
         m.elect_leader("a", &id_set(&["a", "b"])).expect("");
         register_caught_up(&mut m, &[("d", "ap-south", false)]);
-
         assert_eq!(
             m.propose(add_voter("d")),
             Err(VoterReconfigError::EvenVoterCount { voter_count: 4 })
@@ -1308,7 +1243,6 @@ mod tests {
             m.propose(rm_voter("c")),
             Err(VoterReconfigError::EvenVoterCount { voter_count: 2 })
         );
-
         let target = data_voters(&[("a", "us-east"), ("b", "eu-west"), ("d", "ap-south")]);
         let joint = m
             .propose(VoterReconfigTransition::ReplaceJoint {
@@ -1326,7 +1260,6 @@ mod tests {
             &joint.active_config,
             &c_new
         ));
-
         assert!(matches!(
             m.finalize_joint_to_new(),
             Err(VoterReconfigError::ConcurrentReconfigInFlight {
@@ -1342,7 +1275,6 @@ mod tests {
         assert_eq!(done.phase, VoterReconfigPhase::Stable);
         assert_eq!(done.leader_step_down, None);
     }
-
     #[test]
     fn witness_cannot_become_leader_and_never_counts_as_data_capacity() {
         let (cfg, _) = two_data_plus_witness_fixture();
@@ -1354,7 +1286,6 @@ mod tests {
                 node_id: "n9".into(),
             })
         );
-
         let mut members = data_voters(&[("us-1", "us-east"), ("eu-1", "eu-west")]);
         members.insert(
             "ap-w".into(),
@@ -1364,7 +1295,6 @@ mod tests {
         let cfg_learner = VoterConfig::Single(members.clone());
         assert!(!cfg_learner.is_electable_leader("l1"));
         assert!(!cfg_learner.has_voting_quorum(&id_set(&["us-1", "l1"])));
-
         members.remove("l1");
         let mut m =
             VoterReconfigMachine::new(members, 1, VoterReconfigPolicy::default()).expect("");
@@ -1390,7 +1320,6 @@ mod tests {
         let res = evaluate_regional_survival(&cfg, &data, &id_set(&["us-east"]));
         assert_halt_insufficient_data(&res, 1);
     }
-
     #[test]
     fn regional_survival_policy_rejects_two_region_and_skewed_voter_layouts() {
         let two_region = data_voters(&[("n1", "us-east"), ("n2", "us-east"), ("n3", "eu-west")]);
@@ -1421,7 +1350,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn voter_reconfig_two_region_plus_witness_halts_on_region_kill_while_three_region_resumes() {
         let (two_voters, two_data) = two_data_plus_witness_fixture();
@@ -1465,7 +1393,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn voter_reconfig_survives_crash_mid_joint_consensus_without_split_brain() {
         let old_voters = three_region_voters();
@@ -1473,7 +1400,6 @@ mod tests {
         let c_old = VoterConfig::Single(old_voters.clone());
         let c_new = VoterConfig::Single(new_voters.clone());
         assert!(has_disjoint_cross_quorum_pair(&c_old, &c_new));
-
         let policy = strict_policy();
         let mut leader = VoterReconfigMachine::new(old_voters, 1, policy).expect("");
         leader.elect_leader("a", &id_set(&["a", "b"])).expect("");

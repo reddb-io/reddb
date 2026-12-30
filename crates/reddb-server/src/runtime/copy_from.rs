@@ -55,7 +55,6 @@ impl RedDBRuntime {
             std::fs::read_to_string(&copy.path).map_err(|error| failed(error.to_string()))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let mut records = CsvRecords::new(text, copy.delimiter.unwrap_or(','), '"');
-
         let contract = self.db().collection_contract_arc(&copy.table);
         let declared = contract
             .as_ref()
@@ -89,7 +88,6 @@ impl RedDBRuntime {
                 ))
             );
         }
-
         let columns: Vec<Column> = names
             .iter()
             .map(|name| match declared.iter().find(|c| &c.name == name) {

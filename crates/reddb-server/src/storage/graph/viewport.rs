@@ -112,14 +112,11 @@ impl Viewport {
     ) -> Self {
         let node_limit = request.node_limit as usize;
         let total = visits.len();
-
         let kept_count = total.min(node_limit);
         let dropped = total.saturating_sub(kept_count);
-
         let mut kept_ids: HashSet<String> = HashSet::with_capacity(kept_count);
         let mut nodes: Vec<ViewportNode> = Vec::with_capacity(kept_count);
         let mut depth_limit_hit = false;
-
         for visit in visits.into_iter().take(kept_count) {
             kept_ids.insert(visit.node.id.clone());
             if visit.frontier_truncated {
@@ -127,18 +124,15 @@ impl Viewport {
             }
             nodes.push(visit.node);
         }
-
         let edges: Vec<ViewportEdge> = edges
             .into_iter()
             .filter(|e| kept_ids.contains(&e.source) && kept_ids.contains(&e.target))
             .collect();
-
         let truncation = TruncationMeta {
             node_limit_hit: dropped > 0,
             depth_limit_hit,
             dropped_node_count: u32::try_from(dropped).unwrap_or(u32::MAX),
         };
-
         Viewport {
             collection: request.collection.clone(),
             seed_count: u32::try_from(request.selector.seed_count()).unwrap_or(u32::MAX),
@@ -152,7 +146,6 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn node(id: &str, depth: u32) -> ViewportNode {
         ViewportNode {
             id: id.into(),
@@ -162,14 +155,12 @@ mod tests {
             depth,
         }
     }
-
     fn visit(id: &str, depth: u32, frontier_truncated: bool) -> ViewportVisitInput {
         ViewportVisitInput {
             node: node(id, depth),
             frontier_truncated,
         }
     }
-
     fn edge(source: &str, target: &str) -> ViewportEdge {
         ViewportEdge {
             source: source.into(),
@@ -179,7 +170,6 @@ mod tests {
             properties: "{}".into(),
         }
     }
-
     #[test]
     fn center_request_round_trips_through_builder() {
         let req = ViewportRequest::center("friends", "alice");
@@ -188,7 +178,6 @@ mod tests {
         assert_eq!(req.depth, 1);
         assert_eq!(req.direction, ViewportDirection::Both);
         assert_eq!(req.node_limit, 256);
-
         let visits = vec![
             visit("alice", 0, false),
             visit("bob", 1, false),
@@ -196,7 +185,6 @@ mod tests {
         ];
         let edges = vec![edge("alice", "bob"), edge("alice", "carol")];
         let v = Viewport::from_visits(&req, visits, edges);
-
         assert_eq!(v.collection, "friends");
         assert_eq!(v.seed_count, 1);
         assert_eq!(v.nodes.len(), 3);
@@ -204,7 +192,6 @@ mod tests {
         assert!(v.truncation.is_complete());
         assert_eq!(v.truncation.dropped_node_count, 0);
     }
-
     #[test]
     fn nodes_and_edges_preserve_properties_and_weights() {
         let req = ViewportRequest::center("g", "n1");
@@ -228,7 +215,6 @@ mod tests {
         assert_eq!(v.edges[0].weight, Some(2.5));
         assert_eq!(v.edges[0].properties, r#"{"k":"v"}"#);
     }
-
     #[test]
     fn node_limit_truncation_prunes_dangling_edges() {
         let mut req = ViewportRequest::center("g", "a");
@@ -241,7 +227,6 @@ mod tests {
         ];
         let edges = vec![edge("a", "b"), edge("a", "c"), edge("b", "d")];
         let v = Viewport::from_visits(&req, visits, edges);
-
         assert_eq!(v.nodes.len(), 2);
         assert_eq!(
             v.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
@@ -252,7 +237,6 @@ mod tests {
         assert_eq!(v.edges.len(), 1);
         assert_eq!(v.edges[0].target, "b");
     }
-
     #[test]
     fn depth_limit_flag_set_when_frontier_truncated() {
         let req = ViewportRequest::center("g", "a");
@@ -262,7 +246,6 @@ mod tests {
         assert!(v.truncation.depth_limit_hit);
         assert!(!v.truncation.is_complete());
     }
-
     #[test]
     fn complete_response_reports_no_truncation() {
         let req = ViewportRequest::center("g", "a");
@@ -270,12 +253,10 @@ mod tests {
         assert!(v.truncation.is_complete());
         assert_eq!(v.truncation.dropped_node_count, 0);
     }
-
     #[test]
     fn large_rid_list_lookup_does_not_silently_drop_rows() {
         const N: usize = 1_024;
         let ids: Vec<String> = (0..N).map(|i| format!("rid-{i:04}")).collect();
-
         let req = ViewportRequest {
             collection: "people".into(),
             selector: ViewportSelector::Rids(ids.clone()),
@@ -295,13 +276,11 @@ mod tests {
         let visits: Vec<ViewportVisitInput> =
             ids.iter().map(|id| visit(id.as_str(), 0, false)).collect();
         let v = Viewport::from_visits(&req, visits, vec![]);
-
         assert_eq!(v.seed_count, u32::try_from(N).unwrap());
         assert_eq!(v.nodes.len(), N);
         assert!(v.truncation.is_complete());
         assert_eq!(v.truncation.dropped_node_count, 0);
     }
-
     #[test]
     fn rid_list_truncation_is_explicit_not_silent() {
         let ids: Vec<String> = (0..10).map(|i| format!("rid-{i}")).collect();
@@ -321,14 +300,12 @@ mod tests {
         assert_eq!(v.truncation.dropped_node_count, 6);
         assert_eq!(v.seed_count, 10);
     }
-
     #[test]
     fn direction_strings_are_stable() {
         assert_eq!(ViewportDirection::Outgoing.as_str(), "outgoing");
         assert_eq!(ViewportDirection::Incoming.as_str(), "incoming");
         assert_eq!(ViewportDirection::Both.as_str(), "both");
     }
-
     #[test]
     fn label_equals_selector_carries_zero_seed_ids() {
         let req = ViewportRequest {

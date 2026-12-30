@@ -20,21 +20,17 @@ impl Frame {
             payload,
         }
     }
-
     pub fn with_stream(mut self, stream_id: u16) -> Self {
         self.stream_id = stream_id;
         self
     }
-
     pub fn with_flags(mut self, flags: Flags) -> Self {
         self.flags = flags;
         self
     }
-
     pub fn encoded_len(&self) -> u32 {
         (FRAME_HEADER_SIZE + self.payload.len()) as u32
     }
-
     pub fn encoded_len_within_limit(&self) -> Option<usize> {
         self.payload
             .len()
@@ -153,7 +149,6 @@ impl MessageKind {
             _ => MessageClass::DataPlane,
         }
     }
-
     pub fn allowed_flags(&self) -> Flags {
         if self.is_handshake() {
             Flags::MORE_FRAMES
@@ -161,16 +156,13 @@ impl MessageKind {
             Flags::COMPRESSED.insert(Flags::MORE_FRAMES)
         }
     }
-
     pub fn is_handshake(&self) -> bool {
         matches!(self.class(), MessageClass::Handshake)
     }
-
     pub fn permits_flags(&self, flags: Flags) -> bool {
         let allowed = self.allowed_flags().bits();
         (flags.bits() & !allowed) == 0
     }
-
     pub fn direction(&self) -> MessageDirection {
         match self {
             Self::StreamChunk | Self::Bye | Self::Ping | Self::Pong => MessageDirection::Both,
@@ -196,7 +188,6 @@ impl MessageKind {
             _ => MessageDirection::ClientToServer,
         }
     }
-
     pub fn from_u8(byte: u8) -> Option<Self> {
         match byte {
             0x01 => Some(Self::Query),
@@ -265,23 +256,18 @@ pub struct Flags(u8);
 impl Flags {
     pub const COMPRESSED: Self = Self(0b0000_0001);
     pub const MORE_FRAMES: Self = Self(0b0000_0010);
-
     pub const fn empty() -> Self {
         Self(0)
     }
-
     pub const fn bits(self) -> u8 {
         self.0
     }
-
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
-
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
-
     pub const fn insert(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -354,7 +340,6 @@ mod catalog_tests {
         MessageKind::StreamSubscribe,
         MessageKind::StreamEventPush,
     ];
-
     #[test]
     fn class_matrix_is_pinned() {
         assert_eq!(MessageKind::Hello.class(), MessageClass::Handshake);
@@ -419,7 +404,6 @@ mod catalog_tests {
             let _ = k.class();
         }
     }
-
     #[test]
     fn allowed_flags_matrix_is_pinned() {
         let handshake = [
@@ -447,7 +431,6 @@ mod catalog_tests {
             assert!(f.contains(Flags::COMPRESSED));
         }
     }
-
     #[test]
     fn every_kind_has_unique_byte_value() {
         let mut seen = std::collections::HashSet::new();
@@ -456,7 +439,6 @@ mod catalog_tests {
             assert!(seen.insert(byte));
         }
     }
-
     #[test]
     fn from_u8_round_trips_for_every_kind() {
         for k in ALL_KINDS {
@@ -465,7 +447,6 @@ mod catalog_tests {
             assert_eq!(decoded, *k);
         }
     }
-
     #[test]
     fn permits_flags_matches_allowed_flags() {
         assert!(MessageKind::Ping.permits_flags(Flags::MORE_FRAMES));
@@ -477,7 +458,6 @@ mod catalog_tests {
         assert!(MessageKind::RowDescription.permits_flags(Flags::MORE_FRAMES));
         assert!(MessageKind::StreamEnd.permits_flags(Flags::MORE_FRAMES));
     }
-
     #[test]
     fn direction_matrix_is_pinned() {
         for k in [

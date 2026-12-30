@@ -34,15 +34,12 @@ impl Codec {
             codebook: Codebook::for_dim_bits(dim, 4),
         }
     }
-
     pub fn dim(&self) -> usize {
         self.dim
     }
-
     pub fn n_byte_groups(&self) -> usize {
         self.dim.div_ceil(2)
     }
-
     fn encode_packed(&self, vector: &[f32]) -> (Vec<u8>, f32) {
         assert_eq!(vector.len(), self.dim, "encode dimension must match codec",);
         let scale = distance::l2_norm(vector);
@@ -63,12 +60,10 @@ impl Codec {
         }
         (packed, scale)
     }
-
     pub fn encode_into(&self, storage: &mut BlockedCodeStorage, vector: &[f32]) -> EncodedVector {
         let (packed, scale) = self.encode_packed(vector);
         storage.append(&packed, scale).into()
     }
-
     pub fn scalar_score(
         &self,
         query: &[f32],
@@ -81,7 +76,6 @@ impl Codec {
             distance::DistanceMetric::InnerProduct | distance::DistanceMetric::L2 => -raw,
         }
     }
-
     pub fn score_many(
         &self,
         query: &[f32],
@@ -95,7 +89,6 @@ impl Codec {
             Err(never) => match never {},
         }
     }
-
     pub(crate) fn score_many_checked<E>(
         &self,
         query: &[f32],
@@ -104,11 +97,9 @@ impl Codec {
         mut check: impl FnMut(u64) -> Result<(), E>,
     ) -> Result<Vec<f32>, E> {
         assert_eq!(query.len(), self.dim, "Vector dimensions must match");
-
         check(0)?;
         let n_blocks = storage.n_blocks();
         let mut scores = vec![f32::NEG_INFINITY; n_blocks * BLOCK_LANES];
-
         let query_norm = distance::l2_norm(query);
         if query_norm == 0.0 {
             for b in 0..n_blocks {
@@ -125,12 +116,10 @@ impl Codec {
             check(0)?;
             return Ok(scores);
         }
-
         let normalized: Vec<f32> = query.iter().map(|v| *v / query_norm).collect();
         let rotated = self.rotation.rotate(&normalized);
         let lut = QueryLut::build(&rotated, self.codebook.centroids());
         let scorer = select_scorer();
-
         let n_byte_groups = storage.n_byte_groups();
         let mut block_scores = [0.0f32; BLOCK_LANES];
         for b in 0..n_blocks {
@@ -171,7 +160,6 @@ impl Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn checked_scoring_stops_between_blocks_for_zero_and_nonzero_queries() {
         let codec = Codec::new(2, 11);
@@ -198,7 +186,6 @@ mod tests {
             assert_eq!(charged, 32);
         }
     }
-
     #[test]
     fn encode_is_bit_exact_for_frozen_vectors() {
         let codec = Codec::new(4, 7);
@@ -212,7 +199,6 @@ mod tests {
             b.decode_lane(hb.block_idx as usize, hb.lane as usize),
         );
     }
-
     #[test]
     fn score_many_layout_indexes_by_block_lane() {
         let codec = Codec::new(2, 11);

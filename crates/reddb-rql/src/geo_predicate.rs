@@ -89,14 +89,12 @@ fn literal_f64(expr: &Expr) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::ast::Span;
-
     fn lit(value: f64) -> Expr {
         Expr::Literal {
             value: Value::Float(value),
             span: Span::synthetic(),
         }
     }
-
     fn polygon(coords: &[f64]) -> Expr {
         Expr::FunctionCall {
             name: "POLYGON".to_string(),
@@ -104,7 +102,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     fn geo_within(column: &str, polygon: Expr) -> Expr {
         Expr::FunctionCall {
             name: "GEO_WITHIN".to_string(),
@@ -121,7 +118,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     #[test]
     fn recognises_constant_polygon_call() {
         let call = geo_within("loc", polygon(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0]));
@@ -129,7 +125,6 @@ mod tests {
         assert_eq!(predicate.column, "loc");
         assert_eq!(predicate.vertices, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]);
     }
-
     #[test]
     fn rejects_non_constant_polygon() {
         let mut args: Vec<Expr> = [0.0, 0.0, 1.0, 0.0, 1.0].iter().copied().map(lit).collect();
@@ -150,13 +145,11 @@ mod tests {
         );
         assert!(geo_within_call(&call).is_none());
     }
-
     #[test]
     fn rejects_degenerate_vertex_count() {
         assert!(literal_polygon_vertices(&[lit(0.0), lit(0.0), lit(1.0), lit(1.0)]).is_none());
         assert!(literal_polygon_vertices(&[lit(0.0), lit(0.0), lit(1.0)]).is_none());
     }
-
     #[test]
     fn truth_test_only_matches_equals_true() {
         let call = geo_within("loc", polygon(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0]));

@@ -67,7 +67,6 @@ impl RuntimeBtreeIndex {
             None => self.identity.clone(),
         }
     }
-
     pub(super) fn misses_rows(&self, may_lack: &[usize]) -> bool {
         self.old_entries.read().as_ref().is_some_and(|old| {
             let found = old.without_entry.load(Ordering::Acquire);
@@ -114,7 +113,6 @@ impl RedDBRuntime {
             .map(|column| !always_there(column))
             .collect()
     }
-
     #[cfg(not(test))]
     pub(super) fn start_old_index_check(&self) {
         let mut check = OldIndexCheck::new(self);
@@ -146,7 +144,6 @@ impl RedDBRuntime {
             },
         );
     }
-
     fn count_as_complete(&self, index: &Arc<RuntimeBtreeIndex>, old: &OldEntries) -> bool {
         let indexes = self.index_store_ref();
         let Some(_no_copies) = indexes.tree_copies.try_write() else {
@@ -199,7 +196,6 @@ impl OldIndexCheck {
             next: EntityId::new(0),
         }
     }
-
     fn step(&mut self, runtime: &RedDBRuntime) -> Progress {
         let Some(indexes) = self.collections.last_mut() else {
             return Progress::Finished;

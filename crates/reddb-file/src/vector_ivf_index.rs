@@ -54,18 +54,15 @@ pub fn encode_ivf_index_frame(frame: &IvfIndexFrame) -> Vec<u8> {
     bytes.extend_from_slice(&frame.count.to_le_bytes());
     bytes.extend_from_slice(&frame.next_id.to_le_bytes());
     bytes.extend_from_slice(&(frame.lists.len() as u32).to_le_bytes());
-
     for list in &frame.lists {
         bytes.extend_from_slice(&(list.centroid.len() as u32).to_le_bytes());
         for value in &list.centroid {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-
         bytes.extend_from_slice(&(list.ids.len() as u32).to_le_bytes());
         for id in &list.ids {
             bytes.extend_from_slice(&id.to_le_bytes());
         }
-
         bytes.extend_from_slice(&(list.vectors.len() as u32).to_le_bytes());
         for vector in &list.vectors {
             bytes.extend_from_slice(&(vector.len() as u32).to_le_bytes());
@@ -74,7 +71,6 @@ pub fn encode_ivf_index_frame(frame: &IvfIndexFrame) -> Vec<u8> {
             }
         }
     }
-
     bytes
 }
 
@@ -85,7 +81,6 @@ pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFra
     if bytes[0..4] != IVF_INDEX_MAGIC {
         return Err(IvfIndexFrameError::InvalidMagic);
     }
-
     let mut pos = 4usize;
     let n_lists = read_u32(bytes, &mut pos, "n_lists")?;
     let n_probes = read_u32(bytes, &mut pos, "n_probes")?;
@@ -96,7 +91,6 @@ pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFra
     let count = read_u64(bytes, &mut pos, "count")?;
     let next_id = read_u64(bytes, &mut pos, "next_id")?;
     let list_count = read_u32(bytes, &mut pos, "list_count")?;
-
     let mut lists = Vec::new();
     for _ in 0..list_count {
         let centroid_len = read_u32(bytes, &mut pos, "centroid_len")?;
@@ -104,13 +98,11 @@ pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFra
         for _ in 0..centroid_len {
             centroid.push(read_f32(bytes, &mut pos, "centroid")?);
         }
-
         let id_count = read_u32(bytes, &mut pos, "id_count")?;
         let mut ids = Vec::new();
         for _ in 0..id_count {
             ids.push(read_u64(bytes, &mut pos, "id")?);
         }
-
         let vector_count = read_u32(bytes, &mut pos, "vector_count")?;
         let mut vectors = Vec::new();
         for _ in 0..vector_count {
@@ -121,14 +113,12 @@ pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFra
             }
             vectors.push(vector);
         }
-
         lists.push(IvfListFrame {
             centroid,
             ids,
             vectors,
         });
     }
-
     Ok(IvfIndexFrame {
         n_lists,
         n_probes,
@@ -217,7 +207,6 @@ fn read_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_frame() -> IvfIndexFrame {
         IvfIndexFrame {
             n_lists: 4,
@@ -242,7 +231,6 @@ mod tests {
             ],
         }
     }
-
     #[test]
     fn ivf_index_frame_round_trips() {
         let frame = sample_frame();
@@ -251,7 +239,6 @@ mod tests {
         assert_eq!(decoded, frame);
         assert_eq!(encode_ivf_index_frame(&decoded), encoded);
     }
-
     #[test]
     fn ivf_index_frame_pins_byte_layout() {
         let frame = sample_frame();
@@ -261,7 +248,6 @@ mod tests {
         let trained_off = 4 + 4 * 4 + 4;
         assert_eq!(encoded[trained_off], 1);
     }
-
     #[test]
     fn ivf_index_frame_rejects_bad_input() {
         assert_eq!(
@@ -280,7 +266,6 @@ mod tests {
             Err(IvfIndexFrameError::Truncated { .. })
         ));
     }
-
     #[test]
     fn ivf_index_frame_does_not_preallocate_untrusted_counts() {
         let mut frame = sample_frame();
@@ -288,7 +273,6 @@ mod tests {
         let mut encoded = encode_ivf_index_frame(&frame);
         let list_count_off = IVF_INDEX_HEADER_LEN - 4;
         encoded[list_count_off..list_count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-
         assert!(matches!(
             decode_ivf_index_frame(&encoded),
             Err(IvfIndexFrameError::Truncated { .. })

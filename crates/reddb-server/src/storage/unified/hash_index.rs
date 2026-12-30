@@ -24,11 +24,9 @@ impl HashCandidates {
             owner: Some(owner),
         }
     }
-
     pub(crate) fn as_mut_slice(&mut self) -> &mut [EntityId] {
         &mut self.ids
     }
-
     pub fn truncate(&mut self, len: usize) {
         self.ids.truncate(len);
     }
@@ -511,7 +509,6 @@ impl CompactPostings<TailBoundedPostings> {
             Self::Many(postings) => postings.replace_first(old_id, new_id),
         }
     }
-
     #[cfg(test)]
     #[inline]
     pub(crate) fn retain<F>(&mut self, mut keep: F)
@@ -741,7 +738,6 @@ impl ManyPostingSkewCounters {
             }
         }
     }
-
     fn snapshot(&self) -> ManyPostingSkewSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
         ManyPostingSkewSnapshot {
@@ -851,7 +847,6 @@ impl HashIndex {
             many_sample_seq: 0,
         }
     }
-
     pub fn reserve(&mut self, additional: usize) {
         if self.paged.is_some() || additional == 0 {
             return;
@@ -864,7 +859,6 @@ impl HashIndex {
             HashIndexEntries::Generic(map) => map.reserve(additional),
         }
     }
-
     fn ensure_generic(&mut self) {
         if matches!(self.entries, HashIndexEntries::Generic(_)) {
             return;
@@ -887,14 +881,12 @@ impl HashIndex {
         };
         self.entries = HashIndexEntries::Generic(generic);
     }
-
     pub fn insert_slice(&mut self, key: &[u8], entity_id: EntityId) -> Result<(), HashIndexError> {
         if let Some(sample) = self.insert_slice_with_sample(key, entity_id)? {
             record_many_posting_sample(sample);
         }
         Ok(())
     }
-
     fn insert_slice_with_sample(
         &mut self,
         key: &[u8],
@@ -972,14 +964,12 @@ impl HashIndex {
         self.key_count += 1;
         Ok(None)
     }
-
     pub fn insert(&mut self, key: Vec<u8>, entity_id: EntityId) -> Result<(), HashIndexError> {
         if let Some(sample) = self.insert_with_sample(key, entity_id)? {
             record_many_posting_sample(sample);
         }
         Ok(())
     }
-
     fn insert_with_sample(
         &mut self,
         key: Vec<u8>,
@@ -1024,7 +1014,6 @@ impl HashIndex {
         }
         Ok(sample)
     }
-
     pub fn get(&self, key: &[u8]) -> &[EntityId] {
         match &self.entries {
             HashIndexEntries::Empty => &[],
@@ -1035,7 +1024,6 @@ impl HashIndex {
             HashIndexEntries::Generic(map) => map.get(key).map(|v| v.as_slice()).unwrap_or(&[]),
         }
     }
-
     pub fn replace_entity_id(&mut self, key: &[u8], old_id: EntityId, new_id: EntityId) -> bool {
         if self.paged.is_some() {
             return true;
@@ -1064,7 +1052,6 @@ impl HashIndex {
             }
         }
     }
-
     pub fn remove(&mut self, key: &[u8], entity_id: EntityId) -> bool {
         match &mut self.entries {
             HashIndexEntries::Empty => false,
@@ -1101,7 +1088,6 @@ impl HashIndex {
             }
         }
     }
-
     pub fn remove_entity(&mut self, entity_id: EntityId) {
         match &mut self.entries {
             HashIndexEntries::Empty => {}
@@ -1136,7 +1122,6 @@ impl HashIndex {
             }
         }
     }
-
     pub fn contains_key(&self, key: &[u8]) -> bool {
         match &self.entries {
             HashIndexEntries::Empty => false,
@@ -1148,7 +1133,6 @@ impl HashIndex {
             }
         }
     }
-
     pub fn len(&self) -> usize {
         match &self.entries {
             HashIndexEntries::Empty => 0,
@@ -1156,21 +1140,17 @@ impl HashIndex {
             HashIndexEntries::Generic(map) => map.len(),
         }
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     pub fn entry_count(&self) -> usize {
         self.key_count
     }
-
     pub fn clear(&mut self) {
         self.entries = HashIndexEntries::Empty;
         self.key_count = 0;
         self.entry_memory_bytes = 0;
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.entry_memory_bytes
@@ -1253,7 +1233,6 @@ impl ShardedHashIndex {
             }),
         }
     }
-
     fn new_paged(provider: Arc<dyn PagedHashIndex>) -> Self {
         Self {
             unique: false,
@@ -1297,7 +1276,6 @@ impl ShardedHashIndex {
         let shard = self.shard_for(key).read();
         Some(visit(shard.get(key)))
     }
-
     pub(crate) fn lookup_owned_direct(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
         if let Some(provider) = &self.paged {
             return provider.lookup(key);
@@ -1305,7 +1283,6 @@ impl ShardedHashIndex {
         let shard = self.shard_for(key).read();
         Ok(shard.get(key).to_vec().into())
     }
-
     pub(crate) fn try_lookup_paged_entities_direct(
         &self,
         runtime: &crate::RedDBRuntime,
@@ -1318,7 +1295,6 @@ impl ShardedHashIndex {
         };
         provider.try_lookup_entities_with(runtime, manager, key, &mut visit)
     }
-
     pub(crate) fn precheck_published_packed(
         &self,
         buf: &[u8],
@@ -1329,7 +1305,6 @@ impl ShardedHashIndex {
             None => PublishedPackedPrecheck::NotPaged,
         }
     }
-
     pub(crate) fn any_key_present_packed_with_precheck(
         &self,
         buf: &[u8],
@@ -1350,7 +1325,6 @@ impl ShardedHashIndex {
         }
         self.any_key_present_packed(buf, ranges)
     }
-
     pub(crate) fn any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
         if let Some(provider) = &self.paged {
             return provider
@@ -1382,7 +1356,6 @@ impl ShardedHashIndex {
         }
         false
     }
-
     pub(crate) fn insert_packed_batch(
         &self,
         buf: &[u8],
@@ -1417,7 +1390,6 @@ impl ShardedHashIndex {
         }
         Ok(())
     }
-
     pub(crate) fn remove_packed_batch(
         &self,
         buf: &[u8],
@@ -1453,13 +1425,11 @@ impl ShardedHashIndex {
             }
         }
     }
-
     pub(crate) fn adopt_for_update(&self, key: &[u8], old_id: EntityId) {
         if let Some(provider) = &self.paged {
             provider.overlay_adopt_raw(key, old_id);
         }
     }
-
     pub(crate) fn insert_for_update(
         &self,
         key: &[u8],
@@ -1471,7 +1441,6 @@ impl ShardedHashIndex {
         }
         self.shard_for(key).write().insert_slice(key, new_id)
     }
-
     pub(crate) fn remove_for_update(&self, key: &[u8], old_id: EntityId) {
         if let Some(provider) = &self.paged {
             provider.overlay_delete_raw(old_id);
@@ -1480,7 +1449,6 @@ impl ShardedHashIndex {
         }
         self.shard_for(key).write().remove(key, old_id);
     }
-
     pub(crate) fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
         if let Some(provider) = &self.paged {
             return provider.try_contains_key(key);
@@ -1491,7 +1459,6 @@ impl ShardedHashIndex {
     fn shard_for(&self, key: &[u8]) -> &RwLock<HashIndex> {
         &self.shards[Self::shard_index(key)].0
     }
-
     pub fn reserve(&self, additional: usize) {
         if self.paged.is_some() || additional < HASH_INDEX_SHARDS {
             return;
@@ -1501,7 +1468,6 @@ impl ShardedHashIndex {
             shard.0.write().reserve(per_shard);
         }
     }
-
     pub fn insert_slice(&self, key: &[u8], entity_id: EntityId) -> Result<(), HashIndexError> {
         if self.paged.is_some() {
             return Ok(());
@@ -1515,7 +1481,6 @@ impl ShardedHashIndex {
         }
         Ok(())
     }
-
     pub fn insert(&self, key: Vec<u8>, entity_id: EntityId) -> Result<(), HashIndexError> {
         if self.paged.is_some() {
             return Ok(());
@@ -1529,7 +1494,6 @@ impl ShardedHashIndex {
         }
         Ok(())
     }
-
     pub fn replace_entity_id(&self, key: &[u8], old_id: EntityId, new_id: EntityId) -> bool {
         if self.paged.is_some() {
             return false;
@@ -1538,29 +1502,24 @@ impl ShardedHashIndex {
             .write()
             .replace_entity_id(key, old_id, new_id)
     }
-
     pub fn remove(&self, key: &[u8], entity_id: EntityId) -> bool {
         if self.paged.is_some() {
             return false;
         }
         self.shard_for(key).write().remove(key, entity_id)
     }
-
     pub fn contains_key(&self, key: &[u8]) -> bool {
         if self.paged.is_some() {
             return false;
         }
         self.shard_for(key).read().contains_key(key)
     }
-
     fn distinct_key_count(&self) -> usize {
         self.shards.iter().map(|s| s.0.read().len()).sum()
     }
-
     fn total_entry_count(&self) -> usize {
         self.shards.iter().map(|s| s.0.read().entry_count()).sum()
     }
-
     fn memory_bytes(&self) -> usize {
         if self.paged.is_some() {
             return 0;
@@ -1615,7 +1574,6 @@ impl HashIndexManager {
                 name: index_name.to_string(),
             })
     }
-
     pub(crate) fn merge_prepared_indexes(&self, prepared: Self) {
         let prepared_has_paged = prepared
             .has_paged
@@ -1631,7 +1589,6 @@ impl HashIndexManager {
         self.topology_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
         let prepared_has_paged = prepared
             .has_paged
@@ -1646,7 +1603,6 @@ impl HashIndexManager {
         self.topology_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-
     pub(crate) fn clear(&self) {
         self.indices.write().clear();
         self.has_paged
@@ -1654,7 +1610,6 @@ impl HashIndexManager {
         self.topology_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-
     pub fn new() -> Self {
         Self {
             indices: RwLock::new(HashMap::new()),
@@ -1663,7 +1618,6 @@ impl HashIndexManager {
             topology_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
-
     pub fn create_index(&self, config: &HashIndexConfig) -> Result<(), HashIndexError> {
         let mut indices = self.indices.write();
         indices
@@ -1677,7 +1631,6 @@ impl HashIndexManager {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
-
     pub fn drop_index(&self, collection: &str, name: &str) -> bool {
         let mut indices = self.indices.write();
         let removed = indices
@@ -1693,7 +1646,6 @@ impl HashIndexManager {
         }
         removed
     }
-
     pub fn insert(
         &self,
         collection: &str,
@@ -1704,7 +1656,6 @@ impl HashIndexManager {
         let handle = self.get_index_handle(collection, index_name)?;
         handle.insert(key, entity_id)
     }
-
     pub fn insert_slice(
         &self,
         collection: &str,
@@ -1715,7 +1666,6 @@ impl HashIndexManager {
         let handle = self.get_index_handle(collection, index_name)?;
         handle.insert_slice(key, entity_id)
     }
-
     pub fn replace_entity_id(
         &self,
         collection: &str,
@@ -1727,7 +1677,6 @@ impl HashIndexManager {
         let handle = self.get_index_handle(collection, index_name)?;
         Ok(handle.replace_entity_id(key, old_id, new_id))
     }
-
     pub fn with_index_mut<R>(
         &self,
         collection: &str,
@@ -1737,7 +1686,6 @@ impl HashIndexManager {
         let handle = self.get_index_handle(collection, index_name)?;
         f(&handle)
     }
-
     pub fn with_index<R>(
         &self,
         collection: &str,
@@ -1752,7 +1700,6 @@ impl HashIndexManager {
             .cloned();
         f(handle.as_deref())
     }
-
     pub(crate) fn install_paged(
         &self,
         collection: &str,
@@ -1769,11 +1716,9 @@ impl HashIndexManager {
         self.topology_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-
     pub(crate) fn has_paged_providers(&self) -> bool {
         self.has_paged.load(std::sync::atomic::Ordering::Acquire)
     }
-
     fn paged_providers(&self, collection: Option<&str>) -> Vec<Arc<dyn PagedHashIndex>> {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return Vec::new();
@@ -1796,13 +1741,11 @@ impl HashIndexManager {
                 .collect()
         }
     }
-
     pub(crate) fn note_paged_retired(&self, collection: &str, entity_id: EntityId) {
         for provider in self.paged_providers(Some(collection)) {
             provider.note_retired(entity_id);
         }
     }
-
     pub(crate) fn paged_overlay_insert(
         &self,
         collection: &str,
@@ -1813,7 +1756,6 @@ impl HashIndexManager {
             provider.overlay_insert(entity_id, fields);
         }
     }
-
     pub(crate) fn paged_overlay_adopt(
         &self,
         collection: &str,
@@ -1824,7 +1766,6 @@ impl HashIndexManager {
             provider.overlay_adopt(entity_id, fields);
         }
     }
-
     pub(crate) fn paged_overlay_insert_columnar_batch(
         &self,
         collection: &str,
@@ -1856,7 +1797,6 @@ impl HashIndexManager {
             }
         }
     }
-
     pub(crate) fn paged_overlay_delete(
         &self,
         collection: &str,
@@ -1867,7 +1807,6 @@ impl HashIndexManager {
             provider.overlay_delete(entity_id, fields);
         }
     }
-
     pub(crate) fn paged_overlay_update(
         &self,
         collection: &str,
@@ -1879,7 +1818,6 @@ impl HashIndexManager {
             provider.overlay_update(entity_id, old_fields, new_fields);
         }
     }
-
     pub(crate) fn clear_paged_retired(&self, deferred: &DeferredRowsByCollection) {
         let providers: Vec<(String, Arc<dyn PagedHashIndex>)> = self
             .indices
@@ -1898,7 +1836,6 @@ impl HashIndexManager {
             provider.clear_retired(deferred_rows_of(deferred, &collection));
         }
     }
-
     pub(crate) fn is_paged(&self, collection: &str, name: &str) -> bool {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return false;
@@ -1909,7 +1846,6 @@ impl HashIndexManager {
             .and_then(|indexes| indexes.get(name))
             .is_some_and(|handle| handle.paged.is_some())
     }
-
     pub(crate) fn lookup_paged_integer_range(
         &self,
         collection: &str,
@@ -1930,7 +1866,6 @@ impl HashIndexManager {
             None => Ok(None),
         }
     }
-
     pub(crate) fn lookup_resident(
         &self,
         collection: &str,
@@ -1944,7 +1879,6 @@ impl HashIndexManager {
         let shard = handle.shard_for(key).read();
         Ok(Some(shard.get(key).to_vec()))
     }
-
     pub(crate) fn lookup_resident_with<R>(
         &self,
         collection: &str,
@@ -1959,7 +1893,6 @@ impl HashIndexManager {
         let shard = handle.shard_for(key).read();
         Ok(Some(visit(shard.get(key))))
     }
-
     pub(crate) fn lookup_resident_many_with<'a>(
         &self,
         collection: &str,
@@ -1980,7 +1913,6 @@ impl HashIndexManager {
         }
         Ok(Some(()))
     }
-
     pub fn lookup(
         &self,
         collection: &str,
@@ -1991,14 +1923,12 @@ impl HashIndexManager {
             HashIndexError::Read("paged HASH requires an owned candidate result".into())
         })
     }
-
     pub(crate) fn sample_candidate_memory(&self) -> Result<(), HashIndexError> {
         if let Some(admission) = self.candidate_admission.get() {
             admission.sample()?;
         }
         Ok(())
     }
-
     pub(crate) fn reserve_candidate_memory(
         &self,
         bytes: usize,
@@ -2011,14 +1941,12 @@ impl HashIndexManager {
             .map(|admission| admission.reserve(bytes))
             .transpose()
     }
-
     pub(crate) fn install_candidate_admission(&self, admission: Arc<dyn HashCandidateAdmission>) {
         assert!(
             self.candidate_admission.set(admission).is_ok(),
             "invariant: runtime candidate admission is installed once"
         );
     }
-
     pub(crate) fn lookup_owned(
         &self,
         collection: &str,
@@ -2028,7 +1956,6 @@ impl HashIndexManager {
         self.lookup_candidates(collection, index_name, std::iter::once(key), Some(key))
             .map(|result| result.expect("invariant: a point lookup admits every backing"))
     }
-
     pub(crate) fn lookup_join_batch(
         &self,
         collection: &str,
@@ -2049,7 +1976,6 @@ impl HashIndexManager {
             None => Ok(None),
         }
     }
-
     pub(crate) fn lookup_union_owned<I, K>(
         &self,
         collection: &str,
@@ -2062,7 +1988,6 @@ impl HashIndexManager {
     {
         self.lookup_candidates(collection, index_name, keys, None)
     }
-
     fn lookup_candidates<I, K>(
         &self,
         collection: &str,
@@ -2162,7 +2087,6 @@ impl HashIndexManager {
             return Ok(Some(HashCandidates { ids, owner }));
         }
     }
-
     pub fn remove(
         &self,
         collection: &str,
@@ -2173,7 +2097,6 @@ impl HashIndexManager {
         let handle = self.get_index_handle(collection, index_name)?;
         Ok(handle.remove(key, entity_id))
     }
-
     pub fn list_indices(&self, collection: &str) -> Vec<String> {
         let indices = self.indices.read();
         indices
@@ -2182,7 +2105,6 @@ impl HashIndexManager {
             .flat_map(|indexes| indexes.keys().cloned())
             .collect()
     }
-
     pub fn index_stats(&self, collection: &str, name: &str) -> Option<HashIndexStats> {
         let handle = self
             .indices
@@ -2199,7 +2121,6 @@ impl HashIndexManager {
             memory_bytes: handle.memory_bytes(),
         })
     }
-
     pub fn memory_bytes(&self) -> u64 {
         let handles: Vec<Arc<ShardedHashIndex>> = self
             .indices
@@ -2236,7 +2157,6 @@ mod admission_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn backing_probes_allocate_nothing_and_collection_replacement_is_isolated() {
         struct NoReadProvider;
@@ -2248,7 +2168,6 @@ mod tests {
                 0
             }
         }
-
         let manager = HashIndexManager::new();
         let config = HashIndexConfig {
             collection: "resident".into(),
@@ -2265,7 +2184,6 @@ mod tests {
             assert!(!manager.is_paged("missing", "shared_name"));
         });
         assert_eq!(allocations.allocs, 0);
-
         let replacement = HashIndexManager::new();
         replacement.install_paged("resident", "replacement", Arc::new(NoReadProvider));
         manager.replace_collection_from("resident", replacement);
@@ -2277,7 +2195,6 @@ mod tests {
         assert!(!manager.indices.read().contains_key("resident"));
         assert!(manager.is_paged("paged", "shared_name"));
     }
-
     fn assert_memory_accounting(index: &HashIndex) {
         let entries_bytes = match &index.entries {
             HashIndexEntries::Empty => 0,
@@ -2299,7 +2216,6 @@ mod tests {
         let recomputed = std::mem::size_of::<HashIndex>() + entries_bytes;
         assert_eq!(index.memory_bytes(), recomputed);
     }
-
     #[test]
     fn memory_accounting_tracks_duplicates_removal_and_clear() {
         for unique in [false, true] {
@@ -2327,19 +2243,16 @@ mod tests {
             assert_memory_accounting(&index);
         }
     }
-
     #[test]
     fn test_hash_index_basic() {
         let mut idx = HashIndex::new(false);
         idx.insert(b"alice".to_vec(), EntityId::new(1)).unwrap();
         idx.insert(b"bob".to_vec(), EntityId::new(2)).unwrap();
-
         assert_eq!(idx.get(b"alice"), &[EntityId::new(1)]);
         assert_eq!(idx.get(b"bob"), &[EntityId::new(2)]);
         assert!(idx.get(b"charlie").is_empty());
         assert_eq!(idx.len(), 2);
     }
-
     #[test]
     fn test_hash_index_multi_value() {
         let mut idx = HashIndex::new(false);
@@ -2349,46 +2262,37 @@ mod tests {
             .unwrap();
         idx.insert(b"status_active".to_vec(), EntityId::new(3))
             .unwrap();
-
         assert_eq!(idx.get(b"status_active").len(), 3);
     }
-
     #[test]
     fn test_hash_index_unique() {
         let mut idx = HashIndex::new(true);
         idx.insert(b"email".to_vec(), EntityId::new(1)).unwrap();
-
         let result = idx.insert(b"email".to_vec(), EntityId::new(2));
         assert_eq!(result, Err(HashIndexError::DuplicateKey));
     }
-
     #[test]
     fn test_hash_index_remove() {
         let mut idx = HashIndex::new(false);
         idx.insert(b"key".to_vec(), EntityId::new(1)).unwrap();
         idx.insert(b"key".to_vec(), EntityId::new(2)).unwrap();
-
         assert!(idx.remove(b"key", EntityId::new(1)));
         assert_eq!(idx.get(b"key"), &[EntityId::new(2)]);
-
         assert!(idx.remove(b"key", EntityId::new(2)));
         assert!(idx.get(b"key").is_empty());
         assert!(idx.is_empty());
     }
-
     #[test]
     fn test_hash_index_remove_entity() {
         let mut idx = HashIndex::new(false);
         idx.insert(b"a".to_vec(), EntityId::new(1)).unwrap();
         idx.insert(b"b".to_vec(), EntityId::new(1)).unwrap();
         idx.insert(b"c".to_vec(), EntityId::new(2)).unwrap();
-
         idx.remove_entity(EntityId::new(1));
         assert!(idx.get(b"a").is_empty());
         assert!(idx.get(b"b").is_empty());
         assert_eq!(idx.get(b"c"), &[EntityId::new(2)]);
     }
-
     #[test]
     fn test_hash_index_manager() {
         let mgr = HashIndexManager::new();
@@ -2399,7 +2303,6 @@ mod tests {
             unique: true,
         })
         .unwrap();
-
         mgr.insert(
             "users",
             "idx_email",
@@ -2414,15 +2317,12 @@ mod tests {
             EntityId::new(2),
         )
         .unwrap();
-
         let results = mgr.lookup("users", "idx_email", b"alice@test.com").unwrap();
         assert_eq!(results, vec![EntityId::new(1)]);
-
         let stats = mgr.index_stats("users", "idx_email").unwrap();
         assert_eq!(stats.distinct_keys, 2);
         assert!(stats.unique);
     }
-
     #[test]
     fn test_hash_index_manager_recovers_from_poisoned_lock() {
         let mgr = HashIndexManager::new();
@@ -2433,12 +2333,10 @@ mod tests {
             unique: false,
         })
         .unwrap();
-
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = mgr.indices.write();
             panic!();
         }));
-
         mgr.insert(
             "users",
             "idx_email",
@@ -2446,21 +2344,17 @@ mod tests {
             EntityId::new(1),
         )
         .unwrap();
-
         assert_eq!(
             mgr.lookup("users", "idx_email", b"alice@test.com").unwrap(),
             vec![EntityId::new(1)]
         );
     }
-
     #[test]
     fn test_hash_index_manager_lookup_missing_index_returns_error() {
         let mgr = HashIndexManager::new();
-
         let err = mgr
             .lookup("users", "idx_missing", b"alice@test.com")
             .expect_err("lookup should fail when the index does not exist");
-
         assert_eq!(
             err,
             HashIndexError::MissingIndex {
@@ -2469,7 +2363,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn test_hash_index_fixed8_unique_and_transparent_generic_promotion() {
         let mut unique_idx = HashIndex::new(true);
@@ -2514,7 +2407,6 @@ mod tests {
             &[EntityId::new(1), EntityId::new(2)]
         );
     }
-
     #[test]
     fn test_replace_entity_id_swaps_in_place_and_preserves_fixed8() {
         let mgr = HashIndexManager::new();
@@ -2561,7 +2453,6 @@ mod tests {
             vec![EntityId::new(99)]
         );
     }
-
     #[test]
     fn selection_pilot2_passive_many_posting_sampling_tracks_length_duplicates_and_lag_off_lock() {
         assert_eq!(std::mem::size_of::<CompactPostings>(), 16);
@@ -2572,7 +2463,6 @@ mod tests {
         assert!(!dup);
         assert_eq!(s_above.lag, Some(ManyPostingLagClass::AboveMax));
         local.record(s_above);
-
         let (dup, s_w64_tail) = probe_many_posting(&ids, EntityId::new(2975), true);
         assert!(!dup);
         assert_eq!(
@@ -2580,7 +2470,6 @@ mod tests {
             Some(ManyPostingLagClass::WithinWindow64AndTail256)
         );
         local.record(s_w64_tail);
-
         let (dup, s_tail_only) = probe_many_posting(&ids, EntityId::new(1505), true);
         assert!(!dup);
         assert_eq!(
@@ -2588,7 +2477,6 @@ mod tests {
             Some(ManyPostingLagClass::WithinTail256Only)
         );
         local.record(s_tail_only);
-
         let (dup, s_outside) = probe_many_posting(&ids, EntityId::new(205), true);
         assert!(!dup);
         assert_eq!(s_outside.lag, Some(ManyPostingLagClass::OutsideTail256));
@@ -2605,7 +2493,6 @@ mod tests {
             Some(ManyPostingLagClass::WithinWindow64Only)
         );
         local.record(s_w64_only);
-
         let snap = local.snapshot();
         assert_eq!(snap.many_inserts_total, 6);
         assert_eq!(snap.many_duplicates_total, 1);
@@ -2631,7 +2518,6 @@ mod tests {
             unique: false,
         })
         .unwrap();
-
         let before = hash_index_many_posting_skew_snapshot();
         for i in 1..=32i64 {
             mgr.insert_slice(
@@ -2666,7 +2552,6 @@ mod tests {
         assert_eq!(postings[0], EntityId::new(4));
         assert_eq!(postings[299], EntityId::new(1200));
     }
-
     #[test]
     fn tail_bounded_postings_matches_stock_across_120k_randomized_mutations_and_extremes() {
         assert_eq!(std::mem::size_of::<CompactPostings>(), 16);
@@ -2678,7 +2563,6 @@ mod tests {
         assert_eq!(MANY_POSTING_BOX_BYTES, 40);
         #[cfg(target_arch = "wasm32")]
         assert_eq!(MANY_POSTING_BOX_BYTES, 32);
-
         let mut stock: Vec<EntityId> = Vec::new();
         let mut bounded: CompactPostings<TailBoundedPostings> = CompactPostings::Empty;
         let mut state = 12_937_913u64;
@@ -2688,7 +2572,6 @@ mod tests {
             state ^= state << 17;
             state
         };
-
         for i in 0..120_000usize {
             let r = next_rand();
             let id = EntityId::new(match r % 20 {
@@ -2702,7 +2585,6 @@ mod tests {
                 .get((r as usize >> 8) % stock.len().max(1))
                 .copied()
                 .unwrap_or(id);
-
             assert_eq!(stock.contains(&id), bounded.contains(&id));
             match i % 19 {
                 0..=3 => {
@@ -2743,7 +2625,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn tail_bounded_postings_boundary_swaps_replacements_and_stale_high_fallback() {
         let mut t: CompactPostings<TailBoundedPostings> = CompactPostings::Empty;
@@ -2776,7 +2657,6 @@ mod tests {
         assert_eq!(stale.get(key).len(), 300);
         assert_memory_accounting(&stale);
     }
-
     #[test]
     fn tail_bounded_postings_eliminates_quadratic_skew_on_32k_ordered_and_window_shuffled_keys() {
         let mut state = 878_163u64;
@@ -2786,7 +2666,6 @@ mod tests {
             state ^= state << 17;
             state
         };
-
         for window in [1usize, 32, 256] {
             let mut ids: Vec<u64> = (1..=32_768u64).collect();
             for chunk in ids.chunks_mut(window) {

@@ -158,7 +158,6 @@ fn batch_happy_path_commits_every_row() {
     let (status, response) = http_post(&addr, "/collections/events/batch", body, None);
     assert_eq!(status, 200);
     assert!(response.contains("\"count\":3"));
-
     let (scan_status, scan_body) = http_get(&addr, "/collections/events/scan");
     assert_eq!(scan_status, 200);
     assert!(scan_body.contains("alpha"));
@@ -176,7 +175,6 @@ fn batch_idempotency_key_replay_does_not_re_execute() {
     let (s2, r2) = http_post(&addr, "/collections/events/batch", body2, Some("k-abc"));
     assert_eq!(s2, 200);
     assert_eq!(r1, r2);
-
     let (_, scan_body) = http_get(&addr, "/collections/events/scan");
     assert!(scan_body.contains("only-once"));
     assert!(!scan_body.contains("should-not-land"));
@@ -202,14 +200,12 @@ fn concurrent_retries_with_one_key_commit_once() {
             )
         }));
     }
-
     let responses: Vec<_> = handles
         .into_iter()
         .map(|handle| handle.join().expect(""))
         .collect();
     assert!(responses.iter().all(|(status, _)| *status == 200));
     assert!(responses.iter().all(|(_, body)| body == &responses[0].1));
-
     let (scan_status, scan_body) = http_get(&addr, "/collections/events/scan");
     assert_eq!(scan_status, 200);
     assert!(scan_body.contains("\"total\":1"));
@@ -220,7 +216,6 @@ fn same_key_in_two_databases_does_not_cross_contaminate() {
     let (_first_dir, first_addr) = spawn_server("idem-db-one");
     let (_second_dir, second_addr) = spawn_server("idem-db-two");
     let key = Some("same-token-different-databases");
-
     let (first_status, _) = http_post(
         &first_addr,
         "/collections/events/batch",
@@ -235,7 +230,6 @@ fn same_key_in_two_databases_does_not_cross_contaminate() {
     );
     assert_eq!(first_status, 200);
     assert_eq!(second_status, 200);
-
     let (_, first_scan) = http_get(&first_addr, "/collections/events/scan");
     let (_, second_scan) = http_get(&second_addr, "/collections/events/scan");
     assert!(first_scan.contains("database-one"));
@@ -250,7 +244,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
     let path = dir.join("data.rdb");
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-
     let mut first = spawn_server_process(&path, port);
     wait_until_listening(&mut first, &addr);
     let (ddl_status, ddl_body) = http_post(
@@ -260,7 +253,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
         None,
     );
     assert_eq!(ddl_status, 200);
-
     let first_body = r#"[{"fields": {"id": 10, "name": "committed-before-response-loss"}}]"#;
     let (first_status, first_response) = http_post(
         &addr,
@@ -269,7 +261,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
         Some("lost-response-token"),
     );
     assert_eq!(first_status, 200);
-
     let wal_path = reddb_file::unified_wal_path(&path);
     let atomic_batch = WalReader::open(&wal_path)
         .expect("")
@@ -292,7 +283,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
         .iter()
         .any(|action| contains_bytes(action, b"red.batch.idempotency")));
     first.stop();
-
     let mut second = spawn_server_process(&path, port);
     wait_until_listening(&mut second, &addr);
     let retry_body = r#"[{"fields": {"id": 99, "name": "must-not-be-inserted"}}]"#;
@@ -304,7 +294,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
     );
     assert_eq!(retry_status, 200);
     assert_eq!(retry_response, first_response);
-
     let (scan_status, scan_body) = http_get(&addr, "/collections/events/scan");
     assert_eq!(scan_status, 200);
     assert!(scan_body.contains("committed-before-response-loss"));
@@ -323,7 +312,6 @@ fn batch_row_failure_rolls_back_whole_batch() {
     assert_eq!(status, 400);
     assert!(response.contains("\"row_index\":1"));
     assert!(response.contains("RowParseFailure"));
-
     let (_, scan_body) = http_get(&addr, "/collections/events/scan");
     assert!(!scan_body.contains("\"name\":\"first\""));
 }

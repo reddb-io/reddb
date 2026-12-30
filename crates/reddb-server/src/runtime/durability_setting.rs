@@ -46,7 +46,6 @@ impl RedDBRuntime {
             .set_live_durability(mode, window_ms)
             .map_err(RedDBError::from)
     }
-
     pub(super) fn use_saved_durability(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let options = db.options();

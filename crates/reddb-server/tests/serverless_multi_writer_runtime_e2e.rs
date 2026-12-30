@@ -78,7 +78,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
     );
     let backend = Arc::new(LocalBackend);
     let store = Arc::new(LeaseStore::new(backend.clone()).with_prefix(lease_prefix));
-
     let nodes: Vec<_> = (0..CONTENDERS)
         .map(|index| {
             let local_path = root
@@ -92,7 +91,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
             )
         })
         .collect();
-
     let start = Arc::new(Barrier::new(CONTENDERS));
     let handles: Vec<_> = nodes
         .iter()
@@ -123,7 +121,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         .into_iter()
         .map(|handle| handle.join().expect(""))
         .collect();
-
     let winners: Vec<_> = attempts
         .iter()
         .filter(|attempt| attempt.acquire.is_ok())
@@ -139,7 +136,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         let error = loser.write.as_ref().expect_err("loser write must fail");
         assert!(error.contains("writer lease not held"));
     }
-
     let winner = &nodes[winner_index];
     winner.runtime.checkpoint().expect("");
     assert!(remote_key.exists());
@@ -151,7 +147,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         .expect("");
     loser.runtime.checkpoint().expect("");
     winner.lifecycle.release().expect("");
-
     let successor_path = root.path().join("successor").join("data.rdb");
     let successor = attach_writer(
         open_runtime(&successor_path, backend.clone(), &remote_key),
@@ -165,7 +160,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         .exec("INSERT INTO serverless_writes (id, holder) VALUES (100, 'writer-successor')");
     successor.runtime.checkpoint().expect("");
     successor.lifecycle.release().expect("");
-
     let observer_path = root.path().join("cold-observer").join("data.rdb");
     let observer = open_runtime(&observer_path, backend, &remote_key);
     assert_eq!(row_count(&observer), 2);

@@ -219,7 +219,6 @@ fn recover_pending_double_write_repairs_only_the_staged_copy() {
     assert!(recover_paged_wal(&missing_image, &missing_output).is_err());
     assert!(!missing_output.join("missing-image.rdb").exists());
     assert_eq!(std::fs::read(&missing_image).unwrap(), unsupported);
-
     let mut invalid = before.clone();
     invalid[reddb_engine::storage::pager_io::DWB_ZONE_START_PAGE as usize * 16384 + 20] ^= 1;
     let corrupted = directory.path().join("corrupt-frame.rdb");
@@ -246,7 +245,6 @@ fn recovery_refuses_stale_legacy_pager_wal_without_losing_newer_data() {
     use reddb_server::storage::wal::{WalRecord, WalWriter};
     use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
     use reddb_types::Value;
-
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     let (root, old_page) = recovery_page_fixture(&source);
@@ -294,7 +292,6 @@ fn recovery_refuses_stale_legacy_pager_wal_without_losing_newer_data() {
 #[test]
 fn recovery_refuses_unmaterialized_multimodel_wal_without_changing_source() {
     use reddb_server::storage::wal::{WalRecord, WalWriter};
-
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.rdb");
     recovery_page_fixture(&source);
@@ -1081,7 +1078,6 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
     use reddb_types::Value;
     use std::time::Duration;
-
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("audited.rdb");
     {
@@ -1137,9 +1133,7 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     let wal = reddb_file::unified_wal_path(&source);
     let wal_before = std::fs::read(&wal).unwrap();
     let output = directory.path().join("recovered");
-
     recover_paged_wal(&source, &output).expect("");
-
     assert_eq!(std::fs::read(&source).unwrap(), source_before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
     assert_eq!(std::fs::read(&audit).unwrap(), audit_before);
@@ -1155,7 +1149,6 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     assert_eq!(report.unclassified_pages, 0);
     assert_eq!(std::fs::read(&recovered_audit).unwrap(), audit_before);
     assert_eq!(std::fs::read(&recovered_rotated).unwrap(), rotated_before);
-
     let previous_line = String::from_utf8(audit_before)
         .unwrap()
         .lines()
@@ -1198,7 +1191,6 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     let error = scrub_paged(&recovered).expect_err("scrub must reject a broken audit chain");
     assert!(error.to_string().contains("audit log hash chain"));
     std::fs::write(&recovered_audit, body).unwrap();
-
     let mut tampered = std::fs::read_to_string(&audit).unwrap();
     let prefix = "\"prev_hash\":\"";
     let position = tampered.find(prefix).unwrap() + prefix.len();
@@ -1215,7 +1207,6 @@ fn recover_pending_wal_preserves_and_continues_the_audit_chain() {
     assert!(!rejected.join("audited.rdb").exists());
     assert_eq!(std::fs::read(&source).unwrap(), source_before);
     assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
-
     let oversized = format!(
         r#"{{"detail":"{}","prev_hash":"{archived_hash}"}}"#,
         "x".repeat(1024 * 1024)
@@ -1808,7 +1799,6 @@ fn compact_rewrites_live_records_and_preserves_source() {
 #[test]
 fn compact_rewrites_a_source_with_page_aligned_trailing_allocation() {
     use std::io::Write;
-
     let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source.rdb");
     fixture(&source);
@@ -1823,9 +1813,7 @@ fn compact_rewrites_a_source_with_page_aligned_trailing_allocation() {
     }
     let before = std::fs::read(&source).expect("");
     let destination = directory.path().join("compacted");
-
     let report = compact_paged(&source, &destination).expect("");
-
     assert_eq!(report.source_bytes, committed_bytes + 2 * 16384);
     assert_eq!(std::fs::read(&source).expect(""), before);
     assert!(report.destination_bytes < committed_bytes);
@@ -1862,9 +1850,7 @@ fn compact_rejects_truncated_or_partial_trailing_allocation() {
             )
             .expect("");
         let destination = directory.path().join(format!("{name}-compacted"));
-
         let error = compact_paged(&source, &destination).expect_err("reject unsafe boundary");
-
         assert!(error
             .to_string()
             .contains("source allocation boundary differs from file length"));
@@ -1875,7 +1861,6 @@ fn compact_rejects_truncated_or_partial_trailing_allocation() {
 #[test]
 fn scrub_paged_trees_reports_corruption_without_changing_source() {
     use std::io::{Read, Seek, SeekFrom, Write};
-
     let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source.rdb");
     fixture(&source);
@@ -1915,7 +1900,6 @@ fn scrub_paged_trees_reports_corruption_without_changing_source() {
     assert_eq!(report.records_verified, 1003);
     assert!(report.findings.is_empty());
     assert_eq!(std::fs::read(&source).expect(""), before);
-
     let pager = Pager::open_default(&source).expect("");
     let catalog = pager.read_manifest_page().expect("");
     let mut offset = reddb_file::METADATA_HEADER_BYTES;
@@ -1953,7 +1937,6 @@ fn scrub_paged_trees_reports_corruption_without_changing_source() {
 #[test]
 fn destroyed_paged_superblocks_do_not_trigger_embedded_carving() {
     use std::io::{Seek, SeekFrom, Write};
-
     let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source.rdb");
     let destination = directory.path().join("recovered.rdb");
@@ -2952,7 +2935,6 @@ fn compact_real_runtime_preserves_resume_indexes_and_subsequent_writes() {
 fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
     use std::io::{Read, Seek, SeekFrom, Write};
-
     let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source.rdb");
     let options = RedDBOptions::persistent(&source)
@@ -3564,7 +3546,6 @@ fn compact_preserves_empty_support_scaffolding_but_refuses_hidden_wal() {
 fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
-
     let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source.rdb");
     let options = |path| {
@@ -3601,10 +3582,8 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
         .expect("");
     let source_before = std::fs::read(&source).expect("");
     let snapshot_before = std::fs::read(&snapshot).expect("");
-
     let destination = directory.path().join("compacted");
     compact_paged(&source, &destination).expect("");
-
     assert_eq!(std::fs::read(&source).expect(""), source_before);
     assert_eq!(std::fs::read(&snapshot).expect(""), snapshot_before);
     let compacted = destination.join("source.rdb");
@@ -3626,7 +3605,6 @@ fn compact_retires_legacy_turbo_snapshot_and_cold_opens_vectors() {
 #[test]
 fn compact_snapshot_support_rejects_non_snapshot_symlink_and_special_files() {
     use std::os::unix::net::UnixListener;
-
     for kind in [
         "non-snapshot",
         "misplaced-snapshot",

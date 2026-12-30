@@ -41,7 +41,6 @@ pub fn decode_bloom_segment_frame(
     if bytes[0] != BLOOM_SEGMENT_V2_MAGIC {
         return Err(BloomSegmentFrameError::BadMagic);
     }
-
     let inserted = u32::from_be_bytes(bytes[2..6].try_into().expect("len checked"));
     if bytes.len() < BLOOM_SEGMENT_HEADER_LEN + 4 {
         return Err(BloomSegmentFrameError::LengthMismatch);
@@ -55,7 +54,6 @@ pub fn decode_bloom_segment_frame(
     if bytes.len() < total {
         return Err(BloomSegmentFrameError::LengthMismatch);
     }
-
     Ok((
         inserted,
         bytes[BLOOM_SEGMENT_HEADER_LEN..total].to_vec(),
@@ -66,43 +64,35 @@ pub fn decode_bloom_segment_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn bloom_segment_frame_round_trips_v2_header() {
         let mut bloom_blob = Vec::new();
         bloom_blob.extend_from_slice(&1u32.to_le_bytes());
         bloom_blob.extend_from_slice(&[0xAB; 32]);
-
         let encoded = encode_bloom_segment_frame(42, &bloom_blob);
-
         assert_eq!(encoded[0], BLOOM_SEGMENT_V2_MAGIC);
         assert_eq!(encoded[1], 0);
         assert_eq!(&encoded[2..6], &42u32.to_be_bytes());
-
         let (inserted, decoded_blob, consumed) = decode_bloom_segment_frame(&encoded).expect("");
         assert_eq!(inserted, 42);
         assert_eq!(decoded_blob, bloom_blob);
         assert_eq!(consumed, encoded.len());
     }
-
     #[test]
     fn bloom_segment_frame_rejects_bad_inputs() {
         assert_eq!(
             decode_bloom_segment_frame(&[]).unwrap_err(),
             BloomSegmentFrameError::TooShort
         );
-
         let mut bloom_blob = Vec::new();
         bloom_blob.extend_from_slice(&1u32.to_le_bytes());
         bloom_blob.extend_from_slice(&[0xAB; 32]);
-
         let mut bad_magic = encode_bloom_segment_frame(1, &bloom_blob);
         bad_magic[0] = 0;
         assert_eq!(
             decode_bloom_segment_frame(&bad_magic).unwrap_err(),
             BloomSegmentFrameError::BadMagic
         );
-
         let mut truncated = encode_bloom_segment_frame(1, &bloom_blob);
         truncated.pop();
         assert_eq!(

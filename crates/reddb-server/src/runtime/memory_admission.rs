@@ -99,7 +99,6 @@ impl ClusterCheckpointWindow {
             }
         }
     }
-
     pub(super) fn record_completed(
         pending: &mut Option<Self>,
         finished_at: Instant,
@@ -110,7 +109,6 @@ impl ClusterCheckpointWindow {
             cooldown_until: Some(finished_at + cluster_checkpoint_cooldown(elapsed)),
         });
     }
-
     #[allow(clippy::too_many_arguments)]
     fn evaluate_with_snapshot_install(
         pending: &mut Option<Self>,
@@ -225,7 +223,6 @@ impl QueryBufferReservation {
         self.bytes = total;
         true
     }
-
     pub(super) fn shrink_to(&mut self, retained_bytes: usize) {
         let retained_bytes = u64::try_from(retained_bytes)
             .expect("invariant: a smaller reservation fits the original byte counter");
@@ -293,7 +290,6 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
             available_bytes: 0,
         }
     }
-
     pub(super) fn admit(
         &mut self,
         applied: &crate::application::entity::AppliedEntityMutation,
@@ -301,7 +297,6 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
         let growth = self.runtime.prepare_entity_mutation_growth(applied)?;
         self.admit_growth(growth, "update")
     }
-
     pub(super) fn admit_growth(&mut self, growth: u64, operation: &str) -> RedDBResult<()> {
         const RESERVATION_QUANTUM_BYTES: u64 = 64 * 1024;
         if growth > self.available_bytes {
@@ -323,7 +318,6 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
         self.available_bytes -= growth;
         Ok(())
     }
-
     pub(super) fn into_owned(self) -> Vec<std::rc::Rc<OwnedMemoryReservation>> {
         self.guards
             .into_iter()
@@ -428,7 +422,6 @@ impl crate::RedDBRuntime {
         }
         self.try_reserve_query_buffer_from_sample(bytes)
     }
-
     pub(super) fn try_reserve_query_buffer_for_result(
         &self,
         bytes: usize,
@@ -444,7 +437,6 @@ impl crate::RedDBRuntime {
         }
         self.try_reserve_query_buffer(bytes)
     }
-
     pub(super) fn try_reserve_query_buffer_from_sample(
         &self,
         bytes: usize,
@@ -457,7 +449,6 @@ impl crate::RedDBRuntime {
                 bytes,
             })
     }
-
     fn prepare_entity_mutation_growth(
         &self,
         applied: &crate::application::entity::AppliedEntityMutation,
@@ -474,7 +465,6 @@ impl crate::RedDBRuntime {
         self.check_memory_line(&applied.collection, growth)?;
         Ok(growth)
     }
-
     pub(crate) fn admit_entity_mutation(
         &self,
         applied: &crate::application::entity::AppliedEntityMutation,
@@ -482,7 +472,6 @@ impl crate::RedDBRuntime {
         let growth = self.prepare_entity_mutation_growth(applied)?;
         self.admit_non_evictable_growth(MemoryPool::SegmentArena, "update", growth)
     }
-
     pub(super) fn try_reserve_new_version(
         &self,
         collection: &str,
@@ -493,7 +482,6 @@ impl crate::RedDBRuntime {
             .then(|| self.try_reserve_memory_growth(growth))
             .flatten()
     }
-
     fn estimate_new_version_growth(
         &self,
         collection: &str,
@@ -521,7 +509,6 @@ impl crate::RedDBRuntime {
             .saturating_add(key_growth as u64)
             .saturating_add(index_growth)
     }
-
     pub(crate) fn admit_non_evictable_growth(
         &self,
         pool: MemoryPool,
@@ -530,7 +517,6 @@ impl crate::RedDBRuntime {
     ) -> RedDBResult<MemoryReservation<'_>> {
         self.admit_non_evictable_growth_lazy(pool, || operation.to_string(), growth_bytes)
     }
-
     pub(crate) fn admit_non_evictable_growth_lazy(
         &self,
         pool: MemoryPool,
@@ -549,7 +535,6 @@ impl crate::RedDBRuntime {
                 return Ok(reservation);
             }
         }
-
         let accounting = self.memory_accounting();
         let before = accounting.total_used_bytes();
         if pool == MemoryPool::SegmentArena {
@@ -573,7 +558,6 @@ impl crate::RedDBRuntime {
                 accounting.record_pressure_reclamation(reclaimed);
             }
         }
-
         self.refresh_memory_accounting();
         accounting.record_admission_denied();
         let op = operation();
@@ -581,7 +565,6 @@ impl crate::RedDBRuntime {
             self.didactic_budget_error(&op, growth_bytes),
         ))
     }
-
     pub(super) fn with_active_write_collection<T>(
         &self,
         collection: &str,
@@ -590,7 +573,6 @@ impl crate::RedDBRuntime {
         let _guard = self.begin_active_write(collection, 0);
         f()
     }
-
     pub(super) fn begin_active_write(
         &self,
         collection: &str,
@@ -611,7 +593,6 @@ impl crate::RedDBRuntime {
             _announced: announced,
         }
     }
-
     fn take_rows_to_announce(&self) -> Option<(String, usize)> {
         ACTIVE_WRITE_COLLECTION.with(|cell| {
             cell.borrow_mut()
@@ -623,33 +604,27 @@ impl crate::RedDBRuntime {
                 .map(|write| (write.collection.clone(), std::mem::take(&mut write.rows)))
         })
     }
-
     pub(crate) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
         self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
-
     pub(super) fn checkpoint_before_statement_for(
         &self,
         scope: WritePaceScope<'_>,
     ) -> RedDBResult<()> {
         self.checkpoint_when_due_for(0, CheckpointBoundary::Statement, Some(scope))
     }
-
     pub(super) fn checkpoint_after_commit_for(&self, scope: WritePaceScope<'_>) -> RedDBResult<()> {
         self.checkpoint_when_due_for(0, CheckpointBoundary::PostCommit, Some(scope))
     }
-
     pub(super) fn checkpoint_memory_pressure_only(&self) -> RedDBResult<()> {
         self.checkpoint_when_due_for(0, CheckpointBoundary::Growth, Some(WritePaceScope::None))
     }
-
     pub(super) fn drain_committed_writes_under_pressure(
         &self,
         growth_bytes: u64,
     ) -> RedDBResult<()> {
         self.checkpoint_when_due(growth_bytes, CheckpointBoundary::Growth)
     }
-
     pub(super) fn checkpoint_when_due(
         &self,
         growth_bytes: u64,
@@ -657,7 +632,6 @@ impl crate::RedDBRuntime {
     ) -> RedDBResult<()> {
         self.checkpoint_when_due_for(growth_bytes, boundary, None)
     }
-
     fn checkpoint_when_due_for(
         &self,
         growth_bytes: u64,
@@ -720,7 +694,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     fn take_checkpoint_when_due(
         &self,
         store: &Arc<crate::storage::UnifiedStore>,
@@ -880,7 +853,6 @@ impl crate::RedDBRuntime {
         }
         result
     }
-
     fn release_unused_pages_if_tight(&self, force: bool) {
         self.refresh_memory_accounting();
         let accounting = self.memory_accounting();
@@ -892,7 +864,6 @@ impl crate::RedDBRuntime {
             super::allocator_pressure::release_unused_pages_now(used, budget);
         }
     }
-
     fn volume_deferral(&self, allow: bool) -> ReaderDeferral {
         if allow
             && self.reader_deferral_available()
@@ -903,18 +874,15 @@ impl crate::RedDBRuntime {
             ReaderDeferral::Never
         }
     }
-
     fn checkpoint_for_pressure(&self, by_volume: bool) -> RedDBResult<()> {
         self.checkpoint_local_with(self.volume_deferral(by_volume), None)
     }
-
     pub(crate) fn checkpoint_for_volume_delta(
         &self,
         on_cut_complete: impl FnOnce(),
     ) -> RedDBResult<()> {
         self.checkpoint_local_with_options(self.volume_deferral(true), None, true, on_cut_complete)
     }
-
     fn off_lock_checkpoint_store(
         &self,
         stopped: &AtomicBool,
@@ -935,7 +903,6 @@ impl crate::RedDBRuntime {
         }
         Some(store)
     }
-
     pub(super) fn execute_off_lock_first_publication(
         &self,
         handoffs: Vec<FirstPublicationHandoff>,
@@ -995,7 +962,6 @@ impl crate::RedDBRuntime {
             );
         }
     }
-
     pub(super) fn execute_off_lock_volume_delta(
         &self,
         handoffs: Vec<VolumeDeltaHandoff>,
@@ -1060,31 +1026,26 @@ impl crate::RedDBRuntime {
             );
         }
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn cluster_repair_active(&self) -> bool {
         self.cluster_coordinator().is_some_and(|coord| {
             !coord.supervisor().has_valid_cluster_lease() || coord.checkpoint_recovery_pending()
         })
     }
-
     #[cfg(target_family = "wasm")]
     pub(super) fn cluster_repair_active(&self) -> bool {
         false
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
         self.cluster_coordinator().is_some_and(|coord| {
             coord.snapshot_install_active() || coord.catalog_has_degraded_ranges()
         })
     }
-
     #[cfg(target_family = "wasm")]
     pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
         false
     }
-
     fn checkpoint_pressure_delta(
         &self,
         threshold: usize,
@@ -1099,7 +1060,6 @@ impl crate::RedDBRuntime {
             Some(source),
         )
     }
-
     pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
         self.checkpoint_pressure_delta(
             threshold,
@@ -1107,7 +1067,6 @@ impl crate::RedDBRuntime {
             BackgroundCheckpointSource::AllocatorPressure,
         )
     }
-
     pub(super) fn checkpoint_pending_delta_proactive(
         &self,
         threshold: usize,
@@ -1119,7 +1078,6 @@ impl crate::RedDBRuntime {
             BackgroundCheckpointSource::AllocatorPressure,
         )
     }
-
     pub(super) fn checkpoint_pending_delta_critical(&self, threshold: usize) -> RedDBResult<bool> {
         self.checkpoint_pressure_delta(
             threshold,
@@ -1127,7 +1085,6 @@ impl crate::RedDBRuntime {
             BackgroundCheckpointSource::AllocatorPressureCritical,
         )
     }
-
     pub(super) fn checkpoint_cluster_delta(
         &self,
         threshold: usize,
@@ -1142,7 +1099,6 @@ impl crate::RedDBRuntime {
             None,
         )
     }
-
     fn checkpoint_delta_if_due(
         &self,
         threshold: usize,
@@ -1217,7 +1173,6 @@ impl crate::RedDBRuntime {
         );
         Ok(true)
     }
-
     pub(super) fn try_reserve_memory_growth(
         &self,
         growth_bytes: u64,
@@ -1244,7 +1199,6 @@ impl crate::RedDBRuntime {
             bytes: growth_bytes,
         })
     }
-
     fn didactic_budget_error(&self, _operation: &str, growth_bytes: u64) -> String {
         let accounting = self.memory_accounting();
         let budget = accounting.budget().resolved_bytes;
@@ -1421,16 +1375,13 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{mpsc, Barrier};
     use tempfile::TempDir;
-
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-
     struct WindowEval {
         start: Instant,
         threshold: usize,
         pending: Option<ClusterCheckpointWindow>,
     }
-
     impl WindowEval {
         fn new(threshold: usize) -> Self {
             Self {
@@ -1439,7 +1390,6 @@ mod tests {
                 pending: None,
             }
         }
-
         fn eval(
             &mut self,
             dt: Duration,
@@ -1460,7 +1410,6 @@ mod tests {
                 defer,
             )
         }
-
         fn check_ms(
             &mut self,
             cases: &[(
@@ -1479,7 +1428,6 @@ mod tests {
                 );
             }
         }
-
         fn check_s(
             &mut self,
             cases: &[(
@@ -1498,7 +1446,6 @@ mod tests {
                 );
             }
         }
-
         fn check_inst(
             &mut self,
             cases: &[(u64, usize, u64, bool, Option<BackgroundCheckpointSource>)],
@@ -1511,25 +1458,21 @@ mod tests {
             }
         }
     }
-
     fn ready_once(threshold: usize, rows: usize, wal: u64, rep: bool) -> bool {
         WindowEval::new(threshold)
             .eval(Duration::ZERO, rows, wal, None, rep, false)
             .is_some()
     }
-
     fn cluster_options(dir: &TempDir, name: &str) -> RedDBOptions {
         RedDBOptions::persistent(dir.path().join(name))
             .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
             .unwrap()
             .with_durability_mode(DurabilityMode::WalDurableGrouped)
     }
-
     fn headroom(rt: &RedDBRuntime) -> u64 {
         rt.refresh_memory_accounting();
         rt.memory_accounting().budget().resolved_bytes - rt.memory_accounting().total_used_bytes()
     }
-
     fn runtime_with_headroom() -> (RedDBRuntime, u64) {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024))
@@ -1537,7 +1480,6 @@ mod tests {
         let room = headroom(&rt);
         (rt, room)
     }
-
     fn runtime_no_auto_index() -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::in_memory()
@@ -1546,15 +1488,12 @@ mod tests {
         )
         .expect("")
     }
-
     fn admit_seg(rt: &RedDBRuntime, bytes: u64) -> RedDBResult<MemoryReservation<'_>> {
         rt.admit_non_evictable_growth(MemoryPool::SegmentArena, "test", bytes)
     }
-
     fn admit_idx(rt: &RedDBRuntime, bytes: u64) -> RedDBResult<MemoryReservation<'_>> {
         rt.admit_non_evictable_growth(MemoryPool::IndexMemory, "test", bytes)
     }
-
     fn pressure_tombstone_fixture(stop_bg: bool) -> (RedDBRuntime, Arc<SegmentManager>) {
         let mut rt =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024))
@@ -1585,7 +1524,6 @@ mod tests {
         assert!(mgr.reclaimable_bytes() > 0);
         (rt, mgr)
     }
-
     fn grouped_fixture(
         file: &str,
         budget: u64,
@@ -1610,7 +1548,6 @@ mod tests {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("");
         (dir, path, opts, rt)
     }
-
     fn seed_unbacked_rows(
         rt: &mut RedDBRuntime,
         table: &str,
@@ -1648,7 +1585,6 @@ mod tests {
         assert!(!mgr.has_backing());
         (store, mgr)
     }
-
     fn rand_text(len: usize, mut seed: u64) -> String {
         const ALPHA: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -1662,7 +1598,6 @@ mod tests {
             })
             .collect()
     }
-
     fn exec_batches(
         rt: &RedDBRuntime,
         head: &str,
@@ -1676,7 +1611,6 @@ mod tests {
             rt.exec(&format!("{head} VALUES {values}"));
         }
     }
-
     fn spawn_8mb<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
     ) -> std::thread::JoinHandle<T> {
@@ -1685,7 +1619,6 @@ mod tests {
             .spawn(f)
             .expect("")
     }
-
     fn assert_count(rt: &RedDBRuntime, from: &str, expected: i64) {
         assert_eq!(
             rt.exec(&format!("SELECT COUNT(*) AS c FROM {from}"))
@@ -1695,20 +1628,17 @@ mod tests {
             Some(&Value::Integer(expected))
         );
     }
-
     fn assert_count_sum(rt: &RedDBRuntime, sql: &str, count: i64, sum: i64) {
         let res = rt.exec(sql);
         assert_eq!(res.result.records[0].get("c"), Some(&Value::Integer(count)));
         assert_eq!(res.result.records[0].get("s"), Some(&Value::Integer(sum)));
     }
-
     fn assert_scrub_clean(path: &Path) {
         let scrub = crate::storage::compact::scrub_paged(path).expect("");
         assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
     }
-
     fn verify_scrub_reopen(
         rt: RedDBRuntime,
         path: &Path,
@@ -1723,7 +1653,6 @@ mod tests {
         check(&reopened);
         reopened.graceful_shutdown(true).expect("");
     }
-
     fn setup_accounts_table(
         rt: &RedDBRuntime,
         table: &str,
@@ -1740,7 +1669,6 @@ mod tests {
             format!("({id}, {}, {}, '{prefix}-{id}')", id % 32, id * 10)
         });
     }
-
     fn run_account_workers(
         rt: &RedDBRuntime,
         table: &str,
@@ -1765,7 +1693,6 @@ mod tests {
             .collect();
         handles.into_iter().for_each(|h| h.join().expect(""));
     }
-
     #[allow(clippy::too_many_arguments)]
     fn run_first_pub_workload(
         file: &str,
@@ -1821,14 +1748,12 @@ mod tests {
             assert_count(r, &format!("{table} WHERE tenant = {tenant}"), 56_000 / 32);
         });
     }
-
     fn insert_pacing_rows(rt: &RedDBRuntime, table: &str, first: usize, count: usize) {
         let head = format!("INSERT INTO {table} (id, v)");
         exec_batches(rt, &head, first as i64..(first + count) as i64, 200, |id| {
             format!("({id}, {})", id % 100)
         });
     }
-
     fn pacing_runtime_with_budget(path: &Path, budget: u64) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -1837,14 +1762,12 @@ mod tests {
         )
         .expect("")
     }
-
     fn pacing_fixture(name: &str) -> (TempDir, PathBuf, RedDBRuntime) {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join(name);
         let rt = pacing_runtime_with_budget(&path, 2 * GIB);
         (dir, path, rt)
     }
-
     fn verify_pacing_reopen(rt: RedDBRuntime, path: &Path, tables: &[(&str, i64)], check_kv: bool) {
         rt.checkpoint().expect("");
         rt.graceful_shutdown(true).expect("");
@@ -1860,7 +1783,6 @@ mod tests {
         drop(reopened);
         assert_scrub_clean(path);
     }
-
     fn with_loaded_table(
         name: &str,
         changed: usize,
@@ -1880,7 +1802,6 @@ mod tests {
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", expected)], false);
     }
-
     fn insert_at_once(rt: &RedDBRuntime, first: usize, rows: usize) -> RedDBResult<()> {
         let values = (first..first + rows)
             .map(|id| format!("({id}, 1)"))
@@ -1889,7 +1810,6 @@ mod tests {
         rt.execute_query(&format!("INSERT INTO loaded (id, v) VALUES {values}"))
             .map(drop)
     }
-
     fn wait_until(done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !done() {
@@ -1897,7 +1817,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-
     #[test]
     fn failure_detection_and_mirror_repair_are_not_wal_idle_time() {
         let mut w = WindowEval::new(1024);
@@ -1916,7 +1835,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn returning_peer_does_not_open_a_checkpoint_gap_before_the_first_transfer() {
         let mut w = WindowEval::new(1024);
@@ -1942,7 +1860,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn cluster_attachment_deltas_cut_early_and_stagger_the_first_publication() {
         let first = CLUSTER_DELTA_ROWS / 2;
@@ -1958,7 +1875,6 @@ mod tests {
             assert_eq!(ready_once(thr, rows, wal, false), want);
         }
     }
-
     #[test]
     fn mixed_receipts_and_attachments_do_not_wait_for_quiet_after_the_byte_cut() {
         let cut = 32 * MIB;
@@ -1973,7 +1889,6 @@ mod tests {
             assert_eq!(ready_once(CLUSTER_DELTA_ROWS, rows, wal, false), want);
         }
     }
-
     #[test]
     fn cluster_attachment_deltas_preserve_repair_priority_and_wal_cap() {
         let mut w = WindowEval::new(CLUSTER_DELTA_ROWS);
@@ -1991,7 +1906,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn cluster_attachment_deltas_publish_below_the_row_trigger_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -2014,7 +1928,6 @@ mod tests {
         assert_eq!(res.result.records.len(), 1);
         assert_eq!(res.result.records[0].get("payload"), Some(&payload));
     }
-
     #[test]
     fn cluster_wal_limit_triggers_below_the_distinct_row_threshold() {
         let dir = tempfile::tempdir().unwrap();
@@ -2041,7 +1954,6 @@ mod tests {
             true
         ));
     }
-
     #[test]
     fn repair_can_delay_age_only_checkpoint_but_never_resource_limits() {
         let t = CLUSTER_DELTA_ROWS / 2;
@@ -2058,7 +1970,6 @@ mod tests {
             (60000, t, 2, None, true, Some(AgeCap)),
         ]);
     }
-
     #[test]
     fn cluster_checkpoint_window_waits_for_wal_quiet_but_caps_rows_bytes_and_age() {
         let t = CLUSTER_DELTA_ROWS / 2;
@@ -2075,7 +1986,6 @@ mod tests {
             (30000, t, 6, Some(1000), false, Some(AgeCap)),
         ]);
     }
-
     #[test]
     fn b35b_continuous_burst_and_active_repair_do_not_storm_at_small_wal() {
         let t = CLUSTER_DELTA_ROWS;
@@ -2091,7 +2001,6 @@ mod tests {
             (7, t, CLUSTER_DELTA_WAL_BYTES, None, true, Some(WalCap)),
         ]);
     }
-
     #[test]
     fn b35b_post_checkpoint_cooldown_paces_slow_publications_while_preserving_safety_caps() {
         let t = CLUSTER_DELTA_ROWS;
@@ -2112,7 +2021,6 @@ mod tests {
             (12, ncap, 9_000_000, None, false, Some(RowCap)),
         ]);
     }
-
     #[test]
     fn b37_receiver_snapshot_install_defers_repair_row_cap_until_complete_or_wal_cap() {
         let r = cluster_repair_row_cap(CLUSTER_DELTA_ROWS) + 6_000;
@@ -2123,7 +2031,6 @@ mod tests {
             (72, r, 178 * MIB, false, Some(RepairRowCap)),
         ]);
     }
-
     #[test]
     fn b37_pt2_surviving_hot_mirror_defers_row_cap_while_cluster_degraded_until_recovered_or_wal_cap(
     ) {
@@ -2136,7 +2043,6 @@ mod tests {
             (77, n, 6 * MIB, false, Some(AgeCap)),
         ]);
     }
-
     #[test]
     fn b35b_proactive_pressure_requires_meaningful_delta_while_critical_fires_at_one_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -2155,7 +2061,6 @@ mod tests {
         assert!(rt.checkpoint_pending_delta_critical(1).unwrap());
         assert!(!rt.checkpoint_pending_delta_critical(1).unwrap());
     }
-
     #[test]
     fn concurrent_growth_cannot_spend_the_same_headroom() {
         let (rt, room) = runtime_with_headroom();
@@ -2176,7 +2081,6 @@ mod tests {
         assert_eq!(admitted.load(Ordering::Relaxed), 1);
         let _res = admit_seg(&rt, room).expect("");
     }
-
     #[test]
     fn sampling_preserves_active_reservations_across_pools() {
         let (rt, room) = runtime_with_headroom();
@@ -2193,7 +2097,6 @@ mod tests {
         drop((index, replacement));
         let _res = admit_seg(&rt, room).expect("");
     }
-
     #[test]
     fn failed_growth_is_resampled_before_its_reservation_returns() {
         let (rt, _) = runtime_with_headroom();
@@ -2222,7 +2125,6 @@ mod tests {
         assert!(after > before);
         let _res = admit_idx(&rt, budget - after).expect("");
     }
-
     #[test]
     fn unwinding_releases_unused_reservations() {
         let (rt, room) = runtime_with_headroom();
@@ -2233,7 +2135,6 @@ mod tests {
         .is_err());
         let _res = admit_seg(&rt, room).expect("");
     }
-
     #[test]
     fn timeseries_index_admission_keeps_the_segment_reservation() {
         let (rt, _) = runtime_with_headroom();
@@ -2254,7 +2155,6 @@ mod tests {
         rt.exec(sql);
         assert_eq!(rt.rows("SELECT * FROM samples").len(), 1);
     }
-
     #[test]
     fn row_indexes_must_fit_before_single_or_batch_insert() {
         for batch_size in [1, 3] {
@@ -2291,7 +2191,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn auto_index_disabled_does_not_reserve_a_phantom_index() {
         let rt = runtime_no_auto_index();
@@ -2304,7 +2203,6 @@ mod tests {
             .list_indices("unindexed_rows")
             .is_empty());
     }
-
     #[test]
     fn key_lookup_growth_must_fit_before_row_insert() {
         let rt = runtime_no_auto_index();
@@ -2349,7 +2247,6 @@ mod tests {
             Some(Value::Integer(7))
         );
     }
-
     #[test]
     fn deleted_rows_in_the_growing_segment_remain_writable_under_pressure() {
         let mut rt =
@@ -2387,7 +2284,6 @@ mod tests {
             Some(&Value::text(format!("cycle095_{}", "x".repeat(2048))))
         );
     }
-
     #[test]
     fn sealed_tombstones_make_room_for_growth_under_pressure() {
         let budget = 128 * 1024;
@@ -2397,7 +2293,6 @@ mod tests {
         let accounting = rt.memory_accounting();
         let counters = accounting.enforcement_snapshot();
         assert!(rt.try_reserve_memory_growth(growth).is_none());
-
         let reservation = admit_seg(&rt, growth).expect("");
         let (after, now) = (mgr.stats().consolidation, accounting.enforcement_snapshot());
         assert!(after.runs_completed > before.runs_completed);
@@ -2420,7 +2315,6 @@ mod tests {
         }
         drop(reservation);
     }
-
     #[test]
     fn retained_memory_pressure_cannot_admit_growth_larger_than_the_budget() {
         let (rt, mgr) = pressure_tombstone_fixture(false);
@@ -2428,7 +2322,6 @@ mod tests {
         assert!(mgr.stats().consolidation.runs_completed > 0);
         let _res = admit_seg(&rt, 1).expect("");
     }
-
     #[test]
     fn b35c_first_publication_try_lock_miss_recovers_after_backoff_without_30s_stall() {
         let (_dir, _path, _opts, mut rt) =
@@ -2448,7 +2341,6 @@ mod tests {
             release_rx.recv().expect("");
         });
         locked_rx.recv().expect("");
-
         rt.checkpoint_before_statement().expect("");
         let fp = store.first_publication_telemetry();
         assert_eq!((fp.asked, fp.busy, fp.installed), (1, 1, 0));
@@ -2460,13 +2352,11 @@ mod tests {
         release_tx.send(()).expect("");
         holder.join().expect("");
         std::thread::sleep(Duration::from_millis(65));
-
         rt.checkpoint_before_statement().expect("");
         let fp = store.first_publication_telemetry();
         assert_eq!((fp.asked, fp.busy, fp.installed), (2, 1, 1));
         assert!(mgr.has_backing());
     }
-
     #[test]
     fn a_checkpoint_at_the_memory_limit_lets_the_statements_inside_finish_first() {
         const LONG: Duration = Duration::from_secs(20);
@@ -2502,7 +2392,6 @@ mod tests {
         assert!(mgr.has_backing());
         assert!(!saved_first);
     }
-
     #[test]
     fn m14_stage1_off_lock_first_publication_handoff_and_tail_latency_showdown() {
         run_first_pub_workload(
@@ -2528,7 +2417,6 @@ mod tests {
             false,
         );
     }
-
     #[test]
     fn m14_c3_published_batch_writes_showdown() {
         let _ = tracing_subscriber::fmt()
@@ -2558,7 +2446,6 @@ mod tests {
             });
         }
     }
-
     #[test]
     fn m14_c3_concurrent_update_delete_supersedes_off_lock_delta_and_edge_budget_safe() {
         let (_dir, path, opts, rt) = grouped_fixture("c3_edge.rdb", 256 * MIB, true, Some(0), true);
@@ -2595,7 +2482,6 @@ mod tests {
             });
         }));
         handles.into_iter().for_each(|h| h.join().expect(""));
-
         let store = rt.db().store();
         store.wait_for_in_flight_volume_delta("items", Duration::from_secs(30));
         let mut vd = store.volume_delta_telemetry();
@@ -2620,7 +2506,6 @@ mod tests {
                 .is_empty());
         });
     }
-
     #[test]
     fn m14_stage1b_high_concurrency_16w_first_publication_never_aborts_to_full_rebuild() {
         run_first_pub_workload(
@@ -2635,7 +2520,6 @@ mod tests {
             true,
         );
     }
-
     #[test]
     fn b46b_tight_budget_concurrent_large_row_table_load_stays_bounded() {
         let (_dir, path, opts, rt) =
@@ -2671,7 +2555,6 @@ mod tests {
             assert_count(r, "big_rows", (workers * batches * per_batch) as i64);
         });
     }
-
     #[test]
     fn m14_c3_56k_8k_20k_crossover_bounded_lock_hold_and_zero_republish() {
         let (_dir, path, opts, rt) =
@@ -2718,7 +2601,6 @@ mod tests {
             );
         });
     }
-
     #[test]
     fn b78d_volume_delta_releases_handoff_inside_finish_cut_before_post_cut_work() {
         let (_dir, _path, rt) = pacing_fixture("b78d_handoff.rdb");
@@ -2733,7 +2615,6 @@ mod tests {
             .expect("");
         assert!(store.is_volume_delta_in_flight("b78d_t"));
         let completed_before = store.volume_delta_telemetry().completed;
-
         let ((ready_tx, ready_rx), (resume_tx, resume_rx)) = (mpsc::channel(), mpsc::channel());
         let rt_worker = Arc::clone(&rt);
         let worker = std::thread::spawn(move || {
@@ -2751,13 +2632,11 @@ mod tests {
         let started = Instant::now();
         store.wait_for_in_flight_volume_delta("b78d_t", Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_millis(200));
-
         resume_tx.send(()).expect("");
         worker.join().expect("");
         assert_count_sum(&rt, "SELECT COUNT(*) AS c, SUM(v) AS s FROM b78d_t", 4, 100);
         rt.graceful_shutdown(true).expect("");
     }
-
     #[test]
     fn b78d_volume_delta_skips_hypertable_revalidation_and_preserves_sql_exactness() {
         let (_dir, _path, rt) = pacing_fixture("b78d_hypertable.rdb");
@@ -2789,7 +2668,6 @@ mod tests {
         let sealed_before = rt.columnar_chunk_count("b78d_metrics");
         assert!(sealed_before >= 2);
         insert_chunks(3..5);
-
         let handoff = rt
             .db()
             .store()
@@ -2803,7 +2681,6 @@ mod tests {
         );
         let sql = "SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics";
         assert_count_sum(&rt, sql, expected_count, expected_sum);
-
         rt.exec(&format!(
             "INSERT INTO b78d_metrics (ts, value) VALUES ({}, 777)",
             t0 + 500_000_000
@@ -2815,7 +2692,6 @@ mod tests {
         assert_count_sum(&rt, sql, expected_count, expected_sum);
         rt.graceful_shutdown(true).expect("");
     }
-
     #[test]
     fn b78d_heavy_sorted_delta_cooldown_and_tight_ram_safety() {
         let dir = tempfile::tempdir().expect("");
@@ -2838,7 +2714,6 @@ mod tests {
         assert!(store_srv.heavy_sorted_cooldown_active_for_test());
         store_srv.reset_delta_sample_clock_for_test();
         assert!(store_srv.collection_outgrowing_its_delta().is_none());
-
         let rt_tight = seed("b78d_tight.rdb", 256 * MIB, "b78d_tight_t");
         let store_tight = rt_tight.db().store();
         store_tight.record_sparse_delta_phases_for_test(10, 40, 940, 0, 1);
@@ -2853,7 +2728,6 @@ mod tests {
         rt_srv.graceful_shutdown(true).expect("");
         rt_tight.graceful_shutdown(true).expect("");
     }
-
     #[test]
     fn b114c_per_collection_pacing_does_not_block_unrelated_collections() {
         let (_dir, path, rt) = pacing_fixture("b114c_pacing.rdb");
@@ -2874,7 +2748,6 @@ mod tests {
         hold_insert(33_001, 13_000);
         store.reset_delta_sample_clock_for_test();
         assert!(store.collection_outgrowing_its_delta().is_none());
-
         hold_insert(46_001, 1_000);
         store.record_sparse_delta_phases_for_test(5, 10, 940, 0, 1);
         store.reset_delta_sample_clock_for_test();
@@ -2938,7 +2811,6 @@ mod tests {
         drop(store);
         verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
     }
-
     #[test]
     fn inserts_at_the_same_time_leave_room_for_a_checkpoint_of_their_rows() {
         with_loaded_table("announced.rdb", 14_000, 58_000, |rt, store, claim| {
@@ -2966,7 +2838,6 @@ mod tests {
             assert_eq!(store.announced_rows_for_test("loaded"), 0);
         });
     }
-
     #[test]
     fn statements_wait_for_the_rows_others_have_announced() {
         for (clients, rows) in [(16, 1_000), (8, 5_000), (48, 500)] {
@@ -3017,7 +2888,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn statements_larger_than_half_of_the_room_do_not_wait_for_each_other() {
         with_loaded_table("large-together.rdb", 200, 40_200, |rt, store, claim| {
@@ -3047,7 +2917,6 @@ mod tests {
             assert_eq!(store.announced_rows_for_test("loaded"), 0);
         });
     }
-
     #[test]
     fn a_statement_that_goes_on_without_room_is_counted() {
         with_loaded_table("without-room.rdb", 14_200, 54_300, |rt, store, claim| {
@@ -3063,7 +2932,6 @@ mod tests {
             drop(claim);
         });
     }
-
     #[test]
     fn a_load_by_eight_clients_copies_its_table_only_for_the_first_save() {
         with_loaded_table("load.rdb", 200, 160_200, |rt, store, claim| {
@@ -3103,7 +2971,6 @@ mod tests {
             assert!(store.saved_point("loaded") != saved);
         });
     }
-
     #[test]
     fn an_insert_larger_than_the_list_of_changes_does_not_wait_for_itself() {
         with_loaded_table("large.rdb", 200, 60_700, |rt, store, claim| {
@@ -3115,7 +2982,6 @@ mod tests {
             insert_at_once(rt, 60_201, 500).expect("");
         });
     }
-
     #[test]
     fn a_statement_that_fails_or_panics_takes_back_the_rows_it_announced() {
         with_loaded_table("failed.rdb", 200, 40_200, |rt, store, claim| {
@@ -3139,7 +3005,6 @@ mod tests {
             drop(claim);
         });
     }
-
     #[test]
     fn an_insert_in_a_transaction_or_of_one_row_announces_nothing() {
         with_loaded_table("transaction.rdb", 14_200, 54_200, |rt, store, claim| {
@@ -3157,7 +3022,6 @@ mod tests {
             drop(write);
         });
     }
-
     #[test]
     fn b114c_early_handoff_uses_rows_and_payload_after_light_sorted_work() {
         let (_dir, path, rt) = pacing_fixture("b114c_triggers.rdb");
@@ -3184,7 +3048,6 @@ mod tests {
         );
         drop(trigger);
         rt.checkpoint().expect("");
-
         rt.exec("CREATE TABLE wide_tbl (id INT PRIMARY KEY, body TEXT)");
         exec_batches(
             &rt,

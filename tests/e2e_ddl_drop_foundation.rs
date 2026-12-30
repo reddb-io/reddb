@@ -155,7 +155,6 @@ fn drop_collection_dispatches_polymorphically_and_if_exists_is_idempotent() {
     exec(&rt, &format!("CREATE TABLE {users} (id INT)"));
     exec(&rt, &format!("DROP COLLECTION {users}"));
     assert!(rt.db().store().get_collection(&users).is_none());
-
     exec(&rt, "DROP TABLE IF EXISTS missing_table");
     exec(&rt, "DROP COLLECTION IF EXISTS missing_collection");
 }
@@ -171,7 +170,6 @@ fn create_keyed_models_are_visible_in_typed_show_filters() {
     exec(&rt, &format!("CREATE KV {sessions}"));
     exec(&rt, &format!("CREATE CONFIG {app_settings}"));
     exec(&rt, &format!("CREATE VAULT {secrets}"));
-
     for (sql, expected_name, expected_model, expected_profile) in [
         ("SHOW KVS", sessions.as_str(), "kv", "standard"),
         ("SHOW CONFIGS", app_settings.as_str(), "kv", "config"),
@@ -198,17 +196,14 @@ fn drop_model_mismatch_and_system_schema_are_rejected() {
     let jobs = unique_ident("jobs");
     let app_settings = unique_ident("app_settings");
     exec(&rt, &format!("CREATE QUEUE {jobs}"));
-
     let err = exec_err(&rt, &format!("DROP TABLE {jobs}"));
     assert!(err.contains("model mismatch: expected table, got queue"));
-
     exec(&rt, &format!("CREATE CONFIG {app_settings}"));
     let err = exec_err(&rt, &format!("DROP KV {app_settings}"));
     assert!(
         err.contains("INVALID_OPERATION")
             && err.contains("model mismatch: expected kv, got config")
     );
-
     let err = exec_err(&rt, "DROP COLLECTION red.collections");
     assert!(err.contains("system schema is read-only"));
 }

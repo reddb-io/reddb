@@ -59,7 +59,6 @@ fn allowed_create_table_proceeds_with_grant() {
             {"effect":"allow","actions":["create"],"resources":["collection:users"]}
         ]"#,
     );
-
     let result = as_user("alice", Role::Write, || {
         rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
     });
@@ -75,7 +74,6 @@ fn denied_create_table_returns_structured_ui_safe_reason() {
         "alice-no-ddl",
         r#"[{"effect":"allow","actions":["select"],"resources":["*"]}]"#,
     );
-
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE TABLE accounts (id INT)")
     }));
@@ -108,7 +106,6 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
         r#"[{"effect":"allow","actions":["alter"],"resources":["collection:accounts"]}]"#,
     );
     store.delete_policy("alice-alter-and-deny").unwrap();
-
     as_user("alice", Role::Write, || {
         rt.execute_query("ALTER TABLE accounts ADD COLUMN status TEXT")
     })
@@ -124,7 +121,6 @@ fn denied_create_index_returns_structured_reason_on_the_indexed_table() {
         "alice-select-only",
         r#"[{"effect":"allow","actions":["select"],"resources":["table:orders"]}]"#,
     );
-
     let err = err_of(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE INDEX orders_status_idx ON orders (status)")
     }));
@@ -140,7 +136,6 @@ fn schema_admin_fallback_gates_create_schema() {
         "alice-select-only",
         r#"[{"effect":"allow","actions":["select"],"resources":["*"]}]"#,
     );
-
     let err = err_of(as_user("alice", Role::Admin, || {
         rt.execute_query("CREATE SCHEMA reporting")
     }));
@@ -157,7 +152,6 @@ fn schema_admin_grant_allows_create_schema() {
         "alice-schema-admin",
         r#"[{"effect":"allow","actions":["schema:admin"],"resources":["schema:reporting"]}]"#,
     );
-
     let result = as_user("alice", Role::Admin, || {
         rt.execute_query("CREATE SCHEMA reporting")
     });

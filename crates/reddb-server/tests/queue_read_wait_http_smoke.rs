@@ -101,7 +101,6 @@ fn http_wait_returns_empty_after_budget_when_queue_stays_empty() {
     assert_eq!(s, 200);
     let (s, _) = post_query(h.addr, "QUEUE GROUP CREATE qhttp_empty workers");
     assert_eq!(s, 200);
-
     let started = Instant::now();
     let (status, body) = post_query(
         h.addr,
@@ -121,13 +120,11 @@ fn http_enqueue_during_wait_delivers_message_to_waiter() {
     assert_eq!(s, 200);
     let (s, _) = post_query(h.addr, "QUEUE GROUP CREATE qhttp_wake workers");
     assert_eq!(s, 200);
-
     let producer_addr = h.addr;
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(120));
         post_query(producer_addr, "QUEUE PUSH qhttp_wake 'wakeup'")
     });
-
     let started = Instant::now();
     let (status, body) = post_query(
         h.addr,
@@ -135,7 +132,6 @@ fn http_enqueue_during_wait_delivers_message_to_waiter() {
     );
     let elapsed = started.elapsed();
     let (push_status, _) = producer.join().expect("");
-
     assert_eq!(push_status, 200);
     assert_eq!(status, 200);
     assert_eq!(records_count(&body), 1);
@@ -150,14 +146,12 @@ fn http_wait_above_cap_is_rejected_with_explicit_error() {
     assert_eq!(s, 200);
     let (s, _) = post_query(h.addr, "QUEUE GROUP CREATE qhttp_cap workers");
     assert_eq!(s, 200);
-
     let started = Instant::now();
     let (status, body) = post_query(
         h.addr,
         "QUEUE READ qhttp_cap GROUP workers CONSUMER c1 COUNT 1 WAIT 999h",
     );
     let elapsed = started.elapsed();
-
     assert_eq!(status, 400);
     assert!(body.contains("queue.max_wait_ms"));
     assert!(body.contains("60000"));
@@ -176,13 +170,11 @@ fn http_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         thread::sleep(Duration::from_millis(120));
         registry.cancel_all();
     });
-
     let (status, body) = post_query(
         h.addr,
         "QUEUE READ qhttp_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s",
     );
     canceler.join().expect("");
-
     assert_eq!(status, 400);
     assert!(body.contains("WAIT cancelled") || body.contains("shutting down"));
     h.server.runtime().queue_wait_registry().reset_cancelled();

@@ -60,13 +60,11 @@ fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
 fn vision_detections_are_written_filterable_and_pending_excluded() {
     install_mock();
     let rt = RedDBRuntime::in_memory().expect("");
-
     rt.exec(
         "CREATE TABLE photos (id INT, photo TEXT, vision_detections JSON) \
          WITH (VISION (image_field = 'photo', outputs = ('detections'), \
          provider = 'local', model = 'mock-vision'))",
     );
-
     let (fixture, uri) = write_fixture("primary");
     rt.exec(&format!(
         "INSERT INTO photos (id, photo) VALUES (1, '{uri}')"
@@ -116,7 +114,6 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
         ),
         1
     );
-
     let _ = std::fs::remove_file(&fixture);
 }
 
@@ -124,13 +121,11 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
 fn vision_image_embedding_is_queryable_via_vector_search() {
     install_mock();
     let rt = RedDBRuntime::in_memory().expect("");
-
     rt.exec(
         "CREATE TABLE frames (id INT, photo TEXT, vision_detections JSON) \
          WITH (VISION (image_field = 'photo', outputs = ('detections', 'embedding'), \
          provider = 'local', model = 'mock-vision'))",
     );
-
     let (fixture, uri) = write_fixture("embedding");
     rt.exec(&format!(
         "INSERT INTO frames (id, photo) VALUES (1, '{uri}')"
@@ -152,7 +147,6 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
         "VECTOR SEARCH frames SIMILAR TO [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25] LIMIT 5",
     );
     assert!(hits >= 1);
-
     let _ = std::fs::remove_file(&fixture);
 }
 
@@ -160,7 +154,6 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
 fn vision_fetch_failure_retries_then_dead_letters() {
     install_mock();
     let rt = RedDBRuntime::in_memory().expect("");
-
     rt.exec(
         "CREATE TABLE shots (id INT, photo TEXT, vision_detections JSON) \
          WITH (VISION (image_field = 'photo', outputs = ('detections'), \
@@ -169,7 +162,6 @@ fn vision_fetch_failure_retries_then_dead_letters() {
     rt.exec(
         "INSERT INTO shots (id, photo) VALUES (1, 'file:///nonexistent/reddb-vision-missing.png')",
     );
-
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
     let s0 = consumer.tick(&rt, 0).expect("");
     assert_eq!(s0.ingested, 1);
@@ -181,7 +173,6 @@ fn vision_fetch_failure_retries_then_dead_letters() {
     let s2 = consumer.tick(&rt, 10_000).expect("");
     assert_eq!(s2.dead_lettered, 1);
     assert_eq!(consumer.pending_len(), 0);
-
     let dead = consumer.dead_letters();
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].collection, "shots");

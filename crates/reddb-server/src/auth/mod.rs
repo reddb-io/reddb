@@ -65,7 +65,6 @@ impl Role {
             Self::Admin => "admin",
         }
     }
-
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "read" => Some(Self::Read),
@@ -74,15 +73,12 @@ impl Role {
             _ => None,
         }
     }
-
     pub fn can_read(&self) -> bool {
         true
     }
-
     pub fn can_write(&self) -> bool {
         matches!(self, Self::Write | Self::Admin)
     }
-
     pub fn can_admin(&self) -> bool {
         matches!(self, Self::Admin)
     }
@@ -120,14 +116,12 @@ impl UserId {
             username: name.into(),
         }
     }
-
     pub fn scoped(tenant: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             tenant: Some(tenant.into()),
             username: name.into(),
         }
     }
-
     pub fn from_parts(tenant: Option<&str>, username: &str) -> Self {
         Self {
             tenant: tenant.map(|t| t.to_string()),
@@ -269,13 +263,11 @@ pub(crate) fn now_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_role_ordering() {
         assert!(Role::Read < Role::Write);
         assert!(Role::Write < Role::Admin);
     }
-
     #[test]
     fn test_role_roundtrip() {
         for role in [Role::Read, Role::Write, Role::Admin] {
@@ -283,22 +275,18 @@ mod tests {
         }
         assert_eq!(Role::from_str("unknown"), None);
     }
-
     #[test]
     fn test_role_permissions() {
         assert!(Role::Read.can_read());
         assert!(!Role::Read.can_write());
         assert!(!Role::Read.can_admin());
-
         assert!(Role::Write.can_read());
         assert!(Role::Write.can_write());
         assert!(!Role::Write.can_admin());
-
         assert!(Role::Admin.can_read());
         assert!(Role::Admin.can_write());
         assert!(Role::Admin.can_admin());
     }
-
     #[test]
     fn test_auth_config_default() {
         let cfg = AuthConfig::default();
@@ -307,12 +295,10 @@ mod tests {
         assert!(!cfg.require_auth);
         assert!(!cfg.auto_encrypt_storage);
     }
-
     #[test]
     fn test_auth_error_display() {
         let err = AuthError::UserExists("alice".into());
         assert!(err.to_string().contains("alice"));
-
         let err = AuthError::InvalidCredentials;
         assert!(err.to_string().contains("invalid"));
     }

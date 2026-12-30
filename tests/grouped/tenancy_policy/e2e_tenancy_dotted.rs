@@ -27,13 +27,11 @@ fn dotted_tenant_path_filters_reads() {
            (2, 'login', '{\"tenant\": \"globex\", \"ip\": \"5.6.7.8\"}'), \
            (3, 'signup', '{\"tenant\": \"acme\"}')",
     );
-
     set_current_connection_id(201);
     set_current_tenant("acme".to_string());
     assert_eq!(row_count(&rt, "SELECT * FROM events"), 2);
     set_current_tenant("globex".to_string());
     assert_eq!(row_count(&rt, "SELECT * FROM events"), 1);
-
     clear_current_connection_id();
 }
 
@@ -45,14 +43,12 @@ fn dotted_tenant_auto_fills_missing_root() {
         "CREATE TABLE logs (id INT, msg TEXT, headers TEXT) \
          TENANT BY (headers.tenant)",
     );
-
     set_current_connection_id(301);
     set_current_tenant("acme".to_string());
     exec(&rt, "INSERT INTO logs (id, msg) VALUES (1, 'started')");
     assert_eq!(row_count(&rt, "SELECT * FROM logs"), 1);
     set_current_tenant("globex".to_string());
     assert_eq!(row_count(&rt, "SELECT * FROM logs"), 0);
-
     clear_current_connection_id();
 }
 
@@ -63,7 +59,6 @@ fn dotted_tenant_merges_existing_root_json() {
         &rt,
         "CREATE TABLE audit (id INT, headers TEXT) TENANT BY (headers.tenant)",
     );
-
     set_current_connection_id(401);
     set_current_tenant("acme".to_string());
     exec(
@@ -73,7 +68,6 @@ fn dotted_tenant_merges_existing_root_json() {
     assert_eq!(row_count(&rt, "SELECT * FROM audit"), 1);
     set_current_tenant("globex".to_string());
     assert_eq!(row_count(&rt, "SELECT * FROM audit"), 0);
-
     clear_current_connection_id();
 }
 
@@ -88,10 +82,8 @@ fn explicit_flat_and_dotted_tenants_must_match_the_active_tenant() {
         &rt,
         "CREATE TABLE dotted_docs (id INT, headers TEXT) TENANT BY (headers.tenant)",
     );
-
     set_current_connection_id(501);
     set_current_tenant("acme".to_string());
-
     assert!(rt
         .execute_query(
             "INSERT INTO flat_docs (id, tenant_id, body) VALUES (1, 'globex', 'blocked')",
@@ -123,7 +115,6 @@ fn explicit_flat_and_dotted_tenants_must_match_the_active_tenant() {
         .is_err());
     assert_eq!(row_count(&rt, "SELECT * FROM flat_docs"), 0);
     assert_eq!(row_count(&rt, "SELECT * FROM dotted_docs"), 0);
-
     exec(
         &rt,
         "INSERT INTO flat_docs (id, tenant_id, body) VALUES (6, 'acme', 'allowed')",
@@ -133,7 +124,6 @@ fn explicit_flat_and_dotted_tenants_must_match_the_active_tenant() {
         "INSERT INTO dotted_docs (id, headers) VALUES \
          (2, '{\"tenant\":\"acme\",\"trace\":\"ok\"}')",
     );
-
     clear_current_tenant();
     clear_current_connection_id();
     exec(

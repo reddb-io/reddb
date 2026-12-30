@@ -26,20 +26,16 @@ enum TtlFieldKind {
 pub(crate) fn parse_collection_default_ttl_ms(payload: &JsonValue) -> RedDBResult<Option<u64>> {
     let ttl = payload.get("ttl");
     let ttl_ms = payload.get("ttl_ms");
-
     crate::bail_if!(
         ttl.is_some() && ttl_ms.is_some(),
         RedDBError::query("collection TTL accepts either 'ttl' or 'ttl_ms', not both")
     );
-
     if let Some(value) = ttl {
         return parse_duration_field_ms("ttl", value, 1_000).map(Some);
     }
-
     if let Some(value) = ttl_ms {
         return parse_duration_field_ms("ttl_ms", value, 1).map(Some);
     }
-
     Ok(None)
 }
 
@@ -89,12 +85,10 @@ pub(crate) fn parse_lifetime_orders(
     let mut out = Vec::new();
     let mut seen_duration = false;
     let mut seen_expires_at = false;
-
     for &field in names {
         let Some(value) = payload.get(field) else {
             continue;
         };
-
         let kind = ttl_field_kind(field);
         match kind {
             TtlFieldKind::Duration if seen_duration => {
@@ -110,7 +104,6 @@ pub(crate) fn parse_lifetime_orders(
             TtlFieldKind::Duration => seen_duration = true,
             TtlFieldKind::ExpiresAt => seen_expires_at = true,
         }
-
         crate::bail_if!(
             metadata
                 .map(|metadata| metadata_contains_conflicting_ttl(metadata, kind))
@@ -118,10 +111,8 @@ pub(crate) fn parse_lifetime_orders(
             Query,
             "ttl field '{field}' cannot be defined both at the top level and inside metadata"
         );
-
         out.push(parse_ttl_metadata_entry(field, value)?);
     }
-
     Ok(out)
 }
 
@@ -249,14 +240,12 @@ fn parse_duration_field_ms(
 fn parse_duration_text_ms(field: &str, value: &str, default_unit_ms: u64) -> RedDBResult<u64> {
     let trimmed = value.trim();
     crate::bail_if!(trimmed.is_empty(), Query, "field '{field}' cannot be empty");
-
     let split_at = trimmed
         .find(|ch: char| ch.is_ascii_alphabetic())
         .unwrap_or(trimmed.len());
     let (number_part, unit_part) = trimmed.split_at(split_at);
     let number_part = number_part.trim();
     let unit_part = unit_part.trim();
-
     let numeric = number_part.parse::<f64>().map_err(|_| {
         crate::err!(
             Query,
@@ -268,7 +257,6 @@ fn parse_duration_text_ms(field: &str, value: &str, default_unit_ms: u64) -> Red
     } else {
         ttl_unit_multiplier_ms(field, unit_part)?
     };
-
     resolve_duration_ms(field, numeric, multiplier_ms)
 }
 
@@ -283,7 +271,6 @@ fn resolve_duration_ms(field: &str, value: f64, multiplier_ms: f64) -> RedDBResu
         "field '{field}' must be a finite number"
     );
     crate::bail_if!(value < 0.0, Query, "field '{field}' must be non-negative");
-
     let ttl_ms = value * multiplier_ms;
     crate::bail_if!(
         ttl_ms > u64::MAX as f64,
@@ -295,7 +282,6 @@ fn resolve_duration_ms(field: &str, value: f64, multiplier_ms: f64) -> RedDBResu
         Query,
         "field '{field}' must resolve to a whole number of milliseconds"
     );
-
     Ok(ttl_ms as u64)
 }
 
@@ -403,7 +389,6 @@ fn ttl_u64_to_metadata(value: u64) -> MetadataValue {
 mod tests {
     use super::*;
     use crate::json::Map;
-
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         JsonValue::Object(
             entries
@@ -412,17 +397,14 @@ mod tests {
                 .collect::<Map<_, _>>(),
         )
     }
-
     #[test]
     fn parse_public_ttl_duration_string_to_internal_metadata() {
         let payload = object(vec![("ttl", JsonValue::String("1.5s".into()))]);
         let metadata = parse_top_level_ttl_metadata_entries(&payload).expect("");
-
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].0, INTERNAL_TTL_MILLIS_KEY);
         assert!(matches!(metadata[0].1, MetadataValue::Int(1500)));
     }
-
     #[test]
     fn a_lifetime_counts_from_now_and_the_shorter_one_wins() {
         for (entries, expected) in [
@@ -447,7 +429,6 @@ mod tests {
         let wrong = object(vec![("ttl", JsonValue::String("gold".into()))]);
         assert!(parse_lifetime_ms(&wrong, 1_000).is_err());
     }
-
     #[test]
     fn parse_collection_ttl_prefers_single_field() {
         let payload = object(vec![
@@ -455,13 +436,10 @@ mod tests {
             ("ttl", JsonValue::String("60s".into())),
             ("ttl_ms", JsonValue::Number(60000.0)),
         ]);
-
         let err = parse_collection_default_ttl_ms(&payload)
             .expect_err("duplicate collection ttl fields must fail");
-
         assert!(err.to_string().contains("either 'ttl' or 'ttl_ms'"));
     }
-
     #[test]
     fn normalize_patch_operation_for_public_ttl_field() {
         let normalized = normalize_ttl_patch_operations(vec![PatchEntityOperation {
@@ -470,7 +448,6 @@ mod tests {
             value: Some(JsonValue::String("250ms".into())),
         }])
         .expect("");
-
         assert_eq!(
             normalized[0].path,
             vec!["metadata".to_string(), INTERNAL_TTL_MILLIS_KEY.to_string()]

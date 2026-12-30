@@ -53,7 +53,6 @@ impl RedDBRuntime {
         if columns.is_empty() {
             return Ok(());
         }
-
         let is_document = after.declared_model == CollectionModel::Document;
         let common_schema = rows.column_schema();
         let snapshots = self.snapshot_manager();

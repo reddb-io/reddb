@@ -247,7 +247,6 @@ fn receipt_replay_preserves_a_legacy_sum_after_a_late_raw_write() {
         .expect("");
     rt.checkpoint().expect("");
     drop(rt);
-
     let rt = open(&dir);
     let contract = rt.db().collection_contract("sre").expect("");
     let expected = [(start, "a".into(), 3.0)];
@@ -279,7 +278,6 @@ fn retention_before_retry_distinguishes_a_closed_hour_from_an_unswept_hour() {
         }
         rt.checkpoint().expect("");
         drop(rt);
-
         let rt = open(&dir);
         late.id = EntityId::new(0);
         let EntityData::TimeSeries(point) = &mut late.data else {
@@ -293,7 +291,6 @@ fn retention_before_retry_distinguishes_a_closed_hour_from_an_unswept_hour() {
             .expect("");
         rt.checkpoint().expect("");
         drop(rt);
-
         let rt = open(&dir);
         rt.apply_retention_policy().expect("");
         assert!(values(&rt, "sre").is_empty());
@@ -389,12 +386,10 @@ fn truncate_metrics_invalidates_the_prometheus_remote_write_receipt() {
         assert_eq!(rows(&rt, "sre").len(), 1);
         rt.primary_logical_head_lsn()
     };
-
     let created = rt.primary_logical_head_lsn();
     let original = send();
     assert!(original > created);
     assert_eq!(send(), original);
-
     rt.exec("TRUNCATE METRICS sre");
     assert!(rows(&rt, "sre").is_empty());
     let truncated = rt.primary_logical_head_lsn();
@@ -667,7 +662,6 @@ fn a_refused_late_write_does_not_replace_the_final_summary() {
 #[test]
 fn v11_average_metadata_still_counts_after_a_codec_upgrade() {
     use crate::storage::{Metadata, MetadataValue};
-
     let dir = tempfile::tempdir().expect("");
     let rt = open(&dir);
     create(&rt, "avg");

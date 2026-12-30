@@ -152,7 +152,6 @@ fn a_parameter_and_a_document_are_converted_too() {
     run(update, Value::text("x")).expect_err("no number");
     run(update, Value::Float(3.9)).expect(update);
     assert_eq!(stored(&runtime, "c"), Value::text("3"));
-
     change(&runtime, "UPDATE d SET v = CAST(2.9 AS INTEGER)");
     assert!(
         matches!(stored(&runtime, "d"), Value::Integer(2) | Value::BigInt(2)),

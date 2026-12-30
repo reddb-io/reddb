@@ -158,7 +158,6 @@ fn read_only_fixture(legacy: bool) {
 fn replica_replay_updates_populated_secondary_index_before_advancing_lsn() {
     use reddb_server::replication::cdc::{change_record_from_entity, ChangeOperation};
     use reddb_server::replication::logical::{ApplyMode, LogicalChangeApplier};
-
     let primary = RedDBRuntime::in_memory().expect("");
     let replica = RedDBRuntime::in_memory().expect("");
     for runtime in [&primary, &replica] {

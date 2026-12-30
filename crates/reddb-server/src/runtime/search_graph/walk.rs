@@ -35,7 +35,6 @@ impl RedDBRuntime {
         let mut view = GraphView::Materialized(&graph);
         command(&mut view)
     }
-
     fn read_indexed_graph<T>(
         &self,
         projection: Option<&RuntimeGraphProjection>,
@@ -122,7 +121,6 @@ impl IndexedView<'_> {
             count => Err(ambiguous_graph_node(input, count)),
         }
     }
-
     fn adjacent(
         &mut self,
         node: EntityId,
@@ -159,7 +157,6 @@ impl GraphView<'_> {
             }
         }
     }
-
     fn node(&self, id: EntityId) -> RuntimeGraphNode {
         match self {
             Self::Indexed(view) => view.access.node(id).cloned(),
@@ -169,7 +166,6 @@ impl GraphView<'_> {
         }
         .expect("a reached node is readable")
     }
-
     fn adjacent(
         &mut self,
         node: EntityId,
@@ -187,7 +183,6 @@ impl GraphView<'_> {
         });
         Ok(found)
     }
-
     pub(in crate::runtime) fn breadth_first(
         &mut self,
         start: EntityId,
@@ -218,7 +213,6 @@ impl GraphView<'_> {
         }
         Ok((visits, edges))
     }
-
     pub(in crate::runtime) fn depth_first(
         &mut self,
         start: EntityId,
@@ -256,7 +250,6 @@ impl GraphView<'_> {
         }
         Ok((visits, edges))
     }
-
     fn adjacent_by_name(
         &mut self,
         node: EntityId,
@@ -267,7 +260,6 @@ impl GraphView<'_> {
         found.sort_by_cached_key(|(neighbor, _)| neighbor.raw().to_string());
         Ok(found)
     }
-
     pub(in crate::runtime) fn shortest_path(
         &mut self,
         runtime: &RedDBRuntime,
@@ -304,7 +296,6 @@ impl GraphView<'_> {
             path,
         })
     }
-
     fn runtime_path(
         &self,
         path: HopPath,
@@ -320,7 +311,6 @@ impl GraphView<'_> {
             edges: path.edges.into_iter().map(runtime_edge).collect(),
         })
     }
-
     fn fewest_edges(
         &mut self,
         source: EntityId,
@@ -381,7 +371,6 @@ impl GraphView<'_> {
         }
         Ok((None, nodes_visited))
     }
-
     fn smallest_weight(
         &mut self,
         source: EntityId,
@@ -575,9 +564,7 @@ fn materialized_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const LABELS: [&str; 3] = ["ROAD", "RAIL", "follows"];
-
     fn numbers(seed: u64) -> impl FnMut(usize) -> usize {
         let mut state = seed;
         move |limit| {
@@ -587,7 +574,6 @@ mod tests {
             (state % limit as u64) as usize
         }
     }
-
     fn random_graph(seed: u64) -> (RedDBRuntime, Vec<String>) {
         let mut random = numbers(seed);
         let runtime = RedDBRuntime::mem();
@@ -641,7 +627,6 @@ mod tests {
             nodes.iter().map(|id| id.raw().to_string()).collect(),
         )
     }
-
     fn answers(
         runtime: &RedDBRuntime,
         indexed: bool,
@@ -699,7 +684,6 @@ mod tests {
         }
         answers
     }
-
     fn compare(runtime: &RedDBRuntime, nodes: &[String], seed: u64) {
         let mut random = numbers(seed + 1);
         for _ in 0..12 {
@@ -743,7 +727,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn the_indexes_and_the_full_read_give_the_same_answer() {
         for seed in 1..=25 {
@@ -759,7 +742,6 @@ mod tests {
             compare(&runtime, &nodes, seed + 1000);
         }
     }
-
     #[test]
     fn a_path_is_the_shortest_one() {
         for seed in 1..=25 {
@@ -818,7 +800,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn equal_paths_give_the_one_with_the_smallest_numbers() {
         for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
@@ -865,7 +846,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn the_work_for_one_step_does_not_grow_with_the_graph() {
         let runtime = RedDBRuntime::mem();

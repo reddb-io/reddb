@@ -38,7 +38,6 @@ fn bootstrap_succeeds_and_prints_certificate() {
     let dir = support::temp_data_dir("cli-bootstrap-ok");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_bootstrap(
         &[
             "bootstrap",
@@ -52,7 +51,6 @@ fn bootstrap_succeeds_and_prints_certificate() {
         ],
         Some("hunter2"),
     );
-
     assert_eq!(code, 0);
     let cert = stdout.trim().to_string();
     assert_eq!(cert.len(), 64);
@@ -102,7 +100,6 @@ fn bootstrap_json_output_has_required_keys() {
     let dir = support::temp_data_dir("cli-bootstrap-json");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_bootstrap(
         &[
             "bootstrap",
@@ -131,7 +128,6 @@ fn bootstrap_requires_vault_flag() {
     let dir = support::temp_data_dir("cli-bootstrap-novault");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code, _, stderr) = run_bootstrap(
         &[
             "bootstrap",
@@ -154,7 +150,6 @@ fn password_file_env_expanded_into_password_var() {
     let path_str = path.display().to_string();
     let pwfile = dir.join("pw");
     std::fs::write(&pwfile, "from-file-pw\n").unwrap();
-
     let mut cmd = Command::new(red_binary());
     cmd.args([
         "bootstrap",
@@ -177,7 +172,6 @@ fn password_file_env_expanded_into_password_var() {
     let out = cmd.output().expect("");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     assert_eq!(out.status.code().unwrap_or(-1), 0, "{stdout} {stderr}");
     let cert = stdout.trim();
     assert_eq!(cert.len(), 64);
@@ -188,7 +182,6 @@ fn password_file_and_password_var_conflict_fails_boot() {
     let dir = support::temp_data_dir("cli-bootstrap-conflict");
     let pwfile = dir.join("pw");
     std::fs::write(&pwfile, "from-file").unwrap();
-
     let mut cmd = Command::new(red_binary());
     cmd.args(["bootstrap", "--vault"])
         .env("REDDB_PASSWORD", "from-env")

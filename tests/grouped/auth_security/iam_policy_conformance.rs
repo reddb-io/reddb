@@ -154,7 +154,6 @@ fn assert_case(idx: usize, case: &Case) {
     let (rt, store) = runtime_with_auth();
     setup_fixture(&rt, case.fixture);
     attach_case_policy(&store, idx, case);
-
     let result = as_principal(case.principal, || rt.execute_query(case.sql));
     match (case.expected, result) {
         (Expected::Allow, Ok(_)) => {}
@@ -659,7 +658,6 @@ const CORPUS: &[Case] = &[
 #[test]
 fn column_policy_conformance_corpus_covers_required_surface() {
     assert!(CORPUS.len() >= 30);
-
     let models = CORPUS
         .iter()
         .map(|case| case.model)
@@ -677,7 +675,6 @@ fn column_policy_conformance_corpus_covers_required_surface() {
     for required_action in ["select", "update", "insert"] {
         assert!(CORPUS.iter().any(|case| case.action == required_action));
     }
-
     for (idx, case) in CORPUS.iter().enumerate() {
         assert_case(idx, case);
     }

@@ -46,19 +46,16 @@ impl ContextFusion {
             store: None,
         }
     }
-
     pub fn with_config(config: FusionConfig) -> Self {
         Self {
             config,
             store: None,
         }
     }
-
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
         self
     }
-
     pub fn fuse(&self, context: &mut RetrievalContext) {
         self.normalize_scores(context);
         if context.sources_used.len() > 1 {
@@ -73,13 +70,11 @@ impl ContextFusion {
         }
         context.sort_by_relevance();
     }
-
     fn normalize_scores(&self, context: &mut RetrievalContext) {
         let mut vector_chunks: Vec<usize> = Vec::new();
         let mut graph_chunks: Vec<usize> = Vec::new();
         let mut table_chunks: Vec<usize> = Vec::new();
         let mut other_chunks: Vec<usize> = Vec::new();
-
         for (i, chunk) in context.chunks.iter().enumerate() {
             match chunk.source {
                 ChunkSource::Vector(_) => vector_chunks.push(i),
@@ -92,12 +87,10 @@ impl ContextFusion {
         self.normalize_group(&mut context.chunks, &graph_chunks);
         self.normalize_group(&mut context.chunks, &table_chunks);
     }
-
     fn normalize_group(&self, chunks: &mut [ContextChunk], indices: &[usize]) {
         if indices.is_empty() {
             return;
         }
-
         let max_score = indices
             .iter()
             .map(|&i| chunks[i].relevance)
@@ -106,7 +99,6 @@ impl ContextFusion {
             .iter()
             .map(|&i| chunks[i].relevance)
             .fold(f32::INFINITY, f32::min);
-
         let range = max_score - min_score;
         if range > 0.0001 {
             for &i in indices {
@@ -114,7 +106,6 @@ impl ContextFusion {
             }
         }
     }
-
     fn apply_rrf(&self, context: &mut RetrievalContext) {
         let mut vector_rankings: HashMap<String, usize> = HashMap::new();
         let mut graph_rankings: HashMap<String, usize> = HashMap::new();
@@ -152,9 +143,7 @@ impl ContextFusion {
         let k = self.config.rrf_k;
         for (i, chunk) in context.chunks.iter_mut().enumerate() {
             let key = format!("chunk_{}", i);
-
             let mut rrf_score = 0.0;
-
             if let Some(&rank) = vector_rankings.get(&key) {
                 rrf_score += self.config.vector_weight * (1.0 / (k + rank as f32));
             }
@@ -167,7 +156,6 @@ impl ContextFusion {
             chunk.relevance = 0.6 * chunk.relevance + 0.4 * rrf_score * 100.0;
         }
     }
-
     fn graph_rerank(&self, context: &mut RetrievalContext) {
         let Some(store) = &self.store else {
             return;
@@ -181,10 +169,8 @@ impl ContextFusion {
             }
         }
         let mut boosts: HashMap<usize, f32> = HashMap::new();
-
         for (entity_id, chunk_indices) in &entity_chunks {
             let refs_from = store.get_refs_from(*entity_id);
-
             for (target_id, ref_type, _collection) in refs_from {
                 if let Some(target_chunks) = entity_chunks.get(&target_id) {
                     let source_relevance: f32 = chunk_indices
@@ -192,7 +178,6 @@ impl ContextFusion {
                         .map(|&i| context.chunks[i].relevance)
                         .sum::<f32>()
                         / chunk_indices.len() as f32;
-
                     let type_multiplier = match ref_type {
                         RefType::RelatedTo | RefType::DerivesFrom => 1.0,
                         RefType::Mentions | RefType::Contains => 0.8,
@@ -200,9 +185,7 @@ impl ContextFusion {
                         RefType::SimilarTo => 0.5,
                         _ => 0.3,
                     };
-
                     let boost = self.config.cross_ref_boost * source_relevance * type_multiplier;
-
                     for &chunk_idx in target_chunks {
                         *boosts.entry(chunk_idx).or_insert(0.0) += boost;
                     }
@@ -213,28 +196,22 @@ impl ContextFusion {
             context.chunks[idx].relevance += boost;
         }
     }
-
     fn deduplicate(&self, context: &mut RetrievalContext) {
         if context.chunks.len() < 2 {
             return;
         }
-
         let mut to_remove: HashSet<usize> = HashSet::new();
         let threshold = self.config.dedup_threshold;
-
         for i in 0..context.chunks.len() {
             if to_remove.contains(&i) {
                 continue;
             }
-
             for j in (i + 1)..context.chunks.len() {
                 if to_remove.contains(&j) {
                     continue;
                 }
-
                 let similarity =
                     self.content_similarity(&context.chunks[i].content, &context.chunks[j].content);
-
                 if similarity > threshold {
                     if context.chunks[i].relevance >= context.chunks[j].relevance {
                         to_remove.insert(j);
@@ -252,42 +229,33 @@ impl ContextFusion {
             keep
         });
     }
-
     fn content_similarity(&self, a: &str, b: &str) -> f32 {
         if a.is_empty() || b.is_empty() {
             return 0.0;
         }
-
         let ngrams_a = self.extract_ngrams(a, 3);
         let ngrams_b = self.extract_ngrams(b, 3);
-
         if ngrams_a.is_empty() || ngrams_b.is_empty() {
             return 0.0;
         }
-
         let intersection = ngrams_a.intersection(&ngrams_b).count();
         let union = ngrams_a.union(&ngrams_b).count();
-
         if union == 0 {
             0.0
         } else {
             intersection as f32 / union as f32
         }
     }
-
     fn extract_ngrams(&self, text: &str, n: usize) -> HashSet<String> {
         let text = text.to_lowercase();
         let chars: Vec<char> = text.chars().collect();
-
         if chars.len() < n {
             return HashSet::new();
         }
-
         (0..=chars.len() - n)
             .map(|i| chars[i..i + n].iter().collect())
             .collect()
     }
-
     fn diversify(&self, context: &mut RetrievalContext) {
         let max_per_type = self.config.max_per_type;
         let mut type_counts: HashMap<EntityType, usize> = HashMap::new();
@@ -295,7 +263,6 @@ impl ContextFusion {
         for (i, chunk) in context.chunks.iter().enumerate() {
             let entity_type = chunk.entity_type.unwrap_or(EntityType::Unknown);
             let count = type_counts.entry(entity_type).or_insert(0);
-
             if *count >= max_per_type {
                 to_remove.insert(i);
             } else {
@@ -334,7 +301,6 @@ impl Default for ResultReranker {
         type_priority.insert(EntityType::Certificate, 0.7);
         type_priority.insert(EntityType::Domain, 0.75);
         type_priority.insert(EntityType::Unknown, 0.5);
-
         Self {
             relevance_weight: 0.6,
             recency_weight: 0.2,
@@ -357,7 +323,6 @@ impl ResultReranker {
                 let connection_score = 1.0 / (1.0 + depth as f32);
                 final_score += self.connection_weight * connection_score;
             }
-
             chunk.relevance = final_score;
         }
         context.sort_by_relevance();
@@ -367,32 +332,25 @@ impl ResultReranker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_content_similarity() {
         let fusion = ContextFusion::new();
-
         let sim1 = fusion.content_similarity("This is a test string", "This is a test string");
         assert!((sim1 - 1.0).abs() < 0.001);
-
         let sim2 = fusion.content_similarity("completely different", "nothing alike");
         assert!(sim2 < 0.5);
-
         let sim3 = fusion.content_similarity("vulnerability in nginx", "vulnerability in apache");
         assert!(sim3 > 0.3 && sim3 < 0.8);
     }
-
     #[test]
     fn test_ngram_extraction() {
         let fusion = ContextFusion::new();
-
         let ngrams = fusion.extract_ngrams("hello", 3);
         assert!(ngrams.contains("hel"));
         assert!(ngrams.contains("ell"));
         assert!(ngrams.contains("llo"));
         assert_eq!(ngrams.len(), 3);
     }
-
     #[test]
     fn test_fusion_config_defaults() {
         let config = FusionConfig::default();

@@ -34,13 +34,11 @@ async fn insert_then_query_round_trip() {
     ]);
     let inserted = db.insert("users", &payload).await.expect("");
     assert_eq!(inserted.affected, 1);
-
     let payload2 = JsonValue::object([
         ("name", JsonValue::string("Bob")),
         ("age", JsonValue::number(25)),
     ]);
     db.insert("users", &payload2).await.expect("");
-
     let result = db.query("SELECT * FROM users").await.expect("");
     assert_eq!(result.rows.len(), 2);
     assert_eq!(result.statement, "select");

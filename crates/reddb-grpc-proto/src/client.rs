@@ -35,7 +35,6 @@ impl RedDBClient {
             .await?;
         Ok(Self::from_channel(endpoint, token, channel))
     }
-
     pub fn from_channel(addr: String, token: Option<String>, channel: Channel) -> Self {
         Self {
             inner: RedDbClient::new(channel).max_decoding_message_size(grpc_max_message_bytes()),
@@ -43,7 +42,6 @@ impl RedDBClient {
             addr,
         }
     }
-
     fn auth_request<T>(&self, inner: T) -> Request<T> {
         let mut request = Request::new(inner);
         if let Some(token) = &self.token {
@@ -53,20 +51,16 @@ impl RedDBClient {
         }
         request
     }
-
     pub fn set_token(&mut self, token: String) {
         self.token = Some(token);
     }
-
     pub async fn health_status(&mut self) -> Result<HealthReply, Box<dyn Error>> {
         let request = self.auth_request(Empty {});
         Ok(self.inner.health(request).await?.into_inner())
     }
-
     pub async fn query_reply(&mut self, sql: &str) -> Result<QueryReply, Box<dyn Error>> {
         self.query_reply_with_params(sql, Vec::new()).await
     }
-
     pub async fn query_reply_with_params(
         &mut self,
         sql: &str,
@@ -80,7 +74,6 @@ impl RedDBClient {
         });
         Ok(self.inner.query(request).await?.into_inner())
     }
-
     pub async fn query_causal_reply(
         &mut self,
         sql: &str,
@@ -100,11 +93,9 @@ impl RedDBClient {
         });
         Ok(self.inner.query_causal(request).await?.into_inner())
     }
-
     pub async fn query(&mut self, sql: &str) -> Result<String, Box<dyn Error>> {
         Ok(self.query_reply(sql).await?.result_json)
     }
-
     pub async fn collections(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
         let request = self.auth_request(Empty {});
         Ok(self
@@ -114,7 +105,6 @@ impl RedDBClient {
             .into_inner()
             .collections)
     }
-
     pub async fn scan(
         &mut self,
         collection: &str,
@@ -127,12 +117,10 @@ impl RedDBClient {
         });
         Ok(self.inner.scan(request).await?.into_inner())
     }
-
     pub async fn stats(&mut self) -> Result<StatsReply, Box<dyn Error>> {
         let request = self.auth_request(Empty {});
         Ok(self.inner.stats(request).await?.into_inner())
     }
-
     pub async fn create_row_entity(
         &mut self,
         collection: &str,
@@ -144,7 +132,6 @@ impl RedDBClient {
         });
         Ok(self.inner.create_row(request).await?.into_inner())
     }
-
     pub async fn create_row_typed(
         &mut self,
         collection: &str,
@@ -156,7 +143,6 @@ impl RedDBClient {
         });
         Ok(self.inner.create_row_typed(request).await?.into_inner())
     }
-
     pub async fn bulk_create_rows(
         &mut self,
         collection: &str,
@@ -168,7 +154,6 @@ impl RedDBClient {
         });
         Ok(self.inner.bulk_create_rows(request).await?.into_inner())
     }
-
     pub async fn explain(&mut self, sql: &str) -> Result<String, Box<dyn Error>> {
         let request = self.auth_request(QueryRequest {
             query: sql.to_string(),
@@ -183,7 +168,6 @@ impl RedDBClient {
             .into_inner()
             .payload)
     }
-
     pub async fn login(
         &mut self,
         username: &str,
@@ -195,7 +179,6 @@ impl RedDBClient {
         let reply: PayloadReply = self.inner.auth_login(request).await?.into_inner();
         Ok(reply.payload)
     }
-
     pub async fn replication_status(&mut self) -> Result<String, Box<dyn Error>> {
         let request = self.auth_request(Empty {});
         Ok(self
@@ -205,7 +188,6 @@ impl RedDBClient {
             .into_inner()
             .payload)
     }
-
     pub async fn topology(&mut self) -> Result<Vec<u8>, Box<dyn Error>> {
         let request = self.auth_request(TopologyRequest {});
         Ok(self
@@ -215,7 +197,6 @@ impl RedDBClient {
             .into_inner()
             .topology_bytes)
     }
-
     pub async fn topology_for_transport(
         &mut self,
         protocol: &str,
@@ -232,7 +213,6 @@ impl RedDBClient {
             .into_inner()
             .topology_bytes)
     }
-
     pub async fn delete_entity(
         &mut self,
         collection: &str,
@@ -250,7 +230,6 @@ impl RedDBClient {
 mod tests {
     use super::RedDBClient;
     use std::future::Future;
-
     #[test]
     fn an_address_that_asks_for_encryption_is_refused_before_connecting() {
         for address in [

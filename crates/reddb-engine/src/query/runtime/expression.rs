@@ -7,7 +7,6 @@ pub trait RuntimeExpressionHost {
     fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
-
     fn secret_query_input(&self, value: Value) -> Option<Value>;
     fn resolve_field(&self, field: &FieldRef) -> Option<Value>;
     fn evaluate_special_function(
@@ -23,7 +22,6 @@ pub trait FallibleRuntimeExpressionHost {
     fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
-
     type Error;
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error>;
     fn resolve_field(&self, field: &FieldRef) -> Result<Option<Value>, Self::Error>;
@@ -687,7 +685,6 @@ pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, Nume
     } else if let (Some(left), Some(right)) = (value_as_integer(&a), value_as_integer(&b)) {
         return integer_arith(op, &a, &b, left, right);
     }
-
     let (Some(left), Some(right)) = (value_as_f64(&a), value_as_f64(&b)) else {
         return Ok(None);
     };

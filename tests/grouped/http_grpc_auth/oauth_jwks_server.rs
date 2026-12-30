@@ -22,7 +22,6 @@ async fn jwks_server_serves_discovery_and_keys() {
     assert_eq!(keys[0]["kty"].as_str(), Some("RSA"));
     assert_eq!(keys[0]["n"].as_str(), Some(jwt_mint::TEST_RSA_N_B64URL));
     assert_eq!(keys[0]["e"].as_str(), Some(jwt_mint::TEST_RSA_E_B64URL));
-
     server.shutdown();
 }
 

@@ -25,11 +25,9 @@ fn label_for(rt: &RedDBRuntime, table: &str, rid: u64) -> String {
 fn rollback_to_savepoint_restores_pre_update_value() {
     let rt = rt();
     set_current_connection_id(7701);
-
     exec(&rt, "CREATE TABLE sp_upd (id INT, label TEXT)");
     exec(&rt, "INSERT INTO sp_upd (id, label) VALUES (1, 'before')");
     let eid = rid(&rt, "sp_upd");
-
     exec(&rt, "BEGIN");
     exec(&rt, "SAVEPOINT sp1");
     exec(
@@ -38,9 +36,7 @@ fn rollback_to_savepoint_restores_pre_update_value() {
     );
     exec(&rt, "ROLLBACK TO SAVEPOINT sp1");
     exec(&rt, "COMMIT");
-
     assert_eq!(label_for(&rt, "sp_upd", eid), "before");
-
     clear_current_connection_id();
 }
 
@@ -48,14 +44,12 @@ fn rollback_to_savepoint_restores_pre_update_value() {
 fn nested_savepoints_restore_the_right_update_version() {
     let rt = rt();
     set_current_connection_id(7702);
-
     exec(&rt, "CREATE TABLE sp_nested_upd (id INT, label TEXT)");
     exec(
         &rt,
         "INSERT INTO sp_nested_upd (id, label) VALUES (1, 'base')",
     );
     let eid = rid(&rt, "sp_nested_upd");
-
     exec(&rt, "BEGIN");
     exec(
         &rt,
@@ -77,7 +71,6 @@ fn nested_savepoints_restore_the_right_update_version() {
     assert_eq!(label_for(&rt, "sp_nested_upd", eid), "one");
     exec(&rt, "COMMIT");
     assert_eq!(label_for(&rt, "sp_nested_upd", eid), "one");
-
     clear_current_connection_id();
 }
 
@@ -85,14 +78,12 @@ fn nested_savepoints_restore_the_right_update_version() {
 fn release_savepoint_preserves_update_work() {
     let rt = rt();
     set_current_connection_id(7703);
-
     exec(&rt, "CREATE TABLE sp_release_upd (id INT, label TEXT)");
     exec(
         &rt,
         "INSERT INTO sp_release_upd (id, label) VALUES (1, 'base')",
     );
     let eid = rid(&rt, "sp_release_upd");
-
     exec(&rt, "BEGIN");
     exec(&rt, "SAVEPOINT sp1");
     exec(
@@ -103,6 +94,5 @@ fn release_savepoint_preserves_update_work() {
     assert_eq!(label_for(&rt, "sp_release_upd", eid), "kept");
     exec(&rt, "COMMIT");
     assert_eq!(label_for(&rt, "sp_release_upd", eid), "kept");
-
     clear_current_connection_id();
 }

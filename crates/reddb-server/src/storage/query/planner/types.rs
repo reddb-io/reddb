@@ -24,7 +24,6 @@ impl QueryPlan {
             passes_applied: Vec::new(),
         }
     }
-
     pub fn add_pass(&mut self, pass_name: &str) {
         self.passes_applied.push(pass_name.to_string());
     }
@@ -50,7 +49,6 @@ impl QueryPlanner {
             optimizer: QueryOptimizer::new(),
         }
     }
-
     pub fn with_cache_size(cache_size: usize) -> Self {
         Self {
             rewriter: QueryRewriter::new(),
@@ -59,7 +57,6 @@ impl QueryPlanner {
             optimizer: QueryOptimizer::new(),
         }
     }
-
     pub fn with_stats_provider(provider: Arc<dyn StatsProvider>) -> Self {
         Self {
             rewriter: QueryRewriter::new(),
@@ -68,7 +65,6 @@ impl QueryPlanner {
             optimizer: QueryOptimizer::new(),
         }
     }
-
     pub fn plan(&mut self, query: QueryExpr) -> QueryPlan {
         let cache_key = self.compute_cache_key(&query);
         if let Some(cached) = self.cache.get(&cache_key) {
@@ -82,25 +78,20 @@ impl QueryPlanner {
             plan.add_pass(&pass);
         }
         self.cache.insert(cache_key, CachedPlan::new(plan.clone()));
-
         plan
     }
-
     pub fn invalidate_cache<F>(&mut self, predicate: F)
     where
         F: Fn(&str) -> bool,
     {
         self.cache.invalidate(predicate);
     }
-
     pub fn clear_cache(&mut self) {
         self.cache.clear();
     }
-
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
     }
-
     fn compute_cache_key(&self, query: &QueryExpr) -> String {
         format!("{:?}", query)
     }
@@ -120,13 +111,11 @@ impl<'a> CanonicalPlanner<'a> {
     pub fn new(db: &'a RedDB) -> Self {
         Self { db }
     }
-
     pub fn build(&self, expr: &QueryExpr) -> CanonicalLogicalPlan {
         CanonicalLogicalPlan {
             root: logical_plan_node_with_catalog(self.db, expr),
         }
     }
-
     pub fn build_over_candidates(
         &self,
         query: &reddb_rql::ast::TableQuery,

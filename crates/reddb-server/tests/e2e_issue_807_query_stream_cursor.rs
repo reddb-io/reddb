@@ -156,7 +156,6 @@ fn resume_after_ttl_is_refused_with_cursor_expired() {
     seed_users(h.addr);
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
     assert_eq!(s, 200);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"query\": {}}}", json_string("SELECT id FROM users")),
@@ -165,7 +164,6 @@ fn resume_after_ttl_is_refused_with_cursor_expired() {
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
     thread::sleep(Duration::from_millis(20));
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),

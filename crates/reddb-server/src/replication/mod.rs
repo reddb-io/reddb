@@ -120,7 +120,6 @@ impl FailoverProfile {
         promotion_grace_ms: 30_000,
         max_clock_drift_ms: 5_000,
     };
-
     pub const BALANCED: Self = Self {
         name: FailoverProfileName::Balanced,
         lease_window_ms: 30_000,
@@ -128,7 +127,6 @@ impl FailoverProfile {
         promotion_grace_ms: 10_000,
         max_clock_drift_ms: 5_000,
     };
-
     pub const AGGRESSIVE: Self = Self {
         name: FailoverProfileName::Aggressive,
         lease_window_ms: 15_000,
@@ -136,15 +134,12 @@ impl FailoverProfile {
         promotion_grace_ms: 5_000,
         max_clock_drift_ms: 2_000,
     };
-
     pub const fn shipped() -> &'static [Self] {
         &SHIPPED_FAILOVER_PROFILES
     }
-
     pub const fn name_str(self) -> &'static str {
         self.name.as_str()
     }
-
     pub fn validate(self) -> Result<Self, String> {
         crate::bail_if!(
             self.lease_window_ms == 0,
@@ -165,7 +160,6 @@ impl FailoverProfile {
             ));
         Ok(self)
     }
-
     pub const fn lease_safety_margin_ms(self) -> u64 {
         self.lease_window_ms - self.promotion_grace_ms
     }
@@ -174,7 +168,6 @@ impl FailoverProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn shipped_failover_profiles_satisfy_lease_safety_validation() {
         for profile in FailoverProfile::shipped() {
@@ -186,7 +179,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn failover_profile_rejects_margin_below_configured_clock_drift() {
         let invalid = FailoverProfile {
@@ -196,13 +188,10 @@ mod tests {
             promotion_grace_ms: 900,
             max_clock_drift_ms: 200,
         };
-
         let err = invalid.validate().expect_err("profile must be rejected");
-
         assert!(err.contains("lease safety margin"));
         assert!(err.contains("max clock drift"));
     }
-
     #[test]
     fn runtime_open_rejects_invalid_failover_profile() {
         let invalid = FailoverProfile {
@@ -214,24 +203,19 @@ mod tests {
         };
         let options = crate::RedDBOptions::in_memory()
             .with_replication(ReplicationConfig::primary().with_failover_profile(invalid));
-
         let err = match crate::RedDBRuntime::with_options(options) {
             Ok(_) => panic!(),
             Err(err) => err,
         };
-
         assert!(err.to_string().contains("invalid config"));
         assert!(err.to_string().contains("lease safety margin"));
     }
-
     #[test]
     fn changing_failover_profile_updates_active_profile() {
         let mut config = ReplicationConfig::primary();
-
         config
             .change_failover_profile(FailoverProfile::AGGRESSIVE, "test")
             .expect("");
-
         assert_eq!(
             config.failover_profile.name,
             FailoverProfileName::Aggressive
@@ -280,7 +264,6 @@ impl ReplicationConfig {
             failover_profile: FailoverProfile::BALANCED,
         }
     }
-
     pub fn primary() -> Self {
         Self {
             role: ReplicationRole::Primary,
@@ -296,7 +279,6 @@ impl ReplicationConfig {
             failover_profile: FailoverProfile::BALANCED,
         }
     }
-
     pub fn replica(primary_addr: impl Into<String>) -> Self {
         Self {
             role: ReplicationRole::Replica {
@@ -314,41 +296,33 @@ impl ReplicationConfig {
             failover_profile: FailoverProfile::BALANCED,
         }
     }
-
     pub fn with_quorum(mut self, quorum: QuorumConfig) -> Self {
         self.quorum = quorum;
         self
     }
-
     pub fn with_region(mut self, region: impl Into<String>) -> Self {
         self.region = region.into();
         self
     }
-
     pub fn with_term(mut self, term: u64) -> Self {
         self.term = term;
         self
     }
-
     pub fn with_slot_retention_max_lag_lsn(mut self, max_lag_lsn: u64) -> Self {
         self.slot_retention_max_lag_lsn = max_lag_lsn;
         self
     }
-
     pub fn with_slot_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.slot_idle_timeout_ms = timeout_ms;
         self
     }
-
     pub fn with_failover_profile(mut self, profile: FailoverProfile) -> Self {
         self.failover_profile = profile;
         self
     }
-
     pub fn validate_failover_profile(&self) -> Result<(), String> {
         self.failover_profile.validate().map(|_| ())
     }
-
     pub fn change_failover_profile(
         &mut self,
         profile: FailoverProfile,
@@ -365,18 +339,15 @@ impl ReplicationConfig {
         .emit_global();
         Ok(())
     }
-
     pub fn with_replica_class(mut self, class: ReplicaClass) -> Self {
         self.replica_class = class;
         self
     }
-
     pub fn cascading_from(mut self, node_id: impl Into<String>, addr: impl Into<String>) -> Self {
         self.replica_class = ReplicaClass::AsyncReadReplica;
         self.cascade_from = Some(CascadeUpstream::new(node_id, addr));
         self
     }
-
     pub fn resolved_upstream(
         &self,
         self_node_id: &str,

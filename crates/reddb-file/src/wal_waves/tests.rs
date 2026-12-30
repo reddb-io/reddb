@@ -24,7 +24,6 @@ impl Log {
     fn new() -> Self {
         Self(encode_marked_wal_file_header().to_vec())
     }
-
     fn wave(&mut self, records: &[Vec<u8>]) -> std::ops::Range<usize> {
         let start = self.0.len();
         let mut wave = vec![0; WAL_WAVE_MARK_BYTES];
@@ -33,7 +32,6 @@ impl Log {
         self.0.extend(wave);
         start..self.0.len()
     }
-
     fn wave_up_to(&mut self, tx_id: u64, offset: usize) {
         let begin = self.0.len() + WAL_WAVE_MARK_BYTES + commit(tx_id, 1).len() - 1;
         let size = 1 + (offset + 2 * BLOCK_SIZE - 1 - begin % BLOCK_SIZE) % BLOCK_SIZE;

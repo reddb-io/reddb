@@ -137,22 +137,18 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
     let dir = corpus_dir();
     let files = slt_files(&dir);
     assert!(!files.is_empty());
-
     let mut compared = 0_usize;
     let mut excluded: Vec<Excluded> = Vec::new();
-
     for file in &files {
         let records: Vec<Record<DefaultColumnType>> =
             parse_file(file).unwrap_or_else(|e| panic!("{} {e}", file.display()));
         let runtime = persistent_test_runtime("surface-rql-sqlite-equivalence");
         let sqlite = SqliteConnection::open_in_memory().expect("");
-
         let display = file
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("<corpus>")
             .to_string();
-
         for record in records {
             match record {
                 Record::Statement {
@@ -182,22 +178,18 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
                         });
                         continue;
                     }
-
                     let sort_mode = match &expected {
                         sqllogictest::QueryExpect::Results { sort_mode, .. } => *sort_mode,
                         sqllogictest::QueryExpect::Error(_) => None,
                     };
-
                     let reddb = match reddb_rows(&runtime, &sql) {
                         Ok(Some(rows)) => apply_sort(rows, sort_mode),
                         Ok(None) => panic!("{display} {sql}"),
                         Err(err) => panic!("{display}: `{sql}` -> {err}"),
                     };
-
                     let oracle = sqlite_rows(&sqlite, &sql)
                         .unwrap_or_else(|err| panic!("{display} {sql} {err}"));
                     let oracle = apply_sort(oracle, sort_mode);
-
                     assert!(reddb == oracle);
                     compared += 1;
                 }
@@ -205,7 +197,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
             }
         }
     }
-
     assert!(compared > 0);
     eprintln!(
         "RQL-vs-SQLite differential conformance: {compared} queries matched the SQLite oracle; \

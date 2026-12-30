@@ -25,7 +25,6 @@ impl JoinOutput for Vec<UnifiedRecord> {
     fn reserve(&mut self, rows: usize) {
         Vec::reserve(self, rows);
     }
-
     fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()> {
         Vec::push(self, record);
         Ok(())
@@ -113,9 +112,7 @@ pub(crate) fn execute_runtime_nested_loop_join(
         }
     }
     let every_index: Vec<usize> = (0..right_records.len()).collect();
-
     let mut matched_right = vec![false; right_records.len()];
-
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
@@ -155,7 +152,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
                 ))?;
             }
         }
-
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
             records.push(merge_join_records(
                 Some(left_record),
@@ -165,7 +161,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
             ))?;
         }
     }
-
     if matches!(join_type, JoinType::RightOuter | JoinType::FullOuter) {
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
@@ -179,7 +174,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
             }
         }
     }
-
     Ok(())
 }
 
@@ -235,7 +229,6 @@ pub(crate) fn execute_runtime_hash_join(
             records,
         );
     }
-
     let right_prefix = right_table_alias.or(right_table_name);
     let mut merger = JoinRecordMerger::new(left_query, right_prefix);
     let right_col = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
@@ -272,7 +265,6 @@ pub(crate) fn execute_runtime_hash_join(
             }
         }
     }
-
     if right_is_pure_int {
         return execute_int_hash_join(
             left_records,
@@ -312,7 +304,6 @@ pub(crate) fn execute_runtime_hash_join(
             heads.insert(key, idx_u32);
         }
     }
-
     let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
     let mut matched_right = if need_matched_right {
         vec![false; right_records.len()]
@@ -320,7 +311,6 @@ pub(crate) fn execute_runtime_hash_join(
         Vec::new()
     };
     records.reserve(left_records.len());
-
     use std::fmt::Write;
     let mut key = String::new();
     for left_record in left_records {
@@ -335,7 +325,6 @@ pub(crate) fn execute_runtime_hash_join(
         ) {
             write!(key, "{}", value.as_ref()).expect("String writes are infallible");
         }
-
         let mut matched = false;
         if let Some(&head) = heads.get(&key) {
             let mut cur = head;
@@ -350,12 +339,10 @@ pub(crate) fn execute_runtime_hash_join(
                 cur = next[idx];
             }
         }
-
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
             records.push(merger.merge(Some(left_record), None))?;
         }
     }
-
     if need_matched_right {
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
@@ -364,7 +351,6 @@ pub(crate) fn execute_runtime_hash_join(
             }
         }
     }
-
     Ok(())
 }
 
@@ -390,11 +376,9 @@ fn execute_int_hash_join(
     } else {
         Vec::new()
     };
-
     let use_radix = right_int_entries.len() >= RADIX_JOIN_MIN_SIDE
         && left_records.len() >= RADIX_JOIN_MIN_SIDE
         && left_records.len() < u32::MAX as usize;
-
     if use_radix {
         let avg_cap = (right_int_entries.len() / RADIX_JOIN_PARTITIONS).max(16);
         let mut right_parts: Vec<Vec<(i64, u32)>> = (0..RADIX_JOIN_PARTITIONS)
@@ -404,7 +388,6 @@ fn execute_int_hash_join(
             let p = (hasher.hash_i64(k) >> (64 - RADIX_JOIN_BITS)) as usize;
             right_parts[p].push((k, r_idx));
         }
-
         let left_cap = (left_records.len() / RADIX_JOIN_PARTITIONS).max(16);
         let mut left_parts: Vec<Vec<(i64, u32)>> = (0..RADIX_JOIN_PARTITIONS)
             .map(|_| Vec::with_capacity(left_cap))
@@ -415,7 +398,6 @@ fn execute_int_hash_join(
         } else {
             Vec::new()
         };
-
         for (l_idx, left_record) in left_records.iter().enumerate() {
             crate::runtime::function_budget::charge(1)?;
             let l_u32 = l_idx as u32;
@@ -463,13 +445,11 @@ fn execute_int_hash_join(
                 },
             }
         }
-
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(left_records.len());
         pairs.extend_from_slice(&special_pairs);
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
             FastHashMap::with_capacity_and_hasher(avg_cap * 2, hasher);
         let mut next: Vec<u32> = Vec::with_capacity(avg_cap * 2);
-
         for p in 0..RADIX_JOIN_PARTITIONS {
             let r_part = &right_parts[p];
             let l_part = &left_parts[p];
@@ -501,7 +481,6 @@ fn execute_int_hash_join(
             }
         }
         pairs.sort_unstable();
-
         let track_left = !left_matched.is_empty();
         records.reserve(pairs.len());
         if track_left {
@@ -538,7 +517,6 @@ fn execute_int_hash_join(
                 )?;
             }
         }
-
         if need_matched_right {
             for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
                 crate::runtime::function_budget::charge(1)?;
@@ -561,7 +539,6 @@ fn execute_int_hash_join(
             heads.insert(k, pos_u32);
         }
     }
-
     records.reserve(left_records.len());
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
@@ -583,7 +560,6 @@ fn execute_int_hash_join(
             }
             Ok(())
         };
-
         let mut int_probe: Option<i64> = None;
         match resolve_direct_or_fallback(
             left_col,
@@ -637,7 +613,6 @@ fn execute_int_hash_join(
                 }
             },
         }
-
         if let Some(n) = int_probe {
             if let Some(&head) = heads.get(&n) {
                 let mut cur = head;
@@ -654,12 +629,10 @@ fn execute_int_hash_join(
                 }
             }
         }
-
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
             records.push(merger.merge(Some(left_record), None))?;
         }
     }
-
     if need_matched_right {
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
@@ -668,7 +641,6 @@ fn execute_int_hash_join(
             }
         }
     }
-
     Ok(())
 }
 
@@ -709,9 +681,7 @@ pub(crate) fn execute_runtime_graph_lookup_join(
             right_index.entry(key).or_default().push(index);
         }
     }
-
     let mut matched_right = vec![false; right_records.len()];
-
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let candidate_indexes = runtime_graph_join_probe_indexes(
@@ -722,7 +692,6 @@ pub(crate) fn execute_runtime_graph_lookup_join(
             &right_index,
         );
         let mut matched = false;
-
         for index in candidate_indexes {
             crate::runtime::function_budget::charge(1)?;
             let right_record = &right_records[index];
@@ -746,7 +715,6 @@ pub(crate) fn execute_runtime_graph_lookup_join(
                 ))?;
             }
         }
-
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
             records.push(merge_join_records(
                 Some(left_record),
@@ -756,7 +724,6 @@ pub(crate) fn execute_runtime_graph_lookup_join(
             ))?;
         }
     }
-
     if matches!(join_type, JoinType::RightOuter | JoinType::FullOuter) {
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
@@ -770,7 +737,6 @@ pub(crate) fn execute_runtime_graph_lookup_join(
             }
         }
     }
-
     Ok(())
 }
 
@@ -821,7 +787,6 @@ pub(crate) fn execute_runtime_indexed_join(
             }
         }
     }
-
     if right_pure_int {
         let hasher = SeededFastBuildHasher::new();
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
@@ -836,7 +801,6 @@ pub(crate) fn execute_runtime_indexed_join(
                 heads.insert(k, pos_u32);
             }
         }
-
         let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
         let mut matched_right = if need_matched_right {
             vec![false; right_records.len()]
@@ -845,7 +809,6 @@ pub(crate) fn execute_runtime_indexed_join(
         };
         let mut merger = JoinRecordMerger::new(left_query, right_table_alias.or(right_table_name));
         records.reserve(left_records.len());
-
         for left_record in left_records {
             crate::runtime::function_budget::charge(1)?;
             let mut matched = false;
@@ -968,12 +931,10 @@ pub(crate) fn execute_runtime_indexed_join(
                     }
                 }
             }
-
             if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
                 records.push(merger.merge(Some(left_record), None))?;
             }
         }
-
         if need_matched_right {
             for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
                 crate::runtime::function_budget::charge(1)?;
@@ -982,10 +943,8 @@ pub(crate) fn execute_runtime_indexed_join(
                 }
             }
         }
-
         return Ok(());
     }
-
     let mut index = match right_records.first().and_then(|r| right_column.value(r)) {
         Some(Value::RowRef(..)) => {
             IndexedBuckets::RowRefs(HashMap::with_capacity(right_records.len()))
@@ -1025,7 +984,6 @@ pub(crate) fn execute_runtime_indexed_join(
             buckets.entry(key).or_default().push(position);
         }
     }
-
     let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
     let mut matched_right = if need_matched_right {
         vec![false; right_records.len()]
@@ -1034,7 +992,6 @@ pub(crate) fn execute_runtime_indexed_join(
     };
     let mut merger = JoinRecordMerger::new(left_query, right_table_alias.or(right_table_name));
     records.reserve(left_records.len());
-
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let candidates = match &index {
@@ -1063,7 +1020,6 @@ pub(crate) fn execute_runtime_indexed_join(
         };
         let candidate_indexes = candidates.map(Vec::as_slice).unwrap_or_default();
         let mut matched = false;
-
         for &index in candidate_indexes {
             crate::runtime::function_budget::charge(1)?;
             let right_record = &right_records[index];
@@ -1084,12 +1040,10 @@ pub(crate) fn execute_runtime_indexed_join(
                 records.push(merger.merge(Some(left_record), Some(right_record)))?;
             }
         }
-
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
             records.push(merger.merge(Some(left_record), None))?;
         }
     }
-
     if need_matched_right {
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
@@ -1098,7 +1052,6 @@ pub(crate) fn execute_runtime_indexed_join(
             }
         }
     }
-
     Ok(())
 }
 
@@ -1125,14 +1078,12 @@ impl<'a> DirectColumn<'a> {
             bare: use_bare.then_some(column),
         }
     }
-
     fn value<'r>(&self, record: &'r UnifiedRecord) -> Option<&'r Value> {
         self.qualified
             .as_deref()
             .and_then(|key| record.get(key))
             .or_else(|| self.bare.and_then(|key| record.get(key)))
     }
-
     fn reference_key<'r>(&self, record: &'r UnifiedRecord) -> Option<ReferenceKey<'r>> {
         match self.value(record)? {
             Value::RowRef(name, id) | Value::VectorRef(name, id) => {
@@ -1235,7 +1186,6 @@ pub(crate) fn runtime_graph_join_record_keys(
     right_table_alias: Option<&str>,
 ) -> Vec<RuntimeJoinKey> {
     let mut keys = Vec::new();
-
     if let Some(value) = resolve_runtime_field(
         record,
         right_join_field,
@@ -1244,22 +1194,18 @@ pub(crate) fn runtime_graph_join_record_keys(
     ) {
         keys.extend(runtime_join_lookup_keys(&value));
     }
-
     for hint in ["_source_node", "_source_edge", "_linked_identity"] {
         if let Some(value) = record.get(hint) {
             keys.extend(runtime_join_lookup_keys(value));
         }
     }
-
     for node in record.nodes.values() {
         keys.extend(runtime_join_lookup_keys(&Value::NodeRef(node.id.clone())));
     }
-
     for edge in record.edges.values() {
         keys.extend(runtime_join_lookup_keys(&Value::NodeRef(edge.from.clone())));
         keys.extend(runtime_join_lookup_keys(&Value::NodeRef(edge.to.clone())));
     }
-
     keys.sort();
     keys.dedup();
     keys
@@ -1388,7 +1334,6 @@ where
         ),
         "invariant: expression hash join requires an equi-join type"
     );
-
     if left_records.is_empty() || right_records.is_empty() {
         let mut merger = JoinRecordMerger::new(left_query, right_alias_or_name);
         if matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
@@ -1405,7 +1350,6 @@ where
         }
         return Ok(true);
     }
-
     if right_records.len() >= u32::MAX as usize {
         return Ok(false);
     }
@@ -1431,7 +1375,6 @@ where
             },
         }
     }
-
     let mut left_keys: Vec<Option<(ExprJoinHashKey, Value)>> =
         Vec::with_capacity(left_records.len());
     for left_record in left_records {
@@ -1459,7 +1402,6 @@ where
             heads.insert(key.clone(), idx_u32);
         }
     }
-
     let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
     let mut matched_right = if need_matched_right {
         vec![false; right_records.len()]
@@ -1468,7 +1410,6 @@ where
     };
     let mut merger = JoinRecordMerger::new(left_query, right_alias_or_name);
     records.reserve(left_records.len().min(right_records.len()));
-
     for (left_idx, left_record) in left_records.iter().enumerate() {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
@@ -1501,7 +1442,6 @@ where
             records.push(merger.merge(Some(left_record), None))?;
         }
     }
-
     if need_matched_right {
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
@@ -1510,7 +1450,6 @@ where
             }
         }
     }
-
     Ok(true)
 }
 

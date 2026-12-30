@@ -112,7 +112,6 @@ fn cancel_is_idempotent() {
     let h = start_server();
     seed_users(h.addr);
     let token = open_cursor(h.addr);
-
     for attempt in 1..=2 {
         let (status, body) = post_cancel(
             h.addr,

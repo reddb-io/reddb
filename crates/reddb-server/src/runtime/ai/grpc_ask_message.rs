@@ -86,7 +86,6 @@ pub fn build(result: &AskResult) -> GrpcAskReply {
         })
         .collect();
     citations.sort_by_key(|c| c.marker);
-
     GrpcAskReply {
         answer: result.answer.clone(),
         sources_flat_json: sources_flat_json(&result.sources_flat),
@@ -180,7 +179,6 @@ mod tests {
         AskResult, Citation as EnvCitation, Mode, SourceRow, Validation as EnvValidation,
         ValidationError, ValidationWarning,
     };
-
     fn sample_result() -> AskResult {
         AskResult {
             answer: "The capital is Lisbon [^1].".to_string(),
@@ -211,7 +209,6 @@ mod tests {
             retry_count: 0,
         }
     }
-
     #[test]
     fn build_emits_every_top_level_field() {
         let r = sample_result();
@@ -235,21 +232,18 @@ mod tests {
         assert!(reply.sources_flat_json.starts_with('['));
         assert!(reply.sources_flat_json.ends_with(']'));
     }
-
     #[test]
     fn mode_strict_serialises_as_strict() {
         let mut r = sample_result();
         r.effective_mode = Mode::Strict;
         assert_eq!(build(&r).mode, "strict");
     }
-
     #[test]
     fn mode_lenient_serialises_as_lenient() {
         let mut r = sample_result();
         r.effective_mode = Mode::Lenient;
         assert_eq!(build(&r).mode, "lenient");
     }
-
     #[test]
     fn citations_sorted_by_marker_ascending() {
         let mut r = sample_result();
@@ -273,7 +267,6 @@ mod tests {
             vec![1, 2, 3]
         );
     }
-
     #[test]
     fn citation_same_marker_is_stable() {
         let mut r = sample_result();
@@ -291,7 +284,6 @@ mod tests {
         assert_eq!(reply.citations[0].urn, "urn:first");
         assert_eq!(reply.citations[1].urn, "urn:second");
     }
-
     #[test]
     fn sources_flat_preserves_order_verbatim() {
         let mut r = sample_result();
@@ -310,21 +302,18 @@ mod tests {
         let pos_a = reply.sources_flat_json.find("urn:a").unwrap();
         assert!(pos_b < pos_a);
     }
-
     #[test]
     fn empty_sources_serialises_as_empty_array() {
         let mut r = sample_result();
         r.sources_flat = vec![];
         assert_eq!(build(&r).sources_flat_json, "[]");
     }
-
     #[test]
     fn empty_citations_yields_empty_vec_not_panic() {
         let mut r = sample_result();
         r.citations = vec![];
         assert!(build(&r).citations.is_empty());
     }
-
     #[test]
     fn sources_flat_json_keys_alphabetised() {
         let mut r = sample_result();
@@ -337,7 +326,6 @@ mod tests {
         let pos_urn = json.find("\"urn\"").unwrap();
         assert!(pos_payload < pos_urn);
     }
-
     #[test]
     fn sources_flat_json_escapes_quotes_and_backslashes() {
         let mut r = sample_result();
@@ -350,7 +338,6 @@ mod tests {
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 1);
     }
-
     #[test]
     fn sources_flat_json_escapes_control_chars() {
         let mut r = sample_result();
@@ -366,7 +353,6 @@ mod tests {
         assert!(payload.contains('\t'));
         assert!(payload.contains('\u{0001}'));
     }
-
     #[test]
     fn validation_warnings_and_errors_roundtrip() {
         let mut r = sample_result();
@@ -389,7 +375,6 @@ mod tests {
         assert_eq!(reply.validation.errors.len(), 1);
         assert_eq!(reply.validation.errors[0].kind, "out_of_range");
     }
-
     #[test]
     fn cache_hit_records_zero_cost_and_tokens_when_zero() {
         let mut r = sample_result();
@@ -403,13 +388,11 @@ mod tests {
         assert_eq!(reply.completion_tokens, 0);
         assert_eq!(reply.cost_usd, 0.0);
     }
-
     #[test]
     fn build_is_deterministic_across_calls() {
         let r = sample_result();
         assert_eq!(build(&r), build(&r));
     }
-
     #[test]
     fn does_not_expose_seed_or_temperature() {
         let r = sample_result();
@@ -432,7 +415,6 @@ mod tests {
             final_query_params_json: _,
         } = build(&r);
     }
-
     #[test]
     fn ask_reply_proto_tags_pinned() {
         assert_eq!(ask_reply::ANSWER, 1);
@@ -452,7 +434,6 @@ mod tests {
         assert_eq!(ask_reply::FINAL_QUERY, 15);
         assert_eq!(ask_reply::FINAL_QUERY_PARAMS_JSON, 16);
     }
-
     #[test]
     fn ask_reply_proto_tags_are_unique_and_contiguous() {
         let tags = [
@@ -479,7 +460,6 @@ mod tests {
         assert_eq!(sorted.len(), tags.len());
         assert_eq!(sorted, (1u32..=tags.len() as u32).collect::<Vec<_>>());
     }
-
     #[test]
     fn nested_message_proto_tags_pinned() {
         assert_eq!(citation::MARKER, 1);
@@ -490,7 +470,6 @@ mod tests {
         assert_eq!(validation_item::KIND, 1);
         assert_eq!(validation_item::DETAIL, 2);
     }
-
     #[test]
     fn field_set_matches_json_envelope() {
         let r = sample_result();

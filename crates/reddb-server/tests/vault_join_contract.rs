@@ -76,7 +76,6 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
         assert!(matches!(value, Value::Secret(_)));
         assert_eq!(value.to_json().as_str(), Some("***"));
     }
-
     for (expression, expected) in [
         ("UPPER(p.token)", Value::text("EIGHT123")),
         ("LENGTH($secrets.app.token)", Value::Integer(8)),
@@ -111,7 +110,6 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
     let value = result.result.records[0].get("value").expect("");
     assert!(matches!(value, Value::Secret(_)));
     assert_eq!(value.to_json().as_str(), Some("***"));
-
     let result = runtime
         .execute_query(&format!("SELECT p.id AS value {join}"))
         .expect("");
@@ -141,7 +139,6 @@ fn join_secret_references_do_not_reveal_to_use_only_principals() {
     auth.attach_policy(PrincipalRef::User(UserId::platform("reader")), "use-only")
         .expect("");
     set_current_auth_identity("reader".into(), Role::Read);
-
     for collection in ["app", "red.vault"] {
         assert!(runtime
             .execute_query(&format!("VAULT REVEAL {collection}.token"))

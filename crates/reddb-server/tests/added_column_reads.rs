@@ -103,7 +103,6 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
         vec![Some(5), Some(50), Some(500)],
     ];
     assert_reads(&runtime, "t", &columns[..3], &expected);
-
     run(
         &runtime,
         &[
@@ -132,7 +131,6 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
     expected[0][3] = Some(1000);
     expected.remove(6);
     assert_reads(&runtime, "t", &columns, &expected);
-
     runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = open();

@@ -18,17 +18,14 @@ const PRIMARY_REPLICA_CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 fn runtime_creates_chunked_primary_replica_basebackup() {
     let data_path = primary_replica_file::temp_data_path("primary_replica_basebackup");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime.exec("INSERT INTO backup_items (id, name) VALUES (1, 'alpha')");
-
     let manifest = runtime
         .create_primary_replica_basebackup(64)
         .expect("")
         .expect("");
     assert_eq!(manifest.timeline, reddb_file::TimelineId::initial());
     assert!(!manifest.chunks.is_empty());
-
     let plan = runtime.primary_replica_file_plan().expect("");
     let backup = reddb_file::BaseBackupPlan::new(
         manifest.timeline,
@@ -51,12 +48,10 @@ fn runtime_creates_chunked_primary_replica_basebackup() {
         let first_staged_path = staged_root.join(&first.relative_path);
         fs::create_dir_all(first_staged_path.parent().expect("")).expect("");
         fs::write(&first_staged_path, first_bytes).expect("");
-
         let second = &manifest.chunks[1];
         let second_staged_path = staged_root.join(&second.relative_path);
         fs::create_dir_all(second_staged_path.parent().expect("")).expect("");
         fs::write(&second_staged_path, b"corrupt").expect("");
-
         let recovered = reddb_server::replication::replica::recover_staged_basebackup_chunks(
             &manifest,
             &staged_root,
@@ -113,7 +108,6 @@ fn runtime_creates_chunked_primary_replica_basebackup() {
     let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&restore_path)).expect("");
     let result = restored.exec("SELECT id, name FROM backup_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
-
     let _ = fs::remove_file(&restore_path);
     let _ = fs::remove_dir_all(&staged_root);
     primary_replica_file::cleanup(&data_path);
@@ -126,7 +120,6 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
     use reddb_server::replication::primary::LogicalWalSpool;
     use reddb_server::runtime::mvcc::{clear_current_tenant, set_current_tenant};
     use reddb_server::ReplicationConfig;
-
     fn labels(runtime: &RedDBRuntime) -> Vec<String> {
         let result = runtime.exec("SELECT label FROM recovery_items ORDER BY id");
         result
@@ -141,7 +134,6 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
             })
             .collect()
     }
-
     let dir = tempfile::tempdir().expect("");
     let source = dir.path().join("primary.rdb");
     let target = dir.path().join("late.rdb");
@@ -196,7 +188,6 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
     let replica = RedDBRuntime::with_options(options.clone()).expect("");
     assert_eq!(labels(&replica), ["before"]);
     check_owner(&replica, "recovery_items");
-
     let spool = LogicalWalSpool::open(&source).expect("");
     let end = spool.current_lsn();
     assert!(end > cut);
@@ -230,16 +221,13 @@ fn runtime_basebackup_retry_recovers_orphaned_parts_after_crash() {
     if std::env::var(BASEBACKUP_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     let data_path = primary_replica_file::temp_data_path("primary_replica_basebackup_parts_crash");
     primary_replica_file::cleanup(&data_path);
-
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO backup_items (id, name) VALUES (1, 'alpha')");
         runtime.flush().expect("");
     }
-
     let child = Command::new(std::env::current_exe().expect(""))
         .arg("--exact")
         .arg("runtime_basebackup_crash_child")
@@ -253,11 +241,9 @@ fn runtime_basebackup_retry_recovers_orphaned_parts_after_crash() {
         .status()
         .expect("");
     assert_eq!(child.code(), Some(173));
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let plan = runtime.primary_replica_file_plan().expect("");
     assert!(plan.list_basebackups().expect("").is_empty());
-
     let manifest = runtime
         .create_primary_replica_basebackup(64)
         .expect("")
@@ -281,7 +267,6 @@ fn runtime_basebackup_retry_recovers_orphaned_parts_after_crash() {
             .len(),
         1
     );
-
     let _ = fs::remove_file(&restore_path);
     primary_replica_file::cleanup(&data_path);
 }
@@ -301,7 +286,6 @@ fn runtime_basebackup_crash_child() -> ExitCode {
 fn runtime_classifies_catchup_mode_from_available_basebackups() {
     let data_path = primary_replica_file::temp_data_path("primary_replica_catchup_mode");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     assert_eq!(
         runtime
@@ -310,7 +294,6 @@ fn runtime_classifies_catchup_mode_from_available_basebackups() {
             .expect(""),
         reddb_file::ReplicaCatchupMode::Reclone
     );
-
     runtime.exec("INSERT INTO catchup_items (id, name) VALUES (1, 'alpha')");
     let manifest = runtime
         .create_primary_replica_basebackup(64)
@@ -323,7 +306,6 @@ fn runtime_classifies_catchup_mode_from_available_basebackups() {
             .expect(""),
         reddb_file::ReplicaCatchupMode::BaseBackupThenWal
     );
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -331,7 +313,6 @@ fn runtime_classifies_catchup_mode_from_available_basebackups() {
 fn runtime_catchup_mode_uses_visible_basebackup_or_reclone_after_wal_gap() {
     let data_path = primary_replica_file::temp_data_path("primary_replica_catchup_gap");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime.exec("INSERT INTO catchup_gap_items (id, name) VALUES (1, 'alpha')");
     let manifest = runtime
@@ -347,7 +328,6 @@ fn runtime_catchup_mode_uses_visible_basebackup_or_reclone_after_wal_gap() {
             .expect(""),
         reddb_file::ReplicaCatchupMode::BaseBackupThenWal
     );
-
     let plan = runtime.primary_replica_file_plan().expect("");
     let backup = reddb_file::BaseBackupPlan::new(
         manifest.timeline,
@@ -362,6 +342,5 @@ fn runtime_catchup_mode_uses_visible_basebackup_or_reclone_after_wal_gap() {
             .expect(""),
         reddb_file::ReplicaCatchupMode::Reclone
     );
-
     primary_replica_file::cleanup(&data_path);
 }

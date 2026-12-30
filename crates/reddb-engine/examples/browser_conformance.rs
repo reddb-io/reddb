@@ -221,7 +221,6 @@ impl StoreWalRecoveryFixture {
     pub fn new() -> Self {
         Self(reddb_engine::storage::resident_store::ResidentStore::new())
     }
-
     pub fn replay(&self, bytes: &[u8]) -> Result<(), wasm_bindgen::JsValue> {
         use reddb_engine::storage::{manager::ManagerConfig, store_wal::StoreWalAction};
         let action = StoreWalAction::decode(bytes)
@@ -230,7 +229,6 @@ impl StoreWalRecoveryFixture {
             .apply_replayed_action(&action, 12, &ManagerConfig::default())
             .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
     }
-
     pub fn verify(&self) -> u32 {
         store_wal::verify_recovery(&self.0)
     }

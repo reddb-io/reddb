@@ -17,15 +17,12 @@ fn kv_collection_model_survives_single_file_restart() {
         .tempdir()
         .expect("");
     let path = dir.path().join("data.rdb");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE KV sessions");
         rt.exec("KV PUT sessions.token = 'abc123'");
-
         assert_eq!(declared_model(&rt, "sessions"), Some(CollectionModel::KV));
     }
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         assert_eq!(declared_model(&rt, "sessions"), Some(CollectionModel::KV));

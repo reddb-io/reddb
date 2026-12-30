@@ -487,7 +487,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::time::Duration;
-
     fn resolve_with(env: &[(&str, &str)], config: &[(&str, Value)]) -> Resolved {
         let env: HashMap<String, String> = env
             .iter()
@@ -503,12 +502,10 @@ mod tests {
             3600,
         )
     }
-
     fn source(resolved: &Resolved, key: &str) -> (String, SettingSource) {
         let effective = resolved.effective.iter().find(|e| e.key == key).expect("");
         (effective.value.clone(), effective.source)
     }
-
     #[test]
     fn a_setting_cannot_ask_for_a_login() {
         for key in ["auth.enabled", "auth.require_auth", "AUTH.Require_Auth"] {
@@ -533,7 +530,6 @@ mod tests {
         }
         assert_eq!(validate("auth.other", &Value::Boolean(true)), Ok(()));
     }
-
     #[test]
     fn defaults_match_the_built_in_configuration() {
         let resolved = resolve_with(&[], &[]);
@@ -549,7 +545,6 @@ mod tests {
             setting.check(setting.default).expect(setting.key);
         }
     }
-
     #[test]
     fn environment_wins_over_config_which_wins_over_default() {
         let resolved = resolve_with(
@@ -578,7 +573,6 @@ mod tests {
             ("600".to_string(), SettingSource::Default)
         );
     }
-
     #[test]
     fn the_environment_locks_a_key_against_config_writes() {
         let resolved = resolve_with(
@@ -591,7 +585,6 @@ mod tests {
         assert!(resolved.guard.source.is_enabled());
         assert_eq!(resolved.guard.source.max_retry, 5);
     }
-
     #[test]
     fn an_invalid_env_value_keeps_the_key_locked_and_is_reported() {
         let resolved = resolve_with(
@@ -608,7 +601,6 @@ mod tests {
         );
         assert_eq!(resolved.guard.source.max_retry, g::DEFAULT_SOURCE_MAX_RETRY);
     }
-
     #[test]
     fn validation_enforces_kinds_and_bounds() {
         let ok = |key: &str, value: Value| validate(key, &value).expect(key);
@@ -656,7 +648,6 @@ mod tests {
         bad("AUTH.LOGIN.PRINCIPAL.BURST", Value::text("x"));
         ok("durability.mode", Value::text("anything"));
     }
-
     #[test]
     fn subtree_writes_are_recognised() {
         assert!(touches_settings("auth.login.ban.max_retry"));
@@ -667,7 +658,6 @@ mod tests {
         assert!(!touches_settings("auth.login.ban.max"));
         assert!(!touches_settings("durability"));
     }
-
     #[test]
     fn config_values_reach_every_component() {
         let resolved = resolve_with(

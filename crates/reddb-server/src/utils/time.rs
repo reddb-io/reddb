@@ -27,7 +27,6 @@ pub fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn now_returns_positive_values() {
         let ms = now_unix_millis();

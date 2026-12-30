@@ -164,7 +164,6 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
     }
     let table = runtime.db().store().get_collection("numbers").expect("");
     table.force_seal().expect("");
-
     let stop = AtomicBool::new(false);
     let values = std::thread::scope(|scope| {
         let (runtime, table, stop) = (&runtime, &table, &stop);
@@ -217,7 +216,6 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
         }
         values
     });
-
     let merged = table.stats().consolidation.runs_completed;
     assert!(merged > 0);
     let expected: Vec<(i64, i64)> = values.into_iter().collect();

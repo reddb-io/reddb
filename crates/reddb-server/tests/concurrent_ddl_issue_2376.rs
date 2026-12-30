@@ -195,7 +195,6 @@ fn rejected_migration_keeps_existing_rows_and_subsequent_ddl_healthy() {
 fn migration_lock_timeout_rejects_the_statement_without_creating_its_table() {
     use reddb_server::runtime::lock_manager::LockMode;
     use reddb_server::runtime::locking::{LockerGuard, Resource};
-
     let directory = tempfile::tempdir().expect("");
     let runtime = open_paged(&directory.path().join("data.rdb"));
     let mut blocker = LockerGuard::new(runtime.lock_manager());
@@ -217,13 +216,11 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
     use reddb_server::runtime::locking::{LockerGuard, Resource};
     use std::sync::mpsc;
     use std::time::Duration;
-
     let directory = tempfile::tempdir().expect("");
     let runtime = open_paged(&directory.path().join("data.rdb"));
     runtime.exec("CREATE TABLE busy_table (id TEXT, payload TEXT)");
     runtime.exec("CREATE UNIQUE INDEX busy_table_id ON busy_table (id)");
     runtime.exec("CREATE INDEX busy_table_payload ON busy_table (payload)");
-
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let blocker_rt = runtime.clone();
@@ -271,7 +268,6 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
         .execute_query("CREATE INDEX IF NOT EXISTS busy_table_payload ON busy_table (payload)")
         .is_err());
     runtime.write_gate().set_read_only(false);
-
     let _ = release_tx.send(());
     blocker.join().expect("");
 }
@@ -282,25 +278,20 @@ fn create_if_not_exists_waits_for_concurrent_catalog_ddl() {
     use reddb_server::runtime::locking::{LockerGuard, Resource};
     use std::sync::mpsc;
     use std::time::Duration;
-
     let directory = tempfile::tempdir().expect("");
     let runtime = open_paged(&directory.path().join("data.rdb"));
     runtime.exec("CREATE TABLE catalog_wait (id TEXT)");
-
     let mut catalog_guard = LockerGuard::new(runtime.lock_manager());
     catalog_guard
         .acquire(Resource::Catalog, LockMode::Exclusive)
         .expect("");
-
     let (done_tx, done_rx) = mpsc::channel();
     let worker_rt = runtime.clone();
     let worker = std::thread::spawn(move || {
         let res = worker_rt.execute_query("CREATE TABLE IF NOT EXISTS catalog_wait (id TEXT)");
         let _ = done_tx.send(res.map(|_| ()));
     });
-
     assert!(done_rx.recv_timeout(Duration::from_millis(150)).is_err());
-
     drop(catalog_guard);
     done_rx
         .recv_timeout(Duration::from_secs(5))
@@ -344,7 +335,6 @@ fn interleaved_key_ranges_survive_split_delete_and_reinsert() {
 fn cyclic_leaf_chain_returns_corruption_instead_of_growing_a_scan_forever() {
     use reddb_server::storage::engine::page::HEADER_SIZE;
     use reddb_server::storage::engine::{BTree, PageType, Pager};
-
     let directory = tempfile::tempdir().expect("");
     let pager = Arc::new(Pager::open_default(directory.path().join("tree.rdb")).expect(""));
     let tree = BTree::new(Arc::clone(&pager));

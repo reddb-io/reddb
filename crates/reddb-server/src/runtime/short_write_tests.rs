@@ -89,16 +89,13 @@ impl Pair {
         }
         pair
     }
-
     fn in_memory() -> Self {
         Self::new(|| RedDBRuntime::mem())
     }
-
     fn setup(&self, caller: Option<Caller>, sql: &str) {
         let answer = self.run(caller, sql, &[]);
         assert!(answer.is_ok());
     }
-
     fn run(&self, caller: Option<Caller>, sql: &str, params: &[Value]) -> Result<String, String> {
         let [short, long] = [false, true].map(|off| {
             SHORT_WRITES_OFF.set(off);
@@ -131,19 +128,16 @@ impl Pair {
         assert_eq!(short, long);
         short
     }
-
     fn rows(&self) -> String {
         self.run(None, "SELECT id, n, hidden FROM t", &[])
             .expect("")
     }
-
     fn takes_short_way(&self, caller: Caller, sql: &str, params: &[Value]) -> bool {
         let used = || FAST_PARAM_UPDATE_HITS.get() + fast_param_insert_test_counters().0;
         let before = used();
         let _ = self.run(Some(caller), sql, params);
         used() > before
     }
-
     fn compare_all(&self, when: &str) {
         for caller in CALLERS.into_iter().chain(CALLERS.into_iter().rev()) {
             for (sql, params, _) in statements() {
@@ -158,7 +152,6 @@ impl Pair {
             self.setup(None, "DELETE FROM t WHERE id > 40");
         }
     }
-
     fn primaries(directory: &std::path::Path) -> Self {
         let number = std::cell::Cell::new(0);
         Self::new(|| {
@@ -170,11 +163,9 @@ impl Pair {
             .expect("")
         })
     }
-
     fn with_users(mode: PolicyEnforcementMode) -> Self {
         Self::in_memory().add_users(mode)
     }
-
     fn add_users(self, mode: PolicyEnforcementMode) -> Self {
         for runtime in &self.0 {
             let store = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -284,11 +275,9 @@ fn a_denied_field_inside_a_value_is_found() {
     let text = |field: &str| Value::text(format!(r#"{{"{field}":"Lima"}}"#));
     let json = |field: &str| Value::Json(format!(r#"{{"{field}":"Lima"}}"#).into_bytes());
     let one = Value::Integer(1);
-
     assert!(pair.takes_short_way(ANN, set, &[text("size"), one.clone()]));
     pair.setup(Some(ROOT), "ATTACH POLICY 'no_city' TO USER ann");
     assert!(pair.takes_short_way(ANN, set, &[Value::text("b"), one.clone()]));
-
     let mut key = 10;
     for (field, open) in [("city", false), ("size", true)] {
         let check = |sql: &str, params: &[Value]| {

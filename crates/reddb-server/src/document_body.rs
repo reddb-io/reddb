@@ -56,18 +56,15 @@ pub(crate) fn serialize_document_body(body: &JsonValue, binary: bool) -> RedDBRe
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse(text: &str) -> JsonValue {
         crate::json::from_str(text).expect("")
     }
-
     fn body() -> JsonValue {
         parse(
             r#"{"name":"Alice","age":30,"email":"alice@example.com",
                "tags":["admin","ops"],"profile":{"city":"SP","active":true}}"#,
         )
     }
-
     #[test]
     fn binary_off_emits_plain_json_bytes() {
         let bytes = serialize_document_body(&body(), false).expect("");
@@ -75,7 +72,6 @@ mod tests {
         assert_eq!(bytes.first(), Some(&b'{'));
         assert!(decode_container_to_json(&bytes).is_none());
     }
-
     #[test]
     fn binary_on_emits_container_that_decodes_to_equal_json() {
         let original = body();
@@ -84,7 +80,6 @@ mod tests {
         let decoded = decode_container_to_json(&bytes).expect("");
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn high_precision_decimal_body_field_round_trips_exactly() {
         let original = parse(r#"{"amount":3.14159265358979323846,"big":18446744073709551616}"#);
@@ -103,7 +98,6 @@ mod tests {
             r#"{"amount":{"$decimal":"3.14159265358979323846"},"big":{"$decimal":"18446744073709551616"}}"#
         );
     }
-
     #[test]
     fn a_body_that_is_stored_again_keeps_every_value() {
         let original = parse(
@@ -117,7 +111,6 @@ mod tests {
         assert_eq!(serialize_document_body(&again, true).unwrap(), bytes);
         assert_eq!(decode_container_to_stored_json(b"{}"), None);
     }
-
     #[test]
     fn non_object_body_falls_back_to_json_even_with_binary_on() {
         let scalar = JsonValue::String("just-a-string".into());
@@ -125,7 +118,6 @@ mod tests {
         assert!(!is_binary_container(&bytes));
         assert_eq!(json_to_vec(&scalar).unwrap(), bytes);
     }
-
     #[test]
     fn rich_semantic_string_types_survive_round_trip() {
         let original = parse(
@@ -136,7 +128,6 @@ mod tests {
         let decoded = decode_container_to_json(&bytes).expect("");
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn read_body_field_offset_reads_from_binary_body() {
         let bytes = serialize_document_body(&body(), true).expect("");
@@ -144,11 +135,9 @@ mod tests {
         assert_eq!(read_body_field(&bytes, "age"), Some(Value::Integer(30)));
         assert_eq!(read_body_field(&bytes, "missing"), None);
     }
-
     #[test]
     fn b147h_numeric_document_encoding_borrows_field_names() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-
         let mut fields = Map::new();
         for i in 0..128 {
             fields.insert(format!("métrica_{i}"), JsonValue::Integer(i));
@@ -159,7 +148,6 @@ mod tests {
         assert_eq!(decode_container_to_json(&bytes), Some(original));
         assert!(count.allocs < 32);
     }
-
     #[test]
     fn numeric_field_reads_do_not_allocate_offset_tables() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -186,7 +174,6 @@ mod tests {
         });
         assert_eq!(allocations.allocs, 0);
     }
-
     #[test]
     fn body_field_helpers_ignore_plain_json_bodies() {
         let bytes = serialize_document_body(&body(), false).expect("");
@@ -194,7 +181,6 @@ mod tests {
         assert_eq!(body_fields(&bytes), None);
         assert_eq!(container_field_names(&bytes), None);
     }
-
     #[test]
     fn body_fields_and_names_cover_top_level_keys() {
         let bytes = serialize_document_body(&body(), true).expect("");
@@ -205,7 +191,6 @@ mod tests {
         let fields = body_fields(&bytes).expect("");
         assert_eq!(fields.len(), names.len());
     }
-
     #[test]
     fn empty_object_round_trips() {
         let original = parse("{}");

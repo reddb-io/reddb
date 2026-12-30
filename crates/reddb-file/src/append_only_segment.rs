@@ -124,7 +124,6 @@ pub fn encode_append_only_segment(
     })?;
     let body_len = u64::try_from(body.len())
         .map_err(|_| RdbFileError::InvalidOperation("append-only segment body too large".into()))?;
-
     let mut out = Vec::with_capacity(FIXED_HEADER_LEN + header_bytes.len() + body.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&header_len.to_le_bytes());
@@ -199,7 +198,6 @@ pub fn decode_append_only_segment_with_limit(
         header.chunk_checksums != chunk_checksums(body),
         RdbFileError::InvalidOperation("append-only segment chunk checksum mismatch".into(),)
     );
-
     let plain = match header.codec {
         AppendOnlySegmentCodec::Zstd => {
             let max_len = usize::try_from(header.uncompressed_len).map_err(|_| {

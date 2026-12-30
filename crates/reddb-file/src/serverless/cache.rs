@@ -81,23 +81,19 @@ impl ServerlessLocalCache {
             generation,
         }
     }
-
     pub fn cache_dir(&self) -> PathBuf {
         self.root.join(format!("g{:020}", self.generation))
     }
-
     pub fn path_for_request(&self, request: &ServerlessHydrationRequest) -> PathBuf {
         self.cache_dir()
             .join(format!("{}.redcache", hydration_cache_key(request)))
     }
-
     pub fn write_hydrated_range(&self, range: &ServerlessHydratedRange) -> RdbFileResult<PathBuf> {
         range.request.validate_payload(&range.payload)?;
         let path = self.path_for_request(&range.request);
         write_bytes(&path, &range.payload)?;
         Ok(path)
     }
-
     pub fn read_hydrated_range(
         &self,
         request: &ServerlessHydrationRequest,
@@ -113,7 +109,6 @@ impl ServerlessLocalCache {
             payload,
         })
     }
-
     pub fn remove_hydrated_range(&self, request: &ServerlessHydrationRequest) -> RdbFileResult<()> {
         let path = self.path_for_request(request);
         match fs::remove_file(path) {
@@ -122,7 +117,6 @@ impl ServerlessLocalCache {
             Err(err) => Err(err.into()),
         }
     }
-
     pub fn cached_entries(&self) -> RdbFileResult<Vec<ServerlessCacheEntry>> {
         let cache_dir = self.cache_dir();
         let entries = match fs::read_dir(&cache_dir) {
@@ -155,7 +149,6 @@ impl ServerlessLocalCache {
         }
         Ok(cached)
     }
-
     pub fn enforce_max_bytes(&self, max_bytes: u64) -> RdbFileResult<ServerlessCacheEvictionPlan> {
         let entries = self.cached_entries()?;
         let plan = ServerlessCacheEvictionPlan::plan(&entries, max_bytes);

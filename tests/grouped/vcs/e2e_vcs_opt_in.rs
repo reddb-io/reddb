@@ -72,7 +72,6 @@ fn as_of_errors_on_unversioned_table() {
             ..Default::default()
         })
         .unwrap();
-
     let err = rt.exec_err("SELECT * FROM sessions AS OF BRANCH 'main'");
     let msg = format!("{err}");
     assert!(msg.contains("versioned collection") || msg.contains("opted in"));
@@ -113,7 +112,6 @@ fn as_of_works_after_opt_in_retroactively() {
         })
         .unwrap();
     rt.exec("ALTER TABLE products SET VERSIONED = true");
-
     let sql = format!("SELECT * FROM products AS OF COMMIT '{}'", before.hash);
     rt.exec(&sql);
 }
@@ -135,6 +133,5 @@ fn as_of_works_after_opt_in() {
             ..Default::default()
         })
         .unwrap();
-
     rt.exec("SELECT * FROM products AS OF BRANCH 'main'");
 }

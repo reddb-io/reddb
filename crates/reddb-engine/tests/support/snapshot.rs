@@ -33,7 +33,6 @@ pub const CASES: &[(&str, fn())] = &[
 fn system_aliases_with_empty_peer() {
     use reddb_types::Value;
     use std::collections::HashSet;
-
     fn fixture(entries: &[(&str, bool)]) -> Vec<u8> {
         let mut bytes = reddb_file::encode_native_store_header(12);
         reddb_file::encode_native_dump_count(&mut bytes, u32::try_from(entries.len()).expect(""));
@@ -356,7 +355,6 @@ fn malformed() {
     reddb_file::encode_native_dump_count(&mut impossible, u32::MAX);
     reddb_file::append_native_store_crc32_footer(&mut impossible);
     assert!(visit_snapshot(&impossible, &mut Restored::default()).is_err());
-
     struct Rejected;
     impl SnapshotVisitor for Rejected {
         fn collection(&mut self, _: &str) -> Result<(), String> {

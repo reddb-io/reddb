@@ -30,27 +30,21 @@ impl MvccReclaimCursor {
             || self.waits_for_checkpoint
             || (self.scan.finished() && self.cold_finished)
     }
-
     pub(crate) fn waits_for_checkpoint(&self) -> bool {
         self.waits_for_checkpoint
     }
-
     pub(crate) fn visited_every_position(&self) -> bool {
         !self.invalidated && self.scan.finished() && self.cold_finished
     }
-
     pub(crate) fn reads_the_base_in_order(&self) -> bool {
         !self.invalidated && !self.cold_finished && self.manager.has_backing()
     }
-
     pub(crate) fn followed_into_resident_rows(&self) -> bool {
         self.cold_finished
     }
-
     pub(crate) fn ordered_position(&self) -> Option<Vec<u8>> {
         self.ordered_done.then(|| self.cold_after.clone()).flatten()
     }
-
     pub(crate) fn resume_after(&mut self, key: Vec<u8>) {
         self.cold_after = Some(key);
     }
@@ -68,7 +62,6 @@ const RECLAIM_DELETE_BATCH_MAX: usize = 64;
 #[cfg(test)]
 mod slice_test_hooks {
     use std::cell::{Cell, RefCell};
-
     thread_local! {
         pub(super) static SLICE_MAX_ROWS_OVERRIDE: Cell<usize> = const { Cell::new(0) };
         pub(super) static SLICE_COUNT: Cell<u64> = const { Cell::new(0) };
@@ -76,19 +69,16 @@ mod slice_test_hooks {
         pub(super) static BETWEEN_SLICES: RefCell<Option<Box<dyn FnMut(usize)>>> =
             const { RefCell::new(None) };
     }
-
     pub(super) fn reset() {
         SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(0));
         SLICE_COUNT.with(|c| c.set(0));
         MAX_SLICE_HOLD_US.with(|c| c.set(0));
         BETWEEN_SLICES.with(|c| *c.borrow_mut() = None);
     }
-
     pub(super) fn record_slice(hold_us: u64) {
         SLICE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
         MAX_SLICE_HOLD_US.with(|c| c.set(c.get().max(hold_us)));
     }
-
     pub(super) fn run_between_slices(completed_slices: usize) {
         let cb = BETWEEN_SLICES.with(|cell| cell.borrow_mut().take());
         if let Some(mut f) = cb {
@@ -114,12 +104,10 @@ impl UnifiedStore {
             invalidated: false,
         })
     }
-
     fn maintenance_fence(&self) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
         self.vault_publication_lock
             .try_lock_for(MAINTENANCE_FENCE_WAIT)
     }
-
     pub(crate) fn retention_scan_ordered_tick(
         &self,
         cursor: &mut MvccReclaimCursor,
@@ -212,7 +200,6 @@ impl UnifiedStore {
         ids.dedup();
         Ok((ids, budget - work_left + scanned))
     }
-
     pub(crate) fn retention_scan_tick(
         &self,
         cursor: &mut MvccReclaimCursor,
@@ -287,7 +274,6 @@ impl UnifiedStore {
         ids.dedup();
         Ok((ids, budget - work_left))
     }
-
     pub(crate) fn reclaim_mvcc_tick(
         &self,
         cursor: &mut MvccReclaimCursor,
@@ -324,7 +310,6 @@ impl UnifiedStore {
         let mut reclaim_left = reclaim_budget;
         let mut total_reclaimed = 0_usize;
         let mut slice_index = 0_usize;
-
         while scan_left > 0 && reclaim_left > 0 && decoded_bytes < read_limit && !cursor.finished()
         {
             if slice_index > 0 {
@@ -348,7 +333,6 @@ impl UnifiedStore {
             let test_slice_max_rows = slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.get());
             #[cfg(not(test))]
             let test_slice_max_rows = 0usize;
-
             let Some(manager) = self.get_collection(&cursor.collection) else {
                 cursor.invalidated = true;
                 publication.unlock_fair();
@@ -378,7 +362,6 @@ impl UnifiedStore {
             let mut slice_budget_hit = false;
             let mut reclaim = Vec::with_capacity(slice_reclaim_budget);
             let mut aborted = Vec::new();
-
             while scan_left > 0 && reclaim.len() < slice_reclaim_budget && !cursor.scan.finished() {
                 let stride = if test_slice_max_rows > 0 {
                     test_slice_max_rows.saturating_sub(slice_scanned)
@@ -542,7 +525,6 @@ impl UnifiedStore {
                     }
                 }
             }
-
             if !reclaim.is_empty() {
                 reclaim.sort_unstable();
                 reclaim.dedup();
@@ -554,17 +536,14 @@ impl UnifiedStore {
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
             }
-
             #[cfg(test)]
             slice_test_hooks::record_slice(slice_started.elapsed().as_micros() as u64);
             publication.unlock_fair();
             #[cfg(test)]
             slice_test_hooks::run_between_slices(slice_index);
         }
-
         Ok(total_reclaimed)
     }
-
     pub(crate) fn remove_dead_versions_before_checkpoint(
         &self,
         collection: &str,
@@ -619,7 +598,6 @@ impl UnifiedStore {
         }
         Ok(removed)
     }
-
     pub(crate) fn mvcc_reclaim_read_limit(&self) -> usize {
         usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(0) / 8)
             .unwrap_or(usize::MAX)
@@ -659,7 +637,6 @@ fn reclaimable(snapshots: &SnapshotManager, cutoff: u64, xmin: u64, xmax: u64) -
 mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
-
     #[test]
     fn cold_gc_rechecks_overlays_and_preserves_active_creators() {
         for projected in [false, true] {
@@ -740,14 +717,12 @@ mod tests {
             assert_eq!(reopened.get_collection("rows").unwrap().count(), 2);
         }
     }
-
     fn fixture() -> RedDBRuntime {
         let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
         runtime.exec("CREATE TABLE reclaim_rows (id INTEGER, n INTEGER)");
         runtime
     }
-
     #[test]
     fn maintenance_ticks_take_their_turn_on_a_busy_fence() {
         let runtime = fixture();
@@ -802,7 +777,6 @@ mod tests {
             assert_eq!(worked, 20);
         });
     }
-
     #[test]
     fn collection_replacement_finishes_its_stale_cursor() {
         let runtime = fixture();
@@ -832,7 +806,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn reclamation_resumes_without_exceeding_its_delete_budget() {
         let runtime = fixture();
@@ -873,7 +846,6 @@ mod tests {
             "128"
         );
     }
-
     #[test]
     fn aborted_event_messages_are_reclaimed_in_bounded_ticks_without_touching_readers() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -969,7 +941,6 @@ mod tests {
             Some(&Value::UnsignedInteger(4))
         );
     }
-
     #[test]
     fn queue_reclamation_preserves_old_readers_and_unfinished_deletions() {
         let runtime = fixture();
@@ -1027,7 +998,6 @@ mod tests {
             Some(&Value::UnsignedInteger(3))
         );
     }
-
     #[test]
     fn b102_fence_hold_is_sliced_under_concurrent_writers_and_unblocks_inserts() {
         let dir = tempfile::tempdir().expect("");
@@ -1055,14 +1025,11 @@ mod tests {
         }
         runtime.exec("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300");
         runtime.checkpoint().expect("");
-
         let store = runtime.db().store();
         assert!(store.get_collection("b102_churn").expect("").has_backing());
-
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer_started = Arc::new(std::sync::Barrier::new(2));
         let inserts_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
         let rt_w = Arc::clone(&runtime);
         let stop_w = Arc::clone(&stop);
         let started_w = Arc::clone(&writer_started);
@@ -1079,13 +1046,11 @@ mod tests {
                 std::thread::yield_now();
             }
         });
-
         slice_test_hooks::reset();
         let mut cursor = store
             .mvcc_reclaim_cursor("b102_churn".to_string())
             .expect("");
         writer_started.wait();
-
         let mut reclaimed_total = 0usize;
         let snapshots = runtime.snapshot_manager();
         for _ in 0..64 {
@@ -1107,7 +1072,6 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         writer.join().expect("");
-
         let slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
         slice_test_hooks::reset();
         assert!(cursor.finished());
@@ -1115,7 +1079,6 @@ mod tests {
         assert!(slices >= 2);
         let inserted = inserts_done.load(Ordering::Acquire);
         assert!(inserted > 0);
-
         let expected_rows = 1_000 + inserted as i64;
         let count = runtime.exec("SELECT COUNT(*) AS c FROM b102_churn");
         assert_eq!(
@@ -1124,7 +1087,6 @@ mod tests {
         );
         runtime.graceful_shutdown(true).expect("");
     }
-
     #[test]
     fn b102_idle_cleanup_drains_full_budget_and_preserves_cursor_across_slices() {
         {
@@ -1186,7 +1148,6 @@ mod tests {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
             runtime.exec("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)");
-
             let mut next_id = 1i64;
             for _ in 0..8 {
                 let vals = (0..100)
@@ -1201,14 +1162,12 @@ mod tests {
             }
             runtime.exec("UPDATE b102_idle SET n = 1 WHERE id <= 300");
             runtime.checkpoint().expect("");
-
             let store = runtime.db().store();
             slice_test_hooks::reset();
             let mut cursor = store
                 .mvcc_reclaim_cursor("b102_idle".to_string())
                 .expect("");
             let snapshots = runtime.snapshot_manager();
-
             let mut total = 0usize;
             for _ in 0..16 {
                 if cursor.finished() {
@@ -1230,7 +1189,6 @@ mod tests {
             assert!(total_slices >= 5);
             assert_eq!(total, 300);
             assert_eq!(store.get_collection("b102_idle").expect("").count(), 800);
-
             runtime.checkpoint().expect("");
             runtime.graceful_shutdown(true).expect("");
         }
@@ -1244,7 +1202,6 @@ mod tests {
         );
         reopened.graceful_shutdown(true).expect("");
     }
-
     #[test]
     fn b102_snapshot_horizon_and_collection_drop_revalidated_across_yield_boundaries() {
         let dir = tempfile::tempdir().expect("");
@@ -1283,7 +1240,6 @@ mod tests {
                     }
                 }));
             });
-
             let mut cursor = store.mvcc_reclaim_cursor("rows".into()).unwrap();
             let cutoff_read = Arc::clone(&dynamic_cutoff);
             let reclaimed_first = store
@@ -1331,7 +1287,6 @@ mod tests {
         let mut cursor = store
             .mvcc_reclaim_cursor("reclaim_rows".to_string())
             .expect("");
-
         slice_test_hooks::reset();
         slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(16));
         let store_drop = Arc::clone(&store);
@@ -1367,7 +1322,6 @@ mod tests {
             }
         }
         slice_test_hooks::reset();
-
         assert!(reclaimed <= 16);
         assert!(cursor.finished());
         assert_eq!(store.get_collection("reclaim_rows").expect("").count(), 1);

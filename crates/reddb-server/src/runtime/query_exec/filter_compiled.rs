@@ -84,7 +84,6 @@ fn classify_field_inner(
             };
         }
     }
-
     EntityFieldKind::RowField(column.to_string())
 }
 
@@ -106,7 +105,6 @@ impl EntityColumnResolver {
             .collect();
         Self { kinds }
     }
-
     pub fn get_value<'a>(
         &'a self,
         idx: usize,
@@ -406,7 +404,6 @@ impl GeoTest {
     ) -> Option<(&'a FieldRef, Self)> {
         use crate::storage::doc_bitmap_cache::{flip_compare_op, literal_expr_f64};
         use reddb_rql::ast::geo_predicate::geo_within_truth_test;
-
         let ordered = |call: &'a Expr, op: CompareOp, other: &'a Expr| {
             let Expr::FunctionCall { name, args, .. } = call else {
                 return None;
@@ -440,7 +437,6 @@ impl GeoTest {
         };
         ordered(lhs, op, rhs).or_else(|| ordered(rhs, flip_compare_op(op), lhs))
     }
-
     fn matches(&self, (lat, lon): (f64, f64)) -> RedDBResult<bool> {
         match self {
             Self::Distance {
@@ -556,7 +552,6 @@ impl CompiledEntityFilter {
             Some(ordering.is_eq() && !self.missing_required_field(entity))
         })
     }
-
     fn missing_required_field(&self, entity: &UnifiedEntity) -> bool {
         let kind_field_query = matches!(
             entity.kind,
@@ -567,7 +562,6 @@ impl CompiledEntityFilter {
             && entity.field_bloom != 0
             && (entity.field_bloom & self.required_bloom) != self.required_bloom
     }
-
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Self {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, None, &mut ops);
@@ -581,7 +575,6 @@ impl CompiledEntityFilter {
             required_bloom,
         }
     }
-
     pub fn compile_with_schema(
         filter: &Filter,
         table_name: &str,
@@ -600,20 +593,16 @@ impl CompiledEntityFilter {
             required_bloom,
         }
     }
-
     pub fn op_count(&self) -> usize {
         self.ops.len()
     }
-
     pub fn has_fallback(&self) -> bool {
         self.has_fallback
     }
-
     #[cfg(test)]
     pub fn evaluate(&self, entity: &UnifiedEntity) -> CompiledEntityFilterDecision {
         self.try_evaluate(entity).expect("")
     }
-
     pub fn try_evaluate(
         &self,
         entity: &UnifiedEntity,
@@ -624,7 +613,6 @@ impl CompiledEntityFilter {
         const STACK_CAP: usize = 32;
         let mut stack: [Option<bool>; STACK_CAP] = [None; STACK_CAP];
         let mut sp = 0usize;
-
         macro_rules! push_opt {
             ($v:expr) => {
                 if sp < STACK_CAP {
@@ -662,7 +650,6 @@ impl CompiledEntityFilter {
                 _ => None,
             }
         }
-
         for op in &self.ops {
             match op {
                 CompiledEntityOp::Compare { kind, op, value } => {
@@ -918,7 +905,6 @@ fn compile_into(
             None => classify_field(field, table_name, table_alias),
         }
     };
-
     match filter {
         Filter::Compare { field, op, value } => {
             let kind = classify(field);
@@ -1074,7 +1060,6 @@ mod tests {
     use super::*;
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};
     use reddb_types::Value;
-
     #[test]
     fn classify_system_entity_id() {
         let f = FieldRef::TableColumn {
@@ -1086,7 +1071,6 @@ mod tests {
             EntityFieldKind::SystemEntityId
         ));
     }
-
     #[test]
     fn classify_user_column_as_row_field() {
         let f = FieldRef::TableColumn {
@@ -1098,7 +1082,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn classify_column_named_like_a_position() {
         let f = FieldRef::TableColumn {
@@ -1110,7 +1093,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn classify_document_path() {
         let f = FieldRef::TableColumn {
@@ -1124,7 +1106,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_simple_eq() {
         let filter = Filter::Compare {
@@ -1138,7 +1119,6 @@ mod tests {
         let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
         assert_eq!(compiled.op_count(), 1);
     }
-
     #[test]
     fn compile_and_two_predicates() {
         let lhs = Filter::Compare {
@@ -1161,7 +1141,6 @@ mod tests {
         let c = CompiledEntityFilter::compile(&f, "users", "u");
         assert_eq!(c.op_count(), 3);
     }
-
     #[test]
     fn compile_falls_back_on_document_path() {
         let f = Filter::Compare {
@@ -1179,7 +1158,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_with_schema_emits_row_field_fast() {
         let schema = vec!["id".to_string(), "name".to_string(), "age".to_string()];
@@ -1204,7 +1182,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_with_schema_unknown_column_falls_back_to_row_field() {
         let schema = vec!["id".to_string(), "name".to_string()];
@@ -1225,7 +1202,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_with_schema_system_fields_unchanged() {
         let schema = vec!["id".to_string(), "name".to_string()];
@@ -1246,7 +1222,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn vector_filters_agree_with_and_without_schema() {
         let mut entity =
@@ -1279,7 +1254,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn compiled_filter_matches_timeseries_native_fields() {
         let filter = Filter::Compare {
@@ -1306,13 +1280,11 @@ mod tests {
                 ..Default::default()
             })),
         );
-
         assert_eq!(
             compiled.evaluate(&entity),
             CompiledEntityFilterDecision::Match
         );
     }
-
     fn make_row_entity(id: u64, columns: Vec<(String, Value)>) -> UnifiedEntity {
         let kind = crate::storage::EntityKind::TableRow {
             table: std::sync::Arc::from("users"),
@@ -1327,7 +1299,6 @@ mod tests {
             crate::storage::EntityData::Row(row),
         )
     }
-
     #[test]
     fn physical_integer_equality_only_proves_exact_results() {
         let filter = Filter::Compare {
@@ -1394,7 +1365,6 @@ mod tests {
             CompiledEntityFilterDecision::Reject
         ));
     }
-
     #[test]
     fn evaluate_batch_matches_per_row_results() {
         let filter = Filter::Compare {
@@ -1413,7 +1383,6 @@ mod tests {
             make_row_entity(4, vec![("age".to_string(), Value::Integer(30))]),
         ];
         let refs: Vec<&UnifiedEntity> = entities.iter().collect();
-
         let mut mask = Vec::new();
         compiled.evaluate_batch(&refs, &mut mask);
         assert_eq!(
@@ -1426,7 +1395,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn fallback_evaluation_requires_an_explicit_runtime_decision() {
         let filter = Filter::Compare {
@@ -1439,13 +1407,11 @@ mod tests {
         };
         let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
         let entity = make_row_entity(1, vec![]);
-
         assert_eq!(
             compiled.evaluate(&entity),
             CompiledEntityFilterDecision::NeedsFallback
         );
     }
-
     #[test]
     fn missing_field_bloom_does_not_override_null_or_boolean_semantics() {
         let marker = FieldRef::TableColumn {
@@ -1457,14 +1423,12 @@ mod tests {
             column: "id".to_string(),
         };
         let entity = make_row_entity(1, vec![("id".to_string(), Value::Integer(1))]);
-
         let is_null =
             CompiledEntityFilter::compile(&Filter::IsNull(marker.clone()), "users", "users");
         assert_eq!(
             is_null.evaluate(&entity),
             CompiledEntityFilterDecision::Match
         );
-
         let alternative = CompiledEntityFilter::compile(
             &Filter::Or(
                 Box::new(Filter::Compare {
@@ -1485,7 +1449,6 @@ mod tests {
             alternative.evaluate(&entity),
             CompiledEntityFilterDecision::Match
         );
-
         let negated = CompiledEntityFilter::compile(
             &Filter::Not(Box::new(Filter::Compare {
                 field: marker,
@@ -1500,7 +1463,6 @@ mod tests {
             CompiledEntityFilterDecision::Match
         );
     }
-
     #[test]
     fn evaluate_batch_on_empty_slice_is_noop() {
         let filter = Filter::Compare {
@@ -1517,11 +1479,9 @@ mod tests {
         compiled.evaluate_batch(&entities, &mut mask);
         assert!(mask.is_empty());
     }
-
     #[test]
     fn b88b_compiled_and_generic_evaluator_parity_on_timeseries_fields() {
         use std::collections::HashMap;
-
         let make_ts = |rid: u64, fields: Vec<(&str, Value)>| {
             let mut field_map = HashMap::new();
             for (k, v) in fields {
@@ -1543,7 +1503,6 @@ mod tests {
                 })),
             )
         };
-
         let row_a = make_ts(
             1031,
             vec![
@@ -1564,7 +1523,6 @@ mod tests {
             1033,
             vec![("region", Value::text("c")), ("units", Value::Integer(42))],
         );
-
         let eq = |col: &str, val: Value| Filter::Compare {
             field: FieldRef::TableColumn {
                 table: String::new(),
@@ -1573,7 +1531,6 @@ mod tests {
             op: CompareOp::Eq,
             value: val,
         };
-
         let schema = vec![
             "id".to_string(),
             "region".to_string(),
@@ -1589,7 +1546,6 @@ mod tests {
             (eq("units", Value::Integer(41)), [false, true, false]),
             (eq("metric", Value::text("cpu")), [true, true, true]),
         ];
-
         for (filter, expected) in cases {
             let compiled = CompiledEntityFilter::compile(&filter, "ticks", "ticks");
             let compiled_fast =
@@ -1613,16 +1569,13 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b88b_timeseries_where_and_delete_target_business_id_never_physical_rid() {
         use crate::{RedDBOptions, RedDBRuntime};
-
         for indexed in [false, true] {
             let dir = tempfile::tempdir().expect("");
             let path = dir.path().join(format!("b88b_idx_{indexed}.rdb"));
             let opts = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
-
             let (r1, r5): (u64, u64) = {
                 let runtime = RedDBRuntime::with_options(opts.clone()).expect("");
                 runtime.exec("CREATE TIMESERIES ticks");
@@ -1666,7 +1619,6 @@ mod tests {
                 else {
                     panic!();
                 };
-
                 let assert_selects = |rt: &RedDBRuntime, phase: &str| {
                     let by_r1 = rt
                         .exec(&format!(
@@ -1759,7 +1711,6 @@ mod tests {
                         Some(&Value::Integer(40))
                     );
                 };
-
                 assert_selects(&runtime, "pre-checkpoint");
                 runtime.checkpoint().expect("");
                 assert_selects(&runtime, "post-checkpoint");
@@ -1797,7 +1748,6 @@ mod tests {
                     by_rid.result.records[0].get("region"),
                     Some(&Value::text("a"))
                 );
-
                 reopened.exec("ALTER TABLE ticks SET APPEND_ONLY = false");
                 let deleted = reopened.exec(&format!(
                     "DELETE FROM ticks WHERE id = {r1} RETURNING rid, id, region"
@@ -1817,7 +1767,6 @@ mod tests {
                     .records
                     .iter()
                     .any(|rec| rec.get("region") == Some(&Value::text("c"))));
-
                 let remaining =
                     reopened.exec("SELECT rid, id, region FROM ticks ORDER BY region ASC");
                 assert!(remaining

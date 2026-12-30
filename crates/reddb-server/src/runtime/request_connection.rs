@@ -58,7 +58,6 @@ impl RedDBRuntime {
         crate::auth::locks::global().release_all(connection);
         self.db().store().open_positions.lock().remove(&connection);
     }
-
     pub(crate) fn refuse_open_transaction(&self) -> RedDBResult<()> {
         let connection = current_connection_id();
         if !self.connection_in_transaction(connection) {
@@ -73,18 +72,15 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::api::RedDBOptions;
-
     fn runtime() -> RedDBRuntime {
         let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY)");
         runtime
     }
-
     fn ids(runtime: &RedDBRuntime) -> usize {
         let rows = runtime.execute_query("SELECT id FROM orders");
         rows.expect("").result.records.len()
     }
-
     #[test]
     fn an_unfinished_request_loses_only_its_own_writes() {
         let runtime = runtime();
@@ -109,7 +105,6 @@ mod tests {
         assert_eq!(ids(&runtime), 1);
         assert!(!runtime.inner.transaction_state.has_active_transactions());
     }
-
     #[test]
     fn a_panicking_request_rolls_back() {
         let runtime = runtime();
@@ -123,7 +118,6 @@ mod tests {
         assert_eq!(ids(&runtime), 0);
         assert!(!runtime.inner.transaction_state.has_active_transactions());
     }
-
     #[test]
     fn an_advisory_lock_ends_with_its_request() {
         let runtime = runtime();
@@ -137,7 +131,6 @@ mod tests {
         assert!(locks.try_acquire(key, 1));
         assert!(locks.release(key, 1));
     }
-
     #[test]
     fn advisory_locks_end_with_their_connection() {
         let runtime = std::sync::Arc::new(runtime());
@@ -151,7 +144,6 @@ mod tests {
         };
         let keys = [305_001, 305_002];
         let other = 305_000;
-
         let connection = runtime.acquire().expect("");
         let first = connection.id();
         for key in keys {
@@ -165,7 +157,6 @@ mod tests {
         assert!(!try_lock(first, keys[0]));
         drop(connection);
         assert!(!try_lock(other + 1, keys[0]));
-
         let mut session =
             crate::rpc_stdio::EmbeddedRpcSession::new(std::sync::Arc::clone(&runtime));
         let request = format!(
@@ -179,11 +170,9 @@ mod tests {
         assert!(try_lock(other, keys[1]));
         crate::auth::locks::global().release_all(other);
     }
-
     #[test]
     fn a_cancelled_statement_stops_waiting_for_its_lock() {
         use super::super::query_budget::RequestCancellation;
-
         let runtime = runtime();
         let locks = crate::auth::locks::global();
         let (key, owner, waiting) = (305_003, 305_010, 305_011);
@@ -204,7 +193,6 @@ mod tests {
         assert!(locks.release(key, owner));
         assert!(!locks.is_held(key));
     }
-
     #[test]
     fn requests_share_one_checkout() {
         let runtime = runtime();
@@ -223,7 +211,6 @@ mod tests {
         in_request("CHECKOUT main");
         assert_eq!(rows("SELECT id FROM orders"), 1);
     }
-
     #[test]
     fn a_branch_that_requests_are_on_cannot_be_dropped() {
         let runtime = runtime();
@@ -261,7 +248,6 @@ mod tests {
         std::mem::drop(connection);
         in_request(drop).expect(drop);
     }
-
     fn copy_files(from: &std::path::Path, to: &std::path::Path) {
         for entry in std::fs::read_dir(from).expect("") {
             let entry = entry.expect("");
@@ -274,7 +260,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_branch_position_ends_with_its_connection() {
         let directory = tempfile::tempdir().expect("");
@@ -356,7 +341,6 @@ mod tests {
             drop(connection);
             first
         };
-
         let runtime = open(&stopped.path().join("positions.rdb"));
         assert_eq!(
             notes(&runtime, SHARED)[0].1,
@@ -372,13 +356,11 @@ mod tests {
             "INSERT INTO orders (id, note) VALUES (4, 'free')",
         );
     }
-
     #[test]
     fn a_waiting_merge_can_be_given_up() {
         use super::super::masking::tests::{as_user, setup_auth_runtime};
         use crate::application::vcs::{Author, MergeInput, MergeOpts};
         use crate::auth::Role;
-
         let (runtime, auth) = setup_auth_runtime();
         auth.create_user("other", "other-pw", Role::Write)
             .expect("");
@@ -429,7 +411,6 @@ mod tests {
         let before = state();
         let branches = ok("writer", "SELECT name FROM red.branches").result;
         assert_eq!(branches.records.len(), 2);
-
         let write = "INSERT INTO orders (id, note) VALUES (2, 'new')";
         for who in ["writer", "admin"] {
             ok("writer", "MERGE draft");
@@ -458,12 +439,10 @@ mod tests {
         assert_eq!(state(), before);
         ok("other", write);
     }
-
     #[test]
     fn a_checkout_for_every_request_needs_an_administrator() {
         use super::super::masking::tests::{as_user, setup_auth_runtime};
         use crate::auth::Role;
-
         let (runtime, _auth) = setup_auth_runtime();
         let run = |who: &str, role, sql: &str| as_user(who, role, || runtime.execute_query(sql));
         let in_request = |who: &str, role, sql: &str| {
@@ -485,7 +464,6 @@ mod tests {
             in_request("admin", Role::Admin, sql).expect(sql);
         }
         assert_eq!(branch(), main);
-
         let refused = in_request("writer", Role::Write, "CHECKOUT draft").expect_err("a writer");
         let refused = refused.to_string();
         assert!(refused.contains("administrator"));
@@ -496,7 +474,6 @@ mod tests {
         run("writer", Role::Write, "CHECKOUT draft").expect("");
         set_current_connection_id(previous);
         assert_eq!(branch(), main);
-
         in_request("admin", Role::Admin, "CHECKOUT draft").expect("");
         assert_eq!(branch(), draft);
         assert!(in_request("writer", Role::Write, "CHECKOUT main").is_err());

@@ -76,18 +76,15 @@ fn result_for_service<'a>(results: &'a [JsonValue], service: &str) -> &'a JsonVa
 fn prometheus_query_selects_metric_and_equality_matchers_from_remote_write_data() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_fixture(&rt);
-
     let (status, response) = prom_query(&rt, "http_requests_total");
     assert_eq!(status, 200);
     let results = vector_results(&response);
     assert_eq!(results.len(), 2);
-
     let checkout = result_for_service(results, "checkout");
     assert_eq!(checkout["metric"]["__name__"], "http_requests_total");
     assert_eq!(checkout["metric"]["method"], "GET");
     assert_eq!(checkout["value"][1], "11");
     assert_eq!(checkout["value"][0].as_f64(), Some(1_704_067_210.0));
-
     let (status, response) = prom_query(
         &rt,
         r#"http_requests_total{service="checkout",method!="POST"}"#,
@@ -103,14 +100,12 @@ fn prometheus_query_selects_metric_and_equality_matchers_from_remote_write_data(
 fn prometheus_query_supports_negative_matchers_and_prometheus_error_shape() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_fixture(&rt);
-
     let (status, response) = prom_query(&rt, r#"http_requests_total{service!="checkout"}"#);
     assert_eq!(status, 200);
     let results = vector_results(&response);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["metric"]["service"], "billing");
     assert_eq!(results[0]["value"][1], "5");
-
     let (status, response) = prom_query(&rt, "sum(http_requests_total)");
     assert_eq!(status, 200);
     let results = vector_results(&response);

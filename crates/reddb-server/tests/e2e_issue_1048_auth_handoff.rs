@@ -52,7 +52,6 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
         ..Default::default()
     };
     let bridge = spawn_ui_bridge(server, config).await.expect("");
-
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let (mut ws, _resp) = connect_async(ws_request(&bridge.ws_url(), &origin))
         .await
@@ -69,7 +68,6 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
     .await;
     let created = next_frame(&mut ws, &mut buf).await;
     assert_eq!(created.kind, MessageKind::Result);
-
     let _ = ws.close(None).await;
     bridge.shutdown().await;
 }
@@ -83,7 +81,6 @@ async fn auth_enabled_db_rejects_anonymous_without_injection() {
         ..Default::default()
     };
     let bridge = spawn_ui_bridge(server, config).await.expect("");
-
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let (mut ws, _resp) = connect_async(ws_request(&bridge.ws_url(), &origin))
         .await
@@ -102,7 +99,6 @@ async fn auth_enabled_db_rejects_anonymous_without_injection() {
     .await;
     let reply = next_frame(&mut ws, &mut buf).await;
     assert_eq!(reply.kind, MessageKind::AuthFail);
-
     let _ = ws.close(None).await;
     bridge.shutdown().await;
 }
@@ -117,7 +113,6 @@ async fn served_page_never_contains_the_token() {
     };
     let bridge = spawn_ui_bridge(server, config).await.expect("");
     let addr = bridge.local_addr();
-
     let response = http_get(addr, "/").await;
     assert!(
         response.starts_with("HTTP/1.1 200"),
@@ -126,7 +121,6 @@ async fn served_page_never_contains_the_token() {
     );
     assert!(!response.contains(&token));
     assert!(response.contains("window.REDDB_AUTH_MODE=\"injected\""));
-
     bridge.shutdown().await;
 }
 
@@ -140,10 +134,8 @@ async fn authenticated_db_without_token_serves_prompt_mode() {
     };
     let bridge = spawn_ui_bridge(server, config).await.expect("");
     let addr = bridge.local_addr();
-
     let response = http_get(addr, "/").await;
     assert!(response.contains("window.REDDB_AUTH_MODE=\"prompt\""));
-
     bridge.shutdown().await;
 }
 
@@ -157,10 +149,8 @@ async fn unauthenticated_db_serves_open_mode() {
     };
     let bridge = spawn_ui_bridge(server, config).await.expect("");
     let addr = bridge.local_addr();
-
     let response = http_get(addr, "/").await;
     assert!(response.contains("window.REDDB_AUTH_MODE=\"open\""));
-
     bridge.shutdown().await;
 }
 
@@ -168,7 +158,6 @@ async fn unauthenticated_db_serves_open_mode() {
 async fn handoff_server_yields_token_once_via_nonce_url() {
     let token = "rk_desktop_handoff_secret".to_string();
     let handoff = spawn_handoff_server(token.clone()).await.expect("");
-
     let url = handoff.handoff_url();
     assert!(!url.contains(&token));
     assert!(url.contains("/handoff/"));
@@ -182,6 +171,5 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
     assert!(!second.contains(&token));
     let wrong = http_get(handoff.local_addr(), "/handoff/deadbeef").await;
     assert!(wrong.starts_with("HTTP/1.1 404"));
-
     handoff.shutdown().await;
 }

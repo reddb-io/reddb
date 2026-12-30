@@ -32,7 +32,6 @@ impl Predicate {
         cols.dedup();
         cols
     }
-
     fn collect_columns(&self, out: &mut Vec<usize>) {
         match self {
             Predicate::Eq { column, .. }
@@ -50,7 +49,6 @@ impl Predicate {
             Predicate::All => {}
         }
     }
-
     pub fn remap_columns(&self, mapping: &[Option<usize>]) -> Option<Predicate> {
         match self {
             Predicate::Eq { column, value } => Some(Predicate::Eq {
@@ -112,21 +110,18 @@ impl SelectionVector {
             total_rows,
         }
     }
-
     pub fn empty(total_rows: usize) -> Self {
         Self {
             indices: Vec::new(),
             total_rows,
         }
     }
-
     pub fn from_indices(indices: Vec<u32>, total_rows: usize) -> Self {
         Self {
             indices,
             total_rows,
         }
     }
-
     pub fn from_mask(base_row: usize, mask: &[bool]) -> Self {
         let mut indices = Vec::new();
         for (offset, &keep) in mask.iter().enumerate() {
@@ -163,11 +158,9 @@ impl SelectionVector {
             self.indices.len() as f64 / self.total_rows as f64
         }
     }
-
     pub fn to_usize_indices(&self) -> Vec<usize> {
         self.indices.iter().map(|&i| i as usize).collect()
     }
-
     pub fn to_local_mask(&self, base_row: usize) -> Vec<bool> {
         let mut mask = vec![false; self.total_rows];
         for &idx in &self.indices {
@@ -449,7 +442,6 @@ mod tests {
     use super::super::super::column_batch::{ColumnKind, Field, Schema, ValueRef};
     use super::*;
     use std::sync::Arc;
-
     fn batch() -> ColumnBatch {
         let schema = Arc::new(Schema::new(vec![
             Field {
@@ -477,7 +469,6 @@ mod tests {
             ],
         )
     }
-
     #[test]
     fn filter_eq_keeps_matching_row() {
         let b = batch();
@@ -491,7 +482,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out.value(0, 0), ValueRef::Int64(5));
     }
-
     #[test]
     fn filter_range_via_and() {
         let b = batch();
@@ -514,7 +504,6 @@ mod tests {
             assert!(v >= 3 && v < 7);
         }
     }
-
     #[test]
     fn filter_or_unions_conditions() {
         let b = batch();
@@ -535,7 +524,6 @@ mod tests {
         assert_eq!(out.value(0, 0), ValueRef::Int64(0));
         assert_eq!(out.value(1, 0), ValueRef::Int64(9));
     }
-
     #[test]
     fn filter_not_inverts_mask() {
         let b = batch();
@@ -551,14 +539,12 @@ mod tests {
             assert!(out.value(i, 0).as_i64().unwrap() < 5);
         }
     }
-
     #[test]
     fn filter_all_keeps_every_row() {
         let b = batch();
         let out = batch_filter(&b, &Predicate::All);
         assert_eq!(out.len(), b.len());
     }
-
     #[test]
     fn filter_type_mismatch_returns_empty() {
         let b = batch();
@@ -571,7 +557,6 @@ mod tests {
         );
         assert_eq!(out.len(), 0);
     }
-
     #[test]
     fn filter_float_comparisons_handle_mixed_int_literal() {
         let b = batch();
@@ -587,7 +572,6 @@ mod tests {
             assert!(out.value(i, 1).as_f64().unwrap() > 4.0);
         }
     }
-
     #[test]
     fn predicate_referenced_columns_and_remap_preserve_selection_vector_parity() {
         let b = batch();
@@ -605,14 +589,12 @@ mod tests {
         let remapped = pred.remap_columns(&[None, Some(0)]).expect("");
         let sub_schema = Arc::new(b.schema.with_subset(&[1]));
         let sub_batch = ColumnBatch::new(sub_schema, vec![b.columns[1].clone()]);
-
         let full_sel = evaluate_selection_vector(&b, 0..b.len(), &pred);
         let sub_sel = evaluate_selection_vector(&sub_batch, 0..sub_batch.len(), &remapped);
         assert_eq!(full_sel, sub_sel);
         assert_eq!(sub_sel.as_slice(), &[2, 3, 4, 5]);
         assert!((sub_sel.selectivity() - 0.4).abs() < 1e-9);
     }
-
     #[test]
     fn selection_vector_short_circuits_empty_conjunction() {
         let b = batch();

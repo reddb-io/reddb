@@ -67,7 +67,6 @@ fn prepared_pages_are_atomic_at_every_write_and_barrier() {
         .with_file(|file| file.durable.borrow().clone())
         .expect("");
     drop(pager);
-
     let pager = open(Some(baseline.clone()));
     pager.begin_write_batch().expect("");
     pager
@@ -80,7 +79,6 @@ fn prepared_pages_are_atomic_at_every_write_and_barrier() {
         .expect("");
     assert!(operations > 10);
     drop(pager);
-
     for fail_at in 1..=operations {
         let pager = open(Some(baseline.clone()));
         pager.begin_write_batch().expect("");
@@ -146,7 +144,6 @@ fn full_storage_is_rejected_before_the_prepared_frame_is_sealed() {
         .with_file(|file| file.durable.borrow().clone())
         .expect("");
     drop(pager);
-
     let mut file = MemoryFile::from_bytes(baseline.clone());
     file.max_len = Some(u64::try_from(baseline.len()).expect(""));
     let pager = Pager::open_owned(
@@ -170,7 +167,6 @@ fn full_storage_is_rejected_before_the_prepared_frame_is_sealed() {
         .with_file(|file| file.durable.borrow().clone())
         .expect("");
     drop(pager);
-
     assert_eq!(durable, baseline);
     let recovered = open(Some(durable));
     assert_eq!(

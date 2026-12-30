@@ -149,9 +149,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
     struct Fixture(PathBuf);
-
     impl Fixture {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -163,20 +161,17 @@ mod tests {
             std::fs::create_dir(&path).expect("");
             Self(path)
         }
-
         fn write(&self, path: &str, value: &str) {
             let path = self.0.join(path);
             std::fs::create_dir_all(path.parent().expect("")).expect("");
             std::fs::write(path, value).expect("");
         }
     }
-
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-
     #[test]
     fn v2_detects_inherited_tightest_quota() {
         let fixture = Fixture::new();
@@ -187,7 +182,6 @@ mod tests {
         assert_eq!(v2, Some(2.0));
         assert_eq!(v1, None);
     }
-
     #[test]
     fn v2_ancestor_limit_beats_wider_or_max_child() {
         let fixture = Fixture::new();
@@ -196,7 +190,6 @@ mod tests {
         fixture.write("slice/pod/cpu.max", "max 100000");
         assert_eq!(limits_at(&fixture.0, "0::/slice/pod\n").0, Some(1.5));
     }
-
     #[test]
     fn v1_detects_cfs_quota_and_ignores_unlimited() {
         let fixture = Fixture::new();
@@ -208,7 +201,6 @@ mod tests {
         assert_eq!(v2, None);
         assert_eq!(v1, Some(2.5));
     }
-
     #[test]
     fn malformed_traversal_is_rejected() {
         let fixture = Fixture::new();
@@ -219,7 +211,6 @@ mod tests {
             (None, None)
         );
     }
-
     #[test]
     fn resolve_clamps_quota_to_physical_and_preserves_v2_precedence() {
         assert_eq!(

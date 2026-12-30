@@ -25,11 +25,9 @@ impl Span {
     pub fn new(start: Position, end: Position) -> Self {
         Self { start, end }
     }
-
     pub fn synthetic() -> Self {
         Self::default()
     }
-
     pub fn is_synthetic(&self) -> bool {
         self.start == Position::default() && self.end == Position::default()
     }
@@ -194,7 +192,6 @@ impl Expr {
         }
         None
     }
-
     pub fn span(&self) -> Span {
         match self {
             Expr::Literal { span, .. }
@@ -212,21 +209,18 @@ impl Expr {
             | Expr::WindowFunctionCall { span, .. } => *span,
         }
     }
-
     pub fn lit(value: Value) -> Self {
         Expr::Literal {
             value,
             span: Span::synthetic(),
         }
     }
-
     pub fn col(field: FieldRef) -> Self {
         Expr::Column {
             field,
             span: Span::synthetic(),
         }
     }
-
     pub fn binop(op: BinOp, lhs: Expr, rhs: Expr) -> Self {
         Expr::BinaryOp {
             op,
@@ -240,7 +234,6 @@ impl Expr {
 #[cfg(test)]
 mod expr_tests {
     use super::*;
-
     #[test]
     fn precedence_orders_mul_over_add_and_and_over_or() {
         assert!(BinOp::Mul.precedence() > BinOp::Add.precedence());
@@ -248,7 +241,6 @@ mod expr_tests {
         assert!(BinOp::Eq.precedence() > BinOp::And.precedence());
         assert!(BinOp::And.precedence() > BinOp::Or.precedence());
     }
-
     #[test]
     fn span_synthetic_round_trip() {
         let s = Span::synthetic();
@@ -256,7 +248,6 @@ mod expr_tests {
         let real = Span::new(Position::new(1, 1, 0), Position::new(1, 5, 4));
         assert!(!real.is_synthetic());
     }
-
     #[test]
     fn expr_constructors_carry_synthetic_span() {
         let lit = Expr::lit(Value::Integer(42));
@@ -269,7 +260,6 @@ mod expr_tests {
             }
         );
     }
-
     #[test]
     fn binop_shortcut_nests() {
         let expr = Expr::binop(

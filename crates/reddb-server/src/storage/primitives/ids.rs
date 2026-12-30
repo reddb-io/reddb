@@ -10,7 +10,6 @@ impl BTreeNodeId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -48,7 +47,6 @@ impl HnswNodeId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -81,11 +79,9 @@ impl TxnId {
         Self(id)
     }
     pub const ZERO: TxnId = TxnId(0);
-
     pub const fn get(self) -> u64 {
         self.0
     }
-
     pub const fn is_zero(self) -> bool {
         self.0 == 0
     }
@@ -143,7 +139,6 @@ impl VectorId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -175,7 +170,6 @@ impl SegmentId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -208,11 +202,9 @@ impl PageId {
         Self(id)
     }
     pub const NULL: PageId = PageId(0);
-
     pub const fn get(self) -> u64 {
         self.0
     }
-
     pub const fn is_null(self) -> bool {
         self.0 == 0
     }
@@ -244,7 +236,6 @@ impl EntityId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -278,11 +269,9 @@ impl Timestamp {
     }
     pub const EPOCH: Timestamp = Timestamp(0);
     pub const MAX: Timestamp = Timestamp(u64::MAX);
-
     pub const fn get(self) -> u64 {
         self.0
     }
-
     pub const fn is_epoch(self) -> bool {
         self.0 == 0
     }
@@ -350,11 +339,9 @@ impl Timestamp {
     pub const fn saturating_sub(self, rhs: Self) -> Self {
         Timestamp(self.0.saturating_sub(rhs.0))
     }
-
     pub fn min(self, other: Self) -> Self {
         Timestamp(self.0.min(other.0))
     }
-
     pub fn max(self, other: Self) -> Self {
         Timestamp(self.0.max(other.0))
     }
@@ -373,7 +360,6 @@ pub fn current_timestamp() -> Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_btree_node_id() {
         let id1 = BTreeNodeId::new(42);
@@ -382,14 +368,12 @@ mod tests {
         assert_eq!(id1.get(), 42);
         assert_eq!(format!("{}", id1), "btree:42");
     }
-
     #[test]
     fn test_hnsw_node_id() {
         let id = HnswNodeId::new(100);
         assert_eq!(id.get(), 100);
         assert_eq!(format!("{}", id), "hnsw:100");
     }
-
     #[test]
     fn test_txn_id() {
         assert!(TxnId::ZERO.is_zero());
@@ -397,21 +381,18 @@ mod tests {
         assert!(!id.is_zero());
         assert_eq!(format!("{}", id), "txn:5");
     }
-
     #[test]
     fn test_vector_id() {
         let id = VectorId::new(999);
         assert_eq!(id.get(), 999);
         assert_eq!(u64::from(id), 999);
     }
-
     #[test]
     fn test_page_id() {
         assert!(PageId::NULL.is_null());
         let id = PageId::new(1);
         assert!(!id.is_null());
     }
-
     #[test]
     fn test_timestamp() {
         assert!(Timestamp::EPOCH.is_epoch());
@@ -419,22 +400,18 @@ mod tests {
         assert!(!ts.is_epoch());
         assert!(ts < Timestamp::MAX);
     }
-
     #[test]
     fn test_id_generation() {
         let id1 = next_btree_node_id();
         let id2 = next_btree_node_id();
         assert!(id2.get() > id1.get());
-
         let txn1 = next_txn_id();
         let txn2 = next_txn_id();
         assert!(txn2.get() > txn1.get());
-
         let ts1 = next_timestamp();
         let ts2 = next_timestamp();
         assert!(ts2.get() > ts1.get());
     }
-
     #[test]
     fn test_type_safety() {
         let btree_id = BTreeNodeId::new(1);

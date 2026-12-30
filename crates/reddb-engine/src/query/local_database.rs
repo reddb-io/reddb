@@ -70,30 +70,24 @@ impl<F: VfsFile> LocalDatabase<F> {
             insert_rows: InsertRowBuffers::default(),
         })
     }
-
     pub fn open(file: F, name: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
             database: Database::open(ResidentStrategy::open(file, name)?)?,
             insert_rows: InsertRowBuffers::default(),
         })
     }
-
     pub fn query(&mut self, sql: &str, now_ms: u64) -> Result<ScalarResult> {
         self.query_with_params(sql, &[], now_ms)
     }
-
     pub fn in_transaction(&self) -> bool {
         self.database.transaction.is_some()
     }
-
     pub fn check_healthy(&self) -> Result<()> {
         self.database.check_healthy()
     }
-
     pub fn catalog(&self) -> Result<ScalarResult> {
         self.database.catalog()
     }
-
     pub fn query_stream(
         &self,
         sql: &str,
@@ -102,7 +96,6 @@ impl<F: VfsFile> LocalDatabase<F> {
     ) -> Result<StreamQueryResult> {
         self.database.query_stream(sql, parameters, visit)
     }
-
     pub fn read_query(
         &self,
         sql: &str,
@@ -111,7 +104,6 @@ impl<F: VfsFile> LocalDatabase<F> {
     ) -> Result<ScalarResult> {
         self.database.read_query(sql, parameters, scopes)
     }
-
     pub fn query_with_params(
         &mut self,
         sql: &str,
@@ -121,7 +113,6 @@ impl<F: VfsFile> LocalDatabase<F> {
         self.database
             .query_with_params(sql, parameters, now_ms, Some(&mut self.insert_rows))
     }
-
     pub fn into_inner(self) -> F {
         self.database.storage.into_inner()
     }
@@ -133,17 +124,14 @@ impl<F: VfsFile + 'static> PagedLocalDatabase<F> {
             database: Database::create(PagedStrategy::create(file)?),
         })
     }
-
     pub fn open(file: F) -> Result<Self> {
         Ok(Self {
             database: Database::open(PagedStrategy::open(file)?)?,
         })
     }
-
     pub fn query(&mut self, sql: &str, now_ms: u64) -> Result<ScalarResult> {
         self.query_with_params(sql, &[], now_ms)
     }
-
     pub fn query_with_params(
         &mut self,
         sql: &str,
@@ -153,11 +141,9 @@ impl<F: VfsFile + 'static> PagedLocalDatabase<F> {
         self.database
             .query_with_params(sql, parameters, now_ms, None)
     }
-
     pub fn catalog(&self) -> Result<ScalarResult> {
         self.database.catalog()
     }
-
     pub fn query_stream(
         &self,
         sql: &str,
@@ -166,11 +152,9 @@ impl<F: VfsFile + 'static> PagedLocalDatabase<F> {
     ) -> Result<StreamQueryResult> {
         self.database.query_stream(sql, parameters, visit)
     }
-
     pub fn cache_pages(&self) -> usize {
         self.database.storage.cache_pages()
     }
-
     pub fn into_inner(self) -> F {
         self.database.storage.into_inner()
     }
@@ -184,7 +168,6 @@ impl<S: StorageStrategy> Database<S> {
             transaction: None,
         }
     }
-
     fn open(storage: S) -> Result<Self> {
         let bytes = storage.committed_view()?.aux_metadata()?;
         let mut contracts = HashMap::new();
@@ -213,12 +196,10 @@ impl<S: StorageStrategy> Database<S> {
             transaction: None,
         })
     }
-
     fn check_healthy(&self) -> Result<()> {
         self.storage.committed_view()?;
         Ok(())
     }
-
     fn catalog(&self) -> Result<ScalarResult> {
         self.check_healthy()?;
         crate::bail_if!(
@@ -253,7 +234,6 @@ impl<S: StorageStrategy> Database<S> {
             rows,
         })
     }
-
     #[cfg(feature = "full")]
     fn read_query(
         &self,
@@ -296,7 +276,6 @@ impl<S: StorageStrategy> Database<S> {
         let (resident, contracts) = self.visible()?;
         query_resident_scoped(resident, contracts, query, scope)
     }
-
     fn query_stream(
         &self,
         sql: &str,
@@ -327,7 +306,6 @@ impl<S: StorageStrategy> Database<S> {
         let (store, contracts) = self.visible()?;
         query_store_stream(store, contracts, query, visit)
     }
-
     fn query_with_params(
         &mut self,
         sql: &str,
@@ -343,7 +321,6 @@ impl<S: StorageStrategy> Database<S> {
         }
         result
     }
-
     fn query_inner(
         &mut self,
         sql: &str,
@@ -407,14 +384,12 @@ impl<S: StorageStrategy> Database<S> {
             _ => Err(LocalReadError::Unsupported("local SQL supports table SELECT, CREATE TABLE, INSERT, UPDATE, DELETE and BEGIN/COMMIT/ROLLBACK")),
         }
     }
-
     fn visible(&self) -> Result<(&dyn StoreView, &HashMap<String, CollectionContract>)> {
         match &self.transaction {
             Some(transaction) => Ok((&transaction.store, &transaction.contracts)),
             None => Ok((self.storage.committed_view()?, &self.contracts)),
         }
     }
-
     fn control(&mut self, control: TxnControl) -> Result<ScalarResult> {
         match control {
             TxnControl::Begin(None) => {
@@ -443,7 +418,6 @@ impl<S: StorageStrategy> Database<S> {
         }
         Ok(affected(0))
     }
-
     fn create_table(
         &mut self,
         query: &reddb_rql::ast::CreateTableQuery,

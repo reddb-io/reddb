@@ -10,7 +10,6 @@ pub use reddb_grpc_proto::{
 pub fn params_to_grpc_values(params: &[crate::Value]) -> Vec<reddb_grpc_proto::QueryValue> {
     use reddb_grpc_proto::query_value::Kind;
     use reddb_grpc_proto::{QueryNull, QueryValue, QueryVector};
-
     params
         .iter()
         .cloned()

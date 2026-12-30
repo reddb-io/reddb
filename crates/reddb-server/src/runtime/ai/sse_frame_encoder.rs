@@ -91,7 +91,6 @@ impl Frame {
             Frame::Error { .. } => event::ERROR,
         }
     }
-
     fn payload_json(&self) -> String {
         let value = match self {
             Frame::Sources { sources_flat } => obj(&[(
@@ -132,7 +131,6 @@ pub fn encode(frame: &Frame) -> String {
         out.push_str(line);
         out.push('\n');
     }
-
     out.push('\n');
     out
 }
@@ -140,7 +138,6 @@ pub fn encode(frame: &Frame) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn audit_fixture() -> AuditSummary {
         AuditSummary {
             provider: "openai".to_string(),
@@ -150,7 +147,6 @@ mod tests {
             cache_hit: false,
         }
     }
-
     #[test]
     fn event_names_pinned() {
         assert_eq!(event::SOURCES, "sources");
@@ -158,7 +154,6 @@ mod tests {
         assert_eq!(event::VALIDATION, "validation");
         assert_eq!(event::ERROR, "error");
     }
-
     #[test]
     fn encodes_sources_frame_with_event_and_terminator() {
         let frame = Frame::Sources {
@@ -173,7 +168,6 @@ mod tests {
         assert!(out.contains("data: {"));
         assert!(out.contains("\"urn\":\"urn:reddb:row:1\""));
     }
-
     #[test]
     fn encodes_answer_token_frame_with_text_field() {
         let frame = Frame::AnswerToken {
@@ -182,7 +176,6 @@ mod tests {
         let out = encode(&frame);
         assert_eq!(out, "event: answer_token\ndata: {\"text\":\"hello\"}\n\n");
     }
-
     #[test]
     fn answer_token_escapes_quotes_and_backslashes() {
         let frame = Frame::AnswerToken {
@@ -192,7 +185,6 @@ mod tests {
         assert!(out.contains(r#"\"b\\c"#));
         assert!(out.ends_with("\n\n"));
     }
-
     #[test]
     fn encodes_validation_frame_with_full_shape() {
         let frame = Frame::Validation {
@@ -207,7 +199,6 @@ mod tests {
         assert!(out.contains("\"cache_hit\":false"));
         assert!(out.ends_with("\n\n"));
     }
-
     #[test]
     fn validation_carries_warnings_array() {
         let frame = Frame::Validation {
@@ -229,7 +220,6 @@ mod tests {
         assert!(out.contains("\"kind\":\"mode_fallback\""));
         assert!(out.contains("\"ok\":false"));
     }
-
     #[test]
     fn encodes_error_frame_with_code() {
         let frame = Frame::Error {
@@ -242,7 +232,6 @@ mod tests {
             "event: error\ndata: {\"code\":413,\"message\":\"max_prompt_tokens exceeded\"}\n\n"
         );
     }
-
     #[test]
     fn error_frame_handles_504_timeout() {
         let frame = Frame::Error {
@@ -252,7 +241,6 @@ mod tests {
         let out = encode(&frame);
         assert!(out.contains("\"code\":504"));
     }
-
     #[test]
     fn multiline_payload_splits_across_data_lines() {
         let frame = Frame::AnswerToken {
@@ -264,7 +252,6 @@ mod tests {
             "event: answer_token\ndata: {\"text\":\"line1\\nline2\"}\n\n"
         );
     }
-
     #[test]
     fn encoder_splits_on_literal_newlines_in_payload() {
         let mut out = String::new();
@@ -277,7 +264,6 @@ mod tests {
         out.push('\n');
         assert_eq!(out, "event: x\ndata: a\ndata: b\ndata: c\n\n");
     }
-
     #[test]
     fn frame_terminator_is_double_newline() {
         for frame in [
@@ -302,7 +288,6 @@ mod tests {
             assert!(!out.ends_with("\n\n\n"));
         }
     }
-
     #[test]
     fn sources_frame_with_empty_list_is_well_formed() {
         let frame = Frame::Sources {
@@ -311,7 +296,6 @@ mod tests {
         let out = encode(&frame);
         assert_eq!(out, "event: sources\ndata: {\"sources_flat\":[]}\n\n");
     }
-
     #[test]
     fn answer_token_with_empty_text_is_well_formed() {
         let frame = Frame::AnswerToken {
@@ -320,7 +304,6 @@ mod tests {
         let out = encode(&frame);
         assert_eq!(out, "event: answer_token\ndata: {\"text\":\"\"}\n\n");
     }
-
     #[test]
     fn encoding_is_deterministic_across_calls() {
         let frame = Frame::Validation {
@@ -335,7 +318,6 @@ mod tests {
         let b = encode(&frame);
         assert_eq!(a, b);
     }
-
     #[test]
     fn event_name_matches_pinned_constants() {
         assert_eq!(
@@ -370,7 +352,6 @@ mod tests {
             event::ERROR
         );
     }
-
     #[test]
     fn unicode_in_token_text_passes_through() {
         let frame = Frame::AnswerToken {

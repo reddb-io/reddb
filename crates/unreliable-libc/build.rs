@@ -5,7 +5,6 @@ fn main() {
     let src = "csrc/unreliable_libc.c";
     println!("cargo:rerun-if-changed={src}");
     println!("cargo:rerun-if-changed=build.rs");
-
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let so_path = out_dir.join("libunreliable_libc.so");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -20,7 +19,6 @@ fn main() {
             .arg(&so_path)
             .arg(src)
             .arg("-ldl");
-
         let status = cmd
             .status()
             .expect("failed to spawn C compiler for unreliable-libc shim");
@@ -33,6 +31,5 @@ fn main() {
             "cargo:warning=unreliable-libc: LD_PRELOAD shim skipped on non-Linux target `{target_os}`"
         );
     }
-
     println!("cargo:rustc-env=UNRELIABLE_LIBC_SO={}", so_path.display());
 }

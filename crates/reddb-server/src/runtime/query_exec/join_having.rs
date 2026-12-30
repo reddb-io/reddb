@@ -49,7 +49,6 @@ impl<'a> JoinHaving<'a> {
         });
         Ok(plan)
     }
-
     fn bind(
         &mut self,
         expr: &'a Expr,
@@ -143,7 +142,6 @@ impl<'a> JoinHaving<'a> {
         self.references.push(reference);
         Ok(Expr::col(FieldRef::column("", &slot)))
     }
-
     pub(super) fn group_columns(&self) -> impl Iterator<Item = &JoinGroupColumn<'a>> {
         self.references
             .iter()
@@ -152,7 +150,6 @@ impl<'a> JoinHaving<'a> {
                 HavingValue::Aggregate { .. } => None,
             })
     }
-
     pub(super) fn matches(
         &self,
         group: &JoinAggregateGroup,
@@ -182,7 +179,6 @@ impl<'a> JoinHaving<'a> {
             sensitive.set(sensitive.get() || is_sensitive);
             Some(value.clone())
         };
-
         match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(
             &self.predicate,
             &row,

@@ -22,13 +22,11 @@ mod tests {
     use reddb_types::Value;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
-
     #[test]
     fn replicated_counter_queue_flushes_at_eight_and_returns_each_receipt() {
         assert_counter_receipts::<8>();
         assert_counter_receipts::<{ reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT }>();
     }
-
     fn assert_counter_receipts<const LIMIT: usize>() {
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory()
@@ -75,7 +73,6 @@ mod tests {
         }
         assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
     }
-
     #[test]
     fn a_command_that_waited_for_its_key_reads_what_was_stored_meanwhile() {
         let commands: [(&str, &str, fn(i64) -> Option<i64>); 8] = [
@@ -155,7 +152,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_group_of_increments_continues_from_the_value_stored_before_it() {
         let dir = tempfile::tempdir().expect("");
@@ -199,7 +195,6 @@ mod tests {
             Some(Value::Integer(18))
         );
     }
-
     #[test]
     fn overflow_leaves_the_valid_prefix_on_the_scalar_path() {
         let dir = tempfile::tempdir().expect("");
@@ -238,7 +233,6 @@ mod tests {
             Some(Value::Integer(i64::MAX))
         );
     }
-
     #[test]
     fn contended_increments_keep_each_result_and_watch_event_and_rollback_together() {
         let dir = tempfile::tempdir().expect("");
@@ -327,12 +321,10 @@ mod tests {
             vec!["api".to_owned()]
         );
     }
-
     #[test]
     fn b47_paged_operational_directory_coalesces_plain_incr_and_decr_in_grouped_and_strict_modes() {
         use crate::api::DurabilityMode;
         use crate::storage::profile::StorageDeployPreset;
-
         for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Strict] {
             let dir = tempfile::tempdir().expect("");
             let options = crate::RedDBOptions::persistent(dir.path().join("paged_counter.rdb"))
@@ -459,7 +451,6 @@ fn replicated_increment_with_limit<const LIMIT: usize>(
 ) -> RedDBResult<i64> {
     use super::transactional_replication::CommitReceiptScope;
     use std::sync::atomic::Ordering;
-
     let waiters = &row.counter_waiters.get_or_init(Default::default).1;
     waiters.entering.fetch_add(1, Ordering::Relaxed);
     let guard = row.lock();

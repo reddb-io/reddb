@@ -394,7 +394,6 @@ pub(crate) fn may_be_called(name: &str) -> bool {
 mod tests {
     use crate::parser::{parse, parse_stored};
     use crate::ParseErrorKind;
-
     #[test]
     fn a_call_that_answers_anew_is_found_behind_any_space() {
         let mut found = 0;
@@ -443,7 +442,6 @@ mod tests {
             assert_eq!(super::may_answer_anew(sql), anew);
         }
     }
-
     #[test]
     fn every_schema_function_and_every_catalog_entry_can_be_called() {
         for entry in reddb_types::function_catalog::FUNCTION_CATALOG {
@@ -452,7 +450,6 @@ mod tests {
         }
         assert!(!super::is_function("FREQ") && super::may_be_called("freq"));
     }
-
     #[test]
     fn an_unknown_function_is_refused_in_every_place() {
         for sql in [
@@ -494,7 +491,6 @@ mod tests {
         assert_eq!(error.kind, ParseErrorKind::FunctionCall);
         assert_eq!(error.to_string(), "function nope does not exist");
     }
-
     #[test]
     fn a_wrong_number_of_arguments_is_refused() {
         for (call, takes) in [
@@ -521,7 +517,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_right_number_of_arguments_is_accepted() {
         for call in [
@@ -556,7 +551,6 @@ mod tests {
             assert!(parse(&sql).is_ok(), "{sql}: {:?}", parse(&sql).err());
         }
     }
-
     #[test]
     fn known_names_are_accepted_in_any_case() {
         for sql in [
@@ -575,7 +569,6 @@ mod tests {
             assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql).err());
         }
     }
-
     #[test]
     fn stored_text_is_read_and_names_the_unknown_function() {
         let sql = "CREATE POLICY p ON t USING (nope(n) = LOWER(a) OR other(n) = 1)";
@@ -594,7 +587,6 @@ mod tests {
         assert_eq!(unknown, None);
         assert!(parse_stored("CREATE POLICY p ON").is_err());
     }
-
     #[test]
     fn sqlite_json_helpers_accept_expected_arities_and_reject_invalid() {
         for sql in [
@@ -617,7 +609,6 @@ mod tests {
             assert!(parse(sql).is_err());
         }
     }
-
     #[test]
     fn histogram_functions_are_recognized_with_arity_checks() {
         for sql in [

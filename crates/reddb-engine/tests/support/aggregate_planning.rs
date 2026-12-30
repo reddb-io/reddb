@@ -24,7 +24,6 @@ pub(super) fn aliases_and_hidden_reuse() {
         vec![output("red", &[("amount", Value::Integer(30))])],
     );
     assert_eq!(rows.len(), 1);
-
     let query = parse_query(
         "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC",
     );
@@ -67,7 +66,6 @@ pub(super) fn projection_dedup_and_legacy_inputs() {
         vec![output("red", &[("sum_b", Value::Integer(5))])],
     );
     assert_eq!(rows.len(), 1);
-
     let mut legacy = parse_query("SELECT COUNT(*) FROM orders");
     legacy.select_items.clear();
     legacy.columns = vec![projection("SUM", "total", "amount")];

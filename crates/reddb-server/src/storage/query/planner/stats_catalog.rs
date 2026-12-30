@@ -174,19 +174,16 @@ pub(crate) fn analyze_entity_fields(
     let page_count = (row_count / DEFAULT_ROWS_PER_PAGE).max(1);
     let avg_row_size = average_row_size(entities);
     let sample_indices = sample_indices(entities.len(), DEFAULT_SAMPLE_TARGET);
-
     let mut column_names = BTreeSet::new();
     for (_, fields) in entities {
         for (name, _) in fields {
             column_names.insert(name.clone());
         }
     }
-
     let columns = column_names
         .into_iter()
         .map(|column| analyze_column(&column, entities, &sample_indices))
         .collect();
-
     AnalyzedTableStats {
         table: table.to_string(),
         row_count,
@@ -221,7 +218,6 @@ pub(crate) fn persist_table_stats(store: &UnifiedStore, stats: &AnalyzedTableSta
             ),
         ],
     );
-
     for column in &stats.columns {
         let hist_bounds = column
             .histogram
@@ -246,7 +242,6 @@ pub(crate) fn persist_table_stats(store: &UnifiedStore, stats: &AnalyzedTableSta
         } else {
             mcv_freqs
         };
-
         insert_stats_row(
             store,
             vec![
@@ -298,11 +293,9 @@ pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTa
         }),
         ..Default::default()
     };
-
     let Some(manager) = store.get_collection(STATS_COLLECTION) else {
         return loaded;
     };
-
     let read = manager.try_for_each_entity(usize::MAX, |entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
@@ -333,7 +326,6 @@ pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTa
                 };
                 let min_value = row.get_field("min_value").and_then(non_null_value);
                 let max_value = row.get_field("max_value").and_then(non_null_value);
-
                 let entry = loaded.table.get_or_insert_with(TableStats::default);
                 entry.columns.retain(|column| column.name != column_name);
                 entry.columns.push(ColumnStats {
@@ -344,14 +336,12 @@ pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTa
                     max_value: max_value.as_ref().map(value_debug_string),
                     has_index: false,
                 });
-
                 if let Some(bounds) = array_field(row, "hist_bounds") {
                     let total = u64_field(row, "hist_total_count").unwrap_or(0);
                     if let Some(histogram) = histogram_from_bounds(&bounds, total) {
                         loaded.histograms.insert(column_name.to_string(), histogram);
                     }
                 }
-
                 let values = array_field(row, "mcv_values").unwrap_or_default();
                 let freqs = array_field(row, "mcv_freqs").unwrap_or_default();
                 if let Some(mcv) = mcv_from_arrays(&values, &freqs) {
@@ -365,7 +355,6 @@ pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTa
     if let Err(error) = read {
         tracing::warn!(%error, "stored table statistics cannot be read");
     }
-
     loaded
 }
 
@@ -442,7 +431,6 @@ impl ColumnAnalyzer {
             histogram_bytes: 0,
         }
     }
-
     fn observe(&mut self, value: Option<&Value>, sampled: bool) {
         match value {
             Some(Value::Null) | None => self.null_count += 1,
@@ -491,7 +479,6 @@ impl ColumnAnalyzer {
             }
         }
     }
-
     fn finish(self) -> AnalyzedColumnStats {
         let histogram = if self.sample_for_hist.is_empty() {
             None
@@ -501,7 +488,6 @@ impl ColumnAnalyzer {
                 DEFAULT_BUCKETS.min(self.sample_for_hist.len()),
             ))
         };
-
         let mcv = if self.sample_counts.is_empty() {
             None
         } else {
@@ -516,7 +502,6 @@ impl ColumnAnalyzer {
                     .collect(),
             ))
         };
-
         AnalyzedColumnStats {
             name: self.name,
             distinct_count: self
@@ -539,7 +524,6 @@ fn analyze_column_values(
     let mut analyzer = ColumnAnalyzer::new(column);
     let mut row = 0usize;
     let mut sample_pos = 0usize;
-
     scan(&mut |value| {
         let sampled = if sample_pos < sample_indices.len() && sample_indices[sample_pos] == row {
             sample_pos += 1;
@@ -550,7 +534,6 @@ fn analyze_column_values(
         row += 1;
         analyzer.observe(value, sampled);
     });
-
     analyzer.finish()
 }
 
@@ -980,7 +963,6 @@ fn approximate_value_size(value: &Value) -> usize {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
-
     #[test]
     fn small_column_statistics_preserve_counts_and_bounds() {
         let rows = (0..10)
@@ -1019,7 +1001,6 @@ mod streaming_tests {
         assert_eq!(optional.null_count, 5);
         assert_eq!(optional.distinct_count, 1);
     }
-
     #[test]
     fn high_cardinality_uses_the_bounded_estimator() {
         let rows = (0..50_000)
@@ -1034,7 +1015,6 @@ mod streaming_tests {
         let estimate = stats.columns[0].distinct_count;
         assert!((47_500..=52_500).contains(&estimate));
     }
-
     #[test]
     fn wide_values_leave_bounds_unknown_and_samples_bounded() {
         let value = Value::text("x".repeat(8192));

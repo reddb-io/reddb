@@ -175,7 +175,6 @@ fn split_top_level(s: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use crate::sql_lowering::{projection_from_literal, projection_to_expr};
-
     #[test]
     fn constants_keep_their_value_and_type() {
         for (value, column) in [
@@ -203,7 +202,6 @@ mod tests {
             assert_eq!(expr, Expr::lit(value));
         }
     }
-
     #[test]
     fn other_types_travel_as_a_typed_expression() {
         for value in [
@@ -219,7 +217,6 @@ mod tests {
             assert_eq!(expr, Expr::lit(value));
         }
     }
-
     #[test]
     fn the_text_of_a_constant_leaves_out_its_type() {
         for (column, text) in [

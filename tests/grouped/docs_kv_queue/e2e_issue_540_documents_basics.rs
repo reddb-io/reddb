@@ -48,7 +48,6 @@ fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
 fn create_document_ddl_registers_document_model_collection() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT issue540_events");
-
     let catalog = rt.exec("SELECT name, model FROM red.collections WHERE name = 'issue540_events'");
     assert_eq!(catalog.result.records.len(), 1);
     assert_eq!(text_field(&catalog.result.records[0], "model"), "document");
@@ -58,7 +57,6 @@ fn create_document_ddl_registers_document_model_collection() {
 fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT issue540_sql_events");
-
     let inserted = rt.exec(
         r#"INSERT INTO issue540_sql_events DOCUMENT
                VALUES ({"event_type":"login","attempts":2,"meta":{"ip":"10.0.0.1"}})
@@ -121,7 +119,6 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
     drop(runtime);
     let runtime = open();
     assert_eq!(read(&runtime), expected);
-
     runtime.exec(r#"INSERT INTO join_docs DOCUMENT VALUES ({"d.owner":2,"owner":99,"seq":13})"#);
     let with_shadow = read(&runtime);
     assert_eq!(with_shadow.len(), 5);
@@ -232,7 +229,6 @@ fn http_post_stores_document_and_http_get_by_id_returns_it() {
         Some(json!({ "query": "CREATE DOCUMENT issue540_http_events" })),
     );
     assert_eq!(status, 200);
-
     let (status, created) = http_request(
         &addr,
         "POST",
@@ -248,7 +244,6 @@ fn http_post_stores_document_and_http_get_by_id_returns_it() {
     assert_eq!(status, 200);
     assert_eq!(created["ok"].as_bool(), Some(true));
     let id = created["id"].as_u64().expect("");
-
     let (status, fetched) = http_request(
         &addr,
         "GET",
@@ -272,9 +267,7 @@ fn document_survives_engine_reopen() {
         r#"INSERT INTO issue540_persist DOCUMENT
            VALUES ({"event_type":"durable","attempts":3})"#,
     );
-
     let reopened = checkpoint_and_reopen(&path, rt);
-
     let after = reopened
         .exec("SELECT event_type, attempts FROM issue540_persist WHERE event_type = 'durable'");
     assert_eq!(after.result.records.len(), 1);
@@ -294,7 +287,6 @@ fn readme_documents_example_runs_end_to_end() {
                VALUES ({"level":"info","msg":"login"}) RETURNING *"#,
     );
     assert_eq!(inserted.affected_rows, 1);
-
     let selected = rt.exec("SELECT level, msg FROM logs WHERE level = 'info'");
     assert_eq!(selected.result.records.len(), 1);
     assert_eq!(text_field(&selected.result.records[0], "level"), "info");
@@ -317,13 +309,11 @@ fn issue_1706_documents_docs_do_not_teach_reserved_body_field_names() {
             include_str!("../../../docs/legacy/data-models/overview.md"),
         ),
     ];
-
     for (path, content) in docs {
         assert!(!content.contains(r#"{"kind":"signup""#));
         assert!(!content.contains("body->>'kind'"));
         assert!(!content.contains("SELECT kind FROM events"));
     }
-
     let documents_walkthrough = docs[0].1;
     assert!(documents_walkthrough.contains("## Reserved field names"));
     assert!(documents_walkthrough
@@ -341,7 +331,6 @@ fn issue_1706_corrected_signup_example_runs_over_http_query() {
            VALUES ({"event_type":"signup","user_id":"u_abc123"})"#,
         "SELECT event_type, user_id FROM issue1706_events WHERE event_type = 'signup'",
     ];
-
     let mut last = json!(null);
     for statement in statements {
         let (status, body) =
@@ -349,7 +338,6 @@ fn issue_1706_corrected_signup_example_runs_over_http_query() {
         assert_eq!(status, 200);
         last = body;
     }
-
     let records = last["data"]["records"]
         .as_array()
         .or_else(|| last["result"]["records"].as_array())

@@ -24,7 +24,6 @@ fn canonical_server_reads_mcu_paged_rdb() {
         )
         .expect("");
     drop(database.into_inner());
-
     let options = RedDBOptions::persistent(&path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("")

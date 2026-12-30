@@ -115,7 +115,6 @@ fn default_retry_delay_defers_requeue_after_nack() {
     );
     exec(&rt, "QUEUE GROUP CREATE qretry_default workers");
     exec(&rt, "QUEUE PUSH qretry_default 'payload-1'");
-
     let mid = delivered_message_id(&rt, "qretry_default", "workers");
     exec(
         &rt,
@@ -138,7 +137,6 @@ fn retry_delay_keeps_ordering_key_blocked_after_nack() {
     exec(&rt, "QUEUE GROUP CREATE qretry_keyed workers");
     exec(&rt, "QUEUE PUSH qretry_keyed 'payload-1' KEY 'account-7'");
     exec(&rt, "QUEUE PUSH qretry_keyed 'payload-2' KEY 'account-7'");
-
     let mid = delivered_message_id(&rt, "qretry_keyed", "workers");
     exec(
         &rt,
@@ -160,13 +158,11 @@ fn nack_delay_override_takes_precedence_over_queue_default() {
     );
     exec(&rt, "QUEUE GROUP CREATE qretry_override workers");
     exec(&rt, "QUEUE PUSH qretry_override 'payload-1'");
-
     let mid = delivered_message_id(&rt, "qretry_override", "workers");
     exec(
         &rt,
         &format!("QUEUE NACK qretry_override GROUP workers '{mid}' WITH DELAY 1s"),
     );
-
     thread::sleep(Duration::from_millis(150));
     let early = rt.exec("QUEUE READ qretry_override GROUP workers CONSUMER c1 COUNT 1");
     assert!(early.result.records.is_empty());
@@ -178,9 +174,7 @@ fn nack_delay_override_is_rejected_for_read_only_identity() {
     exec(&rt, "CREATE QUEUE qretry_unauth");
     exec(&rt, "QUEUE GROUP CREATE qretry_unauth workers");
     exec(&rt, "QUEUE PUSH qretry_unauth 'payload-1'");
-
     let mid = delivered_message_id(&rt, "qretry_unauth", "workers");
-
     set_current_auth_identity("alice".to_string(), Role::Read);
     let err = rt.exec_err(&format!(
         "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
@@ -237,18 +231,15 @@ fn terminal_nack_carries_ordering_key_to_dlq_and_unblocks_successor() {
         &rt,
         "QUEUE PUSH qretry_keyed_dlq 'payload-2' KEY 'account-7'",
     );
-
     let mid = delivered_message_id(&rt, "qretry_keyed_dlq", "workers");
     exec(
         &rt,
         &format!("QUEUE NACK qretry_keyed_dlq GROUP workers '{mid}'"),
     );
-
     let dlq = rt.exec("SELECT payload, key FROM QUEUE qretry_keyed_dead");
     assert_eq!(dlq.result.records.len(), 1);
     assert_eq!(text_value(&dlq.result.records[0], "payload"), "payload-1");
     assert_eq!(text_value(&dlq.result.records[0], "key"), "account-7");
-
     let successor = rt.exec("QUEUE READ qretry_keyed_dlq GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(successor.result.records.len(), 1);
     assert_eq!(
@@ -266,7 +257,6 @@ fn nack_drop_when_no_dlq_configured_at_max_attempts() {
     );
     exec(&rt, "QUEUE GROUP CREATE qretry_drop workers");
     exec(&rt, "QUEUE PUSH qretry_drop 'payload-1'");
-
     let mid = delivered_message_id(&rt, "qretry_drop", "workers");
     let nack = rt.exec(&format!("QUEUE NACK qretry_drop GROUP workers '{mid}'"));
     let nack_msg = format!("{:?}", nack.result);
@@ -280,7 +270,6 @@ fn alter_queue_set_retry_delay_persists_to_config() {
     exec(&rt, "ALTER QUEUE qretry_alter SET RETRY_DELAY 250ms");
     exec(&rt, "QUEUE GROUP CREATE qretry_alter workers");
     exec(&rt, "QUEUE PUSH qretry_alter 'payload-1'");
-
     let mid = delivered_message_id(&rt, "qretry_alter", "workers");
     exec(
         &rt,

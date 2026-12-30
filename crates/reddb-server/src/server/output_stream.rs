@@ -36,7 +36,6 @@ impl FakeClock {
             now_ms: AtomicU64::new(now_ms),
         }
     }
-
     pub fn advance(&self, ms: u64) {
         self.now_ms.fetch_add(ms, Ordering::SeqCst);
     }
@@ -79,7 +78,6 @@ impl StreamConfig {
         max_per_principal_streams: 32,
         default_verify: crate::runtime::integrity_tombstone::VerifyMode::None,
     };
-
     pub fn load(runtime: &RedDBRuntime) -> crate::RedDBResult<Self> {
         let store = runtime.db().store();
         let read_u64 = |key: &str| -> crate::RedDBResult<Option<u64>> {
@@ -94,7 +92,6 @@ impl StreamConfig {
                 Some(_) => Err(invalid()),
             }
         };
-
         let mut cfg = Self::DEFAULT;
         if let Some(v) = read_u64("stream.snapshot.ttl_ms")? {
             cfg.snapshot_ttl_ms = v;
@@ -147,7 +144,6 @@ impl StreamConfig {
         cfg.normalize();
         Ok(cfg)
     }
-
     fn normalize(&mut self) {
         if self.chunk_min_pages == 0 {
             self.chunk_min_pages = 1;
@@ -171,7 +167,6 @@ impl StreamConfig {
             self.max_per_principal_streams = 1;
         }
     }
-
     pub fn production_buffer_bytes(&self) -> usize {
         self.chunk_default_pages.saturating_mul(PAGE_SIZE)
     }
@@ -270,7 +265,6 @@ impl OpenStreamError {
             OpenStreamError::TransactionActive => "stream_in_transaction_unsupported",
         }
     }
-
     pub fn message(&self) -> &'static str {
         match self {
             OpenStreamError::TransactionActive => {
@@ -335,7 +329,6 @@ impl<'a> ChunkProducer<'a> {
             last_flush_reason: None,
         }
     }
-
     pub fn push_line<F>(&mut self, line: &[u8], flush: &mut F) -> std::io::Result<bool>
     where
         F: FnMut(&[u8]) -> std::io::Result<()>,
@@ -344,7 +337,6 @@ impl<'a> ChunkProducer<'a> {
         self.buf.extend_from_slice(line);
         self.rows += 1;
         self.total_rows += 1;
-
         if self.buf.len() >= self.cap_bytes {
             self.flush(flush, FlushReason::Byte)?;
             return Ok(true);
@@ -360,7 +352,6 @@ impl<'a> ChunkProducer<'a> {
         }
         Ok(false)
     }
-
     pub fn drive_lines<S, R, Enc, F>(
         &mut self,
         source: S,
@@ -380,7 +371,6 @@ impl<'a> ChunkProducer<'a> {
         }
         Ok(count)
     }
-
     pub fn finish<F>(&mut self, flush: &mut F) -> std::io::Result<()>
     where
         F: FnMut(&[u8]) -> std::io::Result<()>,
@@ -390,7 +380,6 @@ impl<'a> ChunkProducer<'a> {
         }
         Ok(())
     }
-
     fn flush<F>(&mut self, flush: &mut F, reason: FlushReason) -> std::io::Result<()>
     where
         F: FnMut(&[u8]) -> std::io::Result<()>,
@@ -404,7 +393,6 @@ impl<'a> ChunkProducer<'a> {
         self.window_started_ms = self.clock.now_ms();
         Ok(())
     }
-
     pub fn total_flushes(&self) -> u64 {
         self.total_flushes
     }
@@ -488,7 +476,6 @@ impl AcquireError {
             AcquireError::PrincipalExhausted { .. } => "principal_stream_quota_exhausted",
         }
     }
-
     pub fn message(&self) -> String {
         match self {
             AcquireError::GlobalExhausted { limit, current } => {
@@ -509,7 +496,6 @@ impl StreamCapacityRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-
     pub fn try_acquire(
         self: &Arc<Self>,
         principal: &str,
@@ -543,7 +529,6 @@ impl StreamCapacityRegistry {
             released: false,
         })
     }
-
     fn release(&self, principal: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.global_count > 0 {
@@ -558,7 +543,6 @@ impl StreamCapacityRegistry {
             }
         }
     }
-
     pub fn snapshot(&self) -> (usize, HashMap<String, usize>) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.global_count, inner.per_principal.clone())
@@ -594,7 +578,6 @@ pub fn assess_resumability(query: &str) -> bool {
     };
     use reddb_rql::ast::{visit_expr, Expr, FieldRef, Projection, QueryExpr, SelectItem};
     use reddb_rql::sql_lowering::effective_table_projections;
-
     let Ok(QueryExpr::Table(read)) = reddb_rql::modes::parse_multi(query) else {
         return false;
     };
@@ -662,7 +645,6 @@ impl LeaseRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-
     pub fn record(&self, snapshot_lsn: u64, opened_at_ms: u64, ttl_ms: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.insert(
@@ -673,7 +655,6 @@ impl LeaseRegistry {
             },
         );
     }
-
     pub fn lookup(&self, snapshot_lsn: u64, now_ms: u64) -> LeaseLookup {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.get(&snapshot_lsn) {
@@ -780,12 +761,10 @@ impl CursorRegistry {
         );
         token
     }
-
     pub fn cancel_token_for(&self, token: &str) -> Option<CancelToken> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.get(token).map(|e| e.cancel_token.clone())
     }
-
     pub fn cancel(
         &self,
         token: &str,
@@ -802,7 +781,6 @@ impl CursorRegistry {
         entry.cancel_token.cancel();
         Ok(entry.cancel_token.clone())
     }
-
     pub fn resolve(
         &self,
         token: &str,
@@ -853,7 +831,6 @@ impl PrefixHasher {
             rows: 0,
         }
     }
-
     pub fn update(&mut self, line: &[u8]) {
         use sha2::Digest;
         if let Some(h) = self.inner.as_mut() {
@@ -861,11 +838,9 @@ impl PrefixHasher {
         }
         self.rows += 1;
     }
-
     pub fn rows(&self) -> u64 {
         self.rows
     }
-
     pub fn finalize_hex(mut self) -> String {
         use sha2::Digest;
         let hasher = self
@@ -984,7 +959,6 @@ pub fn system_clock() -> Arc<dyn Clock> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn open_stream_refuses_when_session_has_active_transaction() {
         let clock = FakeClock::new(0);
@@ -992,7 +966,6 @@ mod tests {
         assert_eq!(err, OpenStreamError::TransactionActive);
         assert_eq!(err.code(), "stream_in_transaction_unsupported");
     }
-
     #[test]
     fn open_stream_succeeds_when_session_is_autocommit() {
         let clock = FakeClock::new(1_700_000_000_000);
@@ -1001,7 +974,6 @@ mod tests {
         assert_eq!(lease.opened_at_ms, 1_700_000_000_000);
         assert!(lease.id >= 1);
     }
-
     #[test]
     fn lease_ids_are_unique_and_monotonic() {
         let clock = FakeClock::new(0);
@@ -1009,21 +981,18 @@ mod tests {
         let b = open_stream(StreamConfig::DEFAULT, 1, false, &clock).unwrap();
         assert!(b.id > a.id);
     }
-
     #[test]
     fn snapshot_expired_uses_injected_clock_and_ttl() {
         let clock = FakeClock::new(0);
         let mut config = StreamConfig::DEFAULT;
         config.snapshot_ttl_ms = 5_000;
         let lease = open_stream(config, 0, false, &clock).unwrap();
-
         assert!(!lease.snapshot_expired(clock.now_ms()));
         clock.advance(4_999);
         assert!(!lease.snapshot_expired(clock.now_ms()));
         clock.advance(1);
         assert!(lease.snapshot_expired(clock.now_ms()));
     }
-
     #[test]
     fn stream_config_loads_defaults_when_kv_is_empty() {
         let cfg = StreamConfig::DEFAULT;
@@ -1035,7 +1004,6 @@ mod tests {
         assert_eq!(cfg.chunk_max_latency_ms, 50);
         assert_eq!(cfg.production_buffer_bytes(), 64 * 1024);
     }
-
     #[test]
     fn stream_config_normalize_clamps_inconsistent_inputs() {
         let mut cfg = StreamConfig {
@@ -1057,7 +1025,6 @@ mod tests {
         assert!(cfg.max_global_streams >= 1);
         assert!(cfg.max_per_principal_streams >= 1);
     }
-
     struct CapturingSink {
         chunks: std::cell::RefCell<Vec<Vec<u8>>>,
     }
@@ -1074,14 +1041,12 @@ mod tests {
             self.chunks.borrow().last().map(|c| c.len())
         }
     }
-
     fn capture<'a>(sink: &'a CapturingSink) -> impl FnMut(&[u8]) -> std::io::Result<()> + 'a {
         move |bytes: &[u8]| {
             sink.chunks.borrow_mut().push(bytes.to_vec());
             Ok(())
         }
     }
-
     #[test]
     fn chunk_producer_flushes_on_byte_cap() {
         let clock = FakeClock::new(0);
@@ -1096,12 +1061,10 @@ mod tests {
         let sink = CapturingSink::new();
         let mut producer = ChunkProducer::new(&cfg, &clock);
         let mut flush = capture(&sink);
-
         producer
             .push_line(&vec![b'x'; 8 * 1024], &mut flush)
             .unwrap();
         assert_eq!(sink.len(), 0);
-
         let triggered = producer
             .push_line(&vec![b'y'; 8 * 1024], &mut flush)
             .unwrap();
@@ -1110,7 +1073,6 @@ mod tests {
         assert_eq!(sink.last_len(), Some(16 * 1024));
         assert_eq!(producer.last_flush_reason(), Some(FlushReason::Byte));
     }
-
     #[test]
     fn chunk_producer_flushes_on_row_cap() {
         let clock = FakeClock::new(0);
@@ -1134,7 +1096,6 @@ mod tests {
         assert_eq!(sink.len(), 1);
         assert_eq!(producer.last_flush_reason(), Some(FlushReason::Row));
     }
-
     #[test]
     fn chunk_producer_flushes_on_latency_cap() {
         let clock = FakeClock::new(0);
@@ -1156,7 +1117,6 @@ mod tests {
         assert!(triggered);
         assert_eq!(producer.last_flush_reason(), Some(FlushReason::Latency));
     }
-
     #[test]
     fn chunk_producer_finish_emits_terminal_flush() {
         let clock = FakeClock::new(0);
@@ -1169,7 +1129,6 @@ mod tests {
         assert_eq!(sink.len(), 1);
         assert_eq!(producer.last_flush_reason(), Some(FlushReason::Terminal));
     }
-
     #[test]
     fn write_chunked_helpers_produce_well_formed_chunks() {
         let mut buf: Vec<u8> = Vec::new();
@@ -1182,7 +1141,6 @@ mod tests {
         assert!(text.contains("\r\nb\r\n{\"row\":{}}\n\r\n"));
         assert!(text.ends_with("0\r\n\r\n"));
     }
-
     #[test]
     fn capacity_registry_global_exhausted_returns_structured_error() {
         let reg = StreamCapacityRegistry::new();
@@ -1198,7 +1156,6 @@ mod tests {
         );
         assert_eq!(err.code(), "server_stream_capacity_exhausted");
     }
-
     #[test]
     fn capacity_registry_per_principal_exhausted_independent_of_global() {
         let reg = StreamCapacityRegistry::new();
@@ -1217,7 +1174,6 @@ mod tests {
         let _b1 = reg.try_acquire("bob", 100, 2).unwrap();
         let _b2 = reg.try_acquire("bob", 100, 2).unwrap();
     }
-
     #[test]
     fn capacity_registry_release_frees_both_counters() {
         let reg = StreamCapacityRegistry::new();
@@ -1229,16 +1185,13 @@ mod tests {
         assert!(per_principal.is_empty());
         let _g2 = reg.try_acquire("alice", 1, 1).unwrap();
     }
-
     #[test]
     fn capacity_registry_concurrent_acquire_release_does_not_over_issue() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
         const THREADS: usize = 16;
         const ITERS: usize = 200;
         const CAP_GLOBAL: usize = 4;
         const CAP_PER_PRINCIPAL: usize = 4;
-
         let reg = StreamCapacityRegistry::new();
         let observed_max = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
@@ -1270,7 +1223,6 @@ mod tests {
             CAP_GLOBAL
         );
     }
-
     #[test]
     fn assess_resumability_accepts_plain_select() {
         assert!(assess_resumability("SELECT id, name FROM t"));
@@ -1281,7 +1233,6 @@ mod tests {
             "SELECT a FROM t ORDER BY rid ASC LIMIT 10"
         ));
     }
-
     #[test]
     fn assess_resumability_rejects_aggregates_and_unordered() {
         assert!(!assess_resumability("SELECT COUNT(*) FROM t"));
@@ -1296,7 +1247,6 @@ mod tests {
             "SELECT a FROM t JOIN u ON t.id = u.id"
         ));
     }
-
     #[test]
     fn assess_resumability_reads_the_statement_not_its_spaces() {
         for query in [
@@ -1325,7 +1275,6 @@ mod tests {
             assert!(assess_resumability(query));
         }
     }
-
     #[test]
     fn lease_registry_records_and_expires_against_ttl() {
         let reg = LeaseRegistry::new();
@@ -1335,27 +1284,23 @@ mod tests {
         assert_eq!(reg.lookup(42, 6_000), LeaseLookup::Expired);
         assert_eq!(reg.lookup(99, 1_000), LeaseLookup::Unknown);
     }
-
     #[test]
     fn prefix_hasher_is_order_sensitive_and_deterministic() {
         let mut a = PrefixHasher::new();
         a.update(b"{\"row\":{\"id\":1}}");
         a.update(b"{\"row\":{\"id\":2}}");
         let hash_a = a.finalize_hex();
-
         let mut b = PrefixHasher::new();
         b.update(b"{\"row\":{\"id\":1}}");
         b.update(b"{\"row\":{\"id\":2}}");
         let hash_b = b.finalize_hex();
         assert_eq!(hash_a, hash_b);
-
         let mut c = PrefixHasher::new();
         c.update(b"{\"row\":{\"id\":2}}");
         c.update(b"{\"row\":{\"id\":1}}");
         assert_ne!(hash_a, c.finalize_hex());
         assert_eq!(hash_a.len(), 64);
     }
-
     #[test]
     fn lease_handle_is_128_bit_hex_and_unique_per_open() {
         let clock = FakeClock::new(0);
@@ -1366,7 +1311,6 @@ mod tests {
         assert_ne!(a.lease_handle, b.lease_handle);
         assert!(b.id > a.id);
     }
-
     #[test]
     fn generate_lease_handle_produces_high_entropy_distinct_values() {
         let mut seen = std::collections::HashSet::new();
@@ -1374,20 +1318,17 @@ mod tests {
             assert!(seen.insert(generate_lease_handle()));
         }
     }
-
     #[test]
     fn parse_jwt_exp_ms_extracts_seconds_to_ms() {
         let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3MDAwMDAwMDB9.sig";
         assert_eq!(parse_jwt_exp_ms(token), Some(1_700_000_000_000));
     }
-
     #[test]
     fn parse_jwt_exp_ms_returns_none_for_opaque_tokens() {
         assert_eq!(parse_jwt_exp_ms("not-a-jwt"), None);
         assert_eq!(parse_jwt_exp_ms("only.two"), None);
         assert_eq!(parse_jwt_exp_ms("a.b.c"), None);
     }
-
     fn register_default_cursor(reg: &CursorRegistry, now_ms: u64) -> String {
         reg.register(
             42,
@@ -1400,7 +1341,6 @@ mod tests {
             1_000,
         )
     }
-
     #[test]
     fn cursor_token_is_192_bit_hex_and_unique_per_register() {
         let reg = CursorRegistry::default();
@@ -1411,7 +1351,6 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(reg.len(), 2);
     }
-
     #[test]
     fn cursor_resolves_for_owner_within_ttl() {
         let reg = CursorRegistry::default();
@@ -1421,7 +1360,6 @@ mod tests {
         assert_eq!(resume.query, "SELECT id FROM users ORDER BY rid");
         assert_eq!(resume.expires_at_ms, 2_000);
     }
-
     #[test]
     fn cursor_rejects_after_ttl_for_owner() {
         let reg = CursorRegistry::default();
@@ -1435,7 +1373,6 @@ mod tests {
             Err(CursorReject::Expired)
         );
     }
-
     #[test]
     fn cursor_cross_tenant_is_masked_as_not_found() {
         let reg = CursorRegistry::default();
@@ -1446,7 +1383,6 @@ mod tests {
         );
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
-
     #[test]
     fn cursor_cross_principal_is_masked_as_not_found() {
         let reg = CursorRegistry::default();
@@ -1457,7 +1393,6 @@ mod tests {
         );
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
-
     #[test]
     fn cursor_unknown_token_is_not_found() {
         let reg = CursorRegistry::default();
@@ -1467,7 +1402,6 @@ mod tests {
             Err(CursorReject::NotFound)
         );
     }
-
     #[test]
     fn cursor_scope_is_checked_before_expiry() {
         let reg = CursorRegistry::default();
@@ -1477,19 +1411,16 @@ mod tests {
             Err(CursorReject::NotFound)
         );
     }
-
     #[test]
     fn cancel_tombstones_cursor_and_raises_token() {
         let reg = CursorRegistry::default();
         let token = register_default_cursor(&reg, 0);
         let live = reg.cancel_token_for(&token).expect("");
         assert!(!live.is_cancelled());
-
         let returned = reg.cancel(&token, "acme", "bearer:abc").expect("");
         assert!(returned.is_cancelled());
         assert!(live.is_cancelled());
     }
-
     #[test]
     fn cancelled_cursor_rejects_resume_with_cancelled_reason() {
         let reg = CursorRegistry::default();
@@ -1500,7 +1431,6 @@ mod tests {
             Err(CursorReject::Cancelled)
         );
     }
-
     #[test]
     fn cancel_is_idempotent() {
         let reg = CursorRegistry::default();
@@ -1509,7 +1439,6 @@ mod tests {
         let second = reg.cancel(&token, "acme", "bearer:abc").expect("");
         assert!(second.is_cancelled());
     }
-
     #[test]
     fn cancel_cross_tenant_is_masked_as_not_found() {
         let reg = CursorRegistry::default();
@@ -1520,7 +1449,6 @@ mod tests {
         ));
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
-
     #[test]
     fn cancel_cross_principal_is_masked_as_not_found() {
         let reg = CursorRegistry::default();
@@ -1531,7 +1459,6 @@ mod tests {
         ));
         assert!(reg.resolve(&token, "acme", "bearer:abc", 100).is_ok());
     }
-
     #[test]
     fn cancel_unknown_token_is_not_found() {
         let reg = CursorRegistry::default();
@@ -1540,7 +1467,6 @@ mod tests {
             Err(CursorReject::NotFound)
         ));
     }
-
     #[test]
     fn generate_cursor_token_produces_high_entropy_distinct_values() {
         let mut seen = std::collections::HashSet::new();
@@ -1548,7 +1474,6 @@ mod tests {
             assert!(seen.insert(generate_cursor_token()));
         }
     }
-
     #[test]
     fn close_reason_as_str_covers_every_state_transition() {
         for (variant, expected) in [
@@ -1562,13 +1487,11 @@ mod tests {
             assert_eq!(variant.as_str(), expected);
         }
     }
-
     #[test]
     fn stream_config_defaults_carry_s2_caps() {
         assert_eq!(StreamConfig::DEFAULT.max_global_streams, 256);
         assert_eq!(StreamConfig::DEFAULT.max_per_principal_streams, 32);
     }
-
     struct SizeSink {
         sizes: std::cell::RefCell<Vec<usize>>,
     }
@@ -1591,7 +1514,6 @@ mod tests {
             Ok(())
         }
     }
-
     #[test]
     fn drive_lines_streams_large_source_with_bounded_working_set() {
         let clock = FakeClock::new(0);
@@ -1606,7 +1528,6 @@ mod tests {
         let sink = SizeSink::new();
         let mut producer = ChunkProducer::new(&cfg, &clock);
         let mut flush = size_capture(&sink);
-
         const N: u64 = 1_000_000;
         let source = 0..N;
         let consumed = producer
@@ -1617,7 +1538,6 @@ mod tests {
             )
             .unwrap();
         producer.finish(&mut flush).unwrap();
-
         assert_eq!(consumed, N);
         assert_eq!(producer.total_rows(), N);
         assert!(sink.flushes() > 1000, "{}", sink.flushes());
@@ -1629,7 +1549,6 @@ mod tests {
             cfg.production_buffer_bytes() + max_line
         );
     }
-
     #[test]
     fn drive_lines_first_chunk_flushes_on_latency_before_source_drains() {
         let clock = FakeClock::new(0);
@@ -1656,22 +1575,18 @@ mod tests {
                 break;
             }
         }
-
         assert_eq!(producer.last_flush_reason(), Some(FlushReason::Latency));
         let rows_before_flush = first_flush_after.expect("");
         assert!(rows_before_flush <= 4);
         assert!(rows_before_flush < 1_000_000);
     }
-
     #[test]
     fn drive_lines_parity_with_manual_push_line() {
         let clock = FakeClock::new(0);
         let cfg = StreamConfig::DEFAULT;
-
         let lines: Vec<Vec<u8>> = (0..50)
             .map(|i| format!("{{\"row\":{{\"id\":{i}}}}}\n").into_bytes())
             .collect();
-
         let driven = CapturingSink::new();
         {
             let mut p = ChunkProducer::new(&cfg, &clock);
@@ -1680,7 +1595,6 @@ mod tests {
                 .unwrap();
             p.finish(&mut flush).unwrap();
         }
-
         let manual = CapturingSink::new();
         {
             let mut p = ChunkProducer::new(&cfg, &clock);
@@ -1690,7 +1604,6 @@ mod tests {
             }
             p.finish(&mut flush).unwrap();
         }
-
         assert_eq!(*driven.chunks.borrow(), *manual.chunks.borrow());
     }
 }

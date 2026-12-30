@@ -25,7 +25,6 @@ pub(crate) fn with_provider_process(mock: Option<MockProvider>, check: fn()) {
         check();
         return;
     }
-
     let mut child = std::process::Command::new(std::env::current_exe().expect(""));
     child
         .args(["--exact", name])

@@ -68,7 +68,6 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
         &rt,
         "CREATE TABLE fcw_simultaneous (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)",
     );
-
     for attempt in 0..12 {
         exec(
             &rt,
@@ -93,7 +92,6 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
             assert_eq!(update.affected_rows, 1);
         }
         clear_current_connection_id();
-
         let ready = Arc::new(Barrier::new(2));
         let mut writers = Vec::new();
         for session in sessions {
@@ -120,7 +118,6 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
                 .find_map(|outcome| outcome.as_ref().err())
                 .expect(""),
         );
-
         let rows = rt.exec(&format!(
             "SELECT id, revision, rid FROM fcw_simultaneous WHERE id = 'case_{attempt}'"
         ));
@@ -129,7 +126,6 @@ fn simultaneous_commits_to_same_row_allow_one_writer() {
         let scanned = rt.exec("SELECT id, revision, rid FROM fcw_simultaneous");
         assert_eq!(scanned.result.records.len(), (attempt + 1) as usize);
     }
-
     rt.checkpoint().expect("");
     drop(rt);
     let reopened = open();
@@ -166,7 +162,6 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
     exec(&rt, "INSERT INTO fcw_mixed_writers (id, rev) VALUES (1, 0)");
     let original = rid(&rt, "fcw_mixed_writers", 1);
     let update = "UPDATE fcw_mixed_writers SET rev = rev + 1 WHERE id = 1";
-
     set_current_connection_id(43971);
     exec(&rt, "BEGIN");
     assert_eq!(rt.exec(update).affected_rows, 1);
@@ -184,7 +179,6 @@ fn autocommit_cannot_replace_a_row_with_a_pending_writer() {
     exec(&rt, "ROLLBACK");
     assert_eq!(rt.exec(update).affected_rows, 1);
     clear_current_connection_id();
-
     let verify = |rt: &RedDBRuntime| {
         for query in [
             "SELECT id, rev, rid FROM fcw_mixed_writers",
@@ -209,12 +203,10 @@ fn concurrent_updates_same_logical_row_conflict_on_second_commit() {
     exec(&rt, "CREATE TABLE fcw_update (id INT, label TEXT)");
     exec(&rt, "INSERT INTO fcw_update (id, label) VALUES (1, 'base')");
     let eid = rid(&rt, "fcw_update", 1);
-
     set_current_connection_id(43902);
     exec(&rt, "BEGIN");
     set_current_connection_id(43903);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(43902);
     exec(
         &rt,
@@ -231,12 +223,10 @@ fn concurrent_updates_same_logical_row_conflict_on_second_commit() {
         assert_eq!(visible.result.records.len(), 1);
         assert_eq!(text(&visible.result.records[0], "label"), expected);
     }
-
     set_current_connection_id(43902);
     exec(&rt, "COMMIT");
     set_current_connection_id(43903);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(43904);
     assert_eq!(label_for(&rt, "fcw_update", eid).as_deref(), Some("first"));
     clear_current_connection_id();
@@ -253,12 +243,10 @@ fn concurrent_updates_different_logical_rows_both_commit() {
     );
     let eid1 = rid(&rt, "fcw_distinct", 1);
     let eid2 = rid(&rt, "fcw_distinct", 2);
-
     set_current_connection_id(43912);
     exec(&rt, "BEGIN");
     set_current_connection_id(43913);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(43912);
     exec(
         &rt,
@@ -269,12 +257,10 @@ fn concurrent_updates_different_logical_rows_both_commit() {
         &rt,
         &format!("UPDATE fcw_distinct SET label = 'second' WHERE rid = {eid2}"),
     );
-
     set_current_connection_id(43912);
     exec(&rt, "COMMIT");
     set_current_connection_id(43913);
     exec(&rt, "COMMIT");
-
     set_current_connection_id(43914);
     assert_eq!(
         label_for(&rt, "fcw_distinct", eid1).as_deref(),
@@ -297,12 +283,10 @@ fn update_then_delete_same_logical_row_conflicts() {
         "INSERT INTO fcw_update_delete (id, label) VALUES (1, 'base')",
     );
     let eid = rid(&rt, "fcw_update_delete", 1);
-
     set_current_connection_id(43922);
     exec(&rt, "BEGIN");
     set_current_connection_id(43923);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(43922);
     exec(
         &rt,
@@ -313,12 +297,10 @@ fn update_then_delete_same_logical_row_conflicts() {
         &rt,
         &format!("DELETE FROM fcw_update_delete WHERE rid = {eid}"),
     );
-
     set_current_connection_id(43922);
     exec(&rt, "COMMIT");
     set_current_connection_id(43923);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(43924);
     assert_eq!(
         label_for(&rt, "fcw_update_delete", eid).as_deref(),
@@ -337,12 +319,10 @@ fn delete_then_update_same_logical_row_conflicts() {
         "INSERT INTO fcw_delete_update (id, label) VALUES (1, 'base')",
     );
     let eid = rid(&rt, "fcw_delete_update", 1);
-
     set_current_connection_id(43932);
     exec(&rt, "BEGIN");
     set_current_connection_id(43933);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(43932);
     exec(
         &rt,
@@ -353,12 +333,10 @@ fn delete_then_update_same_logical_row_conflicts() {
         &rt,
         &format!("UPDATE fcw_delete_update SET label = 'stale' WHERE rid = {eid}"),
     );
-
     set_current_connection_id(43932);
     exec(&rt, "COMMIT");
     set_current_connection_id(43933);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(43934);
     assert_eq!(label_for(&rt, "fcw_delete_update", eid), None);
     clear_current_connection_id();
@@ -418,18 +396,15 @@ fn stale_transaction_conflicts_with_autocommit_update() {
         "INSERT INTO fcw_autocommit (id, label) VALUES (1, 'base')",
     );
     let eid = rid(&rt, "fcw_autocommit", 1);
-
     set_current_connection_id(43942);
     exec(&rt, "BEGIN");
     set_current_connection_id(43945);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(43943);
     exec(
         &rt,
         &format!("UPDATE fcw_autocommit SET label = 'auto' WHERE rid = {eid}"),
     );
-
     set_current_connection_id(43942);
     exec(
         &rt,
@@ -444,7 +419,6 @@ fn stale_transaction_conflicts_with_autocommit_update() {
     assert_eq!(text(&scanned.result.records[0], "label"), "auto");
     set_current_connection_id(43942);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(43945);
     exec(&rt, "SAVEPOINT before_delete");
     exec(&rt, "SAVEPOINT inner_delete");
@@ -466,7 +440,6 @@ fn stale_transaction_conflicts_with_autocommit_update() {
         Some("base")
     );
     exec(&rt, "COMMIT");
-
     set_current_connection_id(43944);
     assert_eq!(
         label_for(&rt, "fcw_autocommit", eid).as_deref(),
@@ -480,38 +453,31 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
     let rt = rt();
     set_current_connection_id(43961);
     exec(&rt, "CREATE QUEUE fcw_dedup DEDUP_WINDOW 1 s");
-
     set_current_connection_id(43962);
     exec(&rt, "BEGIN");
     let first = rt.exec("QUEUE PUSH fcw_dedup 'first' DEDUP 'producer-1'");
     let first_id = text(&first.result.records[0], "message_id");
-
     set_current_connection_id(43963);
     exec(&rt, "BEGIN");
     let second = rt.exec("QUEUE PUSH fcw_dedup 'second' DEDUP 'producer-1'");
     let second_id = text(&second.result.records[0], "message_id");
     assert_ne!(second_id, first_id);
-
     set_current_connection_id(43962);
     exec(&rt, "COMMIT");
     set_current_connection_id(43963);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(43964);
     exec(&rt, "BEGIN");
     let retry = rt.exec("QUEUE PUSH fcw_dedup 'retry' DEDUP 'producer-1'");
     assert_eq!(text(&retry.result.records[0], "message_id"), first_id);
     exec(&rt, "COMMIT");
-
     let len = rt.exec("QUEUE LEN fcw_dedup");
     assert_eq!(uint(&len.result.records[0], "len"), 1);
-
     set_current_connection_id(43965);
     exec(&rt, "BEGIN");
     let rolled_back = rt.exec("QUEUE PUSH fcw_dedup 'rolled-back' DEDUP 'producer-rollback'");
     let rolled_back_id = text(&rolled_back.result.records[0], "message_id");
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(43966);
     let after_rollback = rt.exec("QUEUE PUSH fcw_dedup 'after-rollback' DEDUP 'producer-rollback'");
     assert_ne!(
@@ -520,7 +486,6 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
     );
     let len = rt.exec("QUEUE LEN fcw_dedup");
     assert_eq!(uint(&len.result.records[0], "len"), 2);
-
     clear_current_connection_id();
 }
 
@@ -531,11 +496,9 @@ fn read_committed_stale_update_conflicts_with_concurrent_commit() {
     exec(&rt, "CREATE TABLE fcw_rc (id INT, label TEXT)");
     exec(&rt, "INSERT INTO fcw_rc (id, label) VALUES (1, 'base')");
     let eid = rid(&rt, "fcw_rc", 1);
-
     set_current_connection_id(43952);
     exec(&rt, "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(label_for(&rt, "fcw_rc", eid).as_deref(), Some("base"));
-
     set_current_connection_id(43953);
     exec(&rt, "BEGIN");
     exec(
@@ -543,14 +506,12 @@ fn read_committed_stale_update_conflicts_with_concurrent_commit() {
         &format!("UPDATE fcw_rc SET label = 'first' WHERE rid = {eid}"),
     );
     exec(&rt, "COMMIT");
-
     set_current_connection_id(43952);
     exec(
         &rt,
         &format!("UPDATE fcw_rc SET label = 'stale' WHERE rid = {eid}"),
     );
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(43954);
     assert_eq!(label_for(&rt, "fcw_rc", eid).as_deref(), Some("first"));
     clear_current_connection_id();

@@ -198,7 +198,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
             start_counted_node(protocol, "r3", Arc::clone(&topology), false).await;
         let (r4_rebootstrap, r4_q, r4_task) =
             start_counted_node(protocol, "r4", Arc::clone(&topology), false).await;
-
         {
             let mut membership = topology.write().await;
             membership.primary.addr = primary.clone();
@@ -235,7 +234,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 rebootstrapping: true,
             });
         }
-
         let mut uri = url::Url::parse(&primary).expect("");
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
@@ -395,7 +393,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-
         pinned.close().await.expect("");
         db.close().await.expect("");
         let drop_topo = Arc::new(RwLock::new(Topology {
@@ -434,7 +431,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         assert_eq!(drop_primary_q.load(Ordering::SeqCst), 1);
         assert_eq!(drop_replica_q.load(Ordering::SeqCst), 0);
         drop_db.close().await.expect("");
-
         drop_primary_task.abort();
         drop_replica_task.abort();
         primary_task.abort();
@@ -473,7 +469,6 @@ impl GrpcNodeState {
             topology_bytes: Mutex::new(Vec::new()),
         })
     }
-
     fn set_topology(&self, topo: &Topology) {
         *self.topology_bytes.lock().unwrap() = encode_topology(topo);
     }
@@ -518,7 +513,6 @@ impl RedDb for B68GrpcMock {
     type StreamWalBidiStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
-
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -527,7 +521,6 @@ impl RedDb for B68GrpcMock {
             std::iter::empty::<Result<KvWatchEvent, Status>>(),
         ))))
     }
-
     async fn ask_stream(
         &self,
         _request: Request<AskRequest>,
@@ -536,21 +529,18 @@ impl RedDb for B68GrpcMock {
             std::iter::empty::<Result<AskStreamEvent, Status>>(),
         ))))
     }
-
     async fn stream_wal_records(
         &self,
         _request: Request<WalStreamRequest>,
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
         Err(Status::unimplemented("mock"))
     }
-
     async fn stream_wal_bidi(
         &self,
         _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
     ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
         Err(Status::unimplemented("mock"))
     }
-
     async fn query(&self, request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
         let req = request.into_inner();
         self.state.plain_queries.fetch_add(1, Ordering::SeqCst);
@@ -572,7 +562,6 @@ impl RedDb for B68GrpcMock {
             affected_rows: 0,
         }))
     }
-
     async fn query_causal(
         &self,
         request: Request<CausalQueryRequest>,
@@ -586,7 +575,6 @@ impl RedDb for B68GrpcMock {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         *self.state.last_sql.lock().unwrap() = Some(query.query);
         *self.state.last_bookmark.lock().unwrap() = Some(req.bookmark.clone());
-
         if self.state.rebootstrapping.load(Ordering::SeqCst) {
             return Err(Status::internal("node is re-bootstrapping"));
         }
@@ -608,7 +596,6 @@ impl RedDb for B68GrpcMock {
                 applied
             )));
         }
-
         Ok(Response::new(CausalQueryReply {
             query: Some(QueryReply {
                 ok: true,
@@ -630,14 +617,12 @@ impl RedDb for B68GrpcMock {
             execution_us: 1,
         }))
     }
-
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
     async fn topology(
         &self,
         _request: Request<TopologyRequest>,
@@ -650,7 +635,6 @@ impl RedDb for B68GrpcMock {
             topology_bytes: bytes,
         }))
     }
-
     stub_grpc!(create_row, JsonCreateRequest, EntityReply);
     stub_grpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
     stub_grpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
@@ -834,11 +818,9 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
     let primary = GrpcNodeState::new("primary", true, 3, 150);
     let r1 = GrpcNodeState::new("r1", false, 3, 120);
     let r2_lagging = GrpcNodeState::new("r2", false, 3, 50);
-
     let (p_addr, p_stop, p_handle) = spawn_grpc_mock(Arc::clone(&primary)).await;
     let (r1_addr, r1_stop, r1_handle) = spawn_grpc_mock(Arc::clone(&r1)).await;
     let (r2_addr, r2_stop, r2_handle) = spawn_grpc_mock(Arc::clone(&r2_lagging)).await;
-
     let topo = Topology {
         epoch: 3,
         primary: Endpoint {
@@ -867,7 +849,6 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
     primary.set_topology(&topo);
     r1.set_topology(&topo);
     r2_lagging.set_topology(&topo);
-
     let db = Reddb::connect(&format!("grpc://{p_addr}")).await.expect("");
     let bookmark = CausalBookmark::new(3, 100);
     let causal_opts = QueryOptions::causal(
@@ -923,7 +904,6 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
         primary.causal_queries.load(Ordering::SeqCst),
         primary_before + 1
     );
-
     db.close().await.expect("");
     let _ = p_stop.send(());
     let _ = r1_stop.send(());

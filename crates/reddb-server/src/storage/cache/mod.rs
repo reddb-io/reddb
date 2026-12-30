@@ -83,7 +83,6 @@ mod backup_helpers_tests {
     use super::*;
     use crate::storage::backend::LocalBackend;
     use std::sync::atomic::{AtomicU64, Ordering};
-
     fn write_file(path: &std::path::Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -99,7 +98,6 @@ mod backup_helpers_tests {
         std::fs::create_dir_all(&p).unwrap();
         p
     }
-
     #[test]
     fn archive_then_restore_round_trips_l2_pager_and_control_files() {
         let scratch_dir = scratch("pair-src");
@@ -109,29 +107,23 @@ mod backup_helpers_tests {
             &reddb_file::blob_cache_control_path(&l2_src),
             b"control-sidecar-bytes",
         );
-
         let backend_root = scratch("pair-be");
         let prefix = format!("{}/blob_cache/", backend_root.display());
-
         let uploaded = archive_blob_cache_l2(&LocalBackend, &l2_src, &prefix).expect("");
         assert_eq!(uploaded, 2);
-
         let dst_dir = scratch("pair-dst");
         let l2_dst = dst_dir.join("cache.rdb");
         let downloaded = restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("");
         assert_eq!(downloaded, 2);
-
         assert_eq!(std::fs::read(&l2_dst).unwrap(), b"pager-bytes-on-disk");
         assert_eq!(
             std::fs::read(reddb_file::blob_cache_control_path(&l2_dst)).unwrap(),
             b"control-sidecar-bytes"
         );
-
         let _ = std::fs::remove_dir_all(&scratch_dir);
         let _ = std::fs::remove_dir_all(&backend_root);
         let _ = std::fs::remove_dir_all(&dst_dir);
     }
-
     #[test]
     fn archive_missing_l2_path_is_noop() {
         let backend_root = scratch("be-missing");
@@ -145,7 +137,6 @@ mod backup_helpers_tests {
         assert_eq!(count, 0);
         let _ = std::fs::remove_dir_all(&backend_root);
     }
-
     #[test]
     fn restore_with_no_objects_creates_empty_parent_dir() {
         let backend_root = scratch("be-empty");
@@ -157,11 +148,9 @@ mod backup_helpers_tests {
         let _ = std::fs::remove_dir_all(&backend_root);
         let _ = std::fs::remove_dir_all(&dst_dir);
     }
-
     #[test]
     fn full_round_trip_via_blob_cache_preserves_entries_after_restore() {
         use crate::storage::cache::blob::{BlobCache, BlobCacheConfig, BlobCachePut};
-
         let src_dir = scratch("rt-src");
         let dst_dir = scratch("rt-dst");
         let backend_root = scratch("rt-be");
@@ -205,21 +194,17 @@ mod backup_helpers_tests {
         assert_eq!(hit_a.value(), b"value-1");
         let hit_b = restored_cache.get("ns-b", "k2").expect("");
         assert_eq!(hit_b.value(), b"value-2-longer-payload");
-
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
         let _ = std::fs::remove_dir_all(&backend_root);
     }
-
     #[test]
     fn skipped_archive_leaves_restored_cache_cold() {
         use crate::storage::cache::blob::{BlobCache, BlobCacheConfig, BlobCachePut};
-
         let src_dir = scratch("cold-src");
         let dst_dir = scratch("cold-dst");
         let l2_src = src_dir.join("blob-cache.rdb");
         let l2_dst = dst_dir.join("blob-cache.rdb");
-
         {
             let cache = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&l2_src))
                 .expect("");
@@ -230,7 +215,6 @@ mod backup_helpers_tests {
         let cold_cache =
             BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&l2_dst)).expect("");
         assert!(cold_cache.get("ns", "k").is_none());
-
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
     }

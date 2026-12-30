@@ -46,10 +46,8 @@ fn crash_at_every_point_of_the_superblock_and_manifest_sequence_recovers() {
             Ok(_) => {}
             Err(err) => assert!(err.to_string().contains(POWER_CUT_MESSAGE)),
         }
-
         let crash_dir = tempfile::tempdir().expect("");
         vfs.materialize(crash_dir.path()).expect("");
-
         let report = recover_and_check(crash_dir.path())
             .unwrap_or_else(|err| panic!("{crash_after} {err} {CAMPAIGN_SEED} {crash_after}"));
         let manifest = std::fs::read(crash_dir.path().join(MANIFEST_FILE_NAME)).unwrap_or_default();
@@ -67,10 +65,8 @@ fn once_both_slots_exist_no_crash_point_leaves_the_superblock_rootless() {
     for crash_after in 1..=CRASH_POINT_SWEEP {
         let vfs = SimVfs::new(CAMPAIGN_SEED, power_cut_only(crash_after));
         let _ = run_wal_workload_on(&vfs, Path::new(SIM_DIR), CAMPAIGN_SEED);
-
         let crash_dir = tempfile::tempdir().expect("");
         vfs.materialize(crash_dir.path()).expect("");
-
         let superblock =
             std::fs::read(crash_dir.path().join(SUPERBLOCK_FILE_NAME)).unwrap_or_default();
         if superblock.len() < 2 * 64 {
@@ -138,7 +134,6 @@ fn every_fault_class_against_one_superblock_copy_is_detected_and_survived() {
             read_at(&path, EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, SUPERBLOCK_LEN),
             read_at(&path, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET, SUPERBLOCK_LEN),
         ];
-
         let checkpointed = EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2").expect("");
         let newest = checkpointed.selected_superblock.copy_index;
         let newest_offset = if newest == 0 {
@@ -146,7 +141,6 @@ fn every_fault_class_against_one_superblock_copy_is_detected_and_survived() {
         } else {
             EMBEDDED_RDB_SUPERBLOCK_1_OFFSET
         };
-
         apply_fault(
             &path,
             newest_offset,
@@ -179,14 +173,12 @@ fn a_misdirected_superblock_write_is_detected_not_read_as_an_older_generation() 
 fn both_superblock_copies_damaged_fails_the_open_by_name() {
     let (_dir, path) = temp_store("both_copies");
     EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("");
-
     for offset in [
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
         EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
     ] {
         apply_fault(&path, offset, SUPERBLOCK_LEN, FaultClass::BitRot, &[]);
     }
-
     let err = EmbeddedRdbArtifact::open(&path).expect_err("a rootless store must not open");
     let message = err.to_string();
     assert!(message.contains("superblock zone"));
@@ -197,7 +189,6 @@ fn both_superblock_copies_damaged_fails_the_open_by_name() {
 fn bit_rot_in_the_manifest_zone_fails_the_open_by_name() {
     let (_dir, path) = temp_store("manifest_rot");
     EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v1").expect("");
-
     apply_fault(
         &path,
         EMBEDDED_RDB_MANIFEST_0_OFFSET,
@@ -205,7 +196,6 @@ fn bit_rot_in_the_manifest_zone_fails_the_open_by_name() {
         FaultClass::BitRot,
         &[],
     );
-
     let err = EmbeddedRdbArtifact::open(&path).expect_err("a rotted manifest must not open");
     let message = err.to_string();
     assert!(message.contains("manifest zone"));

@@ -545,7 +545,6 @@ fn complete_runtime_reopens_cold_tables_and_preserves_committed_crud() {
     let expected = rows(&seed);
     seed.flush().expect("");
     drop(seed);
-
     let cold = open_cold(&opts);
     let store = cold.db().store();
     assert!(store.config().resident_memory_bytes_max.is_some());
@@ -603,7 +602,6 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
     }
     seed.flush().expect("");
     drop(seed);
-
     let rt = open_cold(&opts);
     assert!(rt
         .db()
@@ -624,7 +622,6 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
         .to_string();
     assert!(msg.contains("dropped_rows") && msg.to_ascii_lowercase().contains("not found"));
     worker.join().expect("");
-
     let reopened = open_cold(&opts);
     err(&reopened, "SELECT id FROM dropped_rows LIMIT 1");
     cnt(&reopened, "unrelated_rows", 64);
@@ -708,7 +705,6 @@ fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
     );
     seed.flush().expect("");
     drop(seed);
-
     let assert_reads = |rt: &RedDBRuntime| {
         rt.invalidate_result_cache();
         for sql in [
@@ -748,7 +744,6 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
     const AID: &str = "er_68bcf520c3287be18076c5cd39a1572c680005faa6b290cb43c6f3db94e33dcd";
     const Q_P: &str = "SELECT id,status FROM database_engine_rollouts WHERE id = $1";
     let open = |path: std::path::PathBuf| open_cold(&cold_opts(path, 64));
-
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let rt = open(path.into());
         rt.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
@@ -762,7 +757,6 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
         rt.checkpoint().expect("");
         panic!();
     }
-
     for (hook, code) in [
         ("REDDB_TEST_EXIT_AFTER_SECONDARY_INDEX_BUILD", 196),
         ("REDDB_TEST_EXIT_AFTER_UNDO_CATALOG_PUBLICATION", 195),
@@ -825,7 +819,6 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
 fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     use crate::storage::compact::scrub_paged;
     use crate::storage::engine::{Pager, PagerConfig};
-
     const T: &str = "database_engine_rollouts";
     const IDX: &str = "database_engine_rollouts_id";
     const AID: &str = "er_68bcf520c3287be18076c5cd39a1572c680005faa6b290cb43c6f3db94e33dcd";
@@ -833,7 +826,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     const L2_Q: &str = "SELECT status,id FROM database_engine_rollouts WHERE id = 'er_68bcf520c3287be18076c5cd39a1572c680005faa6b290cb43c6f3db94e33dcd'";
     const Q_P: &str = "SELECT id,status FROM database_engine_rollouts WHERE id = $1";
     const Q_RNG: &str = "SELECT id,status FROM database_engine_rollouts WHERE id >= 'er_' AND id < 'es_' ORDER BY id";
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("platform.rdb");
     let opts = cold_opts(path.clone(), 64);
@@ -931,7 +923,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
         rt.graceful_shutdown(false).expect("");
     }
     drop(legacy);
-
     let rt = open_cold(&opts);
     for q in [LIT_Q, L2_Q] {
         assert_eq!(rt.rows(q).len(), 1);
@@ -952,7 +943,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     );
     rt.graceful_shutdown(false).expect("");
     drop(rt);
-
     let pager = Pager::open(
         &path,
         PagerConfig {
@@ -993,7 +983,6 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
         Update,
         Close,
     }
-
     let (_dir, opts) = temp_opts("lifecycle-gate.rdb", 64);
     let rt = open_cold(&opts);
     rt.exec("CREATE TABLE lifecycle_gate_rows (id TEXT, status TEXT)");
@@ -1004,7 +993,6 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
     rt.flush().expect("");
     rt.graceful_shutdown(false).expect("");
     drop(rt);
-
     let rt = open_cold(&opts);
     let queryable =
         |r: &RedDBRuntime| super::query_exec::runtime_indexes_queryable(T, r.index_store_ref());
@@ -1018,7 +1006,6 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
     let before_c = rt.result_cache_metrics();
     assert_eq!(rt.rows(Q).len(), 1);
     assert_eq!(rt.result_cache_metrics().0, before_c.0 + 1);
-
     let epoch = rt.ddl_epoch();
     rt.close_runtime_index_collection_gate(T);
     assert!(rt.ddl_epoch() > epoch && !queryable(&rt));
@@ -1028,7 +1015,6 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
     assert_eq!((after_fb.0, after_fb.1), (before_fb.0, before_fb.1 + 1));
     assert_eq!(rows_p(&rt, Q_P, &[Value::text(TGT)]).len(), 1);
     assert_eq!(rt.rows(RNG).len(), 1);
-
     let rt = Arc::new(rt);
     let start = Arc::new(std::sync::Barrier::new(7));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1098,7 +1084,6 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
                 .with_memory_budget(128 * 1024 * 1024),
         )
     };
-
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let rt = open(path.into());
         stop_bg(&rt);
@@ -1113,7 +1098,6 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
             .expect("");
         panic!("unique rebuild crash hook was not reached");
     }
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("unique-rebuild.rdb");
     {
@@ -1133,7 +1117,6 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
         &[],
     );
     assert_eq!(out.status.code(), Some(215));
-
     for (phase, rows_before, new_id, new_email) in [
         ("recovery", 3, 4, "delta"),
         ("second reopen", 4, 5, "epsilon"),
@@ -1252,7 +1235,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         drop(rt);
         std::process::exit(197);
     }
-
     for (mode_name, mode) in [
         ("strict", DurabilityMode::Strict),
         ("grouped", DurabilityMode::WalDurableGrouped),
@@ -1353,7 +1335,6 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             .is_empty());
         assert_eq!(rt.rows("SELECT id FROM checkpoint_full_rows").len(), 3);
     };
-
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let rt = open(path.into());
         rt.exec("BEGIN");
@@ -1400,7 +1381,6 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
         drop(rt);
         std::process::exit(198);
     }
-
     for target in ["page", "catalog", "seal"] {
         for prefix in [0, 17] {
             let dir = tempfile::tempdir().expect("");
@@ -1455,7 +1435,6 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
         assert_eq!(rt.rows("SELECT id FROM torn_rows").len(), 3);
         found
     };
-
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let rt = open(path.into());
         rt.exec("UPDATE torn_rows SET payload = 'second' WHERE id = 1");
@@ -1475,7 +1454,6 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
         drop(rt);
         std::process::exit(197);
     }
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("torn-rewrite.rdb");
     let page = {
@@ -1539,7 +1517,6 @@ fn repeated_cold_boot_reuses_published_index_pages() {
     }
     seed.flush().expect("");
     drop(seed);
-
     let (mut warmed_pages, mut warmed_bytes) = (0, 0);
     for boot in 0..8 {
         let rt = open_cold(&opts);

@@ -155,7 +155,6 @@ fn assert_turn(
         .map(|row| row["values"]["marker"].as_str().unwrap())
         .collect();
     assert_eq!(actual, expected);
-
     let start = stub.chat_bodies().len();
     let question = if thread == "new" { FIRST } else { FOLLOW_UP };
     let (status, ask) = post(
@@ -192,7 +191,6 @@ fn assert_turn(
             "reddb_final_query"
         ]
     );
-
     let calls = stub.chat_bodies();
     let calls = &calls[start..];
     assert_eq!(calls.len(), 6);
@@ -339,7 +337,6 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
         "REVIEW_FIXTURE_ONLY"
     );
     let continuation = assert_turn(&server, &stub, &alice, "new", &MARKERS[..2], false);
-
     let before = stub.request_count();
     for foreign in [&bob, &other] {
         let (status, body) = post(
@@ -357,7 +354,6 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     assert_eq!(stub.request_count(), before);
     assert_turn(&server, &stub, &bob, "new", &MARKERS[2..3], true);
     assert_turn(&server, &stub, &other, "new", &MARKERS[3..4], true);
-
     exec(&rt, "DROP POLICY previous_report ON reports");
     assert_turn(&server, &stub, &alice, &continuation, &MARKERS[..1], false);
     let start = stub.chat_bodies().len();

@@ -33,19 +33,14 @@ fn assert_representative_payload(tags: &JsonValue) {
         JsonValue::Object(map) => map,
         other => panic!("{other:?}"),
     };
-
     assert_eq!(object.get("host").and_then(JsonValue::as_str), Some("srv1"));
-
     let port = object.get("port").unwrap_or(&JsonValue::Null);
     assert!(matches!(port, JsonValue::Number(_) | JsonValue::Integer(_)));
     assert_eq!(port.as_i64(), Some(8080));
-
     let active = object.get("active").unwrap_or(&JsonValue::Null);
     assert!(matches!(active, JsonValue::Bool(true)));
-
     let missing = object.get("missing").unwrap_or(&JsonValue::Bool(true));
     assert!(matches!(missing, JsonValue::Null));
-
     match object.get("roles") {
         Some(JsonValue::Array(items)) => {
             let labels: Vec<&str> = items.iter().filter_map(JsonValue::as_str).collect();
@@ -53,7 +48,6 @@ fn assert_representative_payload(tags: &JsonValue) {
         }
         other => panic!("{other:?}"),
     }
-
     match object.get("owner") {
         Some(JsonValue::Object(owner)) => {
             assert_eq!(owner.get("team").and_then(JsonValue::as_str), Some("ops"));
@@ -69,7 +63,6 @@ fn sql_select_tags_returns_json_typed_values() {
     for sql in SETUP_SQL {
         exec(&rt, sql);
     }
-
     let result = exec(&rt, "SELECT metric, tags FROM host_metrics");
     let row = only_record(&result);
     let tags = tags_object(row);
@@ -98,7 +91,6 @@ fn post_query(addr: &str, query: &str) -> SerdeValue {
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -108,7 +100,6 @@ fn post_query(addr: &str, query: &str) -> SerdeValue {
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -122,11 +113,9 @@ fn post_query(addr: &str, query: &str) -> SerdeValue {
 #[test]
 fn http_query_tags_match_sql_shape() {
     let (_db, addr) = spawn_http_server();
-
     for sql in SETUP_SQL {
         let _ = post_query(&addr, sql);
     }
-
     let response = post_query(&addr, "SELECT metric, tags FROM host_metrics");
     let records = response["result"]["records"].as_array().expect("");
     assert_eq!(records.len(), 1);
@@ -138,7 +127,6 @@ fn http_query_tags_match_sql_shape() {
         .unwrap_or_else(|| panic!("{row}"));
     let parsed: JsonValue = reddb::json::from_str(&tags_value.to_string()).expect("");
     assert_representative_payload(&parsed);
-
     let metric_value = row
         .get("values")
         .and_then(|v| v.get("metric"))

@@ -19,7 +19,6 @@ impl VerifyMode {
             _ => VerifyMode::None,
         }
     }
-
     pub fn is_enabled(self) -> bool {
         matches!(self, VerifyMode::Sha256)
     }
@@ -40,7 +39,6 @@ impl TombstoneRange {
             hi,
         }
     }
-
     pub fn covers_rid(&self, rid: u64) -> bool {
         self.lo <= rid && rid <= self.hi
     }
@@ -133,7 +131,6 @@ pub fn record_tombstoned(ranges: &[TombstoneRange], record: &UnifiedRecord) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn serialize_parse_round_trip() {
         let ranges = vec![
@@ -144,21 +141,18 @@ mod tests {
         let parsed = parse_ranges(&json).expect("");
         assert_eq!(parsed, ranges);
     }
-
     #[test]
     fn parse_rejects_malformed_entries_without_losing_other_ranges() {
         let json = r#"[{"table":"a","lo":1,"hi":3},{"table":"b","lo":4}]"#;
         assert!(parse_ranges(json).is_err());
         assert!(parse_ranges(r#"[{"table":"a","lo":3,"hi":1}]"#).is_err());
     }
-
     #[test]
     fn parse_garbage_is_an_error() {
         assert!(parse_ranges("not json").is_err());
         assert!(parse_ranges("{}").is_err());
         assert!(parse_ranges("[]").expect("").is_empty());
     }
-
     #[test]
     fn covers_rid_is_inclusive() {
         let r = TombstoneRange::new("t", 4, 6);
@@ -168,7 +162,6 @@ mod tests {
         assert!(!r.covers_rid(3));
         assert!(!r.covers_rid(7));
     }
-
     #[test]
     fn verify_mode_parse_is_lenient() {
         assert_eq!(VerifyMode::parse("sha256"), VerifyMode::Sha256);
@@ -179,7 +172,6 @@ mod tests {
         assert!(VerifyMode::Sha256.is_enabled());
         assert!(!VerifyMode::None.is_enabled());
     }
-
     #[test]
     fn table_name_with_quote_is_escaped() {
         let ranges = vec![TombstoneRange::new("a\"b", 1, 2)];

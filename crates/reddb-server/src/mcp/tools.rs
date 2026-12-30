@@ -49,7 +49,6 @@ pub fn tool_annotations(
     session_capability: crate::mcp::capability::McpCapability,
 ) -> JsonValue {
     use crate::mcp::capability::{tool_capability, McpCapability};
-
     let (read_only, destructive, idempotent, open_world) = match tool_name {
         "reddb_query" => {
             if session_capability == McpCapability::ReadOnly {
@@ -88,7 +87,6 @@ pub fn tool_annotations(
             McpCapability::Write | McpCapability::Admin => (false, true, false, false),
         },
     };
-
     crate::json!({
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
@@ -246,7 +244,6 @@ fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -
     for (name, descriptor) in properties {
         props.insert(name.to_string(), descriptor);
     }
-
     crate::json!({
         "type": "object",
         "properties": JsonValue::Object(props),
@@ -711,7 +708,6 @@ pub fn all_tools() -> Vec<ToolDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn embedded_identity_authorizes_the_full_tool_catalog() {
         for tool in all_tools() {
@@ -724,7 +720,6 @@ mod tests {
         )
         .expect("");
     }
-
     #[test]
     fn tool_descriptors_document_catalog_authorization_posture() {
         for tool in all_tools() {
@@ -733,7 +728,6 @@ mod tests {
             assert!(description.contains("Remote mode requires credentials"));
             assert!(description.contains(tool.command_id));
         }
-
         let ask = ask_descriptor();
         let ask_description = ask
             .get("description")
@@ -743,7 +737,6 @@ mod tests {
         assert!(ask_description.contains("Remote mode requires credentials"));
         assert!(ask_description.contains("ai.ask"));
     }
-
     #[test]
     fn test_all_tools_defined() {
         let tools = all_tools();
@@ -785,7 +778,6 @@ mod tests {
         assert!(names.contains(&"reddb_type_of"));
         assert!(names.contains(&"reddb_explain_connection"));
     }
-
     #[test]
     fn test_rql_validate_tool_schema() {
         let tools = all_tools();
@@ -807,7 +799,6 @@ mod tests {
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.contains(&"rql"));
     }
-
     #[test]
     fn test_rql_explain_tool_schema() {
         let tools = all_tools();
@@ -829,7 +820,6 @@ mod tests {
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.contains(&"rql"));
     }
-
     #[test]
     fn test_tool_schemas_have_type() {
         for tool in all_tools() {
@@ -839,7 +829,6 @@ mod tests {
             );
         }
     }
-
     fn tool_schema(name: &str) -> (Map<String, JsonValue>, Vec<String>) {
         let tools = all_tools();
         let tool = tools
@@ -862,7 +851,6 @@ mod tests {
             .collect();
         (props, required)
     }
-
     #[test]
     fn test_query_tool_schema_exposes_optional_params_array() {
         let (props, required) = tool_schema("reddb_query");
@@ -877,7 +865,6 @@ mod tests {
         assert!(required.iter().any(|s| s == "sql"));
         assert!(!required.iter().any(|s| s == "params"));
     }
-
     #[test]
     fn test_update_tool_schema() {
         let (props, required) = tool_schema("reddb_update");
@@ -888,7 +875,6 @@ mod tests {
         assert!(required.iter().any(|s| s == "set"));
         assert!(!required.iter().any(|s| s == "where_filter"));
     }
-
     #[test]
     fn test_scan_tool_schema() {
         let (props, required) = tool_schema("reddb_scan");
@@ -899,14 +885,12 @@ mod tests {
         assert!(!required.iter().any(|s| s == "limit"));
         assert!(!required.iter().any(|s| s == "offset"));
     }
-
     #[test]
     fn test_graph_centrality_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_centrality");
         assert!(props.contains_key("algorithm"));
         assert!(required.iter().any(|s| s == "algorithm"));
     }
-
     #[test]
     fn test_graph_community_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_community");
@@ -915,14 +899,12 @@ mod tests {
         assert!(required.iter().any(|s| s == "algorithm"));
         assert!(!required.iter().any(|s| s == "max_iterations"));
     }
-
     #[test]
     fn test_graph_components_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_components");
         assert!(props.contains_key("mode"));
         assert!(required.is_empty());
     }
-
     #[test]
     fn test_graph_cycles_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_cycles");
@@ -930,13 +912,11 @@ mod tests {
         assert!(props.contains_key("max_cycles"));
         assert!(required.is_empty());
     }
-
     #[test]
     fn test_graph_clustering_tool_schema() {
         let (props, _) = tool_schema("reddb_graph_clustering");
         assert!(props.is_empty());
     }
-
     #[test]
     fn test_create_collection_tool_schema() {
         let (props, required) = tool_schema("reddb_create_collection");
@@ -950,14 +930,12 @@ mod tests {
         );
         assert!(required.iter().any(|s| s == "name"));
     }
-
     #[test]
     fn test_drop_collection_tool_schema() {
         let (props, required) = tool_schema("reddb_drop_collection");
         assert!(props.contains_key("name"));
         assert!(required.iter().any(|s| s == "name"));
     }
-
     #[test]
     fn test_type_of_tool_schema() {
         let (props, required) = tool_schema("reddb_type_of");

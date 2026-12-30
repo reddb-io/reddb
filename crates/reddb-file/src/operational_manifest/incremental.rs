@@ -132,7 +132,6 @@ impl<V: Vfs> IncrementalManifest<V> {
             complete: self.manifest.is_some(),
         })
     }
-
     pub fn is_current(&self) -> io::Result<bool> {
         if self.invalidated {
             return Ok(false);
@@ -150,14 +149,12 @@ impl<V: Vfs> IncrementalManifest<V> {
             && current.file_len()? == self.source_len
             && self.file.same_file(&current)?)
     }
-
     pub(super) fn snapshot(&self) -> io::Result<&Manifest> {
         self.manifest
             .as_ref()
             .filter(|_| !self.invalidated)
             .ok_or_else(|| invalid_data("manifest snapshot is not ready"))
     }
-
     pub fn next_unverified_append_only_segment(
         &self,
         columns: &BTreeMap<String, (i64, String)>,
@@ -169,7 +166,6 @@ impl<V: Vfs> IncrementalManifest<V> {
             after,
         ))
     }
-
     pub fn contains_append_only_segment(
         &self,
         expected: &AppendOnlySegmentManifestEntry,
@@ -180,7 +176,6 @@ impl<V: Vfs> IncrementalManifest<V> {
             .iter()
             .any(|entry| entry == expected))
     }
-
     pub fn publish_revalidated_append_only_bounds(
         &mut self,
         expected: &AppendOnlySegmentManifestEntry,
@@ -203,7 +198,6 @@ impl<V: Vfs> IncrementalManifest<V> {
         }
         result
     }
-
     pub fn retire_append_only_retention_batch(
         &mut self,
         cutoffs: &BTreeMap<String, (i64, String)>,

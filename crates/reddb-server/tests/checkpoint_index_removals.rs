@@ -64,7 +64,6 @@ fn neighbouring_index_entries_are_removed_together() {
         &runtime,
         &format!("DELETE FROM entries WHERE id < {CHANGED}"),
     );
-
     let pager = runtime.db().store().pager().expect("").clone();
     let before = pager.cache_stats();
     runtime.checkpoint().expect("");
@@ -254,7 +253,6 @@ fn indexes_match_the_table_after_a_stop_during_the_removals() {
     );
     runtime.graceful_shutdown(false).expect("");
     drop(runtime);
-
     let mut expected = BTreeMap::new();
     let mut next = 1;
     let mut checkpoint_time = Duration::from_millis(20);
@@ -296,14 +294,12 @@ fn indexes_match_the_table_after_a_stop_during_the_removals() {
         for line in lines.map_while(Result::ok) {
             acknowledge(&line);
         }
-
         for number in next..=done {
             statement(number, Some(&mut expected));
         }
         let mut with_the_last = expected.clone();
         statement(done + 1, Some(&mut with_the_last));
         next = done + 2;
-
         let runtime = open(&path);
         let stored = stored_rows(&runtime);
         assert!(stored == expected || stored == with_the_last);

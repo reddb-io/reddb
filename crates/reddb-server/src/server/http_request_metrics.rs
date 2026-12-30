@@ -50,7 +50,6 @@ impl HttpRequestMetrics {
             counters: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-
     pub fn record(&self, method: &'static str, route: &'static str, status: u16) {
         let key = HttpRequestLabels {
             method,
@@ -60,19 +59,16 @@ impl HttpRequestMetrics {
         let mut guard = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         *guard.entry(key).or_insert(0) += 1;
     }
-
     pub fn count(&self, labels: HttpRequestLabels) -> u64 {
         let guard = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&labels).copied().unwrap_or(0)
     }
-
     pub fn snapshot(&self) -> Vec<(HttpRequestLabels, u64)> {
         let guard = self.counters.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows: Vec<(HttpRequestLabels, u64)> = guard.iter().map(|(k, v)| (*k, *v)).collect();
         rows.sort_by_key(|a| a.0);
         rows
     }
-
     pub fn render(&self, body: &mut String) {
         let _ = writeln!(
             body,
@@ -101,7 +97,6 @@ impl Default for HttpRequestMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn labels(
         method: &'static str,
         route: &'static str,
@@ -113,7 +108,6 @@ mod tests {
             status,
         }
     }
-
     #[test]
     fn status_codes_fold_to_classes() {
         assert_eq!(status_class(200), "2xx");
@@ -123,7 +117,6 @@ mod tests {
         assert_eq!(status_class(503), "5xx");
         assert_eq!(status_class(700), "other");
     }
-
     #[test]
     fn record_increments_per_labelset() {
         let m = HttpRequestMetrics::new();
@@ -143,7 +136,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn high_cardinality_status_codes_collapse_to_one_class_series() {
         let m = HttpRequestMetrics::new();
@@ -158,7 +150,6 @@ mod tests {
         assert_eq!(query_2xx.len(), 1);
         assert_eq!(query_2xx[0].1, 5);
     }
-
     #[test]
     fn render_emits_prometheus_counter() {
         let m = HttpRequestMetrics::new();
@@ -170,7 +161,6 @@ mod tests {
             "reddb_http_requests_total{method=\"GET\",route=\"/health\",status=\"2xx\"} 1"
         ));
     }
-
     #[test]
     fn snapshot_is_deterministically_ordered() {
         let m = HttpRequestMetrics::new();

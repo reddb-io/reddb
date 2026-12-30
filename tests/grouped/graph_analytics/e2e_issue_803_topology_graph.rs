@@ -67,10 +67,8 @@ fn topology_collection_bootstrapped_with_analytics_and_survives_restart() {
 fn unreachable_replica_lands_on_its_own_island() {
     let db = PersistentDbPath::new("issue_803_island");
     let rt = db.open_runtime();
-
     let outcome = topo::refresh(&rt, &three_node_cluster()).expect("");
     assert!(outcome.changed);
-
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), false).expect("");
     assert_eq!(doc.nodes.len(), 3);
     let primary = doc.nodes.iter().find(|n| n.id == "primary:5050").expect("");
@@ -106,12 +104,10 @@ fn aggregated_document_matches_prd_794_schema() {
     let outcome = topo::refresh(&rt, &three_node_cluster()).expect("");
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("");
     let json = doc.to_json();
-
     let obj = json.as_object().expect("");
     let mut top_keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
     top_keys.sort();
     assert_eq!(top_keys, vec!["edges", "groups", "metadata", "nodes"]);
-
     let node = json["nodes"].as_array().expect("")[0]
         .as_object()
         .expect("");
@@ -138,7 +134,6 @@ fn aggregated_document_matches_prd_794_schema() {
         let v = hint[axis].as_f64().expect("");
         assert!((0.0..=1.0).contains(&v));
     }
-
     let edge = json["edges"].as_array().expect("")[0]
         .as_object()
         .expect("");
@@ -148,14 +143,12 @@ fn aggregated_document_matches_prd_794_schema() {
         edge_keys,
         vec!["kind", "lag_lsn", "source", "target", "weight"]
     );
-
     let group = json["groups"].as_array().expect("")[0]
         .as_object()
         .expect("");
     let mut group_keys: Vec<&str> = group.keys().map(|k| k.as_str()).collect();
     group_keys.sort();
     assert_eq!(group_keys, vec!["community_id", "members"]);
-
     let metadata = json["metadata"].as_object().expect("");
     let mut meta_keys: Vec<&str> = metadata.keys().map(|k| k.as_str()).collect();
     meta_keys.sort();
@@ -176,7 +169,6 @@ fn aggregated_document_matches_prd_794_schema() {
 fn mutation_advances_version_and_no_op_is_a_cache_hit() {
     let db = PersistentDbPath::new("issue_803_versioning");
     let rt = db.open_runtime();
-
     let first = topo::refresh(&rt, &three_node_cluster()).expect("");
     assert!(first.changed);
     assert_eq!(first.graph_version, 1);

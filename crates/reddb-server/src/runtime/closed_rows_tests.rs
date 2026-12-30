@@ -70,7 +70,6 @@ fn an_old_snapshot_finds_the_closed_rows_through_an_index() {
         let own: Vec<i64> = first.iter().copied().filter(|id| *id != 125).collect();
         check(&own, "a part of them undone");
         server.run(1, "ROLLBACK");
-
         server.run(1, "BEGIN");
         let now: Vec<i64> = first
             .iter()
@@ -125,7 +124,6 @@ fn a_change_of_the_whole_table_is_not_listed() {
         assert_eq!(read(&server, 1, "v = 5").0, first_rows(5));
         assert_eq!(server.run(2, "UPDATE items SET owner = owner + 1"), 5_300);
         check_five(&server, 1, &first_rows(5), false, &step);
-
         server.run(3, "BEGIN");
         assert_eq!(read(&server, 3, "v = 5").0, first_rows(5));
         server.run(2, "UPDATE items SET v = 50 WHERE id = 35");
@@ -246,7 +244,6 @@ fn an_index_that_lacks_a_stored_row_is_not_used() {
 fn an_error_in_a_candidate_is_an_error_of_the_query() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use reddb_types::Value;
-
     let runtime = crate::RedDBRuntime::with_options(
         crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024),
     )

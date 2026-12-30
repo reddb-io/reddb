@@ -19,7 +19,6 @@ impl RedDBRuntime {
         }
         self.stored_tables(names)
     }
-
     pub(super) fn stored_tables(&self, names: Vec<String>) -> RedDBResult<Vec<String>> {
         let mut tables = Vec::new();
         for name in names {

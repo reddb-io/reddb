@@ -198,14 +198,12 @@ fn create_policy_allowed_emits_control_event() {
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = EvalContext::default();
     let policy = allow_policy("p-read", "select", "table", "orders");
-
     store
         .put_policy_with_control_events(
             policy,
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect("");
-
     assert!(store.get_policy("p-read").is_some());
     let events = ledger.events.lock().unwrap();
     assert_eq!(events.len(), 1);
@@ -231,14 +229,12 @@ fn create_policy_denied_emits_control_event() {
     let actor = UserId::platform("ordinary");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     let err = store
         .put_policy_with_control_events(
             allow_policy("p-managed", "select", "table", "orders"),
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("managed create is denied");
-
     assert!(err.to_string().contains("managed policy mutation blocked"));
     assert!(store.get_policy("p-managed").is_none());
     let event = last_event(&ledger);
@@ -264,14 +260,12 @@ fn create_policy_error_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     let err = store
         .put_policy_with_control_events(
             allow_policy("_grant_reserved", "select", "table", "orders"),
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("reserved policy id is rejected");
-
     assert!(err.to_string().contains("reserved"));
     let event = last_event(&ledger);
     assert_event(
@@ -294,14 +288,12 @@ fn update_policy_allowed_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .put_policy_with_control_events(
             allow_policy("p-read", "insert", "table", "orders"),
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect("");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -324,14 +316,12 @@ fn update_policy_denied_emits_control_event() {
     let actor = UserId::platform("ordinary");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .put_policy_with_control_events(
             allow_policy("p-managed", "insert", "table", "orders"),
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("managed update is denied");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -353,14 +343,12 @@ fn update_policy_error_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .put_policy_with_control_events(
             allow_policy("p-read", "not-an-action", "table", "orders"),
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("invalid policy update is rejected");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -382,14 +370,12 @@ fn delete_policy_allowed_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .delete_policy_with_control_events(
             "p-read",
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect("");
-
     assert!(store.get_policy("p-read").is_none());
     let event = last_event(&ledger);
     assert_event(
@@ -413,14 +399,12 @@ fn delete_policy_denied_emits_control_event() {
     let actor = UserId::platform("ordinary");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .delete_policy_with_control_events(
             "p-managed",
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("managed delete is denied");
-
     assert!(store.get_policy("p-managed").is_some());
     let event = last_event(&ledger);
     assert_event(
@@ -440,14 +424,12 @@ fn delete_policy_error_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .delete_policy_with_control_events(
             "missing",
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("missing policy delete is rejected");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -470,7 +452,6 @@ fn attach_policy_allowed_emits_control_event() {
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
     let target = UserId::platform("alice");
-
     store
         .attach_policy_with_control_events(
             PrincipalRef::User(target.clone()),
@@ -478,7 +459,6 @@ fn attach_policy_allowed_emits_control_event() {
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect("");
-
     assert_eq!(store.effective_policies(&target).len(), 1);
     let event = last_event(&ledger);
     assert_event(
@@ -502,7 +482,6 @@ fn attach_policy_denied_emits_control_event() {
     let actor = UserId::platform("ordinary");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .attach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
@@ -510,7 +489,6 @@ fn attach_policy_denied_emits_control_event() {
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("managed attach is denied");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -529,7 +507,6 @@ fn attach_policy_error_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .attach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
@@ -537,7 +514,6 @@ fn attach_policy_error_emits_control_event() {
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("missing policy attach is rejected");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -563,7 +539,6 @@ fn detach_policy_allowed_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .detach_policy_with_control_events(
             PrincipalRef::User(target.clone()),
@@ -571,7 +546,6 @@ fn detach_policy_allowed_emits_control_event() {
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect("");
-
     assert!(store.effective_policies(&target).is_empty());
     let event = last_event(&ledger);
     assert_event(
@@ -595,7 +569,6 @@ fn detach_policy_denied_emits_control_event() {
     let actor = UserId::platform("ordinary");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .detach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
@@ -603,7 +576,6 @@ fn detach_policy_denied_emits_control_event() {
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("managed detach is denied");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -622,7 +594,6 @@ fn detach_policy_error_emits_control_event() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .detach_policy_with_control_events(
             PrincipalRef::User(UserId::platform("alice")),
@@ -630,7 +601,6 @@ fn detach_policy_error_emits_control_event() {
             &control(&event_ctx, &ledger, &registry, &actor, &eval_ctx),
         )
         .expect_err("missing policy detach is rejected");
-
     let event = last_event(&ledger);
     assert_event(
         &event,
@@ -649,7 +619,6 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
     let actor = UserId::platform("operator");
     let event_ctx = actor_ctx(&actor);
     let eval_ctx = ordinary_eval_ctx();
-
     store
         .put_policy_with_control_events(
             allow_policy("p-create", "select", "table", "orders"),
@@ -657,7 +626,6 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
         )
         .expect_err("create rolls back when allowed event cannot persist");
     assert!(store.get_policy("p-create").is_none());
-
     store
         .put_policy(allow_policy("p-update", "select", "table", "orders"))
         .unwrap();
@@ -670,7 +638,6 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
     let restored = store.get_policy("p-update").unwrap();
     let action = restored.statements[0].actions[0].clone();
     assert_eq!(action, ActionPattern::Exact("select".to_string()));
-
     store
         .put_policy(allow_policy("p-delete", "select", "table", "orders"))
         .unwrap();
@@ -681,7 +648,6 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
         )
         .expect_err("delete rolls back when allowed event cannot persist");
     assert!(store.get_policy("p-delete").is_some());
-
     store
         .put_policy(allow_policy("p-attach", "select", "table", "orders"))
         .unwrap();
@@ -694,7 +660,6 @@ fn compliance_mode_rolls_back_policy_mutations_when_ledger_fails() {
         )
         .expect_err("attach rolls back when allowed event cannot persist");
     assert!(store.effective_policies(&target).is_empty());
-
     store
         .attach_policy(PrincipalRef::User(target.clone()), "p-attach")
         .unwrap();

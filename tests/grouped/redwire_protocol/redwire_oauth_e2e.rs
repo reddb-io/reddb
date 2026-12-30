@@ -30,7 +30,6 @@ struct ServerHandles {
 
 async fn start_server() -> ServerHandles {
     let jwks = jwks_server::spawn(jwt_mint::build_jwks()).await;
-
     let mut config = OAuthConfig::default();
     config.enabled = true;
     config.issuer = jwks.issuer.clone();
@@ -41,12 +40,9 @@ async fn start_server() -> ServerHandles {
     config.default_role = Role::Read;
     config.map_to_existing_users = false;
     config.accept_bearer = true;
-
     let validator = OAuthValidator::with_verifier(config, jwt_mint::build_verifier());
     validator.set_jwks(vec![jwt_mint::build_jwk_for_validator()]);
-
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     let cfg = RedWireConfig {
         bind_addr: addr.to_string(),
@@ -58,7 +54,6 @@ async fn start_server() -> ServerHandles {
         start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     ServerHandles {
         addr,
         _jwks: jwks,
@@ -101,10 +96,8 @@ async fn oauth_jwt_handshake_happy_path() {
     let server = start_server().await;
     let claims = happy_claims(&server.issuer);
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthOk);
-
     let ok: serde_json::Value = serde_json::from_slice(&final_frame.payload).expect("");
     assert_eq!(ok["username"].as_str(), Some("alice@example.com"));
     assert_eq!(ok["role"].as_str(), Some("admin"));
@@ -124,7 +117,6 @@ async fn oauth_jwt_handshake_rejects_expired_token() {
     claims.nbf = now - 120;
     claims.iat = now - 120;
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
@@ -137,7 +129,6 @@ async fn oauth_jwt_handshake_rejects_wrong_issuer() {
     let mut claims = happy_claims(&server.issuer);
     claims.iss = "https://evil.example.com".to_string();
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
@@ -150,7 +141,6 @@ async fn oauth_jwt_handshake_rejects_wrong_audience() {
     let mut claims = happy_claims(&server.issuer);
     claims.aud = "some-other-service".to_string();
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
@@ -162,7 +152,6 @@ async fn oauth_jwt_handshake_rejects_tampered_signature() {
     let server = start_server().await;
     let claims = happy_claims(&server.issuer);
     let jwt = jwt_mint::mint_rs256_with_bogus_key(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
@@ -185,7 +174,6 @@ async fn oauth_jwt_handshake_rejects_unknown_kid() {
     let header_bytes = serde_json::to_vec(&serde_json::Value::Object(new_header)).expect("");
     let header_b64 = base64_url_no_pad(&header_bytes);
     let tampered = format!("{}.{}.{}", header_b64, parts[1], parts[2]);
-
     let final_frame = run_handshake(server.addr, &tampered).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);

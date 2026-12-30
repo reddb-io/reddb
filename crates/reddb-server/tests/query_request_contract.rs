@@ -45,7 +45,6 @@ fn request_decodes_every_adr_0015_parameter_variant() {
         ),
         (ParamValue::Uuid(uuid), Value::Uuid(uuid)),
     ];
-
     for (param, expected) in cases {
         let result = executor
             .execute(QueryRequest::sql("SELECT $1 AS value", vec![param]))
@@ -96,12 +95,10 @@ fn json_param_decode_preserves_typed_envelopes() {
             ParamValue::Json(br#"{"nested":[true,null]}"#.to_vec()),
         ),
     ];
-
     for (encoded, expected) in cases {
         let value = json::from_str(encoded).expect("");
         assert_eq!(ParamValue::decode_json(&value).expect(""), expected);
     }
-
     let superseded = json::from_str(r#"{"$number":"1"}"#).expect("");
     assert!(ParamValue::decode_json(&superseded)
         .expect_err("superseded envelope must be rejected")
@@ -156,7 +153,6 @@ fn prepared_id_is_scoped_to_its_connection_registry() {
         .prepare(&runtime, "SELECT $1 AS value")
         .expect("");
     assert_eq!(prepared.parameter_count, 1);
-
     let result = QueryRequestExecutor::new(&runtime, &first_connection)
         .execute(QueryRequest::prepared(
             prepared.id,
@@ -168,7 +164,6 @@ fn prepared_id_is_scoped_to_its_connection_registry() {
         result.result.records[0].get("value"),
         Some(&Value::Integer(42))
     );
-
     let error = QueryRequestExecutor::new(&runtime, &second_connection)
         .execute(QueryRequest::prepared(
             prepared.id,
@@ -183,9 +178,7 @@ fn prepared_execution_survives_a_definition_change() {
     let runtime = RedDBRuntime::in_memory().expect("");
     let registry = PreparedRegistry::new();
     let prepared = registry.prepare(&runtime, "SELECT $1 AS value").expect("");
-
     runtime.exec("CREATE TABLE request_epoch_guard (id INTEGER)");
-
     let result = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
             prepared.id,
@@ -203,16 +196,13 @@ fn prepared_registry_kill_switch_rejects_prepare_and_execute() {
     let runtime = RedDBRuntime::in_memory().expect("");
     let registry = PreparedRegistry::new();
     let prepared = registry.prepare(&runtime, "SELECT $1 AS value").expect("");
-
     registry.disable();
-
     let prepare_error = registry
         .prepare(&runtime, "SELECT 1")
         .expect_err("kill switch must reject prepare");
     assert!(prepare_error
         .to_string()
         .contains("prepared statements disabled"));
-
     let execute_error = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
             prepared.id,
@@ -231,12 +221,10 @@ fn prepared_registry_evicts_the_oldest_entry_at_capacity() {
     let oldest = registry.prepare(&runtime, "SELECT 1 AS value").expect("");
     let newest = registry.prepare(&runtime, "SELECT 2 AS value").expect("");
     let executor = QueryRequestExecutor::new(&runtime, &registry);
-
     let error = executor
         .execute(QueryRequest::prepared(oldest.id, Vec::new()))
         .expect_err("oldest entry must be evicted");
     assert!(error.to_string().contains("not found or expired"));
-
     let result = executor
         .execute(QueryRequest::prepared(newest.id, Vec::new()))
         .expect("");
@@ -279,7 +267,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
     runtime.exec("CREATE TABLE request_commit_policy (id INTEGER)");
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
-
     let primary = runtime.primary_replication().expect("");
     let before = primary.current_logical_lsn();
     let (reached, timed_out, _, _) = runtime.commit_waiter_metrics_snapshot();
@@ -309,7 +296,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
     });
     let (after, timeouts, _, _) = runtime.commit_waiter_metrics_snapshot();
     assert_eq!((after, timeouts), (reached + 1, timed_out));
-
     let error = executor
         .execute(
             QueryRequest::sql(
@@ -320,7 +306,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         )
         .expect_err("a weaker per-request override must be rejected");
     assert!(error.to_string().contains("weaker than resolved floor"));
-
     let rows = runtime.exec("SELECT id FROM request_commit_policy WHERE id = 2");
     assert!(rows.result.records.is_empty());
 }

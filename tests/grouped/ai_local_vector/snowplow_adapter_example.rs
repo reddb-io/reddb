@@ -52,17 +52,14 @@ fn snowplow_adapter_example_ingests_events_end_to_end() {
         eprintln!("skipping: `node` not available on PATH");
         return;
     }
-
     let (_db, addr) = spawn_http_server();
     let create = post_query(
         &addr,
         "CREATE TABLE events (event_id TEXT, collector_tstamp INTEGER, event_name TEXT, payload TEXT)",
     );
     assert_eq!(create["ok"].as_bool(), Some(true));
-
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let example_path = format!("{}/docs/legacy/examples/snowplow-adapter.mjs", manifest_dir);
-
     let output = Command::new("node")
         .arg(&example_path)
         .env("REDDB_URL", format!("http://{}", addr))
@@ -70,7 +67,6 @@ fn snowplow_adapter_example_ingests_events_end_to_end() {
         .output()
         .expect("");
     assert!(output.status.success());
-
     let rows = post_query(
         &addr,
         "SELECT event_id, event_name FROM events ORDER BY event_id",

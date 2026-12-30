@@ -117,7 +117,6 @@ impl AuthStore {
             }
         }
     }
-
     pub(super) fn may_give_everything(&self, actor: &UserId, role: Role) -> bool {
         (actor.tenant.is_none()
             && role == Role::Admin
@@ -125,7 +124,6 @@ impl AuthStore {
             || (self.may_manage(actor, role, "policy:put", None)
                 && self.may_manage(actor, role, "policy:attach", None))
     }
-
     fn may_manage(
         &self,
         actor: &UserId,
@@ -144,7 +142,6 @@ impl AuthStore {
         let ctx = self.eval_context_for_principal(actor, role, actor.tenant.clone());
         self.check_policy_authz_with_role(actor, action, &resource, &ctx, role)
     }
-
     fn may_change_group(
         &self,
         actor: &UserId,
@@ -173,7 +170,6 @@ impl AuthStore {
             ));
         Ok(())
     }
-
     fn may_open_account(
         &self,
         actor: &UserId,
@@ -238,13 +234,11 @@ mod tests {
     use super::super::store::PrincipalRef;
     use super::super::AuthConfig;
     use super::*;
-
     const BOSS: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
     const NARROW: &str = r#"{"effect":"allow","actions":["select"],"resources":["table:plain"]}"#;
     const BAN: &str = r#"{"effect":"deny","actions":["select"],"resources":["table:secret"]}"#;
     const NO_RIGHTS_WORK: &str =
         r#"{"effect":"deny","actions":["policy:*"],"resources":["policy:*"]}"#;
-
     fn people(mode: PolicyEnforcementMode) -> AuthStore {
         let store = AuthStore::new(AuthConfig {
             enabled: true,
@@ -319,7 +313,6 @@ mod tests {
         }
         store
     }
-
     fn may(store: &AuthStore, actor: &str, change: AccountChange<'_>, target: &str) -> bool {
         let id = |name: &str| match name.split_once('/') {
             Some((tenant, name)) => UserId::scoped(tenant, name),
@@ -329,13 +322,11 @@ mod tests {
             .authorize_account_change(&id(actor), Role::Admin, change, &id(target))
             .is_ok()
     }
-
     const OPENING: [AccountChange<'static>; 3] = [
         AccountChange::Password,
         AccountChange::CreateKey,
         AccountChange::Enable,
     ];
-
     #[test]
     fn nobody_opens_an_account_with_more_rights() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -360,7 +351,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_ban_on_accounts_holds_for_keys() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -378,7 +368,6 @@ mod tests {
         }
         assert!(may(&store, "narrow", AccountChange::RevokeKey, "rich"));
     }
-
     #[test]
     fn only_who_may_attach_any_policy_creates_an_administrator_without_limits() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -410,7 +399,6 @@ mod tests {
             "waiting"
         ));
     }
-
     #[test]
     fn groups_ask_like_attach_and_detach() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -436,7 +424,6 @@ mod tests {
             assert_eq!(may(&store, actor, change, actor), expected);
         }
     }
-
     #[test]
     fn an_administrator_of_a_tenant_stays_in_it() {
         for mode in [
@@ -461,7 +448,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn who_has_limits_gets_no_administrator_of_a_tenant_without_limits() {
         for mode in [
@@ -500,7 +486,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_ban_counts_where_the_role_opens_the_rest() {
         let store = people(PolicyEnforcementMode::LegacyRbac);
@@ -512,7 +497,6 @@ mod tests {
             assert!(may(&store, "free", change, "boss"));
         }
     }
-
     #[test]
     fn a_ban_on_one_account_is_not_avoided_through_another_administrator() {
         for mode in [
@@ -561,7 +545,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn nobody_opens_an_account_with_a_higher_role() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -596,7 +579,6 @@ mod tests {
         assert!(!try_it(AccountChange::Create(Role::Admin), "made"));
         assert!(try_it(AccountChange::Create(Role::Write), "made"));
     }
-
     #[test]
     fn before_the_first_policy_the_role_decides() {
         let store = AuthStore::new(AuthConfig {
@@ -633,7 +615,6 @@ mod tests {
         );
         assert!(denied.is_err());
     }
-
     #[test]
     fn a_grant_passes_on_only_what_the_administrator_has() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};

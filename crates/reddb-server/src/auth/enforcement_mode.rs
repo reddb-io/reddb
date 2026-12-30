@@ -25,7 +25,6 @@ impl PolicyEnforcementMode {
             Self::PolicyOnly => "policy_only",
         }
     }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "legacy_rbac" => Some(Self::LegacyRbac),
@@ -33,11 +32,9 @@ impl PolicyEnforcementMode {
             _ => None,
         }
     }
-
     pub const fn default_fresh_bootstrap() -> Self {
         Self::PolicyOnly
     }
-
     pub const fn default_existing_install() -> Self {
         Self::LegacyRbac
     }
@@ -93,7 +90,6 @@ fn required_role_for_action(action: &str) -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn parse_accepts_both_modes() {
         assert_eq!(
@@ -105,7 +101,6 @@ mod tests {
             Some(PolicyEnforcementMode::PolicyOnly)
         );
     }
-
     #[test]
     fn parse_rejects_invalid_values() {
         for bad in &[
@@ -119,7 +114,6 @@ mod tests {
             assert!(PolicyEnforcementMode::parse(bad).is_none());
         }
     }
-
     #[test]
     fn defaults_documented_for_fresh_vs_existing() {
         assert_eq!(
@@ -131,7 +125,6 @@ mod tests {
             PolicyEnforcementMode::LegacyRbac
         );
     }
-
     #[test]
     fn display_round_trip() {
         for m in &[
@@ -142,14 +135,12 @@ mod tests {
             assert_eq!(PolicyEnforcementMode::parse(&s), Some(*m));
         }
     }
-
     #[test]
     fn legacy_rbac_select_requires_only_read() {
         assert!(legacy_rbac_decision(Role::Read, "select"));
         assert!(legacy_rbac_decision(Role::Write, "select"));
         assert!(legacy_rbac_decision(Role::Admin, "select"));
     }
-
     #[test]
     fn legacy_rbac_dml_write_requires_write() {
         for action in &["insert", "update", "delete", "truncate", "write"] {
@@ -158,7 +149,6 @@ mod tests {
             assert!(legacy_rbac_decision(Role::Admin, action));
         }
     }
-
     #[test]
     fn legacy_rbac_admin_categories_require_admin() {
         for action in &[
@@ -178,14 +168,12 @@ mod tests {
             assert!(legacy_rbac_decision(Role::Admin, action));
         }
     }
-
     #[test]
     fn legacy_rbac_unknown_action_requires_admin() {
         assert!(!legacy_rbac_decision(Role::Read, "made-up:verb"));
         assert!(!legacy_rbac_decision(Role::Write, "made-up:verb"));
         assert!(legacy_rbac_decision(Role::Admin, "made-up:verb"));
     }
-
     #[test]
     fn hard_version_constant_is_well_formed() {
         let v = POLICY_ONLY_HARD_VERSION;

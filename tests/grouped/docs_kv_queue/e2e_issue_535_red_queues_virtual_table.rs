@@ -64,14 +64,12 @@ fn red_queues_exposes_queue_shaped_columns() {
     let broadcasts_name = unique_ident("broadcasts");
     let tasks_name = unique_ident("tasks");
     let failed_tasks_name = unique_ident("failed_tasks");
-
     exec(&rt, &format!("CREATE QUEUE {jobs_name}"));
     exec(&rt, &format!("CREATE QUEUE {broadcasts_name} FANOUT"));
     exec(
         &rt,
         &format!("CREATE QUEUE {tasks_name} WITH DLQ {failed_tasks_name} MAX_ATTEMPTS 2"),
     );
-
     let result = exec(&rt, "SELECT * FROM red.queues");
     let expected: std::collections::HashSet<&str> = [
         "name",
@@ -103,7 +101,6 @@ fn show_queues_desugar_repointed_and_hides_internal_dlq() {
     let rt = runtime();
     let tasks_name = unique_ident("tasks");
     let failed_tasks_name = unique_ident("failed_tasks");
-
     exec(
         &rt,
         &format!("CREATE QUEUE {tasks_name} WITH DLQ {failed_tasks_name} MAX_ATTEMPTS 2"),
@@ -135,7 +132,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
     let jobs_name = unique_ident("jobs");
     let workers_name = unique_ident("workers");
     let worker_name = unique_ident("worker");
-
     exec(&rt, &format!("CREATE QUEUE {jobs_name}"));
     exec(
         &rt,
@@ -154,7 +150,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
         &format!("QUEUE READ {jobs_name} GROUP {workers_name} CONSUMER {worker_name} COUNT 1"),
     );
     assert_eq!(read.result.records.len(), 1);
-
     let after = exec(
         &rt,
         &format!("SELECT * FROM red.queues WHERE name = '{jobs_name}'"),
@@ -173,7 +168,6 @@ fn show_queues_response_uses_red_queues_column_set() {
     let rt = runtime();
     let jobs_name = unique_ident("jobs");
     exec(&rt, &format!("CREATE QUEUE {jobs_name}"));
-
     let result = exec(&rt, "SHOW QUEUES");
     let cols: std::collections::HashSet<&str> =
         result.result.columns.iter().map(String::as_str).collect();

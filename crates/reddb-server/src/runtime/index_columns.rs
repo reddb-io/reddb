@@ -46,7 +46,6 @@ impl RedDBRuntime {
         }
         Ok(Cow::Owned(named))
     }
-
     pub(super) fn repair_keyword_indexes(&self) {
         if self.db().options().read_only
             || self.write_gate().is_read_only()
@@ -72,7 +71,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn is_unrepaired_index(&self, index: &RegisteredIndex) -> bool {
         let unrepaired = self.index_store_ref().unrepaired.read();
         unrepaired.iter().any(|other| {
@@ -81,7 +79,6 @@ impl RedDBRuntime {
                 && other.columns == index.columns
         })
     }
-
     fn repair_keyword_index(
         &self,
         index: &RegisteredIndex,
@@ -265,7 +262,6 @@ fn read_name(column: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::read_name;
-
     #[test]
     fn only_a_keyword_in_capitals_gets_another_name() {
         for (stored, read) in [

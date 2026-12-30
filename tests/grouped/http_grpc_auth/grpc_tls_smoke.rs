@@ -32,20 +32,17 @@ fn make_server(
 #[tokio::test]
 async fn grpc_tls_handshake_and_health_call() {
     let (listener, port) = bind_port();
-
     let (cert_pem, key_pem) = fresh_cert();
     let tls = GrpcTlsOptions {
         cert_pem: cert_pem.clone().into_bytes(),
         key_pem: key_pem.into_bytes(),
         client_ca_pem: None,
     };
-
     let (_db, server) = make_server(format!("127.0.0.1:{port}"), Some(tls));
     let server_handle = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let ca = Certificate::from_pem(cert_pem.as_bytes());
     let endpoint = Endpoint::from_shared(format!("https://localhost:{port}"))
         .unwrap()
@@ -55,31 +52,26 @@ async fn grpc_tls_handshake_and_health_call() {
                 .ca_certificate(ca),
         )
         .unwrap();
-
     let channel = endpoint.connect().await.expect("");
     let mut client = RedDbClient::new(channel);
-
     let resp = client
         .health(tonic::Request::new(Empty {}))
         .await
         .expect("");
     let reply = resp.into_inner();
     assert!(!reply.state.is_empty());
-
     server_handle.abort();
 }
 
 #[tokio::test]
 async fn grpc_tls_rejects_plaintext_client() {
     let (listener, port) = bind_port();
-
     let (cert_pem, key_pem) = fresh_cert();
     let tls = GrpcTlsOptions {
         cert_pem: cert_pem.into_bytes(),
         key_pem: key_pem.into_bytes(),
         client_ca_pem: None,
     };
-
     let (_db, server) = make_server(format!("127.0.0.1:{port}"), Some(tls));
     let server_handle = tokio::spawn(async move {
         server.serve_on(listener).await.expect("");
@@ -97,7 +89,6 @@ async fn grpc_tls_rejects_plaintext_client() {
         }
         Ok(Err(_)) | Err(_) => {}
     }
-
     server_handle.abort();
 }
 

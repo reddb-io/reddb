@@ -6,7 +6,6 @@ impl SerializedJsonField {
     pub fn tainted(s: &str) -> Value {
         Value::String(s.to_string())
     }
-
     pub fn typed<T: JsonEncode + ?Sized>(value: &T) -> Value {
         value.to_json_value()
     }
@@ -16,7 +15,6 @@ impl SerializedJsonField {
 mod tests {
     use super::*;
     use crate::serde_json::{from_str, Map};
-
     fn round_trip(input: &str) -> String {
         let mut obj = Map::new();
         obj.insert("field".to_string(), SerializedJsonField::tainted(input));
@@ -30,19 +28,16 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn json_field_tainted_round_trips_quote_smuggling_attempt() {
         let payload = r#"val"; "injected": true"#;
         assert_eq!(round_trip(payload), payload);
     }
-
     #[test]
     fn json_field_tainted_round_trips_crlf_in_value() {
         let payload = "first line\r\n\"injected_key\": \"x";
         assert_eq!(round_trip(payload), payload);
     }
-
     #[test]
     fn json_field_tainted_escapes_all_control_bytes() {
         for byte in 0x00u8..0x20 {
@@ -56,20 +51,17 @@ mod tests {
             assert_eq!(round_trip(&payload), payload);
         }
     }
-
     #[test]
     fn json_field_tainted_round_trips_existing_escape_sequences() {
         let payload = r#"contains \n and \t as literal chars"#;
         assert_eq!(round_trip(payload), payload);
     }
-
     #[test]
     fn json_field_tainted_round_trips_deeply_nested_escapes() {
         let payload =
             r#"{"outer":"{\"inner\":\"{\\\"deepest\\\":\\\"\\\\\\\"end\\\\\\\"\\\"}\"}"}"#;
         assert_eq!(round_trip(payload), payload);
     }
-
     #[test]
     fn json_field_tainted_round_trips_when_used_as_object_key() {
         let key = "key\"with\\quotes\nand-newlines";
@@ -82,13 +74,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn json_field_tainted_round_trips_unicode_and_emoji() {
         let payload = "café — naïve façade — 日本語 — 🦀";
         assert_eq!(round_trip(payload), payload);
     }
-
     #[test]
     fn json_field_tainted_round_trips_multibyte_utf8_corpus() {
         let corpus: &[&str] = &[
@@ -101,7 +91,6 @@ mod tests {
             assert_eq!(round_trip(payload), *payload);
         }
     }
-
     #[test]
     fn json_field_typed_emits_canonical_representation() {
         let v = SerializedJsonField::typed(&42_i64);
@@ -111,7 +100,6 @@ mod tests {
         let v = SerializedJsonField::typed(&"hello");
         assert_eq!(v.as_str(), Some("hello"));
     }
-
     #[test]
     fn json_field_tainted_handles_full_malicious_corpus() {
         let corpus: &[&str] = &[

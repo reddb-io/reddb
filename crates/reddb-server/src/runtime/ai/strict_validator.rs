@@ -37,7 +37,6 @@ pub fn validate(parsed: &CitationParseResult, mode: Mode, attempt: Attempt) -> D
     if mode == Mode::Lenient {
         return Decision::Ok;
     }
-
     let structural_warnings: Vec<&CitationWarning> = parsed
         .warnings
         .iter()
@@ -48,11 +47,9 @@ pub fn validate(parsed: &CitationParseResult, mode: Mode, attempt: Attempt) -> D
             )
         })
         .collect();
-
     if structural_warnings.is_empty() {
         return Decision::Ok;
     }
-
     match attempt {
         Attempt::First => Decision::Retry {
             prompt: build_retry_prompt(&structural_warnings),
@@ -95,7 +92,6 @@ fn build_retry_prompt(warnings: &[&CitationWarning]) -> String {
 mod tests {
     use super::*;
     use crate::runtime::ai::citation_parser::{Citation, CitationParseResult, CitationWarning};
-
     fn ok_result() -> CitationParseResult {
         CitationParseResult {
             citations: vec![Citation {
@@ -106,7 +102,6 @@ mod tests {
             warnings: vec![],
         }
     }
-
     fn malformed_result() -> CitationParseResult {
         CitationParseResult {
             citations: vec![],
@@ -117,7 +112,6 @@ mod tests {
             }],
         }
     }
-
     fn out_of_range_result() -> CitationParseResult {
         CitationParseResult {
             citations: vec![Citation {
@@ -132,7 +126,6 @@ mod tests {
             }],
         }
     }
-
     fn mixed_result() -> CitationParseResult {
         CitationParseResult {
             citations: vec![],
@@ -150,7 +143,6 @@ mod tests {
             ],
         }
     }
-
     #[test]
     fn strict_clean_is_ok_on_first() {
         assert_eq!(
@@ -158,7 +150,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn strict_clean_is_ok_on_retry_too() {
         assert_eq!(
@@ -166,7 +157,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn strict_malformed_first_attempt_asks_for_retry() {
         let decision = validate(&malformed_result(), Mode::Strict, Attempt::First);
@@ -179,7 +169,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn strict_out_of_range_first_attempt_asks_for_retry() {
         let decision = validate(&out_of_range_result(), Mode::Strict, Attempt::First);
@@ -192,7 +181,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn strict_malformed_retry_attempt_gives_up() {
         let decision = validate(&malformed_result(), Mode::Strict, Attempt::Retry);
@@ -205,7 +193,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn strict_out_of_range_retry_attempt_gives_up() {
         let decision = validate(&out_of_range_result(), Mode::Strict, Attempt::Retry);
@@ -218,7 +205,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn strict_mixed_warnings_carry_through_to_giveup() {
         let decision = validate(&mixed_result(), Mode::Strict, Attempt::Retry);
@@ -231,13 +217,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn strict_mixed_warnings_first_attempt_still_retries() {
         let decision = validate(&mixed_result(), Mode::Strict, Attempt::First);
         assert!(matches!(decision, Decision::Retry { .. }));
     }
-
     #[test]
     fn lenient_passes_clean() {
         assert_eq!(
@@ -245,7 +229,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn lenient_passes_malformed() {
         assert_eq!(
@@ -253,7 +236,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn lenient_passes_out_of_range() {
         assert_eq!(
@@ -261,7 +243,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn lenient_ignores_attempt() {
         assert_eq!(
@@ -269,7 +250,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn retry_prompt_includes_every_warning_detail() {
         let parsed = mixed_result();
@@ -281,7 +261,6 @@ mod tests {
             assert!(prompt.contains(&w.detail));
         }
     }
-
     #[test]
     fn retry_prompt_is_deterministic() {
         let parsed = mixed_result();
@@ -289,7 +268,6 @@ mod tests {
         let b = validate(&parsed, Mode::Strict, Attempt::First);
         assert_eq!(a, b);
     }
-
     #[test]
     fn retry_prompt_forbids_fabrication() {
         let decision = validate(&out_of_range_result(), Mode::Strict, Attempt::First);
@@ -298,7 +276,6 @@ mod tests {
         };
         assert!(prompt.contains("Do not invent"));
     }
-
     #[test]
     fn empty_parse_is_ok_in_either_mode() {
         let empty = CitationParseResult::default();
@@ -309,7 +286,6 @@ mod tests {
             Decision::Ok
         );
     }
-
     #[test]
     fn citations_without_warnings_are_ok() {
         let parsed = CitationParseResult {

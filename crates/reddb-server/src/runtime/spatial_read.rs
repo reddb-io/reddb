@@ -40,7 +40,6 @@ impl RedDBRuntime {
         self.check_columns_read(collection, [column])?;
         self.check_masked_outer_columns(collection, &BTreeSet::from([column.to_string()]))
     }
-
     pub(super) fn spatial_read<'a>(
         &'a self,
         collection: &'a str,
@@ -83,7 +82,6 @@ impl SpatialRead<'_> {
     pub(super) fn is_limited(&self) -> bool {
         self.limited
     }
-
     pub(super) fn retain_allowed(&self, entities: &mut Vec<UnifiedEntity>) {
         if self.limited {
             let mut filters = HashMap::new();
@@ -93,7 +91,6 @@ impl SpatialRead<'_> {
             });
         }
     }
-
     pub(super) fn position(&self, entity: &UnifiedEntity) -> Option<(f64, f64)> {
         let value = super::index_store::index_field_value_from(self.column, |name| {
             self.field(entity, name)
@@ -108,7 +105,6 @@ impl SpatialRead<'_> {
             _ => None,
         }
     }
-
     fn field<'e>(&self, entity: &'e UnifiedEntity, name: &str) -> Option<&'e Value> {
         let EntityData::Row(row) = &entity.data else {
             return entity_field(entity, name);
@@ -117,7 +113,6 @@ impl SpatialRead<'_> {
         let index = columns.and_then(|columns| columns.iter().position(|column| column == name));
         row.get_field_at(index, name)
     }
-
     pub(super) fn hit(&self, entity: &UnifiedEntity, lat: f64, lon: f64) -> Option<(u64, f64)> {
         let (row_lat, row_lon) = self.position(entity)?;
         let distance = crate::geo::haversine_km(lat, lon, row_lat, row_lon);

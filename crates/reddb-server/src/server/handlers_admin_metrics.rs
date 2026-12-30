@@ -35,7 +35,6 @@ impl RedDBServer {
             extra_headers: page.extra_headers.clone(),
         }
     }
-
     pub(crate) fn handle_metrics(&self) -> HttpResponse {
         use std::fmt::Write;
         let lifecycle = self.runtime.lifecycle();
@@ -71,7 +70,6 @@ impl RedDBServer {
         let result_blob_stats = runtime_stats.result_blob_cache;
         let kv_stats = runtime_stats.kv;
         let metrics_ingest = runtime_stats.metrics_ingest;
-
         let mut body = String::with_capacity(1024);
         let _ = writeln!(
             body,
@@ -79,28 +77,24 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_uptime_seconds gauge");
         let _ = writeln!(body, "reddb_uptime_seconds {}", uptime_secs);
-
         let _ = writeln!(
             body,
             "# HELP reddb_health_status 0=down/starting, 1=degraded/draining, 2=ready."
         );
         let _ = writeln!(body, "# TYPE reddb_health_status gauge");
         let _ = writeln!(body, "reddb_health_status {}", health_status);
-
         let _ = writeln!(
             body,
             "# HELP reddb_phase Lifecycle phase as a labeled gauge (always 1; phase in label)."
         );
         let _ = writeln!(body, "# TYPE reddb_phase gauge");
         let _ = writeln!(body, "reddb_phase{{phase=\"{}\"}} 1", phase.as_str());
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_only 1 when public mutations are gated, 0 otherwise."
         );
         let _ = writeln!(body, "# TYPE reddb_read_only gauge");
         let _ = writeln!(body, "reddb_read_only {}", if read_only { 1 } else { 0 });
-
         let _ = writeln!(
             body,
             "# HELP reddb_replication_role Replication role of this instance."
@@ -1068,14 +1062,12 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_kv_watch_drops_total counter");
         let _ = writeln!(body, "reddb_kv_watch_drops_total {}", kv_stats.watch_drops);
-
         let _ = writeln!(
             body,
             "# HELP reddb_db_size_bytes On-disk size of the primary database file."
         );
         let _ = writeln!(body, "# TYPE reddb_db_size_bytes gauge");
         let _ = writeln!(body, "reddb_db_size_bytes {}", db_size_bytes);
-
         let disk_used = self.runtime.disk_used_bytes();
         if !disk_used.is_empty() {
             let _ = writeln!(
@@ -1101,7 +1093,6 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_volume_available_bytes gauge");
             let _ = writeln!(body, "reddb_volume_available_bytes {available}");
         }
-
         if let Some(pager) = self.runtime.db().store().pager() {
             let total_pages = pager.page_count().unwrap_or(0);
             let free_pages = pager.free_page_count().unwrap_or(0);
@@ -1113,7 +1104,6 @@ impl RedDBServer {
             let _ = writeln!(body, "reddb_storage_pages{{state=\"total\"}} {total_pages}");
             let _ = writeln!(body, "reddb_storage_pages{{state=\"free\"}} {free_pages}");
         }
-
         let retention = self.runtime.retention_sweeper_snapshot();
         let ttl_rows_swept = retention.iter().fold(0u64, |total, (_, state)| {
             total.saturating_add(state.ttl_rows_swept_total)
@@ -1148,7 +1138,6 @@ impl RedDBServer {
             "reddb_ttl_last_sweep_duration_seconds {}",
             ttl_last_duration_ms as f64 / 1_000.0
         );
-
         if let Some(secs) = cold_start_secs {
             let _ = writeln!(
                 body,
@@ -1415,7 +1404,6 @@ impl RedDBServer {
                 "reddb_stream_wait_active {}",
                 stream_stats.wait_active
             );
-
             let lag_rows = self.runtime.stream_group_lag_snapshot(None);
             let _ = writeln!(
                 body,
@@ -1572,7 +1560,6 @@ impl RedDBServer {
                 load.disconnects_total
             );
         }
-
         self.runtime
             .node_load_telemetry()
             .render_ingress_metrics(&mut body);
@@ -1583,14 +1570,12 @@ impl RedDBServer {
             let enqueued = EVENTS_ENQUEUED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
             let retries = EVENTS_DRAIN_RETRIES_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
             let dlq_total = EVENTS_DLQ_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_events_enqueued_total Total events successfully pushed to target queues."
             );
             let _ = writeln!(body, "# TYPE reddb_events_enqueued_total counter");
             let _ = writeln!(body, "reddb_events_enqueued_total {enqueued}");
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_events_drain_retries_total Total event push failures that triggered DLQ routing."
@@ -1607,7 +1592,6 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_events_dlq_total counter");
             let _ = writeln!(body, "reddb_events_dlq_total {dlq_total}");
         }
-
         crate::runtime::insert_table_lock::render(&mut body);
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
         {
@@ -1650,14 +1634,12 @@ impl RedDBServer {
                     )
                 })
                 .unwrap_or((0, 0, 0));
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_cluster_local_handled_total Direct client-ingress cluster requests handled locally by the range owner."
             );
             let _ = writeln!(body, "# TYPE reddb_cluster_local_handled_total counter");
             let _ = writeln!(body, "reddb_cluster_local_handled_total {local_handled}");
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_cluster_forwarded_requests_total Cluster requests forwarded over RPC to a remote range owner."
@@ -1682,7 +1664,6 @@ impl RedDBServer {
                 body,
                 "reddb_document_direct_partial_agg_legs_total {doc_direct_partial_agg_legs}"
             );
-
             let (
                 ht_zone_blocks_total,
                 ht_zone_blocks_candidate_total,
@@ -1734,7 +1715,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_projection_rebuilds_total {ht_projection_rebuilds}"
             );
-
             let subtree = self.runtime.paged_btree_subtree_summary_stats();
             let _ = writeln!(
                 body,
@@ -1828,7 +1808,6 @@ impl RedDBServer {
                 subtree.total_fallbacks()
             );
         }
-
         HttpResponse {
             status: 200,
             content_type: "text/plain; version=0.0.4",

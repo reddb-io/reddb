@@ -29,7 +29,6 @@ fn run(rt: &RedDBRuntime, label: &str, sql: &str) -> Vec<String> {
 fn aggregate_column_name_casing_diag() {
     let rt = RedDBRuntime::in_memory().expect("");
     seed(&rt);
-
     println!("\n===== AGGREGATE COLUMN-NAME CASING DIAGNOSTIC =====\n");
     let count_lower_plain = run(&rt, "count-lower-plain", "SELECT count(*) FROM t");
     let count_upper_plain = run(&rt, "COUNT-upper-plain", "SELECT COUNT(*) FROM t");
@@ -71,7 +70,6 @@ fn aggregate_column_name_casing_diag() {
         "SUM-upper-multi",
         "SELECT COUNT(*), SUM(amount) FROM t",
     );
-
     println!("\n===== SUMMARY =====");
     println!("COUNT plain : lower={count_lower_plain:?}  upper={count_upper_plain:?}");
     println!("SUM   plain : lower={sum_lower_plain:?}  upper={sum_upper_plain:?}");
@@ -89,7 +87,6 @@ fn aggregate_column_name_casing_diag() {
     };
     let count_of = |n: &[String]| agg_of(n, "count(");
     let sum_of = |n: &[String]| agg_of(n, "sum(");
-
     let observed = [
         ("count-lower-plain", count_of(&count_lower_plain)),
         ("COUNT-upper-plain", count_of(&count_upper_plain)),
@@ -104,7 +101,6 @@ fn aggregate_column_name_casing_diag() {
         ("COUNT-upper-multi", count_of(&sum_lower_mixed)),
         ("SUM-upper-multi", sum_of(&sum_lower_mixed)),
     ];
-
     println!("AGGREGATE COLUMN KEY PER FORM:");
     for (label, name) in &observed {
         println!("  {label:<24} -> {name:?}");
@@ -120,10 +116,8 @@ fn aggregate_column_name_casing_diag() {
         .filter(|(l, _)| l.to_ascii_lowercase().contains("sum"))
         .map(|(_, n)| n)
         .collect();
-
     let count_consistent = count_keys.windows(2).all(|w| w[0] == w[1]);
     let sum_consistent = sum_keys.windows(2).all(|w| w[0] == w[1]);
-
     println!("COUNT keys consistent across all forms? {count_consistent} ({count_keys:?})");
     println!("SUM   keys consistent across all forms? {sum_consistent} ({sum_keys:?})");
     assert!(count_consistent && sum_consistent);

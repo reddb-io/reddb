@@ -34,17 +34,14 @@ fn snapshot_update_targets_the_same_indexed_row_version_select_sees() {
         &rt,
         "CREATE INDEX idx_mvcc_dml_update_id ON mvcc_dml_update (id) USING HASH",
     );
-
     set_current_connection_id(51202);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(51203);
     exec(&rt, "UPDATE mvcc_dml_update SET v = 99 WHERE id = 1");
-
     set_current_connection_id(51202);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
@@ -57,7 +54,6 @@ fn snapshot_update_targets_the_same_indexed_row_version_select_sees() {
         10
     );
     exec(&rt, "ROLLBACK");
-
     clear_current_connection_id();
 }
 
@@ -71,17 +67,14 @@ fn snapshot_delete_targets_the_same_indexed_row_version_select_sees() {
         &rt,
         "CREATE INDEX idx_mvcc_dml_delete_id ON mvcc_dml_delete (id) USING HASH",
     );
-
     set_current_connection_id(51212);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(51213);
     exec(&rt, "UPDATE mvcc_dml_delete SET v = 99 WHERE id = 1");
-
     set_current_connection_id(51212);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1", "v"),
@@ -94,6 +87,5 @@ fn snapshot_delete_targets_the_same_indexed_row_version_select_sees() {
         0
     );
     exec(&rt, "ROLLBACK");
-
     clear_current_connection_id();
 }

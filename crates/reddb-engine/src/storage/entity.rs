@@ -27,7 +27,6 @@ impl EntityKinds {
     pub const TIME_SERIES: Self = Self(1 << 3);
     pub const QUEUE: Self = Self(1 << 4);
     pub(crate) const ANY: Self = Self((1 << 5) - 1);
-
     pub fn of(kind: &EntityKind) -> Self {
         match kind {
             EntityKind::TableRow { .. } => Self::TABLE,
@@ -37,15 +36,12 @@ impl EntityKinds {
             EntityKind::QueueMessage { .. } => Self::QUEUE,
         }
     }
-
     pub fn insert(&mut self, other: Self) {
         self.0 |= other.0;
     }
-
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
-
     pub fn is_one(self) -> bool {
         self.0.count_ones() == 1
     }
@@ -82,7 +78,6 @@ impl EntityKind {
             Self::QueueMessage { .. } => "queue",
         }
     }
-
     pub fn collection(&self) -> &str {
         match self {
             Self::TableRow { table, .. } => table,
@@ -109,40 +104,33 @@ impl EntityData {
     pub fn is_row(&self) -> bool {
         matches!(self, Self::Row(_))
     }
-
     pub fn is_node(&self) -> bool {
         matches!(self, Self::Node(_))
     }
-
     pub fn is_edge(&self) -> bool {
         matches!(self, Self::Edge(_))
     }
-
     pub fn is_vector(&self) -> bool {
         matches!(self, Self::Vector(_))
     }
-
     pub fn as_row(&self) -> Option<&RowData> {
         match self {
             Self::Row(r) => Some(r),
             _ => None,
         }
     }
-
     pub fn as_node(&self) -> Option<&NodeData> {
         match self {
             Self::Node(n) => Some(n.as_ref()),
             _ => None,
         }
     }
-
     pub fn as_edge(&self) -> Option<&EdgeData> {
         match self {
             Self::Edge(e) => Some(e.as_ref()),
             _ => None,
         }
     }
-
     pub fn as_vector(&self) -> Option<&VectorData> {
         match self {
             Self::Vector(v) => Some(v.as_ref()),
@@ -165,7 +153,6 @@ impl RowData {
             ..Default::default()
         }
     }
-
     pub fn with_names(columns: Vec<Value>, names: Vec<String>) -> Self {
         let named: HashMap<String, Value> =
             names.into_iter().zip(columns.iter().cloned()).collect();
@@ -175,7 +162,6 @@ impl RowData {
             schema: None,
         }
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn compact_with_schema(&mut self, schema: &std::sync::Arc<Vec<String>>) -> bool {
         if let Some(named) = &self.named {
@@ -218,7 +204,6 @@ impl RowData {
         self.realign_columns_with_permutation(schema, &perm);
         true
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn schema_permutation(existing: &[String], target: &[String]) -> Option<Vec<usize>> {
         if existing.len() != target.len() {
@@ -236,7 +221,6 @@ impl RowData {
         }
         Some(perm)
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn realign_columns_with_permutation(
         &mut self,
@@ -253,12 +237,10 @@ impl RowData {
         self.columns = reordered;
         self.schema = Some(std::sync::Arc::clone(schema));
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn is_positional(&self) -> bool {
         self.named.is_none() && self.schema.is_none() && !self.columns.is_empty()
     }
-
     pub fn has_kv_shape(&self) -> bool {
         let width = if let Some(named) = &self.named {
             named.len()
@@ -276,7 +258,6 @@ impl RowData {
             _ => false,
         }
     }
-
     pub fn get_field(&self, name: &str) -> Option<&Value> {
         if let Some(ref named) = self.named {
             return named.get(name);
@@ -304,7 +285,6 @@ impl RowData {
         }
         self.get_field(name)
     }
-
     pub fn iter_fields(&self) -> Box<dyn Iterator<Item = (&str, &Value)> + '_> {
         if let Some(ref named) = self.named {
             Box::new(named.iter().map(|(k, v)| (k.as_str(), v)))
@@ -319,19 +299,15 @@ impl RowData {
             Box::new(std::iter::empty())
         }
     }
-
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.columns.get(index)
     }
-
     pub fn get_by_name(&self, name: &str) -> Option<&Value> {
         self.named.as_ref()?.get(name)
     }
-
     pub fn len(&self) -> usize {
         self.columns.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
@@ -348,19 +324,15 @@ impl NodeData {
             properties: HashMap::new(),
         }
     }
-
     pub fn with_properties(properties: HashMap<String, Value>) -> Self {
         Self { properties }
     }
-
     pub fn set(&mut self, key: impl Into<String>, value: Value) {
         self.properties.insert(key.into(), value);
     }
-
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.properties.get(key)
     }
-
     pub fn has(&self, key: &str) -> bool {
         self.properties.contains_key(key)
     }
@@ -385,15 +357,12 @@ impl EdgeData {
             weight,
         }
     }
-
     pub fn with_properties(weight: f32, properties: HashMap<String, Value>) -> Self {
         Self { properties, weight }
     }
-
     pub fn set(&mut self, key: impl Into<String>, value: Value) {
         self.properties.insert(key.into(), value);
     }
-
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.properties.get(key)
     }
@@ -420,7 +389,6 @@ impl VectorData {
             content: None,
         }
     }
-
     pub fn with_sparse(dense: Vec<f32>, sparse: SparseVector) -> Self {
         Self {
             dense,
@@ -428,16 +396,13 @@ impl VectorData {
             content: None,
         }
     }
-
     pub fn with_content(mut self, content: impl Into<String>) -> Self {
         self.content = Some(content.into());
         self
     }
-
     pub fn dimension(&self) -> usize {
         self.dense.len()
     }
-
     pub fn is_hybrid(&self) -> bool {
         self.sparse.is_some()
     }
@@ -479,11 +444,9 @@ impl SparseVector {
             dimension,
         }
     }
-
     pub fn nnz(&self) -> usize {
         self.indices.len()
     }
-
     pub fn sparsity(&self) -> f32 {
         if self.dimension == 0 {
             1.0
@@ -491,7 +454,6 @@ impl SparseVector {
             1.0 - (self.nnz() as f32 / self.dimension as f32)
         }
     }
-
     pub fn get(&self, index: u32) -> f32 {
         self.indices
             .iter()
@@ -593,29 +555,24 @@ impl UnifiedEntity {
             }
         }
     }
-
     pub fn embeddings(&self) -> &[EmbeddingSlot] {
         self.aux
             .as_ref()
             .map(|a| a.embeddings.as_slice())
             .unwrap_or(&[])
     }
-
     pub fn cross_refs(&self) -> &[CrossRef] {
         self.aux
             .as_ref()
             .map(|a| a.cross_refs.as_slice())
             .unwrap_or(&[])
     }
-
     pub fn embeddings_mut(&mut self) -> &mut Vec<EmbeddingSlot> {
         &mut self.aux.get_or_insert_with(Default::default).embeddings
     }
-
     pub fn cross_refs_mut(&mut self) -> &mut Vec<CrossRef> {
         &mut self.aux.get_or_insert_with(Default::default).cross_refs
     }
-
     pub fn has_aux(&self) -> bool {
         self.aux.is_some()
     }
@@ -762,24 +719,20 @@ impl UnifiedEntity {
     pub fn set_xmax(&mut self, xid: u64) {
         self.xmax = xid;
     }
-
     pub fn branch_version(&self) -> Option<&BranchVersion> {
         self.aux.as_deref()?.branch.as_ref()
     }
-
     pub fn set_branch_origin(&mut self, epoch: u64) {
         self.aux.get_or_insert_with(Default::default).branch = Some(BranchVersion {
             origin: epoch,
             deletions: Vec::new(),
         });
     }
-
     pub fn clear_branch_version(&mut self) {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.branch = None;
         }
     }
-
     pub fn branch_xmax(&self, epoch: u64) -> u64 {
         match self.branch_version() {
             Some(branch) if branch.origin != epoch => branch
@@ -789,7 +742,6 @@ impl UnifiedEntity {
             _ => self.xmax,
         }
     }
-
     pub fn set_branch_xmax(&mut self, epoch: u64, xid: u64) {
         let Some(branch) = self.aux.as_deref_mut().and_then(|aux| aux.branch.as_mut()) else {
             self.xmax = xid;
@@ -811,13 +763,11 @@ impl UnifiedEntity {
             Err(_) => {}
         }
     }
-
     pub fn retain_branch_deletions(&mut self, mut keep: impl FnMut(u64) -> bool) {
         if let Some(branch) = self.aux.as_deref_mut().and_then(|aux| aux.branch.as_mut()) {
             branch.deletions.retain(|(_, xid)| keep(*xid));
         }
     }
-
     pub fn max_transaction_id(&self) -> u64 {
         self.branch_version()
             .map_or(self.xmin.max(self.xmax), |branch| {
@@ -872,7 +822,6 @@ impl UnifiedEntity {
             self.set_logical_id(self.id);
         }
     }
-
     pub fn table_row(
         id: EntityId,
         table: impl Into<Arc<str>>,
@@ -888,7 +837,6 @@ impl UnifiedEntity {
             EntityData::Row(RowData::new(columns)),
         )
     }
-
     pub fn graph_node(
         id: EntityId,
         label: impl Into<String>,
@@ -904,7 +852,6 @@ impl UnifiedEntity {
             EntityData::Node(Box::new(NodeData::with_properties(properties))),
         )
     }
-
     pub fn graph_edge(
         id: EntityId,
         label: impl Into<String>,
@@ -924,7 +871,6 @@ impl UnifiedEntity {
             EntityData::Edge(Box::new(EdgeData::with_properties(weight, properties))),
         )
     }
-
     pub fn vector(id: EntityId, collection: impl Into<String>, vector: Vec<f32>) -> Self {
         Self::new(
             id,
@@ -934,25 +880,20 @@ impl UnifiedEntity {
             EntityData::Vector(Box::new(VectorData::new(vector))),
         )
     }
-
     pub fn add_embedding(&mut self, slot: EmbeddingSlot) {
         self.embeddings_mut().push(slot);
         self.touch();
     }
-
     pub fn add_cross_ref(&mut self, cross_ref: CrossRef) {
         self.cross_refs_mut().push(cross_ref);
         self.touch();
     }
-
     pub fn get_embedding(&self, name: &str) -> Option<&EmbeddingSlot> {
         self.embeddings().iter().find(|e| e.name == name)
     }
-
     fn touch(&mut self) {
         self.updated_at = current_unix_secs();
     }
-
     pub fn is_stale(&self, max_age_secs: u64) -> bool {
         let now = current_unix_secs();
         now.saturating_sub(self.updated_at) > max_age_secs
@@ -985,7 +926,6 @@ impl CrossRef {
             created_at: current_unix_secs(),
         }
     }
-
     pub fn with_weight(
         source: EntityId,
         target: EntityId,
@@ -1031,11 +971,9 @@ impl RefType {
             _ => None,
         }
     }
-
     pub fn is_symmetric(&self) -> bool {
         matches!(self, Self::SimilarTo | Self::RelatedTo)
     }
-
     pub fn to_byte(&self) -> u8 {
         match self {
             Self::RowToNode => 0,
@@ -1054,7 +992,6 @@ impl RefType {
             Self::DependsOn => 13,
         }
     }
-
     pub fn from_byte(byte: u8) -> Self {
         match byte {
             0 => Self::RowToNode,
@@ -1111,28 +1048,24 @@ impl UnifiedEntity {
             properties.into_iter().map(|(k, v)| (k.into(), v)).collect();
         Self::graph_node(id, label, node_type, props)
     }
-
     pub fn into_row(self) -> Option<RowData> {
         match self.data {
             EntityData::Row(r) => Some(r),
             _ => None,
         }
     }
-
     pub fn into_node(self) -> Option<NodeData> {
         match self.data {
             EntityData::Node(n) => Some(*n),
             _ => None,
         }
     }
-
     pub fn into_edge(self) -> Option<EdgeData> {
         match self.data {
             EntityData::Edge(e) => Some(*e),
             _ => None,
         }
     }
-
     pub fn into_vector(self) -> Option<VectorData> {
         match self.data {
             EntityData::Vector(v) => Some(*v),
@@ -1144,7 +1077,6 @@ impl UnifiedEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn kv_shape_is_independent_of_column_storage() {
         for (fields, expected) in [
@@ -1170,7 +1102,6 @@ mod tests {
             assert!(!row.has_kv_shape());
         }
     }
-
     #[test]
     fn test_entity_creation() {
         let id = EntityId::new(1);
@@ -1180,33 +1111,27 @@ mod tests {
             100,
             vec![Value::text("alice".to_string()), Value::Integer(25)],
         );
-
         assert!(entity.data.is_row());
         assert_eq!(entity.kind.storage_type(), "table");
         assert_eq!(entity.kind.collection(), "users");
     }
-
     #[test]
     fn test_cross_refs() {
         let id1 = EntityId::new(1);
         let id2 = EntityId::new(2);
-
         let cross_ref = CrossRef::new(id1, id2, "nodes", RefType::RowToNode);
         assert_eq!(cross_ref.source, id1);
         assert_eq!(cross_ref.target, id2);
         assert_eq!(cross_ref.ref_type.inverse(), Some(RefType::NodeToRow));
     }
-
     #[test]
     fn test_sparse_vector() {
         let sparse = SparseVector::new(vec![0, 5, 10], vec![1.0, 2.0, 3.0], 100);
-
         assert_eq!(sparse.nnz(), 3);
         assert_eq!(sparse.get(5), 2.0);
         assert_eq!(sparse.get(3), 0.0);
         assert!(sparse.sparsity() > 0.9);
     }
-
     #[test]
     fn test_embedding_slots() {
         let mut entity = UnifiedEntity::table_row(
@@ -1215,18 +1140,15 @@ mod tests {
             1,
             vec![Value::text("Hello world".to_string())],
         );
-
         entity.add_embedding(EmbeddingSlot::new(
             "content",
             vec![0.1, 0.2, 0.3],
             "text-embedding-3-small",
         ));
-
         assert_eq!(entity.embeddings().len(), 1);
         assert!(entity.get_embedding("content").is_some());
         assert!(entity.get_embedding("summary").is_none());
     }
-
     #[test]
     fn unified_entity_packs_hot_scan_header_inside_first_cache_line() {
         assert_eq!(std::mem::offset_of!(UnifiedEntity, id), 0);
@@ -1236,7 +1158,6 @@ mod tests {
         assert_eq!(std::mem::offset_of!(UnifiedEntity, logical_id_raw), 32);
         assert!(std::mem::offset_of!(UnifiedEntity, logical_id_raw) + 8 <= 64);
     }
-
     #[test]
     fn from_decoded_matches_new_semantics_without_clock_overwrite() {
         let schema = Arc::new(vec!["id".to_string(), "thread_id".to_string()]);
@@ -1263,7 +1184,6 @@ mod tests {
         via_new.sequence_id = 9;
         assert_eq!(decoded_columnar, via_new);
         assert_eq!(decoded_columnar.field_bloom, 0);
-
         let named_data = EntityData::Row(RowData::with_names(
             vec![Value::Integer(7), Value::text("t-1")],
             vec!["id".to_string(), "thread_id".to_string()],

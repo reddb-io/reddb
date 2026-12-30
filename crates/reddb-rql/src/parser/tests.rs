@@ -183,25 +183,21 @@ fn test_parse_create_graph_document_and_collection_forms() {
         (graph.name.as_str(), graph.collection_model),
         ("g", CollectionModel::GRAPH)
     );
-
     let document = parse_as!("CREATE DOCUMENT docs", CreateTable);
     assert_eq!(
         (document.name.as_str(), document.collection_model),
         ("docs", CollectionModel::Document)
     );
-
     let c = parse_as!("CREATE COLLECTION c KIND graph", CreateCollection);
     assert_eq!(
         (c.name.as_str(), c.kind.as_str(), c.if_not_exists),
         ("c", "graph", false)
     );
     assert!(c.allowed_signers.is_empty());
-
     assert_eq!(
         parse_as!("CREATE COLLECTION c KIND mystery", CreateCollection).kind,
         "mystery"
     );
-
     let turbo = parse_as!(
         "CREATE COLLECTION turbo_embeddings KIND vector.turbo DIM 1536 METRIC IP",
         CreateCollection
@@ -255,7 +251,6 @@ fn test_parse_create_graph_document_and_collection_forms() {
         ("audit_log", "blockchain")
     );
     assert!(chain.allowed_signers.is_empty());
-
     let pk = "33".repeat(32);
     let chain_signed = parse_as!(
         &format!("CREATE COLLECTION audit_log KIND blockchain SIGNED_BY ('{pk}')"),
@@ -263,7 +258,6 @@ fn test_parse_create_graph_document_and_collection_forms() {
     );
     assert_eq!(chain_signed.kind, "blockchain");
     assert_eq!(chain_signed.allowed_signers, [[0x33u8; 32]]);
-
     assert_as!(
         "CREATE HLL h PRECISION 14",
         ProbabilisticCommand,
@@ -312,7 +306,6 @@ fn test_parse_create_vector_forms() {
         parse_as!("CREATE VECTOR embeddings DIM 4 METRIC cosine", CreateVector).metric,
         DistanceMetric::Cosine
     );
-
     let err = parse("CREATE VECTOR embeddings DIM 4 METRIC unknown")
         .unwrap_err()
         .to_string();
@@ -364,13 +357,11 @@ fn test_parse_aggregate_keywords_as_column_identifiers() {
             .collect::<Vec<_>>(),
         expected
     );
-
     let insert = parse_as!(
         "INSERT INTO tw (word, count, sum, avg, min, max) VALUES ('wolf', 5, 6, 7, 8, 9)",
         Insert
     );
     assert_eq!(insert.columns, expected);
-
     let table = parse_as!(
         "SELECT count, sum, avg, min, max, SUM(count), AVG(avg), MIN(min), MAX(max) FROM tw",
         Table
@@ -808,13 +799,11 @@ fn test_parse_table_join_variants_and_from_subquery() {
         Join
     );
     assert!(join.join_type == JoinType::RightOuter && join.return_.len() == 2);
-
     let join = parse_as!(
         "FROM users u FULL OUTER JOIN profiles p ON u.id = p.user_id WHERE p.id IS NOT NULL",
         Join
     );
     assert!(join.join_type == JoinType::FullOuter && join.filter.is_some());
-
     let t = parse_as!("FROM ANY LIMIT $1 OFFSET $2", Table);
     assert!(
         t.limit.is_none()
@@ -822,10 +811,8 @@ fn test_parse_table_join_variants_and_from_subquery() {
             && t.offset.is_none()
             && t.offset_param == Some(1)
     );
-
     let join = parse_as!("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2", Join);
     assert!(join.join_type == JoinType::Cross && join.limit == Some(5) && join.offset == Some(2));
-
     let t = parse_as!(
         "FROM (SELECT id FROM users WHERE active = true) AS u RETURN u.id",
         Table
@@ -903,7 +890,6 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         op: CompareOp::Eq,
         value: Value::Integer(50),
     });
-
     for on in [
         "u.id = o.user_id AND o.total = 50",
         "o.total = 50 AND u.id = o.user_id",
@@ -1223,7 +1209,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     .auto_embed
     .expect("");
     assert!(ae.provider.is_empty() && ae.model.is_none());
-
     assert_as!("INSERT INTO payloads (tags, body) VALUES (['a', true, null], {'kind' = 'event', count: 2})", Insert, i if matches!(i.values[0].as_slice(), [Value::Array(_), Value::Json(_)]));
     assert_as!("INSERT INTO cache (key) VALUES ('k') WITH EXPIRES AT '1735689600000'", Insert, i if i.expires_at_ms == Some(1_735_689_600_000));
     assert_as!(
@@ -1252,7 +1237,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     assert_as!("ASK 'q' NOCACHE", Ask, a if matches!(a.cache, crate::ast::AskCacheClause::NoCache));
     assert_as!("ASK 'who owns passport FDD-12313?' PLAN", Ask, a if a.plan_only && !a.explain);
     assert_as!("EXPLAIN ASK 'q' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2", Ask, a if a.explain && a.provider.as_deref() == Some("openai") && a.limit == Some(3) && a.min_score == Some(0.7_f32) && a.depth == Some(2));
-
     let err = parse("ASK 'who owns passport FDD-12313?' AS RQL")
         .unwrap_err()
         .to_string();
@@ -1261,7 +1245,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("EXECUTE was removed") && err.contains("PLAN"));
-
     assert_parse_errs(&[
         "INSERT INTO docs (body) VALUES ('x') WITH UNKNOWN",
         "INSERT INTO docs (body) VALUES ('x') WITH TTL 1 parsec",
@@ -1297,7 +1280,6 @@ fn test_parse_dml_literal_value_array_and_object_branches() {
     assert!(
         matches!(lit("[PASSWORD('pw')]"), Value::Array(items) if matches!(items.as_slice(), [Value::Password(_)]))
     );
-
     let p = parse_json_val(&lit(
         "{'quoted': 'text', ident = 1, type: true, nested: {ok: false}, raw: {\"x\":1}, secret: SECRET('s')}",
     ));
@@ -1843,7 +1825,6 @@ fn test_parse_alter_table_rename_column() {
 #[test]
 fn test_parse_ddl_table_options_types_and_alter_forms() {
     use crate::ast::{ExplainFormat, PartitionKind};
-
     let legacy = Parser::new("CREATE TABLE legacy (id INT, body TEXT) WITH CONTEXT INDEX ON (body) WITH TIMESTAMPS = true WITH TTL 2 h")
         .unwrap()
         .parse_create_table_query()
@@ -1857,7 +1838,6 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         .parse_drop_table_query()
         .unwrap();
     assert!(matches!(legacy_drop, QueryExpr::DropTable(d) if d.name == "legacy" && d.if_exists));
-
     let t = parse_as!(
         "CREATE TABLE IF NOT EXISTS audit (id DECIMAL(10) PRIMARY KEY, tags ARRAY(TEXT), active BOOLEAN DEFAULT = true, score FLOAT DEFAULT = 1.5, deleted_at TEXT DEFAULT = null) WITH (tenant_by = 'tenant_id', append_only = true, timestamps = true, context_index = false)",
         CreateTable
@@ -1882,7 +1862,6 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         ],
         [Some("true"), Some("1.5"), Some("null")]
     );
-
     let t = parse_as!("CREATE TABLE events (id INT) PARTITION BY HASH (id) APPEND ONLY TENANT BY (metadata.tenant)", CreateTable);
     assert!(
         t.partition_by.expect("").kind == PartitionKind::Hash
@@ -1890,7 +1869,6 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
             && t.tenant_by.as_deref() == Some("METADATA.tenant")
     );
     assert_as!("EXPLAIN ALTER FOR CREATE TABLE users (id INT, email TEXT NOT NULL) FORMAT JSON", ExplainAlter, e if matches!(e.format, ExplainFormat::Json) && e.target.name == "users");
-
     let alter = parse_as!("ALTER TABLE users ADD nickname TEXT DEFAULT = 'n/a', DROP old_name, RENAME nickname TO display_name", AlterTable);
     assert!(matches!(
         alter.operations.as_slice(),
@@ -1922,7 +1900,6 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         parse_alter_op("ALTER TABLE users SET VERSIONED = true", "users"),
         AlterOperation::SetVersioned(true)
     ));
-
     assert_parse_errs(&[
         "CREATE TABLE bad (id INT NOT UNIQUE)",
         "CREATE TABLE bad (id INT DEFAULT = {})",
@@ -2189,13 +2166,11 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
         ),
         ("metrics", true, Some(2048), Some(5 * 60_000))
     );
-
     let ts = parse_as!(
         "CREATE TIMESERIES metrics DOWNSAMPLE 1.5h:raw, 10m:1m:sum",
         CreateTimeSeries
     );
     assert_eq!(ts.downsample_policies, ["1.5h:raw:avg", "10m:1m:sum"]);
-
     let ts = parse_as!(
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '2h' RETENTION 7 day",
         CreateTimeSeries
@@ -2216,7 +2191,6 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
         )
     );
     assert_as!("DROP HYPERTABLE IF EXISTS metrics", DropTimeSeries, ts if ts.name == "metrics" && ts.if_exists);
-
     assert_parse_errs(&[
         "CREATE TIMESERIES metrics RETENTION 1 fortnights",
         "CREATE TIMESERIES metrics RETENTION 1 MAX",
@@ -2364,7 +2338,6 @@ fn test_parse_create_queue_with_events_rejected() {
 #[test]
 fn test_parse_queue_control_and_group_command_forms() {
     use QueueCommand as Qc;
-
     assert_as!("CREATE QUEUE IF NOT EXISTS tasks WITH TTL 2.5 s", CreateQueue, q if q.name == "tasks" && q.if_not_exists && q.ttl_ms == Some(2_500));
     for (sql, expected_ttl_ms) in [
         ("CREATE QUEUE q_ms WITH TTL 10 ms", 10),
@@ -2376,7 +2349,6 @@ fn test_parse_queue_control_and_group_command_forms() {
         assert_eq!(parse_as!(sql, CreateQueue).ttl_ms, Some(expected_ttl_ms));
     }
     assert_as!("CREATE QUEUE retries MAXATTEMPTS 0 MAXSIZE 10", CreateQueue, q if q.max_attempts == 1 && q.max_size == Some(10));
-
     assert_as!("QUEUE PEEK tasks 5", QueueCommand, Qc::Peek { queue, count: 5 } if queue == "tasks");
     assert_as!("QUEUE PEEK tasks COUNT 5", QueueCommand, Qc::Peek { queue, count: 5 } if queue == "tasks");
     assert_as!("QUEUE PEEK tasks", QueueCommand, Qc::Peek { queue, count: 1 } if queue == "tasks");
@@ -2396,7 +2368,6 @@ fn test_parse_queue_control_and_group_command_forms() {
         "QUEUE MOVE FROM failed_jobs TO jobs WHERE attempts >= 3",
         "LIMIT",
     );
-
     let qs = parse_as!("SELECT id, payload, attempts, last_error, enqueued_at FROM QUEUE failed_jobs WHERE attempts >= 3 LIMIT 50", QueueSelect);
     assert_eq!((qs.queue.as_str(), qs.limit), ("failed_jobs", Some(50)));
     assert_eq!(
@@ -2404,7 +2375,6 @@ fn test_parse_queue_control_and_group_command_forms() {
         ["id", "payload", "attempts", "last_error", "enqueued_at"]
     );
     assert!(qs.filter.is_some());
-
     assert_as!("QUEUE GROUP CREATE tasks workers", QueueCommand, Qc::GroupCreate { queue, group } if queue == "tasks" && group == "workers");
     assert_as!(
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 10",
@@ -2441,7 +2411,6 @@ fn test_parse_queue_control_and_group_command_forms() {
         Qc::Pop { queue, side: QueueSide::Left, count: 3 } if queue == "tasks"
     );
     assert_as!("DROP QUEUE tasks", DropQueue, q if q.name == "tasks" && !q.if_exists);
-
     assert_parse_errs(&[
         "CREATE QUEUE q WITH TTL 5 fortnights",
         "QUEUE READ tasks workers CONSUMER worker1",
@@ -2599,7 +2568,6 @@ fn test_parse_hll_commands() {
 #[test]
 fn test_parse_auth_grant_revoke_and_alter_user_forms() {
     use crate::ast::{AlterUserAttribute as Attr, GrantObjectKind as Obj, GrantPrincipalRef as Pr};
-
     assert_as!("CREATE USER tenant1.alice WITH PASSWORD 'pw' ROLE write", CreateUser, s if s.tenant.as_deref() == Some("tenant1") && s.username == "alice" && s.password == "pw" && s.role == "write");
     assert_as!("GRANT ALL PRIVILEGES ON DATABASE maindb TO PUBLIC WITH GRANT OPTION", Grant, g if g.all && g.actions == ["ALL"] && g.object_kind == Obj::Database && g.objects[0].name == "maindb" && matches!(g.principals[0], Pr::Public) && g.with_grant_option);
     assert_as!(
@@ -2641,7 +2609,6 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
 #[test]
 fn test_parse_iam_policy_forms() {
     use crate::ast::PolicyPrincipalRef as Pp;
-
     assert_parse!("CREATE POLICY 'readonly' AS '{\"Statement\":[]}'", QueryExpr::CreateIamPolicy { id, json } if id == "readonly" && json == "{\"Statement\":[]}");
     assert_parse!("DROP POLICY 'readonly'", QueryExpr::DropIamPolicy { id } if id == "readonly");
     assert_parse!("ATTACH POLICY 'readonly' TO USER tenant1.alice", QueryExpr::AttachPolicy { policy_id, principal: Pp::User(u) } if policy_id == "readonly" && u.tenant.as_deref() == Some("tenant1") && u.username == "alice");
@@ -2688,7 +2655,6 @@ fn test_parse_auth_error_forms() {
 #[test]
 fn test_parse_migration_forms() {
     use crate::ast::ApplyMigrationTarget;
-
     assert_as!(
         "CREATE MIGRATION m2 DEPENDS ON m0, m1 BATCH 500 ROWS NO ROLLBACK AS CREATE TABLE accounts (id INTEGER)",
         CreateMigration,
@@ -2721,7 +2687,6 @@ fn test_parse_probabilistic_command_matrix() {
             assert_as!($sql, ProbabilisticCommand, $p if $g);
         };
     }
-
     pc!("CREATE HLL IF NOT EXISTS visitors", P::CreateHll { name, if_not_exists: true, .. } if name == "visitors");
     pc!("HLL COUNT visitors signups", P::HllCount { names } if names == ["visitors", "signups"]);
     pc!("HLL MERGE all_visitors visitors signups", P::HllMerge { dest, sources } if dest == "all_visitors" && sources == ["visitors", "signups"]);
@@ -2745,7 +2710,6 @@ fn test_parse_probabilistic_command_matrix() {
     pc!("CREATE SKETCH freqs2 DEPTH 3 WIDTH 512", P::CreateSketch { name, width: 512, depth: 3, if_not_exists: false } if name == "freqs2");
     pc!("CREATE FILTER seen2", P::CreateFilter { name, capacity: 100_000, if_not_exists: false } if name == "seen2");
     pc!("DROP FILTER seen2", P::DropFilter { name, if_exists: false } if name == "seen2");
-
     assert_parse_errs(&[
         "HLL DESCRIBE visitors",
         "SKETCH DESCRIBE freqs",
@@ -2921,7 +2885,6 @@ fn test_parse_row_level_security_ddl() {
 fn test_parse_fdw_ddl() {
     assert_as!("CREATE SERVER mycsv FOREIGN DATA WRAPPER csv OPTIONS (base_path '/data')", CreateServer, q if q.name == "mycsv" && q.wrapper == "csv" && q.options == [("base_path".into(), "/data".into())]);
     assert_as!("CREATE SERVER IF NOT EXISTS s2 FOREIGN DATA WRAPPER csv OPTIONS (a 'x', b 'y')", CreateServer, q if q.if_not_exists && q.options.len() == 2);
-
     let q = parse_as!("DROP SERVER mycsv", DropServer);
     assert_eq!(
         (q.name.as_str(), q.if_exists, q.cascade),
@@ -2929,7 +2892,6 @@ fn test_parse_fdw_ddl() {
     );
     let q = parse_as!("DROP SERVER IF EXISTS mycsv CASCADE", DropServer);
     assert_eq!((q.if_exists, q.cascade), (true, true));
-
     let q = parse_as!(
         "CREATE FOREIGN TABLE users (id INT, name TEXT) SERVER mycsv OPTIONS (path 'users.csv')",
         CreateForeignTable
@@ -2948,7 +2910,6 @@ fn test_parse_fdw_ddl() {
         (q.columns[0].name.as_str(), q.columns[1].name.as_str()),
         ("id", "name")
     );
-
     let q = parse_as!("DROP FOREIGN TABLE IF EXISTS users", DropForeignTable);
     assert_eq!((q.name.as_str(), q.if_exists), ("users", true));
 }
@@ -3344,7 +3305,6 @@ fn joins_are_limited_along_one_way_through_the_query() {
     };
     let select = |count: usize| format!("SELECT * FROM t{}", joins(count, cross));
     let half = MAX / 2;
-
     for (name, allowed, refused) in [
         (
             "ON",

@@ -136,25 +136,20 @@ impl<'a> PostingPlan<'a> {
             limits,
         }
     }
-
     fn retained_bytes(&self) -> usize {
         self.change_count
             .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
             .saturating_add(self.payload_bytes)
     }
-
     pub(super) fn entry_bytes(&self) -> Option<usize> {
         self.retained_bytes().checked_div(self.change_count)
     }
-
     pub(super) fn is_empty(&self) -> bool {
         self.change_count == 0
     }
-
     pub(super) fn len(&self) -> usize {
         self.change_count
     }
-
     fn bucket_mut(&mut self, tree: &'a Arc<BTree>) -> &mut TreePostingBucket<'a> {
         if let Some(pos) = self
             .buckets
@@ -171,7 +166,6 @@ impl<'a> PostingPlan<'a> {
         });
         self.buckets.last_mut().expect("pushed bucket")
     }
-
     pub(super) fn add(
         &mut self,
         tree: &'a Arc<BTree>,
@@ -207,7 +201,6 @@ impl<'a> PostingPlan<'a> {
         }
         Ok(true)
     }
-
     pub(super) fn matches_its_trees(&mut self) -> Result<bool, StoreError> {
         for bucket in &mut self.buckets {
             if !bucket.sorted {
@@ -245,7 +238,6 @@ impl<'a> PostingPlan<'a> {
         }
         Ok(true)
     }
-
     fn merge_preverified_added(
         &mut self,
         tree: &'a Arc<BTree>,
@@ -307,11 +299,9 @@ impl<'a> PostingPlan<'a> {
         bucket.added = merged;
         self.change_count += added_count;
     }
-
     pub(super) fn trees(&self) -> Vec<&'a Arc<BTree>> {
         self.buckets.iter().map(|bucket| bucket.tree).collect()
     }
-
     pub(super) fn apply(self) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
         let mut timing = PostingApplyTiming::default();
@@ -400,7 +390,6 @@ impl UnifiedStore {
         }
         self.btree_indices.read()
     }
-
     pub(super) fn prepare_sparse_cold_delta(
         &self,
         collection: &str,
@@ -541,12 +530,10 @@ impl UnifiedStore {
                 ids,
             )
         };
-
         let prep_started = std::time::Instant::now();
         let dense_rows = self.dense_checkpoint_rows(collection);
         let mut snapshot_revisions = snapshot_revisions;
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, true);
-
         let mut rows = HashMap::with_capacity(ids.len());
         let mut transactions = Vec::with_capacity(ids.len());
         let slot_count = 1 + secondary_handles.len();
@@ -564,14 +551,12 @@ impl UnifiedStore {
         let mut secondary_after: Vec<Option<Vec<u8>>> = Vec::with_capacity(secondary_handles.len());
         let mut superseded_during_prep: std::collections::HashSet<EntityId> =
             std::collections::HashSet::new();
-
         const MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES: usize = 2;
         const SPARSE_CATCHUP_MIN_ROWS: usize = 64;
         const PREWRITE_CHUNK_ROWS: usize = 256;
         const PREWRITE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
         const PREWRITE_MIN_TOTAL_BYTES: usize = 128 * 1024;
         const PREENCODED_ROW_META_COST: usize = 96;
-
         struct PrewriteStreamGuard<'a> {
             store: &'a UnifiedStore,
             pager: &'a Pager,
@@ -604,7 +589,6 @@ impl UnifiedStore {
         let mut overflow_chunk: Vec<(EntityId, Vec<u8>)> = Vec::new();
         let mut overflow_chunk_bytes = 0usize;
         let mut prewrite_ms = 0u64;
-
         let flush_overflow_chunk = |chunk: &mut Vec<(EntityId, Vec<u8>)>,
                                     chunk_bytes: &mut usize,
                                     rows: &mut HashMap<
@@ -723,7 +707,6 @@ impl UnifiedStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
             guard.io_failed = false;
             *prewrite_ms = prewrite_ms.saturating_add(started.elapsed().as_millis() as u64);
-
             if batch.first_oversize.is_some() || batch.cells.len() != chunk.len() {
                 for &(pid, _) in &batch.overflow_proofs {
                     guard.page_ids.push(pid);
@@ -733,7 +716,6 @@ impl UnifiedStore {
                 *chunk_bytes = 0;
                 return Ok(());
             }
-
             let mut proof_cursor = 0usize;
             let mut batch_pages = 0usize;
             for ((id, _raw_bytes), (idx, cell)) in chunk.drain(..).zip(batch.cells) {
@@ -783,9 +765,7 @@ impl UnifiedStore {
             *chunk_bytes = 0;
             Ok(())
         };
-
         let mut pending_ids = ids;
-
         for pass in 0..=MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES {
             let mut row_work: Vec<(
                 EntityId,
@@ -818,7 +798,6 @@ impl UnifiedStore {
                 Some(r) => (0u8, r.lane, r.offset, id.raw()),
                 None => (1u8, 0u8, 0u64, id.raw()),
             });
-
             let mut pass_added = 0usize;
             for (id, reference, cached) in row_work {
                 let metadata = manager.get_metadata(id);
@@ -1049,7 +1028,6 @@ impl UnifiedStore {
             }
         }
         let verify_ms = prep_started.elapsed().as_millis() as u64;
-
         if rows.is_empty() {
             return Ok(None);
         }
@@ -1108,7 +1086,6 @@ impl UnifiedStore {
         } else {
             None
         };
-
         if verify_ms + probe_ms + presync_ms
             >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS
         {
@@ -1123,7 +1100,6 @@ impl UnifiedStore {
                 "prepared off-lock sparse cold delta"
             );
         }
-
         let data_tree_ptr = Arc::as_ptr(&data_tree) as usize;
         let data_root = data_tree.root_page_id();
         let keys_tree_ptr = Arc::as_ptr(&keys_tree) as usize;
@@ -1142,7 +1118,6 @@ impl UnifiedStore {
             .collect();
         drop(keys_tree);
         drop(data_tree);
-
         self.volume_deltas.note_off_lock_prepared();
         Ok(Some(PreparedSparseDelta {
             collection: collection.to_owned(),
@@ -1169,7 +1144,6 @@ impl UnifiedStore {
             prewrite_epoch,
         }))
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_cold_row_tree(
         &self,
@@ -1354,7 +1328,6 @@ impl UnifiedStore {
                             );
                             Some((prep, superseded))
                         });
-
                         let mut preverified_rows: Option<
                             HashMap<EntityId, super::checkpoint_delta::PreverifiedSparseRow>,
                         > = None;
@@ -1377,7 +1350,6 @@ impl UnifiedStore {
                                     Some((payload.pre_verified_postings, superseded));
                             }
                         }
-
                         let mut published = tree.sorted_probe();
                         let mut secondary_after: Vec<Option<Vec<u8>>> =
                             Vec::with_capacity(keys.secondary.len());
@@ -1717,12 +1689,10 @@ mod lock_order_tests {
     use std::cell::Cell;
     use std::sync::mpsc;
     use std::time::Duration;
-
     pub(super) const LIMIT: Duration = Duration::from_secs(10);
     thread_local! {
         pub(super) static AT_TREES: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
     }
-
     #[test]
     fn sparse_preparation_does_not_block_publication_while_waiting_for_trees() {
         let directory = tempfile::tempdir().unwrap();
@@ -1749,7 +1719,6 @@ mod lock_order_tests {
         }
         runtime.checkpoint().unwrap();
         insert(3000);
-
         let store = runtime.db().store();
         let docs = store.get_collection("docs").unwrap();
         assert!(docs.has_backing());
@@ -1796,7 +1765,6 @@ mod catalog_count_tests {
     use crate::runtime::mvcc::set_current_connection_id;
     use crate::{RedDBOptions, RedDBRuntime};
     use std::path::Path;
-
     fn open(path: &Path) -> RedDBRuntime {
         let mut rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -1809,12 +1777,10 @@ mod catalog_count_tests {
         rt.stop_background_tasks_for_test();
         rt
     }
-
     fn run(rt: &RedDBRuntime, connection: u64, sql: &str) {
         set_current_connection_id(connection);
         rt.exec(sql);
     }
-
     fn assert_count(rt: &RedDBRuntime, visible: usize) {
         set_current_connection_id(1);
         let rows = rt.rows("SELECT id FROM c ORDER BY id");
@@ -1835,7 +1801,6 @@ mod catalog_count_tests {
             .unwrap()
             .expect("");
     }
-
     #[derive(Clone, Copy)]
     enum Outcome {
         Open,
@@ -1843,7 +1808,6 @@ mod catalog_count_tests {
         Commit,
         CommitAfterCut,
     }
-
     fn exercise(first_cut_open: bool, finish: Outcome, delete: bool, extra_insert: bool) {
         let original = crate::runtime::execution_context::current_connection_id();
         let dir = tempfile::tempdir().unwrap();
@@ -1916,22 +1880,18 @@ mod catalog_count_tests {
         assert_eq!(ids.len(), usize::from(committed));
         set_current_connection_id(original);
     }
-
     #[test]
     fn b145b_committed_inserts_are_counted() {
         exercise(false, Outcome::Commit, false, true);
     }
-
     #[test]
     fn b145b_open_inserts_stay_out_of_the_catalog() {
         exercise(false, Outcome::Open, false, true);
     }
-
     #[test]
     fn b145b_rolled_back_inserts_stay_out_of_the_catalog() {
         exercise(false, Outcome::Rollback, false, true);
     }
-
     #[test]
     fn b145b_sparse_delta_after_first_base_with_pending_inserts() {
         for outcome in [Outcome::Open, Outcome::Rollback, Outcome::CommitAfterCut] {
@@ -1940,12 +1900,10 @@ mod catalog_count_tests {
             }
         }
     }
-
     #[test]
     fn b145b_insert_committed_after_a_cut_enters_the_next_count() {
         exercise(false, Outcome::CommitAfterCut, false, true);
     }
-
     #[test]
     fn b145b_pending_delete_keeps_its_physical_key() {
         exercise(false, Outcome::CommitAfterCut, true, true);

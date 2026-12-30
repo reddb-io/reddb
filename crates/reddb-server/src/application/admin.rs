@@ -27,38 +27,30 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
     pub fn new(runtime: &'a P) -> Self {
         Self { runtime }
     }
-
     pub fn set_index_enabled(&self, name: &str, enabled: bool) -> RedDBResult<PhysicalIndexState> {
         self.runtime.set_index_enabled(name, enabled)
     }
-
     pub fn mark_index_building(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
         self.runtime.mark_index_building(name)
     }
-
     pub fn fail_index(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
         self.runtime.fail_index(name)
     }
-
     pub fn mark_index_stale(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
         self.runtime.mark_index_stale(name)
     }
-
     pub fn mark_index_ready(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
         self.runtime.mark_index_ready(name)
     }
-
     pub fn warmup_index(&self, name: &str) -> RedDBResult<PhysicalIndexState> {
         self.runtime.warmup_index_with_lifecycle(name)
     }
-
     pub fn rebuild_indexes(
         &self,
         collection: Option<&str>,
     ) -> RedDBResult<Vec<PhysicalIndexState>> {
         self.runtime.rebuild_indexes_with_lifecycle(collection)
     }
-
     pub fn save_graph_projection(
         &self,
         name: impl Into<String>,
@@ -67,26 +59,21 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
     ) -> RedDBResult<PhysicalGraphProjection> {
         self.runtime.save_graph_projection(name, projection, source)
     }
-
     pub fn mark_graph_projection_materializing(
         &self,
         name: &str,
     ) -> RedDBResult<PhysicalGraphProjection> {
         self.runtime.mark_graph_projection_materializing(name)
     }
-
     pub fn materialize_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
         self.runtime.materialize_graph_projection(name)
     }
-
     pub fn fail_graph_projection(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
         self.runtime.fail_graph_projection(name)
     }
-
     pub fn mark_graph_projection_stale(&self, name: &str) -> RedDBResult<PhysicalGraphProjection> {
         self.runtime.mark_graph_projection_stale(name)
     }
-
     pub fn save_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -96,7 +83,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         self.runtime
             .save_analytics_job(kind, projection_name, metadata)
     }
-
     pub fn start_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -106,7 +92,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         self.runtime
             .start_analytics_job(kind, projection_name, metadata)
     }
-
     pub fn queue_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -116,7 +101,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         self.runtime
             .queue_analytics_job(kind, projection_name, metadata)
     }
-
     pub fn fail_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -126,7 +110,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         self.runtime
             .fail_analytics_job(kind, projection_name, metadata)
     }
-
     pub fn mark_analytics_job_stale(
         &self,
         kind: impl Into<String>,
@@ -136,7 +119,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         self.runtime
             .mark_analytics_job_stale(kind, projection_name, metadata)
     }
-
     pub fn complete_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -146,7 +128,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         self.runtime
             .complete_analytics_job(kind, projection_name, metadata)
     }
-
     pub fn build_serverless_warmup_plan(
         &self,
         index_statuses: &[CatalogIndexStatus],
@@ -159,7 +140,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
         include_native_artifacts: bool,
     ) -> ServerlessWarmupPlan {
         let mut plan = ServerlessWarmupPlan::default();
-
         if include_indexes {
             for status in index_statuses {
                 if !status.declared {
@@ -170,7 +150,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
                 }
             }
         }
-
         if include_graph_projections {
             for status in graph_projection_statuses {
                 if !status.declared {
@@ -185,7 +164,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
                 }
             }
         }
-
         if include_analytics_jobs {
             for status in analytics_job_statuses {
                 if !status.declared {
@@ -199,7 +177,6 @@ impl<'a, P: RuntimeAdminPort + ?Sized> AdminUseCases<'a, P> {
                 }
             }
         }
-
         plan.includes_native_artifacts = include_native_artifacts;
         plan
     }

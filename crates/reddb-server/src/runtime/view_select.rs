@@ -24,7 +24,6 @@ pub(super) fn select_from_view(
         body if whole && outer_filter(&outer).is_none() && !has_window(&outer) => return body,
         body => return derived(outer, body),
     };
-
     let columns = ViewColumns::new(&outer, &body, from_around);
     let filters_rows = only_filters_and_projects(&body);
     if filters_rows {
@@ -240,11 +239,9 @@ impl<'a> ViewColumns<'a> {
         }
         columns
     }
-
     fn is_relation(&self, table: &str) -> bool {
         self.relation.iter().any(|name| name == table)
     }
-
     fn unqualified(&self, field: &FieldRef) -> FieldRef {
         match field {
             FieldRef::TableColumn { table, column } if self.is_relation(table) => {
@@ -253,7 +250,6 @@ impl<'a> ViewColumns<'a> {
             field => field.clone(),
         }
     }
-
     fn source(&self, field: &FieldRef) -> Option<FieldRef> {
         let field = self.unqualified(field);
         let name = name_of(&field);
@@ -267,12 +263,10 @@ impl<'a> ViewColumns<'a> {
             None => self.rest.then_some(field),
         }
     }
-
     fn row_id(&self, field: &FieldRef) -> Option<FieldRef> {
         let rid = FieldRef::column("", "rid");
         (!self.named.contains_key("rid") && self.unqualified(field) == rid).then_some(rid)
     }
-
     fn reads_row_id(&self, statement: &QueryExpr) -> bool {
         let is_join = matches!(statement, QueryExpr::Join(_));
         let reads = SelectReads::of(statement);
@@ -286,12 +280,10 @@ impl<'a> ViewColumns<'a> {
                 (named || !is_join) && self.row_id(field).is_some()
             })
     }
-
     fn is_unchanged(&self, field: &FieldRef) -> bool {
         *field == FieldRef::column("", "*")
             || self.source(field).as_ref() == Some(&self.unqualified(field))
     }
-
     fn cover(&self, statement: &QueryExpr, may_have: &dyn Fn(&str) -> bool) -> bool {
         let scopes = relation_scopes_for_query(statement);
         let covers = |field: &FieldRef| {
@@ -337,7 +329,6 @@ impl<'a> ViewColumns<'a> {
         }
         true
     }
-
     fn on_table(&self, filter: &Expr) -> Option<Expr> {
         let mut filter = filter.clone();
         let mut known = true;
@@ -352,7 +343,6 @@ impl<'a> ViewColumns<'a> {
         });
         (known && moved.is_ok()).then_some(filter)
     }
-
     fn all_unchanged(&self, expr: &Expr, outputs: &HashSet<&str>) -> bool {
         let mut unchanged = true;
         visit_expr(expr, &mut |part| match part {
@@ -366,7 +356,6 @@ impl<'a> ViewColumns<'a> {
         });
         unchanged
     }
-
     fn nested_unchanged(&self, query: &QueryExpr, around: &[String]) -> bool {
         let mut scopes = relation_scopes_for_query(query);
         scopes.extend_from_slice(around);
@@ -407,7 +396,6 @@ fn merged(outer: &TableQuery, body: &TableQuery, columns: &ViewColumns) -> Optio
     if !columns_unchanged(outer, columns) {
         return None;
     }
-
     let mut body = body.clone();
     let mut merged = outer.clone();
     merged.alias = body.alias.clone();

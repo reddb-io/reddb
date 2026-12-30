@@ -27,34 +27,26 @@ fn eval_bool(rt: &RedDBRuntime, sql: &str) -> bool {
 #[test]
 fn try_advisory_lock_succeeds_then_blocks_other_conn() {
     let rt = rt();
-
     set_current_connection_id(501);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
-
     set_current_connection_id(502);
     assert!(!eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
-
     set_current_connection_id(501);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(42)"));
-
     set_current_connection_id(502);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
     eval_bool(&rt, "SELECT pg_advisory_unlock(42)");
-
     clear_current_connection_id();
 }
 
 #[test]
 fn unlock_by_non_owner_returns_false() {
     let rt = rt();
-
     set_current_connection_id(601);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(7)"));
-
     set_current_connection_id(602);
     assert!(!eval_bool(&rt, "SELECT pg_advisory_unlock(7)"));
-
     set_current_connection_id(601);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(7)"));
     clear_current_connection_id();
@@ -67,7 +59,6 @@ fn unlock_all_drops_every_held_lock() {
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(30)"));
-
     let result = rt.exec("SELECT pg_advisory_unlock_all()");
     match result.result.records[0].iter_fields().next().unwrap().1 {
         Value::Integer(n) => assert_eq!(*n, 3),
@@ -77,14 +68,12 @@ fn unlock_all_drops_every_held_lock() {
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
     let _ = rt.exec("SELECT pg_advisory_unlock_all()");
-
     clear_current_connection_id();
 }
 
 #[test]
 fn blocking_advisory_lock_waits_for_release() {
     let rt = rt();
-
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(99)"));
     let rt_c = Arc::clone(&rt);
@@ -101,13 +90,11 @@ fn blocking_advisory_lock_waits_for_release() {
     thread::sleep(Duration::from_millis(100));
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(99)"));
-
     let worker_owned = if handle.join().expect("") {
         true
     } else {
         false
     };
     assert!(worker_owned);
-
     clear_current_connection_id();
 }

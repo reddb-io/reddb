@@ -145,7 +145,6 @@ fn an_export_leaves_the_server_healthy() {
         }
         runtime.exec("INSERT INTO items (id, name) VALUES (3, 'three')");
         check(&runtime, 3, "after a write");
-
         let killed = root.path().join("killed");
         copy_folder(&folder, &killed);
         let restarted = RedDBRuntime::with_options(options(killed.join("data.rdb"))).expect("");

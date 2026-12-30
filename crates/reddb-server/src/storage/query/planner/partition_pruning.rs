@@ -480,11 +480,9 @@ fn hash_child_matches_slot(child: &HashChild, slot: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn pint(v: i64) -> PruneValue {
         PruneValue::Int(v)
     }
-
     fn range_child(name: &str, low: Option<i64>, high_exclusive: Option<i64>) -> RangeChild {
         RangeChild {
             name: name.to_string(),
@@ -492,28 +490,24 @@ mod tests {
             high_exclusive: high_exclusive.map(pint),
         }
     }
-
     fn spec_range() -> PrunePartitioning {
         PrunePartitioning {
             kind: PruneKind::Range,
             column: "ts".to_string(),
         }
     }
-
     fn spec_list() -> PrunePartitioning {
         PrunePartitioning {
             kind: PruneKind::List,
             column: "region".to_string(),
         }
     }
-
     fn spec_hash() -> PrunePartitioning {
         PrunePartitioning {
             kind: PruneKind::Hash,
             column: "user_id".to_string(),
         }
     }
-
     #[test]
     fn range_keeps_only_chunks_overlapping_equality() {
         let children = vec![
@@ -528,7 +522,6 @@ mod tests {
         };
         assert_eq!(prune_range(&spec_range(), &children, &pred), vec!["c1"]);
     }
-
     #[test]
     fn range_handles_greater_than_predicate() {
         let children = vec![
@@ -544,7 +537,6 @@ mod tests {
         let kept = prune_range(&spec_range(), &children, &pred);
         assert_eq!(kept, vec!["c1", "c2"]);
     }
-
     #[test]
     fn range_handles_between_via_and() {
         let children = vec![
@@ -568,7 +560,6 @@ mod tests {
         let kept = prune_range(&spec_range(), &children, &pred);
         assert_eq!(kept, vec!["c1", "c2"]);
     }
-
     #[test]
     fn range_conservative_when_predicate_on_different_column() {
         let children = vec![range_child("c0", Some(0), Some(100))];
@@ -579,7 +570,6 @@ mod tests {
         };
         assert_eq!(prune_range(&spec_range(), &children, &pred), vec!["c0"]);
     }
-
     #[test]
     fn range_handles_unbounded_children() {
         let children = vec![
@@ -595,7 +585,6 @@ mod tests {
         let kept = prune_range(&spec_range(), &children, &pred);
         assert_eq!(kept, vec!["mid", "future"]);
     }
-
     #[test]
     fn range_in_clause_bounds() {
         let children = vec![
@@ -610,7 +599,6 @@ mod tests {
         let kept = prune_range(&spec_range(), &children, &pred);
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
     }
-
     #[test]
     fn list_prunes_non_matching_value_sets() {
         let children = vec![
@@ -634,7 +622,6 @@ mod tests {
         };
         assert_eq!(prune_list(&spec_list(), &children, &pred), vec!["eu"]);
     }
-
     #[test]
     fn list_handles_in_clause() {
         let children = vec![
@@ -658,7 +645,6 @@ mod tests {
         let kept = prune_list(&spec_list(), &children, &pred);
         assert_eq!(kept, vec!["a", "c"]);
     }
-
     #[test]
     fn list_keeps_all_when_predicate_is_opaque() {
         let children = vec![ListChild {
@@ -668,7 +654,6 @@ mod tests {
         let pred = PrunePredicate::Opaque;
         assert_eq!(prune_list(&spec_list(), &children, &pred), vec!["x"]);
     }
-
     #[test]
     fn hash_routes_to_single_partition_on_equality() {
         let children = vec![
@@ -701,7 +686,6 @@ mod tests {
         let kept = prune_hash(&spec_hash(), &children, &pred);
         assert_eq!(kept.len(), 1);
     }
-
     #[test]
     fn hash_keeps_all_without_equality() {
         let children = vec![
@@ -724,7 +708,6 @@ mod tests {
         let kept = prune_hash(&spec_hash(), &children, &pred);
         assert_eq!(kept.len(), 2);
     }
-
     #[test]
     fn and_tightens_across_child_predicates() {
         let children = vec![
@@ -746,7 +729,6 @@ mod tests {
         ]);
         assert_eq!(prune_range(&spec_range(), &children, &pred), vec!["c1"]);
     }
-
     #[test]
     fn or_widens_across_child_predicates() {
         let children = vec![
@@ -769,18 +751,15 @@ mod tests {
         let kept = prune_range(&spec_range(), &children, &pred);
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
     }
-
     #[test]
     fn hash_pruning_matches_canonical_blake3_golden_vectors() {
         use reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS;
-
         for &(raw_key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {
             let Ok(text_key) = std::str::from_utf8(raw_key) else {
                 continue;
             };
             let value = PruneValue::Text(text_key.to_owned());
             assert_eq!(hash_prune_value_slot(&value), Some(expected_slot));
-
             for modulus in [1u32, 3, 4, 7, 16, 64] {
                 let children: Vec<HashChild> = (0..modulus)
                     .map(|remainder| HashChild {
@@ -885,11 +864,8 @@ mod tests {
             vec!["match", "zero_mod"]
         );
     }
-
     #[test]
     fn hash_pruning_matches_partition_catalog_prune_for_query() {
-        use std::collections::BTreeSet;
-
         use crate::cluster::partitioning::{
             uniform_slot_bindings, CompositeKeyPrefix, CompositePartitionScheme,
             LogicalPartitionId, PartitionCatalog, PartitionLevel, PartitionPredicates,
@@ -897,7 +873,7 @@ mod tests {
         use crate::cluster::placement_policy::{
             resolve_effective_policy, DurabilityFloor, PlacementPolicyLayer,
         };
-
+        use std::collections::BTreeSet;
         let bucket_count: u16 = 8;
         let scheme = CompositePartitionScheme::new(vec![PartitionLevel::Hash {
             column: "user_id".to_owned(),
@@ -933,7 +909,6 @@ mod tests {
                 bindings,
             )
             .expect("");
-
         let children: Vec<HashChild> = (0..u32::from(bucket_count))
             .map(|remainder| HashChild {
                 name: format!("h{remainder}"),
@@ -941,7 +916,6 @@ mod tests {
                 remainder,
             })
             .collect();
-
         let cases = [
             PruneValue::Int(-7),
             PruneValue::Int(0),
@@ -960,7 +934,6 @@ mod tests {
             PruneValue::Bool(true),
             PruneValue::Bool(false),
         ];
-
         for value in cases {
             let pred = PrunePredicate::Compare {
                 column: "user_id".into(),
@@ -969,7 +942,6 @@ mod tests {
             };
             let kept = prune_hash(&spec_hash(), &children, &pred);
             assert_eq!(kept.len(), 1);
-
             let key_bytes = prune_value_shard_key_bytes(&value).expect("");
             let plan = catalog
                 .prune_for_query(&PartitionPredicates {

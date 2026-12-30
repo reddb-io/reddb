@@ -100,10 +100,8 @@ fn red_tables_exposes_table_shaped_columns() {
     exec(&rt, "CREATE INDEX orders_customer ON orders (customer)");
     exec(&rt, "INSERT INTO orders (id, customer) VALUES (1, 'alice')");
     exec(&rt, "INSERT INTO orders (id, customer) VALUES (2, 'bob')");
-
     let result = select(&rt, "SELECT * FROM red.tables");
     assert_columns(&result.result.columns, &TABLE_COLUMNS);
-
     let orders = find_row(&result.result.records, "orders").expect("");
     assert_eq!(uint(orders, "row_count"), 2);
     assert!(uint(orders, "column_count") >= 2);
@@ -118,7 +116,6 @@ fn red_tables_skips_documents_and_kv() {
     exec(&rt, "CREATE TABLE plain_table (id INT)");
     exec(&rt, "CREATE DOCUMENT plain_docs");
     exec(&rt, "CREATE KV plain_kv");
-
     let result = select(&rt, "SELECT name FROM red.tables");
     let names = names(&result.result.records);
     assert!(names.contains("plain_table"));
@@ -136,10 +133,8 @@ fn red_documents_exposes_document_shaped_columns() {
         ({"event":"click","path":"/"}),
         ({"event":"view","path":"/about"})"#,
     );
-
     let result = select(&rt, "SELECT * FROM red.documents");
     assert_columns(&result.result.columns, &DOCUMENT_COLUMNS);
-
     let events = find_row(&result.result.records, "events").expect("");
     assert_eq!(uint(events, "document_count"), 2);
     assert!(uint(events, "inferred_field_count") >= 1);
@@ -153,7 +148,6 @@ fn red_documents_skips_tables_and_kv() {
     exec(&rt, "CREATE TABLE table_only (id INT)");
     exec(&rt, "CREATE DOCUMENT doc_only");
     exec(&rt, "CREATE KV kv_only");
-
     let result = select(&rt, "SELECT name FROM red.documents");
     let names = names(&result.result.records);
     assert!(names.contains("doc_only"));
@@ -167,10 +161,8 @@ fn red_kv_exposes_kv_shaped_columns() {
     exec(&rt, "CREATE KV settings");
     exec(&rt, "KV PUT settings.'tenant:mode' = 'dark'");
     exec(&rt, "KV PUT settings.'tenant:theme' = 'midnight'");
-
     let result = select(&rt, "SELECT * FROM red.kv");
     assert_columns(&result.result.columns, &KV_COLUMNS);
-
     let settings = find_row(&result.result.records, "settings").expect("");
     assert!(uint(settings, "entries") >= 2);
     assert!(boolean(settings, "supports_prefix_scan"));
@@ -185,7 +177,6 @@ fn red_kv_skips_tables_and_documents() {
     exec(&rt, "CREATE TABLE only_table (id INT)");
     exec(&rt, "CREATE DOCUMENT only_docs");
     exec(&rt, "CREATE KV only_kv");
-
     let result = select(&rt, "SELECT name FROM red.kv");
     let names = names(&result.result.records);
     assert!(names.contains("only_kv"));
@@ -203,7 +194,6 @@ fn red_typed_relations_respect_tenant_scope() {
     );
     exec(&rt, "CREATE DOCUMENT acme_events");
     exec(&rt, "CREATE KV acme_kv");
-
     exec(&rt, "SET TENANT 'globex'");
     exec(
         &rt,
@@ -212,10 +202,8 @@ fn red_typed_relations_respect_tenant_scope() {
     let tables = names(&select(&rt, "SELECT name FROM red.tables").result.records);
     assert!(tables.contains("globex_orders"));
     assert!(!tables.contains("acme_orders"));
-
     let docs = names(&select(&rt, "SELECT name FROM red.documents").result.records);
     assert!(!docs.contains("acme_events"));
-
     let kv = names(&select(&rt, "SELECT name FROM red.kv").result.records);
     assert!(!kv.contains("acme_kv"));
     exec(&rt, "SET TENANT NULL");

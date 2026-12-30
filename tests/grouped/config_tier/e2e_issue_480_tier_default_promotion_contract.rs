@@ -53,7 +53,6 @@ fn phase_a_performance_routes_logs_into_red_subdir() {
         return;
     }
     let _rt = open_at_layout("phaseA_perf", StorageLayout::Performance);
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     let audit_path = audit.file_path().expect("");
     let slow_path = slow.file_path().expect("");
@@ -67,7 +66,6 @@ fn phase_a_max_routes_logs_into_red_subdir() {
         return;
     }
     let _rt = open_at_layout("phaseA_max", StorageLayout::Max);
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     assert!(matches!(audit, LogDestination::File(_)));
     assert!(matches!(slow, LogDestination::File(_)));
@@ -82,7 +80,6 @@ fn phase_a_minimal_and_standard_keep_stderr() {
     let (audit_min, slow_min) = tier_wiring::current_log_destinations();
     assert_eq!(audit_min, LogDestination::Stderr);
     assert_eq!(slow_min, LogDestination::Stderr);
-
     let _rt2 = open_at_layout("phaseA_std", StorageLayout::Standard);
     let (audit_std, slow_std) = tier_wiring::current_log_destinations();
     assert_eq!(audit_std, LogDestination::Stderr);
@@ -105,7 +102,6 @@ fn phase_b_fold_dwb_into_wal_remains_max_only() {
     }
     let _rt_std = open_at_layout("phaseB_fdw_std", StorageLayout::Standard);
     assert!(!fold_dwb_into_wal_enabled());
-
     reset_env();
     let _rt_max = open_at_layout("phaseB_fdw_max", StorageLayout::Max);
     assert!(fold_dwb_into_wal_enabled());
@@ -119,7 +115,6 @@ fn meta_json_and_seqn_journal_remain_max_only() {
     let _rt_std = open_at_layout("aux_std", StorageLayout::Standard);
     assert!(!meta_json_sidecar_enabled());
     assert!(!seqn_journal_enabled());
-
     reset_env();
     let _rt_max = open_at_layout("aux_max", StorageLayout::Max);
     assert!(meta_json_sidecar_enabled());
@@ -139,7 +134,6 @@ fn promoted_phase_a_log_routing_override_remains_available() {
     if crate::config_tier_shared::ran_in_clean_process() {
         return;
     }
-
     let override_dest = LogDestination::Syslog;
     let overrides = LayoutOverrides {
         logs: LogRoutingOverrides {
@@ -153,7 +147,6 @@ fn promoted_phase_a_log_routing_override_remains_available() {
         .with_layout(StorageLayout::Performance)
         .with_layout_overrides(overrides);
     let _rt = RedDBRuntime::with_options(options).expect("");
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     assert_eq!(audit, LogDestination::Syslog);
     assert_eq!(slow, LogDestination::Syslog);

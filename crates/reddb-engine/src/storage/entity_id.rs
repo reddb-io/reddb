@@ -7,7 +7,6 @@ impl EntityId {
     pub fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub fn raw(&self) -> u64 {
         self.0
     }

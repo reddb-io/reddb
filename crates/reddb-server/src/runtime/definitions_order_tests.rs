@@ -169,7 +169,6 @@ fn open_transactions_beside_definitions(server: Server) {
         }
     }
     drop(rt);
-
     for (statements, end, name, killed) in expected {
         let what = format!("{statements:?}, {end}");
         let rt = open(&killed.join("order.rdb"), server);
@@ -333,7 +332,6 @@ fn a_new_file_of_a_client_library_has_trees() {
     let killed = directory.path().join("killed");
     copy(&files, &killed);
     check(&open(&killed), 1, "after a kill");
-
     run(&rt, 1, "DROP TABLE before");
     run(&rt, 1, "CREATE TABLE before (id INT, name TEXT NOT NULL)");
     rt.checkpoint().expect("");

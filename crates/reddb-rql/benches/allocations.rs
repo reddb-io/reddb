@@ -21,19 +21,16 @@ unsafe impl GlobalAlloc for CountingAllocator {
         REQUESTED.fetch_add(layout.size(), Relaxed);
         unsafe { System.alloc(layout) }
     }
-
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         REQUESTED.fetch_add(layout.size(), Relaxed);
         unsafe { System.alloc_zeroed(layout) }
     }
-
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         REALLOCS.fetch_add(1, Relaxed);
         REQUESTED.fetch_add(size, Relaxed);
         unsafe { System.realloc(ptr, layout, size) }
     }
-
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }

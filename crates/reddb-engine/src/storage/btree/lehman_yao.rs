@@ -21,11 +21,9 @@ impl HighKey {
             bytes: bytes.into(),
         }
     }
-
     pub fn is_unbounded(&self) -> bool {
         self.bytes.is_empty()
     }
-
     pub fn should_follow_right_link(&self, key: &[u8]) -> bool {
         if self.bytes.is_empty() {
             return false;

@@ -14,7 +14,6 @@ fn slot_catalog_write_survives_atomic_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -26,7 +25,6 @@ fn slot_catalog_write_survives_atomic_crash_points() {
         initial_catalog()
             .write_to_path(plan.slots_path())
             .expect("");
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("primary_replica_slot_catalog_crash_child")
@@ -37,7 +35,6 @@ fn slot_catalog_write_survives_atomic_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let catalog = ReplicationSlotCatalog::read_from_path(plan.slots_path()).expect("");
         let slot = catalog
             .slots

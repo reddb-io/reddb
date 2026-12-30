@@ -38,7 +38,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub fn remove_old_row_copies(&self) -> io::Result<()> {
         let Some(mut manifest) = self.load_current()? else {
             return Ok(());
@@ -64,7 +63,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub fn verify_marker_only_for_recovery(&self) -> io::Result<()> {
         crate::bail_if!(
             self.vfs.exists(&self.root.join(NEXT_MANIFEST_FILE)),

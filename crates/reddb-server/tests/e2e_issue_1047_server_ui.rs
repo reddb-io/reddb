@@ -111,7 +111,6 @@ fn serves_bundle_root_and_assets_on_http_surface() {
         index.body,
         b"<!doctype html><html><head></head><body>red-ui</body></html>"
     );
-
     let js = http_get(handle.addr, "/app.js", None);
     assert_eq!(js.status, 200);
     assert_eq!(
@@ -119,7 +118,6 @@ fn serves_bundle_root_and_assets_on_http_surface() {
         Some("text/javascript; charset=utf-8")
     );
     assert_eq!(js.body, b"console.log('red-ui boot')");
-
     let css = http_get(handle.addr, "/assets/style.css", None);
     assert_eq!(css.status, 200);
     assert_eq!(css.content_type.as_deref(), Some("text/css; charset=utf-8"));
@@ -173,11 +171,9 @@ fn without_ui_flag_root_is_api_discovery() {
     let runtime = RedDBRuntime::in_memory().expect("");
     let server = RedDBServer::new(runtime);
     let handle = start_server(server);
-
     let root = http_get(handle.addr, "/", None);
     assert_eq!(root.status, 200);
     assert_eq!(root.content_type.as_deref(), Some("application/json"));
-
     let asset = http_get(handle.addr, "/app.js", None);
     assert_eq!(asset.status, 404);
 }

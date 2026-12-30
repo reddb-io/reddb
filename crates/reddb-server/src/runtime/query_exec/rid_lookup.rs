@@ -78,7 +78,6 @@ pub(super) fn try_execute_rid_in_lookup(
     ) {
         return Ok(None);
     }
-
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let Some(plan) = extract_rid_in_plan(filter, table_name, table_alias) else {
@@ -92,12 +91,10 @@ pub(super) fn try_execute_rid_in_lookup(
         plan.candidate_ids.is_sorted(),
         "invariant: extracted rid candidates must be sorted for leaf-sharing probe"
     );
-
     if plan.candidate_ids.is_empty() || query.limit == Some(0) {
         super::cluster_scatter_read_mark_enforced(table_name);
         return Ok(Some(Vec::new()));
     }
-
     let store = db.store();
     let Some(manager) = store.get_collection(table_name) else {
         return Ok(None);
@@ -114,7 +111,6 @@ pub(super) fn try_execute_rid_in_lookup(
         },
         None => None,
     };
-
     #[cfg(test)]
     {
         RID_IN_LOOKUP_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
@@ -122,7 +118,6 @@ pub(super) fn try_execute_rid_in_lookup(
             probes.set(probes.get().saturating_add(plan.candidate_ids.len() as u64));
         });
     }
-
     let required_columns = collect_required_columns(
         query,
         plan.residual_filter.as_ref(),
@@ -141,7 +136,6 @@ pub(super) fn try_execute_rid_in_lookup(
         plan.residual_filter.as_ref(),
         &required_columns,
     )?;
-
     let mut window_applied = false;
     if !query.order_by.is_empty() {
         crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
@@ -192,7 +186,6 @@ pub(super) fn try_execute_rid_in_lookup(
             Some(table_alias),
         )?;
     }
-
     if !window_applied {
         crate::runtime::window_phase::apply(
             Some(db),
@@ -202,7 +195,6 @@ pub(super) fn try_execute_rid_in_lookup(
             Some(table_alias),
         )?;
     }
-
     if let Some(offset) = query.offset {
         let offset = usize::try_from(offset).unwrap_or(usize::MAX);
         if offset < records.len() {
@@ -214,7 +206,6 @@ pub(super) fn try_execute_rid_in_lookup(
     if let Some(limit) = query.limit {
         records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     }
-
     let records = project_rid_records(
         db,
         records,
@@ -531,17 +522,14 @@ fn fetch_rid_candidates(
     } else {
         None
     };
-
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut other_versions = OtherRowVersions::new(&resolver, store, table_name);
     let (next_entity_id, _) = manager.identity_counters();
-
     let mut records: Vec<(usize, UnifiedRecord)> = Vec::with_capacity(candidate_ids.len());
     let mut seen_logical_ids: HashSet<EntityId> = HashSet::with_capacity(candidate_ids.len());
     let mut found = vec![false; candidate_ids.len()];
     let mut unresolved: Vec<(usize, EntityId)> = Vec::new();
     let mut failure: Option<RedDBError> = None;
-
     let mut accept_visible_entity = |position: usize, entity: &UnifiedEntity| -> RedDBResult<()> {
         crate::runtime::function_budget::charge(1)?;
         if !db.entity_visible_at_read(table_name, entity) {
@@ -651,7 +639,6 @@ fn fetch_rid_candidates(
             }
         }
     }
-
     records.sort_unstable_by_key(|(position, _)| *position);
     Ok(records.into_iter().map(|(_, record)| record).collect())
 }
@@ -760,14 +747,12 @@ mod tests {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::{RedDBOptions, RedDBRuntime};
     use std::time::Instant;
-
     struct ResetConnectionId;
     impl Drop for ResetConnectionId {
         fn drop(&mut self) {
             clear_current_connection_id();
         }
     }
-
     #[test]
     fn extract_rid_in_plan_handles_types_intersection_and_bounds() {
         let filter = Filter::And(
@@ -820,7 +805,6 @@ mod tests {
         };
         assert!(extract_rid_in_plan(&huge, "messages", "m").is_none());
     }
-
     #[test]
     fn rid_in_300_paged_10k_rows_exact_aliases_residual_order_limit_and_mvcc() {
         let _reset_conn = ResetConnectionId;
@@ -837,7 +821,6 @@ mod tests {
                      rank INT, \
                      note TEXT)",
             );
-
             for batch_start in (0..10_000_i64).step_by(500) {
                 let mut rows = Vec::with_capacity(500);
                 for i in batch_start..(batch_start + 500) {
@@ -908,14 +891,12 @@ mod tests {
         );
         runtime.invalidate_result_cache();
         let _warmup = runtime.exec_params(&hydrate_sql, &params);
-
         runtime.invalidate_result_cache();
         reset_rid_in_lookup_counters();
         let started = Instant::now();
         let res = runtime.exec_params(&hydrate_sql, &params);
         let elapsed_ms = started.elapsed().as_millis();
         let (hits, probes) = rid_in_lookup_counters();
-
         assert_eq!(hits, 1);
         assert_eq!(probes, 301);
         assert_eq!(res.result.stats.segments_scanned, 0);
@@ -923,7 +904,6 @@ mod tests {
         assert!(elapsed_ms < 10);
         #[cfg(debug_assertions)]
         assert!(elapsed_ms < 500);
-
         let mut got_ids: Vec<i64> = res
             .result
             .records
@@ -949,7 +929,6 @@ mod tests {
         let filtered = runtime.exec_params(&filtered_sql, &params);
         let (hits, _) = rid_in_lookup_counters();
         assert_eq!(hits, 1);
-
         let mut expected_active: Vec<(bool, i64, i64)> = expected_ids
             .iter()
             .copied()
@@ -981,13 +960,11 @@ mod tests {
         let mvcc_sql = format!(
             "SELECT id, status FROM messages WHERE rid IN ({first_rid}, {second_rid}) ORDER BY id ASC"
         );
-
         set_current_connection_id(2);
         runtime.exec("BEGIN");
         runtime.invalidate_result_cache();
         let before_in_txn = runtime.exec(&mvcc_sql);
         assert_eq!(before_in_txn.result.records.len(), 2);
-
         set_current_connection_id(1);
         runtime.exec(&format!(
             "UPDATE messages SET status = 'updated_v2' WHERE rid = {first_rid}"
@@ -1017,7 +994,6 @@ mod tests {
             "updated_v2"
         );
     }
-
     #[test]
     fn order_by_is_null_cte_materialized_and_sqlite_json_helpers_end_to_end() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
@@ -1049,7 +1025,6 @@ mod tests {
             .map(|r| r.get("id").expect("").plain_text())
             .collect();
         assert_eq!(mat_ids, vec!["1", "3"]);
-
         let cte_not_mat = runtime.exec(
             "WITH filtered AS NOT MATERIALIZED (SELECT id FROM items WHERE col IS NULL) \
                  SELECT id FROM filtered ORDER BY id ASC",
@@ -1061,7 +1036,6 @@ mod tests {
             .map(|r| r.get("id").expect("").plain_text())
             .collect();
         assert_eq!(not_mat_ids, vec!["2", "4"]);
-
         let recursive_mat = runtime.exec(
             "WITH RECURSIVE seq(x) AS MATERIALIZED ( \
                    SELECT 1 \
@@ -1107,11 +1081,9 @@ mod tests {
         assert_eq!(r1.get("items_len"), Some(&Value::Integer(3)));
         assert_eq!(r1.get("missing_len"), Some(&Value::Null));
         assert_eq!(r1.get("pg_type"), Some(&Value::text("object")));
-
         let r4 = &json_res.result.records[2];
         assert_eq!(r4.get("jtype"), Some(&Value::text("integer")));
         assert_eq!(r4.get("pg_type"), Some(&Value::text("number")));
-
         let invalid_res = runtime.exec("SELECT JSON_VALID(raw) AS valid FROM items WHERE id = 3");
         assert_eq!(
             invalid_res.result.records[0].get("valid"),

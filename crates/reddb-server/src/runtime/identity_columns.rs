@@ -125,7 +125,6 @@ impl RedDBRuntime {
         }
         Ok(ranges)
     }
-
     fn raise_identity_counters(&self, table: &str, columns: &[&ColumnDef]) -> RedDBResult<()> {
         let _one = COMPARING.lock();
         let Some(HighestNumbers { event, counters }) = self.unchecked_counters(table, columns)?
@@ -142,7 +141,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn open_counters<'a>(
         &self,
         columns: &[&'a ColumnDef],
@@ -171,7 +169,6 @@ impl RedDBRuntime {
             columns: open,
         }))
     }
-
     fn unchecked_counters(
         &self,
         table: &str,
@@ -212,7 +209,6 @@ impl RedDBRuntime {
             counters: counters.collect(),
         }))
     }
-
     fn read_highest_numbers(
         &self,
         table: &str,
@@ -239,7 +235,6 @@ impl RedDBRuntime {
         })?;
         Ok(())
     }
-
     pub fn identity_values(&self, table: &str) -> RedDBResult<Vec<(String, i64)>> {
         let Some(contract) = self.db().collection_contract_arc(table) else {
             return Ok(Vec::new());
@@ -260,7 +255,6 @@ impl RedDBRuntime {
         }
         Ok(values)
     }
-
     pub(crate) fn collect_explicit_identity_maxes(
         &self,
         table: &str,
@@ -296,7 +290,6 @@ impl RedDBRuntime {
             .filter_map(|(name, highest)| highest.map(|value| (name, value)))
             .collect()
     }
-
     pub(crate) fn advance_identity_counters_for_explicit_values(
         &self,
         table: &str,
@@ -346,14 +339,11 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use reddb_types::Value;
-
     use crate::api::RedDBOptions;
     use crate::rpc_stdio::EmbeddedRpcSession;
     use crate::RedDBRuntime;
-
+    use reddb_types::Value;
+    use std::sync::Arc;
     fn read_id_for_name(runtime: &RedDBRuntime, table: &str, name: &str) -> i64 {
         let sql = format!("SELECT id FROM {table} WHERE name = '{name}'");
         let answer = runtime.exec(&sql);
@@ -363,19 +353,16 @@ mod tests {
             other => panic!("{name} {other:?}"),
         }
     }
-
     #[test]
     fn bulk_insert_advances_serial_counter_immediately_and_across_checkpoint_reopen() {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("bulk_serial.rdb");
-
         {
             let rt = Arc::new(
                 RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&path).expect(""))
                     .expect(""),
             );
             rt.exec("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)");
-
             let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
             let (resp, closed) = session.handle(
                 r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":500,"name":"mid"},{"id":3175705,"name":"high"},{"id":100,"name":"low"}]}}"#,
@@ -396,7 +383,6 @@ mod tests {
             assert!(resp_fail.contains("\"error\""));
             rt.exec("INSERT INTO items (name) VALUES ('after_failed')");
             assert_eq!(read_id_for_name(&rt, "items", "after_failed"), 3_175_708);
-
             drop(session);
             rt.checkpoint().expect("");
         }
@@ -413,12 +399,10 @@ mod tests {
             vec![("id".to_string(), 3_175_709)]
         );
     }
-
     #[test]
     fn bulk_insert_advances_bigserial_and_ignores_non_positive_values() {
         let rt = Arc::new(RedDBRuntime::memory_only().expect(""));
         rt.exec("CREATE TABLE events (id BIGSERIAL PRIMARY KEY, name TEXT)");
-
         let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
         let (resp_nonpos, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":0,"name":"zero"},{"id":-7,"name":"neg"}]}}"#,

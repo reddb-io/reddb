@@ -101,7 +101,6 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"missing\""));
-
     let fixture = make_fixture("pull");
     let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
@@ -121,7 +120,6 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"installed\""));
     assert!(body.contains("\"installed_at_unix_ms\""));
-
     let manifest = cache_dir.join("minilm-l6-v2").join("manifest.json");
     assert!(manifest.exists());
     let manifest_text = fs::read_to_string(&manifest).unwrap();
@@ -174,15 +172,12 @@ fn cache_drop_removes_artifacts_but_keeps_registration() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let fixture = make_fixture("drop");
     let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
-
     let model_dir = cache_dir.join("minilm-l6-v2");
     assert!(model_dir.is_dir());
-
     let (status, body) = send(&addr, "DELETE", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200);
     assert!(body.contains("\"removed\":true"));
@@ -207,14 +202,12 @@ fn corrupt_manifest_makes_cache_unhealthy() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let fixture = make_fixture("corrupt");
     let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
     let manifest = cache_dir.join("minilm-l6-v2").join("manifest.json");
     fs::write(&manifest, b"not json at all").unwrap();
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"unhealthy\""));
@@ -227,12 +220,10 @@ fn missing_artifact_file_makes_cache_unhealthy() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let fixture = make_fixture("missing_file");
     let body_json = serde_json::json!({"fixture_dir": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
-
     let _ = fs::remove_file(cache_dir.join("minilm-l6-v2").join("model.safetensors"));
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200);
@@ -246,12 +237,10 @@ fn pull_is_idempotent_and_overwrites_existing_install() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let first = make_fixture("idem_one");
     let body_json = serde_json::json!({"fixture_dir": first.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
-
     let second = unique_temp_dir("idem_two");
     fs::write(second.join("config.json"), b"{\"different\":true}").unwrap();
     fs::write(second.join("model.safetensors"), b"different-weights").unwrap();
@@ -259,7 +248,6 @@ fn pull_is_idempotent_and_overwrites_existing_install() {
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"installed\""));
-
     let config = fs::read_to_string(cache_dir.join("minilm-l6-v2").join("config.json")).unwrap();
     assert!(config.contains("different"));
     assert!(!cache_dir
@@ -274,12 +262,10 @@ fn fixture_dir_via_config_works_when_request_omits_it() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let fixture = make_fixture("config_fixture");
     let body = serde_json::json!({"value": fixture.to_str().expect("")}).to_string();
     let (status, _) = send(&addr, "PUT", "/config/ai.local.fixture_dir", &body);
     assert_eq!(status, 200);
-
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", "{}");
     assert_eq!(status, 200);
     assert!(body.contains("\"status\":\"installed\""));

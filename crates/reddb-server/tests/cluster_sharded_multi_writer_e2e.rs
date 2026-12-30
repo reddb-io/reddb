@@ -357,15 +357,12 @@ impl Cluster {
         .await;
         Self { nodes, _dir: dir }
     }
-
     async fn quorum(ranges: usize) -> Self {
         Self::boot(CommitPolicy::Quorum, ranges, 2500, 2200, false).await
     }
-
     async fn auth(ranges: usize) -> Self {
         Self::boot(CommitPolicy::Quorum, ranges, 2500, 2200, true).await
     }
-
     async fn aggressive(ranges: usize) -> Self {
         let p = FailoverProfile::AGGRESSIVE;
         Self::boot(
@@ -377,19 +374,15 @@ impl Cluster {
         )
         .await
     }
-
     fn dir(&self) -> &Path {
         self._dir.path()
     }
-
     fn runtimes(&self) -> Vec<RedDBRuntime> {
         self.nodes.iter().map(|n| n.runtime.clone()).collect()
     }
-
     fn kill(&mut self, idx: usize) {
         self.nodes.remove(idx).kill();
     }
-
     async fn on<R: Send + 'static>(
         &self,
         idx: usize,
@@ -397,12 +390,10 @@ impl Cluster {
     ) -> R {
         on_rt(&self.nodes[idx].runtime, f).await
     }
-
     async fn sql(&self, idx: usize, q: impl Into<String>) -> OwnedQueryResult {
         let q = q.into();
         self.on(idx, move |rt| must_sql(rt, &q)).await
     }
-
     async fn sqls(&self, idx: usize, qs: &'static [&'static str]) {
         self.on(idx, move |rt| {
             for q in qs {
@@ -411,11 +402,9 @@ impl Cluster {
         })
         .await;
     }
-
     async fn count(&self, idx: usize, table: &'static str) -> i64 {
         count_star(&self.nodes[idx].runtime, table).await
     }
-
     async fn assert_counts(&self, table: &'static str, expected: i64) {
         for n in &self.nodes {
             assert_eq!(
@@ -426,7 +415,6 @@ impl Cluster {
             );
         }
     }
-
     async fn wait_ranges(&self, expected: usize) {
         wait_until(5, 20, || {
             self.nodes
@@ -435,7 +423,6 @@ impl Cluster {
         })
         .await;
     }
-
     async fn wait_watermarks(&self, coll: &str, ranges: u64, expected_total: u64) {
         wait_until(5, 25, || {
             let wms: Vec<HashMap<u64, u64>> = self
@@ -470,7 +457,6 @@ impl Cluster {
         })
         .await;
     }
-
     fn keys(&self, coll: &str, node: &str, start: i64, count: usize) -> Vec<i64> {
         let cat = self.nodes[0].coordinator.catalog_snapshot();
         let cid = CollectionId::new(coll).unwrap();
@@ -488,11 +474,9 @@ impl Cluster {
         }
         found
     }
-
     fn key(&self, coll: &str, node: &str, start: i64) -> i64 {
         self.keys(coll, node, start, 1)[0]
     }
-
     async fn post(&self, path: &'static str, body: JsonValue) -> (u16, String) {
         let (s, _, b) = http_async(
             self.nodes[0].http_port,
@@ -503,12 +487,10 @@ impl Cluster {
         .await;
         (s, b)
     }
-
     async fn get(&self, path: &'static str) -> (u16, String) {
         let (s, _, b) = http_async(self.nodes[0].http_port, "GET", path, None).await;
         (s, b)
     }
-
     async fn set_rf(&self, tables: &[&str], rf: u16) {
         for t in tables {
             let body = json!({"collection": t, "replication_factor": rf});
@@ -521,7 +503,6 @@ impl Cluster {
         })
         .await;
     }
-
     async fn add_fourth(&mut self, ranges: usize, t: NodeTiming) -> (ClusterPeerInfo, u16) {
         let (gl, gp) = bind_free_tcp();
         let (hl, hp) = bind_free_tcp();
@@ -561,7 +542,6 @@ impl Cluster {
         self.nodes.push(node);
         (p4, hp)
     }
-
     async fn setup_auth_tables(&self, prefix: &str) {
         let p = prefix.to_string();
         self.on(0, move |rt| {
@@ -578,7 +558,6 @@ impl Cluster {
         .await;
         self.wait_ranges(18).await;
     }
-
     fn auth_tokens(&self) -> (String, String, String) {
         let a = self.nodes[0].runtime.auth_store().unwrap();
         (
@@ -639,16 +618,13 @@ impl RwConn {
         );
         Self(s)
     }
-
     async fn bearer(addr: SocketAddr, token: &str) -> Self {
         let p = reddb_wire::redwire::build_auth_response_bearer_payload(token);
         Self::connect(addr, "bearer", "b98", p).await
     }
-
     async fn anon(addr: SocketAddr) -> Self {
         Self::connect(addr, "anonymous", "cluster-e2e", b"{}".to_vec()).await
     }
-
     async fn rpc(&mut self, cid: u64, kind: MessageKind, payload: Vec<u8>) -> Frame {
         let f = reddb_wire::redwire::build_request_frame(cid, kind, payload).unwrap();
         reddb_wire::redwire::write_frame_async(&mut self.0, &f)
@@ -658,20 +634,16 @@ impl RwConn {
             .await
             .unwrap()
     }
-
     async fn rpc_kind(&mut self, cid: u64, kind: MessageKind, payload: Vec<u8>, exp: MessageKind) {
         assert_eq!(self.rpc(cid, kind, payload).await.kind, exp);
     }
-
     async fn sql(&mut self, cid: u64, q: &str) -> Frame {
         self.rpc(cid, MessageKind::Query, q.as_bytes().to_vec())
             .await
     }
-
     async fn sql_kind(&mut self, cid: u64, q: &str, exp: MessageKind) {
         assert_eq!(self.sql(cid, q).await.kind, exp);
     }
-
     async fn bulk(
         &mut self,
         cid: u64,
@@ -683,7 +655,6 @@ impl RwConn {
         let p = reddb_wire::redwire::encode_bulk_binary_payload(coll, cols, rows).unwrap();
         self.rpc(cid, kind, p).await
     }
-
     async fn select_ids(&mut self, cid: u64, q: &str) -> Vec<i64> {
         let p = reddb_wire::query_with_params::encode_query_with_params(q, &[]).unwrap();
         let f = reddb_wire::redwire::build_query_with_params_frame(cid, p).unwrap();
@@ -715,7 +686,6 @@ impl RwConn {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
     use prometheus::get_with_headers;
-
     let mut c = Cluster::quorum(1).await;
     c.sql(0, "CREATE METRICS telemetry").await;
     let coll = CollectionId::new("telemetry").unwrap();
@@ -754,7 +724,6 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
         204
     );
     c.kill(idx);
-
     wait_until(10, 25, || {
         c.nodes
             .iter()
@@ -810,7 +779,6 @@ async fn remote_write_quorum_survives_owner_loss_and_preserves_tenant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
     use prometheus::{label, post_remote_write_with_headers, sample};
-
     let c = Cluster::quorum(3).await;
     c.sql(0, "CREATE METRICS telemetry").await;
     c.wait_ranges(3).await;
@@ -916,7 +884,6 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(read_count_star(first, "blobs"), 49);
         assert_eq!(sql_len(first, "SELECT id FROM blobs"), 49);
-
         let from = blobs.iter().copied().max().unwrap();
         for (rest, rows) in [
             ("LIMIT 5".to_owned(), 5),
@@ -1071,7 +1038,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     let mut writer = RwConn::bearer(addr, &w_tok).await;
     let mut t_writer = RwConn::bearer(addr, &t_tok).await;
     let mut other = RwConn::bearer(addr, &other_tok).await;
-
     for (cid, k) in [
         (10, local[0]),
         (11, remote[0]),
@@ -1093,7 +1059,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         }
     }
     assert_eq!(c.count(0, "b103_events").await, 4);
-
     let q =
         format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({t_local}, 'acme', 7)");
     t_writer.sql_kind(30, &q, MessageKind::Result).await;
@@ -1113,7 +1078,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     assert!(msg.contains("INSERT tenant discriminator 'tenant_id' must match active tenant 'acme'"));
     let q = format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({own}, 'acme', 7)");
     t_writer.sql_kind(32, &q, MessageKind::Result).await;
-
     for (cid, filter, expected) in [
         (33, format!("WHERE id = {own}"), vec![own]),
         (34, format!("WHERE id = {foreign}"), vec![]),
@@ -1138,7 +1102,6 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         .await;
     let q = format!("SELECT id FROM b103_tenant_events WHERE id = {foreign} AND v = 7");
     assert_eq!(other.select_ids(45, &q).await, [foreign]);
-
     let stored = |n: &LiveClusterNode, tbl: &str, key: i64| {
         let mut out = Vec::new();
         n.runtime
@@ -1231,7 +1194,6 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
     let mut reader = RwConn::bearer(addr, &r_tok).await;
     let mut writer = RwConn::bearer(addr, &w_tok).await;
     let mut t_writer = RwConn::bearer(addr, &t_tok).await;
-
     for (cid, kind, keys) in [
         (10, MessageKind::BulkInsertBinary, vec![ord_l[0]]),
         (11, MessageKind::BulkInsertBinary, vec![ord_r[0]]),
@@ -1248,7 +1210,6 @@ async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
         assert_eq!(r.kind, MessageKind::Error);
     }
     assert_eq!(c.count(0, "b98_events").await, 0);
-
     for (cid, kind, keys) in [
         (20, MessageKind::BulkInsertBinary, vec![ord_l[1]]),
         (21, MessageKind::BulkInsertBinary, vec![ord_r[2]]),
@@ -1314,7 +1275,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     let c = Cluster::quorum(6).await;
     c.sql(0, "CREATE TABLE orders (id BIGINT PRIMARY KEY, tenant TEXT, amount BIGINT) PARTITION BY HASH (id)").await;
     c.wait_ranges(6).await;
-
     let (status, _, topo_body) =
         http_request(c.nodes[1].http_port, "GET", "/cluster/topology", None);
     assert_eq!(status, 200);
@@ -1337,7 +1297,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         .unwrap()
         .into_inner();
     assert_eq!(rpc.ranges.len(), 6);
-
     let keys_by: Vec<_> = ["node-1", "node-2", "node-3"]
         .into_iter()
         .map(|n| c.keys("orders", n, 1, 40))
@@ -1388,7 +1347,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
     .await;
     assert!(c.nodes[0].coordinator.forward_metrics().succeeded() >= 3);
     c.assert_counts("orders", 121).await;
-
     c.nodes[0]
         .coordinator
         .set_routing_policy(RoutingPolicy::redirect_only());
@@ -1404,7 +1362,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         (Some("MOVED"), Some(exp_owner.as_str()))
     );
     let exp_slot = env["moved"]["slot"].as_u64().unwrap() as u16;
-
     let mut grpc = RedDbClient::connect(c.nodes[0].grpc_addr.clone())
         .await
         .unwrap();
@@ -1428,7 +1385,6 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
         (gm["owner_addr"].as_str(), gm["slot"].as_u64()),
         (Some(exp_owner.as_str()), Some(u64::from(exp_slot)))
     );
-
     let (rw_addr, rw_task) = serve_redwire(&c.nodes[0].runtime).await;
     let mut s = RwConn::anon(rw_addr).await;
     let moved = s.sql(42, &redirect_sql).await;
@@ -1675,7 +1631,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         .value();
     let kill_started = Instant::now();
     c.kill(1);
-
     let key = keys_n2[0];
     let (point_rt, scan_rt) = (c.nodes[0].runtime.clone(), c.nodes[1].runtime.clone());
     let point = tokio::task::spawn_blocking(move || {
@@ -1685,7 +1640,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
         )
     });
     let scan = tokio::task::spawn_blocking(move || read_count_star(&scan_rt, "accounts"));
-
     let (mut promoted, mut new_epoch) = (String::new(), 0u64);
     wait_until(6, 25, || {
         if let Some(r) = c.nodes[0]
@@ -1719,7 +1673,6 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     }
     let (found, total) = tokio::join!(point, scan);
     assert_eq!((found.unwrap(), total.unwrap()), (1, 90));
-
     c.on(0, move |rt| {
         for k in &keys_n2 {
             let r = must_sql(
@@ -1880,7 +1833,6 @@ async fn cross_range_write_transaction_rejected_explicitly() {
             .to_ascii_lowercase()
             .contains("aborted"));
         must_sql(rt, "ROLLBACK");
-
         must_sql(rt, "BEGIN");
         let m = sql_err(
             rt,
@@ -1964,7 +1916,6 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     assert_eq!(c.sql(0, q).await.affected_rows, 60);
     c.wait_watermarks("bulk_items", 12, 60).await;
     c.assert_counts("bulk_items", 60).await;
-
     let retry = format!("INSERT INTO bulk_items (id, val) VALUES {values}, (61, 671), (62, 682) ON CONFLICT (id) DO NOTHING");
     for (ingress, exp) in [(1, 2), (2, 0)] {
         assert_eq!(c.sql(ingress, retry.clone()).await.affected_rows, exp);
@@ -2184,7 +2135,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     const HOUR_NS: i64 = 3_600_000_000_000;
     let h0 = 1_700_000_000_000_000_000i64 - (1_700_000_000_000_000_000i64 % HOUR_NS);
     let (h1, h2, h3) = (h0 + HOUR_NS, h0 + 2 * HOUR_NS, h0 + 3 * HOUR_NS);
-
     c.sqls(
         0,
         &[
@@ -2254,7 +2204,6 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     );
     rw_task.abort();
     tokio::time::sleep(Duration::from_millis(80)).await;
-
     for i in 0..c.nodes.len() {
         assert_eq!(
             c.nodes[i]
@@ -2338,7 +2287,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
     const HOUR_NS: i64 = 3_600_000_000_000;
     let h0 = 1_700_000_000_000_000_000i64 - (1_700_000_000_000_000_000i64 % HOUR_NS);
     let (h1, h2, h3) = (h0 + HOUR_NS, h0 + 2 * HOUR_NS, h0 + 3 * HOUR_NS);
-
     c.sql(0, "CREATE HYPERTABLE customer_metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (db_id)").await;
     wait_until(3, 20, || {
         c.nodes
@@ -2346,7 +2294,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
             .all(|n| n.coordinator.catalog_snapshot().range_count() >= 6)
     })
     .await;
-
     let (mut exp_cnt, mut exp_reqs, mut exp_sum) = (0i64, 0i64, 0.0f64);
     let (mut exp_min, mut exp_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut per_db: BTreeMap<String, (i64, i64, f64, f64, f64)> = BTreeMap::new();
@@ -2397,7 +2344,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
         .collect();
     ranked.sort_by(|a, b| b.3.total_cmp(&a.3));
     let expected_slice = ranked[1..5].to_vec();
-
     for i in 0..c.nodes.len() {
         let exp_slice = expected_slice.clone();
         c.on(i, move |rt| {
@@ -2411,7 +2357,6 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
             assert!((val_as_f64(r.get("mean_cpu")) - exp_avg).abs() < 1e-6);
             assert!((val_as_f64(r.get("min_cpu")) - exp_min).abs() < 1e-6);
             assert!((val_as_f64(r.get("max_cpu")) - exp_max).abs() < 1e-6);
-
             let grouped = must_sql(
                 rt,
                 "SELECT db_id, COUNT(*) AS pts, SUM(reqs) AS total_reqs, AVG(cpu) AS avg_cpu, MIN(cpu) AS min_cpu, MAX(cpu) AS max_cpu FROM customer_metrics GROUP BY db_id ORDER BY avg_cpu DESC LIMIT 4 OFFSET 1",
@@ -2487,7 +2432,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
         .await
         .unwrap()
         .is_empty());
-
     wait_until(4, 30, || {
         for n in &c.nodes {
             n.coordinator.sync_from_supervisor_log();
@@ -2506,7 +2450,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     })
     .await;
     c.assert_counts("telemetry", 96).await;
-
     c.kill(1);
     wait_until(18, 50, || {
         let t = c.nodes[0].coordinator.build_topology_reply("telemetry");
@@ -2817,7 +2760,6 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(count_star(&nodes[0].runtime, "events").await, 90);
-
     let rebind = TcpListener::bind(("127.0.0.1", n2_port)).unwrap();
     nodes.insert(
         1,
@@ -2881,7 +2823,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     .await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(c.count(0, "telemetry_cold").await, 180);
-
     let mut chosen = None;
     for r in &c.nodes[0]
         .coordinator
@@ -2915,7 +2856,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     );
     let ratio = m.total_erasure_bytes as f64 / m.compressed_bytes_len.max(1) as f64;
     assert!(ratio <= 1.55 && m.total_erasure_bytes < m.compressed_bytes_len * 3);
-
     wait_until(3, 25, || {
         c.nodes.iter().all(|n| {
             n.coordinator
@@ -2945,7 +2885,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     let mut corrupt = std::fs::read(&s0_path).unwrap();
     *corrupt.last_mut().unwrap() ^= 0x5a;
     std::fs::write(&s0_path, &corrupt).unwrap();
-
     let owner = c
         .nodes
         .iter()
@@ -2958,7 +2897,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
         exp_rows
     );
     assert_eq!(c.count(0, "telemetry_cold").await, 180 - exp_rows as i64);
-
     let bitrot = c.nodes[0]
         .coordinator
         .restore_range_from_erasure_archive(
@@ -2981,7 +2919,6 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
     );
     assert!(bitrot.is_zero_rpo && bitrot.rpo_lsn == 0);
     assert_eq!(c.count(0, "telemetry_cold").await, 180);
-
     let fresh = c.nodes[0]
         .coordinator
         .seal_range_to_erasure_archive(
@@ -3095,7 +3032,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(120)).await;
-
     let backup_file = c.dir().join("range_backup_isolated.redarc");
     let bpath = backup_file.to_string_lossy().into_owned();
     let mut backed_up = None;
@@ -3123,7 +3059,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         "INSERT INTO metrics_b (id, note) VALUES (999, 'post-backup-sentinel')",
     )
     .await;
-
     let owner = c
         .nodes
         .iter()
@@ -3139,7 +3074,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         (c.count(0, "metrics_a").await, c.count(0, "metrics_b").await),
         (120 - range_rows as i64, 41)
     );
-
     let req =
         json!({"path": bpath, "target_node_id": target.owner_id, "repair_all_replicas": false});
     let (s, body) = c.post("/cluster/range/restore", req).await;
@@ -3157,7 +3091,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
         (c.count(0, "metrics_a").await, c.count(0, "metrics_b").await),
         (120, 41)
     );
-
     let keys_in_r: Vec<i64> = (500..2000i64)
         .filter(|id| {
             let slot =
@@ -3177,7 +3110,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(120)).await;
-
     let req = json!({"path": bpath, "force_with_rpo_evidence": false});
     assert_eq!(c.post("/cluster/range/restore", req).await.0, 400);
     let req = json!({"path": bpath, "repair_all_replicas": true, "force_with_rpo_evidence": true});
@@ -3186,7 +3118,6 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     let fj: JsonValue = serde_json::from_str(&resp).unwrap();
     assert_eq!(fj["restore"]["is_zero_rpo"].as_bool(), Some(false));
     assert!(fj["restore"]["rpo_lsn"].as_u64().unwrap_or(0) >= 5);
-
     let ec = json!({"collection": "metrics_a", "range_id": rid, "mode": "erasure", "data_shards": 2, "parity_shards": 1, "archive_id": "http-ec-metrics-a"});
     assert_eq!(c.post("/cluster/range/backup", ec).await.0, 200);
     let (s, body) = c.get("/cluster/topology?collection=metrics_a").await;
@@ -3204,7 +3135,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
     let c = Cluster::quorum(3).await;
     const HOUR_NS: i64 = 3_600_000_000_000;
     let base_ts = 1_700_000_000_000_000_000i64 - (1_700_000_000_000_000_000i64 % HOUR_NS);
-
     c.sql(0, "CREATE HYPERTABLE telemetry_auto TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)").await;
     wait_until(4, 20, || {
         c.nodes.iter().all(|n| {
@@ -3216,7 +3146,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         })
     })
     .await;
-
     let bad = json!({"collection": "telemetry_auto", "enabled": true, "data_shards": 2, "parity_shards": 0, "seal_interval_ms": 150});
     assert_eq!(c.post("/cluster/tiering/policy", bad).await.0, 400);
     let pol = json!({"collection": "telemetry_auto", "enabled": true, "data_shards": 2, "parity_shards": 1, "seal_interval_ms": 150, "min_rows": 5, "retain_archives_max": 1, "auto_split_rows": 25});
@@ -3259,7 +3188,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
                 >= 1
     })
     .await;
-
     let (s, body) = c.get("/cluster/topology?collection=telemetry_auto").await;
     assert_eq!(s, 200);
     let t1: JsonValue = serde_json::from_str(&body).unwrap();
@@ -3278,7 +3206,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         assert!(a["total_erasure_bytes"].as_u64().unwrap_or(0) as f64 / comp <= 1.75);
     }
     assert_eq!(c.count(0, "telemetry_auto").await, 90);
-
     let first_gen: HashSet<String> = a1
         .iter()
         .filter_map(|a| a["archive_id"].as_str().map(str::to_string))
@@ -3319,7 +3246,6 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         seals > seals_before && new_gen
     })
     .await;
-
     let (s, body) = c.get("/cluster/topology?collection=telemetry_auto").await;
     assert_eq!(s, 200);
     let t2: JsonValue = serde_json::from_str(&body).unwrap();
@@ -3391,7 +3317,6 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
     }
     let dead_id = c.nodes[0].node_id.clone();
     c.kill(0);
-
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let ok = c
@@ -3561,14 +3486,12 @@ impl PlainPg {
             }
         }
     }
-
     fn send(&mut self, tag: u8, body: &[u8]) {
         let mut frame = vec![tag];
         frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
         frame.extend_from_slice(body);
         self.0.write_all(&frame).unwrap();
     }
-
     fn read(&mut self) -> (u8, Vec<u8>) {
         let mut head = [0u8; 5];
         self.0.read_exact(&mut head).unwrap();
@@ -3577,7 +3500,6 @@ impl PlainPg {
         self.0.read_exact(&mut body).unwrap();
         (head[0], body)
     }
-
     fn copy(&mut self, sql: &str, rows: &str) -> Result<String, String> {
         self.send(b'Q', format!("{sql}\0").as_bytes());
         let mut ans = Err("no answer".to_string());
@@ -3598,15 +3520,12 @@ impl PlainPg {
             }
         }
     }
-
     fn run(&mut self, sql: &str) -> Result<String, String> {
         self.copy(sql, "")
     }
-
     fn ok(&mut self, sql: &str) {
         self.run(sql).expect(sql);
     }
-
     fn prepared(&mut self, sql: &str, values: &[i64]) -> Result<Vec<String>, String> {
         let count = (values.len() as u16).to_be_bytes();
         let mut parse = format!("\0{sql}\0").into_bytes();
@@ -3811,7 +3730,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         let reply = wire.rpc(cid, MessageKind::TypedInsert, typed).await;
         assert_eq!(reply.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&reply.payload).contains("query()"));
-
         let start =
             reddb_wire::redwire::encode_bulk_stream_start_payload(&table, &["id", "v"]).unwrap();
         cid += 1;
@@ -3839,7 +3757,6 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             MessageKind::Error,
         )
         .await;
-
         let (port, name, kept) = (c.nodes[index].http_port, table.clone(), rids[4]);
         c.on(index, move |rt| {
             for (method, path, body) in direct_http_writes(&name, kept) {
@@ -4082,7 +3999,6 @@ async fn postgres_reads_give_every_row_or_an_error() {
     })
     .await
     .unwrap();
-
     for server in 0..c.nodes.len() {
         let (pg_port, task) = serve_postgres(&c.nodes[server].runtime).await;
         let writer = c.nodes[(server + 1) % 3].runtime.clone();
@@ -4335,7 +4251,6 @@ async fn a_window_function_sees_the_rows_of_every_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_without_sql_work_outside_a_cluster() {
     use reddb_server::replication::ReplicationConfig;
-
     let dir = tempfile::tempdir().unwrap();
     for (name, primary) in [("single", false), ("primary", true)] {
         std::fs::create_dir_all(dir.path().join(name)).unwrap();

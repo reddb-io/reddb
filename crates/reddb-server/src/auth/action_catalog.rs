@@ -645,7 +645,6 @@ mod tests {
         "kv:*",
         "policy:*",
     ];
-
     #[test]
     fn no_duplicate_names() {
         let mut seen = HashSet::new();
@@ -653,7 +652,6 @@ mod tests {
             assert!(seen.insert(entry.name));
         }
     }
-
     #[test]
     fn covers_historical_allowlist() {
         let names: HashSet<&'static str> = ACTIONS.iter().map(|e| e.name).collect();
@@ -661,14 +659,12 @@ mod tests {
             assert!(names.contains(action));
         }
     }
-
     #[test]
     fn historical_allowlist_still_validates() {
         for action in HISTORICAL_ALLOWLIST {
             assert!(is_valid_action(action));
         }
     }
-
     #[test]
     fn has_at_least_one_deprecated_entry() {
         let count = ACTIONS
@@ -677,7 +673,6 @@ mod tests {
             .count();
         assert!(count >= 1);
     }
-
     #[test]
     fn removed_entries_are_rejected() {
         for entry in ACTIONS {
@@ -686,7 +681,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn lookup_finds_known_entries() {
         assert!(lookup("policy:put").is_some());

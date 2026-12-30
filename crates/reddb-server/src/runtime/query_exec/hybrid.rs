@@ -11,7 +11,6 @@ pub(crate) fn execute_runtime_hybrid_query(
     if let Some(limit) = query.limit {
         records.truncate(limit);
     }
-
     Ok(UnifiedResult {
         columns: collect_visible_columns(&records),
         records,
@@ -70,12 +69,10 @@ pub(crate) fn execute_runtime_canonical_hybrid_fusion(
             "canonical hybrid_fusion operator must contain exactly two child plans".to_string(),
         ));
     }
-
     let structured =
         execute_runtime_canonical_expr_node(runtime, &node.children[0], query.structured.as_ref())?;
     let vector_expr = QueryExpr::Vector(query.vector.clone());
     let vector = execute_runtime_canonical_expr_node(runtime, &node.children[1], &vector_expr)?;
-
     let mut structured_map = HashMap::new();
     let mut structured_rank = HashMap::new();
     for (index, record) in structured.iter().enumerate() {
@@ -85,7 +82,6 @@ pub(crate) fn execute_runtime_canonical_hybrid_fusion(
         structured_rank.insert(key.clone(), index);
         structured_map.insert(key, record);
     }
-
     let mut vector_map = HashMap::new();
     let mut vector_rank = HashMap::new();
     for (index, record) in vector.iter().enumerate() {
@@ -95,9 +91,7 @@ pub(crate) fn execute_runtime_canonical_hybrid_fusion(
         vector_rank.insert(key.clone(), index);
         vector_map.insert(key, record);
     }
-
     let ordered_keys = hybrid_candidate_keys(&structured_map, &vector_map, &query.fusion);
-
     let mut scored_records = Vec::new();
     for key in ordered_keys {
         crate::runtime::function_budget::charge(1)?;
@@ -111,7 +105,6 @@ pub(crate) fn execute_runtime_canonical_hybrid_fusion(
         let v_score = vector_record
             .as_ref()
             .map_or(0.0, |r| runtime_vector_score(r));
-
         let score = match &query.fusion {
             FusionStrategy::Rerank { weight } => {
                 if structured_record.is_none() {
@@ -146,7 +139,6 @@ pub(crate) fn execute_runtime_canonical_hybrid_fusion(
                 total
             }
         };
-
         let mut record = merge_hybrid_records(structured_record, vector_record);
         record.set("score", Value::Float(score));
         record.set("_score", Value::Float(score));
@@ -190,7 +182,6 @@ pub(crate) fn execute_runtime_canonical_hybrid_fusion(
         );
         scored_records.push((score, record));
     }
-
     scored_records.sort_by(|left, right| compare_runtime_ranked_records(&left.1, &right.1));
     Ok(scored_records
         .into_iter()

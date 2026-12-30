@@ -474,7 +474,6 @@ fn write_entity_impl(
         }
     }
     write_varu64(buf, entity.sequence_id);
-
     if format_version >= STORE_VERSION_V4 {
         if let EntityData::QueueMessage(message) = &entity.data {
             buf.push(u8::from(message.priority.is_some()));
@@ -485,7 +484,6 @@ fn write_entity_impl(
             buf.push(u8::from(message.acked));
         }
     }
-
     if format_version >= STORE_VERSION_V8 {
         buf.push(u8::from(entity.has_explicit_logical_id()));
         if entity.has_explicit_logical_id() {
@@ -573,7 +571,6 @@ impl SnapshotRowDecodeContext {
         self.cached_interned_schemas.clear();
         self.fallback_named_schemas.clear();
     }
-
     #[inline]
     fn table_name_arc(&mut self, canonical: &str) -> std::sync::Arc<str> {
         if let Some((ref cached_name, ref arc)) = self.cached_table {
@@ -585,7 +582,6 @@ impl SnapshotRowDecodeContext {
         self.cached_table = Some((canonical.to_owned(), std::sync::Arc::clone(&arc)));
         arc
     }
-
     fn resolve_schema_and_dst_slots(
         &mut self,
         names: &[&str],
@@ -653,7 +649,6 @@ impl SnapshotRowDecodeContext {
             .push(std::sync::Arc::clone(&schema));
         Some((schema, dst_slots))
     }
-
     fn compact_fallback_named_row(
         &mut self,
         mut props: HashMap<String, reddb_types::Value>,
@@ -778,7 +773,6 @@ fn read_interned_row_data_with_context(
             schema: Some(schema),
         });
     }
-
     let mut offsets = Vec::with_capacity(count);
     let mut names = Vec::with_capacity(count);
     let mut values = Vec::with_capacity(count);
@@ -790,7 +784,6 @@ fn read_interned_row_data_with_context(
         names.push(name);
         values.push(value);
     }
-
     if let Some((schema, dst_slots)) = ctx.resolve_schema_and_dst_slots(&names) {
         let mut columns = vec![reddb_types::Value::Null; count];
         for (i, value) in values.into_iter().enumerate() {
@@ -811,7 +804,6 @@ fn read_interned_row_data_with_context(
             schema: Some(schema),
         });
     }
-
     let mut props = HashMap::with_capacity(count);
     for (name, value) in names.into_iter().zip(values) {
         props.insert(name.to_owned(), value);
@@ -1277,7 +1269,6 @@ impl ProjectedTableVocabCache {
             self.cached_heap.as_slice() == names
         }
     }
-
     fn resolve(
         &mut self,
         names: &[u8],
@@ -1292,10 +1283,8 @@ impl ProjectedTableVocabCache {
         self.entries.clear();
         self.expected_offsets.clear();
         self.expected_actions.clear();
-
         let mut slot_offsets = schema.map(|s| vec![None::<(u32, VocabSchemaAction)>; s.len()]);
         let mut slot_duplicate = false;
-
         let mut pos = 0usize;
         while pos < names.len() {
             let Ok(offset) = u32::try_from(pos) else {
@@ -1342,7 +1331,6 @@ impl ProjectedTableVocabCache {
                 is_moderation,
             });
         }
-
         if let (Some(map), false) = (slot_offsets, slot_duplicate) {
             if map.iter().all(Option::is_some) {
                 self.expected_offsets.reserve(sorted_schema_order.len());
@@ -1355,7 +1343,6 @@ impl ProjectedTableVocabCache {
                 }
             }
         }
-
         if names.len() <= PROJECTED_VOCAB_INLINE_MAX {
             self.cached_heap.clear();
             self.cached_inline[..names.len()].copy_from_slice(names);
@@ -1372,7 +1359,6 @@ impl ProjectedTableVocabCache {
             self.cached_valid = false;
         }
     }
-
     #[inline]
     fn lookup(&self, offset: u32) -> Option<VocabEntry> {
         self.entries
@@ -1398,12 +1384,10 @@ impl TableRowProjectionPlan {
         let mut needed: Vec<String> = needed_columns.iter().map(|&name| name.to_owned()).collect();
         needed.sort_unstable();
         needed.dedup();
-
         let mut needed_len_mask = 0u64;
         for col in &needed {
             needed_len_mask |= 1u64 << col.len().min(63);
         }
-
         let mut validated_schema = None;
         let mut sorted_schema_order = Vec::new();
         let mut needed_in_schema = Vec::new();
@@ -1428,7 +1412,6 @@ impl TableRowProjectionPlan {
                 }
             }
         }
-
         Self {
             table_schema: validated_schema,
             table_name_arc: None,
@@ -1440,12 +1423,10 @@ impl TableRowProjectionPlan {
             dynamic_schema_cache: None,
         }
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.needed_columns.is_empty()
     }
-
     #[inline]
     fn table_name_arc(&mut self, canonical: &str) -> std::sync::Arc<str> {
         if let Some(ref cached) = self.table_name_arc {
@@ -1457,7 +1438,6 @@ impl TableRowProjectionPlan {
         self.table_name_arc = Some(std::sync::Arc::clone(&arc));
         arc
     }
-
     #[inline]
     fn find_needed_index(&self, raw_name: &[u8]) -> Option<usize> {
         let bit = 1u64 << raw_name.len().min(63);
@@ -1468,7 +1448,6 @@ impl TableRowProjectionPlan {
             .binary_search_by(|candidate| candidate.as_bytes().cmp(raw_name))
             .ok()
     }
-
     fn dynamic_schema_arc(&mut self, needed_indices: &[usize]) -> std::sync::Arc<Vec<String>> {
         if let Some((ref cached_indices, ref cached_schema)) = self.dynamic_schema_cache {
             if cached_indices.as_slice() == needed_indices {
@@ -1612,7 +1591,6 @@ fn decode_projected_named_row_with_schema(
     reader.reserve_elements::<reddb_types::Value>(count)?;
     let mut columns = vec![reddb_types::Value::Null; count];
     let mut seen: Option<Vec<bool>> = None;
-
     for i in 0..count {
         let raw_name = reader.bytes()?;
         let pred_slot = plan.sorted_schema_order[i];
@@ -1643,7 +1621,6 @@ fn decode_projected_named_row_with_schema(
             seen_flags[found_slot] = true;
             found_slot
         };
-
         if plan.needed_in_schema[slot] {
             columns[slot] = reader.value()?;
         } else {
@@ -1658,7 +1635,6 @@ fn decode_projected_named_row_with_schema(
             columns[slot] = skipped_placeholder(tag);
         }
     }
-
     Ok(Some(RowData {
         columns,
         named: None,
@@ -1678,7 +1654,6 @@ fn decode_projected_named_row_dynamic(
     reader.reserve_elements::<reddb_types::Value>(cap)?;
     let mut found_indices = Vec::with_capacity(cap);
     let mut found_values = Vec::with_capacity(cap);
-
     for _ in 0..count {
         let raw_name = reader.bytes()?;
         if raw_name == PROJECTED_MODERATION_STATUS_FIELD.as_bytes() {
@@ -1698,7 +1673,6 @@ fn decode_projected_named_row_dynamic(
             }
         }
     }
-
     if found_indices.len() <= 2
         && found_indices.iter().any(|&idx| {
             let name = plan.needed_columns[idx].as_str();
@@ -1707,7 +1681,6 @@ fn decode_projected_named_row_dynamic(
     {
         return Ok(None);
     }
-
     let schema = plan.dynamic_schema_arc(&found_indices);
     Ok(Some(RowData {
         columns: found_values,
@@ -1754,7 +1727,6 @@ fn decode_projected_interned_row_with_schema(
     let mut columns = vec![reddb_types::Value::Null; count];
     let has_fast_order = plan.vocab_cache.expected_offsets.len() == count;
     let mut seen: Option<Vec<bool>> = None;
-
     for i in 0..count {
         let off = reader.variable_u32()?;
         let action =
@@ -1786,7 +1758,6 @@ fn decode_projected_interned_row_with_schema(
                 seen_flags[slot] = true;
                 entry.schema_action
             };
-
         match action {
             VocabSchemaAction::Decode(slot) => {
                 columns[slot] = reader.value()?;
@@ -1801,7 +1772,6 @@ fn decode_projected_interned_row_with_schema(
             VocabSchemaAction::Fallback => return Ok(None),
         }
     }
-
     Ok(Some(RowData {
         columns,
         named: None,
@@ -1821,7 +1791,6 @@ fn decode_projected_interned_row_dynamic(
     reader.reserve_elements::<reddb_types::Value>(cap)?;
     let mut found_indices = Vec::with_capacity(cap);
     let mut found_values = Vec::with_capacity(cap);
-
     for _ in 0..count {
         let off = reader.variable_u32()?;
         let Some(entry) = plan.vocab_cache.lookup(off) else {
@@ -1843,7 +1812,6 @@ fn decode_projected_interned_row_dynamic(
             }
         }
     }
-
     if found_indices.len() <= 2
         && found_indices.iter().any(|&idx| {
             let name = plan.needed_columns[idx].as_str();
@@ -1852,7 +1820,6 @@ fn decode_projected_interned_row_dynamic(
     {
         return Ok(None);
     }
-
     let schema = plan.dynamic_schema_arc(&found_indices);
     Ok(Some(RowData {
         columns: found_values,
@@ -1870,7 +1837,6 @@ fn read_projected_entity_trailer(
 ) -> RdbFileResult<UnifiedEntity> {
     let created_at = reader.variable_u64()?;
     let updated_at = reader.variable_u64()?;
-
     let emb_count = reader.count(3)?;
     let mut embeddings = if emb_count == 0 {
         Vec::new()
@@ -1886,7 +1852,6 @@ fn read_projected_entity_trailer(
         }
         out
     };
-
     let ref_count = reader.count(3)?;
     let mut cross_refs = if ref_count == 0 {
         Vec::new()
@@ -1914,7 +1879,6 @@ fn read_projected_entity_trailer(
         }
         out
     };
-
     let sequence_id = reader.variable_u64()?;
     let mut entity = UnifiedEntity::from_decoded_with_bloom(
         id,
@@ -1925,7 +1889,6 @@ fn read_projected_entity_trailer(
         sequence_id,
         0,
     );
-
     if format_version >= STORE_VERSION_V8 && reader.remaining() != 0 && reader.byte()? != 0 {
         entity.set_logical_id(EntityId::new(reader.variable_u64()?));
     }
@@ -2109,7 +2072,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
 ) -> Result<ProjectedRowOutcome<'a>, super::error::StoreError> {
     use super::error::{StorageIntegrityError, StoreError};
     use reddb_file::native_value::BorrowedGroupValue;
-
     let mut pos = 0usize;
     let mut reader =
         NativeReader::new(entity_bytes, &mut pos).with_reference_names(reference_names);
@@ -2146,7 +2108,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
         }
         _ => return Ok(ProjectedRowOutcome::NeedFullDecode),
     }
-
     let mut group_val: Option<BorrowedGroupValue<'a>> = None;
     let mut agg_vals = [None; MAX_PROJECTED_AGG_SLOTS];
     let mut moderation_hidden = false;
@@ -2156,7 +2117,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     let typed = compared | exact;
     let mut float_slots = 0u8;
     let mut bigint_slots = 0u8;
-
     macro_rules! project_column {
         ($is_group:expr, $agg_mask:expr, $is_mod:expr) => {{
             if $is_mod {
@@ -2247,7 +2207,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
             }
         }};
     }
-
     let data_tag = reader.byte().map_err(super::metadata_codec::decode_error)?;
     match data_tag {
         7 => {
@@ -2374,7 +2333,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     {
         return Ok(ProjectedRowOutcome::NeedFullDecode);
     }
-
     if moderation_hidden {
         return Ok(ProjectedRowOutcome::ModerationHidden);
     }
@@ -2481,7 +2439,6 @@ pub(super) fn project_document_row_borrowed<'a>(
 ) -> Result<BorrowedDocumentOutcome<'a>, super::error::StoreError> {
     use super::error::{StorageIntegrityError, StoreError};
     use reddb_file::native_value::BorrowedGroupValue;
-
     let mut pos = 0usize;
     let mut reader =
         NativeReader::new(entity_bytes, &mut pos).with_reference_names(reference_names);
@@ -2517,7 +2474,6 @@ pub(super) fn project_document_row_borrowed<'a>(
         }
         _ => return Ok(BorrowedDocumentOutcome::NeedFullDecode),
     };
-
     let data_tag = reader.byte().map_err(super::metadata_codec::decode_error)?;
     let mut body_slice: Option<&'a [u8]> = None;
     let mut moderation_hidden = false;
@@ -2619,11 +2575,9 @@ pub(super) fn project_document_row_borrowed<'a>(
         }
         _ => return Ok(BorrowedDocumentOutcome::NeedFullDecode),
     }
-
     let Some(body) = body_slice else {
         return Ok(BorrowedDocumentOutcome::NeedFullDecode);
     };
-
     let created_at = reader
         .variable_u64()
         .map_err(super::metadata_codec::decode_error)?;
@@ -2680,11 +2634,9 @@ pub(super) fn project_document_row_borrowed<'a>(
     if reader.remaining() != 0 {
         return Ok(BorrowedDocumentOutcome::NeedFullDecode);
     }
-
     if moderation_hidden {
         return Ok(BorrowedDocumentOutcome::ModerationHidden);
     }
-
     Ok(BorrowedDocumentOutcome::Document(
         BorrowedDocumentEnvelope {
             id,
@@ -2704,7 +2656,6 @@ pub(super) fn project_document_row_borrowed<'a>(
 mod vector_decode_tests {
     use super::*;
     use reddb_file::native_value::DecodeBudget;
-
     #[test]
     fn entity_vectors_and_embeddings_preserve_bits_and_charge_each_lane() {
         let words = [0_u32, 0x8000_0000, 1, 0x7f80_0000, 0x7fc1_2345];
@@ -2741,7 +2692,6 @@ mod vector_decode_tests {
 mod named_row_recovery_tests {
     use super::*;
     use reddb_types::Value;
-
     #[test]
     fn b190_contextual_named_rows_consume_exactly_one_property_map() {
         for names in [["title", "id"], ["a", "a"], ["", "café"]] {
@@ -2776,7 +2726,6 @@ mod named_row_recovery_tests {
             }
         }
     }
-
     #[test]
     fn b190_contextual_named_rows_reject_truncated_and_invalid_properties() {
         for bytes in [&[1, 0, 2][..], &[1, 1, 0xff, 0], &[2, 1, b'x', 0, 0]] {
@@ -2796,7 +2745,6 @@ mod projected_table_decode_tests {
     use reddb_file::native_value::StorageValueWriter;
     use reddb_types::Value;
     use std::sync::Arc;
-
     fn make_wide_row(
         id: u64,
         table: &str,
@@ -2831,7 +2779,6 @@ mod projected_table_decode_tests {
         entity.set_branch_xmax(5, 77);
         entity
     }
-
     #[test]
     fn projected_decode_preserves_envelope_mvcc_branch_and_skips_zstd_across_tags() {
         let compact_schema = Arc::new(vec![
@@ -2848,12 +2795,10 @@ mod projected_table_decode_tests {
             "orchestration_v2_projection_large_payload_json_column_name_extra".to_string(),
             "orchestration_v2_projection_large_payload_blob_column_name_extra".to_string(),
         ]);
-
         let zstd_text = Value::text(
             "{\"role\":\"assistant\",\"content\":\"hello world 0123456789\"}".repeat(200),
         );
         let zstd_blob = Value::Blob(vec![0x5Au8; 8192]);
-
         for (label, table, schema, paged) in [
             ("interned_tag7", "msgs", &compact_schema, true),
             (
@@ -2873,7 +2818,6 @@ mod projected_table_decode_tests {
                 write_entity_binary(&mut body, &entity, STORE_VERSION_CURRENT);
             }
             let names = writer.names();
-
             let mut full_pos = 0usize;
             let full = read_entity_from_reader(
                 &mut NativeReader::new(&body, &mut full_pos).with_reference_names(names),
@@ -2881,7 +2825,6 @@ mod projected_table_decode_tests {
             )
             .expect("");
             assert_eq!(full_pos, body.len());
-
             let mut plan =
                 TableRowProjectionPlan::new(&["message_id", "thread_id"], Some(Arc::clone(schema)));
             let mut proj_pos = 0usize;
@@ -2904,7 +2847,6 @@ mod projected_table_decode_tests {
             assert_eq!(projected.xmax, full.xmax);
             assert_eq!(projected.branch_version(), full.branch_version());
             assert_eq!(projected.field_bloom, 0);
-
             let proj_row = projected.data.as_row().expect("");
             assert!(proj_row.named.is_none());
             assert_eq!(
@@ -2922,7 +2864,6 @@ mod projected_table_decode_tests {
             );
         }
     }
-
     #[test]
     fn projected_decode_handles_positional_rows_and_falls_back_safely() {
         let schema = Arc::new(vec![

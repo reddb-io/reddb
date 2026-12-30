@@ -27,19 +27,15 @@ impl CausalBookmark {
     pub fn new(term: u64, commit_lsn: u64) -> Self {
         Self { term, commit_lsn }
     }
-
     pub fn term(self) -> u64 {
         self.term
     }
-
     pub fn commit_lsn(self) -> u64 {
         self.commit_lsn
     }
-
     pub fn encode(self) -> String {
         format!("rbm1.{:016x}{:016x}", self.term, self.commit_lsn)
     }
-
     pub fn decode(token: &str) -> Result<Self, BookmarkDecodeError> {
         let Some(payload) = token.strip_prefix("rbm1.") else {
             return Err(BookmarkDecodeError::InvalidPrefix);
@@ -56,7 +52,6 @@ impl CausalBookmark {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn causal_bookmark_round_trips_stable_wire_token() {
         let bookmark = CausalBookmark::new(0x12, 0x345);
@@ -64,7 +59,6 @@ mod tests {
         assert_eq!(token, "rbm1.00000000000000120000000000000345");
         assert_eq!(CausalBookmark::decode(&token).unwrap(), bookmark);
     }
-
     #[test]
     fn causal_bookmark_rejects_bad_tokens() {
         assert_eq!(

@@ -29,29 +29,24 @@ impl PageStore for PublishingPages {
         }
         Ok(page)
     }
-
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
         self.writes.fetch_add(1, AtomicOrdering::Relaxed);
         self.pages.lock().expect("").insert(id, page);
         Ok(())
     }
-
     fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
         let id = self.next.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         let page = Page::new(kind, id);
         self.write_page(id, page.clone())?;
         Ok(page)
     }
-
     fn free_page(&self, id: u32) -> Result<(), PagerError> {
         self.pages.lock().expect("").remove(&id);
         Ok(())
     }
-
     fn page_count(&self) -> Result<u32, PagerError> {
         Ok(self.next.load(AtomicOrdering::Relaxed) + 1)
     }
-
     fn enable_deferred_reclamation(&self) -> Result<(), PagerError> {
         Ok(())
     }
@@ -129,7 +124,6 @@ fn parallel_document_scans_validate_key_order_across_empty_ranges() {
     use crate::storage::manager::SegmentManager;
     use crate::storage::metadata_codec::serialize_entity_record;
     use reddb_types::Value;
-
     let version = reddb_file::native_store::STORE_VERSION_CURRENT;
     for (gap, first_after, overflow) in [
         (false, 50, false),
@@ -249,7 +243,6 @@ fn medium_compressed_rows_share_leaves_and_survive_splits() {
     tree.bulk_insert_sorted(&entries).expect("");
     let allocated = pages.pages.lock().unwrap().len();
     assert!(allocated <= 51);
-
     let tree = BTree::with_root(Arc::clone(&pages), tree.root_page_id());
     let mut middle = 99_u64.to_be_bytes().to_vec();
     middle.resize(MAX_KEY_SIZE, 0);
@@ -289,7 +282,6 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
             .filter(|page| page.page_type().expect("") == PageType::BTreeLeaf)
             .count();
         assert!(leaf_count > 33);
-
         let arm_retry = || {
             tree.root_page_id.store(first_leaf, AtomicOrdering::Release);
             *pages.publication.lock().expect("") = Some((Arc::downgrade(&tree), current_root));
@@ -308,7 +300,6 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
             })
         ));
         assert_eq!(pages.overflow_reads.load(AtomicOrdering::Relaxed), 0);
-
         arm_retry();
         assert_eq!(
             tree.get_with_budget(&target, 64 * 1024).expect(""),
@@ -348,7 +339,6 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
         tree.get(&4000_u64.to_be_bytes()).expect(""),
         Some(Vec::new())
     );
-
     let repeated = entries[4000].0.as_slice();
     let next = entries[4001].0.as_slice();
     assert!(!tree
@@ -479,7 +469,6 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
             assert_eq!(probe.contains(key).expect(""), model.contains_key(key));
         }
         drop(probe);
-
         let mut fresh = std::collections::BTreeMap::new();
         for _ in 0..700 {
             let key = key(next());
@@ -497,7 +486,6 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
         let mixed: Vec<_> = mixed.into_iter().collect();
         tree.upsert_batch_sorted(&mixed).expect("");
         model.extend(mixed);
-
         let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         assert_eq!(entries(&tree), expected);
     }
@@ -512,7 +500,6 @@ fn a_sorted_batch_reaches_each_leaf_once() {
         tree.insert(&key.to_be_bytes(), &row).expect("");
     }
     let leaves = 4_000 * 112 / 4_096;
-
     let before = pages.reads.load(AtomicOrdering::Relaxed);
     let mut probe = tree.sorted_probe();
     for key in 0..8_000_u64 {
@@ -521,7 +508,6 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     drop(probe);
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - before;
     assert!(reads < 8 * leaves);
-
     let odd: Vec<_> = (1..8_000_u64)
         .step_by(2)
         .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
@@ -530,7 +516,6 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     tree.change_sorted(&[], &odd).expect("");
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
     assert!(writes < 12 * leaves);
-
     let grown: Vec<_> = (8_000..12_000_u64)
         .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
         .collect();
@@ -538,7 +523,6 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     tree.upsert_batch_sorted(&grown).expect("");
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
     assert!(writes < 12 * leaves);
-
     let keys: Vec<u64> = entries(&tree)
         .into_iter()
         .map(|(key, _)| u64::from_be_bytes(key.try_into().expect("")))
@@ -555,7 +539,6 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     }
     assert_eq!(tree_depth(&pages, &tree), 2);
     let scattered: Vec<u64> = (0..20).map(|n| n * 2_000 + 1_001).collect();
-
     let added: Vec<_> = scattered
         .iter()
         .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
@@ -564,7 +547,6 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     tree.change_sorted(&[], &added).expect("");
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
     assert!(reads <= 3 * added.len());
-
     let removed: Vec<&[u8]> = added.iter().map(|(key, _)| key.as_slice()).collect();
     pages.reads.store(1_000, AtomicOrdering::Relaxed);
     pages.writes.store(0, AtomicOrdering::Relaxed);
@@ -572,7 +554,6 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
     assert!(reads <= 2 * removed.len());
     assert_eq!(pages.writes.load(AtomicOrdering::Relaxed), removed.len());
-
     let left: Vec<u64> = (0..20_000).map(|key| key * 2).collect();
     assert_eq!(ordered_keys(&tree), left);
 }
@@ -729,7 +710,6 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
-
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
@@ -1547,7 +1527,6 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
     set_prev_leaf(&mut page, chain[pos - 2]);
     page.update_checksum();
     pages.write_page(victim, page).unwrap();
-
     assert!(tree.delete(&root_separator(target)).expect(""));
     let mut remaining = all.clone();
     remaining.retain(|k| *k != root_separator(target));
@@ -1804,7 +1783,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         .collect();
     tree.bulk_insert_sorted(&entries).expect("");
     assert_eq!(tree_depth(&pages, &tree), 2);
-
     pages.reads.store(0, AtomicOrdering::Relaxed);
     for k in 0..KEYS {
         let key = (k * 2).to_be_bytes();
@@ -1876,7 +1854,6 @@ fn m15_find_leaf_page_rejects_corrupt_interior_cycle() {
     write_interior_entries(&mut interior, &[b"m".to_vec()], &[1, 1]).expect("");
     interior.update_checksum();
     pages.write_page(1, interior).expect("");
-
     let tree = BTree::with_root(Arc::clone(&pages), 1);
     let err = tree
         .get(b"a")
@@ -1912,7 +1889,6 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
         let mut absent = [0u8; 32];
         absent[0..8].copy_from_slice(&(i * 2 - 1).to_be_bytes());
         assert!(!probe.has_prefix(&absent).expect(""));
-
         let mut present = [0u8; 32];
         present[0..8].copy_from_slice(&(i * 2).to_be_bytes());
         let expected = i < 800;
@@ -1951,7 +1927,6 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
     use crate::storage::page_cache::borrowed_page_stats_snapshot;
     use crate::storage::pager::{NoWal, Pager, PagerConfig};
     use reddb_file::{OpenMode, StdVfs, Vfs};
-
     let guard = TempPagerFileGuard::new("cursor-zero-clone");
     let file = StdVfs.open(&guard.0, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
@@ -1967,7 +1942,6 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
         )
         .expect(""),
     );
-
     const KEYS: u64 = 2_048;
     let payload = vec![0x5Au8; 96];
     let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..KEYS)
@@ -2022,7 +1996,6 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
     use crate::storage::metadata_codec::serialize_entity_record;
     use crate::storage::pager::{NoWal, Pager, PagerConfig};
     use reddb_file::{OpenMode, StdVfs, Vfs};
-
     let guard = TempPagerFileGuard::new("published-scale");
     let file = StdVfs.open(&guard.0, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
@@ -2038,7 +2011,6 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
         )
         .expect(""),
     );
-
     const ROWS: u64 = 4_096;
     let mut entries = Vec::with_capacity(ROWS as usize);
     for id in 1..=ROWS {
@@ -2054,13 +2026,11 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
         let bytes = serialize_entity_record(&entity, None, crate::storage::page::DB_VERSION);
         entries.push((id.to_be_bytes().to_vec(), bytes));
     }
-
     let writer = BTree::new_verified(Arc::clone(&pager)).expect("");
     writer.bulk_insert_sorted(&entries).expect("");
     let (root_id, proof) = writer.seal_page_proofs().expect("").expect("");
     let verified =
         Arc::new(BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect(""));
-
     let manager = Arc::new(SegmentManager::new("m14_published_scale"));
     manager.install_paged_backing(
         PagedCollection::new(Arc::clone(&verified)),
@@ -2076,7 +2046,6 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
             .expect("");
         assert_eq!(entity.id, EntityId::new(id));
     }
-
     let bench_threads = |threads: usize, ops_per_thread: usize| -> f64 {
         let barrier = Arc::new(std::sync::Barrier::new(threads));
         let start = std::time::Instant::now();
@@ -2110,7 +2079,6 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
         let elapsed = start.elapsed().as_secs_f64();
         (threads * ops_per_thread) as f64 / elapsed
     };
-
     let ops_1t = bench_threads(1, 2_000);
     let ops_4t = bench_threads(4, 2_000);
     let ops_8t = bench_threads(8, 2_000);

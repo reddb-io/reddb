@@ -115,7 +115,6 @@ pub(crate) fn parse_create_row_input(
     let metadata = parse_metadata_entries(payload)?;
     let mut node_links = Vec::new();
     let mut vector_links = Vec::new();
-
     if let Some(links) = payload.get("links").and_then(JsonValue::as_object) {
         if let Some(nodes) = links.get("nodes").and_then(JsonValue::as_array) {
             for node in nodes {
@@ -131,7 +130,6 @@ pub(crate) fn parse_create_row_input(
             }
         }
     }
-
     Ok(CreateRowInput {
         collection,
         fields,
@@ -167,7 +165,6 @@ pub(crate) fn parse_create_node_input(
     let embeddings = parse_node_embeddings(payload)?;
     let mut table_links = Vec::new();
     let mut node_links = Vec::new();
-
     if let Some(links) = payload.get("links").and_then(JsonValue::as_object) {
         if let Some(tables) = links.get("tables").and_then(JsonValue::as_array) {
             for table in tables {
@@ -212,7 +209,6 @@ pub(crate) fn parse_create_node_input(
             }
         }
     }
-
     Ok(CreateNodeInput {
         collection,
         label: label.to_string(),
@@ -257,7 +253,6 @@ pub(crate) fn parse_create_edge_input(
         ],
         "write your own values under 'properties'",
     )?;
-
     Ok(CreateEdgeInput {
         collection,
         label: label.to_string(),
@@ -285,7 +280,6 @@ pub(crate) fn parse_create_vector_input(
     let metadata = parse_metadata_entries(payload)?;
     let mut link_row = None;
     let mut link_node = None;
-
     if let Some(link) = payload.get("link").and_then(JsonValue::as_object) {
         if let Some(row) = link.get("row") {
             let object = row
@@ -303,7 +297,6 @@ pub(crate) fn parse_create_vector_input(
             link_node = Some(NodeRef::new(target_collection, EntityId::new(id)));
         }
     }
-
     Ok(CreateVectorInput {
         collection,
         dense,
@@ -343,7 +336,6 @@ fn parse_metadata_entries(payload: &JsonValue) -> RedDBResult<Vec<(String, Metad
         }
     }
     out.extend(parse_top_level_ttl_metadata_entries(payload)?);
-
     Ok(out)
 }
 
@@ -371,7 +363,6 @@ fn parse_node_embeddings(payload: &JsonValue) -> RedDBResult<Vec<CreateNodeEmbed
     let Some(values) = payload.get("embeddings").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
     };
-
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         let object = value
@@ -476,7 +467,6 @@ fn parse_u64_value(value: &JsonValue, field: &str) -> RedDBResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         JsonValue::Object(
             entries
@@ -485,7 +475,6 @@ mod tests {
                 .collect(),
         )
     }
-
     #[test]
     fn parse_create_row_input_promotes_top_level_ttl_to_metadata() {
         let payload = object(vec![
@@ -495,20 +484,16 @@ mod tests {
             ),
             ("ttl", JsonValue::String("1.5s".into())),
         ]);
-
         let input = parse_create_row_input("users".to_string(), &payload).expect("");
-
         assert!(input
             .metadata
             .iter()
             .any(|(key, value)| { key == "_ttl_ms" && matches!(value, MetadataValue::Int(1500)) }));
     }
-
     fn client_row(json: &str) -> RedDBResult<CreateRowInput> {
         let payload = crate::json::from_str::<JsonValue>(json).expect("");
         parse_client_row_input("users".to_string(), &payload)
     }
-
     #[test]
     fn a_client_row_can_be_flat_or_inside_fields() {
         for json in [
@@ -524,7 +509,6 @@ mod tests {
             assert!(row.metadata.is_empty());
         }
     }
-
     #[test]
     fn a_flat_client_row_keeps_columns_that_look_like_options() {
         let row =
@@ -536,7 +520,6 @@ mod tests {
             assert!(error.contains("named 'fields'"));
         }
     }
-
     #[test]
     fn a_client_row_keeps_exact_values() {
         for json in [
@@ -553,7 +536,6 @@ mod tests {
                 .any(|(name, value)| name == "doc" && matches!(value, Value::Json(_))));
         }
     }
-
     #[test]
     fn an_insert_refuses_names_it_would_drop() {
         let read = |kind: &str, json: &str| {
@@ -597,7 +579,6 @@ mod tests {
             assert!(message.contains("names 'color', 'size': write"));
         }
     }
-
     #[test]
     fn parse_create_node_input_rejects_duplicate_ttl_definition() {
         let payload = object(vec![
@@ -605,10 +586,8 @@ mod tests {
             ("ttl", JsonValue::Number(60.0)),
             ("metadata", object(vec![("_ttl", JsonValue::Number(30.0))])),
         ]);
-
         let err = parse_create_node_input("hosts".to_string(), &payload)
             .expect_err("duplicate ttl definitions must fail");
-
         assert!(err.to_string().contains("cannot be defined both"));
     }
 }

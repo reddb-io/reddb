@@ -95,7 +95,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -113,7 +112,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
     let replica_b_key = store
         .create_api_key("replica_b", "replication-b", Role::Read)
         .unwrap();
-
     install_policy(
         &store,
         "reader",
@@ -152,7 +150,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
     store
         .attach_policy(PrincipalRef::User(UserId::scoped("acme", "wide")), "p_wide")
         .expect("");
-
     let (listener, port) = bind_port();
     let bind = format!("127.0.0.1:{port}");
     let server = RedDBGrpcServer::with_options(
@@ -168,25 +165,21 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
     });
     wait_for_port(port, 5000).await;
     let mut client = connect_client(port).await;
-
     let read_only_pull = client
         .pull_wal_records(pull_request("reader", &reader_key.key))
         .await
         .expect_err("read-only token must not stream WAL records");
     assert_eq!(read_only_pull.code(), Code::PermissionDenied);
-
     let read_only_snapshot = client
         .replication_snapshot(bearer_request(Empty {}, &reader_key.key))
         .await
         .expect_err("read-only token must not fetch replication snapshot");
     assert_eq!(read_only_snapshot.code(), Code::PermissionDenied);
-
     let read_only_ack = client
         .ack_replica_lsn(ack_request("reader", 10, &reader_key.key))
         .await
         .expect_err("read-only token must not ack replica LSN");
     assert_eq!(read_only_ack.code(), Code::PermissionDenied);
-
     let wide = [
         client
             .pull_wal_records(pull_request("acme/wide", &wide_key.key))
@@ -205,7 +198,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         let refused = refused.expect("");
         assert_eq!(refused.code(), Code::PermissionDenied);
     }
-
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
@@ -214,12 +206,10 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         .replication_snapshot(bearer_request(Empty {}, &replica_a_key.key))
         .await
         .expect("");
-
     client
         .pull_wal_records(pull_request("replica_b", &replica_b_key.key))
         .await
         .expect("");
-
     let forged = client
         .ack_replica_lsn(ack_request("replica_b", 100, &replica_a_key.key))
         .await
@@ -231,7 +221,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         .find(|replica| replica.id == "replica_b")
         .expect("");
     assert_eq!(replica_b.last_acked_lsn, 0);
-
     let ack = client
         .ack_replica_lsn(ack_request("replica_a", 10, &replica_a_key.key))
         .await
@@ -245,7 +234,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         .find(|replica| replica.id == "replica_a")
         .expect("");
     assert_eq!(replica_a.last_acked_lsn, 10);
-
     h.abort();
 }
 
@@ -274,7 +262,6 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
     });
     wait_for_port(port, 5000).await;
     let mut client = connect_client(port).await;
-
     let pull = client
         .pull_wal_records(anonymous_pull_request("replica_no_auth"))
         .await
@@ -282,7 +269,6 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
         .into_inner();
     let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("");
     let current_lsn = pull_body["current_lsn"].as_u64().expect("");
-
     let ack = client
         .ack_replica_lsn(anonymous_ack_request("replica_no_auth", current_lsn))
         .await
@@ -290,13 +276,11 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
         .into_inner();
     let ack_body: serde_json::Value = serde_json::from_str(&ack.payload).expect("");
     assert_eq!(ack_body["replica_id"], "replica_no_auth");
-
     let missing_id = client
         .replication_snapshot(tonic::Request::new(Empty {}))
         .await
         .expect_err("anonymous snapshots must identify their stable replica slot");
     assert_eq!(missing_id.code(), Code::InvalidArgument);
-
     let mut snapshot_request = tonic::Request::new(Empty {});
     snapshot_request
         .metadata_mut()
@@ -305,7 +289,6 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
         .replication_snapshot(snapshot_request)
         .await
         .expect("");
-
     let replica = runtime
         .primary_replica_snapshots()
         .into_iter()
@@ -378,7 +361,6 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
             }
             request
         };
-
         let first = client
             .replication_snapshot(piece(Some(&keys[1]), None))
             .await
@@ -387,7 +369,6 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
         let first: serde_json::Value = serde_json::from_str(&first.payload).expect("");
         assert_eq!(first["snapshot_complete"].as_bool(), Some(false));
         let token = first["snapshot_token"].as_str().expect("");
-
         for token in [None, Some(token)] {
             for (key, code) in [
                 (None, Code::Unauthenticated),
@@ -431,7 +412,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
             "x".repeat(450_000)
         ));
     }
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -463,7 +443,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     struct EnvironmentGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for EnvironmentGuard {
         fn drop(&mut self) {
@@ -518,7 +497,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     unsafe {
         std::env::set_var("REDDB_REPLICATION_API_KEY", &key.key);
     }
-
     let replica_path = directory.path().join("replica.rdb");
     let replica = tokio::task::spawn_blocking(move || {
         RedDBRuntime::with_options(RedDBOptions::persistent(replica_path).with_replication(
@@ -533,7 +511,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     assert!(replica
         .execute_query("INSERT INTO replication_probe (id, value) VALUES ('forbidden', 9)")
         .is_err());
-
     primary.exec("INSERT INTO replication_probe (id, value) VALUES ('after', 2)");
     primary.exec("UPDATE replication_probe SET value = 3 WHERE id = 'after'");
     primary.exec("DELETE FROM replication_probe WHERE id = 'before'");

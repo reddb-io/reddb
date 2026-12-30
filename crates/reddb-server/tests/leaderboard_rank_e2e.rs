@@ -134,7 +134,6 @@ fn ranking_is_declared_as_a_catalog_capability() {
         &rt,
         "CREATE RANKING top_players ON players (score DESC) TOP 100",
     );
-
     let shown = rt.exec("SHOW RANKINGS");
     assert_eq!(shown.result.records.len(), 1);
     let rec = &shown.result.records[0];
@@ -273,7 +272,6 @@ fn rank_reads_honor_tenant_rls() {
         "INSERT INTO players (name, tenant_id, score) VALUES ('zoe', 'globex', 200)",
     );
     let alice = rid_of(&rt, "players", "alice");
-
     exec(
         &rt,
         "CREATE POLICY tenant_only ON players FOR SELECT USING (tenant_id = CURRENT_TENANT())",
@@ -304,7 +302,6 @@ fn rank_range_returns_entries_in_rank_order() {
         ],
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     let rows = rank_range_rows(&rt, "RANK RANGE 2 TO 4 IN r");
     let projected: Vec<(u64, String)> = rows
         .into_iter()
@@ -325,11 +322,9 @@ fn rank_range_pages_are_gap_free_on_a_stable_snapshot() {
     let rt = runtime();
     seed_uniform(&rt, 6);
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     set_current_connection_id(1);
     exec(&rt, "BEGIN");
     let page1 = rank_range_rows(&rt, "RANK RANGE 1 TO 2 IN r");
-
     set_current_connection_id(2);
     exec(&rt, "BEGIN");
     exec(
@@ -337,13 +332,11 @@ fn rank_range_pages_are_gap_free_on_a_stable_snapshot() {
         "INSERT INTO players (name, score) VALUES ('late_winner', 1000)",
     );
     exec(&rt, "COMMIT");
-
     set_current_connection_id(1);
     let page2 = rank_range_rows(&rt, "RANK RANGE 3 TO 4 IN r");
     let page3 = rank_range_rows(&rt, "RANK RANGE 5 TO 6 IN r");
     exec(&rt, "COMMIT");
     clear_current_connection_id();
-
     let names: Vec<String> = page1
         .into_iter()
         .chain(page2)
@@ -368,11 +361,9 @@ fn rank_range_ties_are_deterministic_and_match_rank_of() {
     let rt = runtime();
     seed_players(&rt, &[("a", 100), ("b", 100), ("c", 100), ("d", 90)]);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 2");
-
     let a = rid_of(&rt, "players", "a");
     let b = rid_of(&rt, "players", "b");
     let c = rid_of(&rt, "players", "c");
-
     let rows = rank_range_rows(&rt, "RANK RANGE 1 TO 1 IN r");
     let projected: Vec<(u64, u64, String)> = rows;
     assert_eq!(
@@ -390,7 +381,6 @@ fn zrank_returns_the_same_rows_as_rank_of() {
     seed_players(&rt, &[("alice", 100), ("bob", 80), ("eve", 80)]);
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
     let bob = rid_of(&rt, "players", "bob");
-
     assert_eq!(
         query_snapshot(&rt, &format!("ZRANK r {bob}")),
         query_snapshot(&rt, &format!("RANK OF {bob} IN r"))
@@ -497,7 +487,6 @@ fn top_n_order_by_limit_is_unchanged() {
         &[("alice", 100), ("bob", 80), ("carol", 60), ("dave", 40)],
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     let top2 = rt.exec("SELECT name FROM players ORDER BY score DESC LIMIT 2");
     let names: Vec<String> = top2
         .result

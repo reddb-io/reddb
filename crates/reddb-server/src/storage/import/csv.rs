@@ -70,11 +70,9 @@ impl CsvImporter {
     pub fn new(config: CsvConfig) -> Self {
         Self { config }
     }
-
     pub fn with_defaults() -> Self {
         Self::new(CsvConfig::default())
     }
-
     pub fn import_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -84,7 +82,6 @@ impl CsvImporter {
         let reader = BufReader::new(file);
         self.import_reader(reader, store)
     }
-
     pub fn import_reader<R: BufRead>(
         &self,
         mut reader: R,
@@ -96,7 +93,6 @@ impl CsvImporter {
         reader
             .read_to_string(&mut buf)
             .map_err(|e| CsvError::Io(e.to_string()))?;
-
         let records = CsvRecords::new(
             &buf,
             char::from(self.config.delimiter),
@@ -121,7 +117,6 @@ impl CsvImporter {
         } else {
             Vec::new()
         };
-
         for (row_idx, row) in iter.enumerate() {
             stats.lines_processed += 1;
             if let Some(max) = self.config.max_records {
@@ -129,13 +124,11 @@ impl CsvImporter {
                     break;
                 }
             }
-
             let column_names: Vec<String> = if headers.is_empty() {
                 (0..row.len()).map(|i| format!("c{i}")).collect()
             } else {
                 headers.clone()
             };
-
             match self.insert_row(&column_names, row, store) {
                 Ok(()) => stats.records_imported += 1,
                 Err(e) => {
@@ -147,11 +140,9 @@ impl CsvImporter {
                 }
             }
         }
-
         stats.duration_ms = start.elapsed().as_millis() as u64;
         Ok(stats)
     }
-
     fn insert_row(
         &self,
         columns: &[String],
@@ -163,7 +154,6 @@ impl CsvImporter {
             let name = columns.get(i).cloned().unwrap_or_else(|| format!("c{i}"));
             named.insert(name, guess_value(field, self.config.treat_empty_as_null));
         }
-
         let entity_id = store.next_entity_id();
         let row_id = entity_id.0;
         let entity = UnifiedEntity::new(
@@ -205,7 +195,6 @@ impl<'a> CsvRecords<'a> {
             quote,
         }
     }
-
     fn field(&mut self) -> Result<CsvField<'a>, String> {
         let ends = [self.delimiter, '\n', '\r'];
         let Some(mut rest) = self.rest.strip_prefix(self.quote) else {
@@ -239,7 +228,6 @@ impl<'a> CsvRecords<'a> {
 
 impl<'a> Iterator for CsvRecords<'a> {
     type Item = Result<Vec<CsvField<'a>>, String>;
-
     fn next(&mut self) -> Option<Self::Item> {
         if self.rest.is_empty() {
             return None;
@@ -297,20 +285,17 @@ fn coerce_field(raw: &str, treat_empty_as_null: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse_records(input: &str, delimiter: u8, quote: u8) -> Result<Vec<Vec<String>>, String> {
         CsvRecords::new(input, char::from(delimiter), char::from(quote))
             .map(|record| Ok(record?.into_iter().map(|f| f.text.into_owned()).collect()))
             .collect()
     }
-
     #[test]
     fn text_keeps_its_letters_with_and_without_quotes() {
         let input = "name,note\né ü 日本,\"ç, \"\"ã\"\" 🦀\"\n";
         let records = parse_records(input, b',', b'"').unwrap();
         assert_eq!(records[1], vec!["é ü 日本", "ç, \"ã\" 🦀"]);
     }
-
     #[test]
     fn only_an_empty_field_without_quotes_is_null() {
         let record = CsvRecords::new("a,,\"\",", ',', '"')
@@ -328,7 +313,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn a_line_may_end_with_a_carriage_return_alone() {
         let records = parse_records("a,b\r1,\"x\ny\"\r\r\n2,", b',', b'"').unwrap();
@@ -337,7 +321,6 @@ mod tests {
             [vec!["a", "b"], vec!["1", "x\ny"], vec![""], vec!["2", ""]]
         );
     }
-
     #[test]
     fn parse_simple_csv() {
         let input = "id,name,age\n1,Alice,30\n2,Bob,25\n";
@@ -347,7 +330,6 @@ mod tests {
         assert_eq!(records[1], vec!["1", "Alice", "30"]);
         assert_eq!(records[2], vec!["2", "Bob", "25"]);
     }
-
     #[test]
     fn parse_quoted_and_escaped_fields() {
         let input = "id,note\n1,\"hello, world\"\n2,\"say \"\"hi\"\"\"\n";
@@ -356,21 +338,18 @@ mod tests {
         assert_eq!(records[1], vec!["1", "hello, world"]);
         assert_eq!(records[2], vec!["2", "say \"hi\""]);
     }
-
     #[test]
     fn parse_alternate_delimiter() {
         let input = "a;b;c\n1;2;3\n";
         let records = parse_records(input, b';', b'"').unwrap();
         assert_eq!(records[1], vec!["1", "2", "3"]);
     }
-
     #[test]
     fn parse_crlf_newlines() {
         let input = "a,b\r\n1,2\r\n";
         let records = parse_records(input, b',', b'"').unwrap();
         assert_eq!(records.len(), 2);
     }
-
     #[test]
     fn parse_no_trailing_newline() {
         let input = "a,b\n1,2";
@@ -378,13 +357,11 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[1], vec!["1", "2"]);
     }
-
     #[test]
     fn parse_unterminated_quote_errors() {
         let input = "a,\"unclosed\n";
         assert!(parse_records(input, b',', b'"').is_err());
     }
-
     #[test]
     fn coerce_int_float_bool_text_null() {
         assert_eq!(coerce_field("42", true), Value::Integer(42));

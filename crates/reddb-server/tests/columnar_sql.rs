@@ -183,7 +183,6 @@ fn single_file_restores_the_sealed_block_and_rejects_stale_coverage() {
 #[test]
 fn verified_paged_reopen_skips_primary_row_validation() {
     use reddb_engine::storage::scan_metrics::capture;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("verified.rdb");
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
@@ -345,7 +344,6 @@ fn sealed_sql_ranges_require_exact_predicates_and_current_rows() {
     check_count(&rt, "ts >= 2 AND ts != 4", 7, false);
     check_count(&rt, "ts >= 2 AND value < 68", 2, false);
     check_pair(&rt, "ts >= 2 AND value < 68", 2, Value::Integer(85));
-
     rt.exec("INSERT INTO cpu (ts, value) VALUES (3, 99)");
     check_count(&rt, "ts BETWEEN 2 AND 6", 6, false);
     check_pair(&rt, "ts BETWEEN 2 AND 6", 6, Value::Integer(439));

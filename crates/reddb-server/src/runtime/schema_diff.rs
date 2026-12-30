@@ -65,7 +65,6 @@ pub fn compute_column_diff(
         current.iter().map(|c| (c.name.as_str(), c)).collect();
     let target_by_name: HashMap<&str, &CreateColumnDef> =
         target.iter().map(|c| (c.name.as_str(), c)).collect();
-
     let mut operations: Vec<DiffOp> = Vec::new();
     let mut unpaired_drops: Vec<&DeclaredColumnContract> = Vec::new();
     let mut unpaired_adds: Vec<&CreateColumnDef> = Vec::new();
@@ -97,7 +96,6 @@ pub fn compute_column_diff(
     for t in unpaired_adds {
         operations.push(DiffOp::AddColumn(declared_column_contract_from_create(t)));
     }
-
     let summary = DiffSummary {
         add_columns: operations
             .iter()
@@ -114,7 +112,6 @@ pub fn compute_column_diff(
         rename_candidates: rename_candidates.len(),
     };
     let drifted = !operations.is_empty();
-
     SchemaDiff {
         table: table.to_string(),
         drifted,
@@ -164,7 +161,6 @@ pub fn column_equivalent(c: &DeclaredColumnContract, t: &CreateColumnDef) -> boo
     if c.decimal_precision != t.decimal_precision {
         return false;
     }
-
     true
 }
 
@@ -190,7 +186,6 @@ fn detect_rename_candidates(
 ) -> Vec<RenameCandidate> {
     let mut candidates = Vec::new();
     let mut taken_adds: Vec<bool> = vec![false; adds.len()];
-
     for drop_col in drops {
         let mut best: Option<(usize, RenameConfidence, &'static str)> = None;
         for (i, add_col) in adds.iter().enumerate() {
@@ -208,7 +203,6 @@ fn detect_rename_candidates(
                 }
             }
         }
-
         if let Some((idx, conf, basis)) = best {
             taken_adds[idx] = true;
             candidates.push(RenameCandidate {
@@ -219,7 +213,6 @@ fn detect_rename_candidates(
             });
         }
     }
-
     candidates
 }
 
@@ -246,7 +239,6 @@ fn score_rename_pair(
         && drop_col.unique == add_col.unique
         && drop_col.primary_key == add_col.primary_key
         && drop_col.compress == add_col.compress;
-
     if constraints_match
         && normalize_default(&drop_col.default) == normalize_default(&add_col.default)
     {
@@ -296,7 +288,6 @@ pub fn format_as_sql(diff: &SchemaDiff) -> String {
         out.push_str("-- no drift detected\n");
         return out;
     }
-
     for op in &diff.operations {
         match op {
             DiffOp::AddColumn(col) => {
@@ -331,7 +322,6 @@ pub fn format_as_sql(diff: &SchemaDiff) -> String {
             }
         }
     }
-
     for cand in &diff.rename_candidates {
         out.push_str(&format!(
             "-- hint: `{}` -> `{}` could be a rename (confidence: {}, basis: {})\n",
@@ -341,7 +331,6 @@ pub fn format_as_sql(diff: &SchemaDiff) -> String {
             cand.basis
         ));
     }
-
     out
 }
 
@@ -497,7 +486,6 @@ fn json_string(s: &str) -> String {
 mod tests {
     use super::*;
     use reddb_types::SqlTypeName;
-
     fn declared(name: &str, sql_type: &str, not_null: bool) -> DeclaredColumnContract {
         DeclaredColumnContract {
             name: name.to_string(),
@@ -507,7 +495,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn target(name: &str, sql_type: &str, not_null: bool) -> CreateColumnDef {
         CreateColumnDef {
             name: name.to_string(),
@@ -517,7 +504,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn diff_identical_columns_returns_empty() {
         let current = vec![
@@ -530,7 +516,6 @@ mod tests {
         assert!(diff.operations.is_empty());
         assert_eq!(diff.summary.add_columns, 0);
     }
-
     #[test]
     fn diff_adds_missing_column() {
         let current = vec![declared("id", "TEXT", true)];
@@ -541,7 +526,6 @@ mod tests {
         assert_eq!(diff.summary.drop_columns, 0);
         assert!(matches!(&diff.operations[0], DiffOp::AddColumn(_)));
     }
-
     #[test]
     fn diff_drops_extra_column() {
         let current = vec![
@@ -555,7 +539,6 @@ mod tests {
         assert_eq!(diff.summary.drop_columns, 1);
         assert!(matches!(&diff.operations[0], DiffOp::DropColumn(_)));
     }
-
     #[test]
     fn diff_detects_type_change() {
         let current = vec![declared("age", "TEXT", false)];
@@ -565,7 +548,6 @@ mod tests {
         assert_eq!(diff.summary.add_columns, 0);
         assert_eq!(diff.summary.drop_columns, 0);
     }
-
     #[test]
     fn diff_detects_not_null_change() {
         let current = vec![declared("email", "TEXT", false)];
@@ -573,7 +555,6 @@ mod tests {
         let diff = compute_column_diff("users", &current, &target);
         assert_eq!(diff.summary.type_changes, 1);
     }
-
     #[test]
     fn rename_candidate_medium_confidence() {
         let current = vec![declared("legacy_ts", "TIMESTAMP", false)];
@@ -586,7 +567,6 @@ mod tests {
         assert_eq!(diff.rename_candidates[0].to, "created_at");
         assert_eq!(diff.rename_candidates[0].confidence, RenameConfidence::High);
     }
-
     #[test]
     fn rename_candidate_low_confidence_constraints_differ() {
         let current = vec![declared("legacy", "TEXT", false)];
@@ -595,7 +575,6 @@ mod tests {
         assert_eq!(diff.rename_candidates.len(), 1);
         assert_eq!(diff.rename_candidates[0].confidence, RenameConfidence::Low);
     }
-
     #[test]
     fn no_rename_when_type_differs() {
         let current = vec![declared("legacy", "TEXT", false)];
@@ -603,7 +582,6 @@ mod tests {
         let diff = compute_column_diff("t", &current, &target);
         assert!(diff.rename_candidates.is_empty());
     }
-
     #[test]
     fn legacy_contract_without_sql_type_falls_back_to_data_type() {
         let mut c = declared("id", "TEXT", true);
@@ -613,7 +591,6 @@ mod tests {
         let diff = compute_column_diff("users", &current, &target);
         assert!(!diff.drifted);
     }
-
     #[test]
     fn format_sql_output_shape() {
         let current = vec![declared("id", "TEXT", true)];
@@ -623,7 +600,6 @@ mod tests {
         assert!(sql.contains("-- EXPLAIN ALTER FOR users"));
         assert!(sql.contains("ALTER TABLE users ADD COLUMN name TEXT"));
     }
-
     #[test]
     fn format_json_output_shape() {
         let current = vec![declared("id", "TEXT", true)];
@@ -634,7 +610,6 @@ mod tests {
         assert!(json.contains("\"add_column\""));
         assert!(json.contains("\"summary\""));
     }
-
     #[test]
     fn empty_diff_renders_no_drift_marker() {
         let current = vec![declared("id", "TEXT", true)];

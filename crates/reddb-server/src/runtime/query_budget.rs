@@ -33,11 +33,9 @@ impl RequestCancellation {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
-
     pub(crate) fn install(&self) -> RequestCancellationScope {
         let previous =
             REQUEST_CANCEL.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.cancelled)));
@@ -192,12 +190,10 @@ impl QueryCancellationHandle {
             deadline,
         }
     }
-
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         self.cancelled.is_some() || self.deadline.is_some()
     }
-
     #[inline]
     pub(crate) fn check(&self) -> RedDBResult<()> {
         if let Some(flag) = &self.cancelled {
@@ -345,7 +341,6 @@ fn empty_payload(result: &RuntimeQueryResult) -> crate::json::Value {
 mod tests {
     use super::*;
     use crate::runtime::index_store::MutationTestPhase;
-
     #[test]
     fn text_parameterized_and_prepared_reads_share_admission_and_release_it() {
         let runtime = super::super::RedDBRuntime::with_pool_and_limits(
@@ -385,7 +380,6 @@ mod tests {
         assert_eq!(runtime.inner.query_budget_slots.load(Ordering::Relaxed), 0);
         assert!(!active());
     }
-
     #[test]
     fn canonical_result_limit_honors_exact_boundary_and_zero_disables_it() {
         let result = RuntimeQueryResult::ok_message(
@@ -414,7 +408,6 @@ mod tests {
         assert!(check_result(&limits(64), &result).is_err());
         assert!(check_result(&limits(0), &result).is_ok());
     }
-
     #[test]
     fn output_limit_does_not_change_committed_mutation_acknowledgements() {
         let result = RuntimeQueryResult::ok_message(
@@ -428,7 +421,6 @@ mod tests {
         };
         assert!(check_result(&limits, &result).is_ok());
     }
-
     #[test]
     fn deadline_failure_is_sticky_and_does_not_leak_after_scope_drop() {
         let limits = ResourceLimits {
@@ -450,7 +442,6 @@ mod tests {
         assert!(charge(0).is_ok());
         assert!(!active());
     }
-
     #[test]
     fn read_admission_is_shared_across_threads_and_nested_reads_reuse_the_slot() {
         let limits = ResourceLimits {
@@ -470,7 +461,6 @@ mod tests {
         assert_eq!(slots.load(Ordering::Relaxed), 0);
         assert!(Scope::enter(&limits, &slots).is_ok());
     }
-
     #[test]
     fn streamed_payload_is_cumulative_and_failed_budget_never_accepts_an_end_frame() {
         let limits = ResourceLimits {
@@ -486,7 +476,6 @@ mod tests {
         drop(scope);
         assert!(charge_output(1000).is_ok());
     }
-
     #[test]
     fn zero_settings_do_not_install_a_budget() {
         let limits = ResourceLimits {
@@ -501,7 +490,6 @@ mod tests {
         assert!(charge_output(usize::MAX).is_ok());
         assert_eq!(slots.load(Ordering::Relaxed), 0);
     }
-
     #[test]
     fn request_deadline_cancels_worker_and_releases_query_admission() {
         let limits = ResourceLimits {
@@ -530,7 +518,6 @@ mod tests {
         assert_eq!(slots.load(Ordering::Acquire), 0);
         assert!(Scope::enter(&limits, &slots).is_ok());
     }
-
     #[test]
     fn request_cancellation_scope_restores_nested_context() {
         let outer = RequestCancellation::new();
@@ -544,19 +531,16 @@ mod tests {
         }
         assert!(charge(0).is_err());
     }
-
     fn assert_request_deadline_cancels_mutation_before_publication(
         query: &'static str,
         pause_phase: MutationTestPhase,
     ) {
         use std::sync::mpsc;
-
         let runtime = super::super::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec(
             "INSERT INTO cancellation_rows (id, state) VALUES (1, 'original'), (2, 'original')",
         );
-
         let (candidate_send, candidate_receive) = mpsc::channel();
         let (resume_send, resume_receive) = mpsc::channel();
         let resume_receive = std::sync::Mutex::new(resume_receive);
@@ -572,7 +556,6 @@ mod tests {
                     resume_receive.lock().expect("").recv().expect("");
                 }
             }));
-
         let cancellation = RequestCancellation::new();
         std::thread::scope(|threads| {
             let worker_cancellation = cancellation.clone();
@@ -593,7 +576,6 @@ mod tests {
                 .expect_err("cancelled mutation must not succeed");
             assert!(error.to_string().contains("query_cancelled"));
         });
-
         let result = runtime.exec("SELECT state FROM cancellation_rows ORDER BY id");
         assert_eq!(result.result.records.len(), 2);
         assert!(result
@@ -602,7 +584,6 @@ mod tests {
             .iter()
             .all(|record| { record.get("state") == Some(&reddb_types::Value::text("original")) }));
     }
-
     #[test]
     fn request_deadline_cancels_update_during_target_scan_before_publication() {
         assert_request_deadline_cancels_mutation_before_publication(
@@ -610,7 +591,6 @@ mod tests {
             MutationTestPhase::DmlTargetScanCandidate,
         );
     }
-
     #[test]
     fn request_deadline_cancels_update_during_post_image_preparation_before_publication() {
         assert_request_deadline_cancels_mutation_before_publication(
@@ -618,7 +598,6 @@ mod tests {
             MutationTestPhase::DmlPostImageCandidate,
         );
     }
-
     #[test]
     fn request_deadline_cancels_delete_during_target_scan_before_publication() {
         assert_request_deadline_cancels_mutation_before_publication(
@@ -626,7 +605,6 @@ mod tests {
             MutationTestPhase::DmlTargetScanCandidate,
         );
     }
-
     #[test]
     fn request_deadline_after_durable_delete_publication_finishes_statement() {
         let runtime = super::super::RedDBRuntime::with_options(
@@ -645,7 +623,6 @@ mod tests {
                 "INSERT INTO cancellation_rows (id) VALUES {values}"
             ));
         }
-
         let cancellation = RequestCancellation::new();
         let hook_cancellation = cancellation.clone();
         let first_publication = Arc::new(AtomicBool::new(true));
@@ -659,7 +636,6 @@ mod tests {
                     hook_cancellation.cancel();
                 }
             }));
-
         let result = {
             let _request = cancellation.install();
             let result = runtime.exec("DELETE FROM cancellation_rows");
@@ -669,13 +645,11 @@ mod tests {
         assert_eq!(result.affected_rows, u64::try_from(count).expect(""));
         assert!(runtime.rows("SELECT id FROM cancellation_rows").is_empty());
     }
-
     #[test]
     fn request_deadline_after_durable_update_publication_finishes_maintenance() {
         let runtime = super::super::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec("INSERT INTO cancellation_rows (id, state) VALUES (1, 'original')");
-
         let cancellation = RequestCancellation::new();
         let hook_cancellation = cancellation.clone();
         *runtime.index_store_ref().mutation_hook.lock() =
@@ -690,7 +664,6 @@ mod tests {
                     assert!(charge(0).is_ok());
                 }
             }));
-
         {
             let _request = cancellation.install();
             let result = runtime.exec("UPDATE cancellation_rows SET state = 'changed'");
@@ -704,7 +677,6 @@ mod tests {
             Some(&reddb_types::Value::text("changed"))
         );
     }
-
     #[test]
     fn direct_join_aggregate_and_parallel_group_by_honor_request_cancellation() {
         let runtime =
@@ -720,7 +692,6 @@ mod tests {
                  (1, 1, 20.0), (2, 1, 80.0), (3, 1, 100.0), \
                  (4, 2, 60.0), (5, 2, 90.0), (6, NULL, 99.0)",
         );
-
         let join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score, \
                         SUM(i.org_id) AS org_sum, MIN(i.score) AS min_s, MAX(i.score) AS max_s \
                         FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
@@ -771,7 +742,6 @@ mod tests {
                      ON i.org_id = o.id WHERE i.score > 9999.0 GROUP BY o.plan",
             );
             assert!(empty_grouped.result.records.is_empty());
-
             let empty_scalar = runtime.exec(
                 "SELECT COUNT(*) AS cnt, AVG(i.score) AS avg_score FROM j_items i \
                      INNER JOIN j_orgs o ON i.org_id = o.id WHERE i.score > 9999.0",

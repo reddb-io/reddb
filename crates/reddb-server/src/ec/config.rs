@@ -22,7 +22,6 @@ impl EcReducer {
             _ => Self::Sum,
         }
     }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Sum => "sum",
@@ -33,7 +32,6 @@ impl EcReducer {
             Self::Last => "last",
         }
     }
-
     pub fn apply(&self, current: f64, incoming: f64, count: u64) -> f64 {
         match self {
             Self::Sum => current + incoming,
@@ -100,7 +98,6 @@ impl EcFieldConfig {
             retention_days: 7,
         }
     }
-
     pub fn tx_collection_name(&self) -> String {
         format!("red_ec_tx_{}_{}", self.collection, self.field)
     }
@@ -121,7 +118,6 @@ impl EcRegistry {
             fields: RwLock::new(HashMap::new()),
         }
     }
-
     pub fn register(&self, config: EcFieldConfig) {
         let key = (config.collection.clone(), config.field.clone());
         self.fields
@@ -135,7 +131,6 @@ impl EcRegistry {
                 },
             );
     }
-
     pub fn get(&self, collection: &str, field: &str) -> Option<EcFieldConfig> {
         self.fields
             .read()
@@ -143,14 +138,12 @@ impl EcRegistry {
             .get(&(collection.to_string(), field.to_string()))
             .map(|field| field.config.clone())
     }
-
     pub fn is_ec_field(&self, collection: &str, field: &str) -> bool {
         self.fields
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&(collection.to_string(), field.to_string()))
     }
-
     pub fn all_configs(&self) -> Vec<EcFieldConfig> {
         self.fields
             .read()
@@ -159,7 +152,6 @@ impl EcRegistry {
             .map(|field| field.config.clone())
             .collect()
     }
-
     pub fn async_configs(&self) -> Vec<EcFieldConfig> {
         self.fields
             .read()
@@ -169,13 +161,11 @@ impl EcRegistry {
             .map(|field| field.config.clone())
             .collect()
     }
-
     pub fn load_from_config_store(&self, store: &crate::storage::unified::store::UnifiedStore) {
         if let Err(error) = self.try_load_from_config_store(store) {
             tracing::error!(%error, "could not load counter settings");
         }
     }
-
     pub(crate) fn try_load_from_config_store(
         &self,
         store: &crate::storage::unified::store::UnifiedStore,
@@ -183,7 +173,6 @@ impl EcRegistry {
         self.replace_settings(Self::read_settings(store)?);
         Ok(())
     }
-
     pub(crate) fn replace_settings(&self, settings: Vec<EcFieldConfig>) {
         let mut fields = self.fields.write().unwrap_or_else(|err| err.into_inner());
         fields.retain(|_, field| field.direct);
@@ -195,12 +184,10 @@ impl EcRegistry {
             });
         }
     }
-
     pub(crate) fn read_settings(
         store: &crate::storage::unified::store::UnifiedStore,
     ) -> Result<Vec<EcFieldConfig>, crate::storage::StoreError> {
         use reddb_types::Value;
-
         let Some(manager) = store.get_collection("red.config") else {
             return Ok(Vec::new());
         };
@@ -226,7 +213,6 @@ impl EcRegistry {
             }
             true
         })?;
-
         let mut fields = Vec::new();
         for (key, (_, value)) in &settings {
             let (Some(collection), Some(names)) = (key.strip_suffix(".fields"), value.as_text())

@@ -10,14 +10,12 @@ impl VisibilityMap {
             bits: RwLock::new(Vec::new()),
         }
     }
-
     pub fn with_capacity(pages: u32) -> Self {
         let words = (pages as usize).div_ceil(64);
         Self {
             bits: RwLock::new(vec![0u64; words]),
         }
     }
-
     pub fn is_all_visible(&self, page: u32) -> bool {
         let bits = self.bits.read().expect("vmap rwlock poisoned");
         let word_idx = page as usize / 64;
@@ -27,7 +25,6 @@ impl VisibilityMap {
         let bit_idx = page as usize % 64;
         (bits[word_idx] >> bit_idx) & 1 == 1
     }
-
     pub fn mark_all_visible(&self, page: u32) {
         let mut bits = self.bits.write().expect("vmap rwlock poisoned");
         let word_idx = page as usize / 64;
@@ -37,7 +34,6 @@ impl VisibilityMap {
         let bit_idx = page as usize % 64;
         bits[word_idx] |= 1u64 << bit_idx;
     }
-
     pub fn clear_all_visible(&self, page: u32) {
         let mut bits = self.bits.write().expect("vmap rwlock poisoned");
         let word_idx = page as usize / 64;
@@ -47,24 +43,20 @@ impl VisibilityMap {
         let bit_idx = page as usize % 64;
         bits[word_idx] &= !(1u64 << bit_idx);
     }
-
     pub fn all_visible_count(&self) -> u64 {
         let bits = self.bits.read().expect("vmap rwlock poisoned");
         bits.iter().map(|w| w.count_ones() as u64).sum()
     }
-
     pub fn capacity_pages(&self) -> u64 {
         let bits = self.bits.read().expect("vmap rwlock poisoned");
         (bits.len() as u64) * 64
     }
-
     pub fn clear(&self) {
         let mut bits = self.bits.write().expect("vmap rwlock poisoned");
         for w in bits.iter_mut() {
             *w = 0;
         }
     }
-
     pub fn mark_range_visible(&self, start: u32, end: u32) {
         if start >= end {
             return;
@@ -80,7 +72,6 @@ impl VisibilityMap {
             bits[word_idx] |= 1u64 << bit_idx;
         }
     }
-
     pub fn snapshot(&self, limit_pages: u32) -> Vec<(u32, bool)> {
         let bits = self.bits.read().expect("vmap rwlock poisoned");
         let mut out = Vec::with_capacity(limit_pages as usize);

@@ -62,7 +62,6 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
     destination_auth
         .vault_kv_try_import(source_auth.vault_kv_snapshot())
         .expect("");
-
     for size in 0..bytes.len() {
         reject(&destination, hex::encode(&bytes[..size]), "truncated");
     }
@@ -142,7 +141,6 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
     }
     nested_value.push(0);
     reject(&runtime, framed(&nested_value, None), "value_depth");
-
     runtime.exec("CREATE VAULT app");
     runtime.exec("VAULT PUT app.token = 'value'");
     let record = runtime.export_vault_collection_records("app").expect("");

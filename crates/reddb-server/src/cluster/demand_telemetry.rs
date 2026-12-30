@@ -54,42 +54,35 @@ impl RangeDemandSample {
             .copied()
             .fold(0_u64, u64::saturating_add)
     }
-
     pub fn total_fresh_reads(&self) -> u64 {
         self.fresh_reads_by_origin_region
             .values()
             .copied()
             .fold(0_u64, u64::saturating_add)
     }
-
     pub fn total_ops(&self) -> u64 {
         self.total_writes().saturating_add(self.total_fresh_reads())
     }
-
     pub fn total_bytes(&self) -> u64 {
         self.intra_region_bytes
             .saturating_add(self.cross_region_wan_bytes)
     }
-
     pub fn writes_from_region(&self, region: &str) -> u64 {
         self.writes_by_origin_region
             .get(region)
             .copied()
             .unwrap_or(0)
     }
-
     pub fn fresh_reads_from_region(&self, region: &str) -> u64 {
         self.fresh_reads_by_origin_region
             .get(region)
             .copied()
             .unwrap_or(0)
     }
-
     pub fn ops_from_region(&self, region: &str) -> u64 {
         self.writes_from_region(region)
             .saturating_add(self.fresh_reads_from_region(region))
     }
-
     pub fn origin_regions(&self) -> BTreeSet<&str> {
         let mut regions = BTreeSet::new();
         for region in self.writes_by_origin_region.keys() {
@@ -100,7 +93,6 @@ impl RangeDemandSample {
         }
         regions
     }
-
     pub fn dominant_origin_region(&self) -> Option<(&str, u64)> {
         let mut best: Option<(&str, u64)> = None;
         for region in self.origin_regions() {
@@ -177,7 +169,6 @@ impl DirectedRttPairState {
             samples,
         }
     }
-
     fn push_observation(
         &mut self,
         rtt_ms: f64,
@@ -205,7 +196,6 @@ impl DirectedRttPairState {
             "invariant: per-pair RTT ring buffer must stay within bound"
         );
     }
-
     fn evict_stale(&mut self, now_ms: u64, max_age_ms: u64, ewma_alpha_permille: u16) -> usize {
         let before = self.samples.len();
         self.samples
@@ -232,7 +222,6 @@ impl DirectedRttPairState {
         }
         evicted
     }
-
     fn stats(&self) -> Option<RttPairStats> {
         if self.samples.is_empty() {
             return None;
@@ -278,7 +267,6 @@ impl RttMatrix {
     pub fn new(ewma_alpha_permille: u16, self_region_rtt_ms: f64) -> Self {
         Self::with_max_regions(ewma_alpha_permille, self_region_rtt_ms, MAX_TRACKED_REGIONS)
     }
-
     pub fn with_max_regions(
         ewma_alpha_permille: u16,
         self_region_rtt_ms: f64,
@@ -292,7 +280,6 @@ impl RttMatrix {
             MAX_RTT_SAMPLES_PER_PAIR,
         )
     }
-
     pub fn with_bounds(
         ewma_alpha_permille: u16,
         self_region_rtt_ms: f64,
@@ -332,39 +319,30 @@ impl RttMatrix {
             directed_pairs: BTreeMap::new(),
         }
     }
-
     pub fn is_passive_only(&self) -> bool {
         true
     }
-
     pub fn ewma_alpha_permille(&self) -> u16 {
         self.ewma_alpha_permille
     }
-
     pub fn self_region_rtt_ms(&self) -> f64 {
         self.self_region_rtt_ms
     }
-
     pub fn tracked_region_count(&self) -> usize {
         self.known_regions.len()
     }
-
     pub fn tracked_pair_count(&self) -> usize {
         self.tracked_pair_count
     }
-
     pub fn tracked_pairs_max(&self) -> usize {
         self.tracked_pairs_max
     }
-
     pub fn samples_per_pair_max(&self) -> usize {
         self.samples_per_pair_max
     }
-
     pub fn rejected_observation_count(&self) -> u64 {
         self.rejected_observation_count
     }
-
     pub fn observe_passive_rtt(
         &mut self,
         source_region: &str,
@@ -389,7 +367,6 @@ impl RttMatrix {
         self.assert_bounds();
         true
     }
-
     pub fn observe_passive_rtt_symmetric(
         &mut self,
         region_a: &str,
@@ -417,19 +394,15 @@ impl RttMatrix {
         self.assert_bounds();
         true
     }
-
     pub fn record_sample(&mut self, from_region: &str, to_region: &str, rtt_ms: f64) -> bool {
         self.observe_passive_rtt(from_region, to_region, rtt_ms, 0)
     }
-
     pub fn record_symmetric_sample(&mut self, region_a: &str, region_b: &str, rtt_ms: f64) -> bool {
         self.observe_passive_rtt_symmetric(region_a, region_b, rtt_ms, 0)
     }
-
     pub fn evict_stale(&mut self, now_ms: u64, max_age_ms: u64) -> usize {
         let mut evicted_total: usize = 0;
         let alpha_permille = self.ewma_alpha_permille;
-
         for targets in self.directed_pairs.values_mut() {
             for state in targets.values_mut() {
                 let evicted = state.evict_stale(now_ms, max_age_ms, alpha_permille);
@@ -438,7 +411,6 @@ impl RttMatrix {
             targets.retain(|_, state| !state.samples.is_empty());
         }
         self.directed_pairs.retain(|_, targets| !targets.is_empty());
-
         let mut active_pair_count: usize = 0;
         let mut active_regions = BTreeSet::new();
         for (src, targets) in &self.directed_pairs {
@@ -453,7 +425,6 @@ impl RttMatrix {
         self.assert_bounds();
         evicted_total
     }
-
     pub fn directed_rtt_ms(&self, from_region: &str, to_region: &str) -> Option<f64> {
         self.directed_pairs
             .get(from_region)
@@ -461,7 +432,6 @@ impl RttMatrix {
             .filter(|state| !state.samples.is_empty())
             .map(|state| state.ewma_ms)
     }
-
     pub fn region_pair_stats(&self, src: &str, dst: &str) -> Option<RttPairStats> {
         if src.trim().is_empty() || dst.trim().is_empty() {
             return None;
@@ -471,7 +441,6 @@ impl RttMatrix {
             .and_then(|targets| targets.get(dst))
             .and_then(DirectedRttPairState::stats)
     }
-
     pub fn rtt_ms(&self, from_region: &str, to_region: &str) -> Option<f64> {
         if from_region.trim().is_empty() || to_region.trim().is_empty() {
             return None;
@@ -484,7 +453,6 @@ impl RttMatrix {
         }
         self.directed_rtt_ms(to_region, from_region)
     }
-
     pub fn snapshot(&self, now_ms: u64) -> RttMatrixSnapshot {
         let mut pairs = Vec::with_capacity(self.tracked_pair_count);
         for (src, targets) in &self.directed_pairs {
@@ -522,17 +490,14 @@ impl RttMatrix {
             pairs,
         }
     }
-
     pub fn snapshot_json(&self, now_ms: u64) -> serde_json::Value {
         serde_json::to_value(self.snapshot(now_ms))
             .expect("invariant: finite RttMatrixSnapshot serializes to JSON")
     }
-
     fn admit_directed_pairs(&mut self, pairs: &[(&str, &str)]) -> bool {
         let mut new_regions: BTreeSet<&str> = BTreeSet::new();
         let mut new_pair_count: usize = 0;
         let mut seen_new_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-
         for &(src, dst) in pairs {
             if !self.known_regions.contains(src) {
                 new_regions.insert(src);
@@ -548,7 +513,6 @@ impl RttMatrix {
                 new_pair_count += 1;
             }
         }
-
         if self.known_regions.len().saturating_add(new_regions.len()) > self.tracked_regions_max {
             self.rejected_observation_count = self.rejected_observation_count.saturating_add(1);
             return false;
@@ -557,13 +521,11 @@ impl RttMatrix {
             self.rejected_observation_count = self.rejected_observation_count.saturating_add(1);
             return false;
         }
-
         for region in new_regions {
             self.known_regions.insert(region.to_owned());
         }
         true
     }
-
     fn record_directed_observation(
         &mut self,
         from_region: &str,
@@ -587,7 +549,6 @@ impl RttMatrix {
             self.tracked_pair_count += 1;
         }
     }
-
     fn assert_bounds(&self) {
         assert!(
             self.known_regions.len() <= self.tracked_regions_max,
@@ -718,7 +679,6 @@ impl DemandTelemetryCollector {
         };
         Self::with_config(config, initial_now_ms)
     }
-
     pub fn with_config(config: DemandTelemetryConfig, initial_now_ms: u64) -> Self {
         assert!(
             config.window_duration_ms > 0,
@@ -747,31 +707,24 @@ impl DemandTelemetryCollector {
             ranges: BTreeMap::new(),
         }
     }
-
     pub fn active_window_start_ms(&self) -> u64 {
         self.active_window_start_ms
     }
-
     pub fn window_duration_ms(&self) -> u64 {
         self.config.window_duration_ms
     }
-
     pub fn tracked_range_count(&self) -> usize {
         self.tracked_range_count
     }
-
     pub fn tracked_region_count(&self) -> usize {
         self.known_regions.len()
     }
-
     pub fn evicted_range_count(&self) -> u64 {
         self.evicted_range_count
     }
-
     pub fn dropped_region_sample_count(&self) -> u64 {
         self.dropped_region_sample_count
     }
-
     pub fn record_write(
         &mut self,
         collection: &str,
@@ -801,7 +754,6 @@ impl DemandTelemetryCollector {
         );
         true
     }
-
     pub fn record_fresh_read(
         &mut self,
         collection: &str,
@@ -831,7 +783,6 @@ impl DemandTelemetryCollector {
         );
         true
     }
-
     pub fn record_wan_bytes(
         &mut self,
         collection: &str,
@@ -853,7 +804,6 @@ impl DemandTelemetryCollector {
             .saturating_add(cross_region_wan_bytes);
         true
     }
-
     pub fn record_range_stats(
         &mut self,
         collection: &str,
@@ -870,7 +820,6 @@ impl DemandTelemetryCollector {
         history.active.key_skew_ratio_permille = key_skew_ratio_permille;
         true
     }
-
     pub fn roll_window(&mut self, now_ms: u64) -> u64 {
         let Some(next_boundary_ms) = self
             .active_window_start_ms
@@ -881,14 +830,12 @@ impl DemandTelemetryCollector {
         if now_ms < next_boundary_ms {
             return 0;
         }
-
         let elapsed_ms = now_ms - self.active_window_start_ms;
         let windows_elapsed = elapsed_ms / self.config.window_duration_ms;
         assert!(
             windows_elapsed >= 1,
             "invariant: boundary check guarantees at least one elapsed window"
         );
-
         let duration_ms = self.config.window_duration_ms;
         let retained_max = self.config.windows_retained_max;
         let retained_max_u64 =
@@ -896,7 +843,6 @@ impl DemandTelemetryCollector {
         let start_ms = self.active_window_start_ms;
         let new_active_start_ms =
             start_ms.saturating_add(windows_elapsed.saturating_mul(duration_ms));
-
         for by_range in self.ranges.values_mut() {
             for history in by_range.values_mut() {
                 roll_range_history(
@@ -910,18 +856,15 @@ impl DemandTelemetryCollector {
                 );
             }
         }
-
         self.active_window_start_ms = new_active_start_ms;
         windows_elapsed
     }
-
     pub fn recent_windows(&self, collection: &str, range_id: &str) -> &[RangeDemandSample] {
         self.ranges
             .get(collection)
             .and_then(|by_range| by_range.get(range_id))
             .map_or(&[], |history| history.completed.as_slice())
     }
-
     pub fn active_window_sample(
         &self,
         collection: &str,
@@ -932,7 +875,6 @@ impl DemandTelemetryCollector {
             .and_then(|by_range| by_range.get(range_id))
             .map(|history| &history.active)
     }
-
     pub fn regional_demand_summary(
         &self,
         collection: &str,
@@ -951,11 +893,9 @@ impl DemandTelemetryCollector {
         let owner = (!owner_region.trim().is_empty()).then_some(owner_region);
         build_regional_demand_summary(windows, owner, rtt)
     }
-
     pub fn snapshot_with_rtt(&self, now_ms: u64, rtt: &RttMatrix) -> DemandTelemetrySnapshot {
         self.build_snapshot(now_ms, None, rtt)
     }
-
     pub fn snapshot_for_owner_region(
         &self,
         now_ms: u64,
@@ -965,12 +905,10 @@ impl DemandTelemetryCollector {
         let owner = (!reference_owner_region.trim().is_empty()).then_some(reference_owner_region);
         self.build_snapshot(now_ms, owner, rtt)
     }
-
     pub fn snapshot_json(&self, now_ms: u64, rtt: &RttMatrix) -> serde_json::Value {
         serde_json::to_value(self.snapshot_with_rtt(now_ms, rtt))
             .expect("invariant: finite DemandTelemetrySnapshot serializes to JSON")
     }
-
     fn build_snapshot(
         &self,
         now_ms: u64,
@@ -1006,7 +944,6 @@ impl DemandTelemetryCollector {
             rtt_matrix: rtt.snapshot(now_ms),
         }
     }
-
     fn admit_region(&mut self, region: &str) -> bool {
         if self.known_regions.contains(region) {
             return true;
@@ -1022,7 +959,6 @@ impl DemandTelemetryCollector {
         );
         true
     }
-
     fn touch_or_insert_range(
         &mut self,
         collection: &str,
@@ -1035,10 +971,8 @@ impl DemandTelemetryCollector {
         if !already_exists && self.tracked_range_count >= self.config.tracked_ranges_max {
             self.evict_least_recently_touched_range();
         }
-
         let seq = self.touch_seq_next;
         self.touch_seq_next = self.touch_seq_next.saturating_add(1);
-
         if !self.ranges.contains_key(collection) {
             self.ranges.insert(collection.to_owned(), BTreeMap::new());
         }
@@ -1061,14 +995,12 @@ impl DemandTelemetryCollector {
             self.tracked_range_count <= self.config.tracked_ranges_max,
             "invariant: tracked_range_count must not exceed tracked_ranges_max"
         );
-
         let history = by_range
             .get_mut(range_id)
             .expect("invariant: range was verified or inserted above");
         history.last_touch_seq = seq;
         history
     }
-
     fn evict_least_recently_touched_range(&mut self) {
         let mut victim: Option<(&str, &str, u64)> = None;
         for (collection, by_range) in &self.ranges {
@@ -1130,7 +1062,6 @@ fn roll_range_history(
         sealed.window_start_ms = start_ms;
         sealed.window_end_ms = start_ms.saturating_add(duration_ms);
         history.completed.push(sealed);
-
         for gap_index in 1..windows_elapsed {
             let win_start = start_ms.saturating_add(gap_index.saturating_mul(duration_ms));
             let win_end = win_start.saturating_add(duration_ms);
@@ -1140,13 +1071,11 @@ fn roll_range_history(
                 ..RangeDemandSample::default()
             });
         }
-
         if history.completed.len() > retained_max {
             let excess = history.completed.len() - retained_max;
             history.completed.drain(0..excess);
         }
     }
-
     assert!(
         history.completed.len() <= retained_max,
         "invariant: retained window ring must not exceed windows_retained_max"
@@ -1175,7 +1104,6 @@ fn summarize_range_history(
     let mut total_fresh_reads: u64 = 0;
     let mut intra_region_bytes: u64 = 0;
     let mut cross_region_wan_bytes: u64 = 0;
-
     for sample in windows {
         total_writes = total_writes.saturating_add(sample.total_writes());
         total_fresh_reads = total_fresh_reads.saturating_add(sample.total_fresh_reads());
@@ -1183,13 +1111,11 @@ fn summarize_range_history(
         cross_region_wan_bytes =
             cross_region_wan_bytes.saturating_add(sample.cross_region_wan_bytes);
     }
-
     let latest = windows.last().unwrap_or(&history.active);
     let regional_demand = build_regional_demand_summary(windows, reference_owner_region, rtt);
     let dominant_origin_region = regional_demand
         .first()
         .map(|entry| entry.origin_region.clone());
-
     RangeDemandTelemetrySnapshot {
         collection: collection.to_owned(),
         range_id: range_id.to_owned(),
@@ -1214,7 +1140,6 @@ fn build_regional_demand_summary(
     let mut writes_by_region: BTreeMap<&str, u64> = BTreeMap::new();
     let mut reads_by_region: BTreeMap<&str, u64> = BTreeMap::new();
     let mut origins: BTreeSet<&str> = BTreeSet::new();
-
     for sample in windows {
         for (origin, &count) in &sample.writes_by_origin_region {
             if count > 0 {
@@ -1231,7 +1156,6 @@ fn build_regional_demand_summary(
             }
         }
     }
-
     let total_ops: u64 = origins
         .iter()
         .map(|origin| {
@@ -1243,7 +1167,6 @@ fn build_regional_demand_summary(
     if total_ops == 0 {
         return Vec::new();
     }
-
     let mut summary = Vec::with_capacity(origins.len());
     for origin in origins {
         let write_ops = writes_by_region.get(origin).copied().unwrap_or(0);
@@ -1269,7 +1192,6 @@ fn build_regional_demand_summary(
             passive_rtt_stats,
         });
     }
-
     summary.sort_by(|left, right| {
         right
             .total_ops
@@ -1282,11 +1204,9 @@ fn build_regional_demand_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn demand_collector_rolls_windows_and_preserves_origin_and_wan_accounting() {
         let mut collector = DemandTelemetryCollector::new(10_000, 1_000);
-
         assert!(collector.record_write("orders", "r-0", "eu-west", 120));
         assert!(collector.record_write("orders", "r-0", "us-east", 30));
         assert!(collector.record_fresh_read("orders", "r-0", "eu-west", 80));
@@ -1303,7 +1223,6 @@ mod tests {
         );
         assert_eq!(collector.roll_window(11_000), 1);
         assert_eq!(collector.active_window_start_ms(), 11_000);
-
         let completed = collector.recent_windows("orders", "r-0");
         assert_eq!(completed.len(), 1);
         let first = &completed[0];
@@ -1329,7 +1248,6 @@ mod tests {
         assert!(!collector.record_write("orders", "r-0", "", 10));
         assert!(!collector.record_range_stats("orders", "r-0", 1_024, 1_001));
     }
-
     #[test]
     fn demand_collector_enforces_bounded_windows_ranges_and_regions() {
         let config = DemandTelemetryConfig {
@@ -1370,7 +1288,6 @@ mod tests {
         assert_eq!(after_gap[2].window_end_ms, 10_005_000);
         assert!(after_gap.iter().all(|sample| sample.total_ops() == 0));
     }
-
     #[test]
     fn rtt_matrix_converges_ewma_and_respects_bounds_and_self_default() {
         let mut rtt = RttMatrix::with_max_regions(500, 1.5, 3);
@@ -1399,26 +1316,22 @@ mod tests {
         assert!(!rtt.record_sample("", "eu-west", 10.0));
         assert_eq!(rtt.tracked_region_count(), 3);
     }
-
     #[test]
     fn passive_rtt_matrix_ring_buffer_percentiles_and_bounds() {
         let mut rtt = RttMatrix::default();
         assert!(rtt.is_passive_only());
         assert_eq!(rtt.samples_per_pair_max(), MAX_RTT_SAMPLES_PER_PAIR);
         assert_eq!(rtt.tracked_pairs_max(), MAX_TRACKED_REGION_PAIRS);
-
         for step in 1_u64..=100 {
             let sample_ms = f64::from(u32::try_from(step).expect(""));
             assert!(rtt.observe_passive_rtt("us-east", "eu-west", sample_ms, step * 1_000));
         }
-
         let stats = rtt.region_pair_stats("us-east", "eu-west").expect("");
         assert_eq!(stats.sample_count, MAX_RTT_SAMPLES_PER_PAIR);
         assert_eq!(stats.last_observed_ms, 100_000);
         assert!((stats.p50_ms - 68.0).abs() < 1e-9);
         assert!((stats.p95_ms - 97.0).abs() < 1e-9);
         assert!(stats.ewma_ms.is_finite() && stats.ewma_ms > 90.0 && stats.ewma_ms <= 100.0);
-
         assert!(!rtt.observe_passive_rtt("   ", "eu-west", 10.0, 101_000));
         assert!(!rtt.observe_passive_rtt("us-east", "\t\n", 10.0, 101_000));
         assert!(!rtt.observe_passive_rtt("us-east", "eu-west", -0.01, 101_000));
@@ -1432,7 +1345,6 @@ mod tests {
                 .last_observed_ms,
             100_000
         );
-
         let mut bounded = RttMatrix::with_bounds(500, 1.0, 8, 2, 4);
         assert!(bounded.observe_passive_rtt("r1", "r2", 20.0, 1_000));
         assert!(bounded.observe_passive_rtt("r2", "r3", 30.0, 2_000));
@@ -1442,46 +1354,39 @@ mod tests {
         assert_eq!(bounded.rejected_observation_count(), 1);
         assert!(bounded.region_pair_stats("r3", "r4").is_none());
     }
-
     #[test]
     fn passive_rtt_matrix_evicts_stale_samples_and_recomputes_stats() {
         let mut rtt = RttMatrix::new(500, 1.0);
-
         assert!(rtt.observe_passive_rtt("us-east", "eu-west", 500.0, 1_000));
         assert!(rtt.observe_passive_rtt("us-east", "eu-west", 40.0, 50_000));
         assert!(rtt.observe_passive_rtt("us-east", "eu-west", 44.0, 55_000));
         assert!(rtt.observe_passive_rtt("us-east", "ap-south", 210.0, 2_000));
         assert_eq!(rtt.tracked_pair_count(), 2);
         assert_eq!(rtt.tracked_region_count(), 3);
-
         let evicted = rtt.evict_stale(60_000, 20_000);
         assert_eq!(evicted, 2);
         assert_eq!(rtt.tracked_pair_count(), 1);
         assert_eq!(rtt.tracked_region_count(), 2);
         assert!(rtt.region_pair_stats("us-east", "ap-south").is_none());
         assert!(rtt.rtt_ms("us-east", "ap-south").is_none());
-
         let fresh = rtt.region_pair_stats("us-east", "eu-west").expect("");
         assert_eq!(fresh.sample_count, 2);
         assert_eq!(fresh.last_observed_ms, 55_000);
         assert!((fresh.ewma_ms - 42.0).abs() < 1e-9);
         assert!((fresh.p50_ms - 40.0).abs() < 1e-9);
         assert!((fresh.p95_ms - 44.0).abs() < 1e-9);
-
         let evicted_all = rtt.evict_stale(100_000, 20_000);
         assert_eq!(evicted_all, 2);
         assert_eq!(rtt.tracked_pair_count(), 0);
         assert_eq!(rtt.tracked_region_count(), 0);
         assert!(rtt.region_pair_stats("us-east", "eu-west").is_none());
     }
-
     #[test]
     fn passive_rtt_matrix_snapshot_json_is_deterministic_and_passive_only() {
         let mut rtt = RttMatrix::new(500, 1.0);
         assert!(rtt.observe_passive_rtt("us-east", "eu-west", 80.0, 10_000));
         assert!(rtt.observe_passive_rtt("us-east", "eu-west", 100.0, 20_000));
         assert!(rtt.observe_passive_rtt("ap-south", "us-east", 170.0, 15_000));
-
         let snap_a = rtt.snapshot_json(25_000);
         let snap_b = rtt.snapshot_json(25_000);
         assert_eq!(snap_a.to_string(), snap_b.to_string());
@@ -1501,7 +1406,6 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(2)
         );
-
         let pairs = snap_a
             .get("pairs")
             .and_then(serde_json::Value::as_array)
@@ -1528,21 +1432,18 @@ mod tests {
             Some(5_000)
         );
     }
-
     #[test]
     fn demand_collector_pairs_regional_demand_with_passive_rtt_snapshot() {
         let mut collector = DemandTelemetryCollector::new(10_000, 0);
         let mut rtt = RttMatrix::new(500, 1.0);
         assert!(rtt.observe_passive_rtt("eu-west", "us-east", 90.0, 5_000));
         assert!(rtt.observe_passive_rtt("eu-west", "us-east", 94.0, 9_000));
-
         assert!(collector.record_write("orders", "r-0", "eu-west", 540));
         assert!(collector.record_fresh_read("orders", "r-0", "eu-west", 360));
         assert!(collector.record_write("orders", "r-0", "us-east", 60));
         assert!(collector.record_fresh_read("orders", "r-0", "us-east", 40));
         assert!(collector.record_wan_bytes("orders", "r-0", 1_024, 9_216));
         assert_eq!(collector.roll_window(10_000), 1);
-
         let regional = collector.regional_demand_summary("orders", "r-0", "us-east", &rtt);
         assert_eq!(regional.len(), 2);
         assert_eq!(regional[0].origin_region, "eu-west");
@@ -1551,11 +1452,9 @@ mod tests {
         let eu_rtt = regional[0].passive_rtt_ms.expect("");
         assert!((eu_rtt - 92.0).abs() < 1e-9);
         assert_eq!(regional[0].passive_rtt_stats.expect("").sample_count, 2);
-
         assert_eq!(regional[1].origin_region, "us-east");
         assert_eq!(regional[1].share_permille, 100);
         assert!((regional[1].passive_rtt_ms.expect("") - 1.0).abs() < 1e-9);
-
         let snap = collector.snapshot_for_owner_region(12_000, "us-east", &rtt);
         assert_eq!(snap.tracked_range_count, 1);
         assert_eq!(
@@ -1564,7 +1463,6 @@ mod tests {
         );
         assert_eq!(snap.rtt_matrix.mode, RTT_OBSERVATION_MODE_PASSIVE);
         assert_eq!(snap.rtt_matrix.tracked_pair_count, 1);
-
         let json = collector.snapshot_json(12_000, &rtt);
         assert_eq!(
             json.get("tracked_range_count")

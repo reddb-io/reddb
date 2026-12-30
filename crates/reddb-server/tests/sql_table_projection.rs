@@ -692,7 +692,6 @@ fn frame_pages(rt: &RedDBRuntime) -> Vec<Vec<u64>> {
 #[test]
 fn offline_scrub_and_compaction_account_for_projection_frames() {
     use reddb_server::storage::compact::{compact_paged, scrub_paged};
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.rdb");
     let destination = dir.path().join("compact");
@@ -735,7 +734,6 @@ fn offline_scrub_and_compaction_account_for_projection_frames() {
 #[test]
 fn blocks_written_in_groups_into_freed_pages_answer_and_scrub_clean() {
     use reddb_server::storage::compact::scrub_paged;
-
     const ROWS: usize = 40_000;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("groups.rdb");
@@ -780,7 +778,6 @@ fn blocks_written_in_groups_into_freed_pages_answer_and_scrub_clean() {
 #[test]
 fn offline_scrub_rejects_invalid_or_overlapping_projection_ownership() {
     use reddb_server::storage::compact::scrub_paged;
-
     for case in ["orphan", "seal", "shared", "digest"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scrub.rdb");
@@ -1042,7 +1039,6 @@ fn concurrent_inserts(rt: &RedDBRuntime, first: usize, end: usize, writers: usiz
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Barrier};
-
     let ready = Barrier::new(writers + 1);
     let completed = AtomicUsize::new(0);
     let (signal, requests) = mpsc::sync_channel(0);

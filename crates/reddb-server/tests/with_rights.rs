@@ -65,7 +65,6 @@ impl Server {
         users.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&users));
         let token = users.authenticate("alice", "p").expect("").token;
-
         let listener = || TcpListener::bind("127.0.0.1:0").expect("");
         let (http, grpc, postgres) = (listener(), listener(), listener());
         let http_address = http.local_addr().expect("");
@@ -97,7 +96,6 @@ impl Server {
             runtime,
         }
     }
-
     fn over_http(&self, sql: &str) -> Answer {
         let body = serde_json::json!({ "query": sql }).to_string();
         let mut stream = connect(self.http);
@@ -119,7 +117,6 @@ impl Server {
         let body: serde_json::Value = serde_json::from_str(body).expect("");
         Ok(rows(&body["result"]))
     }
-
     async fn over_grpc(&self, sql: &str) -> Answer {
         let mut client = RedDbClient::connect(format!("http://{}", self.grpc))
             .await
@@ -142,7 +139,6 @@ impl Server {
             serde_json::from_str(&reply.into_inner().result_json).expect("");
         Ok(rows(&result))
     }
-
     fn over_postgres(&self, sql: &str) -> Answer {
         let mut stream = self.postgres.lock().expect("");
         send_frame(&mut stream, b'Q', format!("{sql}\0").as_bytes());
@@ -164,7 +160,6 @@ impl Server {
             rows
         })
     }
-
     async fn everywhere(&self, sql: &str) -> [(&'static str, Answer); 3] {
         [
             ("HTTP", self.over_http(sql)),
@@ -172,7 +167,6 @@ impl Server {
             ("PostgreSQL", self.over_postgres(sql)),
         ]
     }
-
     fn ids(&self, table: &str) -> Vec<String> {
         let sql = format!("SELECT id FROM {table}");
         let result = self.runtime.execute_query(&sql).expect("").result;
@@ -374,7 +368,6 @@ async fn with_before_a_write_needs_the_rights_of_the_write_and_of_the_query() {
     let stored = server.ids("target");
     assert_eq!(stored.len(), 6);
     assert!(stored.iter().all(|id| id.contains('2')));
-
     let secrets = server.ids("secrets");
     for sql in [
         format!("{foreign} INSERT INTO target (id) SELECT id FROM q"),

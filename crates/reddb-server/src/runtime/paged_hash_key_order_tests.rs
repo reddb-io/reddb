@@ -144,7 +144,6 @@ fn a_new_table_stores_its_keys_in_order() {
     runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     drop(runtime);
-
     let runtime = open(&path);
     check_by_index(&runtime, 600, "after a start");
     run(&runtime, "ALTER TABLE keyed ADD COLUMN note TEXT");
@@ -184,7 +183,6 @@ fn an_index_of_an_older_program_keeps_its_keys() {
         runtime.flush().expect("");
         assert_eq!(orders(&runtime), (false, false));
     });
-
     let runtime = open(&path);
     check(&runtime, 300, "after the upgrade");
     fill(&runtime, 301..=600);
@@ -209,7 +207,6 @@ fn an_index_of_an_older_program_keeps_its_keys() {
     assert_eq!(orders(&runtime), (false, false));
     assert!(amount(&runtime));
     drop(runtime);
-
     let runtime = open(&path);
     check_by_index(&runtime, 700, "after the last start");
     assert_eq!(orders(&runtime), (false, false));
@@ -230,7 +227,6 @@ fn an_older_program_answers_right_and_builds_its_own_index() {
     runtime.flush().expect("");
     assert_eq!(orders(&runtime), (true, true));
     drop(runtime);
-
     as_before(|| {
         let runtime = open(&path);
         check(&runtime, 300, "in the older program");
@@ -240,7 +236,6 @@ fn an_older_program_answers_right_and_builds_its_own_index() {
         assert_eq!(orders(&runtime), (false, false));
         check(&runtime, 400, "after the checkpoint of the older program");
     });
-
     let runtime = open(&path);
     check(&runtime, 400, "back in this program");
     fill(&runtime, 401..=500);
@@ -277,7 +272,6 @@ fn ids_and_pairs_of_columns_have_an_order_too() {
     );
     runtime.flush().expect("");
     drop(runtime);
-
     let runtime = open(&path);
     let bytes = ((0x0190_u128 << 112) + 7).to_be_bytes();
     assert!(in_order(

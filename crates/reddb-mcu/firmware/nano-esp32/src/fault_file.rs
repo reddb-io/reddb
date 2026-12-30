@@ -58,7 +58,6 @@ impl FaultControl {
             }),
         })
     }
-
     pub fn arm_after_writes(&self, writes: usize) -> bool {
         if !self.state.enabled || writes == 0 {
             return false;
@@ -84,11 +83,9 @@ impl ResetOnceFile {
             last_yield: Instant::now(),
         }
     }
-
     pub fn capacity(&self) -> u64 {
         self.inner.capacity()
     }
-
     fn reset_if_armed(&self) -> io::Result<()> {
         let previous = self
             .fault
@@ -101,7 +98,6 @@ impl ResetOnceFile {
         if previous != 1 {
             return Ok(());
         }
-
         esp(unsafe { sys::nvs_set_u8(self.fault.state.nvs, NVS_FAULT_KEY.as_ptr(), 1) })?;
         esp(unsafe { sys::nvs_commit(self.fault.state.nvs) })?;
         println!("REDB_MCU_FAULT reset=during_write");
@@ -128,7 +124,6 @@ impl VfsFile for ResetOnceFile {
     fn max_read_buffer_bytes(&self) -> usize {
         self.inner.max_read_buffer_bytes()
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             inner: self.inner.try_clone()?,
@@ -136,28 +131,22 @@ impl VfsFile for ResetOnceFile {
             last_yield: self.last_yield,
         })
     }
-
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         self.inner.same_file(&other.inner)
     }
-
     fn file_len(&self) -> io::Result<u64> {
         self.inner.file_len()
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.inner.set_len(len)
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         self.inner.reserve(offset, len)
     }
-
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.inner.write_all(bytes)?;
         self.reset_if_armed()
     }
-
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(bytes)?;
         if self.last_yield.elapsed() >= Duration::from_millis(250) {
@@ -166,15 +155,12 @@ impl VfsFile for ResetOnceFile {
         }
         Ok(read)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.inner.seek(position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.inner.sync_all()
     }
-
     fn sync_data(&self) -> io::Result<()> {
         self.inner.sync_data()
     }

@@ -100,7 +100,6 @@ impl<'a> KvReadResolver<'a> {
             collection,
         })
     }
-
     pub(crate) fn for_rest_kv(runtime: &'a RedDBRuntime, collection: &'a str) -> RedDBResult<Self> {
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &runtime.db(),
@@ -113,7 +112,6 @@ impl<'a> KvReadResolver<'a> {
             collection,
         })
     }
-
     pub(crate) fn record(&self, key: &str) -> RedDBResult<Option<KvReadRecord>> {
         self.visible(key, |entity| KvReadRecord {
             id: entity.id,
@@ -122,15 +120,12 @@ impl<'a> KvReadResolver<'a> {
             value: super::impl_kv::kv_value_from_entity(entity),
         })
     }
-
     pub(super) fn owned_entity(&self, key: &str) -> RedDBResult<Option<UnifiedEntity>> {
         self.visible(key, Clone::clone)
     }
-
     pub(super) fn identity(&self, key: &str) -> RedDBResult<Option<EntityId>> {
         self.visible(key, |entity| entity.id)
     }
-
     fn visible<T>(
         &self,
         key: &str,
@@ -147,7 +142,6 @@ impl<'a> KvReadResolver<'a> {
             KeyLookup::Absent | KeyLookup::Hidden => None,
         })
     }
-
     fn lookup(&self, key: &str) -> RedDBResult<KeyLookup> {
         let newest = self.project(key, Clone::clone)?;
         let mut found = newest.is_some();
@@ -168,11 +162,9 @@ impl<'a> KvReadResolver<'a> {
             KeyLookup::Absent
         })
     }
-
     fn admits(&self, action: PolicyAction, entity: &UnifiedEntity) -> RedDBResult<bool> {
         entity_passes_rls_action(self.runtime, self.collection, action, entity)
     }
-
     fn live_rows(&self, key: &str) -> RedDBResult<Vec<UnifiedEntity>> {
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(self.collection) else {
@@ -192,7 +184,6 @@ impl<'a> KvReadResolver<'a> {
             live_rows(&manager, key, &snapshot)
         })
     }
-
     pub(super) fn rows_to_remove(
         &self,
         key: &str,
@@ -213,7 +204,6 @@ impl<'a> KvReadResolver<'a> {
         }
         Ok(rows)
     }
-
     pub(super) fn check_write(&self, key: &str, replaces: bool) -> RedDBResult<()> {
         if !rls_is_enabled(self.runtime, self.collection) {
             return Ok(());
@@ -243,7 +233,6 @@ impl<'a> KvReadResolver<'a> {
             self.collection
         )))
     }
-
     pub(crate) fn value_with_manager(
         runtime: &RedDBRuntime,
         collection: &str,
@@ -255,7 +244,6 @@ impl<'a> KvReadResolver<'a> {
             super::impl_kv::kv_value_from_entity(entity).unwrap_or(Value::Null)
         })
     }
-
     fn project<T>(
         &self,
         key: &str,
@@ -421,7 +409,6 @@ pub(super) fn is_versioned(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn config_row(key: &str, value: &str) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(0),
@@ -442,11 +429,9 @@ mod tests {
             }),
         )
     }
-
     #[test]
     fn red_config_reads_choose_the_newest_physical_row() {
         use crate::application::ports::RuntimeEntityPort;
-
         let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         let first = store
@@ -456,13 +441,11 @@ mod tests {
             .insert_auto("red.config", config_row("test.latest", "new"))
             .expect("");
         assert!(latest > first);
-
         assert_eq!(
             runtime.get_kv("red.config", "test.latest").expect(""),
             Some((Value::text("new"), latest))
         );
     }
-
     #[test]
     fn config_reads_are_cached_and_do_not_wait_for_the_publication_fence() {
         let directory = tempfile::tempdir().expect("");
@@ -512,14 +495,12 @@ mod tests {
         assert_eq!(store.get_config("probe.flag"), Some(Value::text("off")));
         assert_eq!(store.get_config("probe.absent"), Some(Value::text("now")));
     }
-
     #[test]
     fn cold_keyed_reads_match_resident_and_propagate_decode_failures() {
         use crate::application::ports::RuntimeEntityPort;
         use crate::storage::engine::BTree;
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
-
         let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("cold-keys.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
@@ -557,7 +538,6 @@ mod tests {
             .execute_query("KV LIST cold_keys LIMIT 1 OFFSET 1")
             .is_err());
     }
-
     #[test]
     fn cold_versioned_keys_keep_history_when_settings_are_paged() {
         use crate::application::ports::RuntimeEntityPort;
@@ -565,7 +545,6 @@ mod tests {
         use crate::storage::engine::BTree;
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
-
         let directory = tempfile::tempdir().expect("");
         let options =
             crate::RedDBOptions::persistent(directory.path().join("cold-versioned-keys.rdb"))
@@ -626,7 +605,6 @@ mod tests {
             .is_err());
         assert_eq!(store.get_collection("versioned_keys").expect("").count(), 2);
     }
-
     #[test]
     fn kv_read_resolver_requires_validation_and_preserves_legacy_policy_difference() {
         let runtime = RedDBRuntime::mem();
@@ -647,7 +625,6 @@ mod tests {
         runtime.db().save_collection_contract(contract).expect("");
         assert!(KvReadResolver::for_rest_kv(&runtime, "shared").is_err());
     }
-
     #[test]
     fn b67_kv_get_and_sql_select_hide_expired_keys_resident_backed_and_rewritten_without_sweeper() {
         use crate::application::ports::RuntimeEntityPort;
@@ -655,13 +632,11 @@ mod tests {
         use crate::storage::unified::{Metadata, MetadataValue};
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
-
         let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b67_kv_read.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE KV ttl_bench");
-
         let now_ms = current_unix_ms();
         let past_ms = now_ms.saturating_sub(5_000);
         let future_ms = now_ms.saturating_add(600_000);

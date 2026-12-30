@@ -54,7 +54,6 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
         };
         Some((field, *op, *value))
     }
-
     let (field, lower, upper) = match filter {
         Filter::Between {
             field,
@@ -123,7 +122,6 @@ impl<'a> DmlTargetScan<'a> {
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
         }
     }
-
     pub(super) fn with_update_target(
         runtime: &'a RedDBRuntime,
         table: &'a str,
@@ -148,7 +146,6 @@ impl<'a> DmlTargetScan<'a> {
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
         }
     }
-
     pub(super) fn with_delete_exists(
         mut self,
         plan: Option<&'a super::having_exists::RowExists<'a>>,
@@ -156,13 +153,11 @@ impl<'a> DmlTargetScan<'a> {
         self.delete_exists = plan;
         self
     }
-
     pub(super) fn with_live_table_rows(mut self) -> Self {
         self.live_table_rows = crate::runtime::impl_core::capture_current_snapshot()
             .is_none_or(|context| context.branch.is_none());
         self
     }
-
     pub(super) fn find_target_ids(&self) -> RedDBResult<Vec<EntityId>> {
         let ddl_epoch = self.runtime.ddl_epoch();
         let db = self.runtime.db();
@@ -180,7 +175,6 @@ impl<'a> DmlTargetScan<'a> {
             .and_then(query_exec::before_session_tests)
             .filter(|_| self.delete_exists.is_none());
         let lookup = session_lookup.as_ref().or(self.filter);
-
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
         }
@@ -209,7 +203,6 @@ impl<'a> DmlTargetScan<'a> {
                 return Ok(Vec::new());
             }
         }
-
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let index_store = self.runtime.index_store_ref();
         let generation = index_store.indexed_mutation_generation_for(self.table);
@@ -311,7 +304,6 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         }
-
         let mut ids = Vec::new();
         let mut predicate_failure = None;
         if let Some(filter) = self.filter {
@@ -337,7 +329,6 @@ impl<'a> DmlTargetScan<'a> {
                     )
                 })
                 .collect();
-
             let mut visit = |entity: &UnifiedEntity| {
                 #[cfg(test)]
                 self.runtime.index_store_ref().mutation_test_hook(
@@ -394,13 +385,11 @@ impl<'a> DmlTargetScan<'a> {
                 true
             })?;
         }
-
         match predicate_failure {
             Some(error) => Err(error),
             None => Ok(ids),
         }
     }
-
     fn positive_delete_target(
         &self,
         manager: &crate::storage::SegmentManager,
@@ -448,7 +437,6 @@ impl<'a> DmlTargetScan<'a> {
         {
             return Ok(None);
         }
-
         let indexes = self.runtime.index_store_ref();
         let topology = indexes.hash.topology_generation();
         let stable = || {
@@ -497,7 +485,6 @@ impl<'a> DmlTargetScan<'a> {
         super::query_budget::charge(1)?;
         Ok(Some(*id))
     }
-
     pub(super) fn indexed_point_update_target(&self) -> RedDBResult<Option<EntityId>> {
         let Some(filter) = self.filter else {
             return Ok(None);
@@ -514,7 +501,6 @@ impl<'a> DmlTargetScan<'a> {
             _ => None,
         })
     }
-
     fn lookup_index(
         &self,
         filter: &Filter,
@@ -551,7 +537,6 @@ impl<'a> DmlTargetScan<'a> {
         }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
     }
-
     fn hash_in_lookup(
         &self,
         filter: &Filter,
@@ -595,7 +580,6 @@ impl<'a> DmlTargetScan<'a> {
         ids.dedup();
         Ok(Some(ids.into()))
     }
-
     fn document_numeric_hash_eq_lookup(
         &self,
         filter: &Filter,
@@ -691,7 +675,6 @@ impl<'a> DmlTargetScan<'a> {
         }
         Ok(Some(combined.into()))
     }
-
     fn declares_table(&self) -> bool {
         matches!(self.target, None | Some(UpdateTarget::Rows))
             && (self.declared_table
@@ -701,7 +684,6 @@ impl<'a> DmlTargetScan<'a> {
                     .collection_contract_arc(self.table)
                     .is_some_and(|contract| contract.declared_model == CollectionModel::TABLE))
     }
-
     fn try_integer_primary_key_range(
         &self,
         filter: &Filter,
@@ -752,7 +734,6 @@ impl<'a> DmlTargetScan<'a> {
             .lookup_paged_integer_range(self.table, &index_name, keys)
             .map_err(|error| RedDBError::Internal(error.to_string()))
     }
-
     pub(super) fn row_snapshots(
         &self,
         entity_ids: &[EntityId],
@@ -772,11 +753,9 @@ impl<'a> DmlTargetScan<'a> {
             .filter_map(|entity| entity_row_snapshot(&self.stored.read_owned(entity)))
             .collect())
     }
-
     fn compiled_filter(&self) -> Option<query_exec::CompiledEntityFilter> {
         self.compile(self.filter?)
     }
-
     fn compile(&self, filter: &Filter) -> Option<query_exec::CompiledEntityFilter> {
         let db = self.runtime.db();
         let store = db.store();
@@ -789,7 +768,6 @@ impl<'a> DmlTargetScan<'a> {
         };
         (!compiled.has_fallback()).then_some(compiled)
     }
-
     fn recheck_index_candidates(
         &self,
         entity_ids: &[EntityId],
@@ -833,7 +811,6 @@ impl<'a> DmlTargetScan<'a> {
         }
         Ok(ids)
     }
-
     fn target_ids_from_entities<I>(
         &self,
         entities: I,
@@ -854,7 +831,6 @@ impl<'a> DmlTargetScan<'a> {
         }
         Ok(ids)
     }
-
     fn visible_candidate(&self, entity: &UnifiedEntity) -> bool {
         if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
             return false;
@@ -867,7 +843,6 @@ impl<'a> DmlTargetScan<'a> {
         }
         crate::runtime::impl_core::entity_visible_under_current_snapshot(entity)
     }
-
     fn candidate_visible(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -884,7 +859,6 @@ impl<'a> DmlTargetScan<'a> {
             None => entity.xmax == 0,
         }
     }
-
     fn matches_update_target(&self, entity: &UnifiedEntity) -> bool {
         let Some(target) = self.target else {
             return true;
@@ -916,11 +890,9 @@ impl<'a> DmlTargetScan<'a> {
             }
         }
     }
-
     pub(super) fn row_matches(&self, entity: &UnifiedEntity) -> RedDBResult<bool> {
         self.matches_filter(entity, self.compiled_filter().as_ref())
     }
-
     fn matches_filter(
         &self,
         entity: &UnifiedEntity,
@@ -1100,11 +1072,9 @@ mod tests {
     use reddb_types::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
         rt.exec(sql)
     }
-
     fn u64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> u64 {
         match record.get(field) {
             Some(Value::UnsignedInteger(v)) => *v,
@@ -1112,7 +1082,6 @@ mod tests {
             other => panic!("{field} {other:?} {record:?}"),
         }
     }
-
     fn i64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> i64 {
         match record.get(field) {
             Some(Value::Integer(v)) => *v,
@@ -1120,7 +1089,6 @@ mod tests {
             other => panic!("{field} {other:?} {record:?}"),
         }
     }
-
     fn count_delete_visits(rt: &RedDBRuntime) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let probes = Arc::new(AtomicUsize::new(0));
         let visits = Arc::new(AtomicUsize::new(0));
@@ -1137,7 +1105,6 @@ mod tests {
         }));
         (probes, visits)
     }
-
     #[test]
     fn b125_disjoint_deletes_use_positive_pk_and_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -1187,7 +1154,6 @@ mod tests {
         }
         rt.graceful_shutdown(true).unwrap();
     }
-
     #[test]
     fn b125_miss_or_publication_change_scans_before_delete() {
         let rt = Arc::new(RedDBRuntime::mem());
@@ -1232,7 +1198,6 @@ mod tests {
             assert!(visits.load(Ordering::Relaxed) > 0);
         }
     }
-
     #[test]
     fn b125_reused_key_and_invisible_insert_preserve_delete_snapshot() {
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
@@ -1311,7 +1276,6 @@ mod tests {
             [100, 200, 30]
         );
     }
-
     fn document_counters() -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         exec(&rt, "CREATE DOCUMENT counters");
@@ -1324,7 +1288,6 @@ mod tests {
         );
         rt
     }
-
     fn document_values(rt: &RedDBRuntime) -> Vec<(i64, i64, i64)> {
         let rows = exec(rt, "SELECT slot, id, n FROM counters");
         let mut values: Vec<_> = rows
@@ -1336,7 +1299,6 @@ mod tests {
         values.sort_unstable();
         values
     }
-
     fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
@@ -1397,7 +1359,6 @@ mod tests {
             visits.load(Ordering::Relaxed),
         )
     }
-
     #[test]
     fn b787_waiting_document_update_uses_index_for_duplicate_ids() {
         let rt = document_counters();
@@ -1411,7 +1372,6 @@ mod tests {
         eprintln!("waiting document UPDATE probes={probes} scan_visits={visits}");
         assert_eq!((probes, visits), (1, 0));
     }
-
     #[test]
     fn b787_document_predicate_uses_committed_membership_under_the_lock() {
         let rt = document_counters();
@@ -1429,7 +1389,6 @@ mod tests {
         );
         assert_eq!((probes, visits), (1, 0));
     }
-
     #[test]
     fn b787_explicit_document_update_keeps_its_snapshot_and_rolls_back() {
         let rt = document_counters();
@@ -1445,7 +1404,6 @@ mod tests {
             [(1, 700, 10), (2, 700, 20), (3, 800, 30), (4, 900, 50)]
         );
     }
-
     #[test]
     fn b787_active_document_writer_still_forces_a_scan() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1480,12 +1438,10 @@ mod tests {
             [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 40)]
         );
     }
-
     #[test]
     fn b87_document_update_where_numeric_and_text_id_standalone_indexed_and_reopen() {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b87_doc_update_id.rdb");
-
         {
             let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
             exec(&rt, "CREATE DOCUMENT docs_plain");
@@ -1506,7 +1462,6 @@ mod tests {
             let sel_num = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
             assert_eq!(sel_num.result.records.len(), 1);
             assert_eq!(i64_field(&sel_num.result.records[0], "score"), 99);
-
             let upd_num_as_txt = exec(&rt, "UPDATE docs_plain SET score = 109 WHERE id = '106'");
             assert_eq!(upd_num_as_txt.affected_rows, 1);
             let sel_num2 = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
@@ -1529,7 +1484,6 @@ mod tests {
                 &rt,
                 r#"INSERT INTO docs_hash DOCUMENT VALUES ({"id": "208", "doc_id": 202, "score": 20})"#,
             );
-
             let upd_idx_num = exec(&rt, "UPDATE docs_hash SET score = 199 WHERE id = 106");
             assert_eq!(upd_idx_num.affected_rows, 1);
             let upd_idx_num_txt = exec(&rt, "UPDATE docs_hash SET score = 209 WHERE id = '106'");
@@ -1538,7 +1492,6 @@ mod tests {
             assert_eq!(upd_idx_txt.affected_rows, 1);
             let upd_idx_txt_num = exec(&rt, "UPDATE docs_hash SET score = 198 WHERE id = 208");
             assert_eq!(upd_idx_txt_num.affected_rows, 1);
-
             rt.checkpoint().expect("");
         }
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
@@ -1548,22 +1501,18 @@ mod tests {
         let p2 = exec(&rt, "SELECT score FROM docs_plain WHERE id = '208'");
         assert_eq!(p2.result.records.len(), 1);
         assert_eq!(i64_field(&p2.result.records[0], "score"), 88);
-
         let h1 = exec(&rt, "UPDATE docs_hash SET score = 299 WHERE id = 106");
         assert_eq!(h1.affected_rows, 1);
         let h2 = exec(&rt, "UPDATE docs_hash SET score = 288 WHERE id = '208'");
         assert_eq!(h2.affected_rows, 1);
-
         let verify_h1 = exec(&rt, "SELECT score FROM docs_hash WHERE doc_id = 201");
         assert_eq!(i64_field(&verify_h1.result.records[0], "score"), 299);
         let verify_h2 = exec(&rt, "SELECT score FROM docs_hash WHERE doc_id = 202");
         assert_eq!(i64_field(&verify_h2.result.records[0], "score"), 288);
     }
-
     #[test]
     fn b87_document_update_duplicate_user_id_updates_all_matches() {
         let rt = RedDBRuntime::mem();
-
         for (coll, indexed) in [("dup_plain", false), ("dup_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
             if indexed {
@@ -1596,13 +1545,11 @@ mod tests {
                     r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": 999, "tag": "other", "score": 40}})"#
                 ),
             );
-
             let updated = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 777 WHERE id = 106"),
             );
             assert_eq!(updated.affected_rows, 3);
-
             let matched = exec(&rt, &format!("SELECT score FROM {coll} WHERE id = 106"));
             assert_eq!(matched.result.records.len(), 3);
             for rec in &matched.result.records {
@@ -1613,11 +1560,9 @@ mod tests {
             assert_eq!(i64_field(&untouched.result.records[0], "score"), 40);
         }
     }
-
     #[test]
     fn b87_document_update_rid_collision_never_confuses_user_id_with_physical_rid() {
         let rt = RedDBRuntime::mem();
-
         for (coll, indexed) in [("col_plain", false), ("col_indexed", true)] {
             exec(&rt, &format!("CREATE DOCUMENT {coll}"));
             if indexed {
@@ -1654,7 +1599,6 @@ mod tests {
                 &format!("UPDATE {coll} SET score = 77 WHERE id = {r1}"),
             );
             assert_eq!(upd_by_user_id.affected_rows, 2);
-
             let d1 = exec(
                 &rt,
                 &format!("SELECT score FROM {coll} WHERE name = 'doc1'"),
@@ -1702,7 +1646,6 @@ mod tests {
             assert_eq!(i64_field(&d1_eid.result.records[0], "score"), 666);
         }
     }
-
     #[test]
     fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
         let rt = RedDBRuntime::mem();
@@ -1760,7 +1703,6 @@ mod tests {
         assert_eq!(vec_rows.result.records.len(), 2);
         let v1_rid = u64_field(&vec_rows.result.records[0], "rid");
         let v2_rid = u64_field(&vec_rows.result.records[1], "rid");
-
         let del_v1 = exec(&rt, &format!("DELETE FROM vecs WHERE rid = {v1_rid}"));
         assert_eq!(del_v1.affected_rows, 1);
         let del_v2 = exec(&rt, &format!("DELETE FROM vecs WHERE entity_id = {v2_rid}"));

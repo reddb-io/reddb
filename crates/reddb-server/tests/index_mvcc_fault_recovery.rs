@@ -59,7 +59,6 @@ fn replace_posting(
         .hash
         .insert(TABLE, index_name, KEY.to_vec(), insert)
         .expect("");
-
     let candidates = runtime
         .index_store_ref()
         .hash_lookup(TABLE, index_name, KEY)
@@ -77,7 +76,6 @@ fn assert_indexed_head(runtime: &RedDBRuntime, phase: &str) {
         indexed.result.records[0].get("payload"),
         Some(&Value::text("current"))
     );
-
     let scan = runtime
         .execute_query("SELECT id,org_id,payload FROM platform_databases")
         .unwrap_or_else(|error| panic!("{phase} {error}"));
@@ -118,13 +116,10 @@ fn exercise(method: &str) {
         "UPDATE platform_databases SET payload = 'current' WHERE org_id = 'org-a'",
     );
     execute(&runtime, "COMMIT");
-
     let (old_id, current_id) = physical_versions(&runtime);
     let index_name = equality_index_name(&runtime);
-
     replace_posting(&runtime, &index_name, &[current_id], old_id);
     assert_indexed_head(&runtime, "stale physical posting");
-
     execute(&runtime, "VACUUM platform_databases");
     assert!(runtime
         .db()
@@ -135,10 +130,8 @@ fn exercise(method: &str) {
         .is_none());
     replace_posting(&runtime, &index_name, &[old_id, current_id], old_id);
     assert_indexed_head(&runtime, "dangling posting after vacuum");
-
     runtime.checkpoint().expect("");
     drop(runtime);
-
     let reopened = open(&path);
     let restored = reopened
         .index_store_ref()

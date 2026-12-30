@@ -150,41 +150,34 @@ impl OpenEngine {
             stack_pool: stack::SmallStackPool::new(),
         })
     }
-
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
-
     #[inline]
     pub(crate) fn sql_tx_active(&self) -> bool {
         self.sql_tx_active.load(Ordering::Acquire)
     }
-
     #[inline]
     fn rpc_tx_active(&self) -> bool {
         self.rpc_tx_active.load(Ordering::Acquire)
     }
-
     #[inline]
     pub(crate) fn tx_active(&self) -> bool {
         self.sql_tx_active() || self.rpc_tx_active()
     }
-
     #[inline]
     pub(crate) fn mark_dirty(&self) {
         if self.is_persistent && !self.needs_checkpoint.load(Ordering::Relaxed) {
             self.needs_checkpoint.store(true, Ordering::Release);
         }
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn fits_callers_stack(&self, text: &str) -> bool {
         stack::has_sufficient_stack(stack::MAX_STATEMENT_STACK_BYTES)
             || (!self.runtime.has_views()
                 && stack::has_sufficient_stack(stack::statement_stack_bytes(text)))
     }
-
     pub(crate) fn with_sql_tx_connection<R>(
         &self,
         operation: impl FnOnce() -> Result<R, (ReddbStatus, String)>,
@@ -201,7 +194,6 @@ impl OpenEngine {
         self.sql_tx_active.store(active, Ordering::Release);
         result
     }
-
     fn take_pooled_session(&self) -> EmbeddedRpcSession {
         if let Ok(mut pool) = self.session_pool.lock() {
             if let Some(session) = pool.pop() {
@@ -210,7 +202,6 @@ impl OpenEngine {
         }
         EmbeddedRpcSession::new(Arc::clone(&self.runtime))
     }
-
     fn return_pooled_session(&self, session: EmbeddedRpcSession) {
         if let Ok(mut pool) = self.session_pool.lock() {
             if pool.len() < MAX_POOLED_RPC_SESSIONS {
@@ -218,7 +209,6 @@ impl OpenEngine {
             }
         }
     }
-
     fn shutdown(&self) -> Result<(), String> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -289,7 +279,6 @@ impl ReddbHandle {
         }
         Ok(Arc::clone(engine))
     }
-
     fn shutdown(&self) -> Result<(), String> {
         let engine = {
             let mut slot = self
@@ -379,7 +368,6 @@ fn dispatch_rpc_call(handle: &ReddbHandle, request: &str) -> Result<String, (Red
         }
         return Ok(response);
     }
-
     let (response, closed) = dispatch_rpc_on_engine(&engine, request)?;
     if closed {
         handle
@@ -401,7 +389,6 @@ fn dispatch_rpc_on_engine(
         return run_on_primary_session(engine, request, false);
     };
     let params = parsed.get("params");
-
     match method {
         "prepare" => Ok((handle_rpc_prepare(engine, &id, params), false)),
         "execute_prepared" => Ok((handle_rpc_execute_prepared(engine, &id, params), false)),
@@ -468,7 +455,6 @@ fn dispatch_rpc_query(
         .unwrap_or("");
     let may_mutate = !sql_is_definitely_read_only(sql);
     let session_scoped = sql_is_session_scoped(sql);
-
     if engine.rpc_tx_active() {
         return run_on_primary_session(engine, request, may_mutate);
     }
@@ -512,7 +498,6 @@ fn dispatch_rpc_query(
         }
         return run_on_primary_session(engine, request, may_mutate);
     }
-
     run_on_pooled_session(engine, request, may_mutate)
 }
 
@@ -590,12 +575,10 @@ fn handle_rpc_execute_prepared(
     let Some(meta) = meta else {
         return error_rpc_response(id, "QUERY_ERROR", "prepared statement not found or expired");
     };
-
     enum RpcPreparedResult {
         Direct(Box<reddb_server::runtime::RuntimeQueryResult>),
         Owned(reddb_server::runtime::OwnedQueryResult),
     }
-
     let run = || {
         if meta.uses_user_placeholders && binds.len() == meta.parameter_count {
             let values: Vec<Value> = binds.into_iter().map(Value::from).collect();
@@ -609,7 +592,6 @@ fn handle_rpc_execute_prepared(
                 .map(RpcPreparedResult::Owned)
         }
     };
-
     let qr = if meta.session_scoped_sql || engine.tx_active() {
         match engine.with_sql_tx_connection(|| Ok(run())) {
             Ok(res) => res,
@@ -618,7 +600,6 @@ fn handle_rpc_execute_prepared(
     } else {
         run()
     };
-
     match qr {
         Ok(result) => {
             let result_ref: &reddb_server::runtime::RuntimeQueryResult = match &result {
@@ -720,16 +701,13 @@ pub unsafe extern "C" fn reddb_open(
             })?;
             (!value.is_empty()).then_some(value.to_owned())
         };
-
         #[cfg(not(target_family = "wasm"))]
         let engine = stack::run_with_lifecycle_stack(move || OpenEngine::open(path.as_deref()))
             .map_err(|error| (ReddbStatus::OpenError, error))?
             .map_err(|error| (ReddbStatus::OpenError, error))?;
-
         #[cfg(target_family = "wasm")]
         let engine =
             OpenEngine::open(path.as_deref()).map_err(|error| (ReddbStatus::OpenError, error))?;
-
         let handle = Box::new(ReddbHandle {
             engine: RwLock::new(Some(Arc::new(engine))),
         });
@@ -808,7 +786,6 @@ pub unsafe extern "C" fn reddb_invoke(
                 format!("params_json is not valid JSON: {error}"),
             )
         })?;
-
         let mut request = JsonMap::new();
         request.insert("jsonrpc".to_string(), JsonValue::String("2.0".into()));
         request.insert("id".to_string(), JsonValue::Integer(1));
@@ -877,7 +854,6 @@ pub unsafe extern "C" fn reddb_exec(
             }
             Ok(qr.affected_rows)
         };
-
         #[cfg(not(target_family = "wasm"))]
         let affected = if !engine.fits_callers_stack(sql) {
             let engine_cloned = Arc::clone(&engine);
@@ -893,7 +869,6 @@ pub unsafe extern "C" fn reddb_exec(
         };
         #[cfg(target_family = "wasm")]
         let affected = exec_core(&engine, sql)?;
-
         if !out_affected_rows.is_null() {
             unsafe { ptr::write(out_affected_rows, affected) };
         }
@@ -931,7 +906,6 @@ pub unsafe extern "C" fn reddb_string_free(value: *mut c_char) {
 mod tests {
     use super::*;
     use std::thread;
-
     unsafe fn call(handle: *mut ReddbHandle, request: &str) -> String {
         let request = CString::new(request).expect("");
         let mut response = ptr::null_mut();
@@ -940,7 +914,6 @@ mod tests {
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         take(response)
     }
-
     unsafe fn invoke(handle: *mut ReddbHandle, method: &str, params: &str) -> String {
         let method = CString::new(method).expect("");
         let params = CString::new(params).expect("");
@@ -958,7 +931,6 @@ mod tests {
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         take(result)
     }
-
     unsafe fn exec_sql(handle: *mut ReddbHandle, sql: &str) -> u64 {
         let sql = CString::new(sql).expect("");
         let mut affected = 0u64;
@@ -967,7 +939,6 @@ mod tests {
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         affected
     }
-
     unsafe fn prepare_sql(handle: *mut ReddbHandle, sql: &str) -> *mut ReddbStmt {
         let sql = CString::new(sql).expect("");
         let mut stmt = ptr::null_mut();
@@ -977,7 +948,6 @@ mod tests {
         assert!(!stmt.is_null());
         stmt
     }
-
     fn take(value: *mut c_char) -> String {
         if value.is_null() {
             return String::new();
@@ -988,7 +958,6 @@ mod tests {
         unsafe { reddb_string_free(value) };
         result
     }
-
     unsafe fn open(path: Option<&str>) -> *mut ReddbHandle {
         let path = path.map(|value| CString::new(value).expect(""));
         let mut handle = ptr::null_mut();
@@ -1003,13 +972,11 @@ mod tests {
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         handle
     }
-
     unsafe fn close(handle: *mut ReddbHandle) {
         let mut error = ptr::null_mut();
         let status = unsafe { reddb_close(handle, &mut error) };
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
     }
-
     #[test]
     fn memory_session_uses_the_canonical_rpc_dispatcher() {
         unsafe {
@@ -1032,7 +999,6 @@ mod tests {
             close(handle);
         }
     }
-
     #[test]
     fn small_stack_foreign_caller_dispatches_to_the_rust_worker() {
         let caller = thread::Builder::new()
@@ -1047,7 +1013,6 @@ mod tests {
             .expect("");
         caller.join().expect("");
     }
-
     #[test]
     fn a_statement_that_needs_more_stack_leaves_the_callers_thread() {
         let engine = stack::run_with_lifecycle_stack(|| OpenEngine::open(None))
@@ -1077,7 +1042,6 @@ mod tests {
             "SELECT 1 FROM t{}",
             " Cross Join t".repeat(256)
         )));
-
         let runtime = Arc::clone(&engine.runtime);
         stack::run_with_lifecycle_stack(move || {
             for sql in [
@@ -1090,14 +1054,12 @@ mod tests {
         .expect("");
         assert!(!fits("SELECT id FROM v".into()));
     }
-
     #[test]
     fn invoke_returns_the_unwrapped_result_and_structured_error() {
         unsafe {
             let handle = open(None);
             let result = invoke(handle, "query", r#"{"sql":"SELECT 1 AS one"}"#);
             assert!(result.contains(r#""one":1"#));
-
             let method = CString::new("query").expect("");
             let params = CString::new(r#"{"sql":"SELEKT invalid"}"#).expect("");
             let mut result = ptr::null_mut();
@@ -1116,7 +1078,6 @@ mod tests {
             close(handle);
         }
     }
-
     #[test]
     fn opens_an_existing_paged_database() {
         let directory = tempfile::tempdir().expect("");
@@ -1128,7 +1089,6 @@ mod tests {
             close(handle);
         }
     }
-
     #[test]
     fn single_file_survives_close_and_reopen() {
         let directory = tempfile::tempdir().expect("");
@@ -1145,7 +1105,6 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"INSERT INTO ffi_persist (id, name) VALUES (7, 'persisted')"}}"#,
             );
             close(first);
-
             let second = open(Some(&path_text));
             let selected = call(
                 second,
@@ -1154,14 +1113,12 @@ mod tests {
             assert!(selected.contains("persisted"));
             close(second);
         }
-
         let artifacts = std::fs::read_dir(directory.path())
             .expect("")
             .map(|entry| entry.expect("").path())
             .collect::<Vec<_>>();
         assert_eq!(artifacts, [path]);
     }
-
     #[test]
     fn binary_prepared_statement_round_trips_all_types_and_transactions() {
         unsafe {
@@ -1170,7 +1127,6 @@ mod tests {
                 handle,
                 "CREATE TABLE typed_rows (id INTEGER PRIMARY KEY, ok BOOLEAN, score DOUBLE, label TEXT, raw BLOB)",
             );
-
             let st_ins = prepare_sql(
                 handle,
                 "INSERT INTO typed_rows (id, ok, score, label, raw) VALUES ($1, $2, $3, $4, $5)",
@@ -1289,11 +1245,9 @@ mod tests {
             assert!(reddb_stmt_column_blob(st_sel, 4, &mut blob_len).is_null());
             assert_eq!(blob_len, 0);
             reddb_stmt_finalize(st_sel);
-
             close(handle);
         }
     }
-
     #[test]
     fn concurrent_threads_share_one_handle_for_binary_prepared_and_rpc_calls() {
         let directory = tempfile::tempdir().expect("");
@@ -1354,7 +1308,6 @@ mod tests {
                 })
                 .expect("");
             assert!(rpc_prep_id >= 1);
-
             let readers: Vec<_> = (0..8usize)
                 .map(|tid| {
                     thread::spawn(move || {
@@ -1408,11 +1361,9 @@ mod tests {
             );
             assert_eq!(reddb_stmt_column_int64(st_cnt, 0), 200);
             reddb_stmt_finalize(st_cnt);
-
             close(handle);
         }
     }
-
     #[test]
     fn clean_readonly_reopen_leaves_file_untouched_and_preserves_data() {
         let directory = tempfile::tempdir().expect("");
@@ -1426,7 +1377,6 @@ mod tests {
             );
             exec_sql(h1, "INSERT INTO ro_check (id, name) VALUES (1, 'alpha')");
             close(h1);
-
             let bytes_after_write = std::fs::read(&path).expect("");
             let h2 = open(Some(&path_text));
             let st = prepare_sql(h2, "SELECT COUNT(*) AS n FROM ro_check");
@@ -1435,12 +1385,10 @@ mod tests {
             assert_eq!(reddb_stmt_column_int64(st, 0), 1);
             reddb_stmt_finalize(st);
             close(h2);
-
             let bytes_after_ro = std::fs::read(&path).expect("");
             assert_eq!(bytes_after_ro, bytes_after_write);
         }
     }
-
     #[test]
     fn concurrent_small_stack_callers_execute_in_parallel_without_overflow() {
         unsafe {
@@ -1497,7 +1445,6 @@ mod tests {
             close(handle);
         }
     }
-
     #[test]
     fn rpc_transactions_cursors_close_and_ddl_reprepare_stay_intact() {
         unsafe {
@@ -1607,13 +1554,11 @@ mod tests {
                 ReddbStatus::CallError as c_int
             );
             assert!(take(err).contains("closed"));
-
             reddb_stmt_finalize(st_auto);
             reddb_stmt_finalize(st_grp);
             close(handle);
         }
     }
-
     #[test]
     fn sql_begin_unifies_with_sync_row_and_primary_session_methods() {
         unsafe {
@@ -1622,7 +1567,6 @@ mod tests {
                 handle,
                 "CREATE TABLE note_drafts (id TEXT PRIMARY KEY, base_rev TEXT, revision TEXT, body TEXT)",
             );
-
             let sync_req = r#"{"jsonrpc":"2.0","id":20,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":null,"server":{"id":"one","revision":"v1","body":"original"}}}"#;
             let ok_sync = call(handle, sync_req);
             assert!(ok_sync.contains("\"synced\""));
@@ -1661,11 +1605,9 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":25,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":{"id":"one","base_rev":"v1","revision":"v1","body":"original"},"server":{"id":"one","revision":"v1","body":"original"}}}"#,
             );
             assert!(after_sync.contains("\"synced\""));
-
             close(handle);
         }
     }
-
     #[test]
     fn b72a_ffi_txn_100x_prepared_insert_hits_fast_path_and_persists() {
         let dir = tempfile::tempdir().expect("");
@@ -1677,7 +1619,6 @@ mod tests {
                 h1,
                 "CREATE TABLE bench_tx (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, val TEXT, n INTEGER NOT NULL)",
             );
-
             let stmt = prepare_sql(
                 h1,
                 "INSERT INTO bench_tx (id, tag, val, n) VALUES ($1, $2, $3, $4)",
@@ -1722,7 +1663,6 @@ mod tests {
             assert_eq!(k_str, "key-073");
             assert_eq!(reddb_stmt_column_int64(ryw, 1), 73 * 7);
             reddb_stmt_finalize(ryw);
-
             exec_sql(h1, "COMMIT");
             reddb_stmt_finalize(stmt);
             close(h1);
@@ -1732,7 +1672,6 @@ mod tests {
             assert_eq!(reddb_stmt_column_int64(cnt, 0), 100);
             assert_eq!(reddb_stmt_column_int64(cnt, 1), 5050 * 7);
             reddb_stmt_finalize(cnt);
-
             let stmt2 = prepare_sql(
                 h2,
                 "INSERT INTO bench_tx (id, tag, val, n) VALUES ($1, $2, $3, $4)",
@@ -1761,7 +1700,6 @@ mod tests {
             }
             assert_eq!((&*stmt2).fast_insert_hit_counts(), (50, 50));
             exec_sql(h2, "COMMIT");
-
             let cnt2 = prepare_sql(h2, "SELECT COUNT(*) AS c FROM bench_tx");
             assert_eq!(reddb_stmt_step(cnt2, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(cnt2, 0), 150);
@@ -1770,7 +1708,6 @@ mod tests {
             close(h2);
         }
     }
-
     #[test]
     fn b72a_ffi_txn_conflict_rollback_schema_invalidation_and_readonly() {
         unsafe {
@@ -1814,7 +1751,6 @@ mod tests {
             assert_eq!(reddb_stmt_step(mid, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(mid, 0), 49);
             reddb_stmt_finalize(mid);
-
             exec_sql(handle, "ROLLBACK");
             let after_rb = prepare_sql(handle, "SELECT COUNT(*) AS n FROM guard_tx");
             assert_eq!(
@@ -1900,7 +1836,6 @@ mod tests {
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
             assert_eq!((&*stmt).fast_insert_hit_counts(), (51, 51));
             exec_sql(handle, "COMMIT");
-
             let check = prepare_sql(handle, "SELECT label FROM guard_tx WHERE id = $1");
             assert_eq!(reddb_stmt_bind_int64(check, 1, 5), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_step(check, &mut err), REDDB_ROW, "{}", take(err));
@@ -1910,7 +1845,6 @@ mod tests {
             close(handle);
         }
     }
-
     unsafe fn stmt_col_text(stmt: *const ReddbStmt, col: u32) -> String {
         let mut len = 0usize;
         let ptr = reddb_stmt_column_text(stmt, col, &mut len);
@@ -1919,7 +1853,6 @@ mod tests {
             .expect("")
             .to_string()
     }
-
     unsafe fn stmt_col_name(stmt: *const ReddbStmt, col: u32) -> String {
         let mut len = 0usize;
         let ptr = reddb_stmt_column_name(stmt, col, &mut len);
@@ -1928,7 +1861,6 @@ mod tests {
             .expect("")
             .to_string()
     }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80a_embedded_doc_prepared_select_hits_fast_path_and_matches_full_sql() {
@@ -1947,7 +1879,6 @@ mod tests {
                 "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1",
             );
             assert_eq!(reddb_stmt_param_count(pre_stmt), 1);
-
             let regions = ["us-east", "eu-west", "ap-south", "sa-east"];
             let tiers = ["gold", "silver", "bronze"];
             exec_sql(h1, "BEGIN");
@@ -1990,7 +1921,6 @@ mod tests {
                 assert_eq!(stmt_col_name(pre_stmt, 3), "amount");
                 assert_eq!(stmt_col_name(pre_stmt, 4), "meta.tier");
                 assert_eq!(stmt_col_name(pre_stmt, 5), "note");
-
                 assert_eq!(stmt_col_text(pre_stmt, 0), key);
                 assert_eq!(
                     stmt_col_text(pre_stmt, 1),
@@ -2148,7 +2078,6 @@ mod tests {
                 let _ = reddb_stmt_column_int64(pre_stmt, 2);
             }
             let fast_us = t_fast.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
-
             let t_full = std::time::Instant::now();
             for iter in 0..n_iters {
                 let key = format!("doc-{:04}", (iter % 200) + 1);
@@ -2166,7 +2095,6 @@ mod tests {
                 let _ = reddb_stmt_column_int64(bench_full, 2);
             }
             let full_us = t_full.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
-
             let t_rpc = std::time::Instant::now();
             for iter in 0..n_iters {
                 let key = format!("doc-{:04}", (iter % 200) + 1);
@@ -2188,7 +2116,6 @@ mod tests {
             );
             assert_eq!((&*bench_full).fast_select_hit_counts(), (0, 0));
             reddb_stmt_finalize(bench_full);
-
             exec_sql(
                 h1,
                 "CREATE TABLE tbl_fast (id INTEGER PRIMARY KEY, label TEXT NOT NULL, score INTEGER NOT NULL)",
@@ -2214,7 +2141,6 @@ mod tests {
             assert_eq!(reddb_stmt_column_int64(tbl_stmt, 2), 70);
             assert_eq!((&*tbl_stmt).fast_select_hit_counts(), (1, 0));
             reddb_stmt_finalize(tbl_stmt);
-
             reddb_stmt_finalize(pre_stmt);
             close(h1);
             let h2 = open(Some(&path_text));
@@ -2264,7 +2190,6 @@ mod tests {
             close(h2);
         }
     }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80a_embedded_doc_prepared_select_mvcc_txn_rollback_and_ddl_invalidation() {
@@ -2283,7 +2208,6 @@ mod tests {
                 handle,
                 "CREATE INDEX idx_tx_docs_id ON tx_docs (doc_id) USING HASH",
             );
-
             let stmt = prepare_sql(
                 handle,
                 "SELECT doc_id, region, score FROM tx_docs WHERE doc_id = $1",
@@ -2307,7 +2231,6 @@ mod tests {
                 "UPDATE tx_docs SET score = 999 WHERE doc_id = 'd_1'",
             );
             exec_sql(handle, "DELETE FROM tx_docs WHERE doc_id = 'd_2'");
-
             let d3 = "d_3";
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
@@ -2317,7 +2240,6 @@ mod tests {
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(stmt_col_text(stmt, 0), "d_3");
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 30);
-
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
                 reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
@@ -2325,7 +2247,6 @@ mod tests {
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 999);
-
             let d2 = "d_2";
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
@@ -2341,7 +2262,6 @@ mod tests {
                 ReddbStatus::Ok as c_int
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE);
-
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
                 reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
@@ -2349,7 +2269,6 @@ mod tests {
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
-
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
                 reddb_stmt_bind_text(stmt, 1, d2.as_ptr().cast::<c_char>(), d2.len()),
@@ -2407,7 +2326,6 @@ mod tests {
             );
             assert_eq!((&*star_stmt).fast_select_hit_counts(), (0, 0));
             reddb_stmt_finalize(star_stmt);
-
             exec_sql(
                 handle,
                 "CREATE TABLE masked_users (id INTEGER PRIMARY KEY, email TEXT MASKED WITH EMAIL)",
@@ -2447,7 +2365,6 @@ mod tests {
             assert_eq!(stmt_col_text(mask_stmt, 1), "alice@example.com");
             assert_eq!((&*mask_stmt).fast_select_hit_counts(), (1, 0));
             reddb_stmt_finalize(mask_stmt);
-
             exec_sql(handle, "ALTER TABLE tx_docs ENABLE ROW LEVEL SECURITY");
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
@@ -2459,12 +2376,10 @@ mod tests {
                 let _ = take(err);
             }
             assert_eq!((&*stmt).fast_select_hit_counts(), (6, 6));
-
             reddb_stmt_finalize(stmt);
             close(handle);
         }
     }
-
     unsafe fn open_kv_slot(handle: *mut ReddbHandle, collection: &str) -> *mut ReddbKvSlot {
         let col = CString::new(collection).expect("");
         let mut slot = ptr::null_mut();
@@ -2479,7 +2394,6 @@ mod tests {
         assert!(!slot.is_null());
         slot
     }
-
     unsafe fn kv_put_str(slot: *mut ReddbKvSlot, key: &str, val: &str, ttl_ms: u64) {
         let mut error = ptr::null_mut();
         let status = reddb_kv_put_text(
@@ -2493,7 +2407,6 @@ mod tests {
         );
         assert_eq!(status, ReddbStatus::Ok as c_int, "{key} {}", take(error));
     }
-
     unsafe fn kv_get_opt_str(slot: *mut ReddbKvSlot, key: &str) -> Option<String> {
         let mut error = ptr::null_mut();
         let code = reddb_kv_get(slot, key.as_ptr().cast::<c_char>(), key.len(), &mut error);
@@ -2510,7 +2423,6 @@ mod tests {
             .to_string();
         Some(text)
     }
-
     unsafe fn assert_kv_open_rejected(handle: *mut ReddbHandle, collection: &str, needle: &str) {
         let col = CString::new(collection).expect("");
         let mut slot = ptr::null_mut();
@@ -2521,7 +2433,6 @@ mod tests {
         let msg = take(error).to_ascii_lowercase();
         assert!(msg.contains(needle));
     }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80b_typed_kv_get_put_hit_miss_ttl_and_reopen_parity() {
@@ -2553,7 +2464,6 @@ mod tests {
             assert_kv_open_rejected(h1, "red.config", "red.config");
             assert_kv_open_rejected(h1, "not_kv_tbl", "not allow");
             assert_kv_open_rejected(h1, "not_kv_doc", "not allow");
-
             let slot = open_kv_slot(h1, "bench_kv");
             let mut err = ptr::null_mut();
             assert_eq!(
@@ -2607,7 +2517,6 @@ mod tests {
                 reddb_kv_put_null(slot, b"k_null".as_ptr().cast::<c_char>(), 6, 0, &mut err),
                 ReddbStatus::Ok as c_int
             );
-
             assert_eq!(
                 kv_get_opt_str(slot, "k_text").as_deref(),
                 Some("hello-typed-kv")
@@ -2620,25 +2529,21 @@ mod tests {
             let mut blen = 0usize;
             let bptr = reddb_kv_value_blob(slot, &mut blen);
             assert_eq!(std::slice::from_raw_parts(bptr, blen), raw_blob);
-
             assert_eq!(
                 reddb_kv_get(slot, b"k_int".as_ptr().cast::<c_char>(), 5, &mut err),
                 REDDB_ROW
             );
             assert_eq!(reddb_kv_value_int64(slot), -4242);
-
             assert_eq!(
                 reddb_kv_get(slot, b"k_dbl".as_ptr().cast::<c_char>(), 5, &mut err),
                 REDDB_ROW
             );
             assert!((reddb_kv_value_double(slot) - 3.25).abs() < 1e-9);
-
             assert_eq!(
                 reddb_kv_get(slot, b"k_bool".as_ptr().cast::<c_char>(), 6, &mut err),
                 REDDB_ROW
             );
             assert_eq!(reddb_kv_value_bool(slot), 1);
-
             assert_eq!(
                 reddb_kv_get(slot, b"k_null".as_ptr().cast::<c_char>(), 6, &mut err),
                 REDDB_ROW
@@ -2707,7 +2612,6 @@ mod tests {
             let drift_err = take(err).to_ascii_lowercase();
             assert!(drift_err.contains("vault"));
             reddb_kv_close(drift_slot);
-
             reddb_kv_close(slot);
             close(h1);
             let h2 = open(Some(&path_text));
@@ -2722,7 +2626,6 @@ mod tests {
             );
             assert_eq!(kv_get_opt_str(slot2, "ttl_short"), None);
             assert_eq!(kv_get_opt_str(slot2, "k_temp"), None);
-
             let kv_get_rpc = call(
                 h2,
                 r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"KV GET bench_kv.k_text"}}"#,
@@ -2739,12 +2642,10 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT key, value FROM bench_kv WHERE key = 'k_text'"}}"#,
             );
             assert!(select_rpc.contains("hello-typed-kv"));
-
             reddb_kv_close(slot2);
             close(h2);
         }
     }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80b_typed_kv_txn_rollback_savepoint_and_commit_acid() {
@@ -2775,7 +2676,6 @@ mod tests {
                 take(err)
             );
             assert_eq!(deleted, 1);
-
             assert_eq!(
                 kv_get_opt_str(slot, "k_a").as_deref(),
                 Some("overwritten_a")
@@ -2786,7 +2686,6 @@ mod tests {
             );
             assert_eq!(kv_get_opt_str(slot, "k_del"), None);
             exec_sql(h1, "ROLLBACK");
-
             assert_eq!(kv_get_opt_str(slot, "k_a").as_deref(), Some("orig_a"));
             assert_eq!(kv_get_opt_str(slot, "k_del").as_deref(), Some("keep_me"));
             assert_eq!(kv_get_opt_str(slot, "k_new"), None);
@@ -2817,7 +2716,6 @@ mod tests {
             );
             assert!(take(err).to_ascii_lowercase().contains("read-only"));
             exec_sql(h1, "ROLLBACK");
-
             reddb_kv_close(slot);
             close(h1);
             let h2 = open(Some(&path_text));
@@ -2830,7 +2728,6 @@ mod tests {
                 kv_get_opt_str(slot2, "k_keep").as_deref(),
                 Some("committed_ok")
             );
-
             for (sql, expected) in [
                 ("KV GET acid_kv.k_a", "orig_a"),
                 ("KV GET acid_kv.k_sp", "val_a"),
@@ -2854,12 +2751,10 @@ mod tests {
             assert!(!absent_resp.contains("overwritten_a"));
             assert!(!absent_resp.contains("val_b"));
             assert!(!absent_resp.contains("val_c"));
-
             reddb_kv_close(slot2);
             close(h2);
         }
     }
-
     #[test]
     fn b80b_typed_kv_concurrent_8t_and_paired_latency_sanity() {
         let dir = tempfile::tempdir().expect("");
@@ -2883,7 +2778,6 @@ mod tests {
                 assert!(got.starts_with(&format!("v_{:04}_", (iter % 256) + 1)));
             }
             let typed_us = t_typed.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
-
             let t_rpc = std::time::Instant::now();
             for iter in 0..n_iters {
                 let k = format!("k_{:04}", (iter % 256) + 1);
@@ -2946,7 +2840,6 @@ mod tests {
             close(h2);
         }
     }
-
     #[test]
     fn b88d_ffi_fresh_embedded_timeseries_fields_without_close() {
         let directory = tempfile::tempdir().expect("");
@@ -2966,7 +2859,6 @@ mod tests {
             );
             assert!(inserted.contains(r#""id":1"#));
             assert!(!inserted.contains(r#""error""#));
-
             let selected = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SELECT region, units FROM ticks ORDER BY units"}}"#,
@@ -2975,7 +2867,6 @@ mod tests {
             assert!(selected.contains(r#""units":40"#));
             assert!(selected.contains(r#""region":"b""#));
             assert!(selected.contains(r#""units":80"#));
-
             close(handle);
             let reopened = open(Some(&path_text));
             let after = call(

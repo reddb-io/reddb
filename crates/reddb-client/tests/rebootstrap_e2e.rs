@@ -75,7 +75,6 @@ fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
     assert!(rebuild_read.rebootstrapping);
     assert_eq!(rebuild_read.frontier_lsn, 500);
     assert!(!rebuild_read.bookmark_eligible);
-
     let mut waiter = NeverPollWaiter::default();
     let decision = table.route_causal_read(
         bookmark,
@@ -109,7 +108,6 @@ fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
         .unwrap();
     assert!(!rebuilt.rebootstrapping);
     assert!(rebuilt.bookmark_eligible);
-
     let mut waiter3 = NeverPollWaiter::default();
     let decision_after = table_after.route_causal_read(
         bookmark,

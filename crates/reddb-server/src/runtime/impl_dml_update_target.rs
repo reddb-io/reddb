@@ -63,7 +63,6 @@ pub(super) fn ensure_graph_identity_update_allowed(
     if !matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_)) {
         return Ok(());
     }
-
     for (column, _) in compiled_plan
         .static_field_assignments
         .iter()
@@ -75,7 +74,6 @@ pub(super) fn ensure_graph_identity_update_allowed(
             )));
         }
     }
-
     Ok(())
 }
 
@@ -178,7 +176,6 @@ pub(super) fn ensure_graph_insert_contract(
             collection, contract.declared_model
         )));
     }
-
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -193,7 +190,6 @@ pub(super) fn ensure_graph_insert_contract(
         updated_at_unix_ms: now,
         default_ttl_ms: db.collection_default_ttl_ms(collection),
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-
         ..Default::default()
     })
     .map(|_| ())

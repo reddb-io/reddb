@@ -21,7 +21,6 @@ impl PhaseResources {
             std::fs::read_to_string("/proc/self/io").ok().as_deref(),
         )
     }
-
     fn parse(cpu: Option<&str>, io: Option<&str>) -> Self {
         Self {
             cpu_usage_us: cpu.and_then(|text| resource_counter(text, "usage_usec")),
@@ -31,7 +30,6 @@ impl PhaseResources {
             write_bytes: io.and_then(|text| resource_counter(text, "write_bytes")),
         }
     }
-
     fn delta(&self, after: &Self) -> JsonValue {
         let difference = |before: Option<u64>, after: Option<u64>| {
             before
@@ -52,7 +50,6 @@ impl PhaseResources {
             "process_write_bytes": difference(self.write_bytes, after.write_bytes),
         })
     }
-
     fn report(&self, step: &str, pass: usize, name: &str) {
         let after = Self::capture();
         eprintln!("runtime qualification phase=resources step={step} pass={pass} name={name:?} counters={}",
@@ -148,7 +145,6 @@ fn sql_projection(result: &crate::storage::query::unified::UnifiedResult) -> Jso
 
 fn runtime_index_descriptors(runtime: &crate::runtime::RedDBRuntime) -> JsonValue {
     use crate::runtime::QualificationIndexMethodKind as IndexMethodKind;
-
     let mut indices = Vec::new();
     for collection in runtime.db().store().list_collections() {
         for index in runtime.index_store_ref().list_indices(&collection) {
@@ -220,7 +216,6 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
     use crate::api::RedDBOptions;
     use crate::runtime::RedDBRuntime;
     use crate::storage::profile::StorageDeployPreset;
-
     let root = std::env::var_os("REDDB_QUALIFICATION_COPY_DIR").expect("");
     let root = std::fs::canonicalize(root).expect("");
     let marker = std::fs::read_to_string(root.join(".reddb-owned-qualification-copy")).expect("");

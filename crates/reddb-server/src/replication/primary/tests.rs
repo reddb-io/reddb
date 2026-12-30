@@ -5,7 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[test]
 fn pg_publisher_identity_survives_reopen_and_reports_native_progress() {
     use crate::storage::unified::UnifiedStore;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("primary.rdb");
     let open = || {
@@ -104,7 +103,6 @@ fn logical_wal_spool_roundtrip_and_prune() {
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let spool = LogicalWalSpool::open(&data_path).expect("");
     assert_eq!(spool.oldest_lsn().unwrap(), None);
-
     let record1 = ChangeRecord {
         term: 2,
         lsn: 7,
@@ -127,32 +125,27 @@ fn logical_wal_spool_roundtrip_and_prune() {
         entity_bytes: Some(vec![4, 5, 6]),
         ..Default::default()
     };
-
     spool
         .append_with_term_and_timestamp(record1.term, record1.lsn, 11, &record1.encode())
         .expect("");
     spool
         .append_with_term_and_timestamp(record2.term, record2.lsn, 12, &record2.encode())
         .expect("");
-
     let entries = spool.read_since(0, usize::MAX).expect("");
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].0, 7);
     assert_eq!(entries[1].0, 8);
     assert_eq!(spool.oldest_lsn().unwrap(), Some(7));
     assert_eq!(ChangeRecord::decode(&entries[0].1).unwrap().term, 2);
-
     let framed = reddb_file::read_and_repair_logical_wal_entries(&spool_path).expect("");
     assert_eq!(framed[0].term, 2);
     assert_eq!(framed[0].timestamp_ms, 11);
-
     spool.prune_through(7).expect("");
     let retained = spool.read_since(0, usize::MAX).expect("");
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].0, 8);
     assert_eq!(spool.oldest_lsn().unwrap(), Some(8));
     assert_eq!(ChangeRecord::decode(&retained[0].1).unwrap().term, 2);
-
     drop(spool);
     let spool = LogicalWalSpool::open(&data_path).expect("");
     assert_eq!(spool.oldest_lsn().unwrap(), Some(8));
@@ -168,7 +161,6 @@ fn logical_wal_spool_preserves_range_authority() {
     let data_path = temp_data_path("logical_spool_range");
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let spool = LogicalWalSpool::open(&data_path).expect("");
-
     let record = ChangeRecord {
         term: 5,
         lsn: 21,
@@ -181,23 +173,19 @@ fn logical_wal_spool_preserves_range_authority() {
         ..Default::default()
     }
     .with_range_authority(13, 4);
-
     spool
         .append_with_term_and_timestamp(record.term, record.lsn, 7, &record.encode())
         .expect("");
-
     let entries = spool.read_since(0, usize::MAX).expect("");
     assert_eq!(entries.len(), 1);
     let derived = ChangeRecord::decode(&entries[0].1).expect("");
     assert_eq!(derived.range_id, Some(13));
     assert_eq!(derived.ownership_epoch, Some(4));
     assert_eq!(derived.term, 5);
-
     let framed = reddb_file::read_and_repair_logical_wal_entries(&spool_path).expect("");
     assert_eq!(framed[0].term, 5);
     assert_eq!(framed[0].ownership_epoch, Some(4));
     assert_eq!(framed[0].version, reddb_file::LOGICAL_WAL_SPOOL_VERSION_V3);
-
     let _ = fs::remove_file(spool_path);
 }
 
@@ -211,7 +199,6 @@ fn logical_wal_spool_reads_v2_without_term() {
     let timestamp = 44u64;
     let frame = reddb_file::encode_logical_wal_v2_for_compat(lsn, timestamp, payload).expect("");
     fs::write(&spool_path, frame).expect("");
-
     let spool = LogicalWalSpool::open(&data_path).expect("");
     let records = spool.read_since(0, usize::MAX).expect("");
     assert_eq!(records.len(), 1);
@@ -219,11 +206,9 @@ fn logical_wal_spool_reads_v2_without_term() {
     let decoded = ChangeRecord::decode(&records[0].1).expect("");
     assert_eq!(decoded.term, crate::replication::DEFAULT_REPLICATION_TERM);
     assert_eq!(decoded.lsn, 3);
-
     let framed = reddb_file::read_and_repair_logical_wal_entries(&spool_path).expect("");
     assert_eq!(framed[0].term, 0);
     assert_eq!(framed[0].ownership_epoch, None);
-
     let _ = fs::remove_file(spool_path);
 }
 
@@ -237,12 +222,10 @@ fn topology_epoch_monotonic_on_register_and_unregister() {
     let e2 = primary.topology_epoch();
     assert!(e1 > e0);
     assert!(e2 > e1);
-
     let removed = primary.unregister_replica("r1");
     assert!(removed);
     let e3 = primary.topology_epoch();
     assert!(e3 > e2);
-
     let absent = primary.unregister_replica("ghost");
     assert!(!absent);
     assert_eq!(primary.topology_epoch(), e3);
@@ -251,11 +234,9 @@ fn topology_epoch_monotonic_on_register_and_unregister() {
 #[test]
 fn register_replica_is_idempotent_on_reconnect() {
     let primary = PrimaryReplication::new(None);
-
     primary.register_replica("r1".to_string());
     assert_eq!(primary.replica_count(), 1);
     let epoch_after_first = primary.topology_epoch();
-
     primary.note_replica_pull("r1", 42);
     primary.ack_replica_lsn("r1", 40, 40);
     let before = primary
@@ -266,9 +247,7 @@ fn register_replica_is_idempotent_on_reconnect() {
     assert_eq!(before.last_sent_lsn, 42);
     assert_eq!(before.last_acked_lsn, 40);
     assert_eq!(before.last_durable_lsn, 40);
-
     let resume_lsn = primary.register_replica("r1".to_string());
-
     assert_eq!(primary.replica_count(), 1);
     assert_eq!(primary.topology_epoch(), epoch_after_first);
     let after = primary
@@ -288,13 +267,11 @@ fn replica_slot_persists_and_reconnect_resumes_from_restart_lsn() {
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let slot_path = PrimaryReplication::slot_path_for(&data_path);
     let slot_catalog_path = PrimaryReplication::slot_catalog_path_for(&data_path);
-
     {
         let primary = PrimaryReplication::new(Some(&data_path));
         primary.register_replica("r1".to_string());
         primary.note_replica_pull("r1", 12);
         primary.ack_replica_lsn("r1", 10, 8);
-
         let slot = primary
             .slot_snapshots()
             .into_iter()
@@ -303,7 +280,6 @@ fn replica_slot_persists_and_reconnect_resumes_from_restart_lsn() {
         assert_eq!(slot.restart_lsn, 8);
         assert_eq!(slot.confirmed_lsn(), 10);
     }
-
     let catalog = reddb_file::ReplicationSlotCatalog::read_from_path(&slot_catalog_path).expect("");
     let file_slot = catalog
         .slots
@@ -315,7 +291,6 @@ fn replica_slot_persists_and_reconnect_resumes_from_restart_lsn() {
     assert_eq!(file_slot.confirmed_flush_lsn, 8);
     assert_eq!(file_slot.confirmed_apply_lsn, 8);
     assert!(file_slot.active);
-
     let reopened = PrimaryReplication::new(Some(&data_path));
     let slot = reopened
         .slot_snapshots()
@@ -325,7 +300,6 @@ fn replica_slot_persists_and_reconnect_resumes_from_restart_lsn() {
     assert_eq!(slot.restart_lsn, 8);
     assert_eq!(slot.confirmed_lsn(), 10);
     assert_eq!(reopened.register_replica("r1".to_string()), 8);
-
     let _ = fs::remove_file(spool_path);
     let _ = fs::remove_file(slot_path);
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
@@ -336,14 +310,12 @@ fn binary_replication_slot_catalog_can_bootstrap_without_legacy_json() {
     let data_path = temp_data_path("replication_slots_binary_only");
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let slot_path = PrimaryReplication::slot_path_for(&data_path);
-
     {
         let primary = PrimaryReplication::new(Some(&data_path));
         primary.register_replica("r1".to_string());
         primary.ack_replica_lsn("r1", 17, 13);
     }
     fs::remove_file(&slot_path).expect("");
-
     let reopened = PrimaryReplication::new(Some(&data_path));
     let slot = reopened
         .slot_snapshots()
@@ -353,7 +325,6 @@ fn binary_replication_slot_catalog_can_bootstrap_without_legacy_json() {
     assert_eq!(slot.restart_lsn, 13);
     assert_eq!(slot.confirmed_lsn(), 17);
     assert_eq!(reopened.register_replica("r1".to_string()), 13);
-
     let _ = fs::remove_file(spool_path);
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
 }
@@ -363,14 +334,11 @@ fn retention_floor_follows_slowest_slot_and_prunes_wal() {
     let primary = PrimaryReplication::new(None);
     primary.register_replica("fast".to_string());
     primary.register_replica("slow".to_string());
-
     for lsn in 1..=6 {
         primary.wal_buffer.append(lsn, vec![lsn as u8]);
     }
-
     primary.ack_replica_lsn("fast", 5, 5);
     primary.ack_replica_lsn("slow", 3, 2);
-
     assert_eq!(primary.retention_floor_lsn(), Some(2));
     assert_eq!(primary.prune_retained_wal_through(6).unwrap(), 2);
     let retained: Vec<_> = primary
@@ -380,7 +348,6 @@ fn retention_floor_follows_slowest_slot_and_prunes_wal() {
         .map(|(lsn, _)| lsn)
         .collect();
     assert_eq!(retained, vec![3, 4, 5, 6]);
-
     primary.ack_replica_lsn("slow", 6, 6);
     assert_eq!(primary.retention_floor_lsn(), Some(5));
     assert_eq!(primary.prune_retained_wal_through(6).unwrap(), 5);
@@ -399,14 +366,11 @@ fn bootstrap_slot_pin_prevents_wal_removed_rebootstrap_after_prune() {
     for lsn in 1..=5 {
         primary.wal_buffer.append(lsn, vec![lsn as u8]);
     }
-
     let slot_lsn = primary.register_replica("bootstrapping".to_string());
     assert_eq!(slot_lsn, 5);
-
     for lsn in 6..=8 {
         primary.wal_buffer.append(lsn, vec![lsn as u8]);
     }
-
     assert_eq!(primary.prune_retained_wal_through(8).unwrap(), 5);
     assert_eq!(
         primary.slot_rebootstrap_reason("bootstrapping", 0, primary.wal_buffer.oldest_lsn()),
@@ -417,7 +381,6 @@ fn bootstrap_slot_pin_prevents_wal_removed_rebootstrap_after_prune() {
 #[test]
 fn default_config_enables_finite_slot_retention_cap() {
     let config = crate::replication::ReplicationConfig::primary();
-
     assert!(config.slot_retention_max_lag_lsn > 0);
 }
 
@@ -429,14 +392,11 @@ fn retention_cap_invalidates_slow_slot_and_releases_wal_floor() {
     );
     primary.register_replica("fast".to_string());
     primary.register_replica("slow".to_string());
-
     for lsn in 1..=6 {
         primary.wal_buffer.append(lsn, vec![lsn as u8]);
     }
     primary.ack_replica_lsn("fast", 6, 6);
-
     assert_eq!(primary.prune_retained_wal_through(6).unwrap(), 6);
-
     let slow = primary
         .slot_snapshots()
         .into_iter()
@@ -446,7 +406,6 @@ fn retention_cap_invalidates_slow_slot_and_releases_wal_floor() {
         slow.invalidation_reason,
         Some(ReplicationSlotInvalidationCause::Horizon)
     );
-
     let retained: Vec<_> = primary
         .wal_buffer
         .read_since(0, usize::MAX)
@@ -459,7 +418,6 @@ fn retention_cap_invalidates_slow_slot_and_releases_wal_floor() {
 #[test]
 fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
     use crate::storage::unified::UnifiedStore;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let config =
@@ -468,7 +426,6 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
     let snapshot_lsn = 2;
     let snapshot_token = "snapshot:replica-a:2:fixture:nonce";
     let replacement_token = "snapshot:replica-a:2:fixture:replacement";
-
     {
         let store = Arc::new(UnifiedStore::open(&path).expect(""));
         let primary =
@@ -499,7 +456,6 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
             .is_err());
         assert!(primary.slot_snapshots()[0].invalidation_reason.is_some());
     }
-
     {
         let store = Arc::new(UnifiedStore::open(&path).expect(""));
         let primary =
@@ -536,7 +492,6 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
             .accept_replica_rebootstrap_snapshot(replica_id, Some(replacement_token), snapshot_lsn,)
             .expect(""));
     }
-
     let store = Arc::new(UnifiedStore::open(&path).expect(""));
     let primary = PrimaryReplication::new_with_store(Some(&path), &config, store).expect("");
     let repaired = primary
@@ -565,7 +520,6 @@ fn slot_invalidation_cause_codes_cover_wal_removed_horizon_and_idle_timeout() {
         wal_removed.slot_rebootstrap_reason("wal", 0, Some(2)),
         Some(ReplicationSlotInvalidationCause::WalRemoved)
     );
-
     let horizon = PrimaryReplication::new_with_config(
         None,
         &crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3),
@@ -583,7 +537,6 @@ fn slot_invalidation_cause_codes_cover_wal_removed_horizon_and_idle_timeout() {
             .and_then(|slot| slot.invalidation_reason),
         Some(ReplicationSlotInvalidationCause::Horizon)
     );
-
     let idle = PrimaryReplication::new_with_config(
         None,
         &crate::replication::ReplicationConfig::primary().with_slot_idle_timeout_ms(10),
@@ -604,16 +557,13 @@ fn slot_invalidation_cause_codes_cover_wal_removed_horizon_and_idle_timeout() {
 fn wal_buffer_fan_out_shares_refcounted_payload() {
     let buffer = WalBuffer::new(8);
     buffer.append(1, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-
     let replica_a = buffer.read_since_shared(0, usize::MAX);
     let replica_b = buffer.read_since_shared(0, usize::MAX);
     assert_eq!(replica_a.len(), 1);
     assert_eq!(replica_b.len(), 1);
-
     assert!(Arc::ptr_eq(&replica_a[0].1, &replica_b[0].1));
     assert_eq!(&*replica_a[0].1, &[0xDE, 0xAD, 0xBE, 0xEF]);
     assert!(Arc::strong_count(&replica_a[0].1) >= 3);
-
     let owned = buffer.read_since(0, usize::MAX);
     assert_eq!(owned, vec![(1u64, vec![0xDE, 0xAD, 0xBE, 0xEF])]);
 }
@@ -623,27 +573,22 @@ fn spool_seek_index_resume_is_sublinear() {
     let data_path = temp_data_path("seek_index");
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let spool = LogicalWalSpool::open(&data_path).expect("");
-
     for lsn in 1..=200u64 {
         spool
             .append_with_term_and_timestamp(1, lsn, lsn, &[(lsn % 251) as u8, 0xAB])
             .expect("");
     }
-
     assert_eq!(spool.read_since(0, usize::MAX).expect("").len(), 200);
     assert_eq!(spool.seek_floor_offset(0), 0);
-
     let resumed = spool.read_since(130, usize::MAX).expect("");
     assert_eq!(resumed.first().map(|(lsn, _)| *lsn), Some(131));
     assert_eq!(resumed.last().map(|(lsn, _)| *lsn), Some(200));
     assert_eq!(resumed.len(), 70);
     assert!(spool.seek_floor_offset(130) > 0);
-
     drop(spool);
     let reopened = LogicalWalSpool::open(&data_path).expect("");
     assert!(reopened.seek_floor_offset(130) > 0);
     assert_eq!(reopened.read_since(130, usize::MAX).expect("").len(), 70);
-
     let _ = fs::remove_file(spool_path);
 }
 
@@ -661,7 +606,6 @@ fn plan_replica_resume_partial_within_window_full_past_cap() {
     }
     assert_eq!(within.partial_resync_count(), before + 1);
     assert_eq!(within.full_resync_count(), 0);
-
     let past_cap = PrimaryReplication::new_with_config(
         None,
         &crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3),
@@ -689,12 +633,10 @@ fn ensure_replica_registered_self_registers_then_is_a_noop() {
     for lsn in 1..=5 {
         primary.wal_buffer.append(lsn, vec![lsn as u8]);
     }
-
     assert!(primary.ensure_replica_registered("r1", 0));
     assert_eq!(primary.replica_count(), 1);
     assert_eq!(primary.slot_snapshots()[0].restart_lsn, 0);
     let epoch_after_register = primary.topology_epoch();
-
     primary.note_replica_pull("r1", 7);
     assert_eq!(
         primary
@@ -704,7 +646,6 @@ fn ensure_replica_registered_self_registers_then_is_a_noop() {
             .map(|r| r.last_sent_lsn),
         Some(7)
     );
-
     assert!(!primary.ensure_replica_registered("r1", 0));
     assert_eq!(primary.replica_count(), 1);
     assert_eq!(primary.topology_epoch(), epoch_after_register);
@@ -741,9 +682,7 @@ fn replication_progress_uses_sent_applied_and_durable_registry_lsns() {
             ..Default::default()
         },
     ];
-
     let progress = ReplicationProgress::from_replicas(&replicas).expect("");
-
     assert_eq!(progress.lag_lsn, 50);
     assert_eq!(progress.safe_replay_lsn, 60);
 }
@@ -777,7 +716,6 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
     let data_path = temp_data_path("spool_append_batch");
     let spool_path = LogicalWalSpool::path_for(&data_path);
     let spool = LogicalWalSpool::open(&data_path).expect("");
-
     let owned: Vec<(u64, Vec<u8>)> = (1..=32u64)
         .map(|lsn| (lsn, vec![(lsn % 251) as u8; 24]))
         .collect();
@@ -796,7 +734,6 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
         .expect("");
     assert_eq!(spool.current_lsn(), 33);
     drop(spool);
-
     let reopened = LogicalWalSpool::open(&data_path).expect("");
     assert_eq!(reopened.current_lsn(), 33);
     assert_eq!(reopened.oldest_lsn().expect(""), Some(21));
@@ -830,7 +767,6 @@ fn a_part_of_a_record_is_removed_before_the_next_append() {
             spool.state.lock().expect("").writer = Some(File::open(&spool_path).expect(""));
             append(&spool).expect_err("the write fails");
             assert_eq!(spool.current_lsn(), 1);
-
             append(&spool).expect("");
             spool.append(9, b"last").expect("");
             let written = spool.read_since(0, usize::MAX).expect("");
@@ -861,7 +797,6 @@ fn a_failed_append_does_not_forget_the_sync_of_earlier_records() {
         spool.state.lock().expect("").writer = Some(File::open(&spool_path).expect(""));
         append(&spool).expect_err("the write fails");
         assert!(spool.state.lock().expect("").dirty);
-
         spool.sync_data().expect("");
         assert!(!spool.state.lock().expect("").dirty);
         assert_eq!(spool.read_since(0, usize::MAX).expect("").len(), 1);
@@ -876,11 +811,9 @@ fn rpc_ack_wakes_commit_waiter_immediately_and_flushes_dirty_slots() {
     let primary = PrimaryReplication::new(Some(&data_path));
     primary.register_replica("r1".to_string());
     primary.note_replica_pull("r1", 5);
-
     primary.ack_replica_lsn_from_rpc("r1", 5, 5, 0, 0);
     assert_eq!(primary.commit_waiter.commit_watermark(1), 5);
     assert!(primary.has_dirty_slots());
-
     primary.flush_dirty_slots();
     assert!(!primary.has_dirty_slots());
     let catalog = reddb_file::ReplicationSlotCatalog::read_from_path(
@@ -941,7 +874,6 @@ fn append_short_records(primary: &PrimaryReplication, lsns: std::ops::RangeInclu
 fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
     use crate::storage::unified::UnifiedStore;
     use std::time::{Duration, Instant};
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let config = crate::replication::ReplicationConfig::primary();
@@ -950,7 +882,6 @@ fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
         || PrimaryReplication::new_with_store(Some(&path), &config, Arc::clone(&store)).expect("");
     let mut last = 200_000;
     let removable = 110_000 - 1_024;
-
     let primary = open();
     primary.set_cleanup_min_bytes_for_test(0);
     primary.register_replica("back".to_string());
@@ -978,7 +909,6 @@ fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
     });
     println!("longest wait {longest:?}, cleanup {took:?}, {written} records meanwhile");
     drop(primary);
-
     let primary = open();
     let spool = primary.logical_wal_spool.as_ref().expect("");
     let kept = spool.read_since(0, usize::MAX).expect("");
@@ -1015,7 +945,6 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     primary.register_replica("fast".to_string());
     append_short_records(&primary, 1..=9_000);
     primary.ack_replica_lsn("fast", 9_000, 9_000);
-
     KEPT_RECORDS_COPIED.set(Some((1, |primary| {
         append_short_records(primary, 9_001..=9_100);
         assert!(primary.ensure_replica_registered("older", 3_000));
@@ -1032,7 +961,6 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("");
     assert_eq!(removed, Some(9_100 - 1_024));
     assert!(kept().into_iter().eq(9_100 - 1_024 + 1..=9_100));
-
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
@@ -1063,7 +991,6 @@ fn a_cleanup_waits_until_it_removes_enough() {
     }
     assert!((2..=6).contains(&number));
     assert!(spool.split_at(u64::MAX).0 < 8_000_000);
-
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
@@ -1087,7 +1014,6 @@ fn a_cleanup_after_a_backup_waits_until_it_is_worth_it() {
     assert_eq!(archive(), 15_000);
     let spool = primary.logical_wal_spool.as_ref().expect("");
     assert_eq!(spool.oldest_lsn().expect(""), Some(15_001));
-
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
@@ -1125,13 +1051,11 @@ fn a_cleanup_goes_on_when_the_writers_are_faster() {
         let records = spool.read_since(0, usize::MAX).expect("");
         records.into_iter().map(|(lsn, _)| lsn)
     };
-
     KEPT_RECORDS_COPIED.set(Some((CLEANUP_TRIES - 1, write)));
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("");
     assert_eq!(removed, Some(20_000 - 1_024));
     let last = 20_000 + 15_000 * u64::from(CLEANUP_TRIES - 1);
     assert!(kept().eq(20_000 - 1_024 + 1..=last));
-
     primary.ack_replica_lsn("fast", last, last);
     KEPT_RECORDS_COPIED.set(Some((CLEANUP_TRIES, write)));
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("");
@@ -1139,7 +1063,6 @@ fn a_cleanup_goes_on_when_the_writers_are_faster() {
     assert_eq!(removed, None);
     assert!(kept().eq(20_000 - 1_024 + 1..=longer));
     assert!(KEPT_RECORDS_COPIED.take().is_none());
-
     let next = 2 * last;
     append_short_records(&primary, longer + 1..=next);
     primary.ack_replica_lsn("fast", next - 30_000, next - 30_000);
@@ -1149,7 +1072,6 @@ fn a_cleanup_goes_on_when_the_writers_are_faster() {
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("");
     assert_eq!(removed, Some(next - 1_024));
     assert!(kept().eq(next - 1_024 + 1..=next));
-
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
@@ -1171,7 +1093,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     primary.ack_replica_lsn("late", 4_000, 4_000);
     let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("");
     assert_eq!(pruned, None);
-
     primary.ack_replica_lsn("late", 6_000, 6_000);
     assert!(primary.begin_due_log_cleanup(9_000).is_none());
     primary.ack_replica_lsn("late", 6_100, 6_100);
@@ -1188,7 +1109,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     assert_eq!(spool.oldest_lsn().expect(""), Some(5_077));
     let due = primary.begin_due_log_cleanup(2 * segment_bytes);
     assert!(due.expect("").segments);
-
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
@@ -1197,7 +1117,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
 #[test]
 fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
     use crate::storage::unified::UnifiedStore;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let config = crate::replication::ReplicationConfig::primary()
@@ -1229,7 +1148,6 @@ fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
                 false,
             )
             .expect(""));
-
         append(&primary, 6_001..=9_000);
         primary.ack_replica_lsn("fast", 9_000, 9_000);
         primary.set_cleanup_min_bytes_for_test(0);
@@ -1291,7 +1209,6 @@ fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     assert!(primary
         .try_append_logical_records(&mut [(4, vec![4])])
         .is_err());
-
     primary.begin_projection_repair();
     primary
         .try_append_logical_records(&mut [(2, vec![2]), (3, vec![3]), (4, vec![4])])
@@ -1340,7 +1257,6 @@ fn a_direct_write_waits_for_the_records_in_the_background() {
     let send_now = |lsn: u64| primary.try_append_logical_records(&mut [(lsn, vec![lsn as u8])]);
     b554_send(&primary, &[1]).unwrap();
     primary.sync_durable_projections().unwrap();
-
     let busy = primary.primary_replica_wal_lock.lock().unwrap();
     b554_send(&primary, &[2]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1414,11 +1330,9 @@ fn only_a_few_snapshots_are_kept_and_those_in_use_stay() {
         let piece = primary.read_pinned_snapshot_chunk("copy-1", "replica", 0, 1);
         assert!(piece.expect("").is_some());
     }
-
     age("copy-2", 40);
     assert!(pin("one-more"));
     assert!(!kept("copy-2") && kept("copy-0") && kept("one-more"));
-
     primary.unpin_replication_snapshot("one-more");
     age("copy-0", 601);
     assert!(primary.drop_unused_snapshots());

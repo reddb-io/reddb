@@ -70,7 +70,6 @@ impl ThreeWayJoinBuilder {
             weights: CrossModalWeights::default(),
         }
     }
-
     pub fn start_vector(mut self, vector: &[f32], k: usize) -> Self {
         self.start = Some(JoinPhase::VectorStart {
             vector: vector.to_vec(),
@@ -78,21 +77,18 @@ impl ThreeWayJoinBuilder {
         });
         self
     }
-
     pub fn start_node(mut self, node_id: impl Into<String>) -> Self {
         self.start = Some(JoinPhase::GraphStart {
             node_id: node_id.into(),
         });
         self
     }
-
     pub fn start_table(mut self, table: impl Into<String>) -> Self {
         self.start = Some(JoinPhase::TableStart {
             table: table.into(),
         });
         self
     }
-
     pub fn traverse(mut self, edge_label: impl Into<String>, depth: u32) -> Self {
         self.pipeline.push(JoinStep::Traverse {
             edge_label: Some(edge_label.into()),
@@ -101,7 +97,6 @@ impl ThreeWayJoinBuilder {
         });
         self
     }
-
     pub fn traverse_any(mut self, depth: u32) -> Self {
         self.pipeline.push(JoinStep::Traverse {
             edge_label: None,
@@ -110,7 +105,6 @@ impl ThreeWayJoinBuilder {
         });
         self
     }
-
     pub fn traverse_in(mut self, edge_label: impl Into<String>, depth: u32) -> Self {
         self.pipeline.push(JoinStep::Traverse {
             edge_label: Some(edge_label.into()),
@@ -119,7 +113,6 @@ impl ThreeWayJoinBuilder {
         });
         self
     }
-
     pub fn join_table(mut self, table: impl Into<String>) -> Self {
         self.pipeline.push(JoinStep::JoinTable {
             table: table.into(),
@@ -127,7 +120,6 @@ impl ThreeWayJoinBuilder {
         });
         self
     }
-
     pub fn join_table_on(mut self, table: impl Into<String>, field: impl Into<String>) -> Self {
         self.pipeline.push(JoinStep::JoinTable {
             table: table.into(),
@@ -135,26 +127,21 @@ impl ThreeWayJoinBuilder {
         });
         self
     }
-
     pub fn expand_similar(mut self, k: usize) -> Self {
         self.pipeline.push(JoinStep::VectorExpand { k });
         self
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn min_score(mut self, score: f32) -> Self {
         self.min_score = score;
         self
     }
-
     pub fn with_weights(mut self, vector: f32, graph: f32, table: f32) -> Self {
         self.weights = CrossModalWeights {
             vector,
@@ -163,7 +150,6 @@ impl ThreeWayJoinBuilder {
         };
         self
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_three_way_join(self, store)
     }

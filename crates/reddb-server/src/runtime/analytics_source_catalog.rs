@@ -61,12 +61,10 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
              (PRD #782 non-goal)"
         )
     );
-
     let mut cursor = 3;
     let name = take_ident(&tokens, &mut cursor, "analytics source name")?;
     expect_keyword(&tokens, &mut cursor, "ON")?;
     let collection = take_ident(&tokens, &mut cursor, "backing collection")?;
-
     let mut time_field = None;
     let mut event_field = None;
     let mut actor_field = None;
@@ -96,7 +94,6 @@ fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsS
             );
         }
     }
-
     Ok(Some(CreateAnalyticsSourceProfile {
         name,
         collection,
@@ -128,7 +125,6 @@ pub fn create(
         validate_identifier(field, "properties field")?;
     }
     validate_collection(contracts, &input)?;
-
     let mut entries = load(store);
     crate::bail_if!(
         entries.iter().any(|entry| entry.name == input.name),
@@ -136,7 +132,6 @@ pub fn create(
         "analytics source '{}' already exists",
         input.name
     );
-
     let profile = AnalyticsSourceProfile {
         name: input.name,
         collection: input.collection,
@@ -179,7 +174,6 @@ fn validate_collection(
         "analytics source backing collection '{}' must be a table or document collection",
         input.collection
     );
-
     if contract.declared_model == CollectionModel::TABLE {
         for field in required_fields(input) {
             crate::bail_if!(
@@ -262,7 +256,6 @@ fn load(store: &UnifiedStore) -> Vec<AnalyticsSourceProfile> {
     let Some(arr) = parsed.as_array() else {
         return Vec::new();
     };
-
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else {
@@ -357,9 +350,7 @@ fn entry_to_json(entry: &AnalyticsSourceProfile) -> crate::serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const CREATE: &str = "CrEaTe ANALYTICS SOURCE clicks ON visits TIME FIELD ts EVENT FIELD visit_kind ACTOR FIELD actor_id";
-
     #[test]
     fn b184_leading_comments_reach_catalog_ddl_and_regular_tables() {
         let mut failures = Vec::new();
@@ -384,7 +375,6 @@ mod tests {
         }
         assert!(failures.is_empty());
     }
-
     #[test]
     fn b184_unclosed_comments_cannot_register_a_catalog_entry() {
         let rt = crate::RedDBRuntime::mem();
@@ -397,7 +387,6 @@ mod tests {
         assert!(list(&rt.db().store()).is_empty());
         rt.exec(CREATE);
     }
-
     #[test]
     fn b147f_analytics_recognizer_preserves_results_and_errors() {
         assert!(parse_create_statement(CREATE).unwrap().is_some());
@@ -428,7 +417,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b147f_catalog_commands_and_ordinary_dml_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -479,10 +467,8 @@ mod tests {
                 Some(&Value::text(expected))
             );
         }
-
         assert_sources(&rt, &["clicks"]);
     }
-
     fn assert_sources(rt: &crate::RedDBRuntime, expected: &[&str]) {
         for sql in [
             "SELECT name FROM red.analytics.sources",
@@ -500,7 +486,6 @@ mod tests {
             assert_eq!(names, expected);
         }
     }
-
     #[test]
     fn b165_reopen_preserves_sources_when_creating_another_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -525,13 +510,11 @@ mod tests {
         }
         assert_sources(&open(), &["clicks", "views"]);
     }
-
     #[test]
     fn b165_source_visibility_follows_tenant_and_backing_table_grants() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
-
         let dir = tempfile::tempdir().unwrap();
         let options = crate::RedDBOptions::persistent(dir.path().join("scoped.rdb"));
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));

@@ -94,7 +94,6 @@ impl TableRules {
             policies: rls_catalog::stored_definitions(store, table)?,
         })
     }
-
     fn save(&self, store: &UnifiedStore, table: &str) -> RedDBResult<Self> {
         let old = Self::stored(store, table)?;
         let set = |key: String, value| store.try_set_config_tree(&key, &value).map(|_| ());
@@ -116,7 +115,6 @@ impl TableRules {
         }
         Ok(old)
     }
-
     fn is_empty(&self) -> bool {
         !self.rls_enabled
             && !self.rls_required
@@ -150,7 +148,6 @@ impl RedDBRuntime {
         self.primary_replication()
             .map(|_| crate::transport::max_replicated_entity_bytes().saturating_sub(1024))
     }
-
     pub(crate) fn publish_vault(&self, sealed: &SealedVault) {
         if self.primary_replication().is_none() {
             return;
@@ -164,7 +161,6 @@ impl RedDBRuntime {
             );
         }
     }
-
     pub(super) fn with_definitions<T>(
         &self,
         statement: impl FnOnce() -> RedDBResult<T>,
@@ -192,7 +188,6 @@ impl RedDBRuntime {
         }
         result.and_then(|value| published.map(|()| value))
     }
-
     pub(super) fn definition_changed(&self, name: &str) {
         let in_statement = CHANGED.with_borrow_mut(|changed| match changed {
             Some(changed) => {
@@ -212,7 +207,6 @@ impl RedDBRuntime {
             );
         }
     }
-
     pub(crate) fn publish_definition(&self, name: &str) -> RedDBResult<()> {
         if self.primary_replication().is_none() || !has_definition(name) {
             return Ok(());
@@ -229,7 +223,6 @@ impl RedDBRuntime {
         let record = self.definition_record(name, db.collection_contract(name), &definition)?;
         self.publish_access_records(vec![record])
     }
-
     fn definition(
         &self,
         settings: &BTreeMap<String, Value>,
@@ -266,7 +259,6 @@ impl RedDBRuntime {
             regular_view: None,
         })
     }
-
     pub(super) fn publish_rows(
         &self,
         operation: ChangeOperation,
@@ -287,7 +279,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn change_setting(
         &self,
         key: &str,
@@ -353,7 +344,6 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         self.change_and_publish(save, records)
     }
-
     pub(super) fn publish_all_table_rules(&self) -> RedDBResult<()> {
         if self.primary_replication().is_none() {
             return Ok(());
@@ -383,7 +373,6 @@ impl RedDBRuntime {
             Ok(())
         })
     }
-
     fn send_at_start<T>(&self, send: impl FnOnce() -> T) -> T {
         let Some(primary) = self.primary_replication() else {
             return send();
@@ -399,7 +388,6 @@ impl RedDBRuntime {
         };
         sent
     }
-
     pub(super) fn publish_collection_drop(&self, name: &str) -> RedDBResult<()> {
         if self.primary_replication().is_none() {
             return Ok(());
@@ -407,7 +395,6 @@ impl RedDBRuntime {
         let created = created_at(&self.db(), name);
         self.publish_access_records(vec![self.access_record(DROPPED, name, None, created)])
     }
-
     pub(super) fn metrics_reset_envelope(
         &self,
         name: &str,
@@ -416,7 +403,6 @@ impl RedDBRuntime {
         let metadata = ::serde_json::to_value(reset).map_err(RedDBError::internal)?;
         Self::catalog_envelope(&self.access_record(METRICS_RESET, name, None, Some(metadata)))
     }
-
     pub(super) fn delete_all_rows(
         &self,
         name: &str,
@@ -426,7 +412,6 @@ impl RedDBRuntime {
         let records = vec![Self::catalog_envelope(&emptied)?];
         self.delete_and_publish(records, |store| store.delete_all_rows(name, ids))
     }
-
     pub(super) fn delete_vault_versions(
         &self,
         vault: &str,
@@ -440,7 +425,6 @@ impl RedDBRuntime {
         });
         self.delete_and_publish(deleted.collect(), |store| store.delete_batch(vault, ids))
     }
-
     fn delete_and_publish(
         &self,
         records: Vec<ChangeRecord>,
@@ -453,7 +437,6 @@ impl RedDBRuntime {
         }
         self.change_and_publish(delete, records)
     }
-
     pub(super) fn change_saved_view(&self, name: &str, change: ViewChange) -> RedDBResult<()> {
         let store = self.db().store();
         if self.primary_replication().is_none() || !has_definition(name) {
@@ -469,7 +452,6 @@ impl RedDBRuntime {
         };
         self.change_and_publish(save, vec![Self::catalog_envelope(&record)?])
     }
-
     fn change_and_publish<T>(
         &self,
         change: impl FnOnce() -> RedDBResult<T>,
@@ -489,7 +471,6 @@ impl RedDBRuntime {
         self.recover_transactional_replication()?;
         Ok(changed)
     }
-
     pub(super) fn vault_value_record(
         &self,
         vault: &str,
@@ -499,7 +480,6 @@ impl RedDBRuntime {
         self.primary_replication()?;
         Some(self.row_record(ChangeOperation::Insert, "vault", vault, entity, metadata))
     }
-
     fn row_record(
         &self,
         operation: ChangeOperation,
@@ -518,7 +498,6 @@ impl RedDBRuntime {
         record.entity_id = row.id.raw();
         record
     }
-
     fn remove_dropped_collection(&self, name: &str) -> RedDBResult<()> {
         let indexes = &self.inner.index_store;
         let locks = self.locks_to_change(name);
@@ -570,7 +549,6 @@ impl RedDBRuntime {
         });
         Ok(())
     }
-
     pub(super) fn start_access_rules(&self, auth: &crate::auth::store::AuthStore) {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
@@ -589,7 +567,6 @@ impl RedDBRuntime {
             );
         }
     }
-
     fn definition_record(
         &self,
         name: &str,
@@ -606,7 +583,6 @@ impl RedDBRuntime {
         let definition = ::serde_json::to_value(definition).map_err(RedDBError::internal)?;
         Ok(self.access_record(kind, name, contract, Some(definition)))
     }
-
     fn access_record(
         &self,
         kind: &str,
@@ -625,7 +601,6 @@ impl RedDBRuntime {
             ..Default::default()
         }
     }
-
     fn load_table_rules(&self, table: &str, rules: &TableRules) -> RedDBResult<()> {
         let enabled = rules.rls_enabled || rules.tenant_column.is_some();
         if rules.rls_enabled || rules.rls_required {
@@ -654,7 +629,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn set_rls_enabled(&self, table: &str, enabled: bool) {
         let mut tables = self.inner.rls_enabled_tables.write();
         if enabled {
@@ -985,7 +959,6 @@ fn apply_definition(
         }
         None => None,
     };
-
     let store = db.store();
     let old = {
         let _publication = store.vault_publication_lock.lock();
@@ -1096,13 +1069,10 @@ mod tests {
         set_current_connection_id,
     };
     use std::path::Path;
-
     const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
     fn open(path: &Path, replication: ReplicationConfig) -> (RedDBRuntime, Arc<AuthStore>) {
         open_with(small(path, replication))
     }
-
     fn small(path: &Path, replication: ReplicationConfig) -> RedDBOptions {
         let profile = crate::StorageDeployPreset::PrimaryReplicaSmall.selection();
         RedDBOptions::persistent(path)
@@ -1110,14 +1080,12 @@ mod tests {
             .expect("")
             .with_replication(replication)
     }
-
     fn open_on_disk(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
         let options = RedDBOptions::persistent(path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         open_with(options)
     }
-
     fn open_with(options: RedDBOptions) -> (RedDBRuntime, Arc<AuthStore>) {
         let runtime = RedDBRuntime::with_options(options).expect("");
         let config = AuthConfig {
@@ -1131,13 +1099,11 @@ mod tests {
         runtime.set_auth_store(Arc::clone(&auth));
         (runtime, auth)
     }
-
     fn published(primary: &RedDBRuntime, after: u64) -> Vec<Vec<u8>> {
         let log = primary.primary_replication().expect("");
         let records = log.wal_buffer.read_since(after, usize::MAX);
         records.into_iter().map(|(_, bytes)| bytes).collect()
     }
-
     fn follow(primary: &RedDBRuntime, replica: &RedDBRuntime, applier: &LogicalChangeApplier) {
         for bytes in published(primary, applier.last_applied_lsn()) {
             let record = ChangeRecord::decode(&bytes).expect("");
@@ -1147,7 +1113,6 @@ mod tests {
             impl_replica_loop::sync_replicated_change_aux_state(replica, &record);
         }
     }
-
     fn answer(runtime: &RedDBRuntime, sql: &str) -> Vec<Vec<Option<Value>>> {
         let result = runtime.execute_query(sql).expect(sql).result;
         let cells = |row: &crate::storage::query::unified::UnifiedRecord| -> Vec<_> {
@@ -1156,11 +1121,9 @@ mod tests {
         };
         result.records.iter().map(cells).collect()
     }
-
     fn logs_in(auth: &AuthStore, user: &str) -> bool {
         auth.authenticate(user, "secret").is_ok()
     }
-
     #[test]
     fn users_rights_and_secrets_follow_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -1171,7 +1134,6 @@ mod tests {
         );
         let (replica, copied) = open(&replica_path, ReplicationConfig::standalone());
         let applier = LogicalChangeApplier::new(0);
-
         users.create_user("alice", "secret", Role::Write).unwrap();
         users.create_user("bob", "secret", Role::Read).unwrap();
         let key = users.create_api_key("alice", "app", Role::Write).unwrap();
@@ -1188,7 +1150,6 @@ mod tests {
             copied.vault_kv_get("app.token").as_deref(),
             Some("plain-secret-value")
         );
-
         let session = copied.authenticate("alice", "secret").unwrap().token;
         let lease = |user: &str| {
             copied
@@ -1206,7 +1167,6 @@ mod tests {
         assert!(copied.validate_token(&key.key).is_none());
         assert!(alice.account().ended());
         assert!(!bob.account().ended());
-
         for bytes in published(&primary, 0) {
             for text in ["plain-secret-value", "carol", key.key.as_str()] {
                 let hidden = !bytes
@@ -1242,7 +1202,6 @@ mod tests {
         );
         copied.delete_user("carol").unwrap();
     }
-
     #[test]
     fn every_kind_of_record_reaches_a_replica() {
         let directory = tempfile::tempdir().expect("");
@@ -1283,7 +1242,6 @@ mod tests {
         assert!(kinds.contains("metrics_reset_v1"));
         assert!(kinds.contains("metrics_definition_v1"));
         assert_eq!(kinds, BTreeSet::from(KINDS.map(String::from)));
-
         follow(&primary, &replica, &LogicalChangeApplier::new(0));
         assert!(logs_in(&copied, "alice"));
         assert_eq!(stored_rows(&replica, "kept"), Some(0));
@@ -1294,7 +1252,6 @@ mod tests {
             assert_eq!(setting(&replica).expect(key), setting(&primary).unwrap());
         }
     }
-
     #[test]
     fn metrics_reset_replay_cannot_restore_a_pre_reset_insert_after_a_crash() {
         let dir = tempfile::tempdir().expect("");
@@ -1353,7 +1310,6 @@ mod tests {
         assert!(reopened.db().store().get("sre", old).is_none());
         assert!(reopened.db().store().get("sre", new).is_some());
     }
-
     #[test]
     fn ambiguous_metrics_resets_leave_the_replica_and_applied_position_intact() {
         let dir = tempfile::tempdir().expect("");
@@ -1412,7 +1368,6 @@ mod tests {
         assert_eq!(stored_rows(&replica, "sre"), Some(0));
         assert_eq!(metrics_sums::generation(&store, "sre").unwrap(), 1);
     }
-
     #[test]
     fn metrics_resets_follow_the_primary_after_all_raw_points_expire() {
         let directory = tempfile::tempdir().expect("");
@@ -1463,7 +1418,6 @@ mod tests {
         let occupied = "red_metrics_rollup_sre_1h_g1";
         primary.db().store().create_collection(occupied).expect("");
         assert_eq!(stored_rows(&replica, occupied), None);
-
         primary.exec("TRUNCATE METRICS sre");
         let reset = published(&primary, applier.last_applied_lsn());
         assert!(!reset.is_empty());
@@ -1496,7 +1450,6 @@ mod tests {
         primary.execute_query(create).expect(create);
         check("red_metrics_rollup_sre_1h_g3", true);
     }
-
     #[test]
     fn a_primary_repeats_its_users_after_a_restart() {
         let directory = tempfile::tempdir().expect("");
@@ -1515,11 +1468,9 @@ mod tests {
         LogicalChangeApplier::apply_record(&replica.db(), &last, ApplyMode::Replica).unwrap();
         assert!(logs_in(&copied, "alice"));
     }
-
     #[test]
     fn a_replica_follows_after_restarts_of_both_sides() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
-
         for login in [false, true] {
             let directory = tempfile::tempdir().expect("");
             let start = |name: &str, replication: ReplicationConfig| {
@@ -1596,7 +1547,6 @@ mod tests {
                             .expect("");
                     }
                 }
-
                 let applier = LogicalChangeApplier::new(position);
                 follow(&primary.1, &replica.1, &applier);
                 position = applier.last_applied_lsn();
@@ -1620,7 +1570,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_change_that_replicas_cannot_receive_is_refused() {
         let directory = tempfile::tempdir().expect("");
@@ -1651,14 +1600,12 @@ mod tests {
         assert!(logs_in(&copied, "alice"));
         users.vault_kv_try_delete("large").unwrap();
         users.create_user("bob", "secret", Role::Read).unwrap();
-
         drop((users, primary));
         let (_standalone, users) = open(&path, ReplicationConfig::standalone());
         assert!(logs_in(&users, "alice") && logs_in(&users, "bob"));
         let large = "x".repeat(1 << 23);
         users.vault_kv_try_set("large".into(), large).unwrap();
     }
-
     #[test]
     fn a_grant_and_its_policy_are_saved_together() {
         let directory = tempfile::tempdir().expect("");
@@ -1737,11 +1684,9 @@ mod tests {
         let (runtime, _users) = open(&path, ReplicationConfig::standalone());
         assert!(!reads(&runtime, "alice") && !reads(&runtime, "bob"));
     }
-
     #[test]
     fn a_refused_change_does_not_undo_one_that_waits() {
         use crate::auth::enforcement_mode::PolicyEnforcementMode;
-
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("primary.rdb");
         let (primary, users) = open(&path, ReplicationConfig::primary());
@@ -1774,13 +1719,11 @@ mod tests {
         assert_eq!(users.enforcement_mode(), PolicyEnforcementMode::LegacyRbac);
         primary.inner.write_gate.set_role(before);
         users.try_set_enforcement_mode(mode).unwrap();
-
         drop((store, users, primary));
         let (_primary, users) = open(&path, ReplicationConfig::primary());
         assert!(logs_in(&users, "alice") && !logs_in(&users, "bob"));
         assert_eq!(users.enforcement_mode(), mode);
     }
-
     fn rows_of(runtime: &RedDBRuntime, user: &str) -> Vec<(String, String)> {
         set_current_auth_principal(UserId::platform(user), Role::Read);
         let rows = runtime.execute_query("SELECT owner, email FROM notes ORDER BY id");
@@ -1796,7 +1739,6 @@ mod tests {
             .map(|row| (text(row.get("owner")), text(row.get("email"))))
             .collect()
     }
-
     #[test]
     fn masks_and_row_policies_follow_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -1821,7 +1763,6 @@ mod tests {
             row("bob", "bob@example.com"),
         ];
         assert_eq!(rows_of(&replica, "alice"), open_rows);
-
         run("ALTER TABLE notes ALTER COLUMN email SET MASKED WITH EMAIL");
         let masked = vec![
             row("alice", "a***@example.com"),
@@ -1829,7 +1770,6 @@ mod tests {
         ];
         assert_eq!(rows_of(&primary, "alice"), masked);
         assert_eq!(rows_of(&replica, "alice"), masked);
-
         run("CREATE TABLE cards (id INT, email TEXT MASKED WITH EMAIL)");
         run("INSERT INTO cards (id, email) VALUES (1, 'alice@example.com')");
         set_current_auth_principal(UserId::platform("alice"), Role::Read);
@@ -1841,7 +1781,6 @@ mod tests {
             cards[0].get("email"),
             Some(&Value::text("a***@example.com"))
         );
-
         run("ALTER TABLE notes ENABLE ROW LEVEL SECURITY");
         assert!(rows_of(&replica, "alice").is_empty());
         run("CREATE POLICY own ON notes FOR SELECT USING (owner = CURRENT_USER())");
@@ -1853,7 +1792,6 @@ mod tests {
         let applier = LogicalChangeApplier::new(0);
         follow(&primary, &replica, &applier);
         assert_eq!(rows_of(&replica, "alice"), masked[..1]);
-
         let run = |sql: &str| {
             primary.execute_query(sql).expect(sql);
             follow(&primary, &replica, &applier);
@@ -1865,11 +1803,9 @@ mod tests {
         assert_eq!(rows_of(&primary, "alice"), open_rows);
         assert_eq!(rows_of(&replica, "alice"), open_rows);
     }
-
     #[test]
     fn a_first_unmask_grant_changes_nobody_elses_rights_on_a_replica() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
-
         let directory = tempfile::tempdir().expect("");
         let replica_path = directory.path().join("replica.rdb");
         let (primary, users) = open(
@@ -1893,7 +1829,6 @@ mod tests {
         for name in ["alice", "bob"] {
             assert_eq!(rows_of(&replica, name), masked);
         }
-
         users
             .grant(
                 &UserId::platform("root"),
@@ -1916,7 +1851,6 @@ mod tests {
         assert_eq!(rows_of(&replica, "alice"), open_row);
         assert_eq!(rows_of(&replica, "bob"), masked);
     }
-
     #[test]
     fn tenancy_follows_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -1946,7 +1880,6 @@ mod tests {
         assert!(index.iter().any(|index| index.columns == ["team"]));
         assert!(!index.iter().any(|index| index.columns == ["org"]));
     }
-
     fn stored_rows(runtime: &RedDBRuntime, collection: &str) -> Option<usize> {
         let store = runtime.db().store();
         let rows = store.get_collection(collection)?;
@@ -1958,7 +1891,6 @@ mod tests {
         .expect("");
         Some(count)
     }
-
     #[test]
     fn emptied_collections_follow_the_primary_when_the_rows_are_on_disk() {
         let directory = tempfile::tempdir().expect("");
@@ -1982,7 +1914,6 @@ mod tests {
             let rows = answer(runtime, &format!("SELECT COUNT(*) AS total FROM {name}"));
             rows[0][0].as_ref().and_then(Value::as_integer)
         };
-
         for runtime in [&primary, &replica] {
             runtime.checkpoint().expect("");
         }
@@ -1994,7 +1925,6 @@ mod tests {
             assert!(stored.query_all(|_| true).is_empty());
             assert_eq!(count(&replica, name), Some(rows));
         }
-
         for name in ["notes", "docs"] {
             let sql = format!("TRUNCATE COLLECTION {name}");
             primary.execute_query(&sql).expect(&sql);
@@ -2019,7 +1949,6 @@ mod tests {
         follow(&primary, &replica, &applier);
         assert_eq!(count(&replica, "notes"), Some(1));
     }
-
     #[test]
     fn a_change_of_another_server_is_before_an_open_transaction() {
         const LOCAL: u64 = 71;
@@ -2100,11 +2029,9 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_table_changed_beside_an_open_transaction_is_the_same_on_a_replica() {
         use crate::runtime::mvcc::set_current_connection_id;
-
         let drop_and_create = ["DROP TABLE t", "CREATE TABLE t (id INT PRIMARY KEY, n INT)"];
         let mut wrong = Vec::new();
         for write in [
@@ -2156,7 +2083,6 @@ mod tests {
         crate::runtime::mvcc::clear_current_connection_id();
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn dropped_and_emptied_collections_follow_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -2230,7 +2156,6 @@ mod tests {
             assert!(replica.db().collection_contract(name).is_none());
         }
         assert!(replica.index_store_ref().list_indices("notes").is_empty());
-
         let waiting = || {
             let peek = replica.exec("QUEUE PEEK jobs 10");
             peek.result.records.len()
@@ -2279,7 +2204,6 @@ mod tests {
         assert_eq!(rows_of(&replica, "alice"), expected);
         assert_eq!(stored_rows(&replica, "notes"), Some(1));
     }
-
     #[test]
     fn the_tenant_that_made_a_collection_follows_the_primary() {
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
@@ -2331,7 +2255,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn vault_values_follow_the_primary_encrypted() {
         let directory = tempfile::tempdir().expect("");
@@ -2382,7 +2305,6 @@ mod tests {
         same("cards.amex", Some("plain-amex"));
         same("keys.spare", Some("plain-spare"));
         same("cards.diners", None);
-
         run("DELETE VAULT cards.amex");
         same("cards.amex", None);
         run("PURGE VAULT cards.visa");
@@ -2408,7 +2330,6 @@ mod tests {
             stored_rows(&replica, "red.vault"),
             stored_rows(&primary, "red.vault")
         );
-
         for bytes in published(&primary, 0) {
             assert!(!bytes.windows(6).any(|part| part == b"plain-"));
         }
@@ -2426,7 +2347,6 @@ mod tests {
             Some("plain-new")
         );
     }
-
     #[test]
     fn definitions_follow_the_primary() {
         use reddb_engine::catalog::codec::collection_contract_to_json;
@@ -2491,7 +2411,6 @@ mod tests {
         run("INSERT INTO book (id, v) VALUES (1, 'a')");
         run("DROP TABLE readings");
         run("CREATE TABLE readings (id INT)");
-
         run("CREATE TABLE notes (id INT, at TIMESTAMP NOT NULL)");
         run("INSERT INTO notes (id, at) VALUES (1, 1704067200000)");
         run("ALTER TABLE notes ADD COLUMN state TEXT DEFAULT 'new'");
@@ -2503,7 +2422,6 @@ mod tests {
         run("ALTER TABLE notes SET RETENTION 30000 DAYS ON at");
         run("ALTER TABLE notes SET APPEND_ONLY = true");
         run("ALTER QUEUE jobs SET MODE FANOUT");
-
         let check = |replica: &RedDBRuntime| {
             for name in ["notes", "changes", "jobs"] {
                 assert_eq!(contract(&primary, name), contract(replica, name));
@@ -2530,7 +2448,6 @@ mod tests {
         follow(&primary, &replica, &LogicalChangeApplier::new(0));
         check(&replica);
     }
-
     #[test]
     fn the_first_rules_of_a_graph_reach_the_next_commit_of_a_replica() {
         use reddb_engine::catalog::GraphContract;
@@ -2552,7 +2469,6 @@ mod tests {
             on(1, sql).expect(sql);
         }
         assert!(!replica.db().has_graph_rules());
-
         let rules = r#"{"vertex_types": {"Person": {"properties": {}}, "Company": {"properties": {}}},
             "edge_types": {"WORKS_AT": {"from_type": "Person", "to_type": "Company", "properties": {}}}}"#;
         let rules = GraphContract::from_json(rules).expect("");
@@ -2576,7 +2492,6 @@ mod tests {
         let error = on(2, "COMMIT").expect_err("an edge without its company");
         assert!(error.to_string().contains("missing endpoint"));
     }
-
     #[test]
     fn settings_follow_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -2639,7 +2554,6 @@ mod tests {
         let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
         check(&replica);
     }
-
     #[test]
     fn settings_follow_a_primary_without_a_vault() {
         let directory = tempfile::tempdir().expect("");
@@ -2663,7 +2577,6 @@ mod tests {
         assert!(setting(&primary, "ai.note").is_some());
         assert_eq!(setting(&replica, "ai.note"), None);
     }
-
     #[test]
     fn a_server_that_takes_no_writes_refuses_changes_of_definitions() {
         let changes = [
@@ -2714,7 +2627,6 @@ mod tests {
             assert_eq!(stored, [[Some(Value::Integer(1))]]);
         }
     }
-
     #[test]
     fn a_replica_follows_the_refresh_of_its_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -2746,7 +2658,6 @@ mod tests {
         run("DROP MATERIALIZED VIEW stored");
         assert!(replica.execute_query("SELECT id FROM stored").is_err());
     }
-
     #[test]
     fn a_view_of_the_primary_replaces_one_of_the_replica() {
         let directory = tempfile::tempdir().expect("");
@@ -2783,7 +2694,6 @@ mod tests {
         follow(&primary, &replica, &applier);
         assert!(replica.execute_query("SELECT id FROM stored").is_err());
     }
-
     #[test]
     fn materialized_views_follow_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -2828,7 +2738,6 @@ mod tests {
         }
         assert_eq!(rows(&promoted, "north"), 2);
     }
-
     #[test]
     fn view_rows_and_definitions_stay_together() {
         let directory = tempfile::tempdir().expect("");
@@ -2932,7 +2841,6 @@ mod tests {
             assert!(error.to_string().contains("one"));
         }
     }
-
     #[test]
     fn regular_views_follow_the_primary() {
         let directory = tempfile::tempdir().expect("");
@@ -2962,13 +2870,11 @@ mod tests {
         assert_eq!(ids(&replica, "some"), [id(1), id(2)]);
         run("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 1");
         assert_eq!(ids(&replica, "some"), [id(1)]);
-
         run("CREATE VIEW gone AS SELECT id FROM sales");
         run("DROP VIEW gone");
         follow(&primary, &replica, &LogicalChangeApplier::new(0));
         assert_eq!(ids(&replica, "some"), [id(1)]);
         assert!(replica.execute_query("SELECT id FROM gone").is_err());
-
         drop((copied, replica));
         let (promoted, _copied) = open(&replica_path, ReplicationConfig::primary());
         assert_eq!(ids(&promoted, "some"), [id(1)]);
@@ -2976,7 +2882,6 @@ mod tests {
         promoted.exec("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2");
         assert_eq!(ids(&promoted, "some"), [id(2)]);
     }
-
     #[test]
     fn a_regular_view_of_the_primary_replaces_one_of_the_replica() {
         let directory = tempfile::tempdir().expect("");
@@ -3008,7 +2913,6 @@ mod tests {
         follow(&primary, &replica, &applier);
         assert!(replica.execute_query("SELECT id FROM some").is_err());
     }
-
     #[test]
     fn a_server_that_takes_no_writes_refuses_changes_of_regular_views() {
         for replica in [true, false] {
@@ -3044,7 +2948,6 @@ mod tests {
             assert!(runtime.execute_query("SELECT id FROM other").is_err());
         }
     }
-
     fn with_definitions_changed(
         bytes: &[u8],
         change: impl Fn(&mut ChangeRecordJsonValue),
@@ -3059,7 +2962,6 @@ mod tests {
         }
         record
     }
-
     #[test]
     fn a_replica_does_not_keep_a_view_that_was_replaced() {
         let directory = tempfile::tempdir().expect("");
@@ -3095,7 +2997,6 @@ mod tests {
         }
         assert!(replica.execute_query("SELECT id FROM some").is_err());
     }
-
     #[test]
     fn an_older_replica_keeps_the_rules_of_a_table_with_the_name_of_a_view() {
         let directory = tempfile::tempdir().expect("");
@@ -3124,7 +3025,6 @@ mod tests {
         };
         let before = rules(&replica);
         assert!(before.0 && before.1.len() == 1);
-
         run("DROP VIEW taken");
         let mut seen = 0;
         for bytes in published(&primary, applier.last_applied_lsn()) {
@@ -3141,7 +3041,6 @@ mod tests {
         assert_eq!(rules(&replica), before);
         assert_eq!(rules(&primary), before);
     }
-
     #[test]
     fn a_waiting_row_does_not_bring_a_dropped_table_back() {
         let directory = tempfile::tempdir().expect("");

@@ -54,7 +54,6 @@ impl RollbackPlan {
             tail_lsns: req.local_frontier.saturating_sub(req.common_point),
         })
     }
-
     pub fn has_divergent_tail(&self) -> bool {
         self.local_frontier > self.recover_to_lsn
     }
@@ -140,13 +139,9 @@ impl std::error::Error for RollbackError {}
 
 pub trait RollbackTransport {
     fn read_divergent_tail(&mut self, from_exclusive: u64, to_inclusive: u64) -> Vec<TailRecord>;
-
     fn persist_rollback_file(&mut self, tail: &DivergentTail) -> Result<String, String>;
-
     fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String>;
-
     fn emit_rollback_event(&mut self, event: RollbackEvent);
-
     fn rejoin_as_replica(&mut self, primary_addr: &str, term: u64);
 }
 
@@ -158,7 +153,6 @@ impl RollbackCoordinator {
         tx: &mut dyn RollbackTransport,
     ) -> Result<RollbackOutcome, RollbackError> {
         let plan = RollbackPlan::compute(req)?;
-
         let role = NodeRole::Replica {
             primary_addr: req.new_primary_addr.clone(),
             term: req.new_term,
@@ -197,7 +191,6 @@ impl RollbackCoordinator {
             new_term: req.new_term,
         });
         tx.rejoin_as_replica(&req.new_primary_addr, req.new_term);
-
         Ok(RollbackOutcome {
             recovered_to_lsn: plan.recover_to_lsn,
             tail_lsns: plan.tail_lsns,
@@ -211,7 +204,6 @@ impl RollbackCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     struct FakeTransport {
         available_tail: Vec<TailRecord>,
         persist_should_fail: bool,
@@ -222,7 +214,6 @@ mod tests {
         rejoined: Option<(String, u64)>,
         order: Vec<&'static str>,
     }
-
     impl FakeTransport {
         fn new(available_tail: Vec<TailRecord>) -> Self {
             Self {
@@ -237,7 +228,6 @@ mod tests {
             }
         }
     }
-
     impl RollbackTransport for FakeTransport {
         fn read_divergent_tail(
             &mut self,
@@ -251,7 +241,6 @@ mod tests {
                 .cloned()
                 .collect()
         }
-
         fn persist_rollback_file(&mut self, tail: &DivergentTail) -> Result<String, String> {
             self.order.push("persist");
             crate::bail_if!(self.persist_should_fail, "disk full".to_string());
@@ -261,25 +250,21 @@ mod tests {
                 tail.common_point_lsn, tail.to_lsn
             ))
         }
-
         fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String> {
             self.order.push("recover");
             crate::bail_if!(self.recover_should_fail, "history truncated".to_string());
             self.recovered_to = Some(target_lsn);
             Ok(())
         }
-
         fn emit_rollback_event(&mut self, event: RollbackEvent) {
             self.order.push("emit");
             self.emitted = Some(event);
         }
-
         fn rejoin_as_replica(&mut self, primary_addr: &str, term: u64) {
             self.order.push("rejoin");
             self.rejoined = Some((primary_addr.to_string(), term));
         }
     }
-
     fn request(local_frontier: u64, common_point: u64, watermark: u64) -> RollbackRequest {
         RollbackRequest {
             local_frontier,
@@ -289,13 +274,11 @@ mod tests {
             new_term: 8,
         }
     }
-
     fn tail(lsns: &[u64], term: u64) -> Vec<TailRecord> {
         lsns.iter()
             .map(|lsn| TailRecord::new(*lsn, term, vec![*lsn as u8]))
             .collect()
     }
-
     #[test]
     fn plan_recovers_to_common_point_and_sizes_the_tail() {
         let plan = RollbackPlan::compute(&request(230, 200, 200)).expect("");
@@ -303,14 +286,12 @@ mod tests {
         assert_eq!(plan.tail_lsns, 30);
         assert!(plan.has_divergent_tail());
     }
-
     #[test]
     fn plan_with_common_point_above_watermark_is_allowed() {
         let plan = RollbackPlan::compute(&request(300, 250, 200)).expect("");
         assert_eq!(plan.recover_to_lsn, 250);
         assert_eq!(plan.tail_lsns, 50);
     }
-
     #[test]
     fn plan_refuses_common_point_below_watermark() {
         let err = RollbackPlan::compute(&request(300, 150, 200)).expect_err("must refuse");
@@ -322,14 +303,12 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn plan_at_watermark_is_the_inclusive_floor() {
         let plan = RollbackPlan::compute(&request(220, 200, 200)).expect("");
         assert_eq!(plan.recover_to_lsn, 200);
         assert_eq!(plan.tail_lsns, 20);
     }
-
     #[test]
     fn run_preserves_tail_then_recovers_then_emits_then_rejoins() {
         let mut tx = FakeTransport::new(tail(&[201, 210, 230], 7));
@@ -367,12 +346,10 @@ mod tests {
             vec!["read", "persist", "recover", "emit", "rejoin"]
         );
     }
-
     #[test]
     fn run_with_no_tail_just_rejoins() {
         let mut tx = FakeTransport::new(vec![]);
         let outcome = RollbackCoordinator::run(&request(200, 200, 200), &mut tx).expect("");
-
         assert_eq!(outcome.tail_lsns, 0);
         assert!(!outcome.rolled_back_tail());
         assert!(!outcome.event_fired);
@@ -383,7 +360,6 @@ mod tests {
         assert_eq!(tx.rejoined, Some(("http://node-b:55055".to_string(), 8)));
         assert_eq!(tx.order, vec!["rejoin"]);
     }
-
     #[test]
     fn run_with_frontier_below_common_point_is_a_clean_rejoin() {
         let mut tx = FakeTransport::new(vec![]);
@@ -393,7 +369,6 @@ mod tests {
         assert!(!outcome.event_fired);
         assert_eq!(tx.order, vec!["rejoin"]);
     }
-
     #[test]
     fn run_refuses_when_common_point_below_watermark_and_touches_nothing() {
         let mut tx = FakeTransport::new(tail(&[160, 200, 300], 7));
@@ -406,7 +381,6 @@ mod tests {
         assert!(tx.rejoined.is_none());
         assert!(tx.order.is_empty());
     }
-
     #[test]
     fn run_aborts_without_recovering_when_tail_cannot_be_persisted() {
         let mut tx = FakeTransport::new(tail(&[210, 230], 7));
@@ -419,7 +393,6 @@ mod tests {
         assert!(tx.rejoined.is_none());
         assert_eq!(tx.order, vec!["read", "persist"]);
     }
-
     #[test]
     fn run_surfaces_recover_failure_after_preserving_the_tail() {
         let mut tx = FakeTransport::new(tail(&[210, 230], 7));
@@ -435,7 +408,6 @@ mod tests {
         assert!(tx.rejoined.is_none());
         assert_eq!(tx.order, vec!["read", "persist", "recover"]);
     }
-
     #[test]
     fn span_lsns_counts_the_removed_range() {
         let t = DivergentTail {

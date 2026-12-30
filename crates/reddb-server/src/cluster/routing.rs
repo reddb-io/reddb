@@ -53,24 +53,19 @@ impl RoutedRequest {
             payload_len: 0,
         }
     }
-
     pub fn with_payload_len(mut self, payload_len: usize) -> Self {
         self.payload_len = payload_len;
         self
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn key(&self) -> &[u8] {
         &self.key
     }
-
     pub fn operation(&self) -> RequestOperation {
         self.operation
     }
-
     pub fn payload_len(&self) -> usize {
         self.payload_len
     }
@@ -95,7 +90,6 @@ impl RoutingPolicy {
             forward_per_hop_budget_ms: DEFAULT_FORWARD_PER_HOP_BUDGET_MS,
         }
     }
-
     pub fn redirect_only() -> Self {
         Self {
             forwarding_enabled: false,
@@ -105,43 +99,34 @@ impl RoutingPolicy {
             forward_per_hop_budget_ms: DEFAULT_FORWARD_PER_HOP_BUDGET_MS,
         }
     }
-
     pub fn with_max_forward_payload(mut self, max_forward_payload: usize) -> Self {
         self.max_forward_payload = max_forward_payload;
         self
     }
-
     pub fn with_max_forward_hops(mut self, max_forward_hops: u8) -> Self {
         self.max_forward_hops = max_forward_hops;
         self
     }
-
     pub fn with_forward_in_flight_limit(mut self, forward_in_flight_limit: usize) -> Self {
         self.forward_in_flight_limit = forward_in_flight_limit;
         self
     }
-
     pub fn with_forward_per_hop_budget_ms(mut self, forward_per_hop_budget_ms: u64) -> Self {
         self.forward_per_hop_budget_ms = forward_per_hop_budget_ms;
         self
     }
-
     pub fn forwarding_enabled(&self) -> bool {
         self.forwarding_enabled
     }
-
     pub fn max_forward_payload(&self) -> usize {
         self.max_forward_payload
     }
-
     pub fn max_forward_hops(&self) -> u8 {
         self.max_forward_hops
     }
-
     pub fn forward_in_flight_limit(&self) -> usize {
         self.forward_in_flight_limit
     }
-
     pub fn forward_per_hop_budget_ms(&self) -> u64 {
         self.forward_per_hop_budget_ms
     }
@@ -201,15 +186,12 @@ impl ForwardContext {
     pub fn hop(&self) -> u8 {
         self.hop
     }
-
     pub fn target_owner(&self) -> &NodeIdentity {
         &self.target_owner
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn budget_ms(&self) -> u64 {
         self.budget_ms
     }
@@ -234,23 +216,18 @@ impl ForwardMetadata {
             payload_len,
         }
     }
-
     pub fn hop(&self) -> u8 {
         self.hop
     }
-
     pub fn target_owner(&self) -> &NodeIdentity {
         &self.target_owner
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn budget_ms(&self) -> u64 {
         self.budget_ms
     }
-
     pub fn payload_len(&self) -> usize {
         self.payload_len
     }
@@ -269,19 +246,15 @@ impl ForwardMetricsSnapshot {
     pub fn attempted(&self) -> u64 {
         self.attempted
     }
-
     pub fn succeeded(&self) -> u64 {
         self.succeeded
     }
-
     pub fn shed_overloaded(&self) -> u64 {
         self.shed_overloaded
     }
-
     pub fn shed_hop_limit(&self) -> u64 {
         self.shed_hop_limit
     }
-
     pub fn shed_budget(&self) -> u64 {
         self.shed_budget
     }
@@ -298,15 +271,12 @@ impl<T> ForwardOutcome<T> {
     pub fn response(&self) -> &T {
         &self.response
     }
-
     pub fn into_response(self) -> T {
         self.response
     }
-
     pub fn metadata(&self) -> &ForwardMetadata {
         &self.metadata
     }
-
     pub fn metrics(&self) -> &ForwardMetricsSnapshot {
         &self.metrics
     }
@@ -348,7 +318,6 @@ impl ForwardCoordinator {
             metrics: Arc::new(ForwardMetrics::default()),
         }
     }
-
     pub fn execute<T>(
         &self,
         decision: &RouteDecision,
@@ -360,7 +329,6 @@ impl ForwardCoordinator {
         let RouteDecision::Forward { hint } = decision else {
             return Err(ForwardError::NotForwarded);
         };
-
         self.metrics.attempted.fetch_add(1, Ordering::Relaxed);
         let hop = incoming_hops.saturating_add(1);
         if hop > self.policy.max_forward_hops() {
@@ -377,7 +345,6 @@ impl ForwardCoordinator {
                 remaining_ms: remaining_budget_ms,
             });
         }
-
         let _permit = self.acquire_permit()?;
         let context = ForwardContext {
             hop,
@@ -393,11 +360,9 @@ impl ForwardCoordinator {
             metrics: self.metrics.snapshot(),
         })
     }
-
     pub fn metrics(&self) -> ForwardMetricsSnapshot {
         self.metrics.snapshot()
     }
-
     fn acquire_permit(&self) -> Result<ForwardPermit<'_>, ForwardError> {
         let limit = self.policy.forward_in_flight_limit();
         loop {
@@ -451,27 +416,21 @@ impl RoutingHint {
             version: range.version(),
         }
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn owner(&self) -> &NodeIdentity {
         &self.owner
     }
-
     pub fn epoch(&self) -> OwnershipEpoch {
         self.epoch
     }
-
     pub fn version(&self) -> CatalogVersion {
         self.version
     }
-
     pub fn to_moved_redirect(
         &self,
         slot: Option<u64>,
@@ -562,7 +521,6 @@ impl RouteDecision {
             RouteDecision::Local { .. } | RouteDecision::Unroutable { .. } => None,
         }
     }
-
     pub fn is_local(&self) -> bool {
         matches!(self, RouteDecision::Local { .. })
     }
@@ -580,14 +538,12 @@ impl ShardOwnershipCatalog {
                 collection: request.collection().clone(),
             };
         };
-
         if range.role_of(local) == RangeRole::Owner {
             return RouteDecision::Local {
                 range_id: range.range_id(),
                 epoch: range.epoch(),
             };
         }
-
         let hint = RoutingHint::from_range(request.collection(), range);
         if !policy.forwarding_enabled() {
             return RouteDecision::Redirect {
@@ -615,15 +571,12 @@ impl ShardOwnershipCatalog {
 mod tests {
     use super::*;
     use crate::cluster::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn range_with(coll: &CollectionId, id: u64, owner: &str, replicas: &[&str]) -> RangeOwnership {
         RangeOwnership::establish(
             coll.clone(),
@@ -635,13 +588,11 @@ mod tests {
             PlacementMetadata::with_replication_factor(3),
         )
     }
-
     fn catalog_with(range: RangeOwnership) -> ShardOwnershipCatalog {
         let mut catalog = ShardOwnershipCatalog::new();
         catalog.apply_update(range).unwrap();
         catalog
     }
-
     #[test]
     fn owner_executes_locally() {
         let orders = collection("orders");
@@ -660,7 +611,6 @@ mod tests {
         assert!(decision.is_local());
         assert!(decision.hint().is_none());
     }
-
     #[test]
     fn any_node_resolves_owner_from_catalog() {
         let orders = collection("orders");
@@ -674,7 +624,6 @@ mod tests {
         assert_eq!(hint.range_id(), RangeId::new(1));
         assert_eq!(hint.epoch(), OwnershipEpoch::initial());
     }
-
     #[test]
     fn safe_point_op_is_forwarded_from_non_owner() {
         let orders = collection("orders");
@@ -691,14 +640,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn forwarded_write_still_passes_owner_public_gate() {
         let orders = collection("orders");
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
         let hint =
             match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
                 RouteDecision::Forward { hint } => hint,
@@ -709,14 +656,12 @@ mod tests {
             .expect("");
         assert_eq!(admitted.owner(), &ident("CN=node-a"));
     }
-
     #[test]
     fn transaction_from_non_owner_is_redirected() {
         let orders = collection("orders");
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
-
         let decision =
             catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
         match decision {
@@ -727,20 +672,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn streaming_from_non_owner_is_redirected() {
         let orders = collection("orders");
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Streaming);
-
         match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
             RouteDecision::Redirect { reason, .. } => assert_eq!(reason, RedirectReason::Streaming),
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn explicitly_unsafe_op_is_redirected() {
         let orders = collection("orders");
@@ -750,7 +692,6 @@ mod tests {
             b"k".to_vec(),
             RequestOperation::ExplicitlyUnsafe,
         );
-
         match catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding()) {
             RouteDecision::Redirect { reason, .. } => {
                 assert_eq!(reason, RedirectReason::ExplicitlyUnsafe)
@@ -758,7 +699,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn large_payload_is_redirected_not_forwarded() {
         let orders = collection("orders");
@@ -767,7 +707,6 @@ mod tests {
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp)
                 .with_payload_len(65);
-
         match catalog.plan_route(&ident("CN=node-b"), &request, &policy) {
             RouteDecision::Redirect { reason, .. } => {
                 assert_eq!(reason, RedirectReason::LargePayload { len: 65, limit: 64 })
@@ -782,14 +721,12 @@ mod tests {
             RouteDecision::Forward { .. }
         ));
     }
-
     #[test]
     fn redirect_only_policy_redirects_safe_op() {
         let orders = collection("orders");
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
         match catalog.plan_route(
             &ident("CN=node-b"),
             &request,
@@ -803,7 +740,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn key_with_no_range_is_unroutable() {
         let catalog = ShardOwnershipCatalog::new();
@@ -815,7 +751,6 @@ mod tests {
         assert_eq!(decision, RouteDecision::Unroutable { collection: orders });
         assert!(decision.hint().is_none());
     }
-
     #[test]
     fn stale_ownership_redirects_then_retry_succeeds() {
         let orders = collection("orders");
@@ -846,7 +781,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn redirect_builds_moved_payload_with_owner_epoch_and_catalog_version() {
         let orders = collection("orders");
@@ -855,7 +789,6 @@ mod tests {
         catalog
             .apply_update(v1.transfer_to(ident("node-b:5050"), [ident("node-a:5050")]))
             .unwrap();
-
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
         let (hint, reason) = match catalog.plan_route(
@@ -867,7 +800,6 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let payload = hint.to_moved_redirect(Some(9), reason);
-
         assert_eq!(payload.slot, Some(9));
         assert_eq!(payload.collection, "orders");
         assert_eq!(payload.range_id, 1);
@@ -876,7 +808,6 @@ mod tests {
         assert_eq!(payload.catalog_version, 2);
         assert_eq!(payload.reason, "transaction");
     }
-
     #[test]
     fn safe_op_forward_targets_current_owner_after_transfer() {
         let orders = collection("orders");
@@ -885,7 +816,6 @@ mod tests {
         catalog
             .apply_update(v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
             .unwrap();
-
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
         match catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding()) {
@@ -896,7 +826,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn coordinator_forwards_safe_op_with_metadata_and_metrics() {
         let orders = collection("orders");
@@ -908,7 +837,6 @@ mod tests {
             catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
         let coordinator =
             ForwardCoordinator::new(RoutingPolicy::forwarding().with_forward_per_hop_budget_ms(25));
-
         let outcome = coordinator
             .execute(&decision, &request, 0, 50, |ctx| {
                 assert_eq!(ctx.hop(), 1);
@@ -916,7 +844,6 @@ mod tests {
                 "owner response"
             })
             .expect("");
-
         assert_eq!(outcome.response(), &"owner response");
         assert_eq!(outcome.metadata().hop(), 1);
         assert_eq!(outcome.metadata().target_owner(), &ident("CN=node-a"));
@@ -927,7 +854,6 @@ mod tests {
         assert_eq!(outcome.metrics().succeeded(), 1);
         assert_eq!(outcome.metrics().shed_overloaded(), 0);
     }
-
     #[test]
     fn coordinator_refuses_redirect_decisions_without_calling_owner() {
         let orders = collection("orders");
@@ -937,13 +863,11 @@ mod tests {
         let decision =
             catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
         assert!(matches!(decision, RouteDecision::Redirect { .. }));
-
         let err = ForwardCoordinator::new(RoutingPolicy::forwarding())
             .execute(&decision, &request, 0, 50, |_| panic!())
             .expect_err("redirects are not forwarded");
         assert_eq!(err, ForwardError::NotForwarded);
     }
-
     #[test]
     fn coordinator_sheds_when_hop_guard_or_budget_is_exhausted() {
         let orders = collection("orders");
@@ -957,7 +881,6 @@ mod tests {
                 .with_max_forward_hops(1)
                 .with_forward_per_hop_budget_ms(20),
         );
-
         let hop_err = coordinator
             .execute(&decision, &request, 1, 50, |_| panic!())
             .expect_err("second hop is rejected");
@@ -968,7 +891,6 @@ mod tests {
                 max_hops: 1,
             }
         );
-
         let budget_err = coordinator
             .execute(&decision, &request, 0, 19, |_| panic!())
             .expect_err("under-budget hop is rejected");
@@ -985,7 +907,6 @@ mod tests {
         assert_eq!(metrics.shed_budget(), 1);
         assert_eq!(metrics.succeeded(), 0);
     }
-
     #[test]
     fn coordinator_sheds_overload_instead_of_cascading() {
         let orders = collection("orders");
@@ -997,7 +918,6 @@ mod tests {
         let coordinator =
             ForwardCoordinator::new(RoutingPolicy::forwarding().with_forward_in_flight_limit(1));
         let nested = coordinator.clone();
-
         let outcome = coordinator
             .execute(&decision, &request, 0, 50, |_| {
                 nested.execute(&decision, &request, 0, 50, |_| "unexpected")
@@ -1011,13 +931,11 @@ mod tests {
                 limit: 1,
             }
         );
-
         let metrics = coordinator.metrics();
         assert_eq!(metrics.attempted(), 2);
         assert_eq!(metrics.succeeded(), 1);
         assert_eq!(metrics.shed_overloaded(), 1);
     }
-
     #[test]
     fn routing_hint_display_names_owner_and_epoch() {
         let orders = collection("orders");

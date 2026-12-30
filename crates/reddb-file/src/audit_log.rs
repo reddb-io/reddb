@@ -23,7 +23,6 @@ pub fn rotate_audit_log(active: &Path, timestamp_nanos: u128) -> io::Result<Audi
             });
         }
     };
-
     let zst = crate::layout::audit_log_rotated_compressed_path(active, timestamp_nanos);
     {
         let mut out = fs::File::create(&zst)?;
@@ -103,7 +102,6 @@ fn first_event_prev_hash(archive: &Path) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rotate_audit_log_compresses_and_removes_plaintext() {
         let dir = std::env::temp_dir();
@@ -115,7 +113,6 @@ mod tests {
         let _ = fs::remove_file(&active);
         let _ = fs::remove_file(crate::layout::audit_log_rotated_plain_path(&active, 7));
         let _ = fs::remove_file(crate::layout::audit_log_rotated_compressed_path(&active, 7));
-
         fs::write(&active, b"{\"event\":1}\n").expect("");
         let rotated = rotate_audit_log(&active, 7).expect("");
         assert!(!active.exists());
@@ -124,10 +121,8 @@ mod tests {
         let bytes = fs::read(&compressed).expect("");
         let plain = zstd::bulk::decompress(&bytes, 1024).expect("");
         assert_eq!(plain, b"{\"event\":1}\n");
-
         let _ = fs::remove_file(compressed);
     }
-
     #[test]
     fn prune_audit_log_archives_keeps_the_newest() {
         let dir = tempfile::tempdir().expect("");
@@ -155,7 +150,6 @@ mod tests {
         )
         .expect("");
         fs::write(dir.path().join("audit.log.notes"), b"other").expect("");
-
         let pruned = prune_audit_log_archives(&active, 2).expect("").expect("");
         assert_eq!(pruned.removed.len(), 3);
         assert_eq!(pruned.last_removed_hash, Some("ab".repeat(32)));

@@ -64,7 +64,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
         .expect("");
     sidecar2.prev_hash = Some("00".repeat(32));
     publish_wal_segment_manifest(&LocalBackend, &sidecar2).unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),

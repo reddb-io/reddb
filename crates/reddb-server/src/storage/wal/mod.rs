@@ -31,7 +31,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
-
     #[test]
     fn test_wal_write_read() {
         let timestamp = SystemTime::now()
@@ -51,31 +50,25 @@ mod tests {
         }
         {
             let mut writer = WalWriter::open(&path).unwrap();
-
             let rec1 = WalRecord::Begin { tx_id: 100 };
             writer.append(&rec1).unwrap();
-
             let rec2 = WalRecord::PageWrite {
                 tx_id: 100,
                 page_id: 5,
                 data: vec![1, 2, 3, 4],
             };
             writer.append(&rec2).unwrap();
-
             let rec3 = WalRecord::Commit { tx_id: 100 };
             writer.append(&rec3).unwrap();
         }
         {
             let reader = WalReader::open(&path).unwrap();
             let records: Vec<_> = reader.iter().map(|r| r.unwrap().1).collect();
-
             assert_eq!(records.len(), 3);
-
             match &records[0] {
                 WalRecord::Begin { tx_id } => assert_eq!(*tx_id, 100),
                 _ => panic!(),
             }
-
             match &records[1] {
                 WalRecord::PageWrite {
                     tx_id,
@@ -88,7 +81,6 @@ mod tests {
                 }
                 _ => panic!(),
             }
-
             match &records[2] {
                 WalRecord::Commit { tx_id } => assert_eq!(*tx_id, 100),
                 _ => panic!(),

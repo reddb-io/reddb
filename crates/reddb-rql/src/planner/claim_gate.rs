@@ -60,7 +60,6 @@ mod tests {
     use super::*;
     use crate::ast::QueryExpr;
     use crate::parser::Parser;
-
     fn update_query(sql: &str) -> UpdateQuery {
         let mut parser = Parser::new(sql).expect("");
         match parser.parse().expect("") {
@@ -68,7 +67,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn rejects_claim_order_by_without_covering_index() {
         let query = update_query(
@@ -80,7 +78,6 @@ mod tests {
         assert!(err.contains("rank"));
         assert!(err.contains("tasks"));
     }
-
     #[test]
     fn accepts_claim_order_by_with_single_column_index() {
         let query = update_query(
@@ -90,7 +87,6 @@ mod tests {
         let indexes = vec![vec!["rank".to_string()]];
         assert!(check_claim_order_by_index_gate(&query, &indexes).is_ok());
     }
-
     #[test]
     fn claim_exact_follows_the_same_gate() {
         let query = update_query(
@@ -101,7 +97,6 @@ mod tests {
         let indexes = vec![vec!["rank".to_string()]];
         assert!(check_claim_order_by_index_gate(&query, &indexes).is_ok());
     }
-
     #[test]
     fn compound_index_covers_leading_order_column() {
         let query = update_query(
@@ -111,7 +106,6 @@ mod tests {
         let indexes = vec![vec!["rank".to_string(), "created_at".to_string()]];
         assert!(check_claim_order_by_index_gate(&query, &indexes).is_ok());
     }
-
     #[test]
     fn implicit_rid_tiebreaker_is_not_index_gated() {
         let query = update_query(
@@ -121,13 +115,11 @@ mod tests {
         assert!(claim_order_columns(&query).is_empty());
         assert!(check_claim_order_by_index_gate(&query, &[]).is_ok());
     }
-
     #[test]
     fn non_claim_update_is_never_gated() {
         let query = update_query("UPDATE tasks SET status = 'done' ORDER BY rank ASC LIMIT 5");
         assert!(check_claim_order_by_index_gate(&query, &[]).is_ok());
     }
-
     #[test]
     fn column_matching_is_case_insensitive() {
         let query = update_query(

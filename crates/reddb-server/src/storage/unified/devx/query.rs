@@ -32,12 +32,10 @@ impl QueryBuilder {
             offset: 0,
         }
     }
-
     pub fn collection(mut self, name: impl Into<String>) -> Self {
         self.collections.get_or_insert(Vec::new()).push(name.into());
         self
     }
-
     pub fn collections(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let cols = self.collections.get_or_insert(Vec::new());
         for name in names {
@@ -45,31 +43,26 @@ impl QueryBuilder {
         }
         self
     }
-
     pub fn similar_to(mut self, vector: Vec<f32>, threshold: f32) -> Self {
         self.vector_query = Some(vector);
         self.similarity_threshold = threshold;
         self
     }
-
     pub fn where_prop(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.property_filters
             .push((key.into(), PropertyFilter::Eq(value.into())));
         self
     }
-
     pub fn where_prop_gt(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.property_filters
             .push((key.into(), PropertyFilter::Gt(value.into())));
         self
     }
-
     pub fn where_prop_lt(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.property_filters
             .push((key.into(), PropertyFilter::Lt(value.into())));
         self
     }
-
     pub fn where_prop_contains(
         mut self,
         key: impl Into<String>,
@@ -79,43 +72,34 @@ impl QueryBuilder {
             .push((key.into(), PropertyFilter::Contains(substr.into())));
         self
     }
-
     pub fn where_meta(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata_filters
             .push((key.into(), MetadataFilter::Eq(value.into())));
         self
     }
-
     pub fn expand(mut self, edge_label: impl Into<String>, depth: u32) -> Self {
         self.expand_edges.push((edge_label.into(), depth));
         self
     }
-
     pub fn limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
-
     pub fn offset(mut self, offset: usize) -> Self {
         self.offset = offset;
         self
     }
-
     pub fn execute(mut self) -> Result<QueryResult, DevXError> {
         let mut results = Vec::new();
-
         let collections = self
             .collections
             .take()
             .unwrap_or_else(|| self.store.list_collections());
-
         for col_name in &collections {
             let Some(manager) = self.store.get_collection(col_name) else {
                 continue;
             };
-
             let entities = manager.query_all(|_| true);
-
             for entity in entities {
                 let mut score = 0.0f32;
                 let mut include = true;
@@ -128,7 +112,6 @@ impl QueryBuilder {
                             .map(|e| cosine_similarity(query_vec, &e.vector))
                             .fold(0.0f32, f32::max),
                     };
-
                     if sim < self.similarity_threshold {
                         include = false;
                     } else {
@@ -173,7 +156,6 @@ impl QueryBuilder {
             .skip(self.offset)
             .take(self.limit)
             .collect();
-
         Ok(QueryResult {
             items: results,
             total,
@@ -181,7 +163,6 @@ impl QueryBuilder {
             limit: self.limit,
         })
     }
-
     fn extract_properties(&self, entity: &UnifiedEntity) -> HashMap<String, Value> {
         match &entity.data {
             EntityData::Node(n) => n.properties.clone(),
@@ -192,22 +173,18 @@ impl QueryBuilder {
             EntityData::QueueMessage(_) => HashMap::new(),
         }
     }
-
     fn expand_entity(&self, id: EntityId, edge_label: &str, depth: u32) -> Vec<ExpandedEntity> {
         if depth == 0 {
             return Vec::new();
         }
-
         let mut expanded = Vec::new();
         let refs = self.store.get_refs_from(id);
-
         for (target_id, _ref_type, collection) in refs {
             if let Some(entity) = self.store.get(&collection, target_id) {
                 let matches = match &entity.kind {
                     EntityKind::GraphEdge(ref edge) => edge.label == edge_label,
                     _ => true,
                 };
-
                 if matches {
                     expanded.push(ExpandedEntity {
                         entity,
@@ -221,7 +198,6 @@ impl QueryBuilder {
                 }
             }
         }
-
         expanded
     }
 }
@@ -271,7 +247,6 @@ impl QueryResult {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-
     pub fn len(&self) -> usize {
         self.items.len()
     }

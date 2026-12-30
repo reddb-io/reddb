@@ -65,7 +65,6 @@ impl Deliveries {
                 .map(|runtime| (runtime.snapshot_manager(), runtime.own_transaction_xids())),
         )
     }
-
     pub(super) fn count(&self, row: &UnifiedEntity) -> bool {
         let Some((transactions, own)) = &self.0 else {
             return SegmentManager::scan_entity_visible(None, row);
@@ -75,7 +74,6 @@ impl Deliveries {
                 || (!own.contains(&row.xmax)
                     && (transactions.is_active(row.xmax) || transactions.is_aborted(row.xmax))))
     }
-
     pub(super) fn decide(&self, row: &UnifiedEntity) -> bool {
         self.0.is_some() && (row.xmin != 0 || row.xmax != 0)
     }
@@ -141,7 +139,6 @@ impl RedDBRuntime {
             .or_default()
             .push((xid, change));
     }
-
     pub(super) fn keep_queue_changes(&self, conn_id: u64) {
         let Some(changes) = self.inner.pending_queue_changes.write().remove(&conn_id) else {
             return;
@@ -155,7 +152,6 @@ impl RedDBRuntime {
             .collect();
         self.forget_delivery_rows(&removed);
     }
-
     pub(super) fn undo_queue_changes(&self, conn_id: u64, since: Xid) {
         let undone = {
             let mut pending = self.inner.pending_queue_changes.write();
@@ -199,7 +195,6 @@ impl RedDBRuntime {
         }
         self.inner.queue_hot_index.invalidate_txn_dirty(conn_id);
     }
-
     fn forget_delivery_rows(&self, ids: &[EntityId]) {
         if ids.is_empty() {
             return;

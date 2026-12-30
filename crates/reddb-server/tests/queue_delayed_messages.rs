@@ -30,7 +30,6 @@ fn delayed_message_is_not_returned_by_pop_before_due() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qdelay_pop");
     exec(&rt, "QUEUE PUSH qdelay_pop 'late' DELAY 5s");
-
     let pop = rt.exec("QUEUE POP qdelay_pop");
     assert!(pop.result.records.is_empty());
 }
@@ -100,7 +99,6 @@ fn delayed_message_becomes_deliverable_after_due() {
     exec(&rt, "QUEUE PUSH qdelay_due 'soon' DELAY 150ms");
     let read = rt.exec("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1");
     assert!(read.result.records.is_empty());
-
     thread::sleep(Duration::from_millis(220));
     let read = rt.exec("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1");
     assert_eq!(read.result.records.len(), 1);
@@ -122,11 +120,9 @@ fn wait_wakes_when_delayed_message_becomes_due() {
     exec(&rt, "CREATE QUEUE qdelay_wait");
     exec(&rt, "QUEUE GROUP CREATE qdelay_wait workers");
     exec(&rt, "QUEUE PUSH qdelay_wait 'pending' DELAY 200ms");
-
     let started = Instant::now();
     let read = rt.exec("QUEUE READ qdelay_wait GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
-
     assert_eq!(read.result.records.len(), 1);
     assert!(elapsed >= Duration::from_millis(180));
     assert!(elapsed < Duration::from_secs(2));

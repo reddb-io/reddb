@@ -25,14 +25,11 @@ fn writes_return_opaque_bookmark_with_term_and_commit_lsn() {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
     )
     .expect("");
-
     rt.exec("CREATE TABLE issue_827_bookmark (id INT, name TEXT)");
     let start = rt.primary_logical_head_lsn();
     let inserted = rt.exec("INSERT INTO issue_827_bookmark (id, name) VALUES (1, 'ana')");
-
     let token = inserted.bookmark.expect("");
     assert!(token.starts_with("rbm1."));
-
     let bookmark = CausalBookmark::decode(&token).expect("");
     assert_eq!(bookmark.term(), 7);
     assert_eq!(bookmark.commit_lsn(), start + 1);
@@ -46,19 +43,16 @@ fn causal_session_carries_extracts_and_injects_bookmark() {
     )
     .expect("");
     rt.exec("CREATE TABLE issue_827_session (id INT, name TEXT)");
-
     let mut writer = rt.causal_session();
     writer
         .execute_query("INSERT INTO issue_827_session (id, name) VALUES (1, 'rio')")
         .expect("");
     let token = writer.bookmark_token().expect("");
-
     let mut reader = rt.causal_session();
     reader.inject_bookmark(&token).expect("");
     let result = reader
         .execute_query("SELECT name FROM issue_827_session WHERE id = 1")
         .expect("");
-
     assert_eq!(result.result.records.len(), 1);
 }
 
@@ -67,24 +61,20 @@ fn bookmark_wait_uses_contiguous_applied_lsn_not_gappy_received_frontier() {
     let path = temp_path("gap-wait");
     let db = RedDB::open(&path).expect("");
     let applier = LogicalChangeApplier::new(0);
-
     applier
         .apply(&db, &record(1, b"a"), ApplyMode::Replica)
         .expect("");
     let bookmark = CausalBookmark::new(DEFAULT_REPLICATION_TERM, 5);
-
     let gap = applier
         .apply(&db, &record(5, b"e"), ApplyMode::Replica)
         .expect_err("later LSN with missing predecessors is gappy");
     assert!(gap.to_string().contains("LSN gap"));
     assert_eq!(applier.received_frontier_lsn(), 5);
     assert_eq!(applier.last_applied_lsn(), 1);
-
     let err = applier
         .wait_for_bookmark(&bookmark, Duration::from_millis(25))
         .expect_err("wait must not release on the gappy received frontier");
     assert!(err.is_timeout());
-
     for lsn in 2..=5 {
         applier
             .apply(&db, &record(lsn, &[lsn as u8]), ApplyMode::Replica)

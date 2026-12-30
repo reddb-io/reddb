@@ -82,10 +82,8 @@ fn assert_columns(actual: &[String], expected: &[&str]) {
 fn red_timeseries_exposes_timeseries_shaped_columns_for_plain_timeseries() {
     let rt = open_runtime();
     exec(&rt, "CREATE TIMESERIES events RETENTION 7 d");
-
     let result = select(&rt, "SELECT * FROM red.timeseries");
     assert_columns(&result.result.columns, &TIMESERIES_COLUMNS);
-
     let row = find_row(&result.result.records, "name", "events").expect("");
     assert!(boolean(row, "is_hypertable"));
     assert_eq!(row.get("time_column"), Some(&Value::text("timestamp")));
@@ -109,7 +107,6 @@ fn red_timeseries_reports_hypertable_chunk_metadata() {
         &rt,
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'",
     );
-
     let result = select(&rt, "SELECT * FROM red.timeseries");
     let row = find_row(&result.result.records, "name", "metrics").expect("");
     assert!(boolean(row, "is_hypertable"));
@@ -130,7 +127,6 @@ fn red_timeseries_skips_other_models() {
     exec(&rt, "CREATE TABLE plain_table (id INT)");
     exec(&rt, "CREATE DOCUMENT plain_docs");
     exec(&rt, "CREATE METRICS plain_metrics RETENTION 30 d");
-
     let result = select(&rt, "SELECT name FROM red.timeseries");
     let names = names(&result.result.records, "name");
     assert!(names.contains("samples"));
@@ -144,10 +140,8 @@ fn red_timeseries_respects_tenant_scope() {
     let rt = open_runtime();
     exec(&rt, "SET TENANT 'acme'");
     exec(&rt, "CREATE TIMESERIES acme_events RETENTION 1 d");
-
     exec(&rt, "SET TENANT 'globex'");
     exec(&rt, "CREATE TIMESERIES globex_events RETENTION 1 d");
-
     let visible = names(
         &select(&rt, "SELECT name FROM red.timeseries")
             .result
@@ -156,7 +150,6 @@ fn red_timeseries_respects_tenant_scope() {
     );
     assert!(visible.contains("globex_events"));
     assert!(!visible.contains("acme_events"));
-
     exec(&rt, "SET TENANT NULL");
     let admin = names(
         &select(&rt, "SELECT name FROM red.timeseries")
@@ -172,10 +165,8 @@ fn red_timeseries_respects_tenant_scope() {
 fn red_metrics_exposes_metric_descriptor_shaped_columns() {
     let rt = open_runtime();
     exec(&rt, "CREATE METRIC infra.cpu.usage TYPE gauge ROLE metric");
-
     let result = select(&rt, "SELECT * FROM red.metrics");
     assert_columns(&result.result.columns, &METRICS_COLUMNS);
-
     let row = find_row(&result.result.records, "path", "infra.cpu.usage").expect("");
     assert_eq!(row.get("kind"), Some(&Value::text("gauge")));
     assert_eq!(row.get("role"), Some(&Value::text("metric")));
@@ -197,7 +188,6 @@ fn red_metrics_skips_collection_rows() {
         &rt,
         "CREATE METRIC app.requests.total TYPE counter ROLE operational",
     );
-
     let result = select(&rt, "SELECT path FROM red.metrics");
     let paths = names(&result.result.records, "path");
     assert!(paths.contains("app.requests.total"));
@@ -208,10 +198,8 @@ fn red_metrics_skips_collection_rows() {
 fn red_metrics_does_not_collide_with_red_analytics_metrics_rewrite() {
     let rt = open_runtime();
     exec(&rt, "CREATE METRIC infra.disk.used TYPE gauge ROLE metric");
-
     let typed = select(&rt, "SELECT * FROM red.metrics");
     assert_columns(&typed.result.columns, &METRICS_COLUMNS);
-
     let analytics = select(&rt, "SELECT * FROM red.analytics.metrics");
     let columns: HashSet<&str> = analytics
         .result

@@ -21,7 +21,6 @@ impl RedDBRuntime {
             })
             .collect()
     }
-
     pub(crate) fn client_topology(&self, protocol: &str, auth: &AuthResult) -> Topology {
         let db = self.db();
         let is_replica = self.is_replica();
@@ -66,7 +65,6 @@ impl RedDBRuntime {
         });
         topology
     }
-
     pub(crate) fn register_routing_endpoints(&self, replica_id: &str, endpoints: RoutingEndpoints) {
         let Some(replication) = self.primary_replication() else {
             return;
@@ -80,7 +78,6 @@ impl RedDBRuntime {
             replication.bump_topology_epoch();
         }
     }
-
     pub(crate) fn cache_routing_primary_endpoints(&self, endpoints: Option<RoutingEndpoints>) {
         if let Some(endpoints) = endpoints {
             *self.inner.routing_primary_endpoints.write() = endpoints;
@@ -91,7 +88,6 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn projects_registered_endpoints_for_every_protocol_and_redacts_anonymous() {
         let mut options = crate::RedDBOptions::in_memory();
@@ -135,7 +131,6 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[test]
     fn replica_discovery_returns_upstream_addresses_without_guessing_ports() {
         let mut options = crate::RedDBOptions::in_memory();

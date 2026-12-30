@@ -16,24 +16,19 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("SET CONFIG control_events.retention = 'off'");
     let q = &rt;
-
     q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
     for i in 0..5 {
         q.exec(&format!(
             "INSERT INTO events (id, msg) VALUES ({i}, 'old-{i}')"
         ));
     }
-
     q.exec("ALTER COLLECTION events SET RETENTION 1 s");
-
     std::thread::sleep(std::time::Duration::from_millis(1_200));
-
     q.exec("INSERT INTO events (id, msg) VALUES (99, 'fresh')");
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
     q.exec("ALTER COLLECTION events UNSET RETENTION");
-
     let after = q.exec("SELECT id FROM events ORDER BY id");
     assert_eq!(after.result.records.len(), 1);
     let surviving_id = after.result.records.first().expect("").get("id").expect("");
@@ -49,19 +44,15 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
 fn red_retention_exposes_sweeper_state_columns() {
     let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
-
     q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
-
     for i in 0..3 {
         q.exec(&format!(
             "INSERT INTO events (id, msg) VALUES ({i}, 'r-{i}')"
         ));
     }
-
     q.exec("ALTER COLLECTION events SET RETENTION 1 s");
     std::thread::sleep(std::time::Duration::from_millis(1_200));
     rt.sweep_retention_tick(1_000);
-
     let result = q
         .execute(ExecuteQueryInput {
             query: "SELECT name, retention_duration, oldest_row_ts, \
@@ -75,13 +66,11 @@ fn red_retention_exposes_sweeper_state_columns() {
     assert!(row.get("last_sweep_at").is_some());
     assert!(row.get("rows_swept_total").is_some());
     assert!(row.get("current_rows_pending_sweep_estimate").is_some());
-
     match row.get("rows_swept_total").unwrap() {
         Value::UnsignedInteger(c) => assert!(*c >= 3),
         Value::Integer(c) => assert!(*c >= 3),
         other => panic!("{other:?}"),
     }
-
     match row.get("last_sweep_at").unwrap() {
         Value::TimestampMs(t) => assert!(*t > 0),
         Value::BigInt(t) => assert!(*t > 0),

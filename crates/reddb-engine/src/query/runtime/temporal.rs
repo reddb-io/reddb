@@ -159,7 +159,6 @@ pub fn resolve_time_bucket_timestamp(
     if let Some(value) = args.get(1).and_then(resolve) {
         return value_to_bucket_timestamp_ns(&value);
     }
-
     source
         .get("timestamp_ns")
         .and_then(value_to_bucket_timestamp_ns)

@@ -29,7 +29,6 @@ fn hint_is_surfaced_per_node_and_normalised() {
     let rt = db.open_runtime();
     let outcome = topo::refresh(&rt, &cluster()).expect("");
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("");
-
     assert_eq!(doc.nodes.len(), 4);
     for node in &doc.nodes {
         let hint = node.hint.unwrap_or_else(|| panic!("{}", node.id));
@@ -45,7 +44,6 @@ fn hint_is_surfaced_per_node_and_normalised() {
 #[test]
 fn identical_cluster_across_reload_yields_identical_hints() {
     let db = PersistentDbPath::new("issue_804_determinism");
-
     let first: Vec<(String, (f64, f64))> = {
         let rt = db.open_runtime();
         let outcome = topo::refresh(&rt, &cluster()).expect("");
@@ -69,7 +67,6 @@ fn identical_cluster_across_reload_yields_identical_hints() {
             (n.id.clone(), (h.x, h.y))
         })
         .collect();
-
     assert_eq!(first, second);
 }
 
@@ -79,9 +76,7 @@ fn hint_is_optional_and_omitted_when_disabled() {
     let rt = db.open_runtime();
     let outcome = topo::refresh(&rt, &cluster()).expect("");
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), false).expect("");
-
     assert!(doc.nodes.iter().all(|n| n.hint.is_none()));
-
     let json = doc.to_json();
     for node in json["nodes"].as_array().expect("") {
         let obj = node.as_object().expect("");

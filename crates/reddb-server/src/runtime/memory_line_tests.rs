@@ -67,7 +67,6 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
     for sql in SETUP {
         run(&runtime, sql);
     }
-
     use_memory(&runtime, LINE_PERCENT);
     for sql in GROWTH {
         refused(&runtime, sql);
@@ -105,7 +104,6 @@ fn a_server_without_a_data_file_refuses_a_short_update_too() {
     let sql = "UPDATE t SET n = n + 1 WHERE id = 1";
     run(&runtime, sql);
     assert_eq!(one(&runtime), Some(Value::Integer(2)));
-
     use_memory(&runtime, LINE_PERCENT);
     refused(&runtime, sql);
     refused(&runtime, "UPDATE t SET n = 9 WHERE id = 1");
@@ -156,7 +154,6 @@ fn a_statement_must_fit_into_the_rest() {
         .accepted_until
         .load(Ordering::Acquire);
     assert!(accepted > counted && accepted - counted <= 26 * MIB);
-
     use_memory(&runtime, 100);
     check(1).expect_err("full");
     runtime.check_memory_line("red.config", MIB).expect("");

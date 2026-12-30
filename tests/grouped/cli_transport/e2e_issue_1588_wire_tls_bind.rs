@@ -88,7 +88,6 @@ fn wire_tls_only_serves_without_router_collision() {
     let port = free_port();
     let wire_tls_addr = format!("127.0.0.1:{port}");
     let stderr_path = dir.join("server.stderr");
-
     let mut server = spawn_server(
         &[
             "server",
@@ -100,7 +99,6 @@ fn wire_tls_only_serves_without_router_collision() {
         ],
         &stderr_path,
     );
-
     let serving = wait_until_serving(&mut server, &wire_tls_addr, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(serving);
@@ -111,7 +109,6 @@ fn wire_tls_only_serves_without_router_collision() {
 #[test]
 fn wire_tls_uses_bootstrapped_authentication() {
     use reddb_client::redwire::{Auth, ConnectOptions, RedWireClient, TlsConfig};
-
     let dir = support::temp_data_dir("wire-tls-auth-context");
     let db_path = dir.join("data.rdb");
     let password_file = dir.join("password");
@@ -190,7 +187,6 @@ fn wire_tls_uses_bootstrapped_authentication() {
 #[test]
 fn wire_unix_uses_bootstrapped_authentication() {
     use reddb_client::redwire::{Auth, ConnectOptions, RedWireClient};
-
     let dir = support::temp_data_dir("wire-auth");
     let socket = dir.join("wire.sock");
     let db_path = dir.join("data.rdb");
@@ -226,7 +222,6 @@ fn wire_unix_uses_bootstrapped_authentication() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(socket.exists(), "{}", server.stderr());
-
     let runtime = tokio::runtime::Runtime::new().expect("");
     runtime.block_on(async {
         let bridge = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -272,7 +267,6 @@ fn wire_unix_uses_bootstrapped_authentication() {
 #[test]
 fn wire_unix_explicit_no_auth_remains_available() {
     use reddb_client::redwire::{Auth, ConnectOptions, RedWireClient};
-
     let dir = support::temp_data_dir("wire-no-auth");
     let socket = dir.join("wire.sock");
     let db_path = dir.join("data.rdb");
@@ -345,7 +339,6 @@ fn wire_tls_bind_serves_alongside_grpc_with_dev_flag() {
     let grpc_addr = format!("127.0.0.1:{}", free_port());
     let tls_addr = format!("127.0.0.1:{}", free_port());
     let stderr_path = dir.join("server.stderr");
-
     let mut server = spawn_server(
         &[
             "server",
@@ -359,7 +352,6 @@ fn wire_tls_bind_serves_alongside_grpc_with_dev_flag() {
         ],
         &stderr_path,
     );
-
     let deadline = Instant::now() + Duration::from_secs(30);
     let serving = wait_until_serving(&mut server, &tls_addr, Duration::from_secs(30));
     let mut stderr = server.stderr();
@@ -382,7 +374,6 @@ fn wire_tls_bind_fails_closed_alongside_grpc_without_dev_flag() {
     let grpc_addr = format!("127.0.0.1:{}", free_port());
     let tls_addr = format!("127.0.0.1:{}", free_port());
     let stderr_path = dir.join("server.stderr");
-
     let mut server = spawn_server_with_dev_flag(
         &[
             "server",
@@ -397,7 +388,6 @@ fn wire_tls_bind_fails_closed_alongside_grpc_without_dev_flag() {
         &stderr_path,
         false,
     );
-
     let exited = wait_for_exit(&mut server, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(exited);
@@ -415,12 +405,10 @@ fn default_router_unchanged_without_wire_tls() {
     let db_path = dir.join("data.rdb");
     let db_path_str = db_path.display().to_string();
     let stderr_path = dir.join("server.stderr");
-
     let mut server = spawn_server(
         &["server", "--path", &db_path_str, "--no-auth"],
         &stderr_path,
     );
-
     let serving = wait_until_serving(&mut server, "127.0.0.1:5050", Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(serving, "{stderr}");

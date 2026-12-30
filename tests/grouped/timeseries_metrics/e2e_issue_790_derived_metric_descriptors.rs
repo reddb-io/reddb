@@ -17,7 +17,6 @@ fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
 fn kpi_derived_descriptor_persists_source_query_and_window() {
     let path = PersistentDbPath::new("derived_metric_kpi");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC product.daily_active_users \
@@ -26,7 +25,6 @@ fn kpi_derived_descriptor_persists_source_query_and_window() {
          QUERY 'count_distinct(user_id)' \
          WINDOW 1 DAY",
     );
-
     let result = exec(
         &rt,
         "SELECT path, kind, role, source, query, window_ms, time_field \
@@ -42,7 +40,6 @@ fn kpi_derived_descriptor_persists_source_query_and_window() {
     assert_eq!(text(row, "query"), "count_distinct(user_id)");
     assert_eq!(integer(row, "window_ms"), 86_400_000);
     assert!(matches!(row.get("time_field"), Some(Value::Null) | None));
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -60,7 +57,6 @@ fn kpi_derived_descriptor_persists_source_query_and_window() {
 fn sli_derived_descriptor_persists_time_field_override() {
     let path = PersistentDbPath::new("derived_metric_sli");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC infra.api.error_rate \
@@ -70,7 +66,6 @@ fn sli_derived_descriptor_persists_time_field_override() {
          WINDOW 5 MINUTES \
          TIME_FIELD received_at",
     );
-
     let result = exec(
         &rt,
         "SELECT role, source, query, window_ms, time_field \
@@ -83,7 +78,6 @@ fn sli_derived_descriptor_persists_time_field_override() {
     assert_eq!(text(row, "query"), "sum(status >= 500) / count(*)");
     assert_eq!(integer(row, "window_ms"), 300_000);
     assert_eq!(text(row, "time_field"), "received_at");
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -131,7 +125,6 @@ fn read_metric_output_returns_not_yet_implemented() {
          WHERE path = 'product.daily_active_users'",
     );
     assert_eq!(descriptor.result.records.len(), 1);
-
     let err = rt
         .exec_err("READ METRIC product.daily_active_users")
         .to_string();

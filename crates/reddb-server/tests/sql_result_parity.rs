@@ -101,7 +101,6 @@ fn sql_identity_and_added_defaults_survive_reopen() {
     assert_eq!(matching_ids(&runtime), vec![1]);
     runtime.checkpoint().expect("");
     drop(runtime);
-
     let runtime = open();
     let inserted =
         runtime.exec("INSERT INTO schema_defaults (label) VALUES ('later') RETURNING id");
@@ -200,7 +199,6 @@ fn is_distinct_from_filters_nulls_in_prepared_and_grouped_queries() {
         row_numbers,
         [1, 2, 4].map(|row_no| Some(Value::Integer(row_no)))
     );
-
     let aggregated = runtime.exec(
         "SELECT join_code AS code,
                     COUNT(*) FILTER (WHERE join_code IS DISTINCT FROM NULL) AS present
@@ -284,7 +282,6 @@ fn is_not_distinct_from_works_with_filtered_and_correlated_aggregates() {
     assert_eq!(with_code.get("missing"), Some(&Value::Integer(0)));
     assert_eq!(no_code.get("code"), Some(&Value::Null));
     assert_eq!(no_code.get("missing"), Some(&Value::Integer(1)));
-
     let result = runtime.exec(
         "SELECT COUNT(*) AS total FROM compat_l l CROSS JOIN compat_r r
              WHERE l.join_code IS NOT DISTINCT FROM r.join_code",
@@ -304,7 +301,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-
     let sql = "SELECT l.join_code AS code, SUM(DISTINCT row_no) FILTER (WHERE row_no > 10) AS total
                FROM compat_l l GROUP BY code
                HAVING EXISTS (SELECT 1 / 0 FROM exists_targets r
@@ -318,7 +314,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
     assert_eq!(second.get("code"), Some(&Value::Integer(8)));
     assert_eq!(first.get("total"), Some(&Value::Null));
     assert_eq!(second.get("total"), Some(&Value::Null));
-
     let result = runtime.exec_params(
         "SELECT join_code AS code FROM compat_l l GROUP BY join_code
              HAVING EXISTS (SELECT 1 FROM exists_targets r
@@ -330,7 +325,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
         result.result.records[0].get("code"),
         Some(&Value::Integer(8))
     );
-
     let result = runtime.exec(
         "SELECT COUNT(*) AS total FROM compat_l
              HAVING EXISTS (SELECT 1 FROM exists_targets r
@@ -340,7 +334,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
         result.result.records[0].get("total"),
         Some(&Value::Integer(4))
     );
-
     let result = runtime
         .exec(
             "SELECT l.join_code AS code FROM compat_l l GROUP BY l.join_code
@@ -417,20 +410,17 @@ fn text_cast_regex_filters_distinct_aggregate_inputs() {
     assert_eq!(second.get("matched"), Some(&Value::Integer(0)));
     assert_eq!(third.get("total"), Some(&Value::Integer(-123)));
     assert_eq!(third.get("matched"), Some(&Value::Integer(1)));
-
     let result = runtime
         .exec("SELECT COUNT(*) AS matched FROM regex_values WHERE n::text ~ '^12' AND bucket = 1");
     assert_eq!(
         result.result.records[0].get("matched"),
         Some(&Value::Integer(2))
     );
-
     let result = runtime.exec("SELECT 'Alpha' ~ '(?i)^a' AS matched");
     assert_eq!(
         result.result.records[0].get("matched"),
         Some(&Value::Boolean(true))
     );
-
     let error = runtime.exec_err("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values");
     assert!(error.to_string().contains("invalid regular expression"));
 }
@@ -468,7 +458,6 @@ fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
     assert_eq!(first.get("quotients"), Some(&Value::Integer(11)));
     assert_eq!(second.get("exact"), Some(&Value::Null));
     assert_eq!(second.get("quotients"), Some(&Value::Null));
-
     let result = runtime
         .exec("SELECT bucket, SUM(DISTINCT divisor) FILTER (WHERE keep) AS total FROM distinct_values GROUP BY bucket HAVING SUM(DISTINCT divisor) FILTER (WHERE keep) > 0 ORDER BY SUM(DISTINCT n) FILTER (WHERE keep)");
     assert_eq!(result.result.records.len(), 1);
@@ -515,7 +504,6 @@ fn array_agg_applies_order_and_distinct_per_projection() {
     );
     assert_eq!(row.get("entry_count"), Some(&Value::Integer(3)));
     assert_eq!(row.get("missing"), Some(&Value::Null));
-
     let empty = runtime.exec(
         "SELECT cardinality(array_agg(DISTINCT entry)) AS entries FROM agg_entries WHERE id < 0",
     );
@@ -560,7 +548,6 @@ fn aggregate_filters_skip_rows_before_argument_evaluation() {
     assert_eq!(second.get("kept"), Some(&Value::Integer(0)));
     assert_eq!(second.get("quotient"), Some(&Value::Null));
     assert_eq!(second.get("null_items"), Some(&Value::Null));
-
     let result = runtime
         .exec("SELECT bucket, COUNT(*) AS total FROM filtered_rows GROUP BY bucket HAVING COUNT(*) FILTER (WHERE keep) > 0 ORDER BY SUM(divisor) FILTER (WHERE keep)");
     assert_eq!(result.result.records.len(), 1);
@@ -568,7 +555,6 @@ fn aggregate_filters_skip_rows_before_argument_evaluation() {
         result.result.records[0].get("bucket"),
         Some(&Value::Integer(1))
     );
-
     let result = runtime
         .exec("SELECT COUNT(DISTINCT divisor) FILTER (WHERE keep) AS total FROM filtered_rows WHERE FALSE");
     assert_eq!(
@@ -591,7 +577,6 @@ fn join_aggregate_filters_use_both_sides_and_preserve_null_extended_rows() {
         record.get("average"),
         Some(&Value::DecimalText("15.0000000000000000".into()))
     );
-
     let result = runtime
         .exec("SELECT l.row_no AS id, COUNT(*) AS total FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no HAVING SUM(r.r_no) FILTER (WHERE r.r_no > 15) > 0 ORDER BY id");
     let [first, second] = result.result.records.as_slice() else {
@@ -892,7 +877,6 @@ fn having_on_join_filters_with_hidden_aggregates_before_pagination() {
         Some(&Value::Integer(20))
     );
     assert_eq!(result.result.records[0].column_names().len(), 1);
-
     let result = runtime
         .exec("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(r.r_no) >= 20 ORDER BY bucket NULLS FIRST LIMIT 1 OFFSET 1");
     assert_eq!(result.result.records.len(), 1);
@@ -952,7 +936,6 @@ fn having_on_join_checks_group_columns_nulls_and_wide_integer_sums() {
     let result = runtime
         .exec("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(9223372036854775807) > 9223372036854775807");
     assert_eq!(result.result.records.len(), 2);
-
     let error = runtime
         .exec_err("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING l.row_no > 1");
     assert!(error.to_string().contains("must appear in GROUP BY"));
@@ -1009,7 +992,6 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     };
     use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-
     let runtime = runtime_with_rows();
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("reader", "p", Role::Write).expect("");
@@ -1027,7 +1009,6 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         )
         .expect("");
     runtime.set_auth_store(store);
-
     set_current_auth_identity("reader".to_string(), Role::Write);
     let allowed = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no");
     let denied = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
@@ -1047,7 +1028,6 @@ fn group_by_join_authorizes_unprojected_group_columns() {
          HAVING EXISTS (SELECT 1 FROM compat_l l WHERE SUM(r.r_no) = l.join_code)",
     );
     clear_current_auth_identity();
-
     assert_eq!(allowed.expect("").result.records.len(), 2);
     let error = denied.expect_err("protected grouping column").to_string();
     assert!(error.contains("column `r_no` of `compat_r`"));
@@ -1236,13 +1216,11 @@ fn select_update_and_delete_pick_the_same_rows_for_a_where_subquery() {
             "row_no",
         );
         assert_eq!(selected, expected);
-
         let sql = format!("UPDATE acct SET hits = 1 WHERE {predicate}");
         let updated = runtime.execute_query(&sql).expect(&sql);
         assert_eq!(updated.affected_rows, expected.len() as u64);
         let changed = integers(&runtime, "SELECT row_no FROM acct WHERE hits = 1", "row_no");
         assert_eq!(changed, expected);
-
         let sql = format!("DELETE FROM acct WHERE {predicate}");
         let deleted = runtime.execute_query(&sql).expect(&sql);
         assert_eq!(deleted.affected_rows, expected.len() as u64);
@@ -1262,17 +1240,14 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
             "row_no",
         )
     };
-
     let returned = runtime
         .exec("UPDATE acct SET hits = 1 WHERE id IN (SELECT a_id FROM paid) RETURNING row_no");
     assert_eq!(returned.result.records.len(), 2);
     assert_eq!(changed(&runtime, 1), [1, 3]);
-
     runtime.exec(
         "UPDATE acct SET hits = 2 WHERE id NOT IN (SELECT a_id FROM paid) ORDER BY row_no LIMIT 1",
     );
     assert_eq!(changed(&runtime, 2), [2]);
-
     runtime.exec_params(
         "UPDATE acct SET hits = $1 WHERE id IN (SELECT a_id FROM paid WHERE a_id > $2)",
         &[Value::Integer(3), Value::Integer(2)],
@@ -1283,7 +1258,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
         integers(&runtime, "SELECT id FROM acct WHERE id IS NOT NULL", "id"),
         [1, 2, 3, 5]
     );
-
     for sql in [
         "BEGIN",
         "UPDATE acct SET hits = 4 WHERE id NOT IN (SELECT a_id FROM paid)",
@@ -1292,7 +1266,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
         runtime.execute_query(sql).expect(sql);
     }
     assert_eq!(changed(&runtime, 4), [2, 4]);
-
     for sql in [
         "CREATE DOCUMENT notes",
         r#"INSERT INTO notes DOCUMENT VALUES ({"n": 1, "state": "old"})"#,
@@ -1329,7 +1302,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
         run("UPDATE goal SET hits = 0");
         rows
     };
-
     for (predicate, expected) in [
         ("@code IN (SELECT '007' FROM src)", &[1i64][..]),
         ("@code NOT IN (SELECT '007' FROM src)", &[2, 3]),
@@ -1401,7 +1373,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
             predicate.replace('@', "")
         ));
         assert_eq!(changed(), expected);
-
         for row in 1..=3 {
             run(&format!(
                 "INSERT INTO goal (row_no, hits) VALUES ({row}, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE {}",
@@ -2255,7 +2226,6 @@ fn upsert_condition_runs_its_subquery() {
         runtime.execute_query(&sql).expect(&sql);
         assert_eq!(amounts(), expect(&expected));
     }
-
     for condition in [
         "stock.id IN (SELECT s_id FROM frozen WHERE frozen.s_id = stock.id)",
         "stock.id IN (SELECT s_id FROM frozen WHERE frozen.s_id = EXCLUDED.id)",
@@ -2278,7 +2248,6 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
     };
     use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-
     let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
@@ -2311,7 +2280,6 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
-
     let run = |user: &str, sql: &str| {
         set_current_auth_identity(user.to_string(), Role::Write);
         let result = runtime.execute_query(sql);
@@ -2336,7 +2304,6 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
         integers(&runtime, "SELECT id FROM stock WHERE amount = 10", "id"),
         [1, 2]
     );
-
     for sql in std::iter::once(read).chain(statements.iter().map(String::as_str)) {
         run("both_tables", sql).expect(sql);
     }

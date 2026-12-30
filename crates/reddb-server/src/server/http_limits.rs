@@ -93,7 +93,6 @@ impl HttpLimitsResolved {
             max_inflight_per_principal: default_max_inflight_per_principal(max_handlers),
         }
     }
-
     pub fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let max_handlers = plan.http_max_handlers.max(1);
         let execution_workers = plan.io_execution_workers.max(1).min(max_handlers);
@@ -146,7 +145,6 @@ where
         })
         .or(input.max_handlers_env)
         .unwrap_or(defaults.max_handlers);
-
     let execution_workers = input
         .execution_workers_flag
         .or_else(|| {
@@ -157,7 +155,6 @@ where
         .or(input.execution_workers_env)
         .unwrap_or(defaults.execution_workers)
         .min(max_handlers);
-
     let handler_timeout_ms = input
         .handler_timeout_ms_flag
         .or_else(|| {
@@ -167,7 +164,6 @@ where
         })
         .or(input.handler_timeout_ms_env)
         .unwrap_or(defaults.handler_timeout_ms);
-
     let retry_after_secs = input
         .retry_after_secs_flag
         .or_else(|| {
@@ -177,7 +173,6 @@ where
         })
         .or(input.retry_after_secs_env)
         .unwrap_or(defaults.retry_after_secs);
-
     let max_inflight_per_principal = input
         .max_inflight_per_principal_flag
         .or_else(|| {
@@ -187,7 +182,6 @@ where
         })
         .or(input.max_inflight_per_principal_env)
         .unwrap_or_else(|| default_max_inflight_per_principal(max_handlers));
-
     HttpLimitsResolved {
         max_handlers,
         execution_workers,
@@ -201,21 +195,17 @@ where
 mod tests {
     use super::*;
     use std::collections::HashMap;
-
     fn no_config() -> impl Fn(&str) -> Option<String> {
         |_| None
     }
-
     fn map_lookup(map: HashMap<&'static str, &'static str>) -> impl Fn(&str) -> Option<String> {
         move |key| map.get(key).map(|v| v.to_string())
     }
-
     #[test]
     fn defaults_when_nothing_set() {
         let resolved = resolve_http_limits(&HttpLimitsCliInput::default(), no_config());
         assert_eq!(resolved, HttpLimitsResolved::builtin_defaults());
     }
-
     #[test]
     fn flag_wins_over_env_and_default() {
         let input = HttpLimitsCliInput {
@@ -235,7 +225,6 @@ mod tests {
         assert_eq!(resolved.handler_timeout_ms, 5_000);
         assert_eq!(resolved.retry_after_secs, 3);
     }
-
     #[test]
     fn flag_wins_over_canonical_config() {
         let input = HttpLimitsCliInput {
@@ -257,7 +246,6 @@ mod tests {
         assert_eq!(resolved.handler_timeout_ms, 5_000);
         assert_eq!(resolved.retry_after_secs, 3);
     }
-
     #[test]
     fn canonical_config_wins_over_env() {
         let input = HttpLimitsCliInput {
@@ -279,7 +267,6 @@ mod tests {
         assert_eq!(resolved.handler_timeout_ms, 9_000);
         assert_eq!(resolved.retry_after_secs, 9);
     }
-
     #[test]
     fn env_wins_over_default() {
         let input = HttpLimitsCliInput {
@@ -295,7 +282,6 @@ mod tests {
         assert_eq!(resolved.handler_timeout_ms, 1_500);
         assert_eq!(resolved.retry_after_secs, 2);
     }
-
     #[test]
     fn invalid_canonical_config_is_ignored_in_favor_of_lower_layers() {
         let input = HttpLimitsCliInput {
@@ -319,37 +305,30 @@ mod tests {
         assert_eq!(resolved.handler_timeout_ms, DEFAULT_HANDLER_TIMEOUT_MS);
         assert_eq!(resolved.retry_after_secs, DEFAULT_RETRY_AFTER_SECS);
     }
-
     #[test]
     fn validators_reject_zero_equivalent_values() {
         assert!(validate_max_handlers(0).is_err());
         assert!(validate_max_handlers(1).is_ok());
-
         assert!(validate_execution_workers(0).is_err());
         assert!(validate_execution_workers(1).is_ok());
-
         assert!(validate_handler_timeout_ms(0).is_err());
         assert!(validate_handler_timeout_ms(MIN_HANDLER_TIMEOUT_MS - 1).is_err());
         assert!(validate_handler_timeout_ms(MIN_HANDLER_TIMEOUT_MS).is_ok());
-
         assert!(validate_retry_after_secs(0).is_err());
         assert!(validate_retry_after_secs(MIN_RETRY_AFTER_SECS).is_ok());
         assert!(validate_retry_after_secs(MAX_RETRY_AFTER_SECS).is_ok());
         assert!(validate_retry_after_secs(MAX_RETRY_AFTER_SECS + 1).is_err());
     }
-
     #[test]
     fn default_max_handlers_in_bounds() {
         let cap = default_max_handlers();
         assert!((8..=256).contains(&cap));
     }
-
     #[test]
     fn execution_workers_are_positive_and_never_exceed_handler_envelope() {
         let defaults = HttpLimitsResolved::builtin_defaults();
         assert!(defaults.execution_workers >= 1);
         assert!(defaults.execution_workers <= defaults.max_handlers);
-
         let input = HttpLimitsCliInput {
             max_handlers_flag: Some(2),
             execution_workers_flag: Some(16),
@@ -360,7 +339,6 @@ mod tests {
             2
         );
     }
-
     #[test]
     fn max_inflight_per_principal_follows_precedence_chain() {
         let resolved = resolve_http_limits(&HttpLimitsCliInput::default(), no_config());
@@ -404,7 +382,6 @@ mod tests {
             3
         );
     }
-
     #[test]
     fn max_inflight_per_principal_zero_disables_and_is_honored() {
         let lookup = map_lookup(HashMap::from([("http.max_inflight_per_principal", "0")]));
@@ -414,7 +391,6 @@ mod tests {
         );
         assert!(validate_max_inflight_per_principal(0).is_ok());
     }
-
     #[test]
     fn b30_resolve_http_limits_with_plan_uses_autotune_defaults_and_honors_overrides() {
         let storage = reddb_file::fs_probe::StorageHardwareProbe {
@@ -435,7 +411,6 @@ mod tests {
             storage,
         );
         let plan = env.derive_tuning_plan(crate::storage::profile::DeployProfile::Embedded);
-
         let resolved =
             resolve_http_limits_with_plan(&HttpLimitsCliInput::default(), &plan, no_config());
         assert_eq!(resolved.max_handlers, plan.http_max_handlers);

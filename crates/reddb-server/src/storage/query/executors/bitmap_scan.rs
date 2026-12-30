@@ -103,7 +103,6 @@ impl<'a, F: RowFetcher> BitmapScanRows<'a, F> {
 
 impl<'a, F: RowFetcher> Iterator for BitmapScanRows<'a, F> {
     type Item = Result<F::Row, F::Error>;
-
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match self.current_rows.next() {
@@ -148,11 +147,9 @@ pub fn execute_bitmap_scan_stream<'a, F: RowFetcher>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     struct MapFetcher {
         rows: std::collections::HashMap<(u32, u32), Option<u64>>,
     }
-
     impl RowFetcher for MapFetcher {
         type Row = u64;
         type Error = ();
@@ -160,7 +157,6 @@ mod tests {
             Ok(self.rows.get(&(page, row)).copied().flatten())
         }
     }
-
     struct ErrFetcher {
         fail_at: (u32, u32),
     }
@@ -175,7 +171,6 @@ mod tests {
             }
         }
     }
-
     fn bitmap_with(tids: &[u32]) -> TidBitmap {
         let mut b = TidBitmap::new();
         for &t in tids {
@@ -183,7 +178,6 @@ mod tests {
         }
         b
     }
-
     #[test]
     fn bitmap_stream_matches_eager_scan() {
         let rows_per_page = 128u32;
@@ -196,14 +190,12 @@ mod tests {
             rows.insert((page, row), Some(t as u64));
         }
         let fetcher = MapFetcher { rows };
-
         let eager = execute_bitmap_scan(&bitmap, &fetcher, rows_per_page).unwrap();
         let streamed: Vec<u64> = execute_bitmap_scan_stream(&bitmap, &fetcher, rows_per_page)
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(eager, streamed);
     }
-
     #[test]
     fn bitmap_stream_skips_tombstones_and_tracks_stats() {
         let rows_per_page = 128u32;
@@ -215,11 +207,9 @@ mod tests {
         rows.insert((0, 2), Some(12u64));
         rows.insert((0, 3), None);
         let fetcher = MapFetcher { rows };
-
         let mut it = execute_bitmap_scan_stream(&bitmap, &fetcher, rows_per_page);
         let collected: Vec<u64> = it.by_ref().map(|r| r.unwrap()).collect();
         assert_eq!(collected, vec![10, 12]);
-
         let stats = it.stats();
         assert_eq!(stats.candidate_tids, 4);
         assert_eq!(stats.rows_returned, 2);
@@ -229,7 +219,6 @@ mod tests {
         assert_eq!(eager_stats.candidate_tids, stats.candidate_tids);
         assert_eq!(eager_stats.pages_touched, stats.pages_touched);
     }
-
     #[test]
     fn bitmap_stream_surfaces_fetch_errors() {
         let bitmap = bitmap_with(&[0, 1, 2]);

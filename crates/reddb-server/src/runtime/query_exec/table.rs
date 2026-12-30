@@ -557,7 +557,6 @@ fn resident_series_maximum(
     use crate::storage::{EntityId, SegmentManager};
     use std::collections::HashMap;
     use std::sync::{Arc, Weak};
-
     struct Maxima {
         owner: Weak<SegmentManager>,
         revisions: Vec<(u64, u64)>,
@@ -659,7 +658,6 @@ fn try_scan_hypertable_filtered_top_k_records(
     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashSet};
-
     if query.order_by.is_empty()
         || query.distinct
         || !query.distinct_on.is_empty()
@@ -695,7 +693,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             return Ok(None);
         }
     }
-
     let first_clause = &query.order_by[0];
     if first_clause.expr.is_some() || first_clause.ascending {
         return Ok(None);
@@ -717,12 +714,10 @@ fn try_scan_hypertable_filtered_top_k_records(
     if aliases_order_col {
         return Ok(None);
     }
-
     materialization_limit::guard(db, "sort", top_k)?;
     let window_opt = residual_filter
         .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
     let stored = StoredRows::of(db, table_name);
-
     let materialize = |hydrated: Cow<'_, UnifiedEntity>| -> Option<UnifiedRecord> {
         materialize_projected_entity(
             hydrated,
@@ -732,7 +727,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             lean_select_star,
         )
     };
-
     let mut cb_err: Option<RedDBError> = None;
     let cancel = query_budget::QueryCancellationHandle::capture();
     let outcome = manager.try_with_pinned_backing(|view| {
@@ -750,7 +744,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         if fence.is_top_k_auto_disabled() || fence.blocks.len() < 4 {
             return Ok(None);
         }
-
         let mut top_ts: BinaryHeap<Reverse<i64>> = BinaryHeap::with_capacity(top_k + 1);
         let mut candidates: Vec<(i64, crate::storage::EntityId, UnifiedRecord)> =
             Vec::with_capacity(top_k.saturating_mul(2));
@@ -780,7 +773,6 @@ fn try_scan_hypertable_filtered_top_k_records(
                 }
             }
         }
-
         let mut seen = 0u32;
         let resident_ids = view.resident_identities();
         let mut resident_set: HashSet<crate::storage::EntityId> =
@@ -969,12 +961,10 @@ fn try_scan_hypertable_filtered_top_k_records(
                 }
             }
         }
-
         if tag_series_candidates.is_none() && top_ts.len() == top_k {
             fence.record_top_k_selectivity(blocks_skipped);
         }
         ht_cache::note_topk_run(total_blocks, blocks_skipped, early_stopped);
-
         if top_ts.len() == top_k {
             if let Some(&Reverse(kth)) = top_ts.peek() {
                 candidates.retain(|(c_ts, _, _)| *c_ts >= kth);
@@ -984,7 +974,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         let result: Vec<UnifiedRecord> = candidates.into_iter().map(|(_, _, rec)| rec).collect();
         Ok(Some(result))
     });
-
     if let Some(err) = cb_err {
         return Err(err);
     }
@@ -1052,7 +1041,6 @@ fn try_scan_unfiltered_top_k_records(
             return Ok(None);
         }
     }
-
     let schema_arc = manager.column_schema();
     let sort_kind = match schema_arc.as_deref() {
         Some(schema) => super::filter_compiled::classify_field_with_schema(
@@ -1070,13 +1058,11 @@ fn try_scan_unfiltered_top_k_records(
     ) {
         return Ok(None);
     }
-
     let stored = StoredRows::of(db, table_name);
     let snapshot = impl_core::capture_current_snapshot();
     let ascending = clause.ascending;
     let nulls_first = clause.nulls_first;
     let effective_nulls_first = nulls_first;
-
     let run_streaming_pass = |time_filter: Option<
         reddb_engine::storage::metadata_codec::SealedTimeFilter<'_>,
     >|
@@ -1217,7 +1203,6 @@ fn try_scan_unfiltered_top_k_records(
             }
         }
     }
-
     let entries = match ordered_entries {
         Some(entries) => entries,
         None => match run_streaming_pass(None)? {
@@ -1225,7 +1210,6 @@ fn try_scan_unfiltered_top_k_records(
             None => return Ok(None),
         },
     };
-
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
         if let Some(mut record) = runtime_table_record_from_entity(entry.entity) {
@@ -2207,7 +2191,6 @@ fn execute_candidate_scan(
     if can_miss_rows() {
         scan(CandidateRows::All)?;
     }
-
     if needs_plan {
         let plan = CanonicalPlanner::new(db).build_over_candidates(query, matches.len());
         let context = RuntimeTableExecutionContext {
@@ -2218,7 +2201,6 @@ fn execute_candidate_scan(
         };
         return execute_runtime_canonical_table_node(db, &plan.root, &context);
     }
-
     let mut records = records
         .iter()
         .map(|record| {
@@ -2233,9 +2215,7 @@ fn execute_candidate_scan(
             )
         })
         .collect::<RedDBResult<Vec<_>>>()?;
-
     apply_offset_limit(&mut records, query.offset, query.limit);
-
     cluster_scatter_read_mark_enforced(table_name);
     Ok(records)
 }
@@ -2438,7 +2418,6 @@ fn try_geo_index_query(
     snapshot: &impl_core::SnapshotContext,
 ) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
     use super::index_store::IndexMethodKind;
-
     let table = query.table.as_str();
     let alias = query.alias.as_deref().unwrap_or(table);
     if !index_store
@@ -2602,7 +2581,6 @@ fn indexed_query_can_retry(
     store: &super::index_store::IndexStore,
 ) -> bool {
     use reddb_rql::ast::{Expr, SelectItem, TableSource};
-
     let plain_source = matches!(query.source, None | Some(TableSource::Name(_)));
     let plain_select = query.select_items.iter().all(|item| {
         matches!(
@@ -2813,7 +2791,6 @@ fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Fi
         high: Value::text(upper),
     })
 }
-
 fn finish_derived_rows(
     db: &RedDB,
     query: &TableQuery,
@@ -2864,7 +2841,6 @@ fn finish_derived_rows(
         })
         .collect()
 }
-
 fn execute_runtime_canonical_table_query_inner(
     db: &RedDB,
     query: &TableQuery,
@@ -2887,7 +2863,6 @@ fn execute_runtime_canonical_table_query_inner(
     );
     let uses_document_projection =
         runtime_projections_use_document_path(&effective_projections, query);
-
     if let Some(reddb_rql::ast::TableSource::Values { columns, rows }) = &query.source {
         materialization_limit::guard(db, "VALUES", rows.len())?;
         let alias = query.alias.as_deref();
@@ -2966,7 +2941,6 @@ fn execute_runtime_canonical_table_query_inner(
                         )
                     })?;
                 }
-
                 return finish_derived_rows(db, query, records, &effective_projections);
             }
             other => {
@@ -2996,7 +2970,6 @@ fn execute_runtime_canonical_table_query_inner(
     )? {
         return Ok(records);
     }
-
     let filter_touches_masked = effective_filter.as_ref().is_some_and(|filter| {
         masking::filter_references_masked_column(&query.table, query.alias.as_deref(), filter)
     });
@@ -3006,7 +2979,6 @@ fn execute_runtime_canonical_table_query_inner(
         index_store
     };
     let requires_mvcc_index_fallback = impl_core::current_snapshot_requires_index_fallback();
-
     if let (false, Some(store), Some(filter)) = (
         requires_mvcc_index_fallback,
         index_store,
@@ -3396,7 +3368,6 @@ fn execute_runtime_canonical_table_query_inner(
                 keys_max_paged,
                 keys_max_resident,
             );
-
             if ranked.len() >= 2 {
                 let metadata_bytes = ranked
                     .len()
@@ -3411,11 +3382,9 @@ fn execute_runtime_canonical_table_query_inner(
                 candidate_lists
                     .try_reserve_exact(ranked.len())
                     .map_err(|error| RedDBError::Internal(error.to_string()))?;
-
                 let generation = idx_store.indexed_mutation_generation_for(&query.table);
                 let mut min_len = usize::MAX;
                 let mut all_miss_authoritative = true;
-
                 for candidate in &ranked {
                     if !candidate_lists.is_empty() {
                         if candidate.is_paged {
@@ -3465,7 +3434,6 @@ fn execute_runtime_canonical_table_query_inner(
                     min_len = min_len.min(ids.len());
                     candidate_lists.push(ids);
                 }
-
                 if !candidate_lists.is_empty() {
                     cluster_scatter_read_record_hash_probe(&query.table);
                     let intersected = idx_store.intersect_candidates(candidate_lists)?;
@@ -3674,7 +3642,6 @@ fn execute_runtime_canonical_table_query_inner(
                 )?;
             }
             apply_offset_limit(&mut records, query.offset, query.limit);
-
             if !matches!(effective_projections.as_slice(), [Projection::All]) {
                 records = records
                     .iter()
@@ -3691,7 +3658,6 @@ fn execute_runtime_canonical_table_query_inner(
                     })
                     .collect::<crate::RedDBResult<Vec<_>>>()?;
             }
-
             return Ok(records);
         }
     }
@@ -3758,7 +3724,6 @@ fn execute_runtime_canonical_table_query_inner(
             .store()
             .get_collection(query.table.as_str())
             .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-
         let filter = effective_filter.as_ref().ok_or_else(|| {
             RedDBError::Internal("filtered runtime scan selected without a WHERE clause".into())
         })?;
@@ -3855,7 +3820,6 @@ fn execute_runtime_canonical_table_query_inner(
             && explicit_limit.is_none()
             && entity_count >= crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
         let lean_select_star = select_cols.is_empty();
-
         let mut records: Vec<UnifiedRecord> = Vec::new();
         let snapshot = impl_core::capture_current_snapshot();
         let hypertable = manager
@@ -4166,7 +4130,6 @@ fn execute_runtime_canonical_table_query_inner(
             )?;
         }
         apply_offset_limit(&mut records, query.offset, explicit_limit);
-
         cluster_scatter_read_mark_enforced(table_name);
         return project_added_order_by_columns(
             db,
@@ -4250,7 +4213,6 @@ fn execute_runtime_canonical_table_query_inner(
                 None => scan_runtime_table_source_records_limited(db, table_name, None)?,
             },
         };
-
         if !query.order_by.is_empty() && !streaming_top_k_ordered {
             sort_table_records(
                 db,
@@ -4261,7 +4223,6 @@ fn execute_runtime_canonical_table_query_inner(
                 table_alias,
             )?;
         }
-
         if pushed_window.is_none() {
             apply_offset_limit(&mut records, query.offset, query.limit);
         }
@@ -4401,10 +4362,8 @@ fn execute_runtime_canonical_table_query_inner(
         }
         return Ok(records);
     }
-
     execute_table_plan_with_candidates(db, query, None)
 }
-
 fn execute_table_plan_with_candidates(
     db: &RedDB,
     query: &TableQuery,
@@ -4421,7 +4380,6 @@ fn execute_table_plan_with_candidates(
     };
     execute_runtime_canonical_table_node(db, &plan.root, &context)
 }
-
 fn normalize_document_index_field(
     field: &mut FieldRef,
     table_name: &str,
@@ -4438,7 +4396,6 @@ fn normalize_document_index_field(
         }
     }
 }
-
 fn normalize_document_index_filter(
     filter: &mut Filter,
     table_name: &str,
@@ -4464,7 +4421,6 @@ fn normalize_document_index_filter(
         _ => {}
     }
 }
-
 pub(in crate::runtime) fn document_hash_value_is_exact(value: &Value) -> bool {
     match value {
         Value::Boolean(_) | Value::Uuid(_) => true,
@@ -4472,7 +4428,6 @@ pub(in crate::runtime) fn document_hash_value_is_exact(value: &Value) -> bool {
         _ => false,
     }
 }
-
 fn extract_sorted_eq_key(filter: &Filter) -> Option<(&str, reddb_types::CanonicalKey)> {
     match filter {
         Filter::Compare {
@@ -4488,7 +4443,6 @@ fn extract_sorted_eq_key(filter: &Filter) -> Option<(&str, reddb_types::Canonica
         _ => None,
     }
 }
-
 fn document_hash_eq_is_exact_for_column(filter: &Filter, target_column: &str) -> bool {
     match filter {
         Filter::Compare {
@@ -4509,7 +4463,6 @@ fn document_hash_eq_is_exact_for_column(filter: &Filter, target_column: &str) ->
         _ => false,
     }
 }
-
 fn try_execute_indexed_document_projection(
     db: &RedDB,
     query: &TableQuery,
@@ -4539,7 +4492,6 @@ fn try_execute_indexed_document_projection(
         normalized_filter = owned;
         &normalized_filter
     };
-
     if idx_store.has_unique_index(&query.table) {
         if let Some((col, value_bytes, value, idx)) =
             super::helpers::find_unique_hash_only_equality_index(filter, &query.table, idx_store)
@@ -4571,7 +4523,6 @@ fn try_execute_indexed_document_projection(
             }
         }
     }
-
     let prefix_range = like_prefix_candidates(db, &query.table, filter);
     let lookup_filter = prefix_range.as_ref().unwrap_or(filter);
     let defer_btree_to_hash =
@@ -4609,7 +4560,6 @@ fn try_execute_indexed_document_projection(
         }
         return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
     }
-
     if let Some((value_bytes, idx)) =
         equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
     {
@@ -4636,7 +4586,6 @@ fn try_execute_indexed_document_projection(
             }
         }
     }
-
     if let Some((column, values, idx)) =
         super::helpers::find_hash_in_conjunct(filter, &query.table, idx_store)
     {
@@ -4651,10 +4600,8 @@ fn try_execute_indexed_document_projection(
             }
         }
     }
-
     Ok(None)
 }
-
 fn materialize_order_by_computed_keys(
     db: &RedDB,
     records: &mut [UnifiedRecord],
@@ -4716,7 +4663,6 @@ fn materialize_order_by_computed_keys(
         }
     }
 }
-
 pub(crate) fn execute_runtime_canonical_table_node(
     db: &RedDB,
     node: &crate::storage::query::planner::CanonicalLogicalNode,
@@ -4725,7 +4671,6 @@ pub(crate) fn execute_runtime_canonical_table_node(
     let _projected_decode = projected_decode::enter_query_scope(db, context.query);
     execute_table_node_with_input(db, node, context, None)
 }
-
 pub(super) enum OrderedInput<'a> {
     Interval {
         seen: &'a std::cell::RefCell<std::collections::HashSet<EntityId>>,
@@ -4733,7 +4678,6 @@ pub(super) enum OrderedInput<'a> {
     },
     Filtered(std::cell::Cell<Vec<UnifiedRecord>>),
 }
-
 pub(super) fn execute_table_node_with_input(
     db: &RedDB,
     node: &crate::storage::query::planner::CanonicalLogicalNode,
@@ -4751,7 +4695,6 @@ pub(super) fn execute_table_node_with_input(
         context.query,
     )
 }
-
 struct RuntimeTablePlanHost<'a, 'b> {
     db: &'a RedDB,
     context: &'a RuntimeTableExecutionContext<'b>,
@@ -4854,7 +4797,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     .store()
                     .get_collection(context.query.table.as_str())
                     .ok_or_else(|| RedDBError::NotFound(context.query.table.clone()))?;
-
                 let filter = effective_filter.as_ref().ok_or_else(|| {
                     RedDBError::internal("canonical filtered scan selected without a WHERE clause")
                 })?;
@@ -4862,7 +4804,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let table_alias = context.table_alias;
                 let limit = table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
-
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
                         matches!(
@@ -4886,7 +4827,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 );
                 let schema_col_indices =
                     schema_col_indices_for(schema_arc.as_deref().map(Vec::as_slice), &select_cols);
-
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let stored = StoredRows::of(db, table_name);
                 let mut rejected = 0;
@@ -5018,7 +4958,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 return lookup_point_entity_record(db, &context.query.table, entity_id).map(Some);
             }
         }
-
         Ok(None)
     }
     fn filter_records(
@@ -5165,7 +5104,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         RedDBError::Query(message)
     }
 }
-
 fn visit_filter_doc_fields(filter: &Filter, f: &mut impl FnMut(Option<&FieldRef>) -> bool) -> bool {
     match filter {
         Filter::Compare { field, .. }
@@ -5187,7 +5125,6 @@ fn visit_filter_doc_fields(filter: &Filter, f: &mut impl FnMut(Option<&FieldRef>
         Filter::Not(inner) => visit_filter_doc_fields(inner, f),
     }
 }
-
 fn visit_expr_doc_fields(expr: &Expr, f: &mut impl FnMut(Option<&FieldRef>) -> bool) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Parameter { .. } => false,
@@ -5220,7 +5157,6 @@ fn visit_expr_doc_fields(expr: &Expr, f: &mut impl FnMut(Option<&FieldRef>) -> b
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => f(None),
     }
 }
-
 fn runtime_record_carries_filter_document_roots(
     record: &UnifiedRecord,
     filter: &Filter,
@@ -5246,7 +5182,6 @@ fn runtime_record_carries_filter_document_roots(
                 .is_some_and(|root| record.get(root.as_str()).is_some())
         })
 }
-
 pub(super) fn runtime_projections_use_document_path(
     projections: &[Projection],
     query: &TableQuery,
@@ -5263,13 +5198,11 @@ pub(super) fn runtime_projections_use_document_path(
         Projection::Function(_, _) | Projection::All | Projection::Window { .. } => false,
     })
 }
-
 fn runtime_filter_uses_document_path(filter: &Filter, query: &TableQuery) -> bool {
     visit_filter_doc_fields(filter, &mut |field| {
         field.is_none_or(|f| runtime_field_ref_uses_document_path(f, query))
     })
 }
-
 fn runtime_field_ref_uses_document_path(field: &FieldRef, query: &TableQuery) -> bool {
     match field {
         FieldRef::TableColumn { table, column } => {
@@ -5281,7 +5214,6 @@ fn runtime_field_ref_uses_document_path(field: &FieldRef, query: &TableQuery) ->
         _ => false,
     }
 }
-
 fn global_attribute_scan_shape(query: &TableQuery, projections: &[Projection]) -> bool {
     is_universal_query_source(&query.table)
         && query.group_by.is_empty()
@@ -5296,7 +5228,6 @@ fn global_attribute_scan_shape(query: &TableQuery, projections: &[Projection]) -
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
 }
-
 fn universal_candidate_collections_for_filter(
     db: &RedDB,
     query: &TableQuery,
@@ -5310,7 +5241,6 @@ fn universal_candidate_collections_for_filter(
     }
     fields.sort();
     fields.dedup();
-
     Some(
         db.store()
             .list_collections()
@@ -5319,7 +5249,6 @@ fn universal_candidate_collections_for_filter(
             .collect(),
     )
 }
-
 fn visit_universal_filter_field_roots(
     filter: &Filter,
     query: &TableQuery,
@@ -5346,7 +5275,6 @@ fn visit_universal_filter_field_roots(
         Filter::Or(_, _) | Filter::Not(_) | Filter::CompareExpr { .. } => false,
     }
 }
-
 fn visit_universal_filter_field_root(
     field: &FieldRef,
     query: &TableQuery,
@@ -5370,7 +5298,6 @@ fn visit_universal_filter_field_root(
     visit(root);
     true
 }
-
 fn is_universal_runtime_field(field: &str) -> bool {
     matches!(
         field,
@@ -5394,7 +5321,6 @@ fn is_universal_runtime_field(field: &str) -> bool {
             | "red_sequence_id"
     )
 }
-
 fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[String]) -> bool {
     use crate::catalog::{CollectionModel, SchemaMode};
     let Some(contract) = db.collection_contract_arc(collection) else {
@@ -5408,7 +5334,6 @@ fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[
     {
         return true;
     }
-
     fields.iter().all(|field| {
         contract
             .declared_columns
@@ -5416,7 +5341,6 @@ fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[
             .any(|column| column.name.eq_ignore_ascii_case(field))
     })
 }
-
 #[cfg(test)]
 mod tests {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -5427,45 +5351,38 @@ mod tests {
     use reddb_rql::ast::{CompareOp, FieldRef, Filter, QueryExpr};
     use reddb_types::Value;
     use std::sync::Arc;
-
     fn rt() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     fn exec_all(rt: &RedDBRuntime, stmts: &[&str]) {
         for sql in stmts {
             rt.exec(sql);
         }
     }
-
     fn parse_table_query(sql: &str) -> super::TableQuery {
         let QueryExpr::Table(q) = reddb_rql::parser::parse(sql).unwrap().query else {
             panic!("{sql}");
         };
         q
     }
-
     fn parse_multi_table_query(sql: &str) -> super::TableQuery {
         let QueryExpr::Table(q) = reddb_rql::modes::parse_multi(sql).unwrap() else {
             panic!("{sql}");
         };
         q
     }
-
     fn bounded_opts(path: &std::path::Path) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0)
     }
-
     fn col_vals(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<Value> {
         rt.rows(sql)
             .iter()
             .map(|r| r.get(col).cloned().unwrap_or(Value::Null))
             .collect()
     }
-
     fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
         rt.rows(sql)
             .iter()
@@ -5475,7 +5392,6 @@ mod tests {
             })
             .collect()
     }
-
     fn int_vals(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
         rt.rows(sql)
             .iter()
@@ -5485,7 +5401,6 @@ mod tests {
             })
             .collect()
     }
-
     fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
         match rt.rows(&format!("SELECT rid FROM {table} WHERE id = {id}"))[0].get("rid") {
             Some(Value::UnsignedInteger(id)) => *id,
@@ -5493,7 +5408,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     fn snapshot_ctx(rt: &RedDBRuntime) -> (crate::runtime::impl_core::SnapshotContext, impl Sized) {
         let (mut ctx, retention) = rt.native_read_snapshot().unwrap();
         let hides = ctx.manager.snapshot_hides_real_writers(&ctx.snapshot);
@@ -5501,7 +5415,6 @@ mod tests {
         ctx.hidden_writers_only = hides;
         (ctx, retention)
     }
-
     fn run_conn_tx(rt: &RedDBRuntime, conn_id: u64, stmts: &[&str]) {
         let rt = rt.clone();
         let stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
@@ -5515,7 +5428,6 @@ mod tests {
         .join()
         .unwrap();
     }
-
     fn seed_payload_table(
         rt: &RedDBRuntime,
         table: &str,
@@ -5547,7 +5459,6 @@ mod tests {
             manager.insert(entity).unwrap();
         }
     }
-
     fn rewire_org_posting(
         rt: &RedDBRuntime,
         table: &str,
@@ -5599,7 +5510,6 @@ mod tests {
             _ => unreachable!(),
         }
     }
-
     #[test]
     fn document_index_hint_preserves_candidates_without_expanding_rows() {
         use crate::storage::query::planner::QueryPlanner;
@@ -5624,7 +5534,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn filtered_pagination_applies_the_window_after_sorting() {
         let runtime = rt();
@@ -5702,7 +5611,6 @@ mod tests {
             &[4, 5, 6],
         );
     }
-
     #[test]
     fn point_lookup_honors_empty_pagination_windows() {
         let runtime = rt();
@@ -5735,7 +5643,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn filtered_and_computed_top_k_match_the_full_ordered_result() {
         let runtime = rt();
@@ -5786,7 +5693,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn cold_published_table_reads_match_resident_sql_results() {
         use crate::storage::engine::BTree;
@@ -5884,7 +5790,6 @@ mod tests {
             .to_string()
             .contains("read memory limit"));
     }
-
     #[test]
     fn filtered_aliases_keep_implicit_and_quoted_predicate_inputs() {
         let runtime = rt();
@@ -5917,7 +5822,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn projected_filtered_scans_do_not_clone_unreturned_payloads() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -5991,7 +5895,6 @@ mod tests {
             assert!(measured.allocated_bytes <= baseline.allocated_bytes + 1024 * 1024);
         }
     }
-
     #[test]
     fn indexed_projections_do_not_clone_unreturned_payloads() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -6071,7 +5974,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn indexed_candidates_preserve_order_windows_and_errors_across_segments() {
         let runtime = rt();
@@ -6168,7 +6070,6 @@ mod tests {
         .unwrap()
         .is_empty());
     }
-
     #[test]
     fn index_entries_of_deleted_rows_cost_one_walk_for_all() {
         use crate::storage::unified::store::ROW_VERSION_WALKS;
@@ -6218,7 +6119,6 @@ mod tests {
             ids.len() == 150 && ids.iter().all(|id| live.contains(id)) && (1..=2).contains(&walks)
         );
     }
-
     #[test]
     fn indexed_queries_follow_stale_mvcc_postings_to_the_visible_head() {
         let runtime = rt();
@@ -6267,7 +6167,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn dangling_hash_and_btree_postings_fall_back_to_the_authoritative_scan() {
         let runtime = rt();
@@ -6313,7 +6212,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn indexed_compact_rows_restore_schema_and_selected_payloads() {
         let runtime = rt();
@@ -6366,7 +6264,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn canonical_table_plan_keeps_ordering_projection_and_wide_bounds() {
         let runtime = rt();
@@ -6389,7 +6286,6 @@ mod tests {
             .rows("SELECT id * 2 AS doubled FROM plan_values LIMIT 9223372036854775807 OFFSET 9223372036854775807")
             .is_empty());
     }
-
     #[test]
     fn document_rid_lookup_survives_paged_checkpoint_and_reopen() {
         let directory = tempfile::tempdir().unwrap();
@@ -6439,7 +6335,6 @@ mod tests {
         drop((manager, store, runtime));
         assert_reads(&open());
     }
-
     #[test]
     fn sql_hash_equality_uses_registered_candidates_before_and_after_reopen() {
         let directory = tempfile::tempdir().unwrap();
@@ -6492,7 +6387,6 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[test]
     fn integer_equality_probes_the_index_only_for_lossless_float_literals() {
         use crate::runtime::index_store::HASH_INDEX_SEARCHES;
@@ -6531,7 +6425,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn document_candidate_lookup_matches_the_indexed_path() {
         let runtime = rt();
@@ -6560,7 +6453,6 @@ mod tests {
             (1, Some(&Value::text("error")))
         );
     }
-
     #[test]
     fn document_candidate_lookup_preserves_mixed_numeric_types_and_body_alias() {
         let runtime = rt();
@@ -6624,7 +6516,6 @@ mod tests {
             vec![Value::text("error")]
         );
     }
-
     #[test]
     fn hash_miss_keeps_sql_numeric_equality_fallback() {
         let runtime = rt();
@@ -6640,7 +6531,6 @@ mod tests {
         runtime.exec("CREATE INDEX numeric_hash_n ON numeric_hash (n) USING HASH");
         assert_eq!(col_vals(&runtime, sql, "item"), vec![Value::text("answer")]);
     }
-
     #[test]
     fn like_prefix_declines_escaped_mixed_and_unbounded_patterns() {
         let runtime = rt();
@@ -6671,7 +6561,6 @@ mod tests {
         assert!(candidates("id", "1%").is_none());
         assert!(candidates("label", "user1038%").is_some());
     }
-
     #[test]
     fn where_arithmetic_errors_do_not_switch_evaluators() {
         let rt = rt();
@@ -6691,7 +6580,6 @@ mod tests {
             .to_string()
             .contains("division by zero"));
     }
-
     #[test]
     fn where_sparse_document_fields_are_null_without_hiding_errors() {
         let rt = rt();
@@ -6728,7 +6616,6 @@ mod tests {
             .to_string()
             .contains("unknown column"));
     }
-
     #[test]
     fn where_omitted_nullable_columns_are_null_before_enrichment() {
         let rt = rt();
@@ -6755,7 +6642,6 @@ mod tests {
             .to_string()
             .contains("division by zero"));
     }
-
     #[test]
     fn covered_sorted_index_rejects_tombstoned_stale_candidate() {
         let rt = rt();
@@ -6790,7 +6676,6 @@ mod tests {
         assert!(indexed == scanned && indexed.is_empty());
         clear_current_connection_id();
     }
-
     #[test]
     fn vector_filters_match_projected_content() {
         let rt = rt();
@@ -6823,7 +6708,6 @@ mod tests {
             2
         );
     }
-
     fn assert_b127_row(rt: &RedDBRuntime, predicate: &str, expected: Option<(i64, u64, i64)>) {
         let sql = format!("SELECT id, rid, amount FROM b127_items WHERE {predicate}");
         let actual: Vec<_> = rt
@@ -6844,7 +6728,6 @@ mod tests {
             .collect();
         assert_eq!(actual.as_slice(), expected.as_slice());
     }
-
     fn check_b127_rid_reads(rt: &RedDBRuntime, id: i64, logical_id: u64, amount: i64) {
         for cache in [false, true] {
             rt.exec(&format!(
@@ -6874,7 +6757,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b127_resident_logical_rid_survives_update_and_vacuum() {
         let rt = rt();
@@ -6899,7 +6781,6 @@ mod tests {
         check_b127_rid_reads(&rt, 1, original, 99);
         clear_current_connection_id();
     }
-
     #[test]
     fn b127_paged_logical_rids_with_resident_overlay() {
         let dir = tempfile::tempdir().unwrap();
@@ -6946,18 +6827,15 @@ mod tests {
         check_b127_rid_reads(&rt, 17, original, 170);
         clear_current_connection_id();
     }
-
     thread_local! {
         static SCAN_RACE: std::cell::Cell<Option<(RedDBRuntime, usize, usize)>> =
             const { std::cell::Cell::new(None) };
     }
-
     fn insert_document(runtime: &RedDBRuntime, seq: usize) {
         runtime.exec(&format!(
             r#"INSERT INTO race_docs DOCUMENT VALUES ({{"seq":{seq},"marker":"match"}})"#
         ));
     }
-
     pub(super) fn after_universal_scan() {
         let Some((runtime, next, passes)) = SCAN_RACE.take() else {
             return;
@@ -6969,7 +6847,6 @@ mod tests {
         }
         SCAN_RACE.set(Some((runtime, next, passes + 1)));
     }
-
     fn scan_test_mode(test: &str) -> Option<bool> {
         const CHILD: &str = "REDDB_B131_TEST_MODE";
         let Ok(mode) = std::env::var(CHILD) else {
@@ -6991,7 +6868,6 @@ mod tests {
         assert_eq!(super::universal_scan_once_enabled(), enabled);
         Some(enabled)
     }
-
     #[test]
     fn b131_universal_scan_during_document_writes() {
         let Some(enabled) = scan_test_mode("b131_universal_scan_during_document_writes") else {
@@ -7009,7 +6885,6 @@ mod tests {
         insert_document(&runtime, 1);
         check_document_scan_race(&runtime, enabled);
     }
-
     #[test]
     fn b131b_reopened_universal_scan_with_unrelated_paged_hash() {
         let Some(enabled) =

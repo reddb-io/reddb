@@ -46,7 +46,6 @@ fn row_event_payload_uses_public_item_identity() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE users (id INT, email TEXT) WITH EVENTS");
     exec(&rt, "QUEUE GROUP CREATE users_events evt_readers");
-
     let inserted = exec(
         &rt,
         "INSERT INTO users (id, email) VALUES (42, 'ada@example.com') RETURNING rid",
@@ -56,9 +55,7 @@ fn row_event_payload_uses_public_item_identity() {
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
         other => panic!("{other:?}"),
     };
-
     let payload = read_event_payload(&rt, "users_events");
-
     assert_eq!(payload["collection"], "users");
     assert_eq!(payload["kind"], "row");
     assert_eq!(payload["rid"].as_u64(), Some(rid));
@@ -71,7 +68,6 @@ fn row_delete_event_payload_uses_public_item_identity() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE users (id INT, email TEXT) WITH EVENTS");
     exec(&rt, "QUEUE GROUP CREATE users_events evt_readers");
-
     let inserted = exec(
         &rt,
         "INSERT INTO users (id, email) VALUES (7, 'del@example.com') RETURNING rid",
@@ -82,10 +78,8 @@ fn row_delete_event_payload_uses_public_item_identity() {
         other => panic!("{other:?}"),
     };
     let _ = read_event_payload(&rt, "users_events");
-
     exec(&rt, "DELETE FROM users WHERE id = 7");
     let payload = read_event_payload(&rt, "users_events");
-
     assert_eq!(payload["op"], "delete");
     assert_eq!(payload["collection"], "users");
     assert_eq!(payload["kind"], "row");
@@ -107,9 +101,7 @@ fn cdc_changes_payload_uses_public_item_identity_for_kv() {
         other => panic!("{other:?}"),
     };
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/changes?since_lsn=0&limit=10");
-
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     let event = body["events"]

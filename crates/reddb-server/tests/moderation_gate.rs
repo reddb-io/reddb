@@ -125,7 +125,6 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
     assert!(stats.attached >= 1, "{:?}", consumer.dead_letters());
     assert_eq!(consumer.pending_len(), 0);
     assert_eq!(row_count(&rt, "SELECT * FROM msgs"), 1);
-
     assert!(rt.get_collection_entity("msgs", id).unwrap().is_some());
     let again = consumer.tick(&rt, 2_000).expect("");
     assert_eq!(again.ingested, 0);
@@ -174,7 +173,6 @@ fn quarantine_reject_hard_delete_removes_row() {
     rt.exec(&format!(
         "INSERT INTO ephemeral (id, body) VALUES (1, 'bad {TOXIC_MARKER} stuff')"
     ));
-
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,

@@ -324,7 +324,6 @@ fn win_grouped_insert_cost() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use reddb_server::storage::EmbeddedRdbArtifact;
     use std::sync::Barrier;
-
     const BASE: usize = 2_750_000;
     const ROWS: usize = 256;
     let path = std::path::PathBuf::from(std::env::var_os("GROUP_INSERT_PATH").expect(""));

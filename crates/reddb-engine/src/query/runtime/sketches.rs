@@ -50,7 +50,6 @@ impl HyperLogLog {
     pub fn new() -> Self {
         Self::with_precision(DEFAULT_HLL_PRECISION).expect("default HLL precision is valid")
     }
-
     pub fn with_precision(precision: u8) -> Option<Self> {
         if !(MIN_HLL_PRECISION..=MAX_HLL_PRECISION).contains(&precision) {
             return None;
@@ -60,11 +59,9 @@ impl HyperLogLog {
             registers: vec![0u8; 1usize << precision],
         })
     }
-
     pub fn precision(&self) -> u8 {
         self.precision
     }
-
     pub fn add(&mut self, data: &[u8]) {
         let hash = Self::hash(data);
         let precision = self.precision as u32;
@@ -75,7 +72,6 @@ impl HyperLogLog {
             self.registers[index] = rho;
         }
     }
-
     pub fn count(&self) -> u64 {
         let m = self.registers.len() as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
@@ -99,7 +95,6 @@ impl HyperLogLog {
         }
         raw_estimate as u64
     }
-
     pub fn try_merge(&mut self, other: &Self) -> Result<(), SketchMergeError> {
         if self.precision != other.precision {
             return Err(SketchMergeError::IncompatiblePrecision {
@@ -119,15 +114,12 @@ impl HyperLogLog {
         }
         Ok(())
     }
-
     pub fn merge(&mut self, other: &Self) {
         let _ = self.try_merge(other);
     }
-
     pub fn as_bytes(&self) -> &[u8] {
         &self.registers
     }
-
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         let precision = bytes.len().checked_ilog2()? as u8;
         if 1usize << precision != bytes.len()
@@ -140,7 +132,6 @@ impl HyperLogLog {
             registers: bytes,
         })
     }
-
     fn hash(data: &[u8]) -> u64 {
         let mut hash = 0xcbf29ce484222325u64;
         for &byte in data {
@@ -183,7 +174,6 @@ impl TDigest {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_compression(compression: f64) -> Self {
         let c = compression.max(10.0);
         Self {
@@ -196,15 +186,12 @@ impl TDigest {
             max: f64::NEG_INFINITY,
         }
     }
-
     pub fn is_empty(&self) -> bool {
         self.total_weight == 0.0
     }
-
     pub fn add(&mut self, value: f64) {
         self.add_weighted(value, 1.0);
     }
-
     pub fn add_weighted(&mut self, value: f64, weight: f64) {
         if !value.is_finite() || weight <= 0.0 {
             return;
@@ -224,7 +211,6 @@ impl TDigest {
             self.flush();
         }
     }
-
     fn flush(&mut self) {
         if self.buffer.is_empty() {
             return;
@@ -240,7 +226,6 @@ impl TDigest {
         self.centroids = compact_centroids(&merged, self.compression, self.total_weight);
         self.buffer.clear();
     }
-
     pub fn merge(&mut self, other: &Self) {
         if other.is_empty() {
             return;
@@ -256,7 +241,6 @@ impl TDigest {
         self.buffer.extend_from_slice(&other.buffer);
         self.flush();
     }
-
     pub fn quantile(&self, q: f64) -> Option<f64> {
         if self.is_empty() {
             return None;
@@ -293,7 +277,6 @@ impl TDigest {
         }
         Some(snapshot.max)
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut snapshot = self.clone();
         snapshot.flush();
@@ -311,7 +294,6 @@ impl TDigest {
         }
         out
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 40 || &bytes[0..4] != TDIGEST_MAGIC {
             return None;
@@ -389,14 +371,12 @@ impl SpaceSavingTopK {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(16),
             counts: HashMap::new(),
         }
     }
-
     pub fn add(&mut self, item: String, count: u64) {
         if count == 0 {
             return;
@@ -419,13 +399,11 @@ impl SpaceSavingTopK {
             self.counts.insert(item, min_val.saturating_add(count));
         }
     }
-
     pub fn merge(&mut self, other: &Self) {
         for (item, &count) in &other.counts {
             self.add(item.clone(), count);
         }
     }
-
     pub fn top_k(&self, k: usize) -> Vec<(String, u64)> {
         let mut entries: Vec<(String, u64)> =
             self.counts.iter().map(|(k, &v)| (k.clone(), v)).collect();
@@ -433,7 +411,6 @@ impl SpaceSavingTopK {
         entries.truncate(k);
         entries
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(TOPK_MAGIC);
@@ -447,7 +424,6 @@ impl SpaceSavingTopK {
         }
         out
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 12 || &bytes[0..4] != TOPK_MAGIC {
             return None;
@@ -483,7 +459,6 @@ impl SpaceSavingTopK {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn hll_roundtrip_and_merge_match_union() {
         let mut a = HyperLogLog::new();
@@ -500,7 +475,6 @@ mod tests {
         let est = merged.count();
         assert!((720..=780).contains(&est));
     }
-
     #[test]
     fn tdigest_binary_roundtrip_and_merge() {
         let mut a = TDigest::new();
@@ -519,7 +493,6 @@ mod tests {
         assert!((480.0..=520.0).contains(&p50));
         assert!((975.0..=1000.0).contains(&p99));
     }
-
     #[test]
     fn topk_tracks_heavy_hitters_and_merges() {
         let mut a = SpaceSavingTopK::new();
@@ -541,7 +514,6 @@ mod tests {
         let top = merged.top_k(2);
         assert_eq!(top, vec![("US".to_string(), 70), ("BR".to_string(), 50)]);
     }
-
     #[test]
     fn hll_empty_single_precision_bounds_and_corrupt_decode() {
         let empty = HyperLogLog::new();
@@ -549,16 +521,13 @@ mod tests {
         let decoded_empty = HyperLogLog::from_bytes(empty.as_bytes().to_vec()).unwrap();
         assert_eq!(decoded_empty, empty);
         assert_eq!(decoded_empty.count(), 0);
-
         let mut single = HyperLogLog::new();
         single.add(b"only-user");
         assert_eq!(single.count(), 1);
-
         let mut empty_plus_single = HyperLogLog::new();
         empty_plus_single.merge(&single);
         assert_eq!(empty_plus_single, single);
         assert_eq!(empty_plus_single.count(), 1);
-
         let mut single_plus_empty = single.clone();
         single_plus_empty.merge(&empty);
         assert_eq!(single_plus_empty, single);
@@ -578,7 +547,6 @@ mod tests {
         assert!(HyperLogLog::from_bytes(vec![0u8; 100]).is_none());
         assert!(HyperLogLog::from_bytes(vec![0u8; 1 << 19]).is_none());
     }
-
     #[test]
     fn hll_merge_is_associative_commutative_and_idempotent() {
         let mut a = HyperLogLog::with_precision(12).unwrap();
@@ -600,7 +568,6 @@ mod tests {
         assert_eq!(ab, ba);
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
-
         let mut bc = b.clone();
         bc.merge(&c);
         let mut a_bc = a.clone();
@@ -610,7 +577,6 @@ mod tests {
         aa.merge(&a);
         assert_eq!(aa, a);
     }
-
     #[test]
     fn tdigest_empty_single_extremes_and_corrupt_decode() {
         let empty = TDigest::new();
@@ -634,11 +600,9 @@ mod tests {
         assert_eq!(single.quantile(1.0), Some(42.5));
         assert_eq!(single.quantile(-1.0), Some(42.5));
         assert_eq!(single.quantile(2.0), Some(42.5));
-
         let mut empty_plus_single = TDigest::new();
         empty_plus_single.merge(&single);
         assert_eq!(empty_plus_single.quantile(0.5), Some(42.5));
-
         let mut single_plus_empty = single.clone();
         single_plus_empty.merge(&empty);
         assert_eq!(single_plus_empty.quantile(0.5), Some(42.5));
@@ -650,24 +614,19 @@ mod tests {
         let mut trailing = valid.clone();
         trailing.push(0xAA);
         assert!(TDigest::from_bytes(&trailing).is_none());
-
         let mut bad_magic = valid.clone();
         bad_magic[0] = b'X';
         assert!(TDigest::from_bytes(&bad_magic).is_none());
-
         let mut zero_compression = valid.clone();
         zero_compression[4..12].copy_from_slice(&0.0f64.to_le_bytes());
         assert!(TDigest::from_bytes(&zero_compression).is_none());
-
         let mut nan_mean = valid.clone();
         nan_mean[40..48].copy_from_slice(&f64::NAN.to_le_bytes());
         assert!(TDigest::from_bytes(&nan_mean).is_none());
-
         let mut zero_weight = valid;
         zero_weight[48..56].copy_from_slice(&0.0f64.to_le_bytes());
         assert!(TDigest::from_bytes(&zero_weight).is_none());
     }
-
     #[test]
     fn tdigest_merge_associativity_and_commutativity() {
         let mut a = TDigest::new();
@@ -697,12 +656,10 @@ mod tests {
         }
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
-
         let mut bc = b.clone();
         bc.merge(&c);
         let mut a_bc = a.clone();
         a_bc.merge(&bc);
-
         assert_eq!(ab_c.quantile(0.0), Some(1.0));
         assert_eq!(a_bc.quantile(0.0), Some(1.0));
         assert_eq!(ab_c.quantile(1.0), Some(900.0));
@@ -715,7 +672,6 @@ mod tests {
             assert!((v1 - v_direct).abs() <= 10.0);
         }
     }
-
     #[test]
     fn topk_empty_single_tiebreak_eviction_merge_and_corrupt_decode() {
         let mut empty = SpaceSavingTopK::new();
@@ -745,13 +701,11 @@ mod tests {
         let mut c = SpaceSavingTopK::new();
         c.add("x".into(), 2);
         c.add("z".into(), 6);
-
         let mut ab = a.clone();
         ab.merge(&b);
         let mut ba = b.clone();
         ba.merge(&a);
         assert_eq!(ab.top_k(10), ba.top_k(10));
-
         let mut ab_c = ab;
         ab_c.merge(&c);
         let mut bc = b;
@@ -793,7 +747,6 @@ mod tests {
         bad_utf8.extend_from_slice(&1u64.to_le_bytes());
         assert!(SpaceSavingTopK::from_bytes(&bad_utf8).is_none());
     }
-
     #[test]
     fn hll_try_merge_succeeds_on_matching_and_fails_closed_on_mismatched_precision() {
         let mut a = HyperLogLog::with_precision(12).expect("");
@@ -808,13 +761,11 @@ mod tests {
         expected.merge(&b);
         a.try_merge(&b).expect("");
         assert_eq!(a, expected);
-
         let mut p10 = HyperLogLog::with_precision(10).expect("");
         p10.add(b"region-a");
         let before = p10.clone();
         let mut p12 = HyperLogLog::with_precision(12).expect("");
         p12.add(b"region-b");
-
         let err = p10
             .try_merge(&p12)
             .expect_err("invariant: mismatched HLL precisions must fail closed");

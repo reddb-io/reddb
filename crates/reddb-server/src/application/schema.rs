@@ -71,22 +71,18 @@ impl<'a, P: RuntimeSchemaPort + ?Sized> SchemaUseCases<'a, P> {
     pub fn new(runtime: &'a P) -> Self {
         Self { runtime }
     }
-
     pub fn create_table(&self, input: CreateTableInput) -> RedDBResult<RuntimeQueryResult> {
         self.runtime.create_table(input)
     }
-
     pub fn drop_table(&self, input: DropTableInput) -> RedDBResult<RuntimeQueryResult> {
         self.runtime.drop_table(input)
     }
-
     pub fn create_timeseries(
         &self,
         input: CreateTimeSeriesInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.runtime.create_timeseries(input)
     }
-
     pub fn drop_timeseries(&self, input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult> {
         self.runtime.drop_timeseries(input)
     }

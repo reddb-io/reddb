@@ -17,13 +17,11 @@ fn add_then_drop_analytics_round_trips_the_view() {
     assert!(format!("{err:?}").contains("not enabled"));
     rt.exec("ALTER GRAPH g ADD ANALYTICS (communities)");
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Communities]);
-
     let view = run_view(&rt, "SELECT * FROM g.communities");
     assert_eq!(view.columns, vec!["node_id", "community_id"]);
     assert_eq!(view.records.len(), 6);
     rt.exec("ALTER GRAPH g DROP ANALYTICS communities");
     assert!(enabled_outputs(&rt).is_empty());
-
     let err = rt.exec_err("SELECT * FROM g.communities");
     assert!(format!("{err:?}").contains("not enabled"));
 }
@@ -35,7 +33,6 @@ fn add_analytics_is_idempotent() {
     rt.exec("CREATE GRAPH g");
     rt.exec("ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5))");
     rt.exec("ALTER GRAPH g ADD ANALYTICS (communities (using = label_propagation))");
-
     let config = analytics_config(&rt);
     assert_eq!(config.len(), 1);
     assert_eq!(config[0].output, AnalyticsOutput::Communities);
@@ -48,7 +45,6 @@ fn drop_absent_analytics_is_a_clear_error() {
     let db = PersistentDbPath::new("issue_801_drop_absent");
     let rt = db.open_runtime();
     rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
-
     let err = rt.exec_err("ALTER GRAPH g DROP ANALYTICS communities");
     let message = format!("{err:?}");
     assert!(message.contains("not enabled"));
@@ -66,7 +62,6 @@ fn analytics_mutations_survive_restart() {
         );
         rt.exec("ALTER GRAPH g DROP ANALYTICS components");
     }
-
     let rt = db.open_runtime();
     let config = analytics_config(&rt);
     assert_eq!(

@@ -49,7 +49,6 @@ fn seed(rt: &RedDBRuntime, collection: &str) -> u64 {
 fn update_documents_where_id_matches_by_logical_id() {
     let rt = runtime();
     let alpha_id = seed(&rt, "issue1363_update_id");
-
     let updated = exec(
         &rt,
         &format!(
@@ -72,7 +71,6 @@ fn update_documents_where_id_matches_by_logical_id() {
 fn update_documents_where_body_field_matches() {
     let rt = runtime();
     seed(&rt, "issue1363_update_body");
-
     let updated = exec(
         &rt,
         "UPDATE issue1363_update_body SET score += 1 \
@@ -87,14 +85,12 @@ fn update_documents_where_body_field_matches() {
 fn select_documents_filters_by_id_and_body_field() {
     let rt = runtime();
     let alpha_id = seed(&rt, "issue1363_select");
-
     let by_id = exec(
         &rt,
         &format!("SELECT name FROM issue1363_select WHERE id = {alpha_id}"),
     );
     assert_eq!(by_id.result.records.len(), 1);
     assert_eq!(text_field(&by_id.result.records[0], "name"), "alpha");
-
     let by_body = exec(
         &rt,
         "SELECT name FROM issue1363_select WHERE body.category = 'inactive'",
@@ -107,13 +103,11 @@ fn select_documents_filters_by_id_and_body_field() {
 fn delete_documents_filters_by_id() {
     let rt = runtime();
     let alpha_id = seed(&rt, "issue1363_delete_id");
-
     let deleted = exec(
         &rt,
         &format!("DELETE FROM issue1363_delete_id WHERE id = {alpha_id}"),
     );
     assert_eq!(deleted.affected_rows, 1);
-
     let remaining = exec(&rt, "SELECT name FROM issue1363_delete_id");
     assert_eq!(remaining.result.records.len(), 1);
     assert_eq!(text_field(&remaining.result.records[0], "name"), "beta");
@@ -123,13 +117,11 @@ fn delete_documents_filters_by_id() {
 fn delete_documents_filters_by_body_field() {
     let rt = runtime();
     seed(&rt, "issue1363_delete_body");
-
     let deleted = exec(
         &rt,
         "DELETE FROM issue1363_delete_body WHERE body.category = 'active'",
     );
     assert_eq!(deleted.affected_rows, 1);
-
     let remaining = exec(&rt, "SELECT name FROM issue1363_delete_body");
     assert_eq!(remaining.result.records.len(), 1);
     assert_eq!(text_field(&remaining.result.records[0], "name"), "beta");
@@ -139,19 +131,16 @@ fn delete_documents_filters_by_body_field() {
 fn no_match_reports_zero_not_error() {
     let rt = runtime();
     seed(&rt, "issue1363_nomatch");
-
     let update = exec(
         &rt,
         "UPDATE issue1363_nomatch SET score += 1 WHERE id = 99999999",
     );
     assert_eq!(update.affected_rows, 0);
-
     let delete = exec(
         &rt,
         "DELETE FROM issue1363_nomatch WHERE body.category = 'missing'",
     );
     assert_eq!(delete.affected_rows, 0);
-
     let select = exec(
         &rt,
         "SELECT name FROM issue1363_nomatch WHERE id = 99999999",
@@ -173,7 +162,6 @@ fn body_id_field_wins_over_logical_id_alias() {
         &rt,
         r#"INSERT INTO issue1363_own_id DOCUMENT VALUES ({"id":8,"name":"eight"})"#,
     );
-
     let page = exec(&rt, "SELECT name FROM issue1363_own_id WHERE id = 7");
     assert_eq!(page.result.records.len(), 1);
     assert_eq!(text_field(&page.result.records[0], "name"), "seven");

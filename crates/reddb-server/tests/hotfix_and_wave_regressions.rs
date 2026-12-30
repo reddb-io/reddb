@@ -18,7 +18,6 @@ fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrop
     rt.exec("UPDATE labels SET name = 'd''água' WHERE id = 1");
     rt.exec("UPDATE labels SET name = 'd''água' WHERE id = 2");
     rt.exec("UPDATE labels SET name = 'São Paulo''s café''s ação 🚀' WHERE id = 3");
-
     let rows = rt.exec("SELECT id, name FROM labels ORDER BY id ASC");
     assert_eq!(
         rows.result.records[0].get("name"),
@@ -106,7 +105,6 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("");
     let rt = RedDBRuntime::with_options(opts).expect("");
-
     rt.exec("CREATE DOCUMENT docs");
     rt.exec(
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"alice","score":30,"service":{"tier":"gold"}})"#,
@@ -129,14 +127,12 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
     );
     rt.exec("CREATE UNIQUE INDEX idx_score ON docs (score) USING BTREE");
     rt.exec("CREATE INDEX idx_tier ON docs (service.tier) USING BTREE");
-
     let lookup = rt.exec("SELECT name FROM docs WHERE score = 50");
     assert_eq!(lookup.result.records.len(), 1);
     assert_eq!(
         lookup.result.records[0].get("name"),
         Some(&Value::text("carol"))
     );
-
     let dup_insert = rt.execute_query(
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"dave","score":30,"service":{"tier":"bronze"}})"#,
     );
@@ -152,7 +148,6 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
         .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_auto_checkpoint(0);
-
     let first_vac_size;
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("");
@@ -218,7 +213,6 @@ fn wave1_sql_update_preserves_columnar_schema_no_phantom_key_and_join_parity() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, score BIGINT, active BOOLEAN)");
     rt.exec("CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, total BIGINT)");
-
     for i in 1..=50i64 {
         rt.exec(&format!(
             "INSERT INTO users (id, name, score, active) VALUES ({i}, 'u{i}', {}, true)",
@@ -229,14 +223,12 @@ fn wave1_sql_update_preserves_columnar_schema_no_phantom_key_and_join_parity() {
             i * 100
         ));
     }
-
     for i in 1..=25i64 {
         rt.exec(&format!(
             "UPDATE users SET score = {} WHERE id = {i}",
             i * 10 + 1
         ));
     }
-
     let manager = rt.db().store().get_collection("users").expect("");
     let mut checked = 0usize;
     manager.for_each_entity(|entity| {
@@ -252,7 +244,6 @@ fn wave1_sql_update_preserves_columnar_schema_no_phantom_key_and_join_parity() {
         true
     });
     assert_eq!(checked, 50);
-
     let joined = rt.exec(
         "SELECT u.id, u.score, o.total FROM users u \
              INNER JOIN orders o ON u.id = o.user_id \
@@ -296,7 +287,6 @@ fn wave3_not_in_and_paginated_range_tie_breaker_match_unindexed_oracle() {
         .iter()
         .map(|r| r.get("id").and_then(Value::as_integer).unwrap())
         .collect();
-
     let mut expected: Vec<(i64, i64)> = (1..=40i64)
         .map(|i| (i, 1_000 + (i / 5)))
         .filter(|(_, ts)| (1001..=1007).contains(ts))
@@ -319,7 +309,6 @@ fn wave3_single_col_groupby_preserves_sum_avg_casing_and_values() {
         "INSERT INTO sales (id, Region, Amount) VALUES \
          (1, 'north', 10), (2, 'north', 30), (3, 'south', 50)",
     );
-
     let res = rt.exec(
         "SELECT Region, COUNT(*) AS Cnt, SUM(Amount) AS TotalAmount, AVG(Amount) AS AvgAmount \
              FROM sales GROUP BY Region ORDER BY Region ASC",
@@ -352,7 +341,6 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped);
-
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("");
         rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT, owner TEXT)");
@@ -360,7 +348,6 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
             "INSERT INTO accounts (id, balance, owner) VALUES \
              (1001, 100, 'alice'), (1002, 200, 'bob')",
         );
-
         for step in 1..=10i64 {
             rt.exec(&format!(
                 "UPDATE accounts SET balance = {} WHERE id = 1001",
@@ -371,7 +358,6 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
             "INSERT INTO accounts (id, balance, owner) VALUES (1001, 999, 'mallory')",
         );
         assert!(dup.is_err());
-
         let cur = rt.exec("SELECT balance FROM accounts WHERE id = 1001");
         assert_eq!(
             cur.result.records[0].get("balance"),
@@ -397,7 +383,6 @@ fn wave4_create_index_over_columnar_rows_and_cdc_buffer_capacity_config() {
     )
     .expect("");
     assert_eq!(srv_rt.cdc_buffer_capacity(), 16_384);
-
     let custom_rt =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_cdc_buffer_capacity(64))
             .expect("");
@@ -414,12 +399,10 @@ fn wave4_create_index_over_columnar_rows_and_cdc_buffer_capacity_config() {
         true
     });
     assert_eq!(columnar_rows, 2);
-
     custom_rt.exec("CREATE UNIQUE INDEX idx_sku ON items (sku)");
     let found = custom_rt.exec("SELECT id FROM items WHERE sku = 'SKU-B'");
     assert_eq!(found.result.records.len(), 1);
     assert_eq!(found.result.records[0].get("id"), Some(&Value::BigInt(2)));
-
     let dup = custom_rt.execute_query("INSERT INTO items (id, sku, qty) VALUES (3, 'SKU-A', 30)");
     assert!(dup.is_err());
 }
@@ -429,7 +412,6 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
     let big = Value::BigInt(9_007_199_254_740_991);
     assert_eq!(big.as_integer(), Some(9_007_199_254_740_991));
     assert!(big.as_float().is_some());
-
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE team_mix (id BIGINT PRIMARY KEY, label TEXT)");
     rt.exec("INSERT INTO team_mix (id, label) VALUES (1, 'row1')");
@@ -449,7 +431,6 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
         .store()
         .insert_auto("team_mix", node_entity)
         .expect("");
-
     let by_collection =
         rt.exec("SELECT rid, rkind, rcollection FROM ANY WHERE collection = 'team_mix'");
     let by_rcollection =
@@ -501,7 +482,6 @@ fn parameterized_between_and_in_preserve_sql_3vl_and_indexed_parity() {
             i * 10
         ));
     }
-
     let param_between = rt.exec_params(
         "SELECT id FROM metrics WHERE bucket BETWEEN $1 AND $2 ORDER BY id ASC",
         &[Value::BigInt(30), Value::BigInt(60)],
@@ -512,7 +492,6 @@ fn parameterized_between_and_in_preserve_sql_3vl_and_indexed_parity() {
         &[Value::Null, Value::BigInt(60)],
     );
     assert!(null_between.result.records.is_empty());
-
     let param_in = rt.exec_params(
         "SELECT id FROM metrics WHERE id IN ($1, $2, $3) ORDER BY id ASC",
         &[Value::BigInt(2), Value::Null, Value::BigInt(15)],
@@ -537,7 +516,6 @@ fn serverless_leader_in_thread_insert_durability_survives_cold_reopen() {
         .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_auto_checkpoint(0);
-
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("");
         rt.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT)");
@@ -623,7 +601,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("wave5a_copy.rdb");
     let opts = RedDBOptions::persistent(&db_path)
@@ -631,13 +608,11 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
         .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_auto_checkpoint(0);
-
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("");
-
     tokio_rt.block_on(async {
         let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect(""));
         rt.exec(
@@ -658,12 +633,10 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
                 qty BIGINT CHECK (qty > 0)\
              )",
         );
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("");
         let addr = listener.local_addr().expect("");
-
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
             ..PgWireConfig::default()
@@ -674,7 +647,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
                 .await
                 .expect("");
         });
-
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await
             .expect("");
@@ -852,7 +824,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             fallback_row.result.records[0].get("qty"),
             Some(&Value::BigInt(5))
         );
-
         server_task.abort();
         let _ = server_task.await;
         drop(stream);
@@ -887,7 +858,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
             .expect("")
             .with_durability_mode(DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
-
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec(
@@ -900,7 +870,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
             );
             rt.exec("CREATE INDEX idx_logs_bucket ON logs (bucket) USING BTREE");
             rt.exec("CREATE INDEX idx_logs_tag ON logs (tag) USING HASH");
-
             let pad = "P".repeat(256);
             for chunk in 0..5i64 {
                 let mut sql = String::from("INSERT INTO logs (id, bucket, tag, payload) VALUES ");
@@ -996,7 +965,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         "INSERT INTO kv_items (id, delta, ratio, label) VALUES (2, -999, -0.5, 'O''Brien — café 🚀')",
     );
     rt.exec("INSERT INTO kv_items (id, delta, ratio, label) VALUES (3, 7, 3.5, NULL)");
-
     let rows = rt.exec("SELECT id, delta, ratio, label FROM kv_items ORDER BY id ASC");
     assert_eq!(rows.result.records.len(), 3);
     assert_eq!(
@@ -1022,7 +990,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
             .await
             .expect("");
         let addr = listener.local_addr().expect("");
-
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
             ..PgWireConfig::default()
@@ -1033,7 +1000,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
                 .await
                 .expect("");
         });
-
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
@@ -1059,7 +1025,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         pg_write_frame(&mut stream, b'E', &exec_body).await;
         pg_write_frame(&mut stream, b'S', b"").await;
         stream.flush().await.expect("");
-
         let frames = pg_read_until_ready(&mut stream).await;
         assert!(
             frames
@@ -1073,7 +1038,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         );
         server_task.abort();
     });
-
     let updated = rt.exec("SELECT delta, label FROM kv_items WHERE id = 2");
     assert_eq!(
         updated.result.records[0].get("delta"),
@@ -1092,7 +1056,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
     assert_eq!(lm.stats().active_locks, 0);
     assert_eq!(lm.stats().requests, 4);
     assert_eq!(lm.stats().granted, 4);
-
     assert_eq!(
         lm.acquire(100, b"table:items", LockMode::Exclusive),
         LockResult::Granted
@@ -1139,7 +1102,6 @@ fn wave5b_compact_layouts_logical_id_and_short_text_interning() {
     use reddb_types::CanonicalKey;
     use std::collections::HashMap;
     use std::sync::Arc;
-
     assert!(std::mem::size_of::<UnifiedEntity>() <= 144);
     assert!(std::mem::size_of::<EntityData>() <= 40);
     assert!(std::mem::size_of::<RowData>() <= 40);
@@ -1345,7 +1307,6 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
 #[test]
 fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
     use reddb_server::replication::cdc::{CdcBuffer, ChangeOperation};
-
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("wave5b_vacuum.rdb");
     let rt = RedDBRuntime::with_options(
@@ -1358,7 +1319,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
     .expect("");
     rt.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION)");
     rt.exec("CREATE INDEX idx_events_org_score ON events (org_id, score) USING BTREE");
-
     let vals: Vec<String> = (1..=1000i64)
         .map(|i| format!("({i}, {}, {:.1})", (i % 20) + 1, i as f64 * 0.5))
         .collect();
@@ -1377,7 +1337,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
     assert!(mgr.get_by_kind("graph_node").is_empty());
     rt.exec("DELETE FROM events WHERE id > 200");
     rt.exec("VACUUM FULL events");
-
     let cnt = rt.exec("SELECT COUNT(*) AS c FROM events");
     assert_eq!(cnt.result.records[0].get("c"), Some(&Value::Integer(200)));
     assert_eq!(mgr.stats().total_entities, 200);
@@ -1445,7 +1404,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("wave6_embedded_copy.rdb");
     let opts = RedDBOptions::persistent(&db_path)
@@ -1454,7 +1412,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
         .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_auto_checkpoint(0);
-
     {
         let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect(""));
         rt.exec(
@@ -1477,7 +1434,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
                 .await
                 .expect("");
             let addr = listener.local_addr().expect("");
-
             let cfg = PgWireConfig {
                 bind_addr: addr.to_string(),
                 ..PgWireConfig::default()
@@ -1488,7 +1444,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
                     .await
                     .expect("");
             });
-
             let mut stream = tokio::net::TcpStream::connect(addr)
                 .await
                 .expect("");
@@ -1567,7 +1522,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
             let _ = server_task.await;
         });
         drop(tokio_rt);
-
         let escaped = rt.exec("SELECT note FROM items WHERE id = 7");
         assert_eq!(
             escaped.result.records[0].get("note"),
@@ -1615,7 +1569,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
         "CREATE TABLE ledger (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
     );
     rt.exec("CREATE INDEX idx_ledger_org_score ON ledger (org_id, score)");
-
     let vals: Vec<String> = (1..=500i64)
         .map(|i| format!("({i}, {}, {:.1})", (i % 10) + 1, i as f64))
         .collect();
@@ -1633,7 +1586,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
             .await
             .expect("");
         let addr = listener.local_addr().expect("");
-
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
             ..PgWireConfig::default()
@@ -1644,7 +1596,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
                 .await
                 .expect("");
         });
-
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
@@ -1694,7 +1645,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
         assert!(frames.iter().any(|(t, _)| *t == b'E'));
         server_task.abort();
     });
-
     let total = rt.exec("SELECT COUNT(*) AS n FROM ledger");
     assert_eq!(
         total.result.records[0].get("n"),
@@ -1715,17 +1665,14 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
         .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_auto_checkpoint(0);
-
     {
         use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
         use tokio::io::AsyncWriteExt;
-
         let rt = std::sync::Arc::new(RedDBRuntime::with_options(opts.clone()).expect(""));
         rt.exec(
             "CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)",
         );
         rt.exec("CREATE INDEX idx_events_org_score ON events (org_id, score)");
-
         let pad = "Z".repeat(120);
         for chunk in 0..18i64 {
             let mut sql = String::from("INSERT INTO events (id, org_id, score, payload) VALUES ");
@@ -1753,7 +1700,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                 .await
                 .expect("");
             let addr = listener.local_addr().expect("");
-
             let cfg = PgWireConfig {
                 bind_addr: addr.to_string(),
                 ..PgWireConfig::default()
@@ -1764,11 +1710,9 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                     .await
                     .expect("");
             });
-
             let mut stream = tokio::net::TcpStream::connect(addr).await.expect("");
             pg_write_startup(&mut stream).await;
             pg_read_until_ready(&mut stream).await;
-
             pg_send_query_raw(&mut stream, "BEGIN").await;
             pg_read_until_ready(&mut stream).await;
             pg_send_query_raw(
@@ -1785,7 +1729,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                     .map(|(t, b)| (*t as char, String::from_utf8_lossy(b).into_owned()))
                     .collect::<Vec<_>>()
             );
-
             let rt_deleter = std::sync::Arc::clone(&rt);
             let del_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let del_done_d = std::sync::Arc::clone(&del_done);
@@ -1800,7 +1743,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             let _ = stream.shutdown().await;
             deleter.join().expect("");
             assert!(del_done.load(std::sync::atomic::Ordering::Acquire));
-
             server_task.abort();
             let _ = server_task.await;
         });
@@ -1863,13 +1805,11 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
 #[test]
 fn wave6_context_index_fast_gate_and_blob_l2_synopsis() {
     use reddb_server::storage::cache::blob::{BlobCache, BlobCacheConfig, BlobCachePut};
-
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("wave6_cache_ctx.rdb");
     let opts = RedDBOptions::persistent(&db_path)
         .with_storage_profile(StorageDeployPreset::Embedded.selection())
         .expect("");
-
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("");
         let store = rt.db().store();
@@ -1885,7 +1825,6 @@ fn wave6_context_index_fast_gate_and_blob_l2_synopsis() {
         );
         ctx.index_entity("docs", &ent);
         ctx.remove_entity(EntityId::new(100));
-
         let cache = BlobCache::open_with_internal_l2(
             BlobCacheConfig::default(),
             std::sync::Arc::clone(&store),
@@ -1901,7 +1840,6 @@ fn wave6_context_index_fast_gate_and_blob_l2_synopsis() {
         );
         assert!(cache.invalidate_namespace("ns_alpha"));
         assert!(cache.get("ns_alpha", "k1").is_none());
-
         cache
             .put("ns_persist", "k2", BlobCachePut::new(b"payload-2".to_vec()))
             .expect("");
@@ -1927,7 +1865,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("wave6_paged_unique.rdb");
     let opts = RedDBOptions::persistent(&db_path)
@@ -1936,7 +1873,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
         .with_memory_budget(32 * 1024 * 1024)
         .with_auto_checkpoint(0);
-
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("");
         rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL)");
@@ -1961,7 +1897,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
             .await
             .expect("");
         let addr = listener.local_addr().expect("");
-
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
             ..PgWireConfig::default()
@@ -1972,7 +1907,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
                 .await
                 .expect("");
         });
-
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
@@ -2002,7 +1936,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
             .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 2\0"));
         server_task.abort();
     });
-
     let cnt = rt.exec("SELECT COUNT(*) AS n FROM accounts");
     assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(303)));
 }

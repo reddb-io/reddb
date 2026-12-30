@@ -143,7 +143,6 @@ fn execute_runtime_table_query_materialized_with_exists(
     validate_sort_keys(&query.order_by, &query.select_items, |name| {
         grouped || table_may_read(db, query, name)
     })?;
-
     if !query.grouping_sets.is_empty() {
         return enhanced_select::execute_grouping_sets(db, query, index_store, exists);
     }
@@ -176,7 +175,6 @@ fn execute_runtime_table_query_materialized_with_exists(
         } else {
             Vec::new()
         };
-
         if let Some(offset) = query.offset {
             let offset = offset as usize;
             if offset >= records.len() {
@@ -188,7 +186,6 @@ fn execute_runtime_table_query_materialized_with_exists(
         if let Some(limit) = query.limit {
             records.truncate(limit as usize);
         }
-
         let columns = projected_columns(&records, &effective_projections);
         return Ok(UnifiedResult {
             columns,
@@ -336,7 +333,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             keep_named_columns(query, &mut records, &columns);
         }
     }
-
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
     }
@@ -351,7 +347,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         }
     }
-
     Ok(UnifiedResult {
         columns,
         records,
@@ -429,7 +424,6 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
                 }
             }
         }
-
         let kind = match record.get("rkind") {
             Some(Value::Text(kind)) => Some(kind.to_string()),
             _ => None,
@@ -584,7 +578,6 @@ fn dedup_distinct_records(records: &mut Vec<UnifiedRecord>, columns: &[String]) 
     use std::collections::hash_map::DefaultHasher;
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
-
     let mut seen: HashSet<u64> = HashSet::with_capacity(records.len());
     records.retain(|record| {
         let mut hasher = DefaultHasher::new();

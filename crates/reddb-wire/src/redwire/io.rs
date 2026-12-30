@@ -50,7 +50,6 @@ where
     let mut header = [0u8; FRAME_HEADER_SIZE];
     stream.read_exact(&mut header).await?;
     let length = frame_len_from_header(&header)?;
-
     let payload_len = length - FRAME_HEADER_SIZE;
     let mut payload = vec![0u8; payload_len];
     if length > FRAME_HEADER_SIZE {
@@ -75,14 +74,12 @@ pub fn drain_next_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, FrameErro
     if buffer.len() < FRAME_HEADER_SIZE {
         return Ok(None);
     }
-
     let mut header = [0u8; FRAME_HEADER_SIZE];
     header.copy_from_slice(&buffer[..FRAME_HEADER_SIZE]);
     let length = frame_len_from_header(&header)?;
     if buffer.len() < length {
         return Ok(None);
     }
-
     let payload = &buffer[FRAME_HEADER_SIZE..length];
     let frame = decode_frame_parts(&header, payload)?;
     buffer.drain(..length);
@@ -93,18 +90,14 @@ pub fn drain_next_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, FrameErro
 mod tests {
     use super::*;
     use crate::redwire::MessageKind;
-
     #[tokio::test]
     async fn async_frame_io_round_trips_over_duplex() {
         let (mut left, mut right) = tokio::io::duplex(1024);
         let frame = Frame::new(MessageKind::Ping, 42, b"hello".to_vec());
-
         write_frame_async(&mut left, &frame).await.unwrap();
         let decoded = read_frame_async(&mut right).await.unwrap();
-
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn chunked_frame_io_drains_complete_frames_and_keeps_leftover() {
         let first = Frame::new(MessageKind::Ping, 1, b"one".to_vec());
@@ -112,19 +105,16 @@ mod tests {
         let mut bytes = frame_to_bytes(&first);
         bytes.extend_from_slice(&frame_to_bytes(&second));
         bytes.extend_from_slice(b"partial");
-
         assert_eq!(drain_next_frame(&mut bytes).unwrap(), Some(first));
         assert_eq!(drain_next_frame(&mut bytes).unwrap(), Some(second));
         assert_eq!(drain_next_frame(&mut bytes).unwrap(), None);
         assert_eq!(bytes, b"partial");
     }
-
     #[test]
     fn chunked_frame_io_waits_for_complete_payload() {
         let frame = Frame::new(MessageKind::Ping, 1, b"hello".to_vec());
         let mut bytes = frame_to_bytes(&frame);
         bytes.pop();
-
         assert_eq!(drain_next_frame(&mut bytes).unwrap(), None);
     }
 }

@@ -105,16 +105,13 @@ impl CollectionContract {
     pub fn profile_name(&self) -> &'static str {
         self.declared_model.profile_name()
     }
-
     pub fn is_ledger(&self) -> bool {
         self.declared_model.is_ledger()
     }
-
     pub fn is_vector_turbo(&self) -> bool {
         self.declared_model == crate::catalog::CollectionModel::Vector
             && self.vector_index_strategy == reddb_types::catalog::VectorIndexStrategy::Turbo
     }
-
     pub fn active_traits(&self) -> Vec<&'static str> {
         let mut traits = Vec::new();
         if self

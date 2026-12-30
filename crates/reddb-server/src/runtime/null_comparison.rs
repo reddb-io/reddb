@@ -106,13 +106,11 @@ fn is_null(expr: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn refused(sql: &str) -> bool {
         let parsed =
             reddb_rql::modes::parse_multi(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         matches_through_null(&parsed)
     }
-
     #[test]
     fn a_condition_that_matches_through_null_is_refused() {
         for condition in [
@@ -136,7 +134,6 @@ mod tests {
             "INSERT INTO t (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 2 WHERE t.n <> NULL"
         ));
     }
-
     #[test]
     fn other_conditions_stay() {
         for sql in [

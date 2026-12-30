@@ -70,7 +70,6 @@ impl RedisBenchClient {
             writer,
         })
     }
-
     fn command(&mut self, parts: &[&[u8]]) -> io::Result<Resp> {
         write!(self.writer, "*{}\r\n", parts.len())?;
         for part in parts {
@@ -81,7 +80,6 @@ impl RedisBenchClient {
         self.writer.flush()?;
         self.read_resp()
     }
-
     fn ping(&mut self) -> io::Result<()> {
         match self.command(&[b"PING"])? {
             Resp::Simple => Ok(()),
@@ -91,7 +89,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn flushdb(&mut self) -> io::Result<()> {
         match self.command(&[b"FLUSHDB"])? {
             Resp::Simple => Ok(()),
@@ -101,7 +98,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn set(&mut self, key: &str, value: &[u8]) -> io::Result<()> {
         match self.command(&[b"SET", key.as_bytes(), value])? {
             Resp::Simple => Ok(()),
@@ -111,7 +107,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn sadd(&mut self, key: &str, member: &str) -> io::Result<()> {
         match self.command(&[b"SADD", key.as_bytes(), member.as_bytes()])? {
             Resp::Integer(_) => Ok(()),
@@ -121,7 +116,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn get(&mut self, key: &str) -> io::Result<Option<Vec<u8>>> {
         match self.command(&[b"GET", key.as_bytes()])? {
             Resp::Bulk(value) => Ok(value),
@@ -131,7 +125,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn mget(&mut self, keys: &[String]) -> io::Result<usize> {
         let mut parts: Vec<&[u8]> = Vec::with_capacity(keys.len() + 1);
         parts.push(b"MGET");
@@ -146,7 +139,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn dbsize(&mut self) -> io::Result<i64> {
         match self.command(&[b"DBSIZE"])? {
             Resp::Integer(value) => Ok(value),
@@ -156,7 +148,6 @@ impl RedisBenchClient {
             )),
         }
     }
-
     fn eval_delete_tag_set(&mut self, set_key: &str) -> io::Result<i64> {
         let script = br#"
 local members = redis.call('SMEMBERS', KEYS[1])
@@ -175,7 +166,6 @@ return count
             )),
         }
     }
-
     fn read_resp(&mut self) -> io::Result<Resp> {
         let mut kind = [0u8; 1];
         self.reader.read_exact(&mut kind)?;
@@ -228,7 +218,6 @@ return count
             )),
         }
     }
-
     fn read_line(&mut self) -> io::Result<String> {
         let mut line = Vec::new();
         self.reader.read_until(b'\n', &mut line)?;
@@ -238,7 +227,6 @@ return count
         String::from_utf8(line)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 RESP line"))
     }
-
     fn expect_crlf(&mut self) -> io::Result<()> {
         let mut crlf = [0u8; 2];
         self.reader.read_exact(&mut crlf)?;
@@ -311,21 +299,17 @@ fn w1_concurrent_hot_hits(c: &mut Criterion) {
 fn w1_hot_l1_hit(c: &mut Criterion) {
     const KEY_COUNT: usize = 32;
     const PAYLOAD_SIZE: usize = 1024;
-
     let cache = make_cache_l1_only(L1);
     let p = payload(PAYLOAD_SIZE);
     for i in 0..KEY_COUNT {
         cache.put(NS, key(i), BlobCachePut::new(p.clone())).unwrap();
     }
-
     let mut rc = ResultCache::new(L1);
     for i in 0..KEY_COUNT {
         rc.insert(CacheKey::new(key(i)), p.clone(), CachePolicy::default());
     }
-
     let mut g = c.benchmark_group("w1-hot-l1-hit");
     g.throughput(Throughput::Elements(1));
-
     g.bench_function("BlobCache-L1", |b| {
         let mut i = 0usize;
         b.iter(|| {
@@ -333,7 +317,6 @@ fn w1_hot_l1_hit(c: &mut Criterion) {
             i += 1;
         });
     });
-
     g.bench_function("ResultCache", |b| {
         let mut i = 0usize;
         b.iter(|| {
@@ -341,7 +324,6 @@ fn w1_hot_l1_hit(c: &mut Criterion) {
             i += 1;
         });
     });
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..KEY_COUNT {
@@ -356,7 +338,6 @@ fn w1_hot_l1_hit(c: &mut Criterion) {
             });
         });
     }
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..KEY_COUNT {
@@ -370,7 +351,6 @@ fn w1_hot_l1_hit(c: &mut Criterion) {
             });
         });
     }
-
     if let Some(mut redis) = redis_client("REDIS_AOF_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..KEY_COUNT {
@@ -385,7 +365,6 @@ fn w1_hot_l1_hit(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
 }
 
@@ -402,11 +381,9 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
     }
     drop(full_cache);
     let cold_cache = make_cache_with_l2(1024, &tmp.path().join("cache.rdb"));
-
     let mut g = c.benchmark_group("w2-cold-l2-miss");
     g.throughput(Throughput::Elements(1));
     g.sample_size(50);
-
     g.bench_function("BlobCache-L2-hit", |b| {
         let mut i = 0usize;
         b.iter(|| {
@@ -414,7 +391,6 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
             i += 1;
         });
     });
-
     if let Some(mut redis) = redis_client("REDIS_AOF_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..KEY_COUNT {
@@ -428,7 +404,6 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
 }
 
@@ -439,10 +414,8 @@ fn w3_cold_absent(c: &mut Criterion) {
     for i in 0..100usize {
         cache.put(NS, key(i), BlobCachePut::new(p.clone())).unwrap();
     }
-
     let mut g = c.benchmark_group("w3-cold-absent");
     g.throughput(Throughput::Elements(1));
-
     g.bench_function("BlobCache-synopsis-miss", |b| {
         let mut i = 100usize;
         b.iter(|| {
@@ -450,7 +423,6 @@ fn w3_cold_absent(c: &mut Criterion) {
             i += 1;
         });
     });
-
     let mut rc = ResultCache::new(L1);
     for i in 0..100usize {
         rc.insert(CacheKey::new(key(i)), p.clone(), CachePolicy::default());
@@ -462,7 +434,6 @@ fn w3_cold_absent(c: &mut Criterion) {
             i += 1;
         });
     });
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..100usize {
@@ -476,7 +447,6 @@ fn w3_cold_absent(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
     let s = cache.stats();
     let total_misses = s.misses();
@@ -496,21 +466,17 @@ fn w4_large_blob_l2_hit(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
     const BLOB_SIZE: usize = 5 * 1024 * 1024;
     const KEY_COUNT: usize = 4;
-
     let full = make_cache_with_l2(64 * 1024 * 1024, &tmp.path().join("cache.rdb"));
     let p = payload(BLOB_SIZE);
     for i in 0..KEY_COUNT {
         full.put(NS, key(i), BlobCachePut::new(p.clone())).ok();
     }
     drop(full);
-
     let cold = make_cache_with_l2(1024, &tmp.path().join("cache.rdb"));
-
     let mut g = c.benchmark_group("w4-large-blob-l2-hit");
     g.throughput(Throughput::Bytes(BLOB_SIZE as u64));
     g.sample_size(20);
     g.measurement_time(Duration::from_secs(10));
-
     g.bench_function("BlobCache-L2-hit-5MiB", |b| {
         let mut i = 0usize;
         b.iter(|| {
@@ -518,7 +484,6 @@ fn w4_large_blob_l2_hit(c: &mut Criterion) {
             i += 1;
         });
     });
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..KEY_COUNT {
@@ -532,7 +497,6 @@ fn w4_large_blob_l2_hit(c: &mut Criterion) {
             });
         });
     }
-
     if let Some(mut redis) = redis_client("REDIS_AOF_ADDR") {
         redis.flushdb().unwrap();
         for i in 0..KEY_COUNT {
@@ -546,20 +510,16 @@ fn w4_large_blob_l2_hit(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
 }
 
 fn w5_namespace_flush(c: &mut Criterion) {
     const KEY_COUNT: usize = 1000;
     const PAYLOAD_SIZE: usize = 4 * 1024;
-
     let cache = make_cache_l1_only(L1);
     let p = payload(PAYLOAD_SIZE);
-
     let mut g = c.benchmark_group("w5-namespace-flush");
     g.sample_size(50);
-
     g.bench_function("BlobCache-generation-bump", |b| {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
@@ -574,7 +534,6 @@ fn w5_namespace_flush(c: &mut Criterion) {
             total
         });
     });
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         g.bench_function("Redis-no-persist-FLUSHDB", |b| {
             b.iter_custom(|iters| {
@@ -592,7 +551,6 @@ fn w5_namespace_flush(c: &mut Criterion) {
             });
         });
     }
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         g.bench_function("Redis-no-persist-SCAN-DEL-prefix", |b| {
             b.iter_custom(|iters| {
@@ -614,24 +572,19 @@ fn w5_namespace_flush(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
 }
 
 fn w6_dependency_invalidation(c: &mut Criterion) {
     const KEY_COUNT: usize = 1000;
     const PAYLOAD_SIZE: usize = 4 * 1024;
-
     let cache = make_cache_l1_only(L1);
     let p = payload(PAYLOAD_SIZE);
-
     let mut rc = ResultCache::new(L1);
     let last_invalidated = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last_inv_ref = last_invalidated.clone();
-
     let mut g = c.benchmark_group("w6-dependency-invalidation");
     g.sample_size(30);
-
     g.bench_function("BlobCache-dep-tag", |b| {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
@@ -652,7 +605,6 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
             total
         });
     });
-
     g.bench_function("ResultCache-invalidate-deps", |b| {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
@@ -672,7 +624,6 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
             total
         });
     });
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         g.bench_function("Redis-no-persist-Lua-tag-set-sweep", |b| {
             b.iter_custom(|iters| {
@@ -694,9 +645,7 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
-
     let invalidated = last_invalidated.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
         "\n[w6 stats] BlobCache invalidated_count (last iter, 25% of {KEY_COUNT}): {invalidated}"
@@ -714,7 +663,6 @@ fn w7_restart_warm_cache(c: &mut Criterion) {
             cache.put(NS, key(i), BlobCachePut::new(p.clone())).ok();
         }
     }
-
     let l2_path = tmp.path().join("cache.rdb");
     let check = make_cache_with_l2(L1, &l2_path);
     let mut reachable = 0usize;
@@ -725,11 +673,9 @@ fn w7_restart_warm_cache(c: &mut Criterion) {
     }
     drop(check);
     eprintln!("\n[w7 stats] entries reachable post-restart: {reachable}/{KEY_COUNT}");
-
     let mut g = c.benchmark_group("w7-restart-warm-cache");
     g.sample_size(20);
     g.measurement_time(Duration::from_secs(10));
-
     g.bench_function("BlobCache-reopen-first-hit", |b| {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
@@ -742,7 +688,6 @@ fn w7_restart_warm_cache(c: &mut Criterion) {
             total
         });
     });
-
     g.finish();
 }
 
@@ -752,20 +697,16 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
         ("WS-1.0xL1", L1),
         ("WS-2.0xL1", L1 * 2),
     ];
-
     let small_payload = payload(1024);
     let medium_payload = payload(100 * 1024);
     let large_payload = payload(1024 * 1024);
-
     let mut g = c.benchmark_group("w8-mixed-blob-admission");
     g.sample_size(20);
-
     for (label, ws_bytes) in workloads {
         let small_count = (ws_bytes * 70 / 100) / 1024;
         let medium_count = (ws_bytes * 25 / 100) / (100 * 1024);
         let large_count = (ws_bytes * 5 / 100) / (1024 * 1024);
         let total_keys = (small_count + medium_count + large_count).max(1);
-
         g.bench_with_input(
             BenchmarkId::new("BlobCache-SIEVE-put-get", label),
             label,
@@ -801,14 +742,12 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
             },
         );
     }
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         let ws_bytes = L1 * 2;
         let small_count = (ws_bytes * 70 / 100) / 1024;
         let medium_count = (ws_bytes * 25 / 100) / (100 * 1024);
         let large_count = (ws_bytes * 5 / 100) / (1024 * 1024);
         let total_keys = (small_count + medium_count + large_count).max(1);
-
         g.bench_function("Redis-no-persist-allkeys-lru-WS-2.0xL1", |b| {
             let mut i = 0usize;
             redis.flushdb().unwrap();
@@ -840,7 +779,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
             });
         });
     }
-
     g.finish();
     eprintln!("\n[w8 hit-rate stats]");
     for (label, ws_bytes) in workloads {
@@ -848,7 +786,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
         let medium_count = (ws_bytes * 25 / 100) / (100 * 1024);
         let large_count = (ws_bytes * 5 / 100) / (1024 * 1024);
         let total_keys = (small_count + medium_count + large_count).max(1);
-
         let cache = make_cache_l1_only(L1);
         for i in 0..total_keys {
             let put = if i < small_count {
@@ -889,7 +826,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
             s.evictions()
         );
     }
-
     if let Some(mut redis) = redis_client("REDIS_NO_PERSIST_ADDR") {
         let ws_bytes = L1 * 2;
         let small_count = (ws_bytes * 70 / 100) / 1024;
@@ -944,12 +880,10 @@ fn w9_shard_insert_remove_slot_index(c: &mut Criterion) {
     let mut g = c.benchmark_group("w9-shard-insert-remove-slot-index");
     g.sample_size(10);
     g.measurement_time(Duration::from_secs(5));
-
     for item_count in [10_000usize, 100_000usize] {
         let keys: Vec<String> = (0..item_count).map(key).collect();
         let p = payload(1);
         let l1_bytes = item_count * 2;
-
         g.throughput(Throughput::Elements((item_count * 2) as u64));
         g.bench_with_input(
             BenchmarkId::new("BlobCache-single-shard-put-invalidate", item_count),
@@ -975,7 +909,6 @@ fn w9_shard_insert_remove_slot_index(c: &mut Criterion) {
             },
         );
     }
-
     g.finish();
 }
 

@@ -407,7 +407,6 @@ fn decode_secondary_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn catalog() -> Vec<u8> {
         let mut data = Vec::new();
         encode_native_paged_metadata_header(
@@ -424,7 +423,6 @@ mod tests {
         encode_native_paged_ownership_epoch(&mut data, 7).expect("");
         data
     }
-
     fn resume() -> CatalogResume {
         CatalogResume {
             verified_uuid_tables: BTreeMap::new(),
@@ -446,7 +444,6 @@ mod tests {
             )]),
         }
     }
-
     #[test]
     fn resume_roundtrip_and_legacy_absence() {
         let mut data = catalog();
@@ -455,7 +452,6 @@ mod tests {
         encode_catalog_resume(&mut data, &state).expect("");
         assert_eq!(decode_catalog_resume(&data).expect(""), Some(state));
     }
-
     #[test]
     fn uuid_checks_round_trip_and_incomplete_hints_fall_back() {
         let mut state = resume();
@@ -476,7 +472,6 @@ mod tests {
             .verified_uuid_tables
             .is_empty());
     }
-
     fn secondary_resume() -> CatalogResume {
         let mut state = resume();
         state
@@ -494,7 +489,6 @@ mod tests {
             );
         state
     }
-
     #[test]
     fn secondary_roots_roundtrip_and_truncation_fail_closed() {
         let state = secondary_resume();
@@ -510,7 +504,6 @@ mod tests {
         encode_catalog_resume(&mut data, &resume()).expect("");
         assert_eq!(&data[start + 4..start + 8], &4u32.to_le_bytes());
     }
-
     #[test]
     fn metadata_expiry_projection_roundtrips_and_rejects_ambiguous_entries() {
         let mut state = resume();
@@ -537,7 +530,6 @@ mod tests {
         for end in start + 4..data.len() {
             assert!(decode_catalog_resume(&data[..end]).is_err());
         }
-
         let expiries = &mut state
             .collections
             .get_mut("rows")
@@ -546,7 +538,6 @@ mod tests {
         expiries[1].entity_id = 7;
         assert!(encode_catalog_resume(&mut catalog(), &state).is_err());
     }
-
     #[test]
     fn secondary_roots_cannot_alias_data_keys_or_other_indices() {
         for root in [70, 81, 91] {
@@ -572,7 +563,6 @@ mod tests {
         data[root_position..root_position + 4].copy_from_slice(&70u32.to_le_bytes());
         assert!(decode_catalog_resume(&data).is_err());
     }
-
     #[test]
     fn secondary_catalog_bounds_and_empty_tree_are_explicit() {
         for name in [String::new(), "x".repeat(SECONDARY_NAME_BYTES_MAX + 1)] {
@@ -608,7 +598,6 @@ mod tests {
         data[codec_position..codec_position + 4].fill(0);
         assert!(decode_catalog_resume(&data).is_err());
     }
-
     #[test]
     fn xid_resume_reads_v3_as_unknown_and_rejects_invalid_presence() {
         let mut data = catalog();
@@ -631,7 +620,6 @@ mod tests {
         data[presence + 1..presence + 9].fill(0);
         assert_eq!(decode_catalog_resume(&data).expect(""), Some(expected));
     }
-
     #[test]
     fn resume_rejects_truncation_and_root_mismatch() {
         let mut data = catalog();
@@ -662,13 +650,11 @@ mod tests {
         bytes[end - 4..].copy_from_slice(&70_u32.to_le_bytes());
         assert!(decode_catalog_resume(&bytes).is_err());
     }
-
     #[test]
     fn exact_collection_aliases_share_derived_roots() {
         let mut state = secondary_resume();
         let alias = state.collections.get("rows").expect("").clone();
         state.collections.insert("rows_alias".into(), alias);
-
         let mut data = Vec::new();
         encode_native_paged_metadata_header(
             &mut data,
@@ -685,7 +671,6 @@ mod tests {
         encode_native_paged_ownership_epoch(&mut data, 7).expect("");
         encode_catalog_resume(&mut data, &state).expect("");
         assert_eq!(decode_catalog_resume(&data).expect(""), Some(state.clone()));
-
         state
             .collections
             .get_mut("rows_alias")

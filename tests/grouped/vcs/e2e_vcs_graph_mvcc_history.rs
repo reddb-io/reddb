@@ -125,7 +125,6 @@ fn graph_branch_checkout_isolates_writes_from_main() {
             force: false,
         })
         .unwrap();
-
     assert_eq!(live_score(&rt, "graph_branch_isolation", "alice"), Some(1));
     assert_eq!(
         live_score(&rt, "graph_branch_isolation", "agent-node"),
@@ -187,7 +186,6 @@ fn check_graph_branch_recovery(paged: bool) {
         update_score(&runtime, collection, "alice", 20);
         runtime.exec(&format!("DELETE FROM {collection} WHERE rid = {bob}"));
         main = commit(&runtime, 70101, "main update and delete");
-
         checkout(&runtime, 70102, "agent");
         assert_eq!(live_score(&runtime, collection, "alice"), Some(10));
         assert_eq!(live_score(&runtime, collection, "bob"), Some(10));
@@ -199,7 +197,6 @@ fn check_graph_branch_recovery(paged: bool) {
             .get_collection_entity(collection, reddb::storage::EntityId::new(alice))
             .expect("")
             .is_none());
-
         runtime.exec("BEGIN");
         update_score(&runtime, collection, "bob", 40);
         assert_eq!(live_score(&runtime, collection, "bob"), Some(40));
@@ -209,7 +206,6 @@ fn check_graph_branch_recovery(paged: bool) {
         runtime.exec("ROLLBACK");
         assert_eq!(live_score(&runtime, collection, "bob"), Some(30));
         agent = commit(&runtime, 70102, "agent update and delete");
-
         checkout(&runtime, 70101, "main");
         assert_eq!(live_score(&runtime, collection, "alice"), Some(20));
         assert_eq!(live_score(&runtime, collection, "bob"), None);
@@ -259,7 +255,6 @@ fn graph_native_entity_reads_hide_pending_writes() {
             .total,
         1
     );
-
     set_current_connection_id(70029);
     let entity = rt
         .get_collection_entity(
@@ -433,7 +428,6 @@ fn graph_clean_divergent_merge_applies_source_and_preserves_target() {
         .unwrap();
     insert_node(&rt, "graph_merge_guard", "main", 3);
     let main_head = commit(&rt, conn, "main write");
-
     let outcome = vcs(&rt)
         .merge(MergeInput {
             connection_id: conn,
@@ -476,7 +470,6 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
         .unwrap();
     insert_node(&rt, "graph_checkpoint_snapshot", "existing", 1);
     commit(&rt, checkpoint_conn, "base");
-
     set_current_connection_id(writer_conn);
     rt.exec("BEGIN");
     insert_node(&rt, "graph_checkpoint_snapshot", "pending", 1);
@@ -493,7 +486,6 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
     set_current_connection_id(writer_conn);
     rt.exec("COMMIT");
     set_current_connection_id(checkpoint_conn);
-
     assert_eq!(
         as_of_score(&rt, "graph_checkpoint_snapshot", "pending", &checkpoint),
         None
@@ -978,7 +970,6 @@ fn graph_as_of_branch_observes_ref_changes_with_result_cache_enabled() {
     insert_node(&rt, "graph_branch_cache", "alice", 1);
     commit(&rt, conn, "base");
     update_score(&rt, "graph_branch_cache", "alice", 2);
-
     let query = "SELECT score FROM graph_branch_cache AS OF BRANCH 'main' WHERE label = 'alice'";
     assert_eq!(read_single_score(&rt, query), Some(1));
     assert_eq!(read_single_score(&rt, query), Some(1));
@@ -998,7 +989,6 @@ fn graph_diff_reports_node_update_as_one_modified_item() {
     let before = commit(&rt, conn, "before");
     update_score(&rt, "graph_diff_update", "alice", 2);
     let after = commit(&rt, conn, "after");
-
     let diff = vcs(&rt)
         .diff(DiffInput {
             from: before,
@@ -1034,7 +1024,6 @@ fn graph_diff_reports_edge_update_as_one_modified_item() {
     let before = commit(&rt, conn, "before");
     rt.exec("UPDATE graph_edge_diff EDGES SET weight = 2.0 WHERE label = 'knows'");
     let after = commit(&rt, conn, "after");
-
     let diff = vcs(&rt)
         .diff(DiffInput {
             from: before,
@@ -1100,7 +1089,6 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
     rt.exec("UPDATE graph_merge_conflict NODES SET node_type = 'manager' WHERE label = 'alice'");
     rt.exec("UPDATE graph_merge_conflict EDGES SET weight = 3.0 WHERE label = 'knows'");
     let main_head = commit(&rt, conn, "main update");
-
     let outcome = vcs(&rt)
         .merge(MergeInput {
             connection_id: conn,
@@ -1274,7 +1262,6 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
         assert_eq!(active.unresolved_conflicts, 1);
         clear_current_connection_id();
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     set_current_connection_id(conn);
     let status = vcs(&rt)
@@ -1324,13 +1311,10 @@ fn versioned_graph_node_update_retains_prior_version_for_as_of() {
     set_current_connection_id(70001);
     rt.exec("CREATE GRAPH vgraph_hist");
     vcs(&rt).set_versioned("vgraph_hist", true).unwrap();
-
     let _rid = insert_node(&rt, "vgraph_hist", "alice", 1);
     let p1 = commit(&rt, 70001, "p1");
-
     update_score(&rt, "vgraph_hist", "alice", 2);
     let _p2 = commit(&rt, 70001, "p2");
-
     assert_eq!(live_score(&rt, "vgraph_hist", "alice"), Some(2));
     assert_eq!(as_of_score(&rt, "vgraph_hist", "alice", &p1), Some(1));
     clear_current_connection_id();
@@ -1342,13 +1326,10 @@ fn versioned_graph_node_delete_keeps_history_for_as_of() {
     set_current_connection_id(70002);
     rt.exec("CREATE GRAPH vgraph_del");
     vcs(&rt).set_versioned("vgraph_del", true).unwrap();
-
     let _rid = insert_node(&rt, "vgraph_del", "alice", 1);
     let p1 = commit(&rt, 70002, "p1");
-
     rt.exec("DELETE FROM vgraph_del WHERE label = 'alice'");
     let _p2 = commit(&rt, 70002, "p2");
-
     assert_eq!(live_score(&rt, "vgraph_del", "alice"), None);
     assert_eq!(as_of_score(&rt, "vgraph_del", "alice", &p1), Some(1));
     clear_current_connection_id();
@@ -1362,23 +1343,19 @@ fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     vcs(&rt).set_versioned("vgraph_wc", true).unwrap();
     let _rid = insert_node(&rt, "vgraph_wc", "alice", 1);
     commit(&rt, 70003, "seed");
-
     set_current_connection_id(70004);
     rt.exec("BEGIN");
     set_current_connection_id(70005);
     rt.exec("BEGIN");
-
     set_current_connection_id(70004);
     update_score(&rt, "vgraph_wc", "alice", 2);
     set_current_connection_id(70005);
     update_score(&rt, "vgraph_wc", "alice", 3);
-
     set_current_connection_id(70004);
     rt.exec("COMMIT");
     set_current_connection_id(70005);
     let err = rt.exec_err("COMMIT");
     assert_conflict(&err);
-
     set_current_connection_id(70006);
     assert_eq!(live_score(&rt, "vgraph_wc", "alice"), Some(2));
     clear_current_connection_id();
@@ -1389,14 +1366,11 @@ fn non_versioned_graph_node_is_last_writer_wins() {
     let rt = rt();
     set_current_connection_id(70007);
     rt.exec("CREATE GRAPH plain_graph");
-
     let _rid = insert_node(&rt, "plain_graph", "alice", 1);
     commit(&rt, 70007, "p1");
-
     update_score(&rt, "plain_graph", "alice", 2);
     update_score(&rt, "plain_graph", "alice", 3);
     commit(&rt, 70007, "p2");
-
     assert_eq!(live_score(&rt, "plain_graph", "alice"), Some(3));
     let count = rt
         .rows("SELECT score FROM plain_graph WHERE label = 'alice'")

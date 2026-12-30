@@ -17,7 +17,6 @@ fn rotates_at_threshold_and_compresses() {
     let dir = temp_dir("rot-threshold");
     let path = dir.join(".audit.log");
     let logger = AuditLogger::with_max_bytes(path.clone(), 1024);
-
     for i in 0..50 {
         logger.record_event(
             AuditEvent::builder(format!("test/rotate/{i}"))
@@ -29,7 +28,6 @@ fn rotates_at_threshold_and_compresses() {
         );
     }
     assert!(logger.wait_idle(Duration::from_secs(3)));
-
     let mut rotated: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap().flatten() {
         let n = entry.file_name();
@@ -71,14 +69,12 @@ fn query_reads_across_rotated_files() {
         );
     }
     assert!(logger.wait_idle(Duration::from_secs(3)));
-
     let archives = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "zst"))
         .count();
     assert!(archives >= 2);
-
     let q = AuditQuery {
         principal: Some("alice".to_string()),
         action_prefix: Some("auth/".to_string()),

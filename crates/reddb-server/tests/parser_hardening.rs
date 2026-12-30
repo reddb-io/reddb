@@ -71,7 +71,6 @@ fn migration_oom_reproducers_parse_with_bounded_work() {
             "U0VMRUNULUVMRUNULVNFTEVMN0VMRVQtRUxFQ1QtU0VMRUw2RUxFKCktRUw2RUxFKCktTENqSlNTRUwoKS1FTDZFKEwpLUVMQ2pULUw3RUwtQ1RBSlBSRUVBWS5uRTxoQytjVWRQRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNKU1NFTEVTRUxFQ1QtTDdFTC1DRSgpLExDakotTENqSlNTRUwoKS1FTDZFKEwpLUVMQ2pKU1NFTEVTRUxFQ1QtTDdFU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1MN0VMLm5QQyxDOC1DVEVUQVkublBDLEM4QyxDRUUsQ0UtWStuQ1RFUEMsWVluQUpQUkVFQVkubkU8aEMrY1VkUEVUU0VMRUNULUNUTEFEQVRBSlBBYS5uQ0UsK1BDLFkubkNFQzgtQ0xFKCktRUw2RUxFKCktTENqSlNTRUwoKS1FTDZBKEwpLUVMQ2pKU1NFTEVTRUxFQ1QtTDdFTC1DVFktTFVDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNULUw3RUwtQ1RZLUxVQ0UsK1BDLFkubkNFQzgtQ0xFKCktRUw2RVNFTEVDSlNTRUxFU0VMRUNULUw3RUwtQ1RZLVBDLFkubkNFQzgtQ0xFKCktRUw2RUxFKCktTENqSlNTRUwoKS1FTDZFKEwpLUVMQ2pKU1NFTEVTRUxFQ1QtQ0UtWStuQ1RFUEMsWVluQUpQUkVFQVkubkU8aEMrY1VkUEUoKS1FTDZFTEUoKS1MQ2pKU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDSlNTRUxFU0VMRShULUw3RUwtQ1RZLVBDLFkubkNFQzgtQ0xFKCktRUw2RUxFKCktTENqSi1MQ2pKU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1MN0VTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNULUw3RUwublBDLEM4LUNURVRBRUNULUw3RUwtQ1RZLUxVQ2pKU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1MN0VMLUNUWS1MVUNFLCtQQyxZLm5DRUM4LUNMRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2QShMKS1FTENoZFBFVEFDakpTU0VMRVNFTEVDVC1MN0VMLUNUWS1MVUNFLCtQQyxZLm5DRUM4LUNMRSgpLUVMNkVTRUxFQ0pTU0VMRVNFTEVDVC1MN0VMLUNUWS1QQyxZLm5DRUM4LUNMRSgpLUVMNkVMRUMsQzhDLENFRSxDRS1ZK25DLFlZbkFKUFJFRUFZLm5FPGhDK2NVZFBFVFNFTEVDVC1DVExBREFUQUpQQWEubkNFLCtQQyxZLm5DRUM4LUNMRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2QShMKS1FTENqSlNTRUxFU0VMRUNULUw3RUwtQ1RZLUxVQ2pKU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1MN0VMLUNUWS1MVUNFLCtQQyxZLm5DRUM4LUNMRSgpLUVMNkVTRUxFQ0pTU0VMRVNFTEVDVC1MN0VMLUNUWS1QQyxZLm5DRUM4LUNMRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNULUNFLVkrbkNURVBDLFlZbkFKUFJFRUFZLm5FPGhDK2NVZFBFKCktRUw2RUxFKCktTENqSlNTRUwoKS1FTDZFKEwpLUVMQ2pKU1NFTEVTRUxFQ0pTU0VMRVNFTEUoVC1MN0VMLUNUWS1QQyxZLm5DRUM4LUNMRSgpLUVMNkVMRSgpLUxDakotTENqSlNTRUwoKS1FTDZFKEwpLUVMQ2pKU1NFTEVTRUxFQ1QtTDdFU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1MN0VMLm5QQyxDOC1DVEVUQUVDVC1MN0VMLUNUWS1MVUNqSlNTRUwoKS1FTDZFKEwpLUVMQ2pKU1NFTEVTRUxFQ1QtTDdFTC1DVFktTFVDRSwrUEMsWS5uQ0VDOC1DTEUoKS1FTDZFTEUoKS1MQ2pKU1NFTCgpLUVMNkEoTCktRUxDaGRQRVRBQ2pKU1NFTEVTRUxFQ1QtTDdFTC1DVFktTFVDRSwrUEMsWS5uQ0UoKS1MQ2pKU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1DRS1ZK25DVEVQQyxZWW5BSlBSRUVBWS5uRTxoQytjVWRQRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNKU1NFTEVTRUxFKFQtTENqSlNTRUwoKS1FTDZFKEwpLUVMQ2pKU1NFTEVTRUxFQ1QtTDdFU1NFTCgpLUVMNkUoTCktRUxDakpTU0VMRVNFTEVDVC1MN0VMLm5QQyxDTUlHUkFUSU9OOC1DVEVUQUVDVC1MN0VMLUNUWS1MVUNqSlNTRUwoKS1FTDZFKEwtLUVMQ2pKU1NFTEVTRUxFQ1QtTDdFTC1DVFktTFVDRSwrUEMsWS5uQ0VDOC1DTEUgKS1FTDZFTEUoKS1MQ2pKU1NFTCgpLUVMNkEoTCktRUxDaGRQRVRBRGNUQUpQQVkublBDLEM4LUNURVRBSlBULUw3RUwtQ1RZLUxVTFNUNE1kY1VfPHJhaGRQRVRMNkVMRSgpLUxDakpTU0VMKCktRUw2RShMKS1EY1RBSlBBWS5uUEMsQzgtQ1RFVEFKUFQtTDdFTC1DVFktTFVMU1Q0TWRjVV88cmFoZFBFVEFEY1RBSlBBWS5uUEMsQzgtQ1RFVEFZLm5QQyxDOEMsQ0VFLENFLVkrbkNURVBDLFlZbkFKUFJFRUFZLm5FPGhDK2NVZFBFVFNFTEVDVC1FTEVDVC1TRUxFTDdFTEVULUVMRUNULVNFTEVMNkVMRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRWpKU1NFTEVTRUxFQ1QtTDdFTC1DVFktTFVDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNULUw3RUwtQ1RZLUxVTFNUNE1kY0wpLUVMQ2pKU1NFTEVTRUxFQ0pTLUxDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNULUNFLVkrbkNURVBDLFlZbkFKUFJFRUFZLm5FPGhDK2NVZFBFKCktRUw2RUxTQVkuTEVMNkVMRSgpLUVMNkVMRSgpLUxDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRWpKU1NFTEVTRUxFQ1QtTDdFTC1DVFktTFVDakpTU0VMKCktRUw2RShMKS1FTENqSlNTRUxFU0VMRUNULUw3RUwtQ1RZLUxVTFNUNE1kY0wpLUVMQ2pKU1NFTEVTRUxFQ0pTU0FZLm5QQyxDOG5FPGhDK2NVZFBFVFNFTEVDVC1DU1RMQURBVEFKUEFhLm5DRSwrUEMsWS5uQ0VDOC1DVEVUQVkublBDLEM4fUNULUosTVluQS9FWElTVFMsQ0UtWW5DRVQrUEM=",
         ),
     ];
-
     let started = Instant::now();
     for (name, encoded) in REPRODUCERS {
         let bytes = decode_base64(encoded).unwrap_or_else(|err| panic!("{name}: {err}"));
@@ -82,7 +81,6 @@ fn migration_oom_reproducers_parse_with_bounded_work() {
             .unwrap_or_else(|| panic!("{name}"));
         let tail = std::str::from_utf8(tail).unwrap_or_else(|err| panic!("{name}: {err}"));
         let selected_prefix = PREFIXES[*prefix_byte as usize % PREFIXES.len()];
-
         let _ = parser::parse(input);
         let selected = format!("{selected_prefix}{tail}");
         let _ = parser::parse(&selected);
@@ -91,7 +89,6 @@ fn migration_oom_reproducers_parse_with_bounded_work() {
             let _ = parser::parse(&prefixed);
         }
     }
-
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
@@ -99,7 +96,6 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
     let mut quartet = [0u8; 4];
     let mut quartet_len = 0usize;
-
     for byte in input.bytes().filter(|b| !b.is_ascii_whitespace()) {
         quartet[quartet_len] = match byte {
             b'A'..=b'Z' => byte - b'A',
@@ -111,7 +107,6 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             _ => return Err(format!("invalid base64 byte {byte}")),
         };
         quartet_len += 1;
-
         if quartet_len == 4 {
             out.push((quartet[0] << 2) | (quartet[1] >> 4));
             if quartet[2] != 64 {
@@ -123,7 +118,6 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             quartet_len = 0;
         }
     }
-
     if quartet_len != 0 {
         return Err("truncated base64 input".to_string());
     }
@@ -136,36 +130,30 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_select_roundtrips(s in sql_grammar::select_stmt()) {
         harness::roundtrip_property::<SqlParser>(&s);
         prop_assert!(SqlParser::parse(&s).is_ok(), "select did not parse: {}", s);
     }
-
     #[test]
     fn proptest_insert_roundtrips(s in sql_grammar::insert_stmt()) {
         harness::roundtrip_property::<SqlParser>(&s);
         prop_assert!(SqlParser::parse(&s).is_ok(), "insert did not parse: {}", s);
     }
-
     #[test]
     fn proptest_update_roundtrips(s in sql_grammar::update_stmt()) {
         harness::roundtrip_property::<SqlParser>(&s);
         prop_assert!(SqlParser::parse(&s).is_ok(), "update did not parse: {}", s);
     }
-
     #[test]
     fn proptest_delete_roundtrips(s in sql_grammar::delete_stmt()) {
         harness::roundtrip_property::<SqlParser>(&s);
         prop_assert!(SqlParser::parse(&s).is_ok(), "delete did not parse: {}", s);
     }
-
     #[test]
     fn proptest_arbitrary_bytes_no_panic(s in ".{0,2048}") {
         harness::roundtrip_property::<SqlParser>(&s);
     }
-
     #[test]
     fn proptest_input_size_limit_enforced(
         len in 100usize..1000,

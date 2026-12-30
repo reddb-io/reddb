@@ -360,7 +360,6 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
     assert!(runtime
         .execute_query("UPDATE probes SET id = LENGTH($secrets.default.token)")
         .is_err());
-
     runtime.exec("CREATE TABLE matches (token TEXT)");
     runtime.exec("INSERT INTO matches (token) VALUES ('eight123')");
     assert_eq!(
@@ -659,7 +658,6 @@ fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_exp
             .to_string()
             .contains("hexadecimal")
     );
-
     let runtime =
         RedDBRuntime::with_options(options(&directory.path().join("passphrase.rdb"))).expect("");
     let pager = runtime.db().store().pager().cloned().expect("");

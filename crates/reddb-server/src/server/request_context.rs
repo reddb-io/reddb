@@ -26,7 +26,6 @@ impl RedDBServer {
 mod tests {
     use super::*;
     use crate::{RedDBError, RedDBRuntime};
-
     #[test]
     fn commit_policy_context_child() {
         if std::env::var_os("REDDB_COMMIT_CONTEXT_CHILD").is_none() {
@@ -40,7 +39,6 @@ mod tests {
             .expect("");
         assert!(matches!(error, RedDBError::InvalidConfig(_)));
     }
-
     #[test]
     fn commit_policy_write_context_rejects_unsupported_configuration() {
         let output = std::process::Command::new(std::env::current_exe().expect(""))

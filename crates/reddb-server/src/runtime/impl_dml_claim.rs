@@ -73,7 +73,6 @@ pub(super) fn apply_compound_numeric_op(
             "compound assignment requires numeric right-hand value for field '{column}'"
         )));
     };
-
     if lhs_number.is_float() || rhs_number.is_float() || matches!(op, BinOp::Div) {
         let a = lhs_number.as_f64();
         let b = rhs_number.as_f64();
@@ -110,7 +109,6 @@ pub(super) fn apply_compound_numeric_op(
         }
         return Ok(Value::Float(out));
     }
-
     let a = lhs_number.as_i128();
     let b = rhs_number.as_i128();
     let out = match op {
@@ -133,7 +131,6 @@ pub(super) fn apply_compound_numeric_op(
             "numeric overflow in compound assignment for field '{column}'"
         ))
     })?;
-
     if matches!(lhs, Value::UnsignedInteger(_)) {
         let value = u64::try_from(out).map_err(|_| {
             RedDBError::Query(format!(
@@ -167,18 +164,15 @@ impl CompoundNumber {
             _ => None,
         }
     }
-
     fn is_float(self) -> bool {
         matches!(self, Self::Float(_))
     }
-
     fn as_f64(self) -> f64 {
         match self {
             Self::Integer(value) => value as f64,
             Self::Float(value) => value,
         }
     }
-
     fn as_i128(self) -> i128 {
         match self {
             Self::Integer(value) => value,

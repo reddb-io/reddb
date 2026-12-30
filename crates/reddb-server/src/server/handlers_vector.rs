@@ -25,7 +25,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
         JsonValue::Object(o) => o,
         _ => return json_response(400, err("provide collection, field, and algorithm")),
     };
-
     let collection = str_field(obj, "collection").unwrap_or_default();
     let field = str_field(obj, "field").unwrap_or_else(|| "embedding".to_string());
     let algorithm = str_field(obj, "algorithm").unwrap_or_else(|| "kmeans".to_string());
@@ -48,12 +47,10 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
         Ok(scope) => scope,
         Err(error) => return json_response(403, err(&error.to_string())),
     };
-
     let store = runtime.db().store();
     let Some(manager) = store.get_collection(&collection) else {
         return json_response(404, err(&format!("collection '{}' not found", collection)));
     };
-
     let schema = manager.column_schema();
     let masked = crate::runtime::masking::active_plan_for_table(&collection).is_some();
     let mut vectors: Vec<ClusterVectorItem> = Vec::new();
@@ -116,7 +113,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
                 }
             });
             let linked_row = linked_row_from_refs.or(linked_row_from_metadata);
-
             if let Some(vector) = entity.data.as_vector() {
                 if !vector.dense.is_empty() {
                     let (linked_row_id, linked_row_collection) = linked_row
@@ -132,7 +128,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
                     return;
                 }
             }
-
             let id = entity.id.raw();
             {
                 let embs = entity.embeddings();
@@ -159,7 +154,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
                 }
             }
         };
-
     let cold_cursor = {
         let _publication = store.vault_publication_lock.lock();
         manager.try_paged_entity_cursor(Some(snapshot.clone()))
@@ -196,13 +190,10 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     if let Some(error) = refused {
         return json_response(403, err(&error.to_string()));
     }
-
     if vectors.is_empty() {
         return json_response(400, err("no vectors found in collection"));
     }
-
     let vecs: Vec<Vec<f32>> = vectors.iter().map(|item| item.vector.clone()).collect();
-
     let result = match algorithm.as_str() {
         "dbscan" => {
             let eps = num_field(obj, "eps").unwrap_or(0.5) as f32;
@@ -255,13 +246,11 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
             JsonValue::Object(assignment)
         })
         .collect();
-
     out.insert("assignments".to_string(), JsonValue::Array(assignments));
     out.insert(
         "total_vectors".to_string(),
         JsonValue::Number(vectors.len() as f64),
     );
-
     json_response(200, JsonValue::Object(out))
 }
 
@@ -291,7 +280,6 @@ fn err(msg: &str) -> JsonValue {
 mod b50_tests {
     use super::*;
     use crate::api::RedDBOptions;
-
     #[test]
     fn b50_vector_cluster_preserves_cold_vectors_and_linked_row_metadata() {
         let dir = tempfile::tempdir().expect("");
@@ -301,7 +289,6 @@ mod b50_tests {
             opts.bounded_disk_residency = true;
             opts
         };
-
         {
             let rt = RedDBRuntime::with_options(open_opts()).expect("");
             for sql in [
@@ -315,7 +302,6 @@ mod b50_tests {
             }
             rt.checkpoint().expect("");
         }
-
         let rt = RedDBRuntime::with_options(open_opts()).expect("");
         assert!(rt
             .db()
@@ -323,7 +309,6 @@ mod b50_tests {
             .get_collection("cluster_vecs")
             .expect("")
             .has_backing());
-
         let body = br#"{"collection":"cluster_vecs","algorithm":"kmeans","k":2}"#.to_vec();
         let resp = handle_vector_cluster(&rt, body);
         assert_eq!(resp.status, 200);

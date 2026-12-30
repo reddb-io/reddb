@@ -90,11 +90,9 @@ impl<'a> RowIndexTopologyGuard<'a> {
         }
         Self::Write(topology.write())
     }
-
     fn is_exclusive(&self) -> bool {
         matches!(self, Self::Write(_))
     }
-
     fn into_read(self) -> TopologyRead<'a> {
         match self {
             Self::Read(guard) => guard,
@@ -148,17 +146,14 @@ impl<'rt> MutationEngine<'rt> {
             after_admission: None,
         }
     }
-
     pub(crate) fn with_suppress_events(mut self) -> Self {
         self.suppress_events = true;
         self
     }
-
     pub(crate) fn for_keyed_write(mut self, previous: Option<EntityId>) -> Self {
         self.keyed_previous = Some(previous);
         self
     }
-
     pub(crate) fn apply(
         &self,
         collection: String,
@@ -168,7 +163,6 @@ impl<'rt> MutationEngine<'rt> {
         debug_assert!(pending.is_none());
         Ok(result)
     }
-
     pub(crate) fn apply_with_deferred_wal(
         &self,
         collection: String,
@@ -176,7 +170,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         self.apply_inner(collection, rows, true)
     }
-
     fn apply_inner(
         &self,
         collection: String,
@@ -193,7 +186,6 @@ impl<'rt> MutationEngine<'rt> {
         self.enforce_insert_rls(&collection, &rows)?;
         self.runtime
             .apply_sync_moderation_gate(&collection, &mut rows)?;
-
         let topology_lock = self
             .runtime
             .index_store_ref()
@@ -229,7 +221,6 @@ impl<'rt> MutationEngine<'rt> {
             );
         }
     }
-
     pub(crate) fn apply_columnar_after_contract_unique_deferred(
         &self,
         collection: String,
@@ -252,7 +243,6 @@ impl<'rt> MutationEngine<'rt> {
             },
         )
     }
-
     pub(crate) fn apply_columnar_with_hints(
         &self,
         collection: String,
@@ -262,7 +252,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         self.apply_columnar_inner(collection, schema, rows, hints)
     }
-
     fn apply_columnar_inner(
         &self,
         collection: String,
@@ -276,7 +265,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         let has_fk = self.runtime.participates_in_foreign_key(&collection);
         self.runtime.admit_row_insert(&collection)?;
-
         let topology_lock = self
             .runtime
             .index_store_ref()
@@ -321,7 +309,6 @@ impl<'rt> MutationEngine<'rt> {
             );
         }
     }
-
     fn apply_columnar_with_topology(
         &self,
         collection: String,
@@ -333,7 +320,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let n = rows.len();
         let _branch_publication = has_fk.then(|| self.store.vault_publication_lock.lock());
-
         if !hints.skip_standalone_unique {
             self.runtime.enforce_unique_columnar_rows_with_options(
                 &collection,
@@ -342,7 +328,6 @@ impl<'rt> MutationEngine<'rt> {
                 hints.skip_contract_unique,
             )?;
         }
-
         let growth_bytes =
             crate::runtime::memory_admission::estimate_columnar_rows_growth(&schema, &rows);
         let index_growth_bytes = self
@@ -361,12 +346,10 @@ impl<'rt> MutationEngine<'rt> {
             || format!("insert into {collection}"),
             growth_bytes,
         )?;
-
         if topology_guard.is_exclusive() && self.needs_auto_id_index(&collection, &schema) {
             self.create_auto_id_index(&collection);
         }
         let topology_guard = topology_guard.into_read();
-
         let owned_indexed: Option<(Vec<String>, Vec<usize>)> = if hints.indexed_columns.is_some() {
             None
         } else {
@@ -420,7 +403,6 @@ impl<'rt> MutationEngine<'rt> {
                 (Arc::clone(&schema), None)
             }
         };
-
         let current_xid = self
             .runtime
             .write_xid_closing(&collection, None)
@@ -433,7 +415,6 @@ impl<'rt> MutationEngine<'rt> {
         let table_arc: Arc<str> = hints
             .table_arc
             .unwrap_or_else(|| Arc::from(collection.as_str()));
-
         let mut indexed_rows: Vec<Vec<Value>> = if has_secondary_indexes {
             Vec::with_capacity(n)
         } else {
@@ -495,7 +476,6 @@ impl<'rt> MutationEngine<'rt> {
             entity.set_xmin(current_xid);
             entities.push(entity);
         }
-
         if has_fk {
             self.runtime.validate_foreign_key_changes(
                 Some(&collection),
@@ -503,7 +483,6 @@ impl<'rt> MutationEngine<'rt> {
                 &[],
             )?;
         }
-
         if hypertable_ts_col_idx.is_some() {
             crate::runtime::chunk_list::list_chunks_of_new_rows(
                 &self.runtime.db(),
@@ -511,7 +490,6 @@ impl<'rt> MutationEngine<'rt> {
                 &entities,
             );
         }
-
         let publication = self
             .runtime
             .index_store_ref()
@@ -592,7 +570,6 @@ impl<'rt> MutationEngine<'rt> {
             }
             drop(publication);
             drop(topology_guard);
-
             if let Some(staged) = staged_primary {
                 let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
                     indexed_schema
@@ -641,7 +618,6 @@ impl<'rt> MutationEngine<'rt> {
                 };
                 return Ok((MutationResult { ids: vec![id] }, Some(pending)));
             }
-
             if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
                 let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
                     indexed_schema
@@ -683,13 +659,11 @@ impl<'rt> MutationEngine<'rt> {
             }
             return Ok((MutationResult { ids: vec![id] }, None));
         }
-
         let (ids, records) =
             self.runtime
                 .add_rows(&collection, cdc_item_kind, n, false, None, || {
                     self.store_batch(&collection, entities)
                 })?;
-
         if !hypertable_timestamps.is_empty() {
             let db_snap = self.runtime.db();
             let registry = db_snap.hypertables();
@@ -697,7 +671,6 @@ impl<'rt> MutationEngine<'rt> {
                 let _ = registry.route(&collection, ts_ns);
             }
         }
-
         if ci_enabled {
             for &id in &ids {
                 if let Some(entity) = self.store.get(&collection, id) {
@@ -708,7 +681,6 @@ impl<'rt> MutationEngine<'rt> {
             }
         }
         drop(_branch_publication);
-
         if has_secondary_indexes {
             self.runtime
                 .index_store_ref()
@@ -730,10 +702,8 @@ impl<'rt> MutationEngine<'rt> {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
         }
-
         Ok((MutationResult { ids }, None))
     }
-
     fn enforce_tenant_scope(&self, collection: &str, rows: &mut [MutationRow]) -> RedDBResult<()> {
         if self.runtime.tenant_column(collection).is_none() {
             return Ok(());
@@ -743,7 +713,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         Ok(())
     }
-
     fn enforce_insert_rls(&self, collection: &str, rows: &[MutationRow]) -> RedDBResult<()> {
         if !crate::runtime::execution_context::row_policies_limit_caller()
             || !crate::runtime::rls_injection::rls_is_enabled(self.runtime, collection)
@@ -755,7 +724,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         Ok(())
     }
-
     pub(super) fn check_insert_row_policy(
         &self,
         collection: &str,
@@ -768,7 +736,6 @@ impl<'rt> MutationEngine<'rt> {
         );
         Ok(())
     }
-
     pub(super) fn proposed_row_passes_policy(
         &self,
         collection: &str,
@@ -792,7 +759,6 @@ impl<'rt> MutationEngine<'rt> {
             &entity,
         )
     }
-
     fn apply_with_topology(
         &self,
         collection: String,
@@ -814,7 +780,6 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             self.runtime.enforce_unique_rows(&collection, &rows)?;
         }
-
         let growth_bytes = rows
             .iter()
             .map(|row| crate::runtime::memory_admission::estimate_row_growth(&row.fields))
@@ -831,7 +796,6 @@ impl<'rt> MutationEngine<'rt> {
             &format!("insert into {collection}"),
             growth_bytes,
         )?;
-
         #[cfg(test)]
         if let Some(hook) = self.after_admission {
             hook();
@@ -848,7 +812,6 @@ impl<'rt> MutationEngine<'rt> {
                 .map(|res| (res, None)),
         }
     }
-
     fn append_one(
         &self,
         collection: String,
@@ -885,7 +848,6 @@ impl<'rt> MutationEngine<'rt> {
         if versioned {
             self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
         }
-
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
                 Some(&collection),
@@ -1059,13 +1021,11 @@ impl<'rt> MutationEngine<'rt> {
             records = logged;
             (ids[0], None, None)
         };
-
         #[cfg(test)]
         self.runtime.index_store_ref().mutation_test_hook(
             &collection,
             super::index_store::MutationTestPhase::StoragePublished,
         );
-
         drop(branch_publication);
         if let Some((previous, ref fields)) = previous_fields {
             self.runtime
@@ -1104,7 +1064,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         drop(publication);
         drop(topology_guard);
-
         if let Some(staged) = staged_primary {
             let pending = match staged {
                 StagedPrimaryOutbox::PendingFsync {
@@ -1144,7 +1103,6 @@ impl<'rt> MutationEngine<'rt> {
             };
             return Ok((MutationResult { ids: vec![id] }, Some(pending)));
         }
-
         if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
             return Ok((
                 MutationResult { ids: vec![id] },
@@ -1181,10 +1139,8 @@ impl<'rt> MutationEngine<'rt> {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &[id], &lsns)?;
         }
-
         Ok((MutationResult { ids: vec![id] }, None))
     }
-
     fn store_batch(
         &self,
         collection: &str,
@@ -1203,7 +1159,6 @@ impl<'rt> MutationEngine<'rt> {
         );
         Ok(ids)
     }
-
     fn append_batch(
         &self,
         collection: String,
@@ -1211,7 +1166,6 @@ impl<'rt> MutationEngine<'rt> {
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
-
         let indexed_cols = self
             .runtime
             .index_store_ref()
@@ -1219,7 +1173,6 @@ impl<'rt> MutationEngine<'rt> {
         let has_secondary_indexes = !indexed_cols.is_empty();
         let filter_indexed_fields =
             has_secondary_indexes && !indexed_cols.iter().any(|col| col.contains('.'));
-
         let mut field_snapshots: Vec<Vec<(String, Value)>> = if has_secondary_indexes {
             Vec::with_capacity(n)
         } else {
@@ -1300,7 +1253,6 @@ impl<'rt> MutationEngine<'rt> {
                 }
                 Some((Arc::new(names), None))
             });
-
         for row in rows {
             if has_secondary_indexes {
                 if filter_indexed_fields {
@@ -1351,7 +1303,6 @@ impl<'rt> MutationEngine<'rt> {
             }
             entities.push(entity);
         }
-
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
                 Some(&collection),
@@ -1446,10 +1397,8 @@ impl<'rt> MutationEngine<'rt> {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
         }
-
         Ok(MutationResult { ids })
     }
-
     fn collection_cdc_item_kind_for_fields(
         &self,
         collection: &str,
@@ -1467,7 +1416,6 @@ impl<'rt> MutationEngine<'rt> {
             _ => "row",
         }
     }
-
     fn row_fields_are_kv(fields: &[(String, Value)]) -> bool {
         fields.len() == 2
             && fields
@@ -1477,7 +1425,6 @@ impl<'rt> MutationEngine<'rt> {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("value"))
     }
-
     fn maybe_auto_index_id(&self, collection: &str, fields: &[(String, Value)]) {
         let index_store = self.runtime.index_store_ref();
         if !index_store.needs_auto_id_index(collection, fields, self.store.config().auto_index_id) {
@@ -1485,13 +1432,11 @@ impl<'rt> MutationEngine<'rt> {
         }
         self.create_auto_id_index(collection);
     }
-
     fn needs_auto_id_index(&self, collection: &str, schema: &[String]) -> bool {
         self.runtime
             .index_store_ref()
             .needs_auto_id_index_for_schema(collection, schema, self.store.config().auto_index_id)
     }
-
     fn create_auto_id_index(&self, collection: &str) {
         let index_store = self.runtime.index_store_ref();
         let columns = vec!["id".to_string()];
@@ -1588,7 +1533,6 @@ pub(crate) fn enforce_tenant_fields(
         }
         return Ok(());
     }
-
     match fields
         .iter()
         .position(|(name, _)| name.eq_ignore_ascii_case(&tenant_column))
@@ -1682,7 +1626,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn emit_insert_events_for_collection(
         &self,
         collection: &str,
@@ -1699,12 +1642,10 @@ impl crate::RedDBRuntime {
             ids.len(),
             lsns.len()
         );
-
         let subscriptions = self.event_subscriptions(collection, SubscriptionOperation::Insert);
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let store = self.db().store();
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
         for (&id, &lsn) in ids.iter().zip(lsns) {
@@ -1742,7 +1683,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn collection_has_delete_subscriptions(&self, collection: &str) -> bool {
         let Some(contract) = self.db().collection_contract_arc(collection) else {
             return false;
@@ -1753,7 +1693,6 @@ impl crate::RedDBRuntime {
                     || s.ops_filter.contains(&SubscriptionOperation::Delete))
         })
     }
-
     pub(crate) fn emit_update_events_for_collection(
         &self,
         collection: &str,
@@ -1763,12 +1702,10 @@ impl crate::RedDBRuntime {
         if applied.is_empty() {
             return Ok(());
         }
-
         let subscriptions = self.event_subscriptions(collection, SubscriptionOperation::Update);
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
         for (mutation, &lsn) in applied.iter().zip(lsns) {
             let entity = stored.read(&mutation.entity);
@@ -1801,7 +1738,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn emit_delete_events_for_collection(
         &self,
         collection: &str,
@@ -1812,12 +1748,10 @@ impl crate::RedDBRuntime {
         if deleted_ids.is_empty() {
             return Ok(());
         }
-
         let subscriptions = self.event_subscriptions(collection, SubscriptionOperation::Delete);
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let kind = match self
             .db()
             .collection_contract_arc(collection)
@@ -2030,7 +1964,6 @@ pub(crate) fn event_item_kind_for_entity(
         EntityData::Edge(_) => return "edge",
         _ => {}
     }
-
     match runtime
         .db()
         .collection_contract(collection)
@@ -2298,12 +2231,9 @@ fn build_table_entity_shared(
 ) -> UnifiedEntity {
     let id = store.next_entity_id();
     let kind = EntityKind::TableRow { table, row_id: 0 };
-
     let mut row = RowData::new(Vec::new());
     row.named = Some(Box::new(fields.into_iter().collect()));
-
     let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
-
     for node_ref in node_links {
         entity.add_cross_ref(CrossRef::new(
             id,
@@ -2320,7 +2250,6 @@ fn build_table_entity_shared(
             RefType::RowToVector,
         ));
     }
-
     entity
 }
 

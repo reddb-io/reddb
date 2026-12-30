@@ -26,18 +26,15 @@ impl<P: PageStore> SecondaryIndexRead<P> {
     pub fn new(tree: Arc<BTree<P>>) -> Self {
         Self { tree, source: None }
     }
-
     pub fn with_source(tree: Arc<BTree<P>>, source: Arc<BTree<P>>) -> Self {
         Self {
             tree,
             source: Some(source),
         }
     }
-
     pub fn root_page_id(&self) -> u32 {
         self.tree.root_page_id()
     }
-
     pub fn covers_source(&self, source: &dyn super::collection_read::CollectionRead) -> bool
     where
         P: 'static,
@@ -47,7 +44,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
                 .shares_primary_with(source)
         })
     }
-
     pub fn resume_postings(
         &self,
         after: Option<&[u8]>,
@@ -74,7 +70,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             _source: self.source.clone(),
         })
     }
-
     pub fn try_for_each(
         &self,
         mut visit: impl FnMut(&[u8], EntityId) -> Result<(), StoreError>,
@@ -109,7 +104,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         }
         Ok(())
     }
-
     pub fn candidates(&self, key: &[u8]) -> Result<SecondaryIndexCursor<P>, StoreError> {
         if key.len() > SECONDARY_KEY_BYTES_MAX {
             return Err(StoreError::ReadLimitExceeded {
@@ -131,7 +125,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             _source: self.source.clone(),
         })
     }
-
     pub fn collect_candidates_borrowed(
         &self,
         key: &[u8],
@@ -154,7 +147,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             start_large[..key.len()].copy_from_slice(key);
             &start_large[..seek_len]
         };
-
         let initial_len = out.len();
         let visited = self.tree.try_visit_keys_from_borrowed(seek_key, |posting| {
             if posting.len() < 8 {
@@ -181,7 +173,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             }
             Ok(std::ops::ControlFlow::Continue(()))
         });
-
         match visited {
             Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => {
@@ -205,7 +196,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             }
         }
     }
-
     pub fn any_digest_present_sorted(
         &self,
         sorted_digests: &[[u8; 32]],
@@ -221,7 +211,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         }
         Ok(false)
     }
-
     pub fn highest_postings(
         &self,
         lower: Bound<&[u8]>,
@@ -269,7 +258,6 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             .map_err(read_error)??;
         Ok((postings, all))
     }
-
     pub fn ordered_range(
         &self,
         lower: Bound<&[u8]>,
@@ -435,14 +423,12 @@ mod tests {
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-
     struct TempRdbGuard(PathBuf);
     impl Drop for TempRdbGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-
     fn open_test_pager(tag: &str) -> (TempRdbGuard, Arc<Pager<<StdVfs as Vfs>::File, NoWal>>) {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -469,14 +455,12 @@ mod tests {
         );
         (TempRdbGuard(path), pager)
     }
-
     fn make_posting(prefix: &[u8], entity_id: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(prefix.len() + 8);
         out.extend_from_slice(prefix);
         out.extend_from_slice(&entity_id.to_be_bytes());
         out
     }
-
     fn make_digest(seed: u64) -> [u8; 32] {
         let mut d = [0u8; 32];
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
@@ -488,7 +472,6 @@ mod tests {
         }
         d
     }
-
     fn collect_via_cursor<P: PageStore>(
         index: &SecondaryIndexRead<P>,
         key: &[u8],
@@ -500,7 +483,6 @@ mod tests {
         }
         Ok(ids)
     }
-
     #[test]
     fn highest_postings_are_the_ascending_range_from_its_end() {
         let (_guard, pager) = open_test_pager("highest");
@@ -541,7 +523,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn collect_candidates_borrowed_single_and_multi_leaf_parity_and_zero_clones() {
         let (_guard, pager) = open_test_pager("parity");
@@ -552,7 +533,6 @@ mod tests {
             .collect_candidates_borrowed(&make_digest(1), &mut empty_out)
             .expect("");
         assert!(empty_out.is_empty());
-
         let builder = BTree::new_verified(Arc::clone(&pager)).expect("");
         let distinct_keys: Vec<[u8; 32]> = (0..1_500u64).map(make_digest).collect();
         for (i, digest) in distinct_keys.iter().enumerate() {
@@ -575,7 +555,6 @@ mod tests {
         for id in [100u64, 200] {
             builder.insert(&make_posting(b"abc", id), &[]).expect("");
         }
-
         let (root_id, proof) = builder.seal_page_proofs().expect("").expect("");
         let verified =
             Arc::new(BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect(""));
@@ -652,7 +631,6 @@ mod tests {
         let huge_cursor = collect_via_cursor(&reader, &huge_dup_digest).expect("");
         assert_eq!(huge_borrowed.len(), 2_500);
         assert_eq!(huge_borrowed, huge_cursor);
-
         let ab_cursor = collect_via_cursor(&reader, b"ab").expect("");
         let mut ab_borrowed = Vec::new();
         reader
@@ -660,7 +638,6 @@ mod tests {
             .expect("");
         assert_eq!(ab_borrowed, ab_cursor);
     }
-
     #[test]
     fn collect_candidates_borrowed_negative_controls_propagate_integrity_and_proof_errors() {
         let (_guard, pager) = open_test_pager("negatives");

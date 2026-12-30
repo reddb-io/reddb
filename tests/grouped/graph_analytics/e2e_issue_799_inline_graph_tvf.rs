@@ -53,13 +53,11 @@ fn components_inline_over_plain_tables_recovers_two_islands() {
     insert_edge(&rt, 2, 3);
     insert_edge(&rt, 4, 5);
     insert_edge(&rt, 5, 6);
-
     let map = run_inline(
         &rt,
         "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))",
         "island_id",
     );
-
     assert_eq!(map.len(), 6);
     let islands: BTreeSet<i64> = map.values().copied().collect();
     assert_eq!(islands.len(), 2);
@@ -85,13 +83,11 @@ fn louvain_inline_over_plain_tables_recovers_two_communities() {
     insert_edge(&rt, 4, 6);
     insert_edge(&rt, 5, 6);
     insert_edge(&rt, 3, 4);
-
     let map = run_inline(
         &rt,
         "SELECT * FROM louvain(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))",
         "community_id",
     );
-
     assert_eq!(map.len(), 6);
     let communities: BTreeSet<i64> = map.values().copied().collect();
     assert_eq!(communities.len(), 2);
@@ -118,13 +114,11 @@ fn degree_centrality_inline_over_plain_tables_counts_endpoints() {
     }
     insert_edge(&rt, 1, 2);
     insert_edge(&rt, 1, 3);
-
     let map = run_inline(
         &rt,
         "SELECT * FROM degree_centrality(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))",
         "degree",
     );
-
     assert_eq!(map["1"], 2);
     assert_eq!(map["2"], 1);
     assert_eq!(map["3"], 1);
@@ -156,7 +150,6 @@ fn inline_result_cache_is_scoped_to_source_collections() {
     }
     insert_edge(&rt, 1, 2);
     insert_edge(&rt, 3, 4);
-
     let sql = "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))";
     let first = run_inline(&rt, sql, "island_id");
     let islands: BTreeSet<i64> = first.values().copied().collect();

@@ -123,7 +123,6 @@ fn keeps_confirmed_rows(test: &str, clients: u64, modes: &[&str]) {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("changes.rdb");
     run_and_kill(test, &path);
-
     let mut confirmed: Vec<u64> = (0..clients)
         .flat_map(|client| {
             std::fs::read_to_string(confirmed_path(&path, client))
@@ -135,7 +134,6 @@ fn keeps_confirmed_rows(test: &str, clients: u64, modes: &[&str]) {
         .collect();
     confirmed.sort_unstable();
     assert!(confirmed.len() as u64 >= clients * ROWS * modes.len() as u64);
-
     let last = modes[modes.len() - 1];
     let runtime = open(&path, last);
     assert_eq!(stored(&runtime), confirmed);

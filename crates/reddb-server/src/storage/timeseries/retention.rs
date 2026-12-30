@@ -11,15 +11,12 @@ impl RetentionPolicy {
             resolution_tier: None,
         }
     }
-
     pub fn from_days(days: u64) -> Self {
         Self::from_secs(days * 86400)
     }
-
     pub fn is_expired(&self, timestamp_ns: u64, now_ns: u64) -> bool {
         now_ns.saturating_sub(timestamp_ns) > self.max_age_ns
     }
-
     pub fn cutoff_ns(&self, now_ns: u64) -> u64 {
         now_ns.saturating_sub(self.max_age_ns)
     }
@@ -47,7 +44,6 @@ impl DownsamplePolicy {
             "avg".to_string()
         };
         let bucket_ns = parse_duration_ns(&target)?;
-
         Some(Self {
             source,
             target,
@@ -67,7 +63,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub trait RetentionBackend: Send + Sync {
     fn time_series_collections(&self) -> Vec<String>;
-
     fn drop_chunks_older_than(&self, collection: &str, cutoff_ns: u64) -> u64;
 }
 
@@ -127,7 +122,6 @@ impl RetentionRegistry {
             }),
         }
     }
-
     pub fn set_policy(&self, collection: impl Into<String>, policy: RetentionPolicy) {
         let mut guard = match self.inner.policies.lock() {
             Ok(g) => g,
@@ -135,7 +129,6 @@ impl RetentionRegistry {
         };
         guard.insert(collection.into(), policy);
     }
-
     pub fn remove_policy(&self, collection: &str) -> Option<RetentionPolicy> {
         let mut guard = match self.inner.policies.lock() {
             Ok(g) => g,
@@ -143,7 +136,6 @@ impl RetentionRegistry {
         };
         guard.remove(collection)
     }
-
     pub fn list_policies(&self) -> Vec<(String, RetentionPolicy)> {
         let guard = match self.inner.policies.lock() {
             Ok(g) => g,
@@ -154,7 +146,6 @@ impl RetentionRegistry {
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
-
     pub fn get_policy(&self, collection: &str) -> Option<RetentionPolicy> {
         let guard = match self.inner.policies.lock() {
             Ok(g) => g,
@@ -162,7 +153,6 @@ impl RetentionRegistry {
         };
         guard.get(collection).cloned()
     }
-
     pub fn stats(&self) -> RetentionStats {
         let guard = match self.inner.stats.lock() {
             Ok(g) => g,
@@ -170,17 +160,14 @@ impl RetentionRegistry {
         };
         guard.clone()
     }
-
     pub fn set_interval_ms(&self, ms: u64) {
         self.inner.interval_ms.store(ms.max(100), Ordering::SeqCst);
     }
-
     pub fn sweep_once(&self, backend: &dyn RetentionBackend) -> u64 {
         let now = now_ns();
         let policies: Vec<(String, RetentionPolicy)> = self.list_policies();
         let available: std::collections::HashSet<String> =
             backend.time_series_collections().into_iter().collect();
-
         let mut evaluated = 0u64;
         let mut dropped_total = 0u64;
         for (collection, policy) in &policies {
@@ -195,7 +182,6 @@ impl RetentionRegistry {
             let dropped = backend.drop_chunks_older_than(collection, cutoff);
             dropped_total += dropped;
         }
-
         let mut stats = match self.inner.stats.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -206,7 +192,6 @@ impl RetentionRegistry {
         stats.last_sweep_unix_ns = now;
         dropped_total
     }
-
     pub fn start(&self, backend: Arc<dyn RetentionBackend>) -> RetentionDaemonHandle {
         if self
             .inner
@@ -236,11 +221,9 @@ impl RetentionRegistry {
             join: Some(handle),
         }
     }
-
     pub fn is_running(&self) -> bool {
         self.inner.running.load(Ordering::SeqCst)
     }
-
     pub fn stop(&self) {
         self.inner.running.store(false, Ordering::SeqCst);
     }
@@ -258,7 +241,6 @@ impl RetentionDaemonHandle {
             let _ = handle.join();
         }
     }
-
     pub fn detach(mut self) {
         self.join.take();
     }
@@ -276,18 +258,15 @@ impl Drop for RetentionDaemonHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_retention_policy() {
         let policy = RetentionPolicy::from_days(30);
         let now = 5_000_000_000_000_000u64;
         let old = now - 31 * 86_400_000_000_000;
         let recent = now - 1_000_000_000;
-
         assert!(policy.is_expired(old, now));
         assert!(!policy.is_expired(recent, now));
     }
-
     #[test]
     fn test_parse_duration() {
         assert_eq!(parse_duration_ns("5m"), Some(300_000_000_000));
@@ -298,7 +277,6 @@ mod tests {
         assert_eq!(parse_duration_ns("raw"), Some(0));
         assert_eq!(parse_duration_ns("invalid"), None);
     }
-
     #[test]
     fn test_downsample_policy_parse() {
         let policy = DownsamplePolicy::parse("1h:5m:avg").unwrap();
@@ -308,13 +286,11 @@ mod tests {
         assert_eq!(policy.bucket_ns, 3_600_000_000_000);
     }
     use std::sync::atomic::{AtomicU64, Ordering};
-
     struct MockBackend {
         collections: Mutex<Vec<String>>,
         drops: Mutex<Vec<(String, u64)>>,
         drop_return: AtomicU64,
     }
-
     impl MockBackend {
         fn new(collections: Vec<&str>) -> Arc<Self> {
             Arc::new(Self {
@@ -323,21 +299,17 @@ mod tests {
                 drop_return: AtomicU64::new(0),
             })
         }
-
         fn set_drop_return(&self, n: u64) {
             self.drop_return.store(n, Ordering::SeqCst);
         }
-
         fn drops(&self) -> Vec<(String, u64)> {
             self.drops.lock().unwrap().clone()
         }
     }
-
     impl RetentionBackend for MockBackend {
         fn time_series_collections(&self) -> Vec<String> {
             self.collections.lock().unwrap().clone()
         }
-
         fn drop_chunks_older_than(&self, collection: &str, cutoff_ns: u64) -> u64 {
             self.drops
                 .lock()
@@ -346,7 +318,6 @@ mod tests {
             self.drop_return.load(Ordering::SeqCst)
         }
     }
-
     #[test]
     fn registry_set_and_get_policy_round_trips() {
         let reg = RetentionRegistry::new();
@@ -354,7 +325,6 @@ mod tests {
         let fetched = reg.get_policy("metrics").unwrap();
         assert_eq!(fetched.max_age_ns, 30 * 86_400_000_000_000);
     }
-
     #[test]
     fn registry_list_is_sorted_by_collection() {
         let reg = RetentionRegistry::new();
@@ -364,7 +334,6 @@ mod tests {
         let names: Vec<_> = reg.list_policies().into_iter().map(|(k, _)| k).collect();
         assert_eq!(names, vec!["a", "m", "z"]);
     }
-
     #[test]
     fn registry_remove_policy_returns_previous_value() {
         let reg = RetentionRegistry::new();
@@ -373,7 +342,6 @@ mod tests {
         assert_eq!(removed.max_age_ns, 7 * 86_400_000_000_000);
         assert!(reg.get_policy("metrics").is_none());
     }
-
     #[test]
     fn sweep_skips_collections_without_backend_presence() {
         let reg = RetentionRegistry::new();
@@ -382,7 +350,6 @@ mod tests {
         reg.sweep_once(backend.as_ref());
         assert!(backend.drops().is_empty());
     }
-
     #[test]
     fn sweep_calls_backend_with_policy_cutoff() {
         let reg = RetentionRegistry::new();
@@ -400,7 +367,6 @@ mod tests {
         assert_eq!(stats.policies_evaluated, 1);
         assert_eq!(stats.chunks_dropped, 3);
     }
-
     #[test]
     fn sweep_evaluates_every_matching_collection() {
         let reg = RetentionRegistry::new();
@@ -412,7 +378,6 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(backend.drops().len(), 2);
     }
-
     #[test]
     fn daemon_sweeps_repeatedly_and_stops_on_drop() {
         let reg = RetentionRegistry::new();
@@ -428,7 +393,6 @@ mod tests {
         let drops = backend.drops();
         assert!(drops.len() >= 2);
     }
-
     #[test]
     fn start_is_idempotent() {
         let reg = RetentionRegistry::new();

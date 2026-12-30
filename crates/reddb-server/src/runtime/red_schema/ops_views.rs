@@ -163,12 +163,10 @@ pub(super) fn subscriptions_snapshot(
         .map(|contract| (contract.name.as_str(), contract.created_at_unix_ms))
         .collect();
     let mut records = Vec::new();
-
     for collection in snapshot.collections {
         if !collection_is_visible(&collection.name, visible_collections) {
             continue;
         }
-
         let created_at = created_at_by_collection
             .get(collection.name.as_str())
             .copied()
@@ -220,7 +218,6 @@ pub(super) fn subscriptions_snapshot(
             ));
         }
     }
-
     Ok(records)
 }
 fn outbox_dlq_count(store: &UnifiedStore, target_queue: &str) -> RedDBResult<u64> {
@@ -261,7 +258,6 @@ pub(super) fn retention_snapshot(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-
     snapshot
         .collections
         .into_iter()
@@ -312,7 +308,6 @@ pub(super) fn retention_snapshot(
                     true
                 })?;
             }
-
             let retention_value = retention_ms
                 .map(Value::UnsignedInteger)
                 .unwrap_or(Value::Null);
@@ -383,7 +378,6 @@ pub(super) fn queue_pending_snapshot(
     visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     use reddb_rql::ast::DEFAULT_QUEUE_LOCK_DEADLINE_MS;
-
     let schema = Arc::new(
         QUEUE_PENDING_COLUMNS
             .iter()
@@ -400,7 +394,6 @@ pub(super) fn queue_pending_snapshot(
         .iter()
         .filter_map(|c| c.queue_lock_deadline_ms.map(|ms| (c.name.clone(), ms)))
         .collect();
-
     let mut records = Vec::new();
     let attempts_by_key: HashMap<(String, String, u64), u64> =
         stored_entities(&manager, |entity| {
@@ -459,7 +452,6 @@ pub(super) fn queue_pending_snapshot(
         }
         let kind = row_text(row, "kind").unwrap_or_default();
         let consumer = row_text(row, "consumer").unwrap_or_default();
-
         let lock_ms = queue_lock_ms
             .get(&queue)
             .copied()
@@ -487,7 +479,6 @@ pub(super) fn queue_pending_snapshot(
         )
         .map(Value::text)
         .unwrap_or(Value::Null);
-
         records.push(UnifiedRecord::with_schema(
             Arc::clone(&schema),
             vec![
@@ -510,7 +501,6 @@ pub(super) fn queues_snapshot(
     visible_collections: Option<&HashSet<String>>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     use reddb_rql::ast::DEFAULT_QUEUE_LOCK_DEADLINE_MS;
-
     let snapshot = runtime.try_catalog()?;
     let schema = Arc::new(
         QUEUE_COLUMNS
@@ -520,7 +510,6 @@ pub(super) fn queues_snapshot(
     );
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     let now_ms: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -572,7 +561,6 @@ pub(super) fn queues_snapshot(
             }
         }
     }
-
     Ok(snapshot
         .collections
         .into_iter()
@@ -651,7 +639,6 @@ pub(super) fn streams_snapshot(
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-
     let lag_rows = runtime.stream_group_lag_snapshot(visible_collections);
     let mut group_counts: HashMap<String, HashSet<String>> = HashMap::new();
     for row in &lag_rows {
@@ -660,7 +647,6 @@ pub(super) fn streams_snapshot(
             .or_default()
             .insert(row.group.clone());
     }
-
     let mut contracts: Vec<_> = db
         .collection_contracts()
         .into_iter()
@@ -675,7 +661,6 @@ pub(super) fn streams_snapshot(
         })
         .collect();
     contracts.sort_by(|a, b| a.name.cmp(&b.name));
-
     let mut records = Vec::with_capacity(contracts.len());
     for contract in contracts {
         let cfg = contract.effective_stream_config();
@@ -740,7 +725,6 @@ pub(super) fn stream_partitions_snapshot(
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-
     let mut contracts: Vec<_> = db
         .collection_contracts()
         .into_iter()
@@ -755,7 +739,6 @@ pub(super) fn stream_partitions_snapshot(
         })
         .collect();
     contracts.sort_by(|a, b| a.name.cmp(&b.name));
-
     let mut records = Vec::new();
     for contract in contracts {
         let cfg = contract.effective_stream_config();

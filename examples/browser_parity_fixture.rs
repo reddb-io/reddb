@@ -21,7 +21,6 @@ fn create_fixture() {
     runtime
         .execute_query("CREATE COLLECTION parity_stream KIND stream")
         .expect("create stream collection");
-
     runtime
         .execute_query("CREATE METRICS parity_metrics")
         .expect("metrics");
@@ -33,7 +32,6 @@ fn create_fixture() {
     };
     let (status, body) = prometheus::post_remote_write(runtime.clone(), "parity_metrics", &request);
     assert_eq!(status, 204, "Prometheus ingestion failed: {body}");
-
     let pager = std::sync::Arc::clone(runtime.db().store().pager().expect("paged fixture"));
     let auth = reddb::auth::AuthStore::with_vault_certificate(
         reddb::auth::AuthConfig::default(),

@@ -19,7 +19,6 @@ impl MlJobKind {
             MlJobKind::DriftCompute => "drift_compute",
         }
     }
-
     pub fn from_token(token: &str) -> Option<MlJobKind> {
         match token {
             "train" => Some(MlJobKind::Train),
@@ -50,7 +49,6 @@ impl MlJobStatus {
             MlJobStatus::Cancelled => "cancelled",
         }
     }
-
     pub fn from_token(token: &str) -> Option<MlJobStatus> {
         match token {
             "queued" => Some(MlJobStatus::Queued),
@@ -61,7 +59,6 @@ impl MlJobStatus {
             _ => None,
         }
     }
-
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -101,11 +98,9 @@ impl MlJob {
             metrics_json: None,
         }
     }
-
     pub fn is_terminal(&self) -> bool {
         self.status.is_terminal()
     }
-
     pub fn duration_ms(&self) -> Option<u64> {
         if self.started_at_ms == 0 || self.finished_at_ms == 0 {
             return None;
@@ -173,7 +168,6 @@ impl MlJob {
         );
         JsonValue::Object(obj).to_string_compact()
     }
-
     pub fn from_json(raw: &str) -> Option<Self> {
         let parsed = crate::json::parse_json(raw).ok()?;
         let value = JsonValue::from(parsed);
@@ -218,7 +212,6 @@ impl MlJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn status_token_round_trips() {
         for s in [
@@ -231,7 +224,6 @@ mod tests {
             assert_eq!(MlJobStatus::from_token(s.token()), Some(s));
         }
     }
-
     #[test]
     fn kind_token_round_trips() {
         for k in [
@@ -243,7 +235,6 @@ mod tests {
             assert_eq!(MlJobKind::from_token(k.token()), Some(k));
         }
     }
-
     #[test]
     fn only_completed_failed_cancelled_are_terminal() {
         assert!(!MlJobStatus::Queued.is_terminal());
@@ -252,7 +243,6 @@ mod tests {
         assert!(MlJobStatus::Failed.is_terminal());
         assert!(MlJobStatus::Cancelled.is_terminal());
     }
-
     #[test]
     fn new_job_is_queued_with_zero_timestamps() {
         let job = MlJob::new(1, MlJobKind::Train, "spam".into(), "{}".into());
@@ -262,7 +252,6 @@ mod tests {
         assert_eq!(job.finished_at_ms, 0);
         assert!(job.duration_ms().is_none());
     }
-
     #[test]
     fn duration_requires_both_timestamps() {
         let mut job = MlJob::new(1, MlJobKind::Train, "spam".into(), "{}".into());

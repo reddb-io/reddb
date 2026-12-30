@@ -8,7 +8,6 @@ fn main() {
     let rt = RedDBRuntime::with_options(opts).expect("rt");
     let uc_e = EntityUseCases::new(&rt);
     let uc_q = &rt;
-
     uc_q.execute_query("CREATE TABLE t (id INT, name TEXT)")
         .expect("create");
     let rows: Vec<_> = (0..100u64)
@@ -83,7 +82,6 @@ fn main() {
             rt.db().store().get("t", o.id).is_some()
         );
     }
-
     let mgr = rt.db().store().get_collection("t").unwrap();
     println!("manager count = {}", mgr.query_all(|_| true).len());
     println!("expected 9 (3 A + 3 B + 3 C)");

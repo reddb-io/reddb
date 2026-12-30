@@ -55,7 +55,6 @@ impl ResultCacheRowUpdate {
         {
             return None;
         }
-
         fn integers(entity: &UnifiedEntity) -> Option<Vec<(String, i64)>> {
             let row = entity.data.as_row()?;
             let mut keys = Vec::new();
@@ -68,14 +67,12 @@ impl ResultCacheRowUpdate {
             }
             Some(keys)
         }
-
         Some(Self {
             collection: collection.to_owned(),
             before: integers(&before)?,
             after: integers(&after)?,
         })
     }
-
     fn misses(&self, range: &ResultCacheRange) -> bool {
         self.collection == range.table
             && [&self.before, &self.after].into_iter().all(|fields| {
@@ -133,25 +130,21 @@ impl UnifiedStore {
             .ranges_enabled
             .store(true, Ordering::Relaxed);
     }
-
     pub(crate) fn result_cache_format_fenced(&self) -> bool {
         self.result_cache_epoch
             .format_fenced
             .load(Ordering::Acquire)
     }
-
     pub(super) fn note_result_cache_snapshot_version(&self, version: u32) {
         self.result_cache_epoch
             .snapshot_format_current
             .store(version >= reddb_file::STORE_VERSION_V13, Ordering::Release);
     }
-
     pub(crate) fn result_cache_snapshot_format_current(&self) -> bool {
         self.result_cache_epoch
             .snapshot_format_current
             .load(Ordering::Acquire)
     }
-
     pub(crate) fn seal_result_cache_snapshot(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let id = EntityId::new(self.result_cache_epoch.id.load(Ordering::SeqCst));
@@ -173,7 +166,6 @@ impl UnifiedStore {
             .store(true, Ordering::Release);
         Ok(())
     }
-
     pub(crate) fn drop_result_cache(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         if self.get_collection(CACHE_COLLECTION).is_some() {
@@ -182,12 +174,10 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     #[cfg(test)]
     pub(crate) fn set_result_cache_pending_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.result_cache_epoch.on_pending.lock() = hook;
     }
-
     pub(crate) fn with_non_data_publication<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Reset(bool);
         impl Drop for Reset {
@@ -199,7 +189,6 @@ impl UnifiedStore {
         let _reset = Reset(previous);
         f()
     }
-
     fn read_result_cache_epoch_marker(&self) -> Result<Option<(EntityId, u64, bool)>, StoreError> {
         let Some(manager) = self.get_collection(CACHE_COLLECTION) else {
             return Ok(None);
@@ -231,7 +220,6 @@ impl UnifiedStore {
             ))),
         }
     }
-
     pub(crate) fn load_result_cache_epoch(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.result_cache_epoch.history.lock().clear();
@@ -271,7 +259,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn result_cache_epoch(&self) -> Option<u64> {
         let state = &self.result_cache_epoch;
         if state.poisoned.load(Ordering::SeqCst) || state.pending.load(Ordering::SeqCst) != 0 {
@@ -286,7 +273,6 @@ impl UnifiedStore {
         }
         (epoch != 0).then_some(epoch)
     }
-
     pub(crate) fn result_cache_read_epoch(&self) -> Option<u64> {
         let state = &self.result_cache_epoch;
         let _history = state.history.lock();
@@ -296,7 +282,6 @@ impl UnifiedStore {
         let epoch = state.epoch.load(Ordering::SeqCst);
         (epoch != 0).then_some(epoch)
     }
-
     pub(crate) fn result_cache_unchanged_since(
         &self,
         epoch: u64,
@@ -304,7 +289,6 @@ impl UnifiedStore {
     ) -> bool {
         self.result_cache_range_unchanged_since(epoch, scopes, None)
     }
-
     pub(crate) fn result_cache_range_unchanged_since(
         &self,
         epoch: u64,
@@ -364,7 +348,6 @@ impl UnifiedStore {
         }
         next == current.saturating_add(1)
     }
-
     pub(crate) fn ensure_result_cache_epoch(&self) -> Result<u64, StoreError> {
         if let Some(epoch) = self.result_cache_epoch() {
             return Ok(epoch);
@@ -410,7 +393,6 @@ impl UnifiedStore {
         self.result_cache_epoch.epoch.store(1, Ordering::SeqCst);
         Ok(1)
     }
-
     fn result_cache_epoch_entity(id: EntityId, epoch: u64) -> UnifiedEntity {
         UnifiedEntity::new(
             id,
@@ -421,7 +403,6 @@ impl UnifiedStore {
             Self::result_cache_epoch_data(epoch, false),
         )
     }
-
     fn result_cache_epoch_data(epoch: u64, fenced: bool) -> EntityData {
         EntityData::Row(RowData::with_names(
             vec![
@@ -432,7 +413,6 @@ impl UnifiedStore {
             vec!["key".into(), "value".into(), "format_fenced".into()],
         ))
     }
-
     pub(super) fn note_in_memory_result_mutation(
         &self,
         collection: &str,
@@ -450,7 +430,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(super) fn append_result_cache_epoch_action(
         &self,
         actions: &mut Vec<StoreWalAction>,
@@ -460,7 +439,6 @@ impl UnifiedStore {
         actions.extend(extra);
         Ok(guard)
     }
-
     pub(super) fn append_result_cache_epoch_action_for(
         &self,
         actions: &[StoreWalAction],
@@ -573,7 +551,6 @@ impl UnifiedStore {
         }
         Ok(Some(guard))
     }
-
     pub(super) fn append_result_cache_epoch_action_for_collection(
         &self,
         collection: &str,
@@ -650,7 +627,6 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn missing_epoch_reserves_one_marker_identity_during_load() {
         let store = UnifiedStore::new();
@@ -659,7 +635,6 @@ mod tests {
         assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
         assert_eq!(store.next_entity_id().raw(), 2);
     }
-
     #[test]
     fn missing_epoch_does_not_advance_an_initialized_user_allocator_during_load() {
         let store = UnifiedStore::new();
@@ -670,7 +645,6 @@ mod tests {
             crate::storage::FIRST_USER_ENTITY_ID
         );
     }
-
     #[test]
     fn pending_publication_only_fences_results_with_matching_dependencies() {
         let store = UnifiedStore::new();
@@ -699,7 +673,6 @@ mod tests {
         assert_eq!(store.result_cache_read_epoch(), None);
         assert!(!store.result_cache_unchanged_since(3, &HashSet::from(["items".into()])));
     }
-
     #[test]
     fn missing_history_fails_closed_and_mixed_batches_fence_each_dependency() {
         let store = UnifiedStore::new();
@@ -736,7 +709,6 @@ mod tests {
         assert!(store.result_cache_unchanged_since(epoch, &HashSet::from(["other".into()])));
         guard.commit();
     }
-
     #[test]
     fn pending_or_failed_epoch_publication_disables_result_cache() {
         let store = UnifiedStore::new();
@@ -763,7 +735,6 @@ mod tests {
         assert_eq!(store.result_cache_epoch(), None);
         assert!(store.ensure_result_cache_epoch().is_err());
     }
-
     #[test]
     fn boot_system_telemetry_does_not_advance_data_epoch() {
         let store = UnifiedStore::new();
@@ -779,7 +750,6 @@ mod tests {
             .expect("");
         assert!(store.result_cache_epoch().is_some_and(|epoch| epoch > 1));
     }
-
     #[test]
     fn deferred_transaction_persists_epoch_in_the_same_wal_batch() {
         let directory = tempfile::tempdir().expect("");
@@ -803,7 +773,6 @@ mod tests {
         assert_eq!(store.result_cache_epoch(), Some(2));
         assert_eq!(store.get_collection("items").expect("").count(), 1);
     }
-
     #[test]
     fn internal_blob_publication_does_not_advance_data_epoch() {
         let store = UnifiedStore::new();

@@ -79,10 +79,8 @@ fn data_page_checksum_failure_reports_page_id_and_collection() {
         );
         rt.checkpoint().expect("");
     }
-
     let page_id = page_containing(db.path(), b"needle-row-1963");
     corrupt_page(db.path(), page_id);
-
     let err = expect_runtime_open_err(RedDBRuntime::with_options(persistent_operational_options(
         db.path(),
     )));
@@ -106,12 +104,10 @@ fn corrupt_paged_store_is_not_mistaken_for_a_successful_embedded_recovery() {
         );
         rt.checkpoint().expect("");
     }
-
     let page_id = page_containing(db.path(), b"damaged-needle-31415");
     assert_ne!(page_id, page_containing(db.path(), b"intact-needle-27182"));
     corrupt_page(db.path(), page_id);
     let damaged_image = fs::read(db.path()).expect("");
-
     let err = expect_runtime_open_err(RedDBRuntime::with_options(persistent_operational_options(
         db.path(),
     )));
@@ -119,7 +115,6 @@ fn corrupt_paged_store_is_not_mistaken_for_a_successful_embedded_recovery() {
     let scrub_err = reddb_file::scrub_embedded_store(db.path(), 0, usize::MAX)
         .expect_err("embedded scrub must reject a paged store");
     assert!(scrub_err.to_string().contains("paged"));
-
     let output_dir = tempfile::tempdir().expect("");
     let recovered = output_dir.path().join("recovered.rdb");
     let salvage_err = reddb_file::salvage_embedded_store(db.path(), &recovered)
@@ -137,7 +132,6 @@ fn manifest_checksum_failure_reports_manifest_zone() {
         exec(&rt, "CREATE TABLE manifest_probe (id INT)");
         rt.checkpoint().expect("");
     }
-
     let legacy = reddb_file::OperationalManifest::for_db_path(db.path());
     legacy
         .recover_or_bootstrap(&["manifest_probe".into()])
@@ -150,7 +144,6 @@ fn manifest_checksum_failure_reports_manifest_zone() {
         .expect("");
     bytes[checksum_pos] ^= 0x01;
     fs::write(&manifest, bytes).expect("");
-
     let err = expect_runtime_open_err(RedDBRuntime::with_options(persistent_operational_options(
         db.path(),
     )));
@@ -168,7 +161,6 @@ fn append_only_segment_chunk_checksum_failure_is_detected_before_rows_decode() {
             .expect("");
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
-
     let err = reddb_file::decode_append_only_segment(&bytes)
         .expect_err("corrupted segment chunk must fail before row decode");
     assert!(err.to_string().contains("segment") && err.to_string().contains("checksum"));

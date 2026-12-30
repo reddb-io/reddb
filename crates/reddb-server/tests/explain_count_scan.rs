@@ -157,7 +157,6 @@ fn reopened_paged_count_reports_decodes_even_on_cache_hits() {
 fn pager_attributes_one_file_read_and_one_cache_hit_to_separate_scopes() {
     use reddb_engine::storage::scan_metrics::capture;
     use reddb_server::storage::engine::{pager::Pager, PageType};
-
     let directory = tempfile::tempdir().expect("");
     let file = directory.path().join("pages.rdb");
     let id = {

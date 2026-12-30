@@ -74,7 +74,6 @@ impl CountProjectionSeedCollector {
             max_rows,
         })
     }
-
     pub(super) fn push(&mut self, entity: &UnifiedEntity) -> Result<bool, StoreError> {
         if self.postings.len() >= self.max_rows {
             return Ok(false);
@@ -107,7 +106,6 @@ impl CountProjectionSeedCollector {
         self.postings.push(posting);
         Ok(true)
     }
-
     pub(super) fn bytes(&self) -> usize {
         self.postings.len().saturating_mul(25)
     }
@@ -196,7 +194,6 @@ impl CountBuild {
         posting.extend_from_slice(&entity.id.raw().to_be_bytes());
         Ok(Some(posting))
     }
-
     pub(crate) fn step(&mut self, store: &UnifiedStore) -> Result<bool, StoreError> {
         let limit = usize::try_from(store.config.resident_memory_bytes_max.unwrap_or(0))
             .unwrap_or(usize::MAX);
@@ -436,7 +433,6 @@ impl UnifiedStore {
             },
         );
     }
-
     pub(super) fn take_count_projection_seed(
         &self,
         collection: &str,
@@ -448,7 +444,6 @@ impl UnifiedStore {
             .remove(collection)
             .filter(|seed| seed.source_root == source_root && seed.identity == *identity)
     }
-
     pub(super) fn checkpoint_count_projection_seed(
         &self,
         collection: &str,
@@ -472,7 +467,6 @@ impl UnifiedStore {
         }
         Ok(Some(tree))
     }
-
     pub(crate) fn start_count_build(
         &self,
         collection: &str,
@@ -532,7 +526,6 @@ impl UnifiedStore {
             projector: spec.projector,
         }))
     }
-
     pub(super) fn count_visibility_cursor(
         &self,
         collection: &str,
@@ -554,7 +547,6 @@ impl UnifiedStore {
         .map(|index| index.resume_postings(after))
         .transpose()
     }
-
     pub(crate) fn register_count_index(&self, collection: &str) -> Result<(), StoreError> {
         let schema = self
             .get_collection(collection)
@@ -567,7 +559,6 @@ impl UnifiedStore {
             Arc::new(VisibilityProjection { schema }),
         )
     }
-
     pub(crate) fn register_count_index_deferred(&self, collection: &str) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.register_count_index(collection)?;
@@ -586,7 +577,6 @@ impl UnifiedStore {
             .deferred = historical;
         Ok(())
     }
-
     pub(crate) fn try_resident_row_count(
         &self,
         collection: &str,

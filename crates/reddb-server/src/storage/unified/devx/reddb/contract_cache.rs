@@ -8,13 +8,11 @@ use std::sync::Arc;
 mod tests {
     use super::*;
     use std::sync::Barrier;
-
     fn fixture() -> CollectionContract {
         let runtime = crate::RedDBRuntime::mem();
         runtime.exec("KV PUT catalog.item = 1");
         runtime.db().collection_contract("catalog").expect("")
     }
-
     fn race_rebuild(update: impl FnOnce(&CollectionContractCache), expected: Option<u32>) {
         let cache = CollectionContractCache::default();
         let old = fixture();
@@ -49,12 +47,10 @@ mod tests {
         let cached = cache.get_or_load(|| panic!());
         assert!(Arc::ptr_eq(&result, &cached));
     }
-
     #[test]
     fn contract_cache_rebuild_retries_after_invalidation() {
         race_rebuild(|cache| cache.invalidate(), Some(2));
     }
-
     #[test]
     fn contract_cache_rebuild_does_not_overwrite_published_contract() {
         race_rebuild(
@@ -66,7 +62,6 @@ mod tests {
             Some(2),
         );
     }
-
     #[test]
     fn contract_cache_rebuild_does_not_resurrect_removed_contract() {
         race_rebuild(
@@ -76,7 +71,6 @@ mod tests {
             None,
         );
     }
-
     #[test]
     fn contract_cache_published_snapshots_remain_immutable() {
         let cache = CollectionContractCache::default();
@@ -89,7 +83,6 @@ mod tests {
         assert_eq!(original["catalog"].version, 1);
         assert_eq!(updated["catalog"].version, 2);
     }
-
     #[test]
     fn graph_rules_are_seen_as_soon_as_a_definition_changes() {
         let cache = CollectionContractCache::default();
@@ -99,7 +92,6 @@ mod tests {
         let asks = |loaded: &CollectionContract| {
             cache.has_graph_rules_or_bypass(false, || vec![loaded.clone()])
         };
-
         assert!(!asks(&without));
         assert!(!asks(&with));
         cache.insert(with.clone());
@@ -113,7 +105,6 @@ mod tests {
         cache.invalidate();
         assert!(asks(&with));
     }
-
     #[test]
     fn contract_cache_coalesces_reconnect_storm_into_single_load() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -121,7 +112,6 @@ mod tests {
         let seed = fixture();
         let loads = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(64));
-
         let mut handles = Vec::with_capacity(64);
         for _ in 0..64 {
             let c = Arc::clone(&cache);
@@ -137,7 +127,6 @@ mod tests {
                 })
             }));
         }
-
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         for r in &results {
@@ -145,12 +134,10 @@ mod tests {
         }
         assert!(cache.singleflight_coalesced_total() >= 1);
     }
-
     #[test]
     fn b56_contract_cache_never_deadlocks_against_vault_publication_lock_holder() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
-
         let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b56_abba.rdb");
         let rt = crate::RedDBRuntime::with_options(
@@ -160,12 +147,10 @@ mod tests {
         )
         .expect("");
         rt.exec("CREATE TABLE seed_tbl (id INT PRIMARY KEY)");
-
         let db = rt.db();
         let store = db.store();
         let _pub_guard = store.vault_publication_lock.lock();
         db.invalidate_collection_contract_cache();
-
         let reader_started = Arc::new(AtomicBool::new(false));
         let reader_started_c = Arc::clone(&reader_started);
         let db_reader = Arc::clone(&db);
@@ -175,12 +160,10 @@ mod tests {
             let contract = db_reader.collection_contract("seed_tbl");
             let _ = reader_tx.send(contract.is_some());
         });
-
         while !reader_started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
         std::thread::sleep(Duration::from_millis(25));
-
         let started = Instant::now();
         let found = db.collection_contract("seed_tbl");
         assert!(found.is_some());
@@ -190,18 +173,15 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-
         drop(_pub_guard);
         let reader_ok = reader_rx.recv_timeout(Duration::from_secs(5)).expect("");
         assert!(reader_ok);
         reader.join().expect("");
     }
-
     #[test]
     fn b56_concurrent_create_table_and_contract_readers_never_deadlock() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
-
         let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b56_ddl_stress.rdb");
         let rt = Arc::new(
@@ -212,7 +192,6 @@ mod tests {
             )
             .expect(""),
         );
-
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
         for _ in 0..4 {
@@ -227,7 +206,6 @@ mod tests {
                 }
             }));
         }
-
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let rt_ddl = Arc::clone(&rt);
         let ddl = std::thread::spawn(move || {
@@ -239,7 +217,6 @@ mod tests {
             }
             let _ = done_tx.send(());
         });
-
         let started = Instant::now();
         done_rx.recv_timeout(Duration::from_secs(15)).expect("");
         stop.store(true, Ordering::Release);

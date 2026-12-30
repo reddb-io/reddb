@@ -14,7 +14,6 @@ fn overhead_is_28_no_magic_no_version() {
     assert_eq!(PAGE_ENVELOPE_OVERHEAD, 28);
     assert_eq!(NONCE_SIZE, 12);
     assert_eq!(TAG_SIZE, 16);
-
     let plaintext = [0u8; 32];
     let frame = encrypt_page(&key(), 0, &plaintext).unwrap();
     assert_eq!(frame.len(), 60);

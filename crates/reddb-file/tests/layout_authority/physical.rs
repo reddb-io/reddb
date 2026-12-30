@@ -12,7 +12,6 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
     file.push_str(&read(
         root.join("crates/reddb-file/src/physical_metadata/hypertable_codec.rs"),
     ));
-
     for forbidden in [
         "\"collection_roots\"",
         "\"free_set\"",
@@ -40,7 +39,6 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
     ] {
         assert!(!server_non_test.contains(forbidden));
     }
-
     for required in [
         "encode_physical_superblock_json",
         "decode_physical_superblock_json",
@@ -72,7 +70,6 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
     ] {
         assert!(file.contains(required));
     }
-
     for required in [
         "reddb_file::encode_physical_superblock_json",
         "reddb_file::decode_physical_superblock_json",
@@ -104,7 +101,6 @@ fn server_uses_reddb_file_for_physical_metadata_paths() {
     let text = read(root.join("crates/reddb-server/src/physical/metadata_file.rs"));
     let registry =
         read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_registry.rs"));
-
     for forbidden in [
         ".meta.json",
         ".meta.rdbx",
@@ -114,7 +110,6 @@ fn server_uses_reddb_file_for_physical_metadata_paths() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     for required in [
         "reddb_file::layout::physical_metadata_json_path",
         "reddb_file::layout::physical_metadata_binary_path",
@@ -161,7 +156,6 @@ fn server_does_not_own_physical_metadata_document_codec() {
         assert!(catalog_codec.contains(&format!("pub fn {moved}")));
     }
     let file = read(root.join("crates/reddb-file/src/physical_metadata.rs"));
-
     for forbidden in [
         "fs::read_to_string(path)",
         "fs::read(path)",
@@ -183,7 +177,6 @@ fn server_does_not_own_physical_metadata_document_codec() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     for required in [
         "PhysicalMetadataDocumentEnvelope",
         "encode_physical_metadata_document_root_json",
@@ -241,7 +234,6 @@ fn server_does_not_own_physical_metadata_document_codec() {
     ] {
         assert!(file.contains(required));
     }
-
     for forbidden in [
         "\"durability_mode\".to_string()",
         "\"group_commit_window_ms\".to_string()",
@@ -287,7 +279,6 @@ fn server_does_not_own_physical_metadata_document_codec() {
     ] {
         assert!(!runtime_codecs.contains(forbidden));
     }
-
     for required in [
         "encode_physical_schema_manifest_json",
         "decode_physical_schema_manifest_json",
@@ -327,7 +318,6 @@ fn server_does_not_own_physical_manifest_block_reference_contract() {
     let root = repo_root();
     let helpers = read(root.join("crates/reddb-server/src/physical/helpers.rs"));
     let file_types = read(root.join("crates/reddb-file/src/physical_metadata/types.rs"));
-
     for forbidden in [
         "fn manifest_block_reference",
         "checksum: ((root as u128) << 64) | sequence as u128",
@@ -336,14 +326,12 @@ fn server_does_not_own_physical_manifest_block_reference_contract() {
     ] {
         assert!(!helpers.contains(forbidden));
     }
-
     for required in [
         "reddb_file::physical_manifest_block_reference",
         "reddb_file::physical_superblock_checkpoint_event",
     ] {
         assert!(helpers.contains(required));
     }
-
     for required in [
         "pub const PHYSICAL_SYSTEM_COLLECTION",
         "pub fn physical_manifest_block_reference",
@@ -360,7 +348,6 @@ fn server_does_not_redeclare_shm_file_format() {
     let text = read(root.join("crates/reddb-server/src/physical/shm.rs"));
     let file_layout = read(root.join("crates/reddb-file/src/layout.rs"));
     let file_shm = read(root.join("crates/reddb-file/src/shm.rs"));
-
     for forbidden in [
         "<data>.shm",
         "pub const SHM_MAGIC",
@@ -396,7 +383,6 @@ fn server_does_not_own_spill_file_format() {
     let server = read(root.join("crates/reddb-server/src/storage/cache/spill.rs"));
     let server_non_test = server.split("#[cfg(test)]").next().expect("");
     let file = read(root.join("crates/reddb-file/src/spill.rs"));
-
     for forbidden in [
         "reddb-spill",
         "e == \"spill\"",
@@ -412,7 +398,6 @@ fn server_does_not_own_spill_file_format() {
     ] {
         assert!(!server_non_test.contains(forbidden));
     }
-
     for required in [
         "DEFAULT_SPILL_DIR_NAME",
         "SPILL_FILE_EXTENSION",
@@ -426,7 +411,6 @@ fn server_does_not_own_spill_file_format() {
     ] {
         assert!(file.contains(required));
     }
-
     assert!(server_non_test.contains("reddb_file::default_spill_dir"));
     assert!(server_non_test.contains("reddb_file::is_spill_file_path"));
     assert!(server_non_test.contains("reddb_file::encode_spill_file_frame"));

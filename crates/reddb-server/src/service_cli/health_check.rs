@@ -160,7 +160,6 @@ fn grpc_liveness_request() -> tonic::Request<crate::grpc::proto::Empty> {
 async fn ask_grpc(target: &str, tls: bool) -> Result<(), String> {
     use crate::grpc::proto::red_db_client::RedDbClient;
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
-
     let scheme = if tls { "https" } else { "http" };
     let mut endpoint =
         Endpoint::from_shared(format!("{scheme}://{target}")).map_err(|e| e.to_string())?;
@@ -186,14 +185,12 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
-
     const ALL: [HealthCheck; 4] = [
         HealthCheck::Http,
         HealthCheck::HttpReady,
         HealthCheck::Grpc,
         HealthCheck::AnyPort,
     ];
-
     fn port_that_says(reply: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().expect("").to_string();
@@ -207,7 +204,6 @@ mod tests {
         });
         address
     }
-
     #[test]
     fn a_port_that_accepts_but_never_answers_is_not_healthy() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -223,7 +219,6 @@ mod tests {
             assert!(check_health(&address, check).is_err());
         }
     }
-
     #[test]
     fn an_http_check_requires_a_successful_health_response() {
         let ok = port_that_says(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
@@ -241,7 +236,6 @@ mod tests {
             assert!(reason.contains("503"));
         }
     }
-
     #[test]
     fn only_an_unspecified_protocol_accepts_a_rejection_as_a_sign_of_life() {
         let tls = port_that_says(&[0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46]);
@@ -257,11 +251,9 @@ mod tests {
         assert_eq!(check_health(&closes, HealthCheck::AnyPort), Ok(()));
         assert!(check_health(&closes, HealthCheck::Http).is_err());
     }
-
     #[test]
     fn grpc_can_take_over_while_the_liveness_check_is_in_flight() {
         use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
-
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
@@ -280,11 +272,9 @@ mod tests {
         assert_eq!(check_health(&address, HealthCheck::Grpc), Ok(()));
         tasks.shutdown_background();
     }
-
     #[test]
     fn a_server_is_healthy_while_it_starts_and_when_it_runs() {
         use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
-
         let listeners: Vec<TcpListener> = (0..2)
             .map(|_| TcpListener::bind("127.0.0.1:0").expect(""))
             .collect();
@@ -313,7 +303,6 @@ mod tests {
             .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .expect("");
         assert_eq!(check_health(&addresses[0], HealthCheck::Http), Ok(()));
-
         let runtime = RedDBRuntime::mem();
         let http = crate::server::RedDBServer::new(runtime.clone());
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));

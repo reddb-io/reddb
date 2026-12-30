@@ -241,7 +241,6 @@ impl RedDBClient {
 mod tests {
     use super::*;
     use reddb_grpc_proto::EntityReply;
-
     #[test]
     fn bulk_create_status_keeps_ids_from_canonical_items() {
         let reply = BulkEntityReply {
@@ -260,14 +259,11 @@ mod tests {
                 },
             ],
         };
-
         let status = BulkCreateStatus::from(reply);
-
         assert!(status.ok);
         assert_eq!(status.count, 2);
         assert_eq!(status.ids, vec![7, 9]);
     }
-
     #[test]
     fn bulk_create_status_maps_empty_items_to_empty_ids() {
         let reply = BulkEntityReply {
@@ -275,9 +271,7 @@ mod tests {
             count: 0,
             items: Vec::new(),
         };
-
         let status = BulkCreateStatus::from(reply);
-
         assert!(!status.ok);
         assert_eq!(status.count, 0);
         assert!(status.ids.is_empty());

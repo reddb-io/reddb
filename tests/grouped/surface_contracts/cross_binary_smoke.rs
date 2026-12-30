@@ -170,24 +170,19 @@ fn red_client_round_trips_against_red_over_grpc() {
         Ok(h) => h,
         Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
         panic!("{port} {out} {err}");
     }
-
     let uri = format!("grpc://127.0.0.1:{port}");
     let out = Command::new(&red_client)
         .args([&uri, "-c", "SELECT 1"])
         .output()
         .expect("");
-
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     server.kill();
-
     assert_eq!(code, 0);
     assert!(!stdout.trim().is_empty());
 }
@@ -204,12 +199,10 @@ fn red_client_accepts_each_row_format_over_grpc() {
         Ok(h) => h,
         Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
         panic!("{port} {out} {err}");
     }
-
     let uri = format!("grpc://127.0.0.1:{port}");
     for (format, expected) in [
         ("table", "LIT:1\n-----\n1\n"),
@@ -229,7 +222,6 @@ fn red_client_accepts_each_row_format_over_grpc() {
         assert_eq!(stdout, expected);
     }
     shows_a_large_number(&red_client, &uri);
-
     server.kill();
 }
 
@@ -245,12 +237,10 @@ fn red_client_round_trips_against_red_over_redwire() {
         Ok(h) => h,
         Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
         panic!("{port} {out} {err}");
     }
-
     let uri = format!("red://127.0.0.1:{port}");
     for (format, expected) in [
         ("table", "release_probe\n-------------\n1\n"),
@@ -285,12 +275,10 @@ fn red_client_round_trips_against_red_over_http() {
         Ok(h) => h,
         Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
         panic!("{port} {out} {err}");
     }
-
     let uri = format!("http://127.0.0.1:{port}");
     shows_a_large_number(&red_client, &uri);
     let out = Command::new(&red_client)
@@ -300,9 +288,7 @@ fn red_client_round_trips_against_red_over_http() {
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     server.kill();
-
     assert_eq!(code, 0);
     assert!(!stdout.trim().is_empty());
 }
@@ -334,29 +320,23 @@ fn red_client_red_scheme_routes_to_default_port() {
         return;
     }
     drop(probe);
-
     let _guard = lock_boot();
     let _dir = support::temp_data_dir("cross-smoke-default-port");
     let mut server = match boot_red_wire(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
         Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
         panic!("{port} {out} {err}");
     }
-
     let out = Command::new(&red_client)
         .args(["red://127.0.0.1", "-c", "SELECT 1"])
         .output()
         .expect("");
-
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     server.kill();
-
     assert_eq!(code, 0, "{code} {stdout} {stderr}");
 }

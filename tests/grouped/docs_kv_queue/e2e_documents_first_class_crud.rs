@@ -52,12 +52,10 @@ fn spawn_http_server() -> (support::TempDbFile, String) {
 fn create_document_insert_returning_select_and_reopen() {
     let path = PersistentDbPath::new("documents_first_class");
     let rt = path.open_runtime();
-
     rt.exec("CREATE DOCUMENT events");
     let catalog = rt.exec("SELECT name, model FROM red.collections WHERE name = 'events'");
     assert_eq!(catalog.result.records.len(), 1);
     assert_eq!(text_field(&catalog.result.records[0], "model"), "document");
-
     let inserted = rt
         .exec(
             r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","success":true,"attempts":2,"details":{"ip":"10.0.0.5","agent":"cli"},"roles":["admin","ops"]}) RETURNING *"#,
@@ -70,7 +68,6 @@ fn create_document_insert_returning_select_and_reopen() {
         "login"
     );
     assert_eq!(number_field(&inserted.result.records[0], "attempts"), 2.0);
-
     let selected =
         rt.exec("SELECT event_type, attempts, body FROM events WHERE event_type = 'login'");
     assert_eq!(selected.result.records.len(), 1);
@@ -82,7 +79,6 @@ fn create_document_insert_returning_select_and_reopen() {
         selected.result.records[0].get("body"),
         Some(Value::Json(_))
     ));
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let after =
         reopened.exec("SELECT event_type, attempts, body FROM events WHERE event_type = 'login'");
@@ -94,7 +90,6 @@ fn create_document_insert_returning_select_and_reopen() {
 #[test]
 fn http_document_insert_get_scan_and_delete() {
     let (_db, addr) = spawn_http_server();
-
     let payload = json!({
         "body": {
             "event_type": "logout",
@@ -112,7 +107,6 @@ fn http_document_insert_get_scan_and_delete() {
     assert_eq!(status, 200);
     assert_eq!(created["ok"].as_bool(), Some(true));
     let id = created["id"].as_u64().expect("");
-
     let (status, fetched) = http_request(
         &addr,
         "GET",
@@ -125,7 +119,6 @@ fn http_document_insert_get_scan_and_delete() {
         fetched["data"]["named"]["body"]["details"]["ip"],
         json!("10.0.0.6")
     );
-
     let (status, scanned) = http_request(
         &addr,
         "GET",
@@ -138,7 +131,6 @@ fn http_document_insert_get_scan_and_delete() {
         scanned["items"][0]["data"]["named"]["body"]["roles"][1],
         json!("ops")
     );
-
     let patch = json!({
         "operations": [
             { "op": "set", "path": "/body/details/reviewed", "value": true },
@@ -165,7 +157,6 @@ fn http_document_insert_get_scan_and_delete() {
     assert!(patched["entity"]["data"]["named"]["body"]["details"]
         .get("agent")
         .is_none());
-
     let array_patch = json!({
         "operations": [
             { "op": "set", "path": "/body/roles/0", "value": "owner" }
@@ -181,7 +172,6 @@ fn http_document_insert_get_scan_and_delete() {
     assert!(array_error["error"]
         .as_str()
         .is_some_and(|message| message.contains("array positional document patch paths")));
-
     let merge_patch = json!({
         "event_type": "patched",
         "details": { "ip": "127.0.0.1", "reviewed": null },
@@ -217,7 +207,6 @@ fn http_document_insert_get_scan_and_delete() {
         merged["entity"]["data"]["named"]["event_type"],
         json!("patched")
     );
-
     let (status, deleted) = http_request(
         &addr,
         "DELETE",
@@ -226,7 +215,6 @@ fn http_document_insert_get_scan_and_delete() {
     );
     assert_eq!(status, 200);
     assert_eq!(deleted["deleted"].as_bool(), Some(true));
-
     let (status, after_delete) = http_request(
         &addr,
         "GET",
@@ -240,7 +228,6 @@ fn http_document_insert_get_scan_and_delete() {
 fn rql_document_update_body_replaces_full_body_by_id() {
     let rt = runtime();
     let entity = EntityUseCases::new(&rt);
-
     rt.exec("CREATE DOCUMENT issue1366_rql_replace");
     let created = entity
         .create_document(CreateDocumentInput {
@@ -259,7 +246,6 @@ fn rql_document_update_body_replaces_full_body_by_id() {
             vector_links: Vec::new(),
         })
         .expect("");
-
     let replaced = rt.exec(&format!(
         "UPDATE issue1366_rql_replace \
              SET body = '{{\"event_type\":\"replaced\",\"details\":{{\"ip\":\"127.0.0.1\"}}}}' \
@@ -267,7 +253,6 @@ fn rql_document_update_body_replaces_full_body_by_id() {
         created.id.raw()
     ));
     assert_eq!(replaced.affected_rows, 1);
-
     let selected = rt.exec(&format!(
         "SELECT body, event_type FROM issue1366_rql_replace WHERE id = {}",
         created.id.raw()
@@ -288,7 +273,6 @@ fn rql_document_update_body_replaces_full_body_by_id() {
 #[test]
 fn http_put_document_replaces_full_body_by_id() {
     let (_db, addr) = spawn_http_server();
-
     let payload = json!({
         "body": {
             "event_type": "login",
@@ -305,7 +289,6 @@ fn http_put_document_replaces_full_body_by_id() {
     );
     assert_eq!(status, 200);
     let id = created["id"].as_u64().expect("");
-
     let replacement = json!({
         "body": {
             "event_type": "replaced",
@@ -327,7 +310,6 @@ fn http_put_document_replaces_full_body_by_id() {
         .get("roles")
         .is_none());
     assert!(replaced["entity"]["data"]["named"].get("roles").is_none());
-
     let (status, fetched) = http_request(
         &addr,
         "GET",
@@ -340,7 +322,6 @@ fn http_put_document_replaces_full_body_by_id() {
         json!("127.0.0.1")
     );
     assert!(fetched["data"]["named"]["body"].get("success").is_none());
-
     let (status, scanned) = http_request(
         &addr,
         "GET",
@@ -356,7 +337,6 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
     let path = PersistentDbPath::new("document_patch_runtime");
     let rt = path.open_runtime();
     let entity = EntityUseCases::new(&rt);
-
     rt.exec("CREATE DOCUMENT profiles");
     let created = entity
         .create_document(CreateDocumentInput {
@@ -374,7 +354,6 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
             vector_links: Vec::new(),
         })
         .expect("");
-
     let patched = entity
         .patch(PatchEntityInput {
             collection: "profiles".into(),
@@ -428,7 +407,6 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
         json!("weekly")
     );
     assert!(patched_body["contact"].get("phone").is_none());
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let query = &reopened;
     let after = query.exec("SELECT name, body FROM profiles WHERE name = 'Ada'");
@@ -446,13 +424,11 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
 fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
     let path = PersistentDbPath::new("document_crud_conformance");
     let rt = path.open_runtime();
-
     rt.exec("CREATE DOCUMENT conformance_docs");
     rt.exec(
         r#"INSERT INTO conformance_docs DOCUMENT
            VALUES ({"name":"alpha","score":10,"keep":"sibling","status":"draft"})"#,
     );
-
     let initial =
         rt.exec("SELECT name, score, keep, status FROM conformance_docs WHERE name = 'alpha'");
     assert_eq!(initial.result.records.len(), 1);
@@ -460,20 +436,17 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
     assert_eq!(number_field(&initial.result.records[0], "score"), 10.0);
     assert_eq!(text_field(&initial.result.records[0], "keep"), "sibling");
     assert_eq!(text_field(&initial.result.records[0], "status"), "draft");
-
     rt.exec("UPDATE conformance_docs SET score += 5 WHERE name = 'alpha'");
     let partial = rt.exec("SELECT body FROM conformance_docs WHERE name = 'alpha'");
     let partial_body = json_field(&partial.result.records[0], "body");
     assert_eq!(partial_body["score"], json!(15));
     assert_eq!(partial_body["keep"], json!("sibling"));
     assert_eq!(partial_body["status"], json!("draft"));
-
     rt.exec(
         "UPDATE conformance_docs \
          SET name = 'beta', score = 99, keep = 'replacement', status = 'done' \
          WHERE name = 'alpha'",
     );
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let after_reopen =
         reopened.exec("SELECT name, score, keep, status FROM conformance_docs WHERE name = 'beta'");
@@ -488,7 +461,6 @@ fn document_crud_conformance_persists_mutation_and_delete_across_reopen() {
         text_field(&after_reopen.result.records[0], "status"),
         "done"
     );
-
     reopened.exec("DELETE FROM conformance_docs WHERE name = 'beta'");
     let reopened = checkpoint_and_reopen(&path, reopened);
     let after_delete =

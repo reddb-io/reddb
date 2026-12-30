@@ -42,7 +42,6 @@ fn sync_batch_binary_and_json_round_trip() {
     let encoded_bin = encode_sync_batch(&batch).expect("");
     let decoded_bin = decode_sync_batch(&encoded_bin).expect("");
     assert_eq!(decoded_bin, batch);
-
     let encoded_json = encode_sync_batch_json(&batch).expect("");
     let decoded_json = decode_sync_batch_json(&encoded_json).expect("");
     assert_eq!(decoded_json, batch);
@@ -54,7 +53,6 @@ fn custody_receipt_binary_and_json_round_trip() {
     let encoded_bin = encode_custody_receipt(&receipt).expect("");
     let decoded_bin = decode_custody_receipt(&encoded_bin).expect("");
     assert_eq!(decoded_bin, receipt);
-
     let encoded_json = encode_custody_receipt_json(&receipt).expect("");
     let decoded_json = decode_custody_receipt_json(&encoded_json).expect("");
     assert_eq!(decoded_json, receipt);
@@ -64,7 +62,6 @@ fn custody_receipt_binary_and_json_round_trip() {
 fn canonical_signing_bytes_matches_golden_layout_and_domain() {
     let payload = sample_receipt_payload(CustodyTier::RedundantGateway, 2);
     let signing_bytes = payload.canonical_signing_bytes().expect("");
-
     let mut expected = Vec::new();
     expected.extend_from_slice(b"REDDB-EDGE-CUSTODY-RECEIPT-V1\0");
     expected.extend_from_slice(&1u16.to_le_bytes());
@@ -84,7 +81,6 @@ fn canonical_signing_bytes_matches_golden_layout_and_domain() {
     expected.extend_from_slice(&102u64.to_le_bytes());
     expected.extend_from_slice(&2u16.to_le_bytes());
     expected.extend_from_slice(&1_735_000_005_000u64.to_le_bytes());
-
     assert_eq!(signing_bytes, expected);
     let mut altered = payload.clone();
     altered.contiguous_seq = 103;
@@ -99,7 +95,6 @@ fn relay_envelope_and_stream_status_round_trip() {
     let encoded_relay = encode_relay_envelope_json(&envelope).expect("");
     let decoded_relay = decode_relay_envelope_json(&encoded_relay).expect("");
     assert_eq!(decoded_relay, envelope);
-
     let status = StreamStatus {
         stream: sample_stream(),
         last_contiguous_seq: 101,
@@ -164,7 +159,6 @@ fn rejects_non_monotonic_sequences_and_zero_identities() {
             reason: "exceeds max length",
         })
     );
-
     let r1 = SampleRecord::new(5, 10, b"a".to_vec()).expect("");
     let r2 = SampleRecord::new(5, 20, b"b".to_vec()).expect("");
     assert_eq!(
@@ -174,7 +168,6 @@ fn rejects_non_monotonic_sequences_and_zero_identities() {
             current_seq: 5,
         })
     );
-
     let r_high = SampleRecord::new(10, 10, b"a".to_vec()).expect("");
     let r_low = SampleRecord::new(9, 20, b"b".to_vec()).expect("");
     assert_eq!(
@@ -195,7 +188,6 @@ fn rejects_oversized_payload_and_batch_and_invalid_gaps() {
             max_bytes: EDGE_SAMPLE_PAYLOAD_BYTES_MAX,
         })
     );
-
     let records: Vec<SampleRecord> = (1..=u64::try_from(EDGE_BATCH_RECORDS_MAX + 1).expect(""))
         .map(|seq| SampleRecord::new(seq, 0, vec![1]).expect(""))
         .collect();
@@ -206,7 +198,6 @@ fn rejects_oversized_payload_and_batch_and_invalid_gaps() {
             max_records: EDGE_BATCH_RECORDS_MAX,
         })
     );
-
     assert_eq!(
         GapRange::new(0, 5),
         Err(EdgeSyncError::InvalidGapRange {
@@ -229,7 +220,6 @@ fn enforces_custody_tier_policy_and_gateway_replica_minimum() {
     assert!(CustodyTier::Cloud.authorizes_eviction(true));
     assert!(!CustodyTier::RedundantGateway.authorizes_eviction(false));
     assert!(CustodyTier::RedundantGateway.authorizes_eviction(true));
-
     let bad_gateway = sample_receipt_payload(CustodyTier::RedundantGateway, 1);
     assert_eq!(
         bad_gateway.validate(),
@@ -247,7 +237,6 @@ fn enforces_custody_tier_policy_and_gateway_replica_minimum() {
             min_required: 2,
         })
     );
-
     let bad_cloud = sample_receipt_payload(CustodyTier::Cloud, 0);
     assert_eq!(
         bad_cloud.validate(),
@@ -257,7 +246,6 @@ fn enforces_custody_tier_policy_and_gateway_replica_minimum() {
             min_required: 1,
         })
     );
-
     let valid_gateway = CustodyReceipt::new(
         sample_receipt_payload(CustodyTier::RedundantGateway, 2),
         vec![0x55; 64],
@@ -274,13 +262,11 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
         decode_sync_batch(&batch_wire[..batch_wire.len() - 1]),
         Err(EdgeSyncError::TruncatedWireInput)
     );
-
     batch_wire.push(0x99);
     assert_eq!(
         decode_sync_batch(&batch_wire),
         Err(EdgeSyncError::TrailingWireBytes { remaining_bytes: 1 })
     );
-
     let mut bad_magic = encode_sync_batch(&sample_batch()).expect("");
     bad_magic[0] = b'X';
     assert_eq!(
@@ -290,7 +276,6 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
             actual: *b"XDEB",
         })
     );
-
     let mut bad_version = encode_sync_batch(&sample_batch()).expect("");
     bad_version[4..6].copy_from_slice(&99u16.to_le_bytes());
     assert_eq!(
@@ -310,7 +295,6 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
         decode_custody_receipt(&receipt_wire),
         Err(EdgeSyncError::TrailingWireBytes { remaining_bytes: 1 })
     );
-
     let mut gw_wire = encode_custody_receipt(
         &CustodyReceipt::new(
             sample_receipt_payload(CustodyTier::RedundantGateway, 2),

@@ -44,7 +44,6 @@ fn merge_at(
     if theirs == base {
         return ours.clone();
     }
-
     match (ours, theirs) {
         (Value::Object(o), Value::Object(t)) => {
             let empty = Map::new();
@@ -83,7 +82,6 @@ fn merge_objects(
 ) -> Value {
     let mut out = Map::new();
     let null = Value::Null;
-
     let mut keys: Vec<&str> = Vec::new();
     for k in ours.keys() {
         keys.push(k.as_str());
@@ -98,12 +96,10 @@ fn merge_objects(
             keys.push(k.as_str());
         }
     }
-
     for k in keys {
         let b = base.get(k).unwrap_or(&null);
         let o = ours.get(k).unwrap_or(&null);
         let t = theirs.get(k).unwrap_or(&null);
-
         let child_path = if path.is_empty() {
             k.to_string()
         } else {
@@ -111,7 +107,6 @@ fn merge_objects(
         };
         let ours_deleted = !ours.contains_key(k) && base.contains_key(k);
         let theirs_deleted = !theirs.contains_key(k) && base.contains_key(k);
-
         if ours_deleted && theirs_deleted {
             continue;
         }
@@ -141,11 +136,9 @@ fn merge_objects(
             out.insert(k.to_string(), o.clone());
             continue;
         }
-
         let merged = merge_at(b, o, t, &child_path, conflicts);
         out.insert(k.to_string(), merged);
     }
-
     Value::Object(out)
 }
 
@@ -158,7 +151,6 @@ fn merge_arrays(
 ) -> Value {
     let ours_same_len = ours.len() == base.len();
     let theirs_same_len = theirs.len() == base.len();
-
     if ours_same_len && theirs_same_len {
         let mut out = Vec::with_capacity(ours.len());
         for i in 0..ours.len() {
@@ -167,7 +159,6 @@ fn merge_arrays(
         }
         return Value::Array(out);
     }
-
     if theirs_same_len && !ours_same_len {
         return Value::Array(ours.to_vec());
     }
@@ -187,7 +178,6 @@ fn merge_arrays(
 mod tests {
     use super::*;
     use crate::json::json;
-
     #[test]
     fn identical_trivial() {
         let v = json!({"a": 1});
@@ -195,7 +185,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, v);
     }
-
     #[test]
     fn one_sided_change_ours() {
         let base = json!({"a": 1});
@@ -205,7 +194,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, ours);
     }
-
     #[test]
     fn one_sided_change_theirs() {
         let base = json!({"a": 1});
@@ -215,7 +203,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, theirs);
     }
-
     #[test]
     fn disjoint_object_edits_merge_clean() {
         let base = json!({"a": 1, "b": 2});
@@ -225,7 +212,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, json!({"a": 10, "b": 20}));
     }
-
     #[test]
     fn conflicting_object_value() {
         let base = json!({"a": 1});
@@ -235,7 +221,6 @@ mod tests {
         assert_eq!(r.conflicts.len(), 1);
         assert_eq!(r.conflicts[0].path, "a");
     }
-
     #[test]
     fn nested_disjoint_edits() {
         let base = json!({"user": json!({"name": "a", "age": 30})});
@@ -245,7 +230,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, json!({"user": json!({"name": "b", "age": 31})}));
     }
-
     #[test]
     fn both_added_same_key_conflict() {
         let base = json!({});
@@ -254,7 +238,6 @@ mod tests {
         let r = three_way_merge(&base, &ours, &theirs);
         assert_eq!(r.conflicts.len(), 1);
     }
-
     #[test]
     fn both_added_same_key_equal() {
         let base = json!({});
@@ -263,7 +246,6 @@ mod tests {
         let r = three_way_merge(&base, &ours, &theirs);
         assert!(r.is_clean());
     }
-
     #[test]
     fn array_elementwise_disjoint() {
         let base = json!([1, 2, 3]);
@@ -273,7 +255,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, json!([10, 2, 30]));
     }
-
     #[test]
     fn array_elementwise_conflict() {
         let base = json!([1]);
@@ -283,7 +264,6 @@ mod tests {
         assert_eq!(r.conflicts.len(), 1);
         assert_eq!(r.conflicts[0].path, "[0]");
     }
-
     #[test]
     fn array_one_sided_length_change() {
         let base = json!([1, 2]);
@@ -293,7 +273,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, ours);
     }
-
     #[test]
     fn array_both_extended_conflict() {
         let base = json!([1]);
@@ -302,7 +281,6 @@ mod tests {
         let r = three_way_merge(&base, &ours, &theirs);
         assert_eq!(r.conflicts.len(), 1);
     }
-
     #[test]
     fn deletion_both_sides_clean() {
         let base = json!({"a": 1, "b": 2});
@@ -312,7 +290,6 @@ mod tests {
         assert!(r.is_clean());
         assert_eq!(r.merged, json!({"a": 1}));
     }
-
     #[test]
     fn deletion_vs_modification_conflict() {
         let base = json!({"a": 1, "b": 2});
@@ -322,7 +299,6 @@ mod tests {
         assert_eq!(r.conflicts.len(), 1);
         assert_eq!(r.conflicts[0].path, "b");
     }
-
     #[test]
     fn type_mismatch_conflict() {
         let base = json!(null);

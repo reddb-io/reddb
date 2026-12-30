@@ -134,7 +134,6 @@ impl AskPipeline {
     ) -> RedDBResult<AskContext> {
         Self::execute_with_limit(runtime, scope, question, DEFAULT_ROW_CAP)
     }
-
     pub fn execute_with_limit(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -143,7 +142,6 @@ impl AskPipeline {
     ) -> RedDBResult<AskContext> {
         Self::execute_with_limit_and_min_score(runtime, scope, question, row_cap, None, None)
     }
-
     pub fn execute_with_limit_and_min_score(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -162,7 +160,6 @@ impl AskPipeline {
             true,
         )
     }
-
     pub(super) fn retrieve(
         runtime: &RedDBRuntime,
         scope: &EffectiveScope,
@@ -266,7 +263,6 @@ impl AskPipeline {
             elapsed_us = filter_us,
             "stage 4 done"
         );
-
         Ok(AskContext {
             question: question.to_string(),
             tokens,
@@ -297,7 +293,6 @@ pub fn fused_source_order(ctx: &AskContext) -> Vec<FusedSourceRef> {
 
 pub fn fused_sources(ctx: &AskContext) -> Vec<FusedSource> {
     use super::ai::rrf_fuser::{fuse, Bucket, Candidate, RRF_K_DEFAULT};
-
     if ctx.source_limit == 0
         || (ctx.filtered_rows.is_empty()
             && ctx.text_hits.is_empty()
@@ -306,7 +301,6 @@ pub fn fused_sources(ctx: &AskContext) -> Vec<FusedSource> {
     {
         return Vec::new();
     }
-
     let mut refs: HashMap<String, FusedSourceRef> = HashMap::new();
     let row_bucket = Bucket {
         candidates: ctx
@@ -373,7 +367,6 @@ pub fn fused_sources(ctx: &AskContext) -> Vec<FusedSource> {
             .collect(),
         min_score: None,
     };
-
     fuse(
         &[row_bucket, text_bucket, vector_bucket, graph_bucket],
         RRF_K_DEFAULT,
@@ -403,7 +396,6 @@ pub fn text_search_bm25_scoped(
     if candidates.collections.is_empty() || top_k == 0 {
         return Vec::new();
     }
-
     let visible = scope.visible_collections();
     let allowed: BTreeSet<String> = candidates
         .collections
@@ -414,14 +406,12 @@ pub fn text_search_bm25_scoped(
     if allowed.is_empty() {
         return Vec::new();
     }
-
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let _row_policies =
         crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
     let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
     let store = runtime.inner.db.snapshot().store();
-
     runtime
         .inner
         .db
@@ -460,7 +450,6 @@ fn extract_tokens_routed(
     if backend != "llm" {
         return Ok(extract_tokens(question));
     }
-
     let endpoint = runtime.config_string("ai.ner.endpoint", "");
     let model = runtime.config_string("ai.ner.model", "");
     let timeout_ms = runtime
@@ -480,16 +469,13 @@ fn extract_tokens_routed(
     } else {
         NerProvider::OpenAiCompat { endpoint, model }
     };
-
     let mut ner = LlmNer::new(provider, fallback);
     ner.timeout_ms = timeout_ms;
-
     let auth = ScopeAuthAdapter(scope);
     let Some(llm_result) = super::ai::block_on_provider(ner.extract(question, scope, &auth)) else {
         warn!(target: "ask_pipeline", "no multithreaded provider runtime; using heuristic fallback");
         return Ok(extract_tokens(question));
     };
-
     match llm_result {
         Ok(tokens) => Ok(tokens),
         Err(NerError::AuthDenied) => {
@@ -546,10 +532,8 @@ impl<'a> NerAuthContext for ScopeAuthAdapter<'a> {
 pub fn extract_tokens(question: &str) -> TokenSet {
     let mut keywords: Vec<String> = Vec::new();
     let mut literals: Vec<String> = Vec::new();
-
     let mut chars = question.chars().peekable();
     let mut buf = String::new();
-
     let flush = |buf: &mut String, keywords: &mut Vec<String>, literals: &mut Vec<String>| {
         if buf.is_empty() {
             return;
@@ -557,7 +541,6 @@ pub fn extract_tokens(question: &str) -> TokenSet {
         let word = std::mem::take(buf);
         classify_token(&word, keywords, literals);
     };
-
     while let Some(ch) = chars.next() {
         if ch.is_alphanumeric() || ch == '_' || ch == '-' {
             buf.push(ch);
@@ -576,7 +559,6 @@ pub fn extract_tokens(question: &str) -> TokenSet {
     keywords.retain(|tok| seen.insert(tok.clone()));
     let mut seen_lit = HashSet::new();
     literals.retain(|tok| seen_lit.insert(tok.clone()));
-
     TokenSet { keywords, literals }
 }
 
@@ -639,7 +621,6 @@ pub fn match_schema(
             .into_iter()
             .collect(),
     };
-
     let mut collections: BTreeSet<String> = BTreeSet::new();
     let mut columns_by_collection: HashMap<String, BTreeSet<String>> = HashMap::new();
     for keyword in &tokens.keywords {
@@ -657,7 +638,6 @@ pub fn match_schema(
             }
         }
     }
-
     Ok(CandidateCollections {
         collections: collections.into_iter().collect(),
         columns_by_collection: columns_by_collection
@@ -808,7 +788,6 @@ pub fn graph_search_scoped(
             return Vec::new();
         }
     };
-
     let mut hits = Vec::new();
     for entity in result.graph.nodes.into_iter().chain(result.graph.edges) {
         let crate::runtime::DiscoveryMethod::GraphTraversal { depth, .. } = entity.discovery else {
@@ -887,7 +866,6 @@ pub fn filter_values(
         crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
     let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-
     for collection in &candidates.collections {
         if let Some(set) = visible {
             if !set.contains(collection) {
@@ -910,7 +888,6 @@ pub fn filter_values(
             .get(collection)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-
         out.extend(RedDBRuntime::resident_search_matches(
             &manager,
             &snapshot,
@@ -995,7 +972,6 @@ impl AskScopeGuard {
             }
             _ => {}
         }
-
         Self {
             _snapshot: super::execution_context::CurrentSnapshotGuard::install(
                 scope.snapshot_context(runtime),
@@ -1068,7 +1044,6 @@ fn first_literal_in_value(value: &Value, literals: &[String]) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn extract_tokens_splits_keywords_and_literals() {
         let tokens = extract_tokens("quais as novidades sobre o passport FDD-12313?");
@@ -1077,13 +1052,11 @@ mod tests {
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
         assert!(!tokens.is_empty());
     }
-
     #[test]
     fn extract_tokens_returns_empty_for_punctuation_only() {
         let tokens = extract_tokens("???   ...");
         assert!(tokens.is_empty());
     }
-
     #[test]
     fn extract_tokens_long_digit_run_is_a_literal() {
         let tokens = extract_tokens("show order 987654321 details");
@@ -1092,14 +1065,12 @@ mod tests {
         assert!(tokens.keywords.contains(&"details".to_string()));
         assert!(tokens.keywords.contains(&"show".to_string()));
     }
-
     #[test]
     fn extract_tokens_short_uppercase_word_is_keyword_not_literal() {
         let tokens = extract_tokens("USA exports report");
         assert!(tokens.keywords.contains(&"usa".to_string()));
         assert!(tokens.literals.is_empty());
     }
-
     #[test]
     fn extract_tokens_dedups() {
         let tokens = extract_tokens("passport passport FDD-1 FDD-1");
@@ -1109,7 +1080,6 @@ mod tests {
         );
         assert_eq!(tokens.literals.iter().filter(|l| *l == "FDD-1").count(), 1);
     }
-
     #[test]
     fn first_literal_in_value_substring_match() {
         let lit = first_literal_in_value(
@@ -1118,7 +1088,6 @@ mod tests {
         );
         assert_eq!(lit.as_deref(), Some("FDD-12313"));
     }
-
     #[test]
     fn first_literal_in_value_no_match_returns_none() {
         assert!(
@@ -1134,7 +1103,6 @@ mod tests {
     };
     use reddb_types::Value;
     use std::sync::Arc;
-
     fn make_scope(rt: &RedDBRuntime, visible: HashSet<String>) -> EffectiveScope {
         EffectiveScope {
             captured_snapshot: None,
@@ -1145,15 +1113,12 @@ mod tests {
             visible_collections: Some(visible),
         }
     }
-
     fn fresh_runtime() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     #[test]
     fn ask_tool_scope_installs_and_restores_the_full_caller_identity() {
         use crate::auth::UserId;
-
         let rt = fresh_runtime();
         let initial = rt.ai_scope();
         let worker = EffectiveScope {
@@ -1182,7 +1147,6 @@ mod tests {
         }
         assert_identity(&initial);
     }
-
     fn test_row(collection: &str, id: u64) -> FilteredRow {
         FilteredRow {
             collection: collection.to_string(),
@@ -1205,7 +1169,6 @@ mod tests {
             matched_column: Some("body".into()),
         }
     }
-
     fn test_graph_hit(collection: &str, id: u64, score: f32, depth: usize) -> GraphHit {
         GraphHit {
             collection: collection.to_string(),
@@ -1215,7 +1178,6 @@ mod tests {
             kind: GraphHitKind::Node,
         }
     }
-
     fn test_text_hit(collection: &str, id: u64, score: f32) -> TextHit {
         TextHit {
             collection: collection.to_string(),
@@ -1223,22 +1185,18 @@ mod tests {
             score,
         }
     }
-
     struct TenantGuard;
-
     impl TenantGuard {
         fn set(tenant: &str) -> Self {
             crate::runtime::impl_core::set_current_tenant(tenant.to_string());
             Self
         }
     }
-
     impl Drop for TenantGuard {
         fn drop(&mut self) {
             crate::runtime::impl_core::clear_current_tenant();
         }
     }
-
     fn row_text<'a>(entity: &'a UnifiedEntity, field: &str) -> Option<&'a str> {
         let row = entity.data.as_row()?;
         match row.get_field(field)? {
@@ -1246,7 +1204,6 @@ mod tests {
             _ => None,
         }
     }
-
     #[test]
     fn fused_source_order_uses_rrf_and_total_limit() {
         let ctx = AskContext {
@@ -1266,9 +1223,7 @@ mod tests {
             ],
             ..AskContext::default()
         };
-
         let order = fused_source_order(&ctx);
-
         assert_eq!(
             order,
             vec![
@@ -1277,7 +1232,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn fused_source_order_includes_graph_bucket() {
         let ctx = AskContext {
@@ -1299,9 +1253,7 @@ mod tests {
             graph_hits: vec![test_graph_hit("topology", 7, 0.80, 1)],
             ..AskContext::default()
         };
-
         let order = fused_source_order(&ctx);
-
         assert_eq!(
             order,
             vec![
@@ -1312,7 +1264,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn text_search_bm25_scoped_ranks_specific_document_first() {
         let rt = fresh_runtime();
@@ -1321,18 +1272,15 @@ mod tests {
         rt.exec(
             "INSERT INTO docs (body) VALUES ('passport renewal travel hotel airline visa luggage itinerary')",
         );
-
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
             collections: vec!["docs".to_string()],
             columns_by_collection: HashMap::new(),
         };
         let hits = text_search_bm25_scoped(&rt, &scope, "passport renewal", &candidates, 10);
-
         assert_eq!(hits.len(), 2);
         assert!(hits[0].score > hits[1].score);
     }
-
     #[test]
     fn text_search_bm25_scoped_filters_rls_denied_hits() {
         let rt = fresh_runtime();
@@ -1348,16 +1296,13 @@ mod tests {
             "CREATE POLICY tenant_only ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
         );
         rt.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
-
         let _tenant = TenantGuard::set("acme");
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
             collections: vec!["docs".to_string()],
             columns_by_collection: HashMap::new(),
         };
-
         let hits = text_search_bm25_scoped(&rt, &scope, "shared launch", &candidates, 10);
-
         assert_eq!(hits.len(), 1);
         let entity = rt
             .inner
@@ -1371,7 +1316,6 @@ mod tests {
             .expect("");
         assert_eq!(row_text(&entity, "tenant_id"), Some("acme"));
     }
-
     #[test]
     fn execute_pipeline_retrieves_known_good_bm25_source_order() {
         let rt = fresh_runtime();
@@ -1388,7 +1332,6 @@ mod tests {
                 description: None,
             },
         );
-
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
         let ctx = AskPipeline::execute_with_limit_and_min_score(
             &rt,
@@ -1399,7 +1342,6 @@ mod tests {
             Some(1),
         )
         .expect("");
-
         assert_eq!(ctx.text_hits.len(), 2);
         assert!(ctx.text_hits[0].score > ctx.text_hits[1].score);
         assert!(matches!(
@@ -1407,7 +1349,6 @@ mod tests {
             Some(FusedSourceRef::TextHit(0))
         ));
     }
-
     #[test]
     fn graph_search_scoped_honors_depth() {
         let rt = fresh_runtime();
@@ -1416,7 +1357,6 @@ mod tests {
         rt.exec("INSERT INTO tales NODE (label, name) VALUES ('carol', 'Carol')");
         rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'alice', 'bob')");
         rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('knows', 'bob', 'carol')");
-
         let scope = make_scope(&rt, ["tales".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
             collections: vec!["tales".to_string()],
@@ -1424,11 +1364,9 @@ mod tests {
         };
         let depth1 = graph_search_scoped(&rt, &scope, "alice", &candidates, 10, None, Some(1));
         let depth2 = graph_search_scoped(&rt, &scope, "alice", &candidates, 10, None, Some(2));
-
         assert!(depth1.iter().all(|hit| hit.depth <= 1));
         assert!(depth2.iter().any(|hit| hit.depth == 2));
     }
-
     #[test]
     fn filter_values_limits_matches_across_batches_and_collections() {
         let rt = fresh_runtime();
@@ -1471,7 +1409,6 @@ mod tests {
             .all(|r| r.matched_column.as_deref() == Some("body")));
         assert_eq!(read(DEFAULT_ROW_CAP).len(), 4);
     }
-
     #[test]
     fn filter_values_filters_rls_denied_rows() {
         let rt = fresh_runtime();
@@ -1485,7 +1422,6 @@ mod tests {
             "CREATE POLICY tenant_only ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())",
         );
         rt.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
-
         let _tenant = TenantGuard::set("acme");
         let scope = make_scope(&rt, ["docs".to_string()].into_iter().collect());
         let candidates = CandidateCollections {
@@ -1496,13 +1432,10 @@ mod tests {
             keywords: vec!["incident".to_string()],
             literals: vec!["FDD-12313".to_string()],
         };
-
         let rows = filter_values(&rt, &scope, &candidates, &tokens, 10);
-
         assert_eq!(rows.len(), 1);
         assert_eq!(row_text(&rows[0].entity, "tenant_id"), Some("acme"));
     }
-
     #[test]
     fn execute_refuses_empty_token_set() {
         let rt = fresh_runtime();
@@ -1512,7 +1445,6 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("yielded no usable tokens"));
     }
-
     #[test]
     fn match_schema_intersects_with_visible_set() {
         let rt = fresh_runtime();
@@ -1545,19 +1477,15 @@ mod tests {
         assert!(cols.contains(&"passport".to_string()));
     }
     use proptest::prelude::*;
-
     fn arb_collection() -> impl Strategy<Value = String> {
         "[a-z]{1,4}"
     }
-
     fn arb_visible() -> impl Strategy<Value = HashSet<String>> {
         prop::collection::hash_set(arb_collection(), 0..6)
     }
-
     fn arb_candidates() -> impl Strategy<Value = Vec<String>> {
         prop::collection::vec(arb_collection(), 0..8)
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
         #[test]
@@ -1589,9 +1517,7 @@ mod tests {
             }
         }
     }
-
     static PROPTEST_RUNTIME: std::sync::OnceLock<RedDBRuntime> = std::sync::OnceLock::new();
-
     #[test]
     fn integration_passport_fdd_12313_funnels_through_four_stages() {
         let rt = fresh_runtime();
@@ -1604,10 +1530,8 @@ mod tests {
         );
         rt.exec("CREATE TABLE secrets (id INT, passport TEXT)");
         rt.exec("INSERT INTO secrets (id, passport) VALUES (99, 'FDD-12313')");
-
         let visible: HashSet<String> = ["travel".to_string()].into_iter().collect();
         let scope = make_scope(&rt, visible);
-
         let ctx = AskPipeline::execute(
             &rt,
             &scope,
@@ -1630,12 +1554,10 @@ mod tests {
             + ctx.timings.vector_us
             + ctx.timings.filter_us;
     }
-
     fn write_config(rt: &RedDBRuntime, key: &str, value: &str) {
         let store = rt.inner.db.snapshot().store();
         store.set_config_tree(key, &crate::serde_json::Value::String(value.to_string()));
     }
-
     #[test]
     fn routed_default_backend_runs_heuristic() {
         let rt = fresh_runtime();
@@ -1644,7 +1566,6 @@ mod tests {
         assert!(tokens.keywords.contains(&"passport".to_string()));
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_uses_heuristic_fallback() {
         let rt = fresh_runtime();
@@ -1660,7 +1581,6 @@ mod tests {
         assert!(tokens.keywords.contains(&"passport".to_string()));
         assert!(tokens.literals.contains(&"FDD-12313".to_string()));
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_empty_on_fail() {
         let rt = fresh_runtime();
@@ -1675,7 +1595,6 @@ mod tests {
         .expect("");
         assert!(tokens.is_empty());
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn routed_llm_auth_denied_propagate_returns_error() {
         let rt = fresh_runtime();
@@ -1691,7 +1610,6 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("propagate") || msg.contains("ai.ner.backend"));
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn execute_with_llm_backend_falls_back_and_completes_pipeline() {
         let rt = fresh_runtime();

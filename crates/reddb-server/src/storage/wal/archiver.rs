@@ -32,7 +32,6 @@ impl WalArchiver {
             prefix: prefix.into(),
         }
     }
-
     pub fn archive_segment(
         &self,
         wal_path: &Path,
@@ -42,16 +41,12 @@ impl WalArchiver {
     ) -> Result<WalSegmentMeta, BackendError> {
         let size_bytes = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
         let sha = sha256_file_hex(wal_path).ok();
-
         let key = reddb_file::archived_wal_segment_key(&self.prefix, lsn_start, lsn_end);
-
         self.backend.upload(wal_path, &key)?;
-
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-
         let meta = WalSegmentMeta {
             key,
             lsn_start,
@@ -73,11 +68,9 @@ impl WalArchiver {
         }
         Ok(meta)
     }
-
     pub fn download_segment(&self, segment_key: &str, dest: &Path) -> Result<bool, BackendError> {
         self.backend.download(segment_key, dest)
     }
-
     pub fn cleanup_before(&self, lsn: u64) -> Result<usize, BackendError> {
         let keys = self.backend.list(&self.prefix)?;
         let mut deleted = 0usize;
@@ -92,11 +85,9 @@ impl WalArchiver {
         }
         Ok(deleted)
     }
-
     pub fn segment_exists(&self, segment_key: &str) -> Result<bool, BackendError> {
         self.backend.exists(segment_key)
     }
-
     pub fn backend_name(&self) -> &str {
         self.backend.name()
     }
@@ -112,9 +103,7 @@ pub fn archive_snapshot(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-
     let key = reddb_file::archived_snapshot_key(prefix, snapshot_id, timestamp);
-
     backend.upload(snapshot_path, &key)?;
     Ok(key)
 }
@@ -320,20 +309,16 @@ pub fn archive_change_records(
     let Some((lsn_end, _)) = records.last() else {
         return Ok(None);
     };
-
     let body = reddb_file::encode_archived_logical_wal_records(records).map_err(|err| {
         BackendError::Internal(format!("encode archived logical wal failed: {err}"))
     })?;
     let sha = sha256_bytes_hex(&body);
-
     let temp = reddb_file::BackupTempJsonFile::archived_change_records(*lsn_start, *lsn_end);
     let size_bytes = temp
         .write_bytes(&body)
         .map_err(|err| BackendError::Transport(format!("write temp logical wal failed: {err}")))?;
-
     let key = reddb_file::archived_wal_segment_key(prefix, *lsn_start, *lsn_end);
     backend.upload(temp.path(), &key)?;
-
     let meta = WalSegmentMeta {
         key,
         lsn_start: *lsn_start,
@@ -355,7 +340,6 @@ pub fn archive_change_records(
             "wal segment manifest publish failed; segment archived without checksum sidecar"
         );
     }
-
     Ok(Some(meta))
 }
 
@@ -380,7 +364,6 @@ pub fn load_archived_change_records_with_sha256(
         .read_bytes()
         .map_err(|err| BackendError::Transport(format!("read temp logical wal failed: {err}")))?;
     let digest = sha256_bytes_hex(&bytes);
-
     let archived = reddb_file::decode_archived_logical_wal_records(&bytes).map_err(|err| {
         BackendError::Internal(format!("decode archived logical wal failed: {err}"))
     })?;
@@ -424,7 +407,6 @@ mod tests {
     use super::*;
     use crate::storage::backend::local::LocalBackend;
     use std::io::Write;
-
     #[test]
     fn test_archive_and_download() {
         let dir = tempfile::Builder::new()
@@ -434,7 +416,6 @@ mod tests {
         let temp_dir = dir.path().to_path_buf();
         let backend_dir = temp_dir.join("backend");
         let _ = std::fs::create_dir_all(&backend_dir);
-
         let backend = Arc::new(LocalBackend);
         let wal_prefix = reddb_file::backup_wal_prefix(&format!("{}/", temp_dir.to_string_lossy()));
         let archiver = WalArchiver::new(backend, &wal_prefix);
@@ -463,7 +444,6 @@ mod tests {
         assert!(found);
         assert!(dest.exists());
     }
-
     #[test]
     fn test_backup_head_roundtrip() {
         let dir = tempfile::Builder::new()
@@ -474,7 +454,6 @@ mod tests {
         let backend = LocalBackend;
         let root_prefix = format!("{}/", temp_dir.to_string_lossy());
         let head_key = reddb_file::backup_head_key(&root_prefix);
-
         let head = BackupHead {
             timeline_id: "main".to_string(),
             snapshot_key: reddb_file::archived_snapshot_key(
@@ -488,12 +467,10 @@ mod tests {
             last_archived_lsn: 456,
             wal_prefix: reddb_file::backup_wal_prefix(""),
         };
-
         publish_backup_head(&backend, &head_key, &head).unwrap();
         let loaded = load_backup_head(&backend, &head_key).unwrap().expect("");
         assert_eq!(loaded, head);
     }
-
     #[test]
     fn test_snapshot_manifest_roundtrip() {
         let dir = tempfile::Builder::new()
@@ -517,14 +494,12 @@ mod tests {
             format_version: crate::api::REDDB_FORMAT_VERSION,
             snapshot_sha256: None,
         };
-
         publish_snapshot_manifest(&backend, &manifest).unwrap();
         let loaded = load_snapshot_manifest(&backend, &manifest.snapshot_key)
             .unwrap()
             .expect("");
         assert_eq!(loaded, manifest);
     }
-
     #[test]
     fn test_archived_change_records_roundtrip() {
         let dir = tempfile::Builder::new()
@@ -546,7 +521,6 @@ mod tests {
             entity_bytes: Some(vec![1, 2, 3]),
             ..Default::default()
         };
-
         let meta =
             archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
                 .unwrap()
@@ -555,7 +529,6 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].lsn, 7);
     }
-
     #[test]
     fn archive_change_records_writes_sidecar_with_sha256() {
         let dir = tempfile::Builder::new()
@@ -582,7 +555,6 @@ mod tests {
                 .unwrap()
                 .expect("");
         assert!(meta.sha256.is_some());
-
         let sidecar = load_wal_segment_manifest(&backend, &meta.key)
             .unwrap()
             .expect("");
@@ -590,12 +562,10 @@ mod tests {
         assert_eq!(sidecar.lsn_start, meta.lsn_start);
         assert_eq!(sidecar.lsn_end, meta.lsn_end);
         assert_eq!(sidecar.sha256, meta.sha256);
-
         let (_records, computed) =
             load_archived_change_records_with_sha256(&backend, &meta.key).unwrap();
         assert_eq!(computed, meta.sha256);
     }
-
     #[test]
     fn unified_manifest_json_roundtrip() {
         let manifest = UnifiedManifest::new(
@@ -624,7 +594,6 @@ mod tests {
                 prev_hash: Some("9f8b".to_string()),
             }],
         );
-
         let json = reddb_file::encode_unified_manifest_json(&manifest).unwrap();
         let parsed = reddb_file::decode_unified_manifest_json(&json).unwrap();
         assert_eq!(parsed, manifest);
@@ -636,7 +605,6 @@ mod tests {
         assert!(body.contains("\"sha256:9f8b\""));
         assert_eq!(parsed.snapshots[0].checksum.as_deref(), Some("9f8b"));
     }
-
     #[test]
     fn unified_manifest_publish_load_roundtrip() {
         let dir = tempfile::Builder::new()
@@ -645,7 +613,6 @@ mod tests {
             .unwrap();
         let temp_dir = dir.path().to_path_buf();
         let prefix = temp_dir.to_string_lossy().to_string();
-
         let backend = LocalBackend;
         let manifest = UnifiedManifest::new(vec![], vec![]);
         publish_unified_manifest(&backend, &prefix, &manifest).unwrap();
@@ -653,7 +620,6 @@ mod tests {
         assert_eq!(loaded.version, "1.0");
         assert_eq!(loaded.latest_lsn, 0);
     }
-
     #[test]
     fn archive_change_records_chains_prev_hash() {
         let dir = tempfile::Builder::new()
@@ -664,7 +630,6 @@ mod tests {
         let backend = LocalBackend;
         let root_prefix = format!("{}/", temp_dir.to_string_lossy());
         let prefix = reddb_file::backup_wal_prefix(&root_prefix);
-
         let mk = |lsn: u64| ChangeRecord {
             term: crate::replication::DEFAULT_REPLICATION_TERM,
             lsn,
@@ -676,7 +641,6 @@ mod tests {
             entity_bytes: Some(format!("payload-{lsn}").into_bytes()),
             ..Default::default()
         };
-
         let r1 = mk(10);
         let m1 = archive_change_records(&backend, &prefix, &[(r1.lsn, r1.encode())], None)
             .unwrap()
@@ -699,7 +663,6 @@ mod tests {
         )
         .unwrap()
         .expect("");
-
         let s1 = load_wal_segment_manifest(&backend, &m1.key)
             .unwrap()
             .unwrap();
@@ -713,7 +676,6 @@ mod tests {
         assert_eq!(s2.prev_hash, m1.sha256);
         assert_eq!(s3.prev_hash, m2.sha256);
     }
-
     #[test]
     fn wal_segment_manifest_carries_prev_hash_through_json() {
         let m = WalSegmentManifest {
@@ -731,7 +693,6 @@ mod tests {
         .unwrap();
         assert_eq!(parsed, m);
     }
-
     #[test]
     fn derive_backup_root_handles_typical_prefixes() {
         assert_eq!(reddb_file::backup_root_from_snapshot_prefix(""), "");

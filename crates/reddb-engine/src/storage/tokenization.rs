@@ -131,16 +131,13 @@ pub fn push_text_tokens(tokens: &mut BTreeSet<String>, text: &str, split_words: 
     if trimmed.is_empty() {
         return;
     }
-
     push_token_variant(tokens, trimmed);
-
     if let Some((_, rhs)) = trimmed.split_once(':') {
         let rhs = rhs.trim();
         if !rhs.is_empty() {
             push_token_variant(tokens, rhs);
         }
     }
-
     if split_words {
         for word in trimmed
             .split(|ch: char| ch.is_ascii_whitespace() || [',', ';', '|'].contains(&ch))
@@ -157,7 +154,6 @@ fn push_token_variant(tokens: &mut BTreeSet<String>, token: &str) {
     if !normalized.is_empty() {
         tokens.insert(normalized);
     }
-
     let canonical = canonical_token(token);
     if !canonical.is_empty() {
         tokens.insert(canonical);

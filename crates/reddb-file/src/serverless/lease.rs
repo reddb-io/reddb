@@ -20,11 +20,9 @@ impl ServerlessWriterLease {
     pub fn is_expired(&self, now_ms: u64) -> bool {
         self.expires_at_ms <= now_ms
     }
-
     pub fn fenced_by_term(&self, current_term: u64) -> bool {
         self.term < current_term
     }
-
     pub fn fencing_token(&self) -> (u64, u64) {
         (self.term, self.generation)
     }
@@ -55,26 +53,21 @@ impl ServerlessWriterLeaseTempFile {
         let unique = SERVERLESS_WRITER_LEASE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         Self::with_clock(kind, crate::host::instance_id(), now_unix_nanos(), unique)
     }
-
     pub fn with_clock(kind: &str, process_id: u32, now_unix_nanos: u128, unique: u64) -> Self {
         Self {
             path: serverless_writer_lease_temp_path(kind, process_id, now_unix_nanos, unique),
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn write_bytes(&self, bytes: &[u8]) -> RdbFileResult<()> {
         fs::write(&self.path, bytes)?;
         Ok(())
     }
-
     pub fn read_bytes(&self) -> RdbFileResult<Vec<u8>> {
         Ok(fs::read(&self.path)?)
     }
-
     pub fn cleanup(&self) -> RdbFileResult<()> {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
@@ -103,7 +96,6 @@ mod clock_skew_tests {
     use crate::clock::{Clock, SimClock};
     const SEED_MS: u64 = 1_710_033_000_000;
     const LEASE_DURATION_MS: u64 = 5_000;
-
     fn make_lease(acquired_at_ms: u64) -> ServerlessWriterLease {
         ServerlessWriterLease {
             database_key: "test-db".to_string(),
@@ -114,7 +106,6 @@ mod clock_skew_tests {
             expires_at_ms: acquired_at_ms + LEASE_DURATION_MS,
         }
     }
-
     #[test]
     fn clock_skew_does_not_extend_lease() {
         let skew_ms = 2 * 3_600_000u64;
@@ -127,7 +118,6 @@ mod clock_skew_tests {
         assert!(!lease.is_expired(holder.now_unix_millis()));
         assert!(lease.is_expired(coordinator.now_unix_millis()));
     }
-
     #[test]
     fn deposed_primary_fails_closed_via_term_fence() {
         let clock = SimClock::from_seed(SEED_MS);
@@ -139,20 +129,17 @@ mod clock_skew_tests {
         drop(old_primary_clock);
         assert!(lease.fenced_by_term(new_term));
     }
-
     #[test]
     fn simclock_is_reproducible_by_seed() {
         let clock_a = SimClock::from_seed(SEED_MS);
         let clock_b = SimClock::from_seed(SEED_MS);
         clock_a.advance_ms(3_600_000);
         clock_b.advance_ms(3_600_000);
-
         assert_eq!(clock_a.now_unix_millis(), clock_b.now_unix_millis());
         let lease = make_lease(SEED_MS);
         assert!(lease.is_expired(clock_a.now_unix_millis()));
         assert!(lease.is_expired(clock_b.now_unix_millis()));
     }
-
     #[test]
     fn simclock_set_ms_models_timezone_shift() {
         let clock = SimClock::from_seed(SEED_MS);

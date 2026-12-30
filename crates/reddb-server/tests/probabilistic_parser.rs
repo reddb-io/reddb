@@ -22,7 +22,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_create_drop_roundtrips(s in probabilistic_grammar::create_drop_stmt()) {
         harness::roundtrip_property::<ProbabilisticParser>(&s);
@@ -31,7 +30,6 @@ proptest! {
             "create/drop did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_hll_op_roundtrips(s in probabilistic_grammar::hll_op_stmt()) {
         harness::roundtrip_property::<ProbabilisticParser>(&s);
@@ -40,7 +38,6 @@ proptest! {
             "hll op did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_sketch_op_roundtrips(s in probabilistic_grammar::sketch_op_stmt()) {
         harness::roundtrip_property::<ProbabilisticParser>(&s);
@@ -49,7 +46,6 @@ proptest! {
             "sketch op did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_filter_op_roundtrips(s in probabilistic_grammar::filter_op_stmt()) {
         harness::roundtrip_property::<ProbabilisticParser>(&s);
@@ -58,7 +54,6 @@ proptest! {
             "filter op did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_modifier_roundtrips(s in probabilistic_grammar::modifier_stmt()) {
         harness::roundtrip_property::<ProbabilisticParser>(&s);
@@ -67,7 +62,6 @@ proptest! {
             "modifier did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_probabilistic_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -87,7 +81,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<ProbabilisticParser>(&s);
     }
-
     #[test]
     fn proptest_probabilistic_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {

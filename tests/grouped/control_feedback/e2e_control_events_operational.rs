@@ -31,21 +31,17 @@ fn ddl_and_rls_control_events_record_allowed_denied_and_error_outcomes() {
     let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("reader", "p", Role::Read).unwrap();
     rt.set_auth_store(auth);
-
     rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
     rt.exec("CREATE POLICY tenant_docs ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())");
     rt.exec("DROP POLICY tenant_docs ON docs");
     rt.exec("TRUNCATE COLLECTION docs");
-
     let denied = as_user("reader", Role::Read, || {
         rt.execute_query("CREATE TABLE denied_docs (id INT)")
     })
     .expect_err("read-only principal should not create DDL");
     assert!(denied.to_string().contains("permission denied"));
-
     let duplicate = rt.exec_err("CREATE TABLE docs (id INT)");
     assert!(duplicate.to_string().contains("already exists"));
-
     let rows = control_event_rows(&rt);
     let ledger_body = format!("{rows:?}");
     assert!(ledger_body.contains("schema.ddl"));
@@ -64,13 +60,10 @@ fn ddl_and_rls_control_events_record_allowed_denied_and_error_outcomes() {
 #[test]
 fn backup_control_event_records_snapshot_and_wal_metadata() {
     let path = support::temp_db_file("control-events-backup-654");
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
     rt.exec("CREATE TABLE docs (id INT)");
-
     let backup = rt.trigger_backup().expect("");
     assert!(backup.snapshot_id > 0);
-
     let rows = control_event_rows(&rt);
     let ledger_body = format!("{rows:?}");
     assert!(ledger_body.contains("backup.run"));

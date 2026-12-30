@@ -25,18 +25,15 @@ impl Db {
         }
         db
     }
-
     fn run(&self, sql: &str) -> UnifiedResult {
         self.0
             .execute_query(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
             .result
     }
-
     fn numbers(&self, sql: &str, column: &str) -> Vec<Option<i64>> {
         numbers(&self.run(sql), column)
     }
-
     fn ids(&self, sql: &str) -> Vec<Option<i64>> {
         let mut ids = self.numbers(sql, "id");
         ids.sort();
@@ -102,12 +99,10 @@ fn a_write_changes_the_rows_that_select_finds() {
             let chosen = db.ids(&format!("SELECT id FROM v WHERE {condition}"));
             let kept: Vec<_> = all.into_iter().filter(|id| !chosen.contains(id)).collect();
             let what = format!("{mode} {condition}");
-
             let updated = format!("UPDATE v SET name = 'new' WHERE {condition}");
             db.run(&updated);
             let changed = db.ids("SELECT id FROM v WHERE name = 'new'");
             assert_eq!(changed, chosen);
-
             let db = Db::new(mode);
             db.run("BEGIN");
             db.run(&format!("DELETE FROM v WHERE {condition}"));
@@ -164,7 +159,6 @@ fn set_and_order_by_read_the_value() {
             db.numbers("SELECT thrice FROM v WHERE id = 3", "thrice"),
             [Some(27)]
         );
-
         for (order, expected) in [
             ("ORDER BY twice DESC LIMIT 1", vec![Some(3)]),
             ("ORDER BY four DESC LIMIT 2", vec![Some(2), Some(3)]),
@@ -231,13 +225,11 @@ fn a_write_with_a_second_table_reads_the_value() {
         db.ids("SELECT id FROM v WHERE name = 'new'"),
         [Some(2), Some(3)]
     );
-
     db.run("UPDATE w SET amount = v.twice FROM v WHERE v.id = w.oid");
     assert_eq!(
         db.numbers("SELECT amount FROM w ORDER BY oid", "amount"),
         [Some(2), Some(4)]
     );
-
     db.run("DELETE FROM w USING v WHERE v.id = w.oid AND v.twice = 4");
     assert_eq!(db.numbers("SELECT oid FROM w", "oid"), [Some(1)]);
     let gone = "DELETE FROM v USING w WHERE v.id = w.oid AND v.twice < 4 RETURNING twice";

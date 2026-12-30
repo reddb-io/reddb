@@ -13,7 +13,6 @@ pub(crate) fn create_row_reply(
     let input =
         crate::application::entity_payload::parse_client_row_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
-
     runtime
         .entity_use_cases()
         .create_row(input)
@@ -28,7 +27,6 @@ pub(crate) fn create_row_typed_reply(
     if request.collection.trim().is_empty() {
         return Err(Status::invalid_argument("collection cannot be empty"));
     }
-
     let mut names = BTreeSet::new();
     let mut fields = Vec::with_capacity(request.fields.len());
     for field in request.fields {
@@ -49,7 +47,6 @@ pub(crate) fn create_row_typed_reply(
             Value::from(grpc_query_value_to_param_value(value)?),
         ));
     }
-
     runtime
         .entity_use_cases()
         .create_row(CreateRowInput {
@@ -69,7 +66,6 @@ pub(crate) fn create_node_reply(
     let input =
         crate::application::entity_payload::parse_create_node_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
-
     runtime
         .entity_use_cases()
         .create_node(input)
@@ -85,7 +81,6 @@ pub(crate) fn create_edge_reply(
     let input =
         crate::application::entity_payload::parse_create_edge_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
-
     runtime
         .entity_use_cases()
         .create_edge(input)
@@ -101,7 +96,6 @@ pub(crate) fn create_vector_reply(
     let input =
         crate::application::entity_payload::parse_create_vector_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
-
     runtime
         .entity_use_cases()
         .create_vector(input)
@@ -116,7 +110,6 @@ pub(crate) fn create_document_reply(
     let payload = parse_json_payload(&request.payload_json)?;
     let (body, metadata) = crate::application::patch_payload::new_document(&payload)
         .map_err(entity_error_to_status)?;
-
     runtime
         .entity_use_cases()
         .create_document(crate::application::CreateDocumentInput {
@@ -146,7 +139,6 @@ pub(crate) fn create_kv_reply(
     let ttl_ms =
         crate::application::patch_payload::lifetime_of_a_key(&payload, &["key", "value", "tags"])
             .map_err(entity_error_to_status)?;
-
     let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime.runtime);
     runtime
         .runtime
@@ -176,7 +168,6 @@ pub(crate) fn bulk_create_rows_fast(
     if request.payload_json.is_empty() {
         return Err(Status::invalid_argument("payload_json cannot be empty"));
     }
-
     let collection = request.collection;
     let mut rows = Vec::with_capacity(request.payload_json.len());
     for payload_json in request.payload_json {
@@ -189,7 +180,6 @@ pub(crate) fn bulk_create_rows_fast(
             .map_err(entity_error_to_status)?,
         );
     }
-
     let outputs = runtime
         .entity_use_cases()
         .create_rows_batch(crate::application::CreateRowsBatchInput {
@@ -198,7 +188,6 @@ pub(crate) fn bulk_create_rows_fast(
             suppress_events: false,
         })
         .map_err(entity_error_to_status)?;
-
     let items: Vec<_> = outputs
         .iter()
         .map(|output| EntityReply {
@@ -207,7 +196,6 @@ pub(crate) fn bulk_create_rows_fast(
             entity_json: String::new(),
         })
         .collect();
-
     Ok(BulkEntityReply {
         ok: true,
         count: items.len() as u64,
@@ -223,7 +211,6 @@ pub(crate) fn bulk_create_reply(
     if request.payload_json.is_empty() {
         return Err(Status::invalid_argument("payload_json cannot be empty"));
     }
-
     let create = |payload_json| {
         handler(
             runtime,
@@ -239,7 +226,6 @@ pub(crate) fn bulk_create_reply(
             request.payload_json.into_iter().map(create).collect()
         })
         .map_err(entity_error_to_status)??;
-
     Ok(BulkEntityReply {
         ok: true,
         count: items.len() as u64,
@@ -310,10 +296,8 @@ pub(crate) fn bulk_insert_binary(
     request: super::proto::BinaryBulkInsertRequest,
 ) -> Result<super::proto::BulkInsertReply, Status> {
     use reddb_types::Value;
-
     let collection = request.collection;
     let n = request.rows.len();
-
     if n == 0 {
         return Ok(super::proto::BulkInsertReply {
             ok: true,
@@ -321,10 +305,8 @@ pub(crate) fn bulk_insert_binary(
             first_id: 0,
         });
     }
-
     let num_fields = request.field_names.len();
     let field_names: Vec<String> = request.field_names;
-
     let mut rows = Vec::with_capacity(n);
     for row in request.rows {
         let mut fields: Vec<(String, Value)> = Vec::with_capacity(num_fields);
@@ -348,7 +330,6 @@ pub(crate) fn bulk_insert_binary(
             ..Default::default()
         });
     }
-
     let outputs = runtime
         .entity_use_cases()
         .create_rows_batch(crate::application::CreateRowsBatchInput {
@@ -358,7 +339,6 @@ pub(crate) fn bulk_insert_binary(
         })
         .map_err(entity_error_to_status)?;
     let first_id = outputs.first().map(|output| output.id.raw()).unwrap_or(0);
-
     Ok(super::proto::BulkInsertReply {
         ok: true,
         count: outputs.len() as u64,

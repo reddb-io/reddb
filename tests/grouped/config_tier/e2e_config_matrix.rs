@@ -65,7 +65,6 @@ fn storage_deploy_profile_selection_is_visible_in_config() {
         options,
         "runtime should open in-memory",
     );
-
     assert!(show_value(&rt, "storage.deploy.profile")
         .unwrap()
         .contains("primary-replica"));
@@ -90,7 +89,6 @@ fn storage_deploy_profile_selection_is_visible_in_config() {
 fn storage_deploy_profile_selection_reseeds_default_profile_on_reopen() {
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("data.rdb");
-
     {
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(
@@ -105,7 +103,6 @@ fn storage_deploy_profile_selection_reseeds_default_profile_on_reopen() {
             .unwrap()
             .contains("primary-replica"));
     }
-
     let rt = crate::config_tier_shared::open_runtime_with_options(
         RedDBOptions::persistent(&path),
         "second runtime should open",
@@ -141,7 +138,6 @@ fn env_override_wins_over_persisted_value_via_readers() {
     let rt = open_runtime();
     rt.exec("SET CONFIG concurrency.locking.deadlock_timeout_ms = 1234");
     drop(rt);
-
     let var = env_name_for("concurrency.locking.deadlock_timeout_ms");
     unsafe {
         std::env::set_var(&var, "9999");
@@ -170,12 +166,10 @@ fn config_file_overlay_seeds_missing_keys() {
         )
         .unwrap();
     }
-
     unsafe {
         std::env::set_var("REDDB_CONFIG_FILE", tmp.to_string_lossy().as_ref());
     }
     let rt = open_runtime();
-
     for (key, value) in [
         ("backup.interval_secs", "901"),
         ("concurrency.locking.deadlock_timeout_ms", "4321"),
@@ -183,7 +177,6 @@ fn config_file_overlay_seeds_missing_keys() {
         let shown = show_value(&rt, key).unwrap();
         assert!(shown.contains(value));
     }
-
     let show_mode = show_value(&rt, "durability.mode").unwrap();
     assert!(show_mode.contains("sync"));
     let show_rows = show_value(&rt, "storage.bulk_insert.max_buffered_rows");
@@ -191,7 +184,6 @@ fn config_file_overlay_seeds_missing_keys() {
         .as_deref()
         .map(|s| s.contains("42"))
         .unwrap_or(false));
-
     unsafe {
         std::env::remove_var("REDDB_CONFIG_FILE");
     }
@@ -227,7 +219,6 @@ fn a_configuration_file_does_not_change_an_existing_database() {
     let before = settings(&rt);
     assert!(before.len() > 50);
     drop(rt);
-
     std::fs::write(
         &file,
         r#"{

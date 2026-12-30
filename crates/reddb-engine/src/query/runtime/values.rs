@@ -105,7 +105,6 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return ordering == Ordering::Equal;
     }
-
     if let (Some(left), Some(right)) = (runtime_value_number(left), runtime_value_number(right)) {
         return left == right;
     }
@@ -131,11 +130,9 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return left == right;
     }
-
     if let (Value::Boolean(left), Value::Boolean(right)) = (left, right) {
         return left == right;
     }
-
     left == right
 }
 
@@ -169,11 +166,9 @@ pub fn runtime_partial_cmp(
     if let Some(ordering) = runtime_exact_numeric_cmp(left, right) {
         return Some(ordering);
     }
-
     if let (Some(left), Some(right)) = (runtime_value_number(left), runtime_value_number(right)) {
         return left.partial_cmp(&right);
     }
-
     match (left, right) {
         (Value::Temperature(a), Value::Temperature(b)) => return Some(a.cmp(b)),
         (Value::Timestamp(left), Value::Timestamp(right)) => return Some(left.cmp(right)),
@@ -197,7 +192,6 @@ pub fn runtime_partial_cmp(
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return Some(left.as_str().cmp(right.as_str()));
     }
-
     match (left, right) {
         (Value::Boolean(left), Value::Boolean(right)) => Some(left.cmp(right)),
         _ => None,
@@ -430,7 +424,6 @@ pub fn table_column_name(field: &FieldRef) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn reference_equality_preserves_formatted_comparisons() {
         for kind in [Value::RowRef, Value::VectorRef, Value::DocRef] {

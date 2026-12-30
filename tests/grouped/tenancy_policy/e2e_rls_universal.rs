@@ -17,7 +17,6 @@ fn policy_on_messages_of_queue_gates_consumers() {
     exec(&rt, "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY");
     exec(&rt, "QUEUE PUSH jobs {tenant: 'acme', task: 'ship'}");
     exec(&rt, "QUEUE PUSH jobs {tenant: 'globex', task: 'audit'}");
-
     set_current_connection_id(701);
     set_current_tenant("acme".to_string());
     let len = rt.exec("QUEUE LEN jobs");
@@ -46,6 +45,5 @@ fn policy_on_messages_of_queue_gates_consumers() {
         .and_then(|r| r.get("len"))
         .cloned();
     assert_eq!(len_value, Some(reddb_types::Value::UnsignedInteger(0)));
-
     clear_current_connection_id();
 }

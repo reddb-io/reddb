@@ -75,7 +75,6 @@ impl EdgeJournalConfig {
             segment_size_bytes: EDGE_JOURNAL_SEGMENT_SIZE_BYTES_DEFAULT,
         }
     }
-
     pub fn layout(&self) -> Result<EdgeJournalLayout, EdgeJournalError> {
         if !(EDGE_JOURNAL_RESERVED_PERCENT_MIN..=EDGE_JOURNAL_RESERVED_PERCENT_MAX)
             .contains(&self.reserved_percent)
@@ -131,7 +130,6 @@ impl EdgeJournalConfig {
                 reason: "usable_budget_bytes overflowed u64",
             })?;
         let reserved_budget_bytes = self.total_capacity_bytes - usable_budget_bytes;
-
         assert!(aligned_reserved >= EDGE_JOURNAL_CONTROL_REGION_BYTES);
         assert!(aligned_reserved.is_multiple_of(EDGE_JOURNAL_ALIGNMENT_BYTES));
         assert_eq!(
@@ -143,7 +141,6 @@ impl EdgeJournalConfig {
                 >= u128::from(self.total_capacity_bytes) * u128::from(self.reserved_percent)
         );
         assert!(aligned_reserved + usable_budget_bytes <= self.total_capacity_bytes);
-
         Ok(EdgeJournalLayout {
             total_capacity_bytes: self.total_capacity_bytes,
             reserved_percent: self.reserved_percent,
@@ -154,7 +151,6 @@ impl EdgeJournalConfig {
             reserved_budget_bytes,
         })
     }
-
     pub fn max_record_payload_bytes(&self) -> Result<usize, EdgeJournalError> {
         let segment_size_usize = usize::try_from(self.segment_size_bytes).map_err(|_| {
             EdgeJournalError::InvalidConfig {
@@ -190,7 +186,6 @@ impl EdgeJournalLayout {
         assert!(offset + u64::from(self.segment_size_bytes) <= self.total_capacity_bytes);
         offset
     }
-
     fn segment_size_usize(&self) -> usize {
         usize::try_from(self.segment_size_bytes)
             .expect("invariant: validated segment_size_bytes fits in usize")
@@ -448,7 +443,6 @@ impl Superblock {
         }
         Ok(())
     }
-
     fn encode(&self) -> [u8; EDGE_JOURNAL_SUPERBLOCK_BYTES_USIZE] {
         self.validate()
             .expect("invariant: superblock validated before encoding to disk");
@@ -479,7 +473,6 @@ impl Superblock {
             .copy_from_slice(&checksum.to_le_bytes());
         buf
     }
-
     fn decode(buf: &[u8; EDGE_JOURNAL_SUPERBLOCK_BYTES_USIZE]) -> Option<Self> {
         if buf[0..8] != SUPERBLOCK_MAGIC {
             return None;
@@ -543,7 +536,6 @@ impl SegmentHeader {
         assert!(self.generation >= 1);
         assert!(self.first_seq >= 1);
         assert!(self.valid_bytes >= min_valid && self.valid_bytes <= segment_size_bytes);
-
         let mut buf = [0u8; EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES];
         buf[0..8].copy_from_slice(&SEGMENT_HEADER_MAGIC);
         buf[8..12].copy_from_slice(&SEGMENT_HEADER_VERSION.to_le_bytes());
@@ -558,7 +550,6 @@ impl SegmentHeader {
             .copy_from_slice(&checksum.to_le_bytes());
         buf
     }
-
     fn decode(
         buf: &[u8; EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES],
         segment_size_bytes: u32,
@@ -642,16 +633,13 @@ impl<F: VfsFile> EdgeJournal<F> {
         let layout = config.layout()?;
         let max_payload_bytes = config.max_record_payload_bytes()?;
         let file_len = file.file_len()?;
-
         if file_len == 0 {
             return Self::initialize_fresh(file, layout, max_payload_bytes, initial_generation);
         }
-
         let (slot_a, slot_b) = read_superblock_pair(&mut file, file_len)?;
         if is_all_zero(&slot_a) && is_all_zero(&slot_b) {
             return Self::initialize_fresh(file, layout, max_payload_bytes, initial_generation);
         }
-
         let (active_superblock_slot, sb) = select_valid_superblock(&slot_a, &slot_b)?;
         verify_superblock_matches_layout(&sb, &layout)?;
         if file_len < sb.total_capacity_bytes {
@@ -660,7 +648,6 @@ impl<F: VfsFile> EdgeJournal<F> {
                 actual_bytes: file_len,
             });
         }
-
         let recovered = recover_active_segments(&mut file, &layout, &sb)?;
         let mut next_seq = sb.next_seq;
         if let Some(last) = recovered.segments.back() {
@@ -675,7 +662,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         let next_segment_epoch = sb
             .next_segment_epoch
             .max(recovered.max_segment_epoch.saturating_add(1));
-
         let journal = Self {
             file: Mutex::new(file),
             layout,
@@ -697,7 +683,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         journal.assert_invariants();
         Ok(journal)
     }
-
     fn initialize_fresh(
         mut file: F,
         layout: EdgeJournalLayout,
@@ -710,7 +695,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             Err(err) => return Err(EdgeJournalError::Io(err)),
         }
         file.set_len(layout.total_capacity_bytes)?;
-
         let sb = Superblock {
             control_epoch: 1,
             generation: initial_generation,
@@ -732,7 +716,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             total_capacity_bytes: layout.total_capacity_bytes,
             next_segment_epoch: 1,
         };
-
         let encoded = sb.encode();
         write_at_bounded(&mut file, 0, &encoded, layout.total_capacity_bytes)?;
         let zero_slot = [0u8; EDGE_JOURNAL_SUPERBLOCK_BYTES_USIZE];
@@ -743,7 +726,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             layout.total_capacity_bytes,
         )?;
         file.sync_all()?;
-
         let journal = Self {
             file: Mutex::new(file),
             layout,
@@ -765,7 +747,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         journal.assert_invariants();
         Ok(journal)
     }
-
     pub fn append(&mut self, event_time_ns: i64, payload: &[u8]) -> Result<u64, EdgeJournalError> {
         if payload.len() > self.max_payload_bytes {
             return Err(EdgeJournalError::RecordTooLarge {
@@ -784,20 +765,17 @@ impl<F: VfsFile> EdgeJournal<F> {
                 max_payload_bytes: self.max_payload_bytes,
             })?;
         let segment_size_usize = self.layout.segment_size_usize();
-
         let fits_tail = self.segments.back().is_some_and(|tail| {
             let used =
                 usize::try_from(tail.valid_bytes).expect("invariant: valid_bytes fits in usize");
             used + record_bytes <= segment_size_usize
         });
-
         if fits_tail {
             self.append_into_tail_segment(seq, event_time_ns, payload, record_bytes_u32)?;
             self.next_seq = next_seq_after;
             self.assert_invariants();
             return Ok(seq);
         }
-
         let max_segments_usize = usize::try_from(self.layout.segment_count)
             .expect("invariant: segment_count fits in usize");
         if self.segments.len() >= max_segments_usize {
@@ -809,17 +787,14 @@ impl<F: VfsFile> EdgeJournal<F> {
                 dropped_samples_total: self.dropped_samples_total,
             });
         }
-
         self.append_into_new_segment(seq, event_time_ns, payload, record_bytes_u32)?;
         self.next_seq = next_seq_after;
         self.assert_invariants();
         Ok(seq)
     }
-
     pub fn flush(&mut self) -> Result<(), EdgeJournalError> {
         self.persist_superblock()
     }
-
     pub fn append_durable(
         &mut self,
         event_time_ns: i64,
@@ -829,7 +804,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         self.flush()?;
         Ok(seq)
     }
-
     pub fn read_batch(
         &self,
         after_seq: u64,
@@ -842,11 +816,9 @@ impl<F: VfsFile> EdgeJournal<F> {
         let Some(min_seq) = after_seq.checked_add(1) else {
             return Ok(Vec::new());
         };
-
         let mut samples = Vec::new();
         let mut total_payload_bytes = 0usize;
         let mut file = self.lock_file()?;
-
         for seg in &self.segments {
             if seg.last_seq < min_seq {
                 continue;
@@ -859,7 +831,6 @@ impl<F: VfsFile> EdgeJournal<F> {
                     .expect("invariant: 128 fits in u64");
             let mut raw = vec![0u8; data_len];
             read_exact_at_file(&mut *file, data_offset, &mut raw)?;
-
             let mut pos = 0usize;
             let mut expected_seq = seg.first_seq;
             while pos < raw.len() {
@@ -878,7 +849,6 @@ impl<F: VfsFile> EdgeJournal<F> {
                 expected_seq = expected_seq
                     .checked_add(1)
                     .ok_or(EdgeJournalError::SequenceOverflow)?;
-
                 if sample.sequence < min_seq {
                     continue;
                 }
@@ -898,10 +868,8 @@ impl<F: VfsFile> EdgeJournal<F> {
                 }
             }
         }
-
         Ok(samples)
     }
-
     pub fn apply_custody_receipt(
         &mut self,
         receipt_generation: u64,
@@ -915,7 +883,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             authorizes_eviction,
         )
     }
-
     pub fn apply_custody_receipt_with_tier(
         &mut self,
         receipt_generation: u64,
@@ -965,7 +932,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             reclaimed_bytes,
         })
     }
-
     fn reclaim_covered_segments(&mut self) -> Result<(u32, u64), EdgeJournalError> {
         let reclaim_count = self
             .segments
@@ -975,7 +941,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         if reclaim_count == 0 {
             return Ok((0, 0));
         }
-
         let reclaim_count_u32 = u32::try_from(reclaim_count)
             .expect("invariant: reclaim_count <= segment_count fits in u32");
         let new_head = (self.head_segment_index + reclaim_count_u32) % self.layout.segment_count;
@@ -995,7 +960,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         reclaim_sb.tail_segment_index = new_tail;
         reclaim_sb.active_segment_count = active_after;
         self.write_superblock_durable(&reclaim_sb)?;
-
         let mut reclaimed_indices = Vec::with_capacity(reclaim_count);
         for _ in 0..reclaim_count {
             let seg = self
@@ -1020,12 +984,10 @@ impl<F: VfsFile> EdgeJournal<F> {
             }
             file.sync_all()?;
         }
-
         let reclaimed_bytes =
             u64::from(reclaim_count_u32) * u64::from(self.layout.segment_size_bytes);
         Ok((reclaim_count_u32, reclaimed_bytes))
     }
-
     pub fn reset_new_generation(&mut self) -> Result<u64, EdgeJournalError> {
         let new_generation = self
             .generation
@@ -1047,7 +1009,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         reset_sb.tail_segment_index = 0;
         reset_sb.active_segment_count = 0;
         self.write_superblock_durable(&reset_sb)?;
-
         self.generation = new_generation;
         self.next_seq = 1;
         self.durable_receipt_seq = 0;
@@ -1056,7 +1017,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         self.head_segment_index = 0;
         self.tail_segment_index = 0;
         self.segments.clear();
-
         if !old_indices.is_empty() {
             let zero_head = [0u8; EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES + 4];
             let mut file = self.lock_file()?;
@@ -1071,11 +1031,9 @@ impl<F: VfsFile> EdgeJournal<F> {
             }
             file.sync_all()?;
         }
-
         self.assert_invariants();
         Ok(new_generation)
     }
-
     pub fn stats(&self) -> EdgeJournalStats {
         let active_segments = u32::try_from(self.segments.len())
             .expect("invariant: active segments bounded by segment_count");
@@ -1098,17 +1056,14 @@ impl<F: VfsFile> EdgeJournal<F> {
             unacked_sample_count,
         }
     }
-
     pub const fn layout(&self) -> EdgeJournalLayout {
         self.layout
     }
-
     pub fn into_inner(self) -> Result<F, EdgeJournalError> {
         self.file
             .into_inner()
             .map_err(|_| EdgeJournalError::LockPoisoned)
     }
-
     fn append_into_tail_segment(
         &mut self,
         seq: u64,
@@ -1127,7 +1082,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             .checked_add(record_bytes_u32)
             .ok_or(EdgeJournalError::SequenceOverflow)?;
         let trailing_sentinel = new_valid_bytes.saturating_add(4) <= self.layout.segment_size_bytes;
-
         let frame = encode_record_frame(
             tail.segment_epoch,
             self.generation,
@@ -1136,7 +1090,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             payload,
             trailing_sentinel,
         );
-
         let next_header_slot = tail.active_header_slot ^ 1;
         let next_header_epoch = tail
             .header_epoch
@@ -1159,7 +1112,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             + u64::from(next_header_slot)
                 * u64::try_from(EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES)
                     .expect("invariant: 64 fits in u64");
-
         {
             let mut file = self.lock_file()?;
             write_at_bounded(
@@ -1175,7 +1127,6 @@ impl<F: VfsFile> EdgeJournal<F> {
                 self.layout.total_capacity_bytes,
             )?;
         }
-
         let tail_mut = self
             .segments
             .back_mut()
@@ -1188,7 +1139,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         self.has_unsynced_segment_writes = true;
         Ok(())
     }
-
     fn append_into_new_segment(
         &mut self,
         seq: u64,
@@ -1211,7 +1161,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             .checked_add(record_bytes_u32)
             .ok_or(EdgeJournalError::SequenceOverflow)?;
         let trailing_sentinel = valid_bytes.saturating_add(4) <= self.layout.segment_size_bytes;
-
         let header = SegmentHeader {
             header_epoch: 1,
             segment_epoch,
@@ -1229,13 +1178,11 @@ impl<F: VfsFile> EdgeJournal<F> {
             payload,
             trailing_sentinel,
         );
-
         let mut combined =
             Vec::with_capacity(EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES + frame.len());
         combined.extend_from_slice(&encoded_header);
         combined.extend_from_slice(&[0u8; EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES]);
         combined.extend_from_slice(&frame);
-
         let seg_offset = self.layout.segment_offset(new_segment_index);
         {
             let mut file = self.lock_file()?;
@@ -1246,7 +1193,6 @@ impl<F: VfsFile> EdgeJournal<F> {
                 self.layout.total_capacity_bytes,
             )?;
         }
-
         self.segments.push_back(SegmentMeta {
             segment_index: new_segment_index,
             segment_epoch,
@@ -1262,7 +1208,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         self.has_unsynced_segment_writes = true;
         Ok(())
     }
-
     fn build_superblock(&self, control_epoch: u64) -> Superblock {
         let active_segment_count =
             u32::try_from(self.segments.len()).expect("invariant: segments.len() <= segment_count");
@@ -1288,7 +1233,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             next_segment_epoch: self.next_segment_epoch,
         }
     }
-
     fn persist_superblock(&mut self) -> Result<(), EdgeJournalError> {
         let next_epoch = self
             .control_epoch
@@ -1297,7 +1241,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         let sb = self.build_superblock(next_epoch);
         self.write_superblock_durable(&sb)
     }
-
     fn write_superblock_durable(&mut self, sb: &Superblock) -> Result<(), EdgeJournalError> {
         let next_slot = self.active_superblock_slot ^ 1;
         let offset = u64::from(next_slot) * EDGE_JOURNAL_SUPERBLOCK_BYTES;
@@ -1320,17 +1263,14 @@ impl<F: VfsFile> EdgeJournal<F> {
         self.control_epoch = sb.control_epoch;
         Ok(())
     }
-
     fn used_segment_bytes(&self) -> u64 {
         let count =
             u64::try_from(self.segments.len()).expect("invariant: segments.len() fits in u64");
         count * u64::from(self.layout.segment_size_bytes)
     }
-
     fn lock_file(&self) -> Result<std::sync::MutexGuard<'_, F>, EdgeJournalError> {
         self.file.lock().map_err(|_| EdgeJournalError::LockPoisoned)
     }
-
     fn assert_invariants(&self) {
         assert!(self.generation >= 1);
         assert!(self.next_seq >= 1);
@@ -1365,7 +1305,6 @@ fn recover_active_segments<F: VfsFile>(
     let mut segments = VecDeque::with_capacity(active_count);
     let mut max_segment_epoch = 0u64;
     let mut expected_first_seq: Option<u64> = None;
-
     for offset_idx in 0..sb.active_segment_count {
         let seg_idx = (sb.head_segment_index + offset_idx) % layout.segment_count;
         let is_tail = offset_idx + 1 == sb.active_segment_count;
@@ -1378,7 +1317,6 @@ fn recover_active_segments<F: VfsFile>(
         );
         segments.push_back(meta);
     }
-
     let unacked_count = (sb.next_seq - 1).saturating_sub(sb.durable_receipt_seq);
     if unacked_count > 0 {
         let oldest_required = sb.durable_receipt_seq + 1;
@@ -1397,7 +1335,6 @@ fn recover_active_segments<F: VfsFile>(
             });
         }
     }
-
     Ok(RecoveredSegments {
         segments,
         max_segment_epoch,
@@ -1415,7 +1352,6 @@ fn recover_one_segment<F: VfsFile>(
     let seg_offset = layout.segment_offset(seg_idx);
     let mut seg_bytes = vec![0u8; layout.segment_size_usize()];
     read_exact_at_file(file, seg_offset, &mut seg_bytes)?;
-
     let slot_0: &[u8; EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES] = seg_bytes
         [0..EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES]
         .try_into()
@@ -1424,7 +1360,6 @@ fn recover_one_segment<F: VfsFile>(
         [EDGE_JOURNAL_SEGMENT_HEADER_SLOT_BYTES..EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES]
         .try_into()
         .expect("invariant: slice length equals 64");
-
     let (active_header_slot, header) =
         select_valid_segment_header(slot_0, slot_1, layout.segment_size_bytes).ok_or(
             EdgeJournalError::CorruptSegmentHeader {
@@ -1441,12 +1376,10 @@ fn recover_one_segment<F: VfsFile>(
             segment_index: seg_idx,
         });
     }
-
     let mut pos = EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES;
     let mut expected_seq = header.first_seq;
     let mut record_count = 0u32;
     let mut last_seq = 0u64;
-
     while pos + 4 <= seg_bytes.len() {
         if seg_bytes[pos..pos + 4] == ZERO_SENTINEL {
             break;
@@ -1479,13 +1412,11 @@ fn recover_one_segment<F: VfsFile>(
             }
         }
     }
-
     if record_count == 0 {
         return Err(EdgeJournalError::CorruptSegmentHeader {
             segment_index: seg_idx,
         });
     }
-
     let valid_bytes =
         u32::try_from(pos).expect("invariant: pos bounded by segment_size_bytes fits in u32");
     Ok(SegmentMeta {

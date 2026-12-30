@@ -13,7 +13,6 @@ impl BlockAssigner {
     pub fn new() -> Self {
         Self
     }
-
     pub fn next_placement(&self, n_blocks: usize, trailing_lanes_filled: usize) -> BlockPlacement {
         if n_blocks == 0 {
             return BlockPlacement {
@@ -37,7 +36,6 @@ impl BlockAssigner {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_assigns_block_zero_lane_zero() {
         let placement = BlockAssigner::new().next_placement(0, 0);
@@ -49,7 +47,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn partial_block_assigns_next_lane() {
         let assigner = BlockAssigner::new();
@@ -63,7 +60,6 @@ mod tests {
                 }
             );
         }
-
         let placement = assigner.next_placement(3, 7);
         assert_eq!(
             placement,
@@ -73,7 +69,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn full_block_opens_new_block_at_lane_zero() {
         let placement = BlockAssigner::new().next_placement(1, BLOCK_LANES);
@@ -84,7 +79,6 @@ mod tests {
                 lane: 0
             }
         );
-
         let placement = BlockAssigner::new().next_placement(4, BLOCK_LANES);
         assert_eq!(
             placement,

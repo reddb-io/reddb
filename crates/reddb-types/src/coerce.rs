@@ -340,18 +340,15 @@ fn parse_normalized_decimal(input: &str) -> Result<(i64, u8), String> {
 fn parse_decimal_parts(input: &str) -> Result<(bool, &str, &str), String> {
     let trimmed = input.trim();
     crate::bail_if!(trimmed.is_empty(), "invalid decimal".into());
-
     let (negative, body) = match trimmed.as_bytes()[0] {
         b'+' => (false, &trimmed[1..]),
         b'-' => (true, &trimmed[1..]),
         _ => (false, trimmed),
     };
-
     crate::bail_if!(
         body.is_empty() || body.matches('.').count() > 1,
         "invalid decimal".into()
     );
-
     let (whole_raw, frac) = body.split_once('.').unwrap_or((body, ""));
     let whole = if whole_raw.is_empty() { "0" } else { whole_raw };
     crate::bail_if!(
@@ -709,7 +706,6 @@ fn parse_money(input: &str) -> Result<Value, String> {
         trimmed.is_empty(),
         "money must be '<ASSET> <AMOUNT>' or '<AMOUNT> <ASSET>'".into()
     );
-
     let (left, right) = if let Some((a, b)) = trimmed.split_once(':') {
         (a.trim(), b.trim())
     } else {
@@ -720,19 +716,16 @@ fn parse_money(input: &str) -> Result<Value, String> {
         );
         (parts[0], parts[1])
     };
-
     if let (Ok(asset_code), Ok((minor_units, scale))) =
         (normalize_asset_code(left), parse_normalized_decimal(right))
     {
         return Ok(Value::money(asset_code, minor_units, scale));
     }
-
     if let (Ok((minor_units, scale)), Ok(asset_code)) =
         (parse_normalized_decimal(left), normalize_asset_code(right))
     {
         return Ok(Value::money(asset_code, minor_units, scale));
     }
-
     Err("money must combine a valid asset code and decimal amount".into())
 }
 
@@ -825,7 +818,6 @@ fn civil_days(year: i32, month: u32, day: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn declared_literals_keep_their_native_type() {
         for (target, input, expected) in [
@@ -865,7 +857,6 @@ mod tests {
             assert_eq!(coerce(input, target, None), Ok(expected));
         }
     }
-
     #[test]
     fn a_list_of_numbers_becomes_a_vector() {
         for (input, expected) in [
@@ -895,7 +886,6 @@ mod tests {
             assert!(coerce(input, DataType::Vector, None).is_err());
         }
     }
-
     #[test]
     fn a_written_list_becomes_exact_json() {
         let list = [
@@ -924,7 +914,6 @@ mod tests {
             assert_eq!(list_to_sql_json(&[Value::Array(vec![other])]), None);
         }
     }
-
     #[test]
     fn malformed_declared_literals_are_rejected() {
         for (target, input) in [
@@ -939,7 +928,6 @@ mod tests {
             assert!(coerce(input, target, None).is_err());
         }
     }
-
     #[test]
     fn signed_integer_coercion_trims_only_surrounding_sql_whitespace() {
         assert_eq!(
@@ -956,197 +944,162 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_coerce_color_valid_hash() {
         let val = coerce("#FF5733", DataType::Color, None).unwrap();
         assert_eq!(val, Value::Color([0xFF, 0x57, 0x33]));
     }
-
     #[test]
     fn test_coerce_color_valid_no_hash() {
         let val = coerce("00AABB", DataType::Color, None).unwrap();
         assert_eq!(val, Value::Color([0x00, 0xAA, 0xBB]));
     }
-
     #[test]
     fn test_coerce_color_lowercase() {
         let val = coerce("#ff5733", DataType::Color, None).unwrap();
         assert_eq!(val, Value::Color([0xFF, 0x57, 0x33]));
     }
-
     #[test]
     fn test_coerce_color_invalid_length() {
         assert!(coerce("#FFF", DataType::Color, None).is_err());
     }
-
     #[test]
     fn test_coerce_color_invalid_hex() {
         assert!(coerce("#GGHHII", DataType::Color, None).is_err());
     }
-
     #[test]
     fn test_coerce_email_valid() {
         let val = coerce("User@Example.COM", DataType::Email, None).unwrap();
         assert_eq!(val, Value::Email("user@example.com".to_string()));
     }
-
     #[test]
     fn test_coerce_email_valid_with_plus() {
         let val = coerce("user+tag@example.com", DataType::Email, None).unwrap();
         assert_eq!(val, Value::Email("user+tag@example.com".to_string()));
     }
-
     #[test]
     fn test_coerce_email_missing_at() {
         assert!(coerce("notanemail.com", DataType::Email, None).is_err());
     }
-
     #[test]
     fn test_coerce_email_missing_dot_in_domain() {
         assert!(coerce("user@localhost", DataType::Email, None).is_err());
     }
-
     #[test]
     fn test_coerce_email_empty_local() {
         assert!(coerce("@example.com", DataType::Email, None).is_err());
     }
-
     #[test]
     fn test_coerce_email_double_at() {
         assert!(coerce("user@@example.com", DataType::Email, None).is_err());
     }
-
     #[test]
     fn test_coerce_url_valid_https() {
         let val = coerce("https://example.com/path", DataType::Url, None).unwrap();
         assert_eq!(val, Value::Url("https://example.com/path".to_string()));
     }
-
     #[test]
     fn test_coerce_url_valid_http() {
         let val = coerce("http://example.com", DataType::Url, None).unwrap();
         assert_eq!(val, Value::Url("http://example.com".to_string()));
     }
-
     #[test]
     fn test_coerce_url_valid_ftp() {
         let val = coerce("ftp://files.example.com/data", DataType::Url, None).unwrap();
         assert_eq!(val, Value::Url("ftp://files.example.com/data".to_string()));
     }
-
     #[test]
     fn test_coerce_url_invalid_no_scheme() {
         assert!(coerce("example.com", DataType::Url, None).is_err());
     }
-
     #[test]
     fn test_coerce_url_invalid_scheme() {
         assert!(coerce("ssh://example.com", DataType::Url, None).is_err());
     }
-
     #[test]
     fn test_coerce_phone_valid_with_plus() {
         let val = coerce("+55 11 99988-7766", DataType::Phone, None).unwrap();
         assert_eq!(val, Value::Phone(5511999887766));
     }
-
     #[test]
     fn test_coerce_phone_valid_digits_only() {
         let val = coerce("1234567890", DataType::Phone, None).unwrap();
         assert_eq!(val, Value::Phone(1234567890));
     }
-
     #[test]
     fn test_coerce_phone_valid_parens() {
         let val = coerce("(11) 99999-0000", DataType::Phone, None).unwrap();
         assert_eq!(val, Value::Phone(11999990000));
     }
-
     #[test]
     fn test_coerce_phone_too_short() {
         assert!(coerce("123", DataType::Phone, None).is_err());
     }
-
     #[test]
     fn test_coerce_phone_too_long() {
         assert!(coerce("1234567890123456", DataType::Phone, None).is_err());
     }
-
     #[test]
     fn test_coerce_semver_valid() {
         let val = coerce("1.23.456", DataType::Semver, None).unwrap();
         assert_eq!(val, Value::Semver(1_023_456));
     }
-
     #[test]
     fn test_coerce_semver_zero() {
         let val = coerce("0.0.0", DataType::Semver, None).unwrap();
         assert_eq!(val, Value::Semver(0));
     }
-
     #[test]
     fn test_coerce_semver_max() {
         let val = coerce("999.999.999", DataType::Semver, None).unwrap();
         assert_eq!(val, Value::Semver(999_999_999));
     }
-
     #[test]
     fn test_coerce_semver_invalid_format() {
         assert!(coerce("1.2", DataType::Semver, None).is_err());
     }
-
     #[test]
     fn test_coerce_semver_overflow() {
         assert!(coerce("1000.0.0", DataType::Semver, None).is_err());
     }
-
     #[test]
     fn test_coerce_semver_non_numeric() {
         assert!(coerce("1.2.beta", DataType::Semver, None).is_err());
     }
-
     #[test]
     fn test_coerce_cidr_valid() {
         let val = coerce("10.0.0.0/8", DataType::Cidr, None).unwrap();
         let expected_ip = 10u32 << 24;
         assert_eq!(val, Value::Cidr(expected_ip, 8));
     }
-
     #[test]
     fn test_coerce_cidr_host_route() {
         let val = coerce("192.168.1.1/32", DataType::Cidr, None).unwrap();
         let expected_ip = (192u32 << 24) | (168u32 << 16) | (1u32 << 8) | 1;
         assert_eq!(val, Value::Cidr(expected_ip, 32));
     }
-
     #[test]
     fn test_coerce_cidr_default_route() {
         let val = coerce("0.0.0.0/0", DataType::Cidr, None).unwrap();
         assert_eq!(val, Value::Cidr(0, 0));
     }
-
     #[test]
     fn test_coerce_cidr_invalid_prefix() {
         assert!(coerce("10.0.0.0/33", DataType::Cidr, None).is_err());
     }
-
     #[test]
     fn test_coerce_cidr_no_prefix() {
         assert!(coerce("10.0.0.0", DataType::Cidr, None).is_err());
     }
-
     #[test]
     fn test_coerce_cidr_bad_ip() {
         assert!(coerce("999.0.0.0/8", DataType::Cidr, None).is_err());
     }
-
     #[test]
     fn test_coerce_date_epoch() {
         let val = coerce("1970-01-01", DataType::Date, None).unwrap();
         assert_eq!(val, Value::Date(0));
     }
-
     #[test]
     fn test_coerce_date_valid() {
         let val = coerce("2024-06-15", DataType::Date, None).unwrap();
@@ -1156,90 +1109,74 @@ mod tests {
             panic!();
         }
     }
-
     #[test]
     fn test_coerce_date_invalid_month() {
         assert!(coerce("2024-13-01", DataType::Date, None).is_err());
     }
-
     #[test]
     fn test_coerce_date_invalid_day() {
         assert!(coerce("2024-01-00", DataType::Date, None).is_err());
     }
-
     #[test]
     fn test_coerce_date_invalid_format() {
         assert!(coerce("01/15/2024", DataType::Date, None).is_err());
     }
-
     #[test]
     fn test_coerce_time_hms() {
         let val = coerce("14:30:00", DataType::Time, None).unwrap();
         assert_eq!(val, Value::Time(52_200_000));
     }
-
     #[test]
     fn test_coerce_time_hm() {
         let val = coerce("08:15", DataType::Time, None).unwrap();
         assert_eq!(val, Value::Time((8 * 3600 + 15 * 60) * 1000));
     }
-
     #[test]
     fn test_coerce_time_midnight() {
         let val = coerce("00:00:00", DataType::Time, None).unwrap();
         assert_eq!(val, Value::Time(0));
     }
-
     #[test]
     fn test_coerce_time_end_of_day() {
         let val = coerce("23:59:59", DataType::Time, None).unwrap();
         assert_eq!(val, Value::Time((23 * 3600 + 59 * 60 + 59) * 1000));
     }
-
     #[test]
     fn test_coerce_time_invalid_hour() {
         assert!(coerce("25:00:00", DataType::Time, None).is_err());
     }
-
     #[test]
     fn test_coerce_time_invalid_minute() {
         assert!(coerce("12:60:00", DataType::Time, None).is_err());
     }
-
     #[test]
     fn test_coerce_time_invalid_format() {
         assert!(coerce("noon", DataType::Time, None).is_err());
     }
-
     #[test]
     fn test_coerce_decimal_valid() {
         let val = coerce("123.4567", DataType::Decimal, None).unwrap();
         assert_eq!(val, Value::Decimal(1_234_567));
     }
-
     #[test]
     fn test_coerce_decimal_integer_input() {
         let val = coerce("42", DataType::Decimal, None).unwrap();
         assert_eq!(val, Value::Decimal(420_000));
     }
-
     #[test]
     fn test_coerce_decimal_negative() {
         let val = coerce("-9.99", DataType::Decimal, None).unwrap();
         assert_eq!(val, Value::Decimal(-99_900));
     }
-
     #[test]
     fn test_coerce_decimal_zero() {
         let val = coerce("0.0", DataType::Decimal, None).unwrap();
         assert_eq!(val, Value::Decimal(0));
     }
-
     #[test]
     fn test_coerce_decimal_invalid() {
         assert!(coerce("not_a_number", DataType::Decimal, None).is_err());
     }
-
     #[test]
     fn test_coerce_enum_valid() {
         let variants = vec![
@@ -1250,21 +1187,18 @@ mod tests {
         let val = coerce("active", DataType::Enum, Some(&variants)).unwrap();
         assert_eq!(val, Value::EnumValue(0));
     }
-
     #[test]
     fn test_coerce_enum_case_insensitive() {
         let variants = vec!["Red".to_string(), "Green".to_string(), "Blue".to_string()];
         let val = coerce("GREEN", DataType::Enum, Some(&variants)).unwrap();
         assert_eq!(val, Value::EnumValue(1));
     }
-
     #[test]
     fn test_coerce_enum_last_variant() {
         let variants = vec!["A".to_string(), "B".to_string(), "C".to_string()];
         let val = coerce("C", DataType::Enum, Some(&variants)).unwrap();
         assert_eq!(val, Value::EnumValue(2));
     }
-
     #[test]
     fn test_coerce_enum_invalid_variant() {
         let variants = vec!["Active".to_string(), "Inactive".to_string()];
@@ -1272,12 +1206,10 @@ mod tests {
         assert!(err.contains("not a valid variant"));
         assert!(err.contains("Active"));
     }
-
     #[test]
     fn test_coerce_enum_empty_variants() {
         assert!(coerce("anything", DataType::Enum, Some(&[])).is_err());
     }
-
     #[test]
     fn test_coerce_boolean_true_variants() {
         for input in &["true", "1", "yes", "on", "TRUE", "Yes", "ON"] {
@@ -1285,7 +1217,6 @@ mod tests {
             assert_eq!(val, Value::Boolean(true));
         }
     }
-
     #[test]
     fn test_coerce_boolean_false_variants() {
         for input in &["false", "0", "no", "off", "FALSE", "No", "OFF"] {
@@ -1293,36 +1224,30 @@ mod tests {
             assert_eq!(val, Value::Boolean(false));
         }
     }
-
     #[test]
     fn test_coerce_boolean_invalid() {
         assert!(coerce("maybe", DataType::Boolean, None).is_err());
     }
-
     #[test]
     fn test_coerce_integer() {
         let val = coerce("-42", DataType::Integer, None).unwrap();
         assert_eq!(val, Value::Integer(-42));
     }
-
     #[test]
     fn test_coerce_unsigned_integer() {
         let val = coerce("18446744073709551615", DataType::UnsignedInteger, None).unwrap();
         assert_eq!(val, Value::UnsignedInteger(u64::MAX));
     }
-
     #[test]
     fn test_coerce_float() {
         let val = coerce("2.5", DataType::Float, None).unwrap();
         assert_eq!(val, Value::Float(2.5));
     }
-
     #[test]
     fn test_coerce_text() {
         let val = coerce("anything goes", DataType::Text, None).unwrap();
         assert_eq!(val, Value::text("anything goes".to_string()));
     }
-
     #[test]
     fn test_coerce_roundtrip_color() {
         let val = coerce("#AABBCC", DataType::Color, None).unwrap();
@@ -1331,7 +1256,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "#AABBCC");
     }
-
     #[test]
     fn test_coerce_roundtrip_email() {
         let val = coerce("Admin@Example.COM", DataType::Email, None).unwrap();
@@ -1340,7 +1264,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "admin@example.com");
     }
-
     #[test]
     fn test_coerce_roundtrip_semver() {
         let val = coerce("2.10.3", DataType::Semver, None).unwrap();
@@ -1349,7 +1272,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "2.10.3");
     }
-
     #[test]
     fn test_coerce_roundtrip_cidr() {
         let val = coerce("192.168.1.0/24", DataType::Cidr, None).unwrap();
@@ -1358,7 +1280,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "192.168.1.0/24");
     }
-
     #[test]
     fn test_coerce_roundtrip_date() {
         let val = coerce("1970-01-01", DataType::Date, None).unwrap();
@@ -1367,7 +1288,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "1970-01-01");
     }
-
     #[test]
     fn test_coerce_roundtrip_time() {
         let val = coerce("14:30:00", DataType::Time, None).unwrap();
@@ -1376,7 +1296,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "14:30:00");
     }
-
     #[test]
     fn test_coerce_roundtrip_decimal() {
         let val = coerce("99.99", DataType::Decimal, None).unwrap();
@@ -1386,25 +1305,21 @@ mod tests {
         assert_eq!(recovered, Value::Decimal(999_900));
         assert_eq!(recovered.display_string(), "99.9900");
     }
-
     #[test]
     fn test_coerce_decimal_rejects_too_many_fraction_digits() {
         assert!(coerce("1.23456", DataType::Decimal, None).is_err());
     }
-
     #[test]
     fn test_civil_days_known_dates() {
         assert_eq!(civil_days(1970, 1, 1), 0);
         assert_eq!(civil_days(2000, 1, 1), 10957);
         assert_eq!(civil_days(1969, 12, 31), -1);
     }
-
     #[test]
     fn test_coerce_timestamp_ms_epoch() {
         let val = coerce("1710510600123", DataType::TimestampMs, None).unwrap();
         assert_eq!(val, Value::TimestampMs(1710510600123));
     }
-
     #[test]
     fn test_coerce_timestamp_ms_iso() {
         let val = coerce("2024-03-15T14:30:00.123Z", DataType::TimestampMs, None).unwrap();
@@ -1414,29 +1329,24 @@ mod tests {
             panic!();
         }
     }
-
     #[test]
     fn test_coerce_timestamp_ms_invalid() {
         assert!(coerce("not-a-timestamp", DataType::TimestampMs, None).is_err());
     }
-
     #[test]
     fn test_coerce_ipv4_valid() {
         let val = coerce("192.168.1.1", DataType::Ipv4, None).unwrap();
         let expected = (192u32 << 24) | (168 << 16) | (1 << 8) | 1;
         assert_eq!(val, Value::Ipv4(expected));
     }
-
     #[test]
     fn test_coerce_ipv4_invalid() {
         assert!(coerce("999.0.0.1", DataType::Ipv4, None).is_err());
     }
-
     #[test]
     fn test_coerce_ipv4_too_few_octets() {
         assert!(coerce("192.168.1", DataType::Ipv4, None).is_err());
     }
-
     #[test]
     fn test_coerce_ipv6_valid() {
         let val = coerce("::1", DataType::Ipv6, None).unwrap();
@@ -1444,7 +1354,6 @@ mod tests {
         expected[15] = 1;
         assert_eq!(val, Value::Ipv6(expected));
     }
-
     #[test]
     fn test_coerce_ipv6_full() {
         let val = coerce(
@@ -1460,12 +1369,10 @@ mod tests {
             panic!();
         }
     }
-
     #[test]
     fn test_coerce_ipv6_invalid() {
         assert!(coerce("not-an-ipv6", DataType::Ipv6, None).is_err());
     }
-
     #[test]
     fn test_coerce_subnet_cidr() {
         let val = coerce("10.0.0.0/16", DataType::Subnet, None).unwrap();
@@ -1473,7 +1380,6 @@ mod tests {
         let expected_mask = !0u32 << 16;
         assert_eq!(val, Value::Subnet(expected_ip, expected_mask));
     }
-
     #[test]
     fn test_coerce_subnet_dotted_mask() {
         let val = coerce("10.0.0.0/255.255.0.0", DataType::Subnet, None).unwrap();
@@ -1481,173 +1387,142 @@ mod tests {
         let expected_mask = (255u32 << 24) | (255 << 16);
         assert_eq!(val, Value::Subnet(expected_ip, expected_mask));
     }
-
     #[test]
     fn test_coerce_subnet_invalid() {
         assert!(coerce("10.0.0.0", DataType::Subnet, None).is_err());
     }
-
     #[test]
     fn test_coerce_port_valid() {
         let val = coerce("8080", DataType::Port, None).unwrap();
         assert_eq!(val, Value::Port(8080));
     }
-
     #[test]
     fn test_coerce_port_max() {
         let val = coerce("65535", DataType::Port, None).unwrap();
         assert_eq!(val, Value::Port(65535));
     }
-
     #[test]
     fn test_coerce_port_invalid() {
         assert!(coerce("70000", DataType::Port, None).is_err());
     }
-
     #[test]
     fn test_coerce_latitude_valid() {
         let val = coerce("-23.550520", DataType::Latitude, None).unwrap();
         assert_eq!(val, Value::Latitude(-23550520));
     }
-
     #[test]
     fn test_coerce_latitude_out_of_range() {
         assert!(coerce("91.0", DataType::Latitude, None).is_err());
     }
-
     #[test]
     fn test_coerce_longitude_valid() {
         let val = coerce("-46.633308", DataType::Longitude, None).unwrap();
         assert_eq!(val, Value::Longitude(-46633308));
     }
-
     #[test]
     fn test_coerce_longitude_out_of_range() {
         assert!(coerce("181.0", DataType::Longitude, None).is_err());
     }
-
     #[test]
     fn test_coerce_geopoint_valid() {
         let val = coerce("-23.550520,-46.633308", DataType::GeoPoint, None).unwrap();
         assert_eq!(val, Value::GeoPoint(-23550520, -46633308));
     }
-
     #[test]
     fn test_coerce_geopoint_with_spaces() {
         let val = coerce("-23.550520, -46.633308", DataType::GeoPoint, None).unwrap();
         assert_eq!(val, Value::GeoPoint(-23550520, -46633308));
     }
-
     #[test]
     fn test_coerce_geopoint_invalid() {
         assert!(coerce("not,valid", DataType::GeoPoint, None).is_err());
     }
-
     #[test]
     fn test_coerce_geopoint_out_of_range() {
         assert!(coerce("91.0,0.0", DataType::GeoPoint, None).is_err());
     }
-
     #[test]
     fn test_coerce_country2_valid() {
         let val = coerce("br", DataType::Country2, None).unwrap();
         assert_eq!(val, Value::Country2([b'B', b'R']));
     }
-
     #[test]
     fn test_coerce_country2_uppercase() {
         let val = coerce("US", DataType::Country2, None).unwrap();
         assert_eq!(val, Value::Country2([b'U', b'S']));
     }
-
     #[test]
     fn test_coerce_country2_invalid_length() {
         assert!(coerce("BRA", DataType::Country2, None).is_err());
     }
-
     #[test]
     fn test_coerce_country2_invalid_chars() {
         assert!(coerce("12", DataType::Country2, None).is_err());
     }
-
     #[test]
     fn test_coerce_country3_valid() {
         let val = coerce("bra", DataType::Country3, None).unwrap();
         assert_eq!(val, Value::Country3([b'B', b'R', b'A']));
     }
-
     #[test]
     fn test_coerce_country3_invalid() {
         assert!(coerce("BR", DataType::Country3, None).is_err());
     }
-
     #[test]
     fn test_coerce_lang2_valid() {
         let val = coerce("pt", DataType::Lang2, None).unwrap();
         assert_eq!(val, Value::Lang2([b'p', b't']));
     }
-
     #[test]
     fn test_coerce_lang2_uppercase_normalized() {
         let val = coerce("PT", DataType::Lang2, None).unwrap();
         assert_eq!(val, Value::Lang2([b'p', b't']));
     }
-
     #[test]
     fn test_coerce_lang2_invalid() {
         assert!(coerce("por", DataType::Lang2, None).is_err());
     }
-
     #[test]
     fn test_coerce_lang5_valid() {
         let val = coerce("pt-BR", DataType::Lang5, None).unwrap();
         assert_eq!(val, Value::Lang5([b'p', b't', b'-', b'B', b'R']));
     }
-
     #[test]
     fn test_coerce_lang5_en_us() {
         let val = coerce("en-US", DataType::Lang5, None).unwrap();
         assert_eq!(val, Value::Lang5([b'e', b'n', b'-', b'U', b'S']));
     }
-
     #[test]
     fn test_coerce_lang5_invalid_format() {
         assert!(coerce("pt_BR", DataType::Lang5, None).is_err());
     }
-
     #[test]
     fn test_coerce_lang5_wrong_case() {
         assert!(coerce("PT-br", DataType::Lang5, None).is_err());
     }
-
     #[test]
     fn test_coerce_currency_valid() {
         let val = coerce("brl", DataType::Currency, None).unwrap();
         assert_eq!(val, Value::Currency([b'B', b'R', b'L']));
     }
-
     #[test]
     fn test_coerce_currency_usd() {
         let val = coerce("USD", DataType::Currency, None).unwrap();
         assert_eq!(val, Value::Currency([b'U', b'S', b'D']));
     }
-
     #[test]
     fn test_coerce_currency_invalid() {
         assert!(coerce("US", DataType::Currency, None).is_err());
     }
-
     #[test]
     fn test_coerce_asset_code_valid() {
         let val = coerce("usdt", DataType::AssetCode, None).unwrap();
         assert_eq!(val, Value::AssetCode("USDT".to_string()));
     }
-
     #[test]
     fn test_coerce_asset_code_invalid_chars() {
         assert!(coerce("btc/usd", DataType::AssetCode, None).is_err());
     }
-
     #[test]
     fn test_coerce_asset_code_roundtrip() {
         let val = coerce("steth", DataType::AssetCode, None).unwrap();
@@ -1656,25 +1531,21 @@ mod tests {
         assert_eq!(recovered, Value::AssetCode("STETH".to_string()));
         assert_eq!(recovered.display_string(), "STETH");
     }
-
     #[test]
     fn test_coerce_money_asset_amount() {
         let val = coerce("BRL 10.99", DataType::Money, None).unwrap();
         assert_eq!(val, Value::money("BRL", 1099, 2));
     }
-
     #[test]
     fn test_coerce_money_amount_asset() {
         let val = coerce("0.00012345 BTC", DataType::Money, None).unwrap();
         assert_eq!(val, Value::money("BTC", 12345, 8));
     }
-
     #[test]
     fn test_coerce_money_normalizes_trailing_zeroes() {
         let val = coerce("USD:1.2300", DataType::Money, None).unwrap();
         assert_eq!(val, Value::money("USD", 123, 2));
     }
-
     #[test]
     fn test_coerce_money_roundtrip() {
         let val = coerce("ETH 1.500", DataType::Money, None).unwrap();
@@ -1683,41 +1554,34 @@ mod tests {
         assert_eq!(recovered, Value::money("ETH", 15, 1));
         assert_eq!(recovered.display_string(), "ETH 1.5");
     }
-
     #[test]
     fn test_coerce_color_alpha_valid() {
         let val = coerce("#FF573380", DataType::ColorAlpha, None).unwrap();
         assert_eq!(val, Value::ColorAlpha([0xFF, 0x57, 0x33, 0x80]));
     }
-
     #[test]
     fn test_coerce_color_alpha_no_hash() {
         let val = coerce("AABBCCDD", DataType::ColorAlpha, None).unwrap();
         assert_eq!(val, Value::ColorAlpha([0xAA, 0xBB, 0xCC, 0xDD]));
     }
-
     #[test]
     fn test_coerce_color_alpha_invalid_length() {
         assert!(coerce("#FF5733", DataType::ColorAlpha, None).is_err());
     }
-
     #[test]
     fn test_coerce_bigint_valid() {
         let val = coerce("9223372036854775807", DataType::BigInt, None).unwrap();
         assert_eq!(val, Value::BigInt(i64::MAX));
     }
-
     #[test]
     fn test_coerce_bigint_negative() {
         let val = coerce("-9223372036854775808", DataType::BigInt, None).unwrap();
         assert_eq!(val, Value::BigInt(i64::MIN));
     }
-
     #[test]
     fn test_coerce_bigint_invalid() {
         assert!(coerce("not_a_number", DataType::BigInt, None).is_err());
     }
-
     #[test]
     fn test_coerce_roundtrip_ipv4() {
         let val = coerce("192.168.1.1", DataType::Ipv4, None).unwrap();
@@ -1726,7 +1590,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "192.168.1.1");
     }
-
     #[test]
     fn test_coerce_roundtrip_ipv6() {
         let val = coerce("::1", DataType::Ipv6, None).unwrap();
@@ -1735,7 +1598,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "::1");
     }
-
     #[test]
     fn test_coerce_roundtrip_subnet() {
         let val = coerce("10.0.0.0/16", DataType::Subnet, None).unwrap();
@@ -1744,7 +1606,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "10.0.0.0/16");
     }
-
     #[test]
     fn test_coerce_roundtrip_port() {
         let val = coerce("443", DataType::Port, None).unwrap();
@@ -1753,7 +1614,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "443");
     }
-
     #[test]
     fn test_coerce_roundtrip_geopoint() {
         let val = coerce("-23.550520,-46.633308", DataType::GeoPoint, None).unwrap();
@@ -1761,7 +1621,6 @@ mod tests {
         let (recovered, _) = Value::from_bytes(&bytes).unwrap();
         assert_eq!(val, recovered);
     }
-
     #[test]
     fn test_coerce_roundtrip_country2() {
         let val = coerce("BR", DataType::Country2, None).unwrap();
@@ -1770,7 +1629,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "BR");
     }
-
     #[test]
     fn test_coerce_roundtrip_lang5() {
         let val = coerce("pt-BR", DataType::Lang5, None).unwrap();
@@ -1779,7 +1637,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "pt-BR");
     }
-
     #[test]
     fn test_coerce_roundtrip_currency() {
         let val = coerce("USD", DataType::Currency, None).unwrap();
@@ -1788,7 +1645,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "USD");
     }
-
     #[test]
     fn test_coerce_roundtrip_color_alpha() {
         let val = coerce("#FF573380", DataType::ColorAlpha, None).unwrap();
@@ -1797,7 +1653,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "#FF573380");
     }
-
     #[test]
     fn test_coerce_roundtrip_bigint() {
         let val = coerce("123456789012345", DataType::BigInt, None).unwrap();
@@ -1806,57 +1661,47 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "123456789012345");
     }
-
     #[test]
     fn test_coerce_key_ref_valid() {
         let val = coerce("users:alice", DataType::KeyRef, None).unwrap();
         assert_eq!(val, Value::key_ref("users", "alice"));
     }
-
     #[test]
     fn test_coerce_key_ref_with_colon_in_key() {
         let val = coerce("cache:prefix:item", DataType::KeyRef, None).unwrap();
         assert_eq!(val, Value::key_ref("cache", "prefix:item"));
     }
-
     #[test]
     fn test_coerce_key_ref_invalid_no_colon() {
         assert!(coerce("usersalice", DataType::KeyRef, None).is_err());
     }
-
     #[test]
     fn test_coerce_doc_ref_valid() {
         let val = coerce("orders#42", DataType::DocRef, None).unwrap();
         assert_eq!(val, Value::DocRef("orders".into(), 42));
     }
-
     #[test]
     fn test_coerce_doc_ref_invalid_no_hash() {
         assert!(coerce("orders42", DataType::DocRef, None).is_err());
     }
-
     #[test]
     fn test_coerce_doc_ref_invalid_id() {
         assert!(coerce("orders#abc", DataType::DocRef, None).is_err());
     }
-
     #[test]
     fn test_coerce_table_ref_valid() {
         let val = coerce("my_table", DataType::TableRef, None).unwrap();
         assert_eq!(val, Value::TableRef("my_table".to_string()));
     }
-
     #[test]
     fn test_coerce_page_ref_valid() {
         let val = coerce("12345", DataType::PageRef, None).unwrap();
         assert_eq!(val, Value::PageRef(12345));
     }
-
     #[test]
     fn test_coerce_page_ref_invalid() {
         assert!(coerce("not_a_number", DataType::PageRef, None).is_err());
     }
-
     #[test]
     fn test_coerce_roundtrip_key_ref() {
         let val = coerce("sessions:tok123", DataType::KeyRef, None).unwrap();
@@ -1865,7 +1710,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "sessions:tok123");
     }
-
     #[test]
     fn test_coerce_roundtrip_doc_ref() {
         let val = coerce("products#999", DataType::DocRef, None).unwrap();
@@ -1874,7 +1718,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "products#999");
     }
-
     #[test]
     fn test_coerce_roundtrip_table_ref() {
         let val = coerce("inventory", DataType::TableRef, None).unwrap();
@@ -1883,7 +1726,6 @@ mod tests {
         assert_eq!(val, recovered);
         assert_eq!(recovered.display_string(), "inventory");
     }
-
     #[test]
     fn test_coerce_roundtrip_page_ref() {
         let val = coerce("42", DataType::PageRef, None).unwrap();

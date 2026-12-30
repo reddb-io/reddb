@@ -2,7 +2,6 @@
 mod tests {
     use crate::wire::query_direct::try_handle_query_binary_direct;
     use crate::{RedDBOptions, RedDBRuntime};
-
     fn fixture() -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(16 * 1024 * 1024),
@@ -26,11 +25,9 @@ mod tests {
         }
         runtime
     }
-
     #[test]
     fn hash_range_intersection_preserves_order_offset_and_projection() {
         use reddb_types::Value;
-
         let runtime = fixture();
         runtime.exec("CREATE INDEX intersection_a_hash ON intersection_budget (a) USING HASH");
         for predicate in [
@@ -82,11 +79,9 @@ mod tests {
         assert!(result.result.records.iter().all(|r| r.get("id").is_none()));
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn hash_bitmap_intersection_preserves_order_offset_and_projection() {
         use reddb_types::Value;
-
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(16 * 1024 * 1024),
         )
@@ -151,7 +146,6 @@ mod tests {
         }
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn sorted_intersection_rejects_candidate_allocations_before_a_small_reply() {
         let runtime = fixture();
@@ -175,7 +169,6 @@ mod tests {
             .memory_accounting()
             .used_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers)
     }
-
     fn hold_except(
         runtime: &RedDBRuntime,
         bytes: usize,
@@ -187,7 +180,6 @@ mod tests {
             .try_reserve_query_buffer(available as usize - bytes)
             .unwrap()
     }
-
     fn range(column: &str) -> reddb_rql::ast::Filter {
         reddb_rql::ast::Filter::Between {
             field: reddb_rql::ast::FieldRef::TableColumn {
@@ -198,7 +190,6 @@ mod tests {
             high: reddb_types::Value::Integer(4095),
         }
     }
-
     #[test]
     fn sorted_intersection_admits_leaves_set_and_output_and_keeps_the_result_owner() {
         use crate::runtime::query_exec::try_sorted_index_lookup;
@@ -238,7 +229,6 @@ mod tests {
         drop(iter);
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn index_intersection_dml_failures_preserve_rows_and_release_memory() {
         let runtime = fixture();
@@ -261,7 +251,6 @@ mod tests {
         }
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn candidate_bitmap_budget_covers_measured_heap_peak_and_full_width_ids() {
         use crate::storage::EntityId;
@@ -309,7 +298,6 @@ mod tests {
         drop((low, high));
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn candidate_bitmap_intersections_cover_conversion_and_removal_scratch() {
         use crate::storage::{no_malloc_hot_paths::measure_allocations, EntityId};
@@ -336,7 +324,6 @@ mod tests {
             assert_eq!(used(&runtime), 0);
         }
     }
-
     #[test]
     fn candidate_bitmap_denial_releases_input_and_retry_succeeds() {
         use crate::storage::EntityId;
@@ -360,7 +347,6 @@ mod tests {
         drop(bitmap);
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn candidate_sets_share_the_budget_across_one_four_and_sixteen_owners() {
         use std::sync::{

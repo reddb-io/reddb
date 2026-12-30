@@ -50,22 +50,18 @@ impl Server {
         server.no_result_cache();
         server
     }
-
     fn no_result_cache(&self) {
         self.must("SET CONFIG runtime.result_cache.enabled = false");
     }
-
     fn must(&self, sql: &str) {
         self.run(1, sql).expect(sql);
     }
-
     fn run(&self, connection: u64, sql: &str) -> Answer {
         set_current_connection_id(71_500 + connection);
         let result = self.runtime.execute_query(sql);
         clear_current_connection_id();
         result
     }
-
     fn restart(self) -> Self {
         let Self {
             runtime,
@@ -81,7 +77,6 @@ impl Server {
         server.no_result_cache();
         server
     }
-
     fn ids(&self, connection: u64, condition: &str) -> Vec<i64> {
         let sql = format!("SELECT id FROM items WHERE {condition}");
         let answer = self
@@ -99,7 +94,6 @@ impl Server {
         ids.sort_unstable();
         ids
     }
-
     fn all(&self) -> Vec<(i64, i64)> {
         let answer = self.run(1, "SELECT id, v FROM items").expect("");
         let number =
@@ -111,11 +105,9 @@ impl Server {
         rows.map(|row| (number(row, "id"), number(row, "v")))
             .collect()
     }
-
     fn faults(&self, id: usize) -> Vec<String> {
         self.faults_beside(id, &self.all())
     }
-
     fn faults_beside(&self, id: usize, all: &[(i64, i64)]) -> Vec<String> {
         let mut faults = Vec::new();
         for id in [id, id + MOVED] {

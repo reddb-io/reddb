@@ -124,7 +124,6 @@ fn views_show_the_same_after_a_restart() {
     exec(&rt, "QUEUE PUSH jobs 'first'");
     exec(&rt, "QUEUE PUSH jobs 'second'");
     exec(&rt, "QUEUE READ jobs GROUP workers CONSUMER one COUNT 1");
-
     let before = VIEWS.map(|(columns, from)| rows(&rt, columns, from));
     assert_eq!(before[0].len(), 5);
     assert!(before[1][0].starts_with("links | 2 | 1 | "));
@@ -137,7 +136,6 @@ fn views_show_the_same_after_a_restart() {
     assert_eq!(attempts, 7);
     rt.checkpoint().expect("");
     drop(rt);
-
     let rt = open(&folder);
     let resident = |name: &str| {
         let store = rt.db().store();
@@ -174,7 +172,6 @@ fn columns_have_the_fields_of_the_newest_documents() {
     );
     rt.checkpoint().expect("");
     drop(rt);
-
     let rt = open(&folder);
     let fields = |rt: &RedDBRuntime| {
         rows(
@@ -214,7 +211,6 @@ fn analyze_counts_the_rows_on_disk_and_keeps_one_entry() {
     exec(&rt, "ANALYZE people");
     rt.checkpoint().expect("");
     drop(rt);
-
     let rt = open(&folder);
     exec(&rt, "ANALYZE people");
     let mut entries = Vec::new();

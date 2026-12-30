@@ -25,7 +25,6 @@ fn desktop_with_registered_handler_emits_canonical_deep_link() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"dispatch\":\"desktop\""));
@@ -41,7 +40,6 @@ fn desktop_with_token_hands_off_via_nonce_not_url() {
         eprintln!("skipping: no spawnable xdg-open on this platform");
         return;
     }
-
     let secret = "rk_cli_handoff_secret_value";
     let output = Command::new(red_binary())
         .args([
@@ -59,7 +57,6 @@ fn desktop_with_token_hands_off_via_nonce_not_url() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"auth\":\"handoff\""));
@@ -79,7 +76,6 @@ fn desktop_without_handler_errors_with_install_guidance() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     assert!(!output.status.success());
     let combined = format!(
         "{}{}",
@@ -97,7 +93,6 @@ fn ui_help_documents_desktop_and_server_dispatch() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("--desktop"));
     assert!(stdout.contains("--server"));

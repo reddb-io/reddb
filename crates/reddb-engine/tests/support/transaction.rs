@@ -10,7 +10,6 @@ fn fallible_version_reads_and_retry() {
     use reddb_engine::storage::entity::UnifiedEntity;
     use reddb_engine::transaction::read::{try_resolve_logical_id, FallibleTableRowVersionStore};
     use std::cell::Cell;
-
     struct VersionStore {
         rows: Vec<UnifiedEntity>,
         failure_at: Cell<Option<usize>>,
@@ -111,7 +110,6 @@ fn live_head_skips_the_version_walk_only_when_visible() {
     use reddb_engine::storage::entity::UnifiedEntity;
     use reddb_engine::transaction::read::{try_resolve_logical_id, FallibleTableRowVersionStore};
     use std::cell::Cell;
-
     struct HeadStore {
         rows: Vec<UnifiedEntity>,
         head: Option<UnifiedEntity>,
@@ -181,7 +179,6 @@ fn live_head_skips_the_version_walk_only_when_visible() {
     assert_eq!(hinted.walks.get(), 0);
     assert_eq!(resolve(&hinted, 1), Some(EntityId::new(1)));
     assert_eq!(hinted.walks.get(), 1);
-
     let unhinted = HeadStore {
         head: None,
         rows,
@@ -211,7 +208,6 @@ fn snapshot_isolation_and_read_committed() {
     assert!(state.current_snapshot(2).sees(old, writer));
     assert!(state.current_snapshot(3).sees(writer, 0));
     assert!(!state.current_snapshot(3).sees(old, writer));
-
     let aborted = manager.begin();
     manager.rollback(aborted);
     let snapshot = state.current_snapshot(3);

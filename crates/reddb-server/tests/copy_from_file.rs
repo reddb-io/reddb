@@ -310,13 +310,11 @@ fn a_transaction_undoes_it() {
     assert_eq!(count(&runtime, "t"), BATCH + 10);
     run(&runtime, "ROLLBACK");
     assert_eq!(count(&runtime, "t"), 0);
-
     run(&runtime, "BEGIN");
     let twice = format!("{}9999,1\n", numbered(BATCH + 10));
     copy(&runtime, "t", true, &twice).expect_err("duplicate");
     run(&runtime, "ROLLBACK");
     assert_eq!(count(&runtime, "t"), 0);
-
     run(&runtime, "BEGIN");
     copy(&runtime, "t", true, &numbered(10)).expect("");
     run(&runtime, "COMMIT");

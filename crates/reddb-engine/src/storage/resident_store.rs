@@ -73,7 +73,6 @@ impl ResidentStore {
     pub fn cluster_entity_id_prefix(&self) -> u64 {
         self.entity_id_node_prefix.load(Ordering::Acquire)
     }
-
     pub fn observe_cluster_entity_seq(&self, seq_next: u64) {
         let masked = (seq_next & Self::CLUSTER_SEQ_MASK).max(1);
         self.cluster_seq_high_water
@@ -82,7 +81,6 @@ impl ResidentStore {
             self.next_entity_id.fetch_max(masked, Ordering::SeqCst);
         }
     }
-
     pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
         self.entity_id_node_prefix
             .store(u64::from(node_tag), Ordering::Release);
@@ -97,7 +95,6 @@ impl ResidentStore {
                 });
         }
     }
-
     pub fn next_entity_id(&self) -> EntityId {
         let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
         let seq = self.next_entity_id.fetch_add(1, Ordering::SeqCst);
@@ -107,7 +104,6 @@ impl ResidentStore {
             EntityId::new((prefix << 48) | (seq & Self::CLUSTER_SEQ_MASK))
         }
     }
-
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {
         let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
         let start = self.next_entity_id.fetch_add(n, Ordering::SeqCst);
@@ -118,7 +114,6 @@ impl ResidentStore {
             base..base.saturating_add(n)
         }
     }
-
     pub fn register_entity_id(&self, id: EntityId) {
         let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
         let raw = id.raw();
@@ -131,7 +126,6 @@ impl ResidentStore {
             .min(Self::CLUSTER_SEQ_MASK);
         self.cluster_seq_high_water
             .fetch_max(seq_candidate, Ordering::SeqCst);
-
         let candidate = if prefix == 0 {
             raw.saturating_add(1)
         } else {
@@ -139,7 +133,6 @@ impl ResidentStore {
         };
         self.next_entity_id.fetch_max(candidate, Ordering::SeqCst);
     }
-
     pub fn register_entity_ids(&self, ids: &[EntityId]) {
         if ids.is_empty() {
             return;
@@ -171,7 +164,6 @@ impl ResidentStore {
                 .fetch_max(max_raw.saturating_add(1), Ordering::SeqCst);
         }
     }
-
     pub fn update_graph_label_index(&self, collection: &str, label: &str, entity_id: EntityId) {
         let mut idx = self.graph_label_index.write();
         if !idx.contains_key(collection) {
@@ -185,14 +177,12 @@ impl ResidentStore {
             }
         }
     }
-
     pub fn graph_labels_complete(&self, collection: &str) -> bool {
         self.graph_label_index
             .read()
             .get(collection)
             .is_some_and(|labels| labels.complete)
     }
-
     pub fn complete_graph_labels(&self, collection: &str, stored: HashMap<String, Vec<EntityId>>) {
         let mut idx = self.graph_label_index.write();
         let labels = idx.entry(collection.to_string()).or_default();
@@ -204,11 +194,9 @@ impl ResidentStore {
         }
         labels.complete = true;
     }
-
     pub fn remove_from_graph_label_index(&self, collection: &str, entity_id: EntityId) {
         self.remove_from_graph_label_index_batch(collection, &[entity_id]);
     }
-
     pub fn remove_from_graph_label_index_batch(&self, collection: &str, entity_ids: &[EntityId]) {
         if entity_ids.is_empty() || !self.graph_label_index.read().contains_key(collection) {
             return;
@@ -221,7 +209,6 @@ impl ResidentStore {
             });
         }
     }
-
     pub fn lookup_graph_nodes_by_label(&self, label: &str) -> Vec<EntityId> {
         let idx = self.graph_label_index.read();
         idx.values()
@@ -230,7 +217,6 @@ impl ResidentStore {
             .copied()
             .collect()
     }
-
     pub fn lookup_graph_nodes_by_label_in(&self, collection: &str, label: &str) -> Vec<EntityId> {
         let idx = self.graph_label_index.read();
         idx.get(collection)
@@ -238,30 +224,24 @@ impl ResidentStore {
             .cloned()
             .unwrap_or_default()
     }
-
     pub fn get_collection(&self, name: &str) -> Option<Arc<SegmentManager>> {
         self.collections
             .read()
             .get(super::system_collection_names::canonical_or_self(name))
             .map(Arc::clone)
     }
-
     pub fn context_index(&self) -> &ContextIndex {
         &self.context_index
     }
-
     pub fn set_aux_metadata(&self, bytes: Vec<u8>) {
         *self.aux_metadata.write() = bytes;
     }
-
     pub fn aux_metadata(&self) -> Vec<u8> {
         self.aux_metadata.read().clone()
     }
-
     pub fn list_collections(&self) -> Vec<String> {
         self.collections.read().keys().cloned().collect()
     }
-
     pub fn table_row_versions_by_logical_id(
         &self,
         collection: &str,
@@ -276,7 +256,6 @@ impl ResidentStore {
             })
             .unwrap_or_default()
     }
-
     pub fn get_any(&self, id: EntityId) -> Option<(String, UnifiedEntity)> {
         if let Some(cached) = self.entity_cache.get(id.raw()) {
             return Some(cached);
@@ -292,19 +271,15 @@ impl ResidentStore {
         }
         None
     }
-
     pub fn entity_cache_hit_rate(&self) -> Option<f64> {
         self.entity_cache.hit_rate()
     }
-
     pub fn entity_cache_stats(&self) -> crate::storage::entity_cache::EntityCacheStats {
         self.entity_cache.stats()
     }
-
     pub fn get_refs_from(&self, id: EntityId) -> Vec<(EntityId, RefType, String)> {
         self.cross_refs.read().get(&id).cloned().unwrap_or_default()
     }
-
     pub fn get_refs_to(&self, id: EntityId) -> Vec<(EntityId, RefType, String)> {
         self.reverse_refs
             .read()
@@ -312,7 +287,6 @@ impl ResidentStore {
             .cloned()
             .unwrap_or_default()
     }
-
     pub fn query_all<F>(&self, filter: F) -> Vec<(String, UnifiedEntity)>
     where
         F: Fn(&UnifiedEntity) -> bool + Clone + Send + Sync,
@@ -324,7 +298,6 @@ impl ResidentStore {
                 .map(|(name, mgr)| (name.clone(), Arc::clone(mgr)))
                 .collect()
         };
-
         let use_parallel = pairs.len() > 1 && crate::execution::should_parallelize();
         if !use_parallel {
             return pairs
@@ -355,10 +328,8 @@ impl ResidentStore {
                 .map(|h| h.join().unwrap_or_default())
                 .collect()
         });
-
         collection_results.into_iter().flatten().collect()
     }
-
     pub fn scan<F>(
         &self,
         snapshot: Option<&crate::transaction::read::SnapshotContext>,
@@ -374,7 +345,6 @@ impl ResidentStore {
                 .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
                 .collect()
         };
-
         let use_parallel = pairs.len() > 1 && crate::execution::should_parallelize();
         if !use_parallel {
             return pairs
@@ -406,23 +376,19 @@ impl ResidentStore {
                 .map(|handle| handle.join().unwrap_or_default())
                 .collect()
         });
-
         collection_results.into_iter().flatten().collect()
     }
-
     pub fn filter_metadata_all(
         &self,
         filters: &[(String, MetadataFilter)],
     ) -> Vec<(String, EntityId)> {
         let mut results = Vec::new();
         let collections = self.collections.read();
-
         for (name, manager) in collections.iter() {
             for id in manager.filter_metadata(filters) {
                 results.push((name.clone(), id));
             }
         }
-
         results
     }
 }
@@ -435,7 +401,6 @@ impl ResidentStore {
     ) -> Result<(), StoreError> {
         self.index_entity_refs(entity, collection, false)
     }
-
     pub(super) fn index_entity_refs(
         &self,
         entity: &UnifiedEntity,
@@ -467,7 +432,6 @@ impl ResidentStore {
                     registry_dirty = true;
                 }
             }
-
             {
                 let mut reverse = self.reverse_refs.write();
                 let refs = reverse.entry(cross_ref.target).or_default();
@@ -481,14 +445,11 @@ impl ResidentStore {
                 }
             }
         }
-
         if registry_dirty {
             self.mark_paged_registry_dirty();
         }
-
         Ok(())
     }
-
     pub fn unindex_cross_refs(&self, id: EntityId) -> Result<(), StoreError> {
         self.cross_refs.write().remove(&id);
         let mut reverse = self.reverse_refs.write();
@@ -497,15 +458,12 @@ impl ResidentStore {
         }
         reverse.remove(&id);
         self.mark_paged_registry_dirty();
-
         Ok(())
     }
-
     pub fn unindex_cross_refs_batch(&self, ids: &[EntityId]) -> Result<(), StoreError> {
         if ids.is_empty() {
             return Ok(());
         }
-
         let id_set: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
         let needs_forward_cleanup = {
             let forward = self.cross_refs.read();
@@ -515,20 +473,17 @@ impl ResidentStore {
             let reverse = self.reverse_refs.read();
             id_set.iter().any(|id| reverse.contains_key(id))
         };
-
         if !needs_forward_cleanup && !needs_reverse_cleanup {
             self.unindex_cross_refs_fast_path
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-
         if needs_forward_cleanup {
             let mut forward = self.cross_refs.write();
             for id in &id_set {
                 forward.remove(id);
             }
         }
-
         if needs_reverse_cleanup || needs_forward_cleanup {
             let mut reverse = self.reverse_refs.write();
             if needs_forward_cleanup {
@@ -539,18 +494,14 @@ impl ResidentStore {
             reverse.retain(|target, refs| !id_set.contains(target) && !refs.is_empty());
         }
         self.mark_paged_registry_dirty();
-
         Ok(())
     }
-
     pub fn unindex_cross_refs_fast_path_hits(&self) -> u64 {
         self.unindex_cross_refs_fast_path.load(Ordering::Relaxed)
     }
-
     pub fn mark_paged_registry_dirty(&self) {
         self.paged_registry_dirty.store(true, Ordering::Release);
     }
-
     pub fn create_collection_in_memory(
         &self,
         name: &str,
@@ -583,7 +534,6 @@ impl ResidentStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         let entity_id = entity.id;
         self.register_entity_id(entity_id);
         if let EntityKind::TableRow { row_id, .. } = &entity.kind {
@@ -598,7 +548,6 @@ impl ResidentStore {
             self.update_graph_label_index(collection, &node.label, entity_id);
         }
         self.index_cross_refs(&entity, collection)?;
-
         if existing {
             manager.restore_snapshot_row_layout(&mut entity);
             manager
@@ -610,7 +559,6 @@ impl ResidentStore {
                 manager.set_metadata(entity_id, metadata)?;
             }
         }
-
         Ok(entity_id)
     }
 }
@@ -629,7 +577,6 @@ impl ResidentStore {
                 None => return Ok(()),
             }
         };
-
         let entities = manager.query_all(|_| true);
         let entity_ids: Vec<EntityId> = entities.iter().map(|entity| entity.id).collect();
         for entity_id in &entity_ids {
@@ -644,7 +591,6 @@ impl ResidentStore {
         self.mark_paged_registry_dirty();
         Ok(())
     }
-
     pub fn apply_replayed_delete(
         &self,
         collection: &str,
@@ -660,15 +606,12 @@ impl ResidentStore {
         } else {
             return Ok(());
         }
-
         update_index();
-
         let _ = self.unindex_cross_refs(id);
         self.remove_from_graph_label_index(collection, id);
         self.context_index.remove_entity(id);
         Ok(())
     }
-
     pub fn apply_replayed_bulk_stamp_xmax(
         &self,
         collection: &str,
@@ -709,7 +652,6 @@ impl ResidentStore {
         stamped_ids.shrink_to_fit();
         Ok(stamped_ids)
     }
-
     pub fn apply_replayed_bulk_delete(
         &self,
         collection: &str,
@@ -735,7 +677,6 @@ impl ResidentStore {
         manager.free_replayed_deletes();
         Ok(deleted_ids)
     }
-
     pub fn swap_collection_state(
         &self,
         name: &str,
@@ -746,7 +687,6 @@ impl ResidentStore {
             let mut collections = self.collections.write();
             collections.insert(name.to_string(), new_manager);
         }
-
         self.entity_cache
             .retain(|_, (collection, _)| collection != name);
         self.remove_from_graph_label_index_batch(
@@ -754,7 +694,6 @@ impl ResidentStore {
             &prepared.iter().map(|e| e.id).collect::<Vec<_>>(),
         );
     }
-
     pub fn prepare_replayed_refresh_collection(
         &self,
         collection: &str,
@@ -767,7 +706,6 @@ impl ResidentStore {
             SegmentManager::with_config(collection, manager_config.clone())
                 .with_locks_of(previous.as_deref()),
         );
-
         let mut prepared: Vec<UnifiedEntity> = Vec::with_capacity(records.len());
         for record in records {
             let (entity, _metadata) =
@@ -779,7 +717,6 @@ impl ResidentStore {
             }
             prepared.push(entity);
         }
-
         if !prepared.is_empty() {
             new_manager.bulk_insert(prepared.clone()).map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!(
@@ -787,7 +724,6 @@ impl ResidentStore {
                 )))
             })?;
         }
-
         Ok((new_manager, prepared))
     }
 }
@@ -907,7 +843,6 @@ impl ResidentStore {
         self.mark_paged_registry_dirty();
         manager
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn add_cross_ref_in_memory(
         &self,
@@ -923,14 +858,12 @@ impl ResidentStore {
         let source_manager = self
             .get_collection(source_collection)
             .ok_or_else(|| StoreError::CollectionNotFound(source_collection.to_string()))?;
-
         if source_manager.get(source_id).is_none() {
             return Err(StoreError::EntityNotFound(source_id));
         }
         let target_manager = self
             .get_collection(target_collection)
             .ok_or_else(|| StoreError::CollectionNotFound(target_collection.to_string()))?;
-
         if target_manager.get(target_id).is_none() {
             return Err(StoreError::EntityNotFound(target_id));
         }
@@ -939,11 +872,9 @@ impl ResidentStore {
             .read()
             .get(&source_id)
             .map_or(0, |v| v.len());
-
         if current_refs >= max_cross_refs {
             return Err(StoreError::TooManyRefs(source_id));
         }
-
         let mut registry_dirty = false;
         {
             let mut forward = self.cross_refs.write();
@@ -956,7 +887,6 @@ impl ResidentStore {
                 registry_dirty = true;
             }
         }
-
         {
             let mut reverse = self.reverse_refs.write();
             let refs = reverse.entry(target_id).or_default();
@@ -968,7 +898,6 @@ impl ResidentStore {
                 registry_dirty = true;
             }
         }
-
         if let Some(mut entity) = source_manager.get(source_id) {
             if !entity.cross_refs().iter().any(|xref| {
                 xref.target == target_id
@@ -988,11 +917,9 @@ impl ResidentStore {
                 persist_entity(&entity)?;
             }
         }
-
         if registry_dirty {
             self.mark_paged_registry_dirty();
         }
-
         Ok(registry_dirty)
     }
 }
@@ -1000,7 +927,6 @@ impl ResidentStore {
 #[cfg(test)]
 mod entity_id_prefix_tests {
     use super::*;
-
     #[test]
     fn pre_prefix_recovery_never_rewinds_lower_tagged_node_sequence() {
         let store = ResidentStore::new();
@@ -1009,14 +935,12 @@ mod entity_id_prefix_tests {
         store.register_entity_id(node1_high);
         store.register_entity_id(node3_low);
         store.set_cluster_entity_id_prefix(1);
-
         let allocated = store.next_entity_id();
         assert_eq!(allocated, EntityId::new((1u64 << 48) | 11_521));
         store.register_entity_id(EntityId::new((3u64 << 48) | 99_999));
         let next = store.next_entity_id();
         assert_eq!(next, EntityId::new((1u64 << 48) | 11_522));
     }
-
     #[test]
     fn set_cluster_entity_id_prefix_strips_stale_high_tag_bits() {
         let store = ResidentStore::new();
@@ -1026,7 +950,6 @@ mod entity_id_prefix_tests {
         store.set_cluster_entity_id_prefix(1);
         assert_eq!(store.next_entity_id(), EntityId::new((1u64 << 48) | 42_000));
     }
-
     #[test]
     fn standalone_large_64bit_entity_ids_are_preserved() {
         let store = ResidentStore::new();
@@ -1034,7 +957,6 @@ mod entity_id_prefix_tests {
         store.register_entity_id(EntityId::new(high_water));
         assert_eq!(store.next_entity_id(), EntityId::new(high_water + 1));
     }
-
     #[test]
     fn bulk_register_entity_ids_preserves_local_seq_over_higher_remote_tag() {
         let store = ResidentStore::new();

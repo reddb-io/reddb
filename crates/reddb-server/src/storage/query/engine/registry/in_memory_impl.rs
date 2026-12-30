@@ -6,13 +6,11 @@ impl InMemoryEngine {
             data: Arc::new(HashMap::new()),
         }
     }
-
     pub fn with_data(data: HashMap<String, Vec<Binding>>) -> Self {
         Self {
             data: Arc::new(data),
         }
     }
-
     fn execute_bgp(&self, bgp: &OpBGP) -> Box<dyn BindingIterator> {
         let mut bindings = Vec::new();
         for triple in &bgp.triples {
@@ -22,15 +20,12 @@ impl InMemoryEngine {
                 }
             }
         }
-
         Box::new(QueryIterBase::new(bindings))
     }
-
     fn execute_triple(&self, triple: &OpTriple) -> Box<dyn BindingIterator> {
         let bgp = OpBGP::from_triples(vec![triple.triple.clone()]);
         self.execute_bgp(&bgp)
     }
-
     fn execute_join(
         &self,
         left: Box<dyn BindingIterator>,
@@ -38,14 +33,12 @@ impl InMemoryEngine {
     ) -> Box<dyn BindingIterator> {
         let engine = self.clone();
         let right_vars = right_op.vars();
-
         Box::new(QueryIterJoin::new(
             left,
             move || engine.execute_op(&right_op),
             right_vars,
         ))
     }
-
     fn execute_filter(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -54,7 +47,6 @@ impl InMemoryEngine {
         let filter = filter.clone();
         Box::new(QueryIterFilter::new(sub, move |b| filter.evaluate(b)))
     }
-
     fn execute_union(
         &self,
         left: Box<dyn BindingIterator>,
@@ -62,7 +54,6 @@ impl InMemoryEngine {
     ) -> Box<dyn BindingIterator> {
         Box::new(QueryIterUnion::new(vec![left, right]))
     }
-
     fn execute_intersect(
         &self,
         left: Box<dyn BindingIterator>,
@@ -78,7 +69,6 @@ impl InMemoryEngine {
             right_set.contains(&binding_hash(b))
         }))
     }
-
     fn execute_project(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -86,11 +76,9 @@ impl InMemoryEngine {
     ) -> Box<dyn BindingIterator> {
         Box::new(QueryIterProject::new(sub, vars.to_vec()))
     }
-
     fn execute_distinct(&self, sub: Box<dyn BindingIterator>) -> Box<dyn BindingIterator> {
         Box::new(QueryIterDistinct::new(sub))
     }
-
     fn execute_slice(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -99,7 +87,6 @@ impl InMemoryEngine {
     ) -> Box<dyn BindingIterator> {
         Box::new(QueryIterSlice::new(sub, offset, limit))
     }
-
     fn execute_order(
         &self,
         sub: Box<dyn BindingIterator>,
@@ -118,13 +105,10 @@ impl InMemoryEngine {
                 }
             })
             .collect();
-
         Box::new(QueryIterSort::new(sub, sort_keys))
     }
-
     fn execute_table(&self, table: &OpTable) -> Box<dyn BindingIterator> {
         let mut bindings = Vec::new();
-
         for row in &table.rows {
             let mut builder = crate::storage::query::engine::binding::BindingBuilder::new();
             for (i, var) in table.vars.iter().enumerate() {
@@ -134,34 +118,28 @@ impl InMemoryEngine {
             }
             bindings.push(builder.build());
         }
-
         Box::new(QueryIterBase::new(bindings))
     }
-
     fn collect_bindings(iter: Box<dyn BindingIterator>) -> Vec<Binding> {
         let query_iter = QueryIter::new(iter);
         query_iter
             .collect::<Result<Vec<_>, _>>()
             .unwrap_or_default()
     }
-
     fn execute_group_op(&self, group: &OpGroup) -> Box<dyn BindingIterator> {
         let sub = self.execute_op(&group.sub_op);
         let bindings = Self::collect_bindings(sub);
         let results = Self::group_bindings(bindings, &group.group_vars, &group.aggregates);
         Box::new(QueryIterBase::new(results))
     }
-
     fn execute_extend_op(&self, extend: &OpExtend) -> Box<dyn BindingIterator> {
         let sub = self.execute_op(&extend.sub_op);
         let bindings = Self::collect_bindings(sub);
-
         let result: Vec<Binding> = bindings
             .into_iter()
             .filter_map(|binding| {
                 let existing = binding.get(&extend.var).cloned();
                 let evaluated = extend.expr.evaluate(&binding);
-
                 match (existing, evaluated) {
                     (Some(current), Some(value)) => {
                         if current == value {
@@ -176,14 +154,11 @@ impl InMemoryEngine {
                 }
             })
             .collect();
-
         Box::new(QueryIterBase::new(result))
     }
-
     fn execute_minus_op(&self, minus: &OpMinus) -> Box<dyn BindingIterator> {
         let left = Self::collect_bindings(self.execute_op(&minus.left));
         let right = Self::collect_bindings(self.execute_op(&minus.right));
-
         let result: Vec<Binding> = left
             .into_iter()
             .filter(|binding| {
@@ -193,10 +168,8 @@ impl InMemoryEngine {
                 })
             })
             .collect();
-
         Box::new(QueryIterBase::new(result))
     }
-
     fn group_bindings(
         bindings: Vec<Binding>,
         group_vars: &[Var],
@@ -204,19 +177,15 @@ impl InMemoryEngine {
     ) -> Vec<Binding> {
         let mut groups: HashMap<Vec<Option<Value>>, Vec<Binding>> = HashMap::new();
         let mut group_order: Vec<Vec<Option<Value>>> = Vec::new();
-
         for binding in bindings {
             let key_values: Vec<Option<Value>> =
                 group_vars.iter().map(|v| binding.get(v).cloned()).collect();
-
             if !groups.contains_key(&key_values) {
                 group_order.push(key_values.clone());
             }
             groups.entry(key_values).or_default().push(binding);
         }
-
         let mut results = Vec::new();
-
         for key_values in group_order {
             let Some(group_bindings) = groups.get(&key_values) else {
                 continue;
@@ -224,15 +193,12 @@ impl InMemoryEngine {
             if group_bindings.is_empty() {
                 continue;
             }
-
             let mut result = Binding::empty();
-
             for (idx, var) in group_vars.iter().enumerate() {
                 if let Some(Some(value)) = key_values.get(idx) {
                     result = result.extend(var.clone(), value.clone());
                 }
             }
-
             for (result_var, agg) in aggregates {
                 if let Some(mut aggregator) = Self::build_aggregator(agg) {
                     for binding in group_bindings {
@@ -243,13 +209,10 @@ impl InMemoryEngine {
                     result = result.extend(result_var.clone(), agg_value);
                 }
             }
-
             results.push(result);
         }
-
         results
     }
-
     fn build_aggregator(agg: &Aggregate) -> Option<Box<dyn Aggregator>> {
         match agg {
             Aggregate::Count(None) => Some(Box::new(CountAggregator::count_all())),
@@ -265,7 +228,6 @@ impl InMemoryEngine {
             }
         }
     }
-
     fn aggregate_value(agg: &Aggregate, binding: &Binding) -> Option<Value> {
         match agg {
             Aggregate::Count(None) => None,
@@ -279,7 +241,6 @@ impl InMemoryEngine {
             | Aggregate::GroupConcat(expr, _) => expr.evaluate(binding),
         }
     }
-
     pub(crate) fn execute_op(&self, op: &Op) -> Box<dyn BindingIterator> {
         match op {
             Op::BGP(bgp) => self.execute_bgp(bgp),
@@ -342,7 +303,6 @@ impl InMemoryEngine {
                 if seq.ops.is_empty() {
                     return Box::new(QueryIterBase::single(Binding::empty()));
                 }
-
                 let mut result = self.execute_op(&seq.ops[0]);
                 for op in seq.ops.iter().skip(1) {
                     let right = op.clone();
@@ -354,10 +314,8 @@ impl InMemoryEngine {
                 if disj.ops.is_empty() {
                     return Box::new(QueryIterBase::empty());
                 }
-
                 let iters: Vec<Box<dyn BindingIterator>> =
                     disj.ops.iter().map(|op| self.execute_op(op)).collect();
-
                 Box::new(QueryIterUnion::new(iters))
             }
             Op::Null(_) => Box::new(QueryIterBase::empty()),

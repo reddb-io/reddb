@@ -16,7 +16,6 @@ pub(crate) enum UnifiedSearchInput {
 pub(crate) fn parse_text_search_input(payload: &JsonValue) -> RedDBResult<SearchTextInput> {
     let query = parse_required_query(payload)?;
     let (entity_types, capabilities) = parse_search_filters(payload)?;
-
     Ok(SearchTextInput {
         query,
         collections: json_string_list_field(payload, "collections"),
@@ -33,7 +32,6 @@ pub(crate) fn parse_multimodal_search_input(
 ) -> RedDBResult<SearchMultimodalInput> {
     let query = parse_required_query_or_key(payload)?;
     let (entity_types, capabilities) = parse_search_filters(payload)?;
-
     Ok(SearchMultimodalInput {
         query,
         collections: json_string_list_field(payload, "collections"),
@@ -47,7 +45,6 @@ pub(crate) fn parse_unified_search_input(payload: &JsonValue) -> RedDBResult<Uni
     if payload_requests_index(payload) {
         return parse_index_search_input(payload).map(UnifiedSearchInput::Index);
     }
-
     match parse_search_mode(payload)? {
         SearchMode::Index => parse_index_search_input(payload).map(UnifiedSearchInput::Index),
         SearchMode::Hybrid => {
@@ -69,11 +66,9 @@ pub(crate) fn parse_unified_search_input(payload: &JsonValue) -> RedDBResult<Uni
 pub(crate) fn parse_index_search_input(payload: &JsonValue) -> RedDBResult<SearchIndexInput> {
     let (entity_types, capabilities) = parse_search_filters(payload)?;
     let lookup = parse_lookup_object(payload)?;
-
     let index = lookup_or_payload_string(payload, lookup, "index")?;
     let value = lookup_or_payload_string(payload, lookup, "value")?;
     let exact = lookup_or_payload_bool(payload, lookup, "exact")?.unwrap_or(true);
-
     Ok(SearchIndexInput {
         index,
         value,
@@ -97,7 +92,6 @@ pub(crate) fn parse_hybrid_search_input(
         "field 'query' or 'vector' is required for {search_kind}"
     );
     let (entity_types, capabilities) = parse_search_filters(payload)?;
-
     Ok(SearchHybridInput {
         vector,
         query,
@@ -121,7 +115,6 @@ pub(crate) fn parse_similar_search_input(
         collection.trim().is_empty(),
         RedDBError::query("collection cannot be empty")
     );
-
     let text = payload
         .get("text")
         .and_then(JsonValue::as_str)
@@ -137,7 +130,6 @@ pub(crate) fn parse_similar_search_input(
     } else {
         json_vector_field(payload, "vector")?
     };
-
     Ok(SearchSimilarInput {
         collection,
         vector,
@@ -171,7 +163,6 @@ pub(crate) fn normalize_search_selection(
 ) -> RedDBResult<(Option<Vec<String>>, Option<Vec<String>>)> {
     let mut entity_types = Vec::new();
     let mut capabilities = Vec::new();
-
     for raw in entity_type_values {
         for value in split_filter_values(raw) {
             if !apply_entity_type_alias(&value, &mut entity_types, &mut capabilities)? {
@@ -179,7 +170,6 @@ pub(crate) fn normalize_search_selection(
             }
         }
     }
-
     for raw in capability_values {
         for value in split_filter_values(raw) {
             if !normalize_capability_filter(&value, &mut capabilities)? {
@@ -187,7 +177,6 @@ pub(crate) fn normalize_search_selection(
             }
         }
     }
-
     Ok((
         normalize_search_filter_list(entity_types),
         normalize_search_filter_list(capabilities),
@@ -205,7 +194,6 @@ fn parse_search_filters(
 ) -> RedDBResult<(Option<Vec<String>>, Option<Vec<String>>)> {
     let mut entity_types = Vec::new();
     let mut capabilities = Vec::new();
-
     if let Some(values) = parse_string_array_or_scalar(payload, "entity_types")? {
         for value in values {
             if !apply_entity_type_alias(&value, &mut entity_types, &mut capabilities)? {
@@ -213,7 +201,6 @@ fn parse_search_filters(
             }
         }
     }
-
     if let Some(values) = parse_string_array_or_scalar(payload, "capabilities")? {
         for value in values {
             if !normalize_capability_filter(&value, &mut capabilities)? {
@@ -221,7 +208,6 @@ fn parse_search_filters(
             }
         }
     }
-
     Ok((
         normalize_search_filter_list(entity_types),
         normalize_search_filter_list(capabilities),
@@ -399,7 +385,6 @@ fn parse_search_mode(payload: &JsonValue) -> RedDBResult<SearchMode> {
     let Some(mode) = mode else {
         return Ok(SearchMode::Auto);
     };
-
     let normalized = mode.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "auto" => Ok(SearchMode::Auto),
@@ -449,11 +434,9 @@ fn lookup_or_payload_string(
         .and_then(|item| item.get(field))
         .or_else(|| payload.get(field))
         .ok_or_else(|| crate::err!(Query, "field '{field}' must be a string"))?;
-
     let Some(value) = value.as_str() else {
         crate::bail!(Query, "field '{field}' must be a string");
     };
-
     let value = value.trim();
     crate::bail_if!(value.is_empty(), Query, "field '{field}' cannot be empty");
     Ok(value.to_string())
@@ -467,7 +450,6 @@ fn lookup_or_payload_bool(
     let value = lookup
         .and_then(|item| item.get(field))
         .or_else(|| payload.get(field));
-
     match value {
         None | Some(JsonValue::Null) => Ok(None),
         Some(value) => value
@@ -486,7 +468,6 @@ fn parse_required_query_or_key(payload: &JsonValue) -> RedDBResult<String> {
         );
         return Ok(query.to_string());
     }
-
     if let Some(key) = payload.get("key").and_then(JsonValue::as_str) {
         let key = key.trim();
         crate::bail_if!(
@@ -495,7 +476,6 @@ fn parse_required_query_or_key(payload: &JsonValue) -> RedDBResult<String> {
         );
         return Ok(key.to_string());
     }
-
     Err(RedDBError::query("field 'query' or 'key' must be a string"))
 }
 
@@ -518,13 +498,11 @@ fn parse_optional_query(payload: &JsonValue) -> RedDBResult<Option<String>> {
 
 pub(crate) fn parse_context_search_input(payload: &JsonValue) -> RedDBResult<SearchContextInput> {
     let query = parse_required_query(payload)?;
-
     let field = payload
         .get("field")
         .and_then(JsonValue::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-
     Ok(SearchContextInput {
         query,
         field,
@@ -573,7 +551,6 @@ fn json_graph_pattern(payload: &JsonValue) -> RedDBResult<Option<RuntimeGraphPat
     let Some(graph) = graph.as_object() else {
         return Err(RedDBError::query("field 'graph' must be an object"));
     };
-
     Ok(Some(RuntimeGraphPattern {
         node_label: graph
             .get("label")
@@ -622,7 +599,6 @@ fn json_filters(payload: &JsonValue) -> RedDBResult<Vec<RuntimeFilter>> {
     let Some(values) = values.as_array() else {
         return Err(RedDBError::query("field 'filters' must be an array"));
     };
-
     let mut filters = Vec::with_capacity(values.len());
     for value in values {
         let Some(object) = value.as_object() else {
@@ -639,14 +615,12 @@ fn json_filters(payload: &JsonValue) -> RedDBResult<Vec<RuntimeFilter>> {
             ));
         };
         let parsed_value = object.get("value").map(json_filter_value).transpose()?;
-
         filters.push(RuntimeFilter {
             field: field.to_string(),
             op: op.to_string(),
             value: parsed_value,
         });
     }
-
     Ok(filters)
 }
 
@@ -688,24 +662,20 @@ fn json_filter_value(value: &JsonValue) -> RedDBResult<RuntimeFilterValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn parse_entity_type_alias_accepts_kv_shortcuts() {
         let mut entity_types = Vec::new();
         let mut capabilities = Vec::new();
-
         assert!(apply_entity_type_alias("kv", &mut entity_types, &mut capabilities).is_ok());
         assert_eq!(entity_types, vec!["kv".to_string()]);
         assert!(capabilities.is_empty());
     }
-
     #[test]
     fn parse_capability_alias_accepts_kv_shortcuts() {
         let mut capabilities = Vec::new();
         assert!(normalize_capability_filter("key-value", &mut capabilities).is_ok());
         assert_eq!(capabilities, vec!["kv".to_string()]);
     }
-
     #[test]
     fn parse_unified_prefers_lookup_payload() {
         let payload: JsonValue = crate::json::from_str(
@@ -715,7 +685,6 @@ mod tests {
         let input = parse_unified_search_input(&payload).expect("");
         assert!(matches!(input, UnifiedSearchInput::Index(_)));
     }
-
     #[test]
     fn parse_index_payload_supports_top_level_fields() {
         let payload: JsonValue = crate::json::from_str(

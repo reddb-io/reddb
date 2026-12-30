@@ -102,7 +102,6 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
     .expect("");
     primary.exec("CREATE TABLE issue_830_bootstrap (id INTEGER, name TEXT)");
     primary.exec("INSERT INTO issue_830_bootstrap (id, name) VALUES (1, 'one')");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -113,7 +112,6 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         .create_api_key("replica_a", "replication-a", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_a");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -127,7 +125,6 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let snapshot = client
         .replication_snapshot(bearer_empty(&replica_key.key))
@@ -154,7 +151,6 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         .as_array()
         .map(|chunks| !chunks.is_empty())
         .unwrap_or(false));
-
     let status = client
         .replication_status(bearer_empty(&replica_key.key))
         .await
@@ -168,20 +164,17 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         .expect("");
     assert_eq!(slot["restart_lsn"].as_u64(), Some(snapshot_lsn));
     assert_eq!(slot["invalidated"].as_bool(), Some(false));
-
     handle.abort();
 }
 
 #[tokio::test]
 async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot() {
     let data_path = support::temp_db_file("issue-830-catchup-mode");
-
     let primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path)
             .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1)),
     )
     .expect("");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -192,7 +185,6 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         .create_api_key("replica_c", "replication-c", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_c");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -206,7 +198,6 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let initial = client
         .pull_wal_records(bearer_payload(
@@ -218,7 +209,6 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         .into_inner();
     let initial_body: serde_json::Value = serde_json::from_str(&initial.payload).expect("");
     assert_ne!(initial_body["needs_rebootstrap"].as_bool(), Some(true));
-
     primary.exec("CREATE TABLE issue_830_catchup (id INTEGER, name TEXT)");
     for id in 0..5 {
         primary.exec(&format!(
@@ -234,7 +224,6 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
     assert!(invalidated
         .iter()
         .any(|(replica, _)| replica == "replica_c"));
-
     let response = client
         .pull_wal_records(bearer_payload(
             &replica_key.key,
@@ -247,7 +236,6 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
     assert_eq!(body["needs_rebootstrap"].as_bool(), Some(true));
     assert_eq!(body["invalidation_reason"].as_str(), Some("horizon"));
     assert_eq!(body["catchup_mode"].as_str(), Some("basebackup-then-wal"));
-
     handle.abort();
 }
 
@@ -263,7 +251,6 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
             "INSERT INTO issue_830_snapshot_resume (id, name) VALUES ({id}, 'row-{id}')"
         ));
     }
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -274,7 +261,6 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         .create_api_key("replica_b", "replication-b", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_b");
-
     let (listener, port) = bind_port();
     let primary_for_server = primary.clone();
     let server = RedDBGrpcServer::with_options(
@@ -289,7 +275,6 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let first = client
         .replication_snapshot(bearer_snapshot_chunk(&replica_key.key, 64, 0, None))
@@ -312,9 +297,7 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         .unwrap_or(false));
     assert!(next_offset > 0);
     assert_eq!(first_body["snapshot_complete"].as_bool(), Some(false));
-
     primary.exec("INSERT INTO issue_830_snapshot_resume (id, name) VALUES (99, 'after-token')");
-
     let resumed = client
         .replication_snapshot(bearer_snapshot_chunk(
             &replica_key.key,
@@ -341,6 +324,5 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         .as_str()
         .map(|chunk| !chunk.is_empty())
         .unwrap_or(false));
-
     handle.abort();
 }

@@ -90,7 +90,6 @@ fn header_pointer_to_missing_page_returns_clear_error() {
     let (_dir, db_path) = scratch_path("missing-data");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     vault.save(&pager, &fat_state()).unwrap();
     let _ = vault.load(&pager).unwrap().expect("");
     let bogus_id = pager.page_count().unwrap() + 1024;
@@ -99,7 +98,6 @@ fn header_pointer_to_missing_page_returns_clear_error() {
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let err = vault.load(&pager).unwrap_err();
     match err {
         VaultError::Corrupt(_) | VaultError::Pager(_) => {}
@@ -112,17 +110,14 @@ fn data_page_magic_corruption_returns_clear_error() {
     let (_dir, db_path) = scratch_path("bad-magic");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     vault.save(&pager, &fat_state()).unwrap();
     let first_data = read_first_data_pointer(&pager);
     assert!(first_data >= 3);
     corrupt_data_page_magic(&pager, first_data);
-
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let err = vault.load(&pager).unwrap_err();
     match err {
         VaultError::Corrupt(msg) => {
@@ -137,15 +132,12 @@ fn premature_terminator_with_outstanding_payload_fails() {
     let (_dir, db_path) = scratch_path("premature-end");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     vault.save(&pager, &fat_state()).unwrap();
     corrupt_first_data_pointer(&pager, 0);
-
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let err = vault.load(&pager).unwrap_err();
     match err {
         VaultError::Corrupt(msg) => {
@@ -164,7 +156,6 @@ fn legacy_v1_vault_refuses_to_load() {
     while pager.page_count().unwrap() <= 2 {
         pager.allocate_page(PageType::Vault).unwrap();
     }
-
     let mut page = Page::new(PageType::Vault, 2);
     {
         let bytes = page.as_bytes_mut();
@@ -173,7 +164,6 @@ fn legacy_v1_vault_refuses_to_load() {
     }
     pager.write_page_no_checksum(2, page).unwrap();
     pager.flush().unwrap();
-
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
     let err = vault.load(&pager).unwrap_err();
     match err {

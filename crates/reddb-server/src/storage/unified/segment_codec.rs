@@ -26,7 +26,6 @@ impl ColumnCodec {
             ColumnCodec::Xor => 6,
         }
     }
-
     pub fn from_tag(tag: u8) -> Option<ColumnCodec> {
         match tag {
             0 => Some(ColumnCodec::None),
@@ -263,7 +262,6 @@ fn apply_encode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
             }
             Ok(out)
         }
-
         ColumnCodec::Dict => encode_dict(data),
     }
 }
@@ -433,7 +431,6 @@ pub fn decode_delta_t64_zstd(bytes: &[u8], len: usize) -> CodecResult<Vec<i64>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn str_stream(items: &[&str]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(items.len() as u32).to_le_bytes());
@@ -444,7 +441,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn none_codec_is_pure_passthrough() {
         let raw = b"hello world".to_vec();
@@ -452,7 +448,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn lz4_round_trips() {
         let raw: Vec<u8> = (0..4096).map(|i| (i % 19) as u8).collect();
@@ -461,7 +456,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn zstd_round_trips_with_explicit_level() {
         let raw: Vec<u8> = (0..4096).map(|i| (i % 7) as u8).collect();
@@ -469,7 +463,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn lz4_then_zstd_chains_both_codecs() {
         let raw: Vec<u8> = (0..4096).map(|i| (i as u8).wrapping_mul(17)).collect();
@@ -478,7 +471,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn delta_codec_round_trips_timestamps_as_bytes() {
         let values: Vec<u64> = (0..1000).map(|i| 1_700_000_000 + i * 1000).collect();
@@ -487,7 +479,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn dict_codec_compresses_repeated_strings() {
         let raw = str_stream(&[
@@ -503,7 +494,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn decode_rejects_unknown_codec_tag() {
         let mut buf = 1u16.to_le_bytes().to_vec();
@@ -512,13 +502,11 @@ mod tests {
         let err = decode_bytes(&buf).unwrap_err();
         assert!(matches!(err, CodecError::UnknownCodec(99)));
     }
-
     #[test]
     fn decode_rejects_truncated_header() {
         assert!(decode_bytes(&[]).is_err());
         assert!(decode_bytes(&[0u8]).is_err());
     }
-
     #[test]
     fn typed_delta_t64_zstd_round_trips() {
         let values: Vec<i64> = (0..10_000).map(|i| 42 + i).collect();
@@ -528,21 +516,17 @@ mod tests {
         let decoded = decode_delta_t64_zstd(&encoded, len).unwrap();
         assert_eq!(decoded, values);
     }
-
     #[test]
     fn delta_codec_rejects_non_multiple_of_eight() {
         let encoded = encode_bytes(&[ColumnCodec::Delta], &[1u8, 2, 3]);
         assert!(encoded.is_err());
     }
-
     fn f64_stream(values: &[f64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
-
     fn u64_stream(values: &[u64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
-
     #[test]
     fn xor_codec_round_trips_gauge_floats() {
         let values: Vec<f64> = (0..2000).map(|i| 95.0 + (i % 13) as f64 * 0.125).collect();
@@ -551,7 +535,6 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn xor_codec_is_lossless_for_special_floats() {
         let values = vec![
@@ -568,12 +551,10 @@ mod tests {
         let decoded = decode_bytes(&encoded).unwrap();
         assert_eq!(decoded, raw);
     }
-
     #[test]
     fn xor_codec_rejects_non_multiple_of_eight() {
         assert!(encode_bytes(&[ColumnCodec::Xor], &[1u8, 2, 3]).is_err());
     }
-
     #[test]
     fn xor_tag_round_trips() {
         assert_eq!(
@@ -581,7 +562,6 @@ mod tests {
             Some(ColumnCodec::Xor)
         );
     }
-
     #[test]
     fn select_codecs_maps_semantics_to_expected_chains() {
         let outer = ColumnCodec::Lz4;
@@ -603,7 +583,6 @@ mod tests {
         );
         assert_eq!(select_codecs(0, ColumnSemantics::Generic), vec![outer]);
     }
-
     #[test]
     fn selected_codecs_round_trip_losslessly() {
         let ts = u64_stream(
@@ -632,7 +611,6 @@ mod tests {
             assert_eq!(decoded, *raw);
         }
     }
-
     #[test]
     fn decode_bytes_to_u64_matches_decode_bytes() {
         let ts = u64_stream(
@@ -667,7 +645,6 @@ mod tests {
             assert!(decode_bytes_to_u64(&encoded).unwrap().is_none());
         }
     }
-
     #[test]
     fn selected_codecs_meet_loose_ratio_bounds() {
         let ts = u64_stream(

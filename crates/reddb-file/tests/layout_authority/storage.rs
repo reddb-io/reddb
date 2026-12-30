@@ -27,7 +27,6 @@ fn server_uses_reddb_file_for_unified_wal_paths() {
         "crates/reddb-server/src/storage/wal/writer.rs",
         "crates/reddb-server/src/storage/wal/group_commit.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -46,7 +45,6 @@ fn server_uses_reddb_file_for_unified_wal_paths() {
             assert!(!text.contains(forbidden));
         }
     }
-
     let reader = read(root.join("crates/reddb-server/src/storage/wal/reader.rs"));
     let writer = read(root.join("crates/reddb-server/src/storage/wal/writer.rs"));
     let coordinator = read(root.join("crates/reddb-server/src/storage/wal/append_coordinator.rs"));
@@ -65,13 +63,11 @@ fn server_uses_reddb_file_for_pager_shadow_sidecar_groups() {
         "crates/reddb-server/src/storage/engine/overflow.rs",
         "crates/reddb-server/src/storage/engine/btree/value_layout.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         assert!(!text.contains("[\"-hdr\", \"-meta\", \"-dwb\"]"));
         assert!(text.contains("reddb_file::layout::pager_shadow_sidecar_paths"));
     }
-
     let layout = read(root.join("crates/reddb-file/src/layout.rs"));
     assert!(layout.contains("pub fn pager_shadow_sidecar_paths"));
 }
@@ -81,7 +77,6 @@ fn server_does_not_own_unified_store_wal_action_frame() {
     let root = repo_root();
     let native = read(root.join("crates/reddb-server/src/storage/unified/store/commit.rs"));
     let shared = read(root.join("crates/reddb-engine/src/storage/store_wal.rs"));
-
     let forbidden = [
         "const STORE_WAL_VERSION",
         "store wal action too short",
@@ -99,7 +94,6 @@ fn server_does_not_own_unified_store_wal_action_frame() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "reddb_file::encode_store_wal_action_frame",
         "reddb_file::decode_store_wal_action_frame",
@@ -117,7 +111,6 @@ fn server_does_not_own_unified_store_wal_action_frame() {
 fn server_does_not_own_native_store_atomic_publish() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/unified/store/impl_file.rs"));
-
     for forbidden in [
         "reddb_file::temp_path(path)",
         "File::create(&tmp_path)",
@@ -129,7 +122,6 @@ fn server_does_not_own_native_store_atomic_publish() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     assert!(text.contains("reddb_file::write_native_store_bytes_atomically(path, &buf)"));
 }
 
@@ -142,7 +134,6 @@ fn server_does_not_own_main_wal_file_header() {
         "crates/reddb-server/src/storage/wal/reader.rs",
         "crates/reddb-server/src/storage/wal/writer.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -162,7 +153,6 @@ fn server_does_not_own_main_wal_file_header() {
             assert!(!text.contains(forbidden));
         }
     }
-
     let reader = read(root.join("crates/reddb-server/src/storage/wal/reader.rs"));
     assert!(reader.contains("reddb_file::read_wal_file_header"));
     let writer = read(root.join("crates/reddb-server/src/storage/wal/writer.rs"));
@@ -176,7 +166,6 @@ fn server_does_not_own_main_wal_record_frame() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/wal/record.rs"));
     let non_test = text.split("#[cfg(test)]").next().expect("");
-
     for forbidden in [
         "pub enum RecordType",
         "pub enum Compression",
@@ -190,7 +179,6 @@ fn server_does_not_own_main_wal_record_frame() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "reddb_file::MainWalRecordType",
         "decode_main_wal_record_frame",
@@ -206,7 +194,6 @@ fn server_wal_record_tests_do_not_assert_physical_tags() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/wal/record.rs"));
     let test_source = text.split("#[cfg(test)]").nth(1).unwrap_or("");
-
     for forbidden in [
         "RecordType::from_u8(",
         "encoded[0]",
@@ -218,7 +205,6 @@ fn server_wal_record_tests_do_not_assert_physical_tags() {
     ] {
         assert!(!test_source.contains(forbidden));
     }
-
     let file = read(root.join("crates/reddb-file/src/wal_record.rs"));
     for required in [
         "main_wal_record_types_are_stable",
@@ -234,7 +220,6 @@ fn server_checkpoint_tests_do_not_assert_wal_physical_sizes() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/storage/wal/checkpoint.rs"));
     let test_source = text.split("#[cfg(test)]").nth(1).unwrap_or("");
-
     for forbidden in [
         "Header (8 bytes)",
         "Checkpoint record (1 + 8 + 4",
@@ -244,9 +229,7 @@ fn server_checkpoint_tests_do_not_assert_wal_physical_sizes() {
     ] {
         assert!(!test_source.contains(forbidden));
     }
-
     assert!(test_source.contains("reddb_file::layout::wal_component_temp_path"));
-
     assert!(
         test_source.contains("WalRecord::Checkpoint")
             && test_source.contains("lsn: result.checkpoint_lsn")
@@ -287,14 +270,12 @@ fn server_does_not_own_transaction_wal_record_envelope() {
         .exists());
     let file = read(root.join("crates/reddb-file/src/transaction_wal.rs"));
     let layout = read(root.join("crates/reddb-file/src/layout.rs"));
-
     for required in [
         "pub const TRANSACTION_WAL_FILE_NAME",
         "pub fn default_transaction_wal_path",
     ] {
         assert!(layout.contains(required));
     }
-
     for required in [
         "pub struct TransactionWalRecordFrame",
         "pub fn encode_transaction_wal_record_frame",
@@ -359,7 +340,6 @@ fn tiered_layout_matrix_lives_in_reddb_file_tests() {
         file_test.contains("use reddb_file::{")
             && file_test.contains("standard_layout_is_default_and_derives_stable_sidecar_paths")
     );
-
     let server_test = root.join("crates/reddb-server/tests/storage_layout.rs");
     assert!(!server_test.exists());
 }
@@ -369,7 +349,6 @@ fn embedded_rdb_artifact_contract_tests_live_in_reddb_file() {
     let root = repo_root();
     let file_test = read(root.join("crates/reddb-file/tests/embedded_rdb_artifact.rs"));
     let server_test = read(root.join("crates/reddb-server/tests/embedded_rdb_skeleton.rs"));
-
     for required in [
         "open_falls_back_to_older_superblock_when_newer_copy_is_invalid",
         "manifest_bit_rot_fails_the_open_didactically_instead_of_falling_back",
@@ -388,13 +367,11 @@ fn server_runtime_uses_file_owned_default_database_path() {
         "crates/reddb-server/src/engine.rs",
         "crates/reddb-server/src/storage/unified/devx/reddb/impl_core_a.rs",
     ];
-
     for file in runtime_files {
         let text = read(root.join(file));
         assert!(!text.contains("resolved_path(\"data.rdb\")"));
         assert!(text.contains("reddb_file::default_database_path()"));
     }
-
     let cli_commands = read(root.join("crates/reddb-server/src/cli/commands.rs"));
     assert!(!cli_commands.contains(".with_default(\"/var/lib/reddb/data.rdb\")"));
     assert!(cli_commands.contains("reddb_file::DEFAULT_SERVICE_DATABASE_PATH"));
@@ -405,7 +382,6 @@ fn server_does_not_redeclare_tiered_layout_contracts() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/storage/layout.rs"));
     let file = read(root.join("crates/reddb-file/src/layout.rs"));
-
     for forbidden in [
         "pub enum StorageLayout",
         "pub struct LayoutOverrides",
@@ -422,7 +398,6 @@ fn server_does_not_redeclare_tiered_layout_contracts() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "pub enum StorageLayout",
         "pub struct LayoutOverrides",
@@ -433,7 +408,6 @@ fn server_does_not_redeclare_tiered_layout_contracts() {
     ] {
         assert!(file.contains(required));
     }
-
     assert!(server.contains("pub use reddb_file::{"));
 }
 
@@ -444,7 +418,6 @@ fn server_uses_reddb_file_for_audit_log_paths() {
     let audit_query = read(root.join("crates/reddb-server/src/runtime/audit_query.rs"));
     let non_test_log = audit_log.split("#[cfg(test)]").next().expect("");
     let non_test_query = audit_query.split("#[cfg(test)]").next().expect("");
-
     for forbidden in [
         "parent.join(\".audit.log\")",
         "unwrap_or(\".audit.log\")",
@@ -462,7 +435,6 @@ fn server_uses_reddb_file_for_audit_log_paths() {
     ] {
         assert!(non_test_log.contains(required));
     }
-
     let file_audit = read(root.join("crates/reddb-file/src/audit_log.rs"));
     for required in [
         "pub fn rotate_audit_log",
@@ -472,7 +444,6 @@ fn server_uses_reddb_file_for_audit_log_paths() {
     ] {
         assert!(file_audit.contains(required));
     }
-
     for forbidden in [
         "unwrap_or(\".audit.log\")",
         "trim_end_matches(\".zst\")",
@@ -493,7 +464,6 @@ fn server_uses_reddb_file_for_slow_query_log_paths() {
     let root = repo_root();
     let slow_logger = read(root.join("crates/reddb-server/src/telemetry/slow_query_logger.rs"));
     let non_test = slow_logger.split("#[cfg(test)]").next().expect("");
-
     assert!(!non_test.contains("join(\"red-slow.log\")"));
     assert!(non_test.contains("reddb_file::layout::legacy_slow_query_log_path"));
 }
@@ -505,7 +475,6 @@ fn server_does_not_redeclare_physical_metadata_core_contracts() {
     let file = read(root.join("crates/reddb-file/src/physical_metadata.rs"));
     let types = read(root.join("crates/reddb-file/src/physical_metadata/types.rs"));
     let policy = read(root.join("crates/reddb-file/src/physical_metadata_policy.rs"));
-
     for forbidden in [
         "pub struct BlockReference",
         "pub struct ManifestPointers",
@@ -527,7 +496,6 @@ fn server_does_not_redeclare_physical_metadata_core_contracts() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "pub struct BlockReference",
         "pub struct ManifestPointers",
@@ -549,7 +517,6 @@ fn server_does_not_redeclare_physical_metadata_core_contracts() {
     ] {
         assert!(file.contains(required) || types.contains(required) || policy.contains(required));
     }
-
     assert!(
         server.contains("pub use reddb_file::{")
             && server.contains("BlockReference")
@@ -579,7 +546,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
             .join("crates/reddb-server/src/storage/unified")
             .to_path_buf(),
     );
-
     for forbidden in [
         "const STORE_MAGIC",
         "const STORE_VERSION_V1",
@@ -606,7 +572,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "pub const STORE_MAGIC",
         "pub const STORE_VERSION_CURRENT",
@@ -678,14 +643,12 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(file.contains(required));
     }
-
     assert!(
         server.contains("pub use reddb_file::{")
             && server.contains("NativeManifestSummary")
             && server.contains("STORE_VERSION_CURRENT")
             && server.contains("is_supported_store_version")
     );
-
     for forbidden in [
         "extend_from_slice(NATIVE_COLLECTION_ROOTS_MAGIC)",
         "extend_from_slice(NATIVE_MANIFEST_MAGIC)",
@@ -695,7 +658,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(!native_a.contains(forbidden));
     }
-
     for path in server_store_files {
         let text = read(&path);
         for forbidden in [
@@ -727,12 +689,10 @@ fn server_does_not_redeclare_native_store_file_contracts() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for path in server_unified_files {
         let text = read(&path);
         assert!(!text.contains("b\"RDST\""));
     }
-
     let impl_file = read(root.join("crates/reddb-server/src/storage/unified/store/impl_file.rs"));
     let snapshot_writer = read(root.join("crates/reddb-engine/src/storage/resident_snapshot.rs"));
     for required in [
@@ -745,19 +705,16 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(snapshot_writer.contains(required));
     }
-
     let native_compact: String = impl_file.split_whitespace().collect();
     assert!(
         impl_file.contains("reddb_engine::storage::resident_store::ResidentStore::from_snapshot")
             && native_compact.contains("self.resident.try_snapshot_bytes_with_compression(")
     );
-
     let recovery = read(root.join("crates/reddb-engine/src/storage/resident_snapshot.rs"));
     assert!(
         recovery.contains("use super::snapshot::{visit_snapshot, SnapshotVisitor}")
             && recovery.contains("let version = visit_snapshot(")
     );
-
     let snapshot = read(root.join("crates/reddb-engine/src/storage/snapshot.rs"));
     for required in [
         "reddb_file::decode_native_store_header",
@@ -769,7 +726,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(snapshot.contains(required));
     }
-
     for forbidden in [
         "Failed to read collection count",
         "Failed to read name length",
@@ -789,7 +745,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(!impl_file.contains(forbidden));
     }
-
     let impl_pages = read(root.join("crates/reddb-server/src/storage/unified/store/impl_pages.rs"));
     for required in [
         "reddb_engine::storage::metadata_codec::serialize_paged_entity_record",
@@ -807,7 +762,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(impl_pages.contains(required));
     }
-
     let metadata_codec = read(root.join("crates/reddb-engine/src/storage/metadata_codec.rs"));
     for required in [
         "reddb_file::encode_native_entity_record_frame",
@@ -819,7 +773,6 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     ] {
         assert!(metadata_codec.contains(required));
     }
-
     for forbidden in [
         "fn write_string(buf: &mut Vec<u8>, value: &str) {\n    buf.extend_from_slice",
         "fn write_bytes(buf: &mut Vec<u8>, value: &[u8]) {\n    buf.extend_from_slice",
@@ -882,7 +835,6 @@ fn engine_and_server_do_not_redeclare_core_file_format_constants() {
     let graph_store_non_test = graph_store.split("#[cfg(test)]").next().expect("");
     let graph_store_impl_non_test = graph_store_impl.split("#[cfg(test)]").next().expect("");
     let graph_table_index_non_test = graph_table_index.split("#[cfg(test)]").next().expect("");
-
     for (label, text) in [
         ("reddb-engine/storage/page.rs", page.as_str()),
         ("reddb-engine/storage/page/impl.rs", page_impl.as_str()),
@@ -956,7 +908,6 @@ fn engine_and_server_do_not_redeclare_core_file_format_constants() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "pub const PAGE_FILE_MAGIC",
         "pub const PAGE_FILE_VERSION",
@@ -1012,7 +963,6 @@ fn engine_and_server_do_not_redeclare_core_file_format_constants() {
     ] {
         assert!(file_bloom_segment.contains(required));
     }
-
     for forbidden in [
         "pub enum BloomSegmentError",
         "const HEADER_LEN",
@@ -1243,7 +1193,6 @@ fn engine_and_server_do_not_redeclare_core_file_format_constants() {
     ] {
         assert!(!btree_value_layout.contains(forbidden));
     }
-
     assert!(
         page.contains("PAGE_FILE_MAGIC as MAGIC_BYTES")
             && page.contains("PAGE_FILE_VERSION as DB_VERSION")
@@ -1334,7 +1283,6 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
             assert!(text.contains(needed));
         }
     }
-
     let native = read(file_src.join("native_index_artifact.rs"));
     for required in [
         "NATIVE_GRAPH_ADJACENCY_MAGIC: [u8; 4] = *b\"RDGA\"",
@@ -1355,7 +1303,6 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
     let engine = root.join("crates/reddb-engine/src");
     let catalog = read(engine.join("catalog/codec.rs"));
     let access = read(server.join("storage/unified/devx/reddb/impl_access.rs"));
-
     for (label, text, calls) in [
         (
             "hnsw.rs",

@@ -54,7 +54,6 @@ fn qualify_shrink(reopen_with_default_profile: bool) {
     runtime.checkpoint().expect("");
     let (pages_before, _) = fulltext_artifact(&runtime);
     assert!(pages_before > 1);
-
     let runtime = if reopen_with_default_profile {
         drop(runtime);
         RedDBRuntime::with_options(
@@ -65,14 +64,12 @@ fn qualify_shrink(reopen_with_default_profile: bool) {
     } else {
         runtime
     };
-
     runtime.exec("DELETE FROM artifact_rows WHERE id >= 8");
     runtime.exec("VACUUM artifact_rows");
     runtime.checkpoint().expect("");
     let (pages_after, expected_artifact) = fulltext_artifact(&runtime);
     assert!(pages_after < pages_before);
     drop(runtime);
-
     let recovered = RedDBRuntime::with_options(if reopen_with_default_profile {
         RedDBOptions::persistent(&path).with_capability(reddb_server::api::Capability::FullText)
     } else {

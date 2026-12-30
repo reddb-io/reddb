@@ -14,11 +14,9 @@ impl LogIdGenerator {
             last_id: AtomicU64::new(0),
         }
     }
-
     pub fn next(&self) -> LogId {
         let now = now_micros();
         let candidate = now << SEQ_BITS;
-
         loop {
             let prev = self.last_id.load(Ordering::SeqCst);
             let next = if candidate > prev {
@@ -26,7 +24,6 @@ impl LogIdGenerator {
             } else {
                 prev + 1
             };
-
             match self
                 .last_id
                 .compare_exchange(prev, next, Ordering::SeqCst, Ordering::SeqCst)
@@ -36,7 +33,6 @@ impl LogIdGenerator {
             }
         }
     }
-
     pub fn restore(&self, max_id: u64) {
         loop {
             let current = self.last_id.load(Ordering::SeqCst);
@@ -61,23 +57,18 @@ impl LogId {
     pub fn raw(self) -> u64 {
         self.0
     }
-
     pub fn timestamp_us(self) -> u64 {
         self.0 >> SEQ_BITS
     }
-
     pub fn timestamp_ms(self) -> u64 {
         self.timestamp_us() / 1_000
     }
-
     pub fn sequence(self) -> u16 {
         (self.0 & SEQ_MASK) as u16
     }
-
     pub fn from_ms(ms: u64) -> Self {
         Self((ms * 1_000) << SEQ_BITS)
     }
-
     pub fn from_us(us: u64) -> Self {
         Self(us << SEQ_BITS)
     }
@@ -99,7 +90,6 @@ fn now_micros() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_monotonic() {
         let gen = LogIdGenerator::new();
@@ -109,7 +99,6 @@ mod tests {
         assert!(b.raw() > a.raw());
         assert!(c.raw() > b.raw());
     }
-
     #[test]
     fn test_timestamp_extraction() {
         let gen = LogIdGenerator::new();
@@ -118,7 +107,6 @@ mod tests {
         let now = now_micros();
         assert!((now - ts_us) < 1_000_000);
     }
-
     #[test]
     fn test_sequence_within_same_ns() {
         let gen = LogIdGenerator::new();
@@ -126,14 +114,12 @@ mod tests {
         let b = gen.next();
         assert_ne!(a.raw(), b.raw());
     }
-
     #[test]
     fn test_from_ms() {
         let id = LogId::from_ms(1712880000000);
         assert_eq!(id.timestamp_ms(), 1712880000000);
         assert_eq!(id.sequence(), 0);
     }
-
     #[test]
     fn test_restore() {
         let gen = LogIdGenerator::new();
@@ -142,7 +128,6 @@ mod tests {
         let after = gen.next();
         assert!(after.raw() > first.raw() + 1000);
     }
-
     #[test]
     fn test_high_throughput_no_collision() {
         let gen = LogIdGenerator::new();
@@ -158,12 +143,10 @@ mod tests {
             assert!(ids[i] > ids[i - 1]);
         }
     }
-
     #[test]
     fn test_concurrent_no_collision() {
         let gen = std::sync::Arc::new(LogIdGenerator::new());
         let mut all_ids = Vec::new();
-
         std::thread::scope(|s| {
             let mut handles = Vec::new();
             for _ in 0..10 {
@@ -180,7 +163,6 @@ mod tests {
                 all_ids.extend(h.join().unwrap());
             }
         });
-
         assert_eq!(all_ids.len(), 10_000);
         let mut deduped = all_ids.clone();
         deduped.sort();

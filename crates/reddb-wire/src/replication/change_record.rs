@@ -33,7 +33,6 @@ impl ChangeOperation {
     pub fn from_str(value: &str) -> Option<Self> {
         Self::from_wire_str(value)
     }
-
     pub fn from_wire_str(value: &str) -> Option<Self> {
         match value {
             "insert" => Some(Self::Insert),
@@ -49,7 +48,6 @@ impl ChangeOperation {
             _ => None,
         }
     }
-
     pub fn as_wire_str(&self) -> &'static str {
         match self {
             Self::Insert => "insert",
@@ -64,11 +62,9 @@ impl ChangeOperation {
             Self::AccessRules => "access_rules",
         }
     }
-
     pub fn as_str(&self) -> &'static str {
         self.as_wire_str()
     }
-
     pub fn is_catalog_create(self) -> bool {
         matches!(
             self,
@@ -79,7 +75,6 @@ impl ChangeOperation {
                 | Self::AccessRules
         )
     }
-
     pub fn to_wire_byte(self) -> u8 {
         match self {
             Self::Insert => 1,
@@ -94,7 +89,6 @@ impl ChangeOperation {
             Self::AccessRules => 10,
         }
     }
-
     pub fn from_wire_byte(byte: u8) -> Option<Self> {
         match byte {
             1 => Some(Self::Insert),
@@ -166,7 +160,6 @@ impl ChangeRecord {
             }
         }
     }
-
     pub fn for_transaction(lsn: u64, timestamp: u64, records: Vec<ChangeRecord>) -> Self {
         let encode = |record: &Self| match &record.entity_bytes {
             Some(bytes) if bytes.len() > 1024 * 1024 => record.encode_compact(),
@@ -178,7 +171,6 @@ impl ChangeRecord {
         record.entity_kind = "transaction".into();
         record
     }
-
     pub fn for_refresh(
         lsn: u64,
         timestamp: u64,
@@ -196,13 +188,11 @@ impl ChangeRecord {
             ..Default::default()
         }
     }
-
     pub fn with_range_authority(mut self, range_id: u64, ownership_epoch: u64) -> Self {
         self.range_id = Some(range_id);
         self.ownership_epoch = Some(ownership_epoch);
         self
     }
-
     pub fn for_op_dedup(
         lsn: u64,
         timestamp_ms: u64,
@@ -230,11 +220,9 @@ impl ChangeRecord {
             ownership_epoch: None,
         }
     }
-
     pub fn is_op_dedup(&self) -> bool {
         self.collection == OP_DEDUP_SYSTEM_COLLECTION && self.entity_kind == OP_DEDUP_ENTITY_KIND
     }
-
     pub fn op_dedup_payload(&self) -> Option<(&str, u64, &[u8])> {
         if !self.is_op_dedup() || self.operation != ChangeOperation::Insert {
             return None;
@@ -267,7 +255,6 @@ impl ChangeRecord {
         }
         Some((target_collection, parsed_range_id, bytes))
     }
-
     pub fn to_json_value(&self) -> JsonValue {
         let mut object = serde_json::Map::new();
         object.insert("term".to_string(), JsonValue::Number(self.term.into()));
@@ -325,13 +312,11 @@ impl ChangeRecord {
         }
         JsonValue::Object(object)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_string(&self.to_json_value())
             .unwrap_or_else(|_| "{}".to_string())
             .into_bytes()
     }
-
     pub fn encode_compact(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(
             CHANGE_RECORD_BINARY_MAGIC.len()
@@ -343,7 +328,6 @@ impl ChangeRecord {
         self.encode_binary_into(&mut buf);
         buf
     }
-
     pub fn lacks_row(bytes: &[u8]) -> bool {
         const KEY: &[u8] = b"\"entity_bytes_hex\"";
         if let Some(rest) = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC) {
@@ -358,20 +342,16 @@ impl ChangeRecord {
             && !bytes.windows(KEY.len()).any(|part| part == KEY)
             && Self::decode(bytes).is_ok_and(|record| record.is_without_row())
     }
-
     pub fn is_without_row(&self) -> bool {
         Self::writes_row(self.operation) && self.entity_bytes.is_none() && self.range_id.is_none()
     }
-
     fn writes_row(operation: ChangeOperation) -> bool {
         matches!(operation, ChangeOperation::Insert | ChangeOperation::Update)
     }
-
     pub fn with_term(mut self, term: u64) -> Self {
         self.term = term;
         self
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if let Some(rest) = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC) {
             return Self::decode_binary(rest);
@@ -388,7 +368,6 @@ impl ChangeRecord {
             .and_then(JsonValue::as_str)
             .map(|value| hex_decode_string("entity_bytes_hex", value))
             .transpose()?;
-
         Ok(Self {
             term: value
                 .get("term")
@@ -454,7 +433,6 @@ impl ChangeRecord {
             ownership_epoch: value.get("ownership_epoch").and_then(JsonValue::as_u64),
         })
     }
-
     pub fn encode_binary_into(&self, out: &mut Vec<u8>) {
         let mut flags: u16 = 0;
         if self.entity_bytes.is_some() {
@@ -482,7 +460,6 @@ impl ChangeRecord {
         if kind_norm != "row" {
             flags |= BIN_FLAG_CUSTOM_KIND;
         }
-
         out.extend_from_slice(&flags.to_le_bytes());
         out.push(self.operation.to_wire_byte());
         out.extend_from_slice(&self.term.to_le_bytes());
@@ -532,7 +509,6 @@ impl ChangeRecord {
             }
         }
     }
-
     pub fn encode_binary(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(
             64 + self.collection.len() + self.entity_bytes.as_ref().map_or(0, Vec::len),
@@ -540,7 +516,6 @@ impl ChangeRecord {
         self.encode_binary_into(&mut buf);
         buf
     }
-
     pub fn decode_binary_from(cursor: &mut &[u8]) -> Result<Self, String> {
         let flags = take_u16(cursor)?;
         crate::bail_if!(
@@ -639,7 +614,6 @@ impl ChangeRecord {
         } else {
             None
         };
-
         Ok(Self {
             term,
             lsn,
@@ -657,7 +631,6 @@ impl ChangeRecord {
             ownership_epoch,
         })
     }
-
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = bytes;
         let rec = Self::decode_binary_from(&mut cursor)?;
@@ -789,7 +762,6 @@ pub fn frame_change_record_fragments(
         out.extend_from_slice(&raw);
         return out;
     }
-
     let mut out = Vec::with_capacity(10 + raw_len);
     out.extend_from_slice(&CHANGE_BATCH_MAGIC);
     out.push(CHANGE_BATCH_VERSION);
@@ -830,7 +802,6 @@ pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, Str
         count > MAX_BINARY_BATCH_RECORDS,
         format!("binary ChangeRecord batch count {count} exceeds limit {MAX_BINARY_BATCH_RECORDS}")
     );
-
     let owned_uncompressed: Vec<u8>;
     let mut cursor: &[u8] = match codec {
         CHANGE_BATCH_CODEC_RAW => &bytes[10..],
@@ -850,7 +821,6 @@ pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, Str
         }
         other => return Err(format!("unsupported ChangeRecord batch codec {other}")),
     };
-
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(ChangeRecord::decode_binary_from(&mut cursor)?);
@@ -931,7 +901,6 @@ fn hex_decode_string(field: &'static str, value: &str) -> Result<Vec<u8>, String
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn change_record_round_trips_json_wire_payload() {
         let record = ChangeRecord {
@@ -946,9 +915,7 @@ mod tests {
             metadata: Some(serde_json::json!({"role": "admin"})),
             ..Default::default()
         };
-
         let decoded = ChangeRecord::decode(&record.encode()).expect("");
-
         assert_eq!(decoded.term, record.term);
         assert_eq!(decoded.lsn, record.lsn);
         assert_eq!(decoded.collection, record.collection);
@@ -956,7 +923,6 @@ mod tests {
         assert_eq!(decoded.entity_bytes, record.entity_bytes);
         assert_eq!(decoded.metadata, record.metadata);
     }
-
     #[test]
     fn a_large_transaction_member_does_not_double_in_size() {
         let mut member = ChangeRecord::for_refresh(7, 1234, "files", Vec::new());
@@ -970,7 +936,6 @@ mod tests {
         assert_eq!(decoded.entity_bytes, member.entity_bytes);
         assert_eq!(decoded.collection, member.collection);
     }
-
     #[test]
     fn range_authority_round_trips_on_the_json_wire() {
         let record = ChangeRecord {
@@ -985,14 +950,11 @@ mod tests {
             ..Default::default()
         }
         .with_range_authority(7, 3);
-
         let decoded = ChangeRecord::decode(&record.encode()).expect("");
-
         assert_eq!(decoded.range_id, Some(7));
         assert_eq!(decoded.ownership_epoch, Some(3));
         assert_eq!(decoded.term, 5);
     }
-
     #[test]
     fn range_metrics_preserve_their_codec_in_both_transports() {
         let mut record = stamped(5, 7, 3);
@@ -1003,7 +965,6 @@ mod tests {
         assert_eq!(binary.entity_kind, RANGE_METRICS_KIND);
         assert_eq!(public_item_kind(&record.entity_kind), "item");
     }
-
     #[test]
     fn access_rules_keep_the_exact_kind_in_every_format() {
         for operation in (0..=u8::MAX).filter_map(ChangeOperation::from_wire_byte) {
@@ -1031,7 +992,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn an_unknown_operation_is_an_error() {
         let record = ChangeRecord::for_refresh(7, 1234, "notes", Vec::new());
@@ -1045,18 +1005,14 @@ mod tests {
         binary[operation] = u8::MAX;
         assert!(ChangeRecord::decode(&binary).is_err());
     }
-
     #[test]
     fn legacy_record_without_range_authority_decodes_to_none() {
         let legacy =
             br#"{"term":2,"lsn":4,"timestamp":1,"operation":"insert","collection":"users","rid":1,"kind":"row"}"#;
-
         let decoded = ChangeRecord::decode(legacy).expect("");
-
         assert_eq!(decoded.range_id, None);
         assert_eq!(decoded.ownership_epoch, None);
     }
-
     #[test]
     fn unstamped_record_omits_range_keys_from_the_wire() {
         let record = ChangeRecord::for_refresh(1, 1, "mv", Vec::new());
@@ -1064,7 +1020,6 @@ mod tests {
         assert!(!text.contains("range_id"));
         assert!(!text.contains("ownership_epoch"));
     }
-
     #[test]
     fn old_key_roundtrips_in_a_transaction_without_changing_legacy_records() {
         let legacy = br#"{"collection":"items","operation":"delete","rid":5}"#;
@@ -1085,7 +1040,6 @@ mod tests {
         assert!(restored.entity_bytes.is_none());
         assert!(ChangeRecord::decode(br#"{"operation":"delete","old_key":[42]}"#).is_err());
     }
-
     fn stamped(term: u64, range_id: u64, epoch: u64) -> ChangeRecord {
         ChangeRecord {
             term,
@@ -1100,7 +1054,6 @@ mod tests {
         }
         .with_range_authority(range_id, epoch)
     }
-
     #[test]
     fn range_authority_admits_current_term_and_epoch() {
         let fence = RangeAuthority {
@@ -1111,7 +1064,6 @@ mod tests {
         assert_eq!(fence.admit(&stamped(3, 7, 4)), Ok(()));
         assert_eq!(fence.admit(&stamped(9, 7, 9)), Ok(()));
     }
-
     #[test]
     fn range_authority_rejects_stale_epoch_and_term() {
         let fence = RangeAuthority {
@@ -1134,7 +1086,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn range_authority_ignores_other_ranges_and_unstamped_records() {
         let fence = RangeAuthority {
@@ -1148,32 +1099,25 @@ mod tests {
         legacy.ownership_epoch = None;
         assert_eq!(fence.admit(&legacy), Ok(()));
     }
-
     #[test]
     fn refresh_records_round_trip_without_reordering() {
         let records = vec![vec![0x10, 0x20, 0x30], vec![0xAA, 0xBB], Vec::new()];
         let record =
             ChangeRecord::for_refresh(11, 99, "mv_orders_summary", records.clone()).with_term(4);
-
         let decoded = ChangeRecord::decode(&record.encode()).expect("");
-
         assert_eq!(decoded.term, 4);
         assert_eq!(decoded.operation, ChangeOperation::Refresh);
         assert_eq!(decoded.collection, "mv_orders_summary");
         assert_eq!(decoded.refresh_records.as_deref(), Some(&records[..]));
     }
-
     #[test]
     fn legacy_change_record_defaults_term() {
         let legacy =
             br#"{"lsn":9,"timestamp":1,"operation":"delete","collection":"users","rid":5,"kind":"row"}"#;
-
         let decoded = ChangeRecord::decode(legacy).expect("");
-
         assert_eq!(decoded.term, DEFAULT_REPLICATION_TERM);
         assert_eq!(decoded.lsn, 9);
     }
-
     #[test]
     fn binary_codec_round_trips_all_fields_and_compressed_batches() {
         let full = ChangeRecord {
@@ -1259,7 +1203,6 @@ mod tests {
         assert_eq!(decoded[99].entity_kind, "row");
         assert_eq!(decoded[99].entity_bytes.as_deref(), Some(&[b'x'; 96][..]));
     }
-
     #[test]
     fn binary_codec_rejects_corrupt_and_truncated_frames() {
         assert!(decode_change_batch_binary(b"short").is_err());
@@ -1269,7 +1212,6 @@ mod tests {
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x01\x00\x00\x00").is_err());
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x00\x00\x00\x00\xff").is_err());
     }
-
     #[test]
     fn a_record_without_its_row_is_found_in_both_forms() {
         let record = |operation| ChangeRecord {
@@ -1302,7 +1244,6 @@ mod tests {
             assert!(!ChangeRecord::lacks_row(other));
         }
     }
-
     #[test]
     fn encode_compact_round_trips_through_decode_and_beats_json_size() {
         let rec = ChangeRecord {
@@ -1359,7 +1300,6 @@ mod tests {
             decoded_json.ownership_epoch
         );
     }
-
     #[test]
     fn op_dedup_record_round_trips_json_compact_and_binary_batch() {
         let payload = vec![b'R', b'D', b'O', b'P', 1, 0xAA, 0xBB, 0xCC];
@@ -1373,7 +1313,6 @@ mod tests {
         )
         .with_range_authority(7, 3)
         .with_term(4);
-
         assert!(record.is_op_dedup());
         assert_eq!(
             record.op_dedup_payload(),
@@ -1381,7 +1320,6 @@ mod tests {
         );
         assert!(!ChangeRecord::lacks_row(&record.encode()));
         assert!(!ChangeRecord::lacks_row(&record.encode_compact()));
-
         let json_decoded = ChangeRecord::decode(&record.encode()).expect("");
         let compact_decoded = ChangeRecord::decode(&record.encode_compact()).expect("");
         let binary_decoded = ChangeRecord::decode_binary(&record.encode_binary()).expect("");
@@ -1392,7 +1330,6 @@ mod tests {
         let tx = ChangeRecord::for_transaction(12, 1_700_000_000, vec![record.clone()]);
         let tx_member_bytes = &tx.refresh_records.expect("")[0];
         let tx_decoded = ChangeRecord::decode(tx_member_bytes).expect("");
-
         for decoded in [
             json_decoded,
             compact_decoded,
@@ -1413,7 +1350,6 @@ mod tests {
             assert_eq!(decoded.ownership_epoch, Some(3));
         }
     }
-
     #[test]
     fn op_dedup_payload_rejects_malformed_keys_mismatched_range_and_missing_bytes() {
         let valid = ChangeRecord::for_op_dedup(5, 1_000, "orders", 7, "op-1", vec![1, 2, 3]);
@@ -1422,29 +1358,23 @@ mod tests {
             valid.op_dedup_payload(),
             Some(("orders", 7, &[1, 2, 3][..]))
         );
-
         let mut wrong_collection = valid.clone();
         wrong_collection.collection = "orders".to_string();
         assert!(!wrong_collection.is_op_dedup());
         assert_eq!(wrong_collection.op_dedup_payload(), None);
-
         let mut wrong_kind = valid.clone();
         wrong_kind.entity_kind = "row".to_string();
         assert!(!wrong_kind.is_op_dedup());
         assert_eq!(wrong_kind.op_dedup_payload(), None);
-
         let mut wrong_op = valid.clone();
         wrong_op.operation = ChangeOperation::Delete;
         assert_eq!(wrong_op.op_dedup_payload(), None);
-
         let mut no_metadata = valid.clone();
         no_metadata.metadata = None;
         assert_eq!(no_metadata.op_dedup_payload(), None);
-
         let mut non_string_metadata = valid.clone();
         non_string_metadata.metadata = Some(serde_json::json!({"key": "7/orders/op/op-1"}));
         assert_eq!(non_string_metadata.op_dedup_payload(), None);
-
         for bad_key in [
             "",
             "abc/orders/op/op-1",
@@ -1462,23 +1392,18 @@ mod tests {
             bad.metadata = Some(JsonValue::String(bad_key.to_string()));
             assert_eq!(bad.op_dedup_payload(), None);
         }
-
         let mut mismatched_range = valid.clone();
         mismatched_range.range_id = Some(8);
         assert_eq!(mismatched_range.op_dedup_payload(), None);
-
         let mut missing_range = valid.clone();
         missing_range.range_id = None;
         assert_eq!(missing_range.op_dedup_payload(), None);
-
         let mut missing_bytes = valid.clone();
         missing_bytes.entity_bytes = None;
         assert_eq!(missing_bytes.op_dedup_payload(), None);
-
         let mut empty_bytes = valid.clone();
         empty_bytes.entity_bytes = Some(Vec::new());
         assert_eq!(empty_bytes.op_dedup_payload(), None);
-
         let mut oversized_bytes = valid;
         oversized_bytes.entity_bytes = Some(vec![0xAB; MAX_OP_DEDUP_PAYLOAD_BYTES + 1]);
         assert_eq!(oversized_bytes.op_dedup_payload(), None);

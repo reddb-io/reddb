@@ -52,7 +52,6 @@ fn no_snapshot_contains_unmasked_secret() {
     let dir = snapshots_dir();
     let files = collect_snap_files(&dir);
     assert!(!files.is_empty());
-
     let mut violations: Vec<String> = Vec::new();
     for path in &files {
         let content = match fs::read_to_string(path) {
@@ -63,7 +62,6 @@ fn no_snapshot_contains_unmasked_secret() {
             violations.push(format_violation(path, &content, &hit));
         }
     }
-
     if !violations.is_empty() {
         panic!("{} {}", violations.len(), violations.join("\n"),);
     }

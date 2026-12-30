@@ -99,20 +99,16 @@ fn pending_gauge_tracks_read_cold_reopen_and_ack_end_to_end() {
         exec(&rt, "CREATE QUEUE jobs");
         exec(&rt, "QUEUE GROUP CREATE jobs runners");
         exec(&rt, "QUEUE PUSH jobs 'item-1'");
-
         let (status, before_read) = get(rt.clone(), "/metrics");
         assert_eq!(status, 200);
         assert!(!before_read
             .lines()
             .any(|line| line.starts_with("queue_pending_gauge{queue=\"jobs\",group=\"runners\"}")));
-
         let delivered = exec(&rt, "QUEUE READ jobs GROUP runners CONSUMER r1 COUNT 1");
         let id = message_id_of(&delivered);
-
         let (status, inflight) = get(rt.clone(), "/metrics");
         assert_eq!(status, 200);
         assert!(inflight.contains("queue_pending_gauge{queue=\"jobs\",group=\"runners\"} 1"));
-
         rt.checkpoint().expect("");
         id
     };
@@ -120,7 +116,6 @@ fn pending_gauge_tracks_read_cold_reopen_and_ack_end_to_end() {
     let (status, after_reopen) = get(reopened.clone(), "/metrics");
     assert_eq!(status, 200);
     assert!(after_reopen.contains("queue_pending_gauge{queue=\"jobs\",group=\"runners\"} 1"));
-
     exec(
         &reopened,
         &format!("QUEUE ACK jobs GROUP runners '{}'", message_id),

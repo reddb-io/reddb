@@ -23,7 +23,6 @@ impl OpenStreamParseError {
             Self::MissingSql | Self::EmptySql => "open_stream_missing_sql",
         }
     }
-
     pub fn message(&self) -> &'static str {
         match self {
             Self::NotJson => "OpenStream payload must be JSON",
@@ -265,7 +264,6 @@ impl OpenInputParseError {
             }
         }
     }
-
     pub fn message(&self) -> &'static str {
         match self {
             Self::NotJson => "OpenStream payload must be JSON",
@@ -344,7 +342,6 @@ impl ChunkParseError {
     pub fn code(&self) -> &'static str {
         "invalid_chunk"
     }
-
     pub fn message(&self) -> &'static str {
         match self {
             Self::NotJson => "StreamChunk payload must be JSON",
@@ -480,7 +477,6 @@ pub fn build_input_stream_error_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn output_open_stream_contract_parses_opts() {
         let req =
@@ -488,7 +484,6 @@ mod tests {
         assert_eq!(req.sql, "SELECT 1");
         assert!(!req.opts_raw.is_empty());
     }
-
     #[test]
     fn output_open_stream_builder_round_trips_request() {
         let request = OpenStreamRequest {
@@ -506,7 +501,6 @@ mod tests {
             serde_json::from_slice::<JsonValue>(&request.opts_raw).unwrap()
         );
     }
-
     #[test]
     fn input_open_contract_rejects_unsafe_identifiers() {
         assert_eq!(
@@ -518,7 +512,6 @@ mod tests {
             Err(OpenInputParseError::UnsafeColumn)
         );
     }
-
     #[test]
     fn input_chunk_json_preserves_rows_as_json_bytes() {
         let chunk =
@@ -530,7 +523,6 @@ mod tests {
             .contains("\"id\""));
         assert!(chunk.terminal);
     }
-
     #[test]
     fn stream_payload_builders_emit_json_objects() {
         let ack = build_open_ack_payload(42, 7, false);
@@ -538,25 +530,21 @@ mod tests {
         assert_eq!(value["lease_handle"], "42");
         assert_eq!(value["resumable"], false);
         assert_eq!(value["snapshot_lsn"], 7);
-
         let end = build_stream_end_payload(5, 42, 7, true);
         let value: JsonValue = serde_json::from_slice(&end).unwrap();
         assert_eq!(value["stats"]["row_count"], 5);
         assert_eq!(value["stats"]["lease_id"], 42);
         assert_eq!(value["stats"]["snapshot_lsn"], 7);
         assert_eq!(value["stats"]["cancelled"], true);
-
         let with_seq = build_stream_error_payload(Some(3), "x", "y");
         let value: JsonValue = serde_json::from_slice(&with_seq).unwrap();
         assert_eq!(value["seq"], 3);
         assert_eq!(value["code"], "x");
         assert_eq!(value["message"], "y");
-
         let without_seq = build_stream_error_payload(None, "x", "y");
         let value: JsonValue = serde_json::from_slice(&without_seq).unwrap();
         assert!(value.as_object().unwrap().get("seq").is_none());
     }
-
     #[test]
     fn input_stream_payload_builders_emit_committed_range_and_error_cursor() {
         let end = build_input_stream_end_payload(3, 2, 42, 40, false);
@@ -566,7 +554,6 @@ mod tests {
         assert_eq!(value["stats"]["committed_rid"], 42);
         assert_eq!(value["stats"]["snapshot_lsn"], 40);
         assert_eq!(value["stats"]["cancelled"], false);
-
         let error = build_input_stream_error_payload("invalid_row", "bad", 2, 41);
         let value: JsonValue = serde_json::from_slice(&error).unwrap();
         assert_eq!(value["code"], "invalid_row");
@@ -574,14 +561,12 @@ mod tests {
         assert_eq!(value["chunk_seq"], 2);
         assert_eq!(value["recoverable_rid"], 41);
     }
-
     #[test]
     fn stream_frame_builders_echo_stream_and_correlation() {
         let ack = build_open_ack_frame(99, 7, 42, 100, false).unwrap();
         assert_eq!(ack.kind, MessageKind::OpenAck);
         assert_eq!(ack.correlation_id, 99);
         assert_eq!(ack.stream_id, 7);
-
         let chunk = build_stream_chunk_frame_from_json_bytes(
             99,
             7,
@@ -592,20 +577,16 @@ mod tests {
         .unwrap();
         assert_eq!(chunk.kind, MessageKind::StreamChunk);
         assert_eq!(chunk.stream_id, 7);
-
         let error = build_stream_error_frame(99, 7, Some(1), "bad", "failed").unwrap();
         assert_eq!(error.kind, MessageKind::StreamError);
         assert_eq!(error.correlation_id, 99);
-
         let end = build_stream_end_frame(99, 7, 5, 42, 100, true).unwrap();
         assert_eq!(end.kind, MessageKind::StreamEnd);
         assert_eq!(end.stream_id, 7);
-
         let input_error =
             build_input_stream_error_frame(99, 8, "invalid_row", "bad", 2, 41).unwrap();
         assert_eq!(input_error.kind, MessageKind::StreamError);
         assert_eq!(input_error.stream_id, 8);
-
         let input_end = build_input_stream_end_frame(99, 8, 3, 2, 42, 40, false).unwrap();
         assert_eq!(input_end.kind, MessageKind::StreamEnd);
         assert_eq!(input_end.correlation_id, 99);

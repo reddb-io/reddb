@@ -158,10 +158,8 @@ fn assert_raw_field(event: &CapturedEvent, name: &str, expected: &str) {
 fn put_and_delete_config_emit_allowed_events_with_hashed_payload() {
     let ledger = Arc::new(CapturingLedger::default());
     let rt = runtime_with_ledger(ledger.clone());
-
     rt.exec("PUT CONFIG app_settings api_key = 'hunter2'");
     rt.exec("DELETE CONFIG app_settings api_key");
-
     let events: Vec<_> = captured_config_events(&ledger)
         .into_iter()
         .filter(|event| event.resource.as_deref() == Some("config:app_settings.api_key"))
@@ -181,7 +179,6 @@ fn put_and_delete_config_emit_allowed_events_with_hashed_payload() {
         events[0].fields.get("payload"),
         Some(Sensitivity::Hashed { .. })
     ));
-
     assert_eq!(events[1].kind, EventKind::ConfigDelete);
     assert_eq!(events[1].outcome, Outcome::Allowed);
     assert_eq!(events[1].action, "config:delete");
@@ -211,13 +208,11 @@ fn managed_config_gate_denial_emits_denied_event() {
             1_000,
         )
         .expect("");
-
     let err = as_user("alice", Role::Admin, || {
         rt.execute_query("PUT CONFIG app_settings managed_flag = true")
     })
     .expect_err("managed config write must be denied");
     assert!(err.to_string().contains("managed config mutation blocked"));
-
     let event = captured_config_events(&ledger)
         .into_iter()
         .find(|event| {
@@ -248,10 +243,8 @@ fn managed_config_gate_denial_emits_denied_event() {
 fn config_write_validation_error_emits_error_event() {
     let ledger = Arc::new(CapturingLedger::default());
     let rt = runtime_with_ledger(ledger.clone());
-
     let err = rt.exec_err("PUT CONFIG app_settings callback = 'not-a-url' WITH TYPE url");
     assert!(err.to_string().contains("CONFIG value type mismatch"));
-
     let event = last_event(&ledger);
     assert_eq!(event.kind, EventKind::ConfigWrite);
     assert_eq!(event.outcome, Outcome::Error);
@@ -262,10 +255,8 @@ fn config_write_validation_error_emits_error_event() {
 #[test]
 fn compliance_mode_rolls_back_config_write_when_allowed_event_fails() {
     let rt = compliance_runtime_with_ledger(Arc::new(FailingLedger));
-
     let err = rt.exec_err("PUT CONFIG app_settings api_key = 'hunter2'");
     assert!(err.to_string().contains("control-event persistence failed"));
-
     let missing = rt.exec("GET CONFIG app_settings api_key");
     assert_eq!(missing.result.records[0].get("version"), Some(&Value::Null));
 }
@@ -291,7 +282,6 @@ fn registry_supersede_emits_allowed_event_and_bootstrap_actor_is_system() {
         ledger: &ledger,
         config: Default::default(),
     };
-
     registry
         .register_with_control_events(
             &store,
@@ -315,7 +305,6 @@ fn registry_supersede_emits_allowed_event_and_bootstrap_actor_is_system() {
             &control,
         )
         .expect("");
-
     let events = ledger.events.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].actor_kind, "system");

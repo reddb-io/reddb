@@ -234,7 +234,6 @@ impl EmbeddedRdbArtifact {
     ) -> RdbFileResult<EmbeddedRdbOpen> {
         Self::open_inner_selected(file, path, validate_snapshot_refs).map(|(open, _)| open)
     }
-
     #[cfg(feature = "full")]
     fn open_inner_with_snapshot(
         file: &mut impl VfsFile,
@@ -242,7 +241,6 @@ impl EmbeddedRdbArtifact {
     ) -> RdbFileResult<(EmbeddedRdbOpen, Option<Vec<u8>>)> {
         Self::open_inner_selected(file, path, true)
     }
-
     fn open_inner_selected(
         file: &mut impl VfsFile,
         path: &Path,
@@ -256,7 +254,6 @@ impl EmbeddedRdbArtifact {
         .flatten()
         .collect();
         superblocks.sort_by_key(|superblock| std::cmp::Reverse(superblock.generation));
-
         crate::bail_if!(
             superblocks.is_empty(),
             RdbFileError::ZoneUnrecoverable {
@@ -264,7 +261,6 @@ impl EmbeddedRdbArtifact {
                 path: path.to_path_buf(),
             }
         );
-
         for selected_superblock in superblocks {
             let mut manifest = read_manifest(file, selected_superblock).map_err(|_| {
                 RdbFileError::ZoneUnrecoverable {
@@ -311,13 +307,11 @@ impl EmbeddedRdbArtifact {
             sync_open_with_v3_wal(file, &mut open)?;
             return Ok((open, snapshot));
         }
-
         Err(RdbFileError::ZoneUnrecoverable {
             zone: "snapshot",
             path: path.to_path_buf(),
         })
     }
-
     pub fn wal_payloads_encoded_len(payloads: &[Vec<u8>]) -> RdbFileResult<u64> {
         if let Some(merged) = merged_store_wal_payloads_len(payloads) {
             return Ok(WAL_FRAME_HEADER_BYTES as u64 + u64::from(merged));
@@ -379,7 +373,6 @@ fn read_manifest(
             superblock.manifest_offset
         ))
     );
-
     let mut bytes = vec![0u8; superblock.manifest_len as usize];
     file.seek(SeekFrom::Start(superblock.manifest_offset))?;
     file.read_exact(&mut bytes)?;
@@ -408,7 +401,6 @@ fn read_valid_snapshot_reference(
     if snapshot_end > file.file_len()? {
         return Ok(None);
     }
-
     let mut bytes = vec![0u8; manifest.snapshot_bytes as usize];
     file.seek(SeekFrom::Start(manifest.snapshot_offset))?;
     if file.read_exact(&mut bytes).is_err() {
@@ -449,7 +441,6 @@ fn next_snapshot_offset(
     if open.manifest.snapshot_bytes == 0 && snapshot.is_empty() {
         return Ok(base);
     }
-
     let other_copy = if open.selected_superblock.copy_index == 0 {
         1
     } else {
@@ -469,7 +460,6 @@ fn next_snapshot_offset(
         })?;
         live_ranges.push((offset, end));
     }
-
     let len = snapshot.len() as u64;
     let mut candidates = vec![align_up(base, SNAPSHOT_ALIGNMENT)?];
     for &(_, end) in &live_ranges {
@@ -572,7 +562,6 @@ impl<'a, F: VfsFile> CircularWalReader<'a, F> {
             buf: Vec::new(),
         })
     }
-
     fn ensure_len(&mut self, needed: usize) -> RdbFileResult<bool> {
         while self.buf.len() < needed && self.remaining_cap > 0 {
             let chunk_target = if self.buf.is_empty() {
@@ -638,7 +627,6 @@ fn scan_wal_with_file_mode(
     if sb_live_bytes > 0 {
         let _ = reader.ensure_len(sb_live_bytes)?;
     }
-
     let mut scan = WalScan {
         next_sequence: 1,
         ..WalScan::default()
@@ -1081,7 +1069,6 @@ fn encode_superblock(superblock: EmbeddedRdbSuperblock) -> RdbFileResult<Vec<u8>
     put_u64(&mut bytes, &mut cursor, superblock.snapshot_offset);
     put_u64(&mut bytes, &mut cursor, superblock.snapshot_bytes);
     put_u32(&mut bytes, &mut cursor, superblock.snapshot_checksum);
-
     let checksum_offset = bytes.len() - CHECKSUM_LEN;
     let checksum = crc32(&bytes[..checksum_offset]);
     bytes[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
@@ -1100,7 +1087,6 @@ fn decode_superblock(copy_index: u8, bytes: &[u8]) -> RdbFileResult<EmbeddedRdbS
         stored_checksum != computed_checksum,
         RdbFileError::InvalidOperation("embedded superblock checksum mismatch".into(),)
     );
-
     let mut cursor = 0usize;
     crate::bail_if!(
         take_bytes(bytes, &mut cursor, SUPERBLOCK_MAGIC.len())? != SUPERBLOCK_MAGIC,
@@ -1118,7 +1104,6 @@ fn decode_superblock(copy_index: u8, bytes: &[u8]) -> RdbFileResult<EmbeddedRdbS
         stored_copy_index != copy_index,
         RdbFileError::InvalidOperation("embedded superblock copy index mismatch".into(),)
     );
-
     let generation = take_u64(bytes, &mut cursor)?;
     let format_version = take_u32(bytes, &mut cursor)?;
     let manifest_offset = take_u64(bytes, &mut cursor)?;
@@ -1132,7 +1117,6 @@ fn decode_superblock(copy_index: u8, bytes: &[u8]) -> RdbFileResult<EmbeddedRdbS
     } else {
         wal_recovery_boundary.saturating_sub(wal_region_offset)
     };
-
     Ok(EmbeddedRdbSuperblock {
         copy_index: stored_copy_index,
         generation,
@@ -1164,7 +1148,6 @@ fn encode_manifest(manifest: EmbeddedRdbManifest) -> Vec<u8> {
     put_u64(&mut bytes, &mut cursor, manifest.snapshot_bytes);
     put_u32(&mut bytes, &mut cursor, manifest.snapshot_checksum);
     put_u128(&mut bytes, &mut cursor, manifest.created_at_unix_ms);
-
     let checksum_offset = bytes.len() - CHECKSUM_LEN;
     let checksum = crc32(&bytes[..checksum_offset]);
     bytes[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
@@ -1182,7 +1165,6 @@ fn decode_manifest(bytes: &[u8]) -> RdbFileResult<EmbeddedRdbManifest> {
         stored_checksum != computed_checksum,
         RdbFileError::InvalidOperation("embedded manifest checksum mismatch".into(),)
     );
-
     let mut cursor = 0usize;
     crate::bail_if!(
         take_bytes(bytes, &mut cursor, MANIFEST_MAGIC.len())? != MANIFEST_MAGIC,
@@ -1340,13 +1322,11 @@ fn create_file(
     };
     let manifest_bytes = encode_manifest(manifest);
     let manifest_checksum = trailer_checksum(&manifest_bytes);
-
     file.set_len(snapshot_offset + snapshot.len() as u64)?;
     write_at(file, EMBEDDED_RDB_MANIFEST_0_OFFSET, &manifest_bytes)?;
     if !snapshot.is_empty() {
         write_at(file, snapshot_offset, snapshot)?;
     }
-
     let base = EmbeddedRdbSuperblock {
         copy_index: 0,
         generation: 1,
@@ -1373,7 +1353,6 @@ fn create_file(
         },
     )?;
     file.sync_all()?;
-
     EmbeddedRdbArtifact::open_inner_with_file(file, path, true)
 }
 
@@ -1411,13 +1390,11 @@ fn mirror_superblock_to_existing_snapshot(
     let manifest_bytes = encode_manifest(manifest);
     let manifest_checksum = trailer_checksum(&manifest_bytes);
     manifest.checksum = manifest_checksum;
-
     let next_manifest_offset = inactive_manifest_offset(open.selected_superblock)?;
     write_at(file, next_manifest_offset, &manifest_bytes)?;
     crash_inject("snapshot_after_manifest_write");
     file.sync_data()?;
     crash_inject("snapshot_after_manifest_sync");
-
     let next_copy_index = if open.selected_superblock.copy_index == 0 {
         1
     } else {
@@ -1443,7 +1420,6 @@ fn mirror_superblock_to_existing_snapshot(
     write_at(file, superblock_offset(next_copy_index)?, &superblock_bytes)?;
     crash_inject("snapshot_after_superblock_write");
     file.sync_all()?;
-
     let snapshot_end = open.manifest.snapshot_offset + open.manifest.snapshot_bytes;
     let retained_end = snapshot_end.max(open.manifest.wal_region_offset + wal_region_bytes);
     if file.file_len()? > retained_end {
@@ -1484,7 +1460,6 @@ fn compact_snapshot_file(
     )?
     .saturating_add(aligned_snap.saturating_mul(2))
     .saturating_add(SNAPSHOT_ALIGNMENT);
-
     for _ in 0..2 {
         let already_compact =
             open.manifest.wal_region_bytes <= WAL_REGION_BYTES && file.file_len()? <= target_end;
@@ -1588,7 +1563,6 @@ fn checkpoint_file_with_options(
     crash_inject("snapshot_after_manifest_write");
     file.sync_data()?;
     crash_inject("snapshot_after_manifest_sync");
-
     let next_copy_index = if open.selected_superblock.copy_index == 0 {
         1
     } else {
@@ -1714,7 +1688,6 @@ fn append_file(
     crash_inject("wal_after_frame_write");
     file.sync_data()?;
     crash_inject("wal_after_frame_sync");
-
     let mut next_open = open;
     next_open.manifest.wal_recovery_boundary = next_boundary;
     next_open.manifest.wal_live_bytes = next_live_bytes;

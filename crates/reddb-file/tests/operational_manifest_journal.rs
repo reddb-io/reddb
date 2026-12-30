@@ -31,7 +31,6 @@ fn journal_appends_deltas_and_cold_boot_never_rewrites_metadata() {
     }
     assert!(reads < 1024);
     drop(reader);
-
     let head = std::fs::read(&head_path).expect("");
     for _ in 0..3 {
         let reopened = OperationalManifest::for_db_path(&path);

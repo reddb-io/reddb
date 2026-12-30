@@ -16,17 +16,11 @@ pub struct TrainingExample {
 
 pub trait IncrementalClassifier {
     fn fit(&mut self, examples: &[TrainingExample]);
-
     fn partial_fit(&mut self, examples: &[TrainingExample]);
-
     fn predict(&self, features: &[f32]) -> Option<u32>;
-
     fn predict_proba(&self, features: &[f32]) -> Vec<f32>;
-
     fn num_classes(&self) -> usize;
-
     fn num_features(&self) -> usize;
-
     fn samples_seen(&self) -> u64;
 }
 
@@ -47,7 +41,6 @@ impl ClassifierMetrics {
         }
         self.per_class_f1.iter().sum::<f32>() / self.per_class_f1.len() as f32
     }
-
     pub fn to_json(&self) -> String {
         crate::json!({
             "accuracy": self.accuracy as f64,
@@ -145,11 +138,9 @@ pub fn evaluate<C: IncrementalClassifier>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     struct DummyClassifier {
         classes: usize,
     }
-
     impl IncrementalClassifier for DummyClassifier {
         fn fit(&mut self, _: &[TrainingExample]) {}
         fn partial_fit(&mut self, _: &[TrainingExample]) {}
@@ -170,7 +161,6 @@ mod tests {
             0
         }
     }
-
     #[test]
     fn evaluate_reports_perfect_scores_for_oracle_model() {
         let dummy = DummyClassifier { classes: 2 };
@@ -185,7 +175,6 @@ mod tests {
         assert!((m.macro_f1() - 1.0).abs() < 1e-6);
         assert_eq!(m.samples_evaluated, 10);
     }
-
     #[test]
     fn metrics_json_round_trips_every_field() {
         let m = ClassifierMetrics {

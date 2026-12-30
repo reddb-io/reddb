@@ -36,7 +36,6 @@ fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>)
             item.components.final_score = Some(item.score);
         }
     }
-
     matches.sort_by(|left, right| {
         right
             .score
@@ -44,7 +43,6 @@ fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| left.entity.id.raw().cmp(&right.entity.id.raw()))
     });
-
     if let Some(limit) = limit {
         matches.truncate(limit);
     }
@@ -59,15 +57,12 @@ pub fn execute_vector_query(
     let start = Instant::now();
     let mut matches = Vec::new();
     let mut scanned = 0;
-
     let collections = query
         .collections
         .unwrap_or_else(|| store.list_collections());
-
     let query_dim = query.vector.len();
     let has_filters = !query.filters.is_empty();
     let has_embedding_slot = query.embedding_slot.is_some();
-
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
             let entities = manager.query_all(|_| true);
@@ -79,9 +74,7 @@ pub fn execute_vector_query(
             } else {
                 entities
             };
-
             let use_hnsw = !has_embedding_slot && entities.len() >= HNSW_MIN_VECTORS;
-
             if use_hnsw {
                 let id_vec_pairs: Vec<(u64, Vec<f32>)> = entities
                     .iter()
@@ -94,10 +87,8 @@ pub fn execute_vector_query(
                         _ => None,
                     })
                     .collect();
-
                 if id_vec_pairs.len() >= HNSW_MIN_VECTORS {
                     scanned += id_vec_pairs.len();
-
                     let config = HnswConfig::with_m(16)
                         .with_metric(DistanceMetric::Cosine)
                         .with_ef_construction(100)
@@ -106,7 +97,6 @@ pub fn execute_vector_query(
                     for (id, vec) in &id_vec_pairs {
                         hnsw.insert_with_id(*id, vec.clone());
                     }
-
                     let results = hnsw.search(&query.vector, query.k);
                     for dr in &results {
                         let entity_id = EntityId::new(dr.id);
@@ -131,10 +121,8 @@ pub fn execute_vector_query(
             }
             for entity in entities {
                 scanned += 1;
-
                 let similarity =
                     calculate_entity_similarity(&entity, &query.vector, &query.embedding_slot);
-
                 if similarity >= query.min_similarity {
                     matches.push(ScoredMatch {
                         entity,
@@ -150,9 +138,7 @@ pub fn execute_vector_query(
             }
         }
     }
-
     normalize_query_matches(&mut matches, Some(query.k));
-
     Ok(QueryResult {
         matches,
         scanned,
@@ -230,7 +216,6 @@ pub fn execute_graph_query(
             } else {
                 1.0
             };
-
             matches.push(ScoredMatch {
                 entity,
                 score,
@@ -244,9 +229,7 @@ pub fn execute_graph_query(
             });
         }
     }
-
     normalize_query_matches(&mut matches, query.limit);
-
     Ok(QueryResult {
         matches,
         scanned,
@@ -262,7 +245,6 @@ pub fn execute_table_query(
     let start = Instant::now();
     let mut matches = Vec::new();
     let mut scanned = 0;
-
     if let Some(manager) = store.get_collection(&query.collection) {
         let filters = &query.filters;
         let entities = manager.query_all_zoned(&[], |e| apply_filters(e, filters));
@@ -281,13 +263,11 @@ pub fn execute_table_query(
             });
         }
     }
-
     normalize_query_matches(&mut matches, None);
     matches = matches.into_iter().skip(query.offset).collect();
     if let Some(limit) = query.limit {
         matches.truncate(limit);
     }
-
     Ok(QueryResult {
         matches,
         scanned,
@@ -303,7 +283,6 @@ pub fn execute_scan_query(
     let start = Instant::now();
     let mut matches = Vec::new();
     let mut scanned = 0;
-
     if let Some(manager) = store.get_collection(&query.collection) {
         let filters = &query.filters;
         let entities = manager.query_all_zoned(&[], |e| apply_filters(e, filters));
@@ -321,13 +300,10 @@ pub fn execute_scan_query(
             });
         }
     }
-
     normalize_query_matches(&mut matches, None);
-
     if let Some(limit) = query.limit {
         matches.truncate(limit);
     }
-
     Ok(QueryResult {
         matches,
         scanned,
@@ -344,13 +320,11 @@ pub fn execute_ref_query(
     let mut matches = Vec::new();
     let mut visited = HashSet::new();
     let mut frontier = vec![(query.source_id, 0u32)];
-
     while let Some((current_id, depth)) = frontier.pop() {
         if depth > query.max_depth || visited.contains(&current_id) {
             continue;
         }
         visited.insert(current_id);
-
         if let Some((_, entity)) = store.get_any(current_id) {
             if (current_id != query.source_id || query.include_source)
                 && apply_filters(&entity, &query.filters)
@@ -375,9 +349,7 @@ pub fn execute_ref_query(
             }
         }
     }
-
     normalize_query_matches(&mut matches, None);
-
     Ok(QueryResult {
         matches,
         scanned: visited.len(),
@@ -410,18 +382,15 @@ fn ensure_context_index_hydrated(
     if context_index.is_collection_hydrated(col_name) {
         return Ok(true);
     }
-
     let _hydrate_guard = context_index.lock_hydration();
     if context_index.is_collection_hydrated(col_name) {
         return Ok(true);
     }
-
     let physical_count = manager.count();
     if context_index.collection_seen_count(col_name) >= physical_count {
         context_index.mark_collection_hydrated(col_name);
         return Ok(true);
     }
-
     let mut batch: Vec<UnifiedEntity> = Vec::with_capacity(CONTEXT_INDEX_HYDRATE_BATCH_SIZE);
     RedDBRuntime::visit_search_rows(store, manager, snapshot, |entity| {
         if snapshot.is_none() && entity.xmax != 0 {
@@ -435,15 +404,12 @@ fn ensure_context_index_hydrated(
         true
     })
     .map_err(|error| ExecutionError::new(error.to_string()))?;
-
     if !batch.is_empty() {
         context_index.index_entities_if_absent(col_name, batch.iter());
     }
-
     if snapshot.is_some_and(|ctx| ctx.writer_began_after(col_name)) {
         return Ok(false);
     }
-
     context_index.mark_collection_hydrated(col_name);
     Ok(true)
 }
@@ -462,11 +428,9 @@ fn execute_text_query_context_index(
     if limit == Some(0) {
         return Ok(Some((Vec::new(), 0)));
     }
-
     if !ensure_context_index_hydrated(store, manager, col_name, snapshot)? {
         return Ok(None);
     }
-
     let context_index = store.context_index();
     let collection_filter = BTreeSet::from([col_name.to_string()]);
     let target_matches = limit.unwrap_or(usize::MAX);
@@ -476,15 +440,12 @@ fn execute_text_query_context_index(
             .max(CONTEXT_INDEX_OVERFETCH_MIN),
         None => usize::MAX,
     };
-
     let mut visited: HashSet<EntityId> = HashSet::new();
     let mut matches: Vec<ScoredMatch> = Vec::new();
     let mut scanned = 0usize;
-
     loop {
         let hits = context_index.search_bm25(query_str, fetch_count, Some(&collection_filter));
         let exhausted = hits.len() < fetch_count;
-
         for hit in hits {
             if !visited.insert(hit.entity_id) {
                 continue;
@@ -496,7 +457,6 @@ fn execute_text_query_context_index(
                 continue;
             };
             scanned += 1;
-
             let is_allowed = {
                 let row = stored.map(|stored| stored.read(&entity));
                 let row = row.as_deref().unwrap_or(&entity);
@@ -505,7 +465,6 @@ fn execute_text_query_context_index(
             if !is_allowed {
                 continue;
             }
-
             let score = hit.score;
             matches.push(ScoredMatch {
                 entity,
@@ -517,12 +476,10 @@ fn execute_text_query_context_index(
                 },
                 path: None,
             });
-
             if matches.len() >= target_matches {
                 break;
             }
         }
-
         if exhausted || matches.len() >= target_matches {
             break;
         }
@@ -532,11 +489,9 @@ fn execute_text_query_context_index(
         }
         fetch_count = next_fetch;
     }
-
     if snapshot.is_some_and(|ctx| ctx.writer_began_after(col_name)) {
         return Ok(None);
     }
-
     Ok(Some((matches, scanned)))
 }
 
@@ -550,20 +505,16 @@ pub(crate) fn execute_text_query_filtered(
     let start = Instant::now();
     let mut matches = Vec::new();
     let mut scanned = 0;
-
     let query_lower = query.query.to_lowercase();
     let query_terms: Vec<&str> = query_lower.split_whitespace().collect();
-
     let collections = query
         .collections
         .unwrap_or_else(|| store.list_collections());
     let fields = query.fields.as_deref().filter(|fields| !fields.is_empty());
-
     let query_eligible_for_context_index = !query.fuzzy
         && fields.is_none()
         && query.query.chars().any(char::is_alphanumeric)
         && !super::super::context_index::tokenize_query(&query.query).is_empty();
-
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
             if query_eligible_for_context_index
@@ -585,11 +536,9 @@ pub(crate) fn execute_text_query_filtered(
                     continue;
                 }
             }
-
             let columns = fields.and_then(|_| manager.column_schema());
             RedDBRuntime::visit_search_rows(store, &manager, snapshot, |entity| {
                 scanned += 1;
-
                 let text = {
                     let row = stored.map(|stored| stored.read(&entity));
                     let row = row.as_deref().unwrap_or(&entity);
@@ -620,7 +569,6 @@ pub(crate) fn execute_text_query_filtered(
                         }
                     }
                 }
-
                 if found > 0.0 {
                     let score = found / query_terms.len() as f32;
                     matches.push(ScoredMatch {
@@ -644,9 +592,7 @@ pub(crate) fn execute_text_query_filtered(
             .map_err(|error| ExecutionError::new(error.to_string()))?;
         }
     }
-
     normalize_query_matches(&mut matches, query.limit);
-
     Ok(QueryResult {
         matches,
         scanned,
@@ -663,7 +609,6 @@ pub fn execute_hybrid_query(
     let mut entity_scores: HashMap<EntityId, (UnifiedEntity, f32, MatchComponents)> =
         HashMap::new();
     let mut scanned = 0;
-
     let collections = query
         .collections
         .unwrap_or_else(|| store.list_collections());
@@ -697,7 +642,6 @@ pub fn execute_hybrid_query(
                         }
                         _ => false,
                     };
-
                     if matches {
                         let entry = entity_scores
                             .entry(entity.id)
@@ -727,9 +671,7 @@ pub fn execute_hybrid_query(
             }
         })
         .collect();
-
     normalize_query_matches(&mut matches, query.limit);
-
     Ok(QueryResult {
         matches,
         scanned,
@@ -748,14 +690,12 @@ pub fn execute_three_way_join(
     let start_phase = query
         .start
         .ok_or_else(|| ExecutionError::new("Three-way join requires a start phase"))?;
-
     match start_phase {
         JoinPhase::VectorStart { ref vector, k } => {
             let mut scored: Vec<(EntityId, UnifiedEntity, f32)> = Vec::new();
             for col_name in store.list_collections() {
                 if let Some(manager) = store.get_collection(&col_name) {
                     let entities = manager.query_all(|_| true);
-
                     for entity in entities {
                         scanned += 1;
                         let sim = calculate_entity_similarity(&entity, vector, &None);
@@ -765,7 +705,6 @@ pub fn execute_three_way_join(
                     }
                 }
             }
-
             scored.sort_by(|a, b| {
                 b.2.partial_cmp(&a.2)
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -774,7 +713,6 @@ pub fn execute_three_way_join(
             if k > 0 {
                 scored.truncate(k);
             }
-
             for (id, entity, sim) in scored {
                 merge_cross_modal_match(
                     &mut results,
@@ -794,7 +732,6 @@ pub fn execute_three_way_join(
                 if let Some(manager) = store.get_collection(&col_name) {
                     let entities =
                         manager.query_all(|e| cross_modal_graph_node_matches_ref(e, node_id));
-
                     for entity in entities {
                         scanned += 1;
                         let eid = entity.id;
@@ -816,7 +753,6 @@ pub fn execute_three_way_join(
             if let Some(manager) = store.get_collection(table) {
                 let entities =
                     manager.query_all(|e| matches!(&e.kind, EntityKind::TableRow { .. }));
-
                 for entity in entities {
                     scanned += 1;
                     results.insert(
@@ -835,7 +771,6 @@ pub fn execute_three_way_join(
     }
     for step in &query.pipeline {
         let current_ids: Vec<EntityId> = results.keys().cloned().collect();
-
         match step {
             JoinStep::Traverse {
                 edge_label,
@@ -843,7 +778,6 @@ pub fn execute_three_way_join(
                 direction,
             } => {
                 let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
-
                 for id in &current_ids {
                     if let Some(current) = results.get(id) {
                         let mut seen = HashSet::new();
@@ -854,19 +788,16 @@ pub fn execute_three_way_join(
                             0u32,
                             current.graph_score,
                         )]);
-
                         while let Some((frontier_id, frontier_path, hops, frontier_graph_score)) =
                             frontier.pop_front()
                         {
                             if hops >= *depth {
                                 continue;
                             }
-
                             let frontier_is_graph_node = store
                                 .get_any(frontier_id)
                                 .map(|(_, entity)| matches!(entity.kind, EntityKind::GraphNode(_)))
                                 .unwrap_or(false);
-
                             if frontier_is_graph_node {
                                 for entity in cross_modal_graph_neighbors(
                                     store,
@@ -877,7 +808,6 @@ pub fn execute_three_way_join(
                                     if !seen.insert(entity.id) {
                                         continue;
                                     }
-
                                     scanned += 1;
                                     let mut path = if frontier_path.is_empty() {
                                         vec![*id]
@@ -902,7 +832,6 @@ pub fn execute_three_way_join(
                                 }
                                 continue;
                             }
-
                             if matches!(
                                 direction,
                                 TraversalDirection::Out | TraversalDirection::Both
@@ -917,7 +846,6 @@ pub fn execute_three_way_join(
                                     {
                                         continue;
                                     }
-
                                     if let Some(entity) = store.get(&target_collection, target_id) {
                                         scanned += 1;
                                         let mut path = if frontier_path.is_empty() {
@@ -948,7 +876,6 @@ pub fn execute_three_way_join(
                                     }
                                 }
                             }
-
                             if matches!(
                                 direction,
                                 TraversalDirection::In | TraversalDirection::Both
@@ -963,7 +890,6 @@ pub fn execute_three_way_join(
                                     {
                                         continue;
                                     }
-
                                     if let Some(entity) = store.get(&source_collection, source_id) {
                                         scanned += 1;
                                         let mut path = if frontier_path.is_empty() {
@@ -1004,10 +930,8 @@ pub fn execute_three_way_join(
             JoinStep::JoinTable { table, on_field } => {
                 if let Some(manager) = store.get_collection(table) {
                     let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
-
                     let table_entities: Vec<_> =
                         manager.query_all(|e| matches!(&e.kind, EntityKind::TableRow { .. }));
-
                     for id in &current_ids {
                         if let Some(current) = results.get(id) {
                             for table_entity in &table_entities {
@@ -1037,7 +961,6 @@ pub fn execute_three_way_join(
                                 let matches = row_references_current
                                     || current_references_row
                                     || field_matches_current;
-
                                 if matches {
                                     merge_cross_modal_match(
                                         &mut new_results,
@@ -1061,7 +984,6 @@ pub fn execute_three_way_join(
             }
             JoinStep::VectorExpand { k } => {
                 let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
-
                 for id in &current_ids {
                     if let Some(current) = results.get(id) {
                         for vector in cross_modal_entity_vectors(&current.entity) {
@@ -1069,7 +991,6 @@ pub fn execute_three_way_join(
                             for col_name in store.list_collections() {
                                 if let Some(manager) = store.get_collection(&col_name) {
                                     let entities = manager.query_all(|_| true);
-
                                     for entity in entities {
                                         if entity.id != *id {
                                             scanned += 1;
@@ -1083,7 +1004,6 @@ pub fn execute_three_way_join(
                                     }
                                 }
                             }
-
                             scored.sort_by(|a, b| {
                                 b.2.partial_cmp(&a.2)
                                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -1092,7 +1012,6 @@ pub fn execute_three_way_join(
                             if *k > 0 {
                                 scored.truncate(*k);
                             }
-
                             for (eid, entity, sim) in scored {
                                 merge_cross_modal_match(
                                     &mut new_results,
@@ -1122,7 +1041,6 @@ pub fn execute_three_way_join(
             let score = m.vector_score * query.weights.vector
                 + m.graph_score * query.weights.graph
                 + m.table_score * query.weights.table;
-
             ScoredMatch {
                 entity: m.entity,
                 score,
@@ -1160,9 +1078,7 @@ pub fn execute_three_way_join(
         })
         .filter(|m| m.score >= query.min_score)
         .collect();
-
     normalize_query_matches(&mut matches, query.limit);
-
     Ok(QueryResult {
         matches,
         scanned,

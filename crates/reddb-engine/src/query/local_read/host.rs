@@ -45,7 +45,6 @@ impl<'a> ReadHost<'a> {
             error: RefCell::new(None),
         }
     }
-
     pub(crate) fn with_source(
         query: &'a TableQuery,
         columns: &'a [ResolvedColumnRule],

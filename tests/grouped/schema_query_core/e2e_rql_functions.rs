@@ -622,7 +622,6 @@ fn function_budget_rolls_back_writes_in_owned_and_caller_transactions() {
     work_budget(&runtime, 20);
     exhausted(&runtime, "CALL expensive_write()");
     assert_eq!(amount(&runtime), Value::Integer(10));
-
     execute(&runtime, "BEGIN");
     execute(&runtime, "UPDATE accounts SET amount = 20 WHERE id = 1");
     execute(&runtime, "SAVEPOINT user_savepoint");
@@ -903,7 +902,6 @@ fn budgeted_graph_materialization_preserves_caller_snapshot_across_segments() {
             .len(),
         1
     );
-
     set_current_connection_id(99821);
     execute(&runtime, "BEGIN");
     execute(
@@ -911,7 +909,6 @@ fn budgeted_graph_materialization_preserves_caller_snapshot_across_segments() {
         "INSERT INTO snapshot_graph NODE (label, name) VALUES ('later', 'later')",
     );
     execute(&runtime, "COMMIT");
-
     set_current_connection_id(99820);
     let result = execute(&runtime, "CALL snapshot_nodes()");
     assert_eq!(result.result.records.len(), 1);

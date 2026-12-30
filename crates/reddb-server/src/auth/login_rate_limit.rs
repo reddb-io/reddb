@@ -74,7 +74,6 @@ impl LoginRateLimitConfig {
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
-
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let mut config = Self::default();
         let read = |name: &str| lookup(name).map(|v| v.trim().to_string());
@@ -197,18 +196,15 @@ impl Bucket {
             suppressed: 0,
         }
     }
-
     fn refill(&mut self, limit: BucketLimit, now: Instant) {
         let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
         self.tokens = (self.tokens + elapsed * limit.refill_per_sec).min(f64::from(limit.burst));
         self.updated = now;
     }
-
     fn is_full_at(&self, limit: BucketLimit, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
         self.tokens + elapsed * limit.refill_per_sec >= f64::from(limit.burst)
     }
-
     fn retry_after_secs(&self, limit: BucketLimit) -> u64 {
         let missing = (1.0 - self.tokens).max(0.0);
         let secs = (missing / limit.refill_per_sec).ceil();
@@ -234,7 +230,6 @@ impl<K: Eq + Hash + Clone> BucketMap<K> {
             last_sweep: now,
         }
     }
-
     fn bucket(&mut self, key: &K, now: Instant, max_keys: usize) -> &mut Bucket {
         if now.saturating_duration_since(self.last_sweep) >= SWEEP_INTERVAL {
             self.sweep_full(now);
@@ -250,13 +245,11 @@ impl<K: Eq + Hash + Clone> BucketMap<K> {
         bucket.refill(limit, now);
         bucket
     }
-
     fn sweep_full(&mut self, now: Instant) {
         let limit = self.limit;
         self.buckets.retain(|_, b| !b.is_full_at(limit, now));
         self.last_sweep = now;
     }
-
     fn make_room(&mut self, now: Instant, max_keys: usize) {
         self.sweep_full(now);
         if self.buckets.len() < max_keys {
@@ -339,7 +332,6 @@ impl LoginRateLimiter {
     pub fn new(config: LoginRateLimitConfig) -> Self {
         Self::with_clock(config, Arc::new(SystemLoginClock))
     }
-
     pub fn with_clock(config: LoginRateLimitConfig, clock: Arc<dyn LoginClock>) -> Self {
         let now = clock.now();
         Self {
@@ -354,11 +346,9 @@ impl LoginRateLimiter {
             rejected_source: AtomicU64::new(0),
         }
     }
-
     pub fn config(&self) -> Arc<LoginRateLimitConfig> {
         Arc::clone(&self.config.read())
     }
-
     pub fn reconfigure(&self, config: LoginRateLimitConfig) {
         let mut maps = self.maps.lock();
         maps.principals.limit = config.principal;
@@ -366,7 +356,6 @@ impl LoginRateLimiter {
         maps.scram.limit = config.scram;
         *self.config.write() = Arc::new(config);
     }
-
     pub fn rejected_total(&self, scope: LoginRateScope) -> u64 {
         match scope {
             LoginRateScope::Principal => self.rejected_principal.load(Ordering::Relaxed),
@@ -374,7 +363,6 @@ impl LoginRateLimiter {
             _ => 0,
         }
     }
-
     pub fn tracked_keys(&self, scope: LoginRateScope) -> usize {
         let maps = self.maps.lock();
         match scope {
@@ -383,7 +371,6 @@ impl LoginRateLimiter {
             _ => 0,
         }
     }
-
     pub fn check(&self, principal: &str, source: Option<IpAddr>) -> Result<(), LoginRateLimited> {
         let cfg = self.config();
         let source = source.filter(|_| cfg.source.is_enabled()).map(source_key);
@@ -396,7 +383,6 @@ impl LoginRateLimiter {
         let warn_interval = cfg.warn_interval;
         let mut guard = self.maps.lock();
         let maps = &mut *guard;
-
         if let Some(ip) = source {
             let limit = maps.sources.limit;
             let bucket = maps.sources.bucket(&ip, now, max_keys);
@@ -475,7 +461,6 @@ impl LoginRateLimiter {
         bucket.tokens -= 1.0;
         Ok(())
     }
-
     pub fn refund_scram(&self, principal: &str) {
         if !self.config().scram.is_enabled() {
             return;
@@ -519,9 +504,7 @@ fn warn_throttled(
 pub(crate) mod tests {
     use super::*;
     use std::net::Ipv4Addr;
-
     pub(crate) struct ManualClock(Mutex<Instant>);
-
     impl ManualClock {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self(Mutex::new(Instant::now())))
@@ -530,13 +513,11 @@ pub(crate) mod tests {
             *self.0.lock() += by;
         }
     }
-
     impl LoginClock for ManualClock {
         fn now(&self) -> Instant {
             *self.0.lock()
         }
     }
-
     fn config(principal: (u32, f64), source: (u32, f64)) -> LoginRateLimitConfig {
         LoginRateLimitConfig {
             principal: BucketLimit {
@@ -550,11 +531,9 @@ pub(crate) mod tests {
             ..LoginRateLimitConfig::default()
         }
     }
-
     fn ip(last: u8) -> Option<IpAddr> {
         Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
     }
-
     #[test]
     fn burst_then_refusal_with_ceiled_retry_after() {
         let clock = ManualClock::new();
@@ -571,7 +550,6 @@ pub(crate) mod tests {
         assert_eq!(limiter.check("svc", ip(1)).unwrap_err().retry_after_secs, 1);
         assert_eq!(limiter.rejected_total(LoginRateScope::Principal), 3);
     }
-
     #[test]
     fn bucket_refills_over_time_and_refusals_consume_nothing() {
         let clock = ManualClock::new();
@@ -589,7 +567,6 @@ pub(crate) mod tests {
         limiter.check("svc", None).unwrap();
         assert!(limiter.check("svc", None).is_err());
     }
-
     #[test]
     fn sources_are_isolated_from_each_other() {
         let clock = ManualClock::new();
@@ -604,7 +581,6 @@ pub(crate) mod tests {
         assert_eq!(limiter.rejected_total(LoginRateScope::Source), 1);
         assert_eq!(limiter.rejected_total(LoginRateScope::Principal), 0);
     }
-
     #[test]
     fn principals_are_isolated_and_a_source_refusal_spends_no_principal_token() {
         let clock = ManualClock::new();
@@ -620,7 +596,6 @@ pub(crate) mod tests {
             LoginRateScope::Principal
         );
     }
-
     #[test]
     fn disabled_scopes_admit_everything() {
         let limiter = LoginRateLimiter::new(config((0, 1.0), (5, 0.0)));
@@ -630,7 +605,6 @@ pub(crate) mod tests {
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 0);
         assert_eq!(limiter.tracked_keys(LoginRateScope::Source), 0);
     }
-
     #[test]
     fn idle_buckets_are_swept_and_the_map_is_capped() {
         let clock = ManualClock::new();
@@ -648,7 +622,6 @@ pub(crate) mod tests {
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
         assert_eq!(limiter.tracked_keys(LoginRateScope::Source), 1);
     }
-
     #[test]
     fn reconfigure_keeps_buckets_and_caps_them_at_the_new_burst() {
         let clock = ManualClock::new();
@@ -666,7 +639,6 @@ pub(crate) mod tests {
         assert!(limiter.check("svc", None).is_err());
         assert_eq!(limiter.config().principal.burst, 1);
     }
-
     #[test]
     fn config_reads_overrides_and_ignores_garbage() {
         let env: HashMap<&str, &str> = [
@@ -689,7 +661,6 @@ pub(crate) mod tests {
             LoginRateLimitConfig::default()
         );
     }
-
     #[test]
     fn source_refusal_leaves_no_principal_bucket_and_keys_are_fixed_size() {
         let clock = ManualClock::new();
@@ -707,7 +678,6 @@ pub(crate) mod tests {
         assert_eq!(limiter.tracked_keys(LoginRateScope::Principal), 1);
         assert_eq!(std::mem::size_of::<PrincipalKey>(), 16);
     }
-
     #[test]
     fn default_config_does_not_let_a_shared_gateway_address_starve_logins() {
         let clock = ManualClock::new();
@@ -728,7 +698,6 @@ pub(crate) mod tests {
         assert_eq!(legit_ok, 300);
         assert_eq!(limiter.tracked_keys(LoginRateScope::Source), 0);
     }
-
     #[test]
     fn ipv6_is_masked_to_64_and_mapped_ipv4_is_folded() {
         use std::net::Ipv6Addr;
@@ -747,12 +716,10 @@ pub(crate) mod tests {
         limiter
             .check("x", Some(IpAddr::V6(Ipv6Addr::from(base + (1u128 << 64)))))
             .expect("");
-
         limiter.check("x", ip(9)).unwrap();
         let mapped = Ipv4Addr::new(10, 0, 0, 9).to_ipv6_mapped();
         assert!(limiter.check("x", Some(IpAddr::V6(mapped))).is_err());
     }
-
     #[test]
     fn refused_flood_does_not_reset_a_drained_principal() {
         let clock = ManualClock::new();
@@ -769,7 +736,6 @@ pub(crate) mod tests {
         }
         assert!(limiter.check("victim", None).is_err());
     }
-
     #[test]
     fn source_refusal_reports_the_later_of_both_waits() {
         let clock = ManualClock::new();

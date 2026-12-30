@@ -420,7 +420,6 @@ fn a_refused_insert_can_be_repeated() {
             assert!(refused.contains("injected"));
             assert!(!refuse.load(SeqCst));
             assert_eq!(state(), before);
-
             run(insert).unwrap_or_else(|error| panic!("{role}: {insert}: {error}"));
             let (rows, _, sent) = state();
             assert_eq!(rows, 2);

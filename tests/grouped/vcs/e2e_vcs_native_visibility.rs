@@ -17,7 +17,6 @@ fn check_pending_insert(create: &str, insert: &str) {
         .get_collection_entity("items", id)
         .expect("")
         .is_some());
-
     set_current_connection_id(8102);
     let peer_page = runtime.scan_collection("items", None, 1).expect("");
     assert_eq!(peer_page.total, 0);
@@ -27,7 +26,6 @@ fn check_pending_insert(create: &str, insert: &str) {
         .get_collection_entity("items", id)
         .expect("")
         .is_none());
-
     set_current_connection_id(8101);
     runtime.exec("COMMIT");
     set_current_connection_id(8102);
@@ -104,7 +102,6 @@ fn native_snapshot_filters_tenant_rows_before_pagination() {
         .logical_id();
     runtime.exec("BEGIN");
     runtime.exec("INSERT INTO items (name, tenant_id) VALUES ('pending','acme')");
-
     set_current_connection_id(8104);
     set_current_tenant("acme".into());
     set_current_auth_identity("alice".into(), reddb::auth::Role::Read);

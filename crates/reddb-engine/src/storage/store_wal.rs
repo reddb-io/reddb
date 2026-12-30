@@ -45,7 +45,6 @@ impl StoreWalAction {
     fn canonical_name(name: &str) -> String {
         super::system_collection_names::canonical_or_self(name).to_owned()
     }
-
     pub fn upsert_entity(
         collection: &str,
         entity: &UnifiedEntity,
@@ -61,7 +60,6 @@ impl StoreWalAction {
             ),
         }
     }
-
     pub fn encode(&self) -> Vec<u8> {
         use super::system_collection_names::canonical_or_self as canonical;
         let frame = match self {
@@ -125,7 +123,6 @@ impl StoreWalAction {
         reddb_file::encode_store_wal_action_frame_ref(&frame)
             .expect("encode store wal action frame")
     }
-
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         match reddb_file::decode_store_wal_action_frame(bytes)? {
             reddb_file::StoreWalActionFrame::CreateCollection { name } => {

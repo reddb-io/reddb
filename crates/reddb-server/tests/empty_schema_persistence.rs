@@ -9,7 +9,6 @@ fn empty_sql_tables_survive_cold_reopen() {
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("empty-schema.rdb");
         let options = RedDBOptions::persistent(&path);
-
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("CREATE TABLE empty_a (id TEXT, payload TEXT)");
@@ -18,7 +17,6 @@ fn empty_sql_tables_survive_cold_reopen() {
                 runtime.checkpoint().expect("");
             }
         }
-
         let reopened = RedDBRuntime::with_options(options).expect("");
         for table in ["empty_a", "empty_b"] {
             let rows = reopened

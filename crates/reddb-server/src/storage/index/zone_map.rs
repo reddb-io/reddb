@@ -40,16 +40,13 @@ impl ZoneMap {
             bloom: BloomSegment::with_capacity(expected_rows.max(64)),
         }
     }
-
     pub fn new() -> Self {
         Self::with_capacity(128)
     }
-
     pub fn observe(&mut self, key: &[u8]) {
         self.total_count = self.total_count.saturating_add(1);
         self.hll.add(key);
         self.bloom.insert(key);
-
         match &self.min_key {
             None => self.min_key = Some(key.to_vec()),
             Some(cur) if key < cur.as_slice() => self.min_key = Some(key.to_vec()),
@@ -61,45 +58,35 @@ impl ZoneMap {
             _ => {}
         }
     }
-
     pub fn observe_null(&mut self) {
         self.total_count = self.total_count.saturating_add(1);
         self.null_count = self.null_count.saturating_add(1);
     }
-
     pub fn min(&self) -> Option<&[u8]> {
         self.min_key.as_deref()
     }
-
     pub fn max(&self) -> Option<&[u8]> {
         self.max_key.as_deref()
     }
-
     pub fn total_count(&self) -> u64 {
         self.total_count
     }
-
     pub fn null_count(&self) -> u64 {
         self.null_count
     }
-
     pub fn non_null_count(&self) -> u64 {
         self.total_count.saturating_sub(self.null_count)
     }
-
     pub fn distinct_estimate(&self) -> u64 {
         self.hll.count()
     }
-
     pub fn bloom(&self) -> &BloomSegment {
         &self.bloom
     }
-
     pub fn block_skip(&self, predicate: &ZonePredicate<'_>) -> ZoneDecision {
         if self.total_count == 0 {
             return ZoneDecision::Skip;
         }
-
         match predicate {
             ZonePredicate::Equals(key) => {
                 if let (Some(min), Some(max)) = (self.min(), self.max()) {
@@ -141,11 +128,9 @@ impl ZoneMap {
             }
         }
     }
-
     pub fn union(&mut self, other: &ZoneMap) {
         self.total_count = self.total_count.saturating_add(other.total_count);
         self.null_count = self.null_count.saturating_add(other.null_count);
-
         match (&self.min_key, &other.min_key) {
             (None, Some(o)) => self.min_key = Some(o.clone()),
             (Some(s), Some(o)) if o < s => self.min_key = Some(o.clone()),
@@ -156,11 +141,9 @@ impl ZoneMap {
             (Some(s), Some(o)) if o > s => self.max_key = Some(o.clone()),
             _ => {}
         }
-
         self.hll.merge(&other.hll);
         let _ = self.bloom.union_inplace(&other.bloom);
     }
-
     pub fn clear(&mut self) {
         self.min_key = None;
         self.max_key = None;
@@ -187,11 +170,9 @@ impl IndexBase for ZoneMap {
     fn name(&self) -> &str {
         "zone_map"
     }
-
     fn kind(&self) -> IndexKind {
         IndexKind::ZoneMap
     }
-
     fn stats(&self) -> IndexStats {
         IndexStats {
             entries: self.total_count as usize,
@@ -202,7 +183,6 @@ impl IndexBase for ZoneMap {
             index_correlation: 0.0,
         }
     }
-
     fn definitely_absent(&self, key_bytes: &[u8]) -> bool {
         <Self as HasBloom>::definitely_absent(self, key_bytes)
     }
@@ -211,7 +191,6 @@ impl IndexBase for ZoneMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn tracks_min_max() {
         let mut zm = ZoneMap::with_capacity(64);
@@ -224,7 +203,6 @@ mod tests {
         assert_eq!(zm.total_count(), 4);
         assert_eq!(zm.null_count(), 0);
     }
-
     #[test]
     fn tracks_nulls_separately() {
         let mut zm = ZoneMap::with_capacity(64);
@@ -236,7 +214,6 @@ mod tests {
         assert_eq!(zm.null_count(), 2);
         assert_eq!(zm.non_null_count(), 2);
     }
-
     #[test]
     fn distinct_estimate_approximates_cardinality() {
         let mut zm = ZoneMap::with_capacity(2000);
@@ -249,7 +226,6 @@ mod tests {
         let est = zm.distinct_estimate();
         assert!(est > 900 && est < 1100);
     }
-
     #[test]
     fn block_skip_equality_out_of_range() {
         let mut zm = ZoneMap::with_capacity(64);
@@ -269,7 +245,6 @@ mod tests {
             ZoneDecision::MustRead
         );
     }
-
     #[test]
     fn block_skip_equality_bloom_prune() {
         let mut zm = ZoneMap::with_capacity(1024);
@@ -281,14 +256,12 @@ mod tests {
             ZoneDecision::Skip | ZoneDecision::MustRead
         ));
     }
-
     #[test]
     fn block_skip_range_non_overlapping() {
         let mut zm = ZoneMap::with_capacity(64);
         zm.observe(&10u32.to_be_bytes());
         zm.observe(&50u32.to_be_bytes());
         zm.observe(&100u32.to_be_bytes());
-
         let lo = 200u32.to_be_bytes();
         let hi = 300u32.to_be_bytes();
         assert_eq!(
@@ -298,7 +271,6 @@ mod tests {
             }),
             ZoneDecision::Skip
         );
-
         let qlo = 40u32.to_be_bytes();
         let qhi = 60u32.to_be_bytes();
         assert_eq!(
@@ -309,7 +281,6 @@ mod tests {
             ZoneDecision::MustRead
         );
     }
-
     #[test]
     fn block_skip_null_predicates() {
         let mut empty_nulls = ZoneMap::with_capacity(64);
@@ -322,7 +293,6 @@ mod tests {
             empty_nulls.block_skip(&ZonePredicate::IsNotNull),
             ZoneDecision::MustRead
         );
-
         let mut all_nulls = ZoneMap::with_capacity(64);
         all_nulls.observe_null();
         all_nulls.observe_null();
@@ -335,7 +305,6 @@ mod tests {
             ZoneDecision::Skip
         );
     }
-
     #[test]
     fn empty_block_skips_everything() {
         let zm = ZoneMap::with_capacity(64);
@@ -351,18 +320,15 @@ mod tests {
             ZoneDecision::Skip
         );
     }
-
     #[test]
     fn union_merges_bounds_and_counts() {
         let mut a = ZoneMap::with_capacity(256);
         a.observe(b"cherry");
         a.observe(b"apple");
         a.observe_null();
-
         let mut b = ZoneMap::with_capacity(256);
         b.observe(b"zebra");
         b.observe(b"banana");
-
         a.union(&b);
         assert_eq!(a.min(), Some(b"apple".as_slice()));
         assert_eq!(a.max(), Some(b"zebra".as_slice()));
@@ -370,7 +336,6 @@ mod tests {
         assert_eq!(a.null_count(), 1);
         assert!(a.distinct_estimate() >= 4);
     }
-
     #[test]
     fn stats_match_observation_counts() {
         let mut zm = ZoneMap::with_capacity(64);
@@ -382,7 +347,6 @@ mod tests {
         assert_eq!(s.kind, IndexKind::ZoneMap);
         assert!(s.has_bloom);
     }
-
     #[test]
     fn clear_resets_all_state() {
         let mut zm = ZoneMap::with_capacity(64);

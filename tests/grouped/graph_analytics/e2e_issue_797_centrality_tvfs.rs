@@ -15,7 +15,6 @@ fn run_centrality(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, f64> {
         unified.columns,
         vec!["node_id".to_string(), "score".to_string()]
     );
-
     let mut map = BTreeMap::new();
     for rec in &unified.records {
         let node = match rec.get("node_id").expect("") {
@@ -73,7 +72,6 @@ fn eigenvector_tvf_ranks_hub_highest_and_is_normalised() {
     }
     let sumsq: f64 = map.values().map(|v| v * v).sum();
     assert!((sumsq - 1.0).abs() < 1e-6);
-
     assert_eq!(
         map,
         run_centrality(
@@ -109,7 +107,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     let db = PersistentDbPath::new("issue_797_centrality_family");
     let rt = db.open_runtime();
     let (hub, _leaves) = build_graph(&rt);
-
     let bet = run_centrality(&rt, "SELECT * FROM betweenness(g)");
     let eig = run_centrality(&rt, "SELECT * FROM eigenvector(g)");
     let pr = run_centrality(&rt, "SELECT * FROM pagerank(g)");

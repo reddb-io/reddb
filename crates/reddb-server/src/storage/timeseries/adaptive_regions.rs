@@ -52,7 +52,6 @@ impl AdaptiveRegionMode {
             _ => None,
         }
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -60,7 +59,6 @@ impl AdaptiveRegionMode {
             Self::OptIn => "opt_in",
         }
     }
-
     pub fn arm_str(self) -> &'static str {
         match self {
             Self::Off => "reference",
@@ -68,7 +66,6 @@ impl AdaptiveRegionMode {
             Self::OptIn => "candidate",
         }
     }
-
     pub fn metric_value(self) -> u8 {
         match self {
             Self::Off => 0,
@@ -120,7 +117,6 @@ impl SeriesFilterValue {
             _ => None,
         }
     }
-
     #[inline]
     pub fn matches(&self, v: &Value) -> bool {
         match (self, v) {
@@ -152,7 +148,6 @@ impl NumericValueKind {
             Self::Float => Value::Float(v as f64),
         }
     }
-
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Float, _) | (_, Self::Float) => Self::Float,
@@ -181,11 +176,9 @@ impl NumericWindowValue {
             value_kind: NumericValueKind::Integer,
         }
     }
-
     pub fn average(&self) -> Option<f64> {
         (self.n > 0).then(|| self.total as f64 / self.n as f64)
     }
-
     #[inline]
     fn push(&mut self, value: i64, kind: NumericValueKind) -> bool {
         let next_total = match self.total.checked_add(i128::from(value)) {
@@ -203,7 +196,6 @@ impl NumericWindowValue {
         self.maximum = Some(self.maximum.map_or(value, |cur| cur.max(value)));
         true
     }
-
     #[inline]
     fn merge(&mut self, other: &NumericWindowValue) -> bool {
         if other.n == 0 {
@@ -228,7 +220,6 @@ impl NumericWindowValue {
         }
         true
     }
-
     pub fn to_json_value(&self) -> crate::serde_json::Value {
         crate::serde_json::json!({
             "n": self.n,
@@ -255,7 +246,6 @@ impl HllWindowValue {
             digest: hll.register_digest_hex(),
         }
     }
-
     pub fn to_json_value(&self) -> crate::serde_json::Value {
         crate::serde_json::json!({
             "precision": self.precision,
@@ -368,7 +358,6 @@ impl RingPayload {
             },
         }
     }
-
     fn clear(&mut self) {
         match self {
             Self::Numeric(v) => *v = NumericWindowValue::empty(),
@@ -378,7 +367,6 @@ impl RingPayload {
             }
         }
     }
-
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Numeric(_) => 0,
@@ -410,7 +398,6 @@ impl RingSlot {
             payload: RingPayload::empty(kind),
         }
     }
-
     fn reset_for_minute(&mut self, minute_idx: u64) {
         self.minute_idx = minute_idx;
         self.valid = true;
@@ -420,12 +407,10 @@ impl RingSlot {
         self.extra_eids.clear();
         self.payload.clear();
     }
-
     fn invalidate(&mut self) {
         self.valid = false;
         self.revision = self.revision.wrapping_add(1);
     }
-
     fn record_eid_build(&mut self, eid: u64) {
         if eid < self.min_eid {
             self.min_eid = eid;
@@ -434,7 +419,6 @@ impl RingSlot {
             self.max_eid = eid;
         }
     }
-
     fn record_eid_extra(&mut self, eid: u64) {
         if self.min_eid == u64::MAX {
             self.min_eid = eid;
@@ -443,12 +427,10 @@ impl RingSlot {
             self.extra_eids.push(eid);
         }
     }
-
     fn contains_eid(&self, eid: u64) -> bool {
         (self.min_eid != u64::MAX && eid >= self.min_eid && eid <= self.max_eid)
             || self.extra_eids.contains(&eid)
     }
-
     fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.payload.heap_bytes()
@@ -480,7 +462,6 @@ impl EdgeMinute {
             extra_eids: Vec::new(),
         }
     }
-
     fn push_build(&mut self, eid: u64, pt: EdgePoint) {
         if eid < self.min_eid {
             self.min_eid = eid;
@@ -490,7 +471,6 @@ impl EdgeMinute {
         }
         self.points.push(pt);
     }
-
     fn push_append(&mut self, eid: u64, pt: EdgePoint) {
         if self.min_eid == u64::MAX {
             self.min_eid = eid;
@@ -500,7 +480,6 @@ impl EdgeMinute {
         }
         self.points.push(pt);
     }
-
     fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.points.len() * std::mem::size_of::<EdgePoint>()
@@ -551,14 +530,12 @@ impl CachedRegion {
             edge_minutes: BTreeMap::new(),
         }
     }
-
     fn record_seen_minute(&mut self, minute_idx: u64) {
         self.max_seen_minute = Some(
             self.max_seen_minute
                 .map_or(minute_idx, |cur| cur.max(minute_idx)),
         );
     }
-
     fn estimated_bytes(&self) -> usize {
         let ring_bytes: usize = self.ring.iter().map(RingSlot::estimated_bytes).sum();
         let edge_bytes: usize = self
@@ -571,15 +548,12 @@ impl CachedRegion {
             + ring_bytes
             + edge_bytes
     }
-
     fn slot_mut(&mut self, minute_idx: u64) -> &mut RingSlot {
         &mut self.ring[(minute_idx as usize) % ADAPTIVE_RING_SLOTS]
     }
-
     fn slot(&self, minute_idx: u64) -> &RingSlot {
         &self.ring[(minute_idx as usize) % ADAPTIVE_RING_SLOTS]
     }
-
     fn retain_active_edges(
         &mut self,
         left_edge: Option<u64>,
@@ -696,7 +670,6 @@ impl EngineState {
     fn recompute_bytes(&mut self) {
         self.bytes_used = self.slots.values().map(CachedRegion::estimated_bytes).sum();
     }
-
     fn evict_for_budget(&mut self, max_slots: usize, bytes_cap: usize, counters: &EngineCounters) {
         while self.slots.len() > max_slots
             || (self.bytes_used > bytes_cap && !self.slots.is_empty())
@@ -715,7 +688,6 @@ impl EngineState {
             GLOBAL_COUNTERS.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
-
     fn enforce_observer_cap(&mut self) {
         if self.observers.len() <= MAX_OBSERVER_ENTRIES {
             return;
@@ -803,7 +775,6 @@ fn resolve_config(
             }
         }
     }
-
     let mut cfg = AdaptiveRegionConfig::default();
     if let Some(val) = store.get_config(CONFIG_MODE_KEY) {
         match val {
@@ -849,7 +820,6 @@ fn resolve_config(
             cfg.hll_min_rows = n;
         }
     }
-
     if let Some((ptr, backing_rev, ckpt_revs)) = rev_sig {
         *engine.config_cache.lock() = Some(CachedConfigEntry {
             red_config_ptr: ptr,
@@ -1272,7 +1242,6 @@ fn raw_window_scan(
     let mut seen = 0u64;
     let mut cancelled = false;
     let mut unsupported_value = false;
-
     match req.kind {
         AdaptiveWindowKind::Numeric => {
             let mut agg = NumericWindowValue::empty();
@@ -1424,7 +1393,6 @@ fn build_region_from_source(
         next_eid_watermark,
         tick,
     );
-
     let lo_min = decomp.left_edge_min.unwrap_or(decomp.first_full_min);
     let hi_min = decomp
         .right_edge_min
@@ -1446,7 +1414,6 @@ fn build_region_from_source(
         .edge_minutes
         .entry(upcoming_tail_min)
         .or_insert_with(EdgeMinute::new);
-
     let schema = manager.column_schema();
     let cols = resolve_columns(
         schema.as_deref().map(Vec::as_slice),
@@ -1461,7 +1428,6 @@ fn build_region_from_source(
     let mut abort_build = false;
     let mut full_minute_rows = 0u64;
     let mut max_eid = 0u64;
-
     manager
         .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
             if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
@@ -1491,7 +1457,6 @@ fn build_region_from_source(
             if m < lo_min || (m > hi_min && m != upcoming_tail_min) {
                 return true;
             }
-
             if m >= decomp.first_full_min && m < decomp.last_full_min {
                 let slot = region.slot_mut(m);
                 slot.record_eid_build(raw_id);
@@ -1540,7 +1505,6 @@ fn build_region_from_source(
             true
         })
         .map_err(RedDBError::from)?;
-
     if cancelled {
         cancel.check()?;
     }
@@ -1651,15 +1615,12 @@ fn sync_and_evaluate_region(
         req.series_column.as_deref(),
         &req.value_column,
     );
-
     let tail_edge_start = decomp.right_edge_min.unwrap_or(decomp.last_full_min);
     let upcoming_tail_min = decomp
         .right_edge_min
         .map(|m| m.saturating_add(1))
         .unwrap_or(decomp.last_full_min);
-
     let mut new_max_eid = region.max_entity_id;
-
     if backing_changed || current_ckpts != region.checkpoint_revisions {
         let mut prefetched_entities: Option<Vec<(EntityId, Option<UnifiedEntity>)>> = None;
         let changed_ids = if !backing_changed {
@@ -1737,7 +1698,6 @@ fn sync_and_evaluate_region(
             prefetched_entities = Some(fetched);
             found
         };
-
         let mut suffix_applied = false;
         let items: Vec<(EntityId, Option<UnifiedEntity>)> = match prefetched_entities {
             Some(fetched) => fetched,
@@ -1759,7 +1719,6 @@ fn sync_and_evaluate_region(
         }) {
             return Ok(None);
         }
-
         for (eid, ent_opt) in items {
             let raw_id = eid.raw();
             let Some(entity) = ent_opt else {
@@ -1771,14 +1730,12 @@ fn sync_and_evaluate_region(
                 region.edge_minutes.clear();
                 continue;
             };
-
             let ts = match extract_entity_ts_if_matching(&entity, req, cols) {
                 Ok(Some(ts)) => ts,
                 Ok(None) => continue,
                 Err(()) => return Ok(None),
             };
             let m = ts / ADAPTIVE_SEGMENT_NS;
-
             if raw_id > region.max_entity_id && entity.xmax == 0 {
                 if raw_id > new_max_eid {
                     new_max_eid = raw_id;
@@ -1954,7 +1911,6 @@ fn sync_and_evaluate_region(
             return Ok(None);
         }
     }
-
     region.retain_active_edges(
         decomp.left_edge_min,
         decomp.right_edge_min,
@@ -2047,7 +2003,6 @@ fn refill_minutes_from_source(
     let mut seen = 0u64;
     let mut cancelled = false;
     let mut abort = false;
-
     manager
         .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
             if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
@@ -2122,7 +2077,6 @@ fn refill_minutes_from_source(
             true
         })
         .map_err(RedDBError::from)?;
-
     if cancelled {
         cancel.check()?;
     }
@@ -2256,7 +2210,6 @@ pub fn evaluate_window(
         st.last_query = Some(outcome.clone());
         return Ok(Some(outcome));
     }
-
     let key = RegionKey {
         table: req.table.clone(),
         manager_ptr: Arc::as_ptr(&manager) as usize,
@@ -2285,7 +2238,6 @@ pub fn evaluate_window(
         let obs = st.observers.entry(key.clone()).or_default();
         let qualified = obs.observe_and_check(tick);
         st.enforce_observer_cap();
-
         let existing = st.slots.remove(&key).filter(|region| {
             region
                 .manager_weak
@@ -2461,7 +2413,6 @@ pub fn evaluate_window(
             }
         }
     };
-
     engine.state.lock().last_query = Some(outcome.clone());
     Ok(Some(outcome))
 }
@@ -2506,16 +2457,13 @@ mod b78c_tests {
     use super::*;
     use crate::api::RedDBOptions;
     use crate::RedDBRuntime;
-
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
         rt.exec(sql)
     }
-
     fn canonical_json(v: crate::serde_json::Value) -> crate::serde_json::Value {
         let s = crate::serde_json::to_string(&v).expect("");
         crate::serde_json::from_str(&s).expect("")
     }
-
     fn query_adaptive_json(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
         let res = exec(rt, sql);
         let text = match res.result.records.first().and_then(|r| r.get("j")) {
@@ -2524,7 +2472,6 @@ mod b78c_tests {
         };
         crate::serde_json::from_str(&text).unwrap_or_else(|e| panic!("{sql} {e} {text}"))
     }
-
     fn configure_adaptive(rt: &RedDBRuntime, mode: &str, hll_enabled: bool, hll_min_rows: u64) {
         exec(rt, &format!("SET CONFIG {CONFIG_MODE_KEY} = '{mode}'"));
         exec(rt, &format!("SET CONFIG {CONFIG_SLOTS_KEY} = 2"));
@@ -2539,22 +2486,18 @@ mod b78c_tests {
         );
         exec(rt, "SELECT TS_ADAPTIVE_RESET() AS j");
     }
-
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::Duration;
-
     thread_local! {
         static SNAPSHOT_PAUSE: std::cell::Cell<Option<(Sender<()>, Receiver<()>)>> =
             const { std::cell::Cell::new(None) };
     }
-
     pub(super) fn pause_after_snapshot() {
         if let Some((ready, resume)) = SNAPSHOT_PAUSE.take() {
             ready.send(()).expect("");
             resume.recv_timeout(Duration::from_secs(10)).expect("");
         }
     }
-
     fn race_window(mode: &str, kind: &str, warm: usize, mutation: &str) {
         let rt = RedDBRuntime::mem();
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
@@ -2627,14 +2570,11 @@ mod b78c_tests {
             assert_eq!(repeated["served"].as_str(), Some("raw"));
         }
     }
-
     const APPEND: &str = "INSERT INTO samples (id,series,ts,val) VALUES (3,0,130000000000,33)";
-
     #[test]
     fn b142_admission_rejects_invisible_append() {
         race_window("opt_in", "numeric", 2, APPEND);
     }
-
     #[test]
     fn b142_hit_rejects_invisible_append_and_future_edge() {
         race_window("opt_in", "numeric", 3, APPEND);
@@ -2645,19 +2585,16 @@ mod b78c_tests {
             "INSERT INTO samples (id,series,ts,val) VALUES (3,0,145000000000,33)",
         );
     }
-
     #[test]
     fn b142_old_reader_cannot_reuse_a_newer_readers_slot() {
         race_window("opt_in", "numeric", 3, "newer reader");
     }
-
     #[test]
     fn b142_shadow_and_hll_reject_invisible_versions() {
         race_window("shadow", "numeric", 3, APPEND);
         race_window("shadow", "hll", 2, APPEND);
         race_window("opt_in", "hll", 3, APPEND);
     }
-
     #[test]
     fn b142_update_delete_and_ttl_fail_closed() {
         for mutation in [
@@ -2668,7 +2605,6 @@ mod b78c_tests {
             race_window("opt_in", "numeric", 3, mutation);
         }
     }
-
     #[test]
     fn b78c_minute_rollover_zero_destructive_rebuilds_numeric_and_hll() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("b78c_rollover.rdb");
@@ -2676,7 +2612,6 @@ mod b78c_tests {
             &rt,
             "CREATE HYPERTABLE panel TIME_COLUMN ts CHUNK_INTERVAL '1m'",
         );
-
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
@@ -2701,7 +2636,6 @@ mod b78c_tests {
                 }
             }
         }
-
         let db = rt.db();
         let manager = db.store().get_collection("panel").unwrap();
         for (kind_str, col, hll_on, hll_min) in [
@@ -2710,7 +2644,6 @@ mod b78c_tests {
         ] {
             configure_adaptive(&rt, "opt_in", hll_on, hll_min);
             let mut next_ts_offset = 3600u64;
-
             for step in 0..12u64 {
                 let hi = t0 + window_ns + step * step_ns;
                 let lo = hi - window_ns;
@@ -2734,7 +2667,6 @@ mod b78c_tests {
                         ),
                     );
                 }
-
                 for series in 0..2i64 {
                     let sql = format!(
                         "SELECT TS_ADAPTIVE_WINDOW('panel', 'ts', 'series', {series}, '{col}', {lo}, {hi}, '{kind_str}', 14) AS j"
@@ -2766,7 +2698,6 @@ mod b78c_tests {
                     );
                     assert_eq!(out["value"], raw);
                 }
-
                 if step % 2 == 0 {
                     let mut vals = Vec::new();
                     for series in 0..2i64 {
@@ -2788,7 +2719,6 @@ mod b78c_tests {
                     );
                 }
             }
-
             let stats = stats_snapshot_for_db(&db);
             assert_eq!(stats.destructive_rebuilds, 0);
             assert!(stats.suffix_updates > 0);
@@ -2799,7 +2729,6 @@ mod b78c_tests {
             }
         }
     }
-
     #[test]
     fn b78c_append_only_checkpoint_survives_backing_revision_bump() {
         let dir = tempfile::tempdir().unwrap();
@@ -2812,7 +2741,6 @@ mod b78c_tests {
             &rt,
             "CREATE HYPERTABLE panel TIME_COLUMN ts CHUNK_INTERVAL '1m'",
         );
-
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
@@ -2833,11 +2761,9 @@ mod b78c_tests {
             ),
         );
         rt.checkpoint().unwrap();
-
         let db = rt.db();
         let manager = db.store().get_collection("panel").unwrap();
         assert!(manager.has_backing());
-
         configure_adaptive(&rt, "opt_in", true, 100);
         for step in 0..3u64 {
             let hi = t0 + window_ns + step * step_ns;
@@ -2855,7 +2781,6 @@ mod b78c_tests {
                 assert_eq!(out_hll["served"].as_str(), Some("candidate"));
             }
         }
-
         let backing_rev_before = manager.backing_revision();
         let admissions_before = stats_snapshot_for_db(&db).admissions;
         for step in 3..8u64 {
@@ -2877,7 +2802,6 @@ mod b78c_tests {
             if step == 4 || step == 6 {
                 rt.checkpoint().unwrap();
             }
-
             let hi = t0 + window_ns + step * step_ns;
             let lo = hi - window_ns;
             for (kind_str, col, kind) in [
@@ -2913,7 +2837,6 @@ mod b78c_tests {
                 assert_eq!(out["value"], raw);
             }
         }
-
         assert!(manager.backing_revision() > backing_rev_before);
         let stats = stats_snapshot_for_db(&db);
         assert_eq!(stats.admissions, admissions_before);
@@ -2922,7 +2845,6 @@ mod b78c_tests {
         assert!(stats.suffix_updates > 0);
         assert!(stats.hits >= 12);
     }
-
     #[test]
     fn b78c_negative_controls_late_arrival_dml_and_open_tx_zero_divergence() {
         let dir = tempfile::tempdir().unwrap();
@@ -2935,7 +2857,6 @@ mod b78c_tests {
             &rt,
             "CREATE TABLE mutable_ts (id INT PRIMARY KEY, series INT, ts BIGINT, val INT)",
         );
-
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
@@ -2955,9 +2876,7 @@ mod b78c_tests {
             ),
         );
         rt.checkpoint().unwrap();
-
         configure_adaptive(&rt, "opt_in", false, 8192);
-
         let assert_exact = |lo: u64, hi: u64, label: &str| {
             let out = query_adaptive_json(
                 &rt,
@@ -3033,13 +2952,11 @@ mod b78c_tests {
         exec(&rt, "ROLLBACK");
         assert_exact(hi6 - window_ns, hi6, "after_rollback");
     }
-
     #[test]
     fn b116_ts_adaptive_window_preserves_numeric_looking_text_keys_literal_param_and_modes() {
         use crate::runtime::query_request::{
             ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
         };
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b116_numeric_text.rdb");
         let opts = RedDBOptions::persistent(&path)
@@ -3056,13 +2973,11 @@ mod b78c_tests {
             &rt,
             "CREATE TABLE b116_int_tbl (id INT PRIMARY KEY, series INT, ts BIGINT, val INT)",
         );
-
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
         let text_series: [(&str, i64); 5] =
             [("0", 11), ("00", 23), ("01", 37), ("1", 53), ("dev0", 71)];
-
         let mut text_id = 1i64;
         for (series, mult) in text_series {
             let mut text_rows = Vec::new();
@@ -3090,7 +3005,6 @@ mod b78c_tests {
                 ),
             );
         }
-
         let mut int_id = 1i64;
         for (series, mult) in [(0i64, 101i64), (1i64, 211i64)] {
             let mut int_rows = Vec::new();
@@ -3108,7 +3022,6 @@ mod b78c_tests {
                 ),
             );
         }
-
         let sql_oracle_text = |table: &str,
                                ts_col: &str,
                                s_col: &str,
@@ -3136,7 +3049,6 @@ mod b78c_tests {
             };
             (n, total)
         };
-
         let sql_oracle_int = |key: i64, lo: u64, hi: u64| -> (i64, i64) {
             let res = exec(
                 &rt,
@@ -3157,7 +3069,6 @@ mod b78c_tests {
             };
             (n, total)
         };
-
         let run_param_adaptive =
             |reg: &PreparedRegistry, sql: &str, params: Vec<ParamValue>| -> serde_json::Value {
                 let res = QueryRequestExecutor::new(&rt, reg)
@@ -3171,7 +3082,6 @@ mod b78c_tests {
         for mode in ["off", "shadow", "opt_in"] {
             exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
             configure_adaptive(&rt, mode, mode != "off", 100);
-
             let reg = PreparedRegistry::new();
             let param_ts_sql =
                 "SELECT TS_ADAPTIVE_WINDOW('b116_ts', 'timestamp', 'metric', $1, 'value', $2, $3, 'numeric', 14) AS j";
@@ -3205,7 +3115,6 @@ mod b78c_tests {
                     if mode == "opt_in" && lit_ts["served"].as_str() == Some("candidate") {
                         saw_candidate_ts = true;
                     }
-
                     let (exp_txt_n, exp_txt_sum) =
                         sql_oracle_text("b116_text_tbl", "ts", "series", key, "val", lo, hi);
                     assert_eq!((exp_txt_n, exp_txt_sum), (exp_ts_n, exp_ts_sum));
@@ -3241,7 +3150,6 @@ mod b78c_tests {
                             .or_else(|| p_ts["value"]["total"].as_i64()),
                         Some(exp_sum)
                     );
-
                     let p_txt = run_param_adaptive(
                         &reg,
                         param_text_sql,
@@ -3271,7 +3179,6 @@ mod b78c_tests {
                     ),
                 );
                 assert_eq!(lit_ts_int["value"]["n"].as_i64(), Some(0));
-
                 let p_txt_int = run_param_adaptive(
                     &reg,
                     param_text_sql,
@@ -3293,7 +3200,6 @@ mod b78c_tests {
                     );
                     assert_eq!(lit_int["value"]["n"].as_i64(), Some(exp_n));
                     assert_eq!(lit_int["value"]["total"].as_i64(), Some(exp_sum));
-
                     let p_int = run_param_adaptive(
                         &reg,
                         param_int_sql,
@@ -3317,7 +3223,6 @@ mod b78c_tests {
                 );
                 assert_eq!(p_int_text["value"]["n"].as_i64(), Some(0));
             }
-
             if mode == "opt_in" {
                 exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
                 exec(

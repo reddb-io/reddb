@@ -165,7 +165,6 @@ impl RedDBRuntime {
             ))
         }
     }
-
     fn check_binary_payload_size(&self, length: usize) -> Result<(), QueryBufferError> {
         let wire_limit =
             reddb_wire::redwire::MAX_FRAME_SIZE as usize - reddb_wire::redwire::FRAME_HEADER_SIZE;
@@ -205,7 +204,6 @@ fn visit_binary_values(
 mod tests {
     use super::*;
     use crate::storage::memory_pools::MemoryPool;
-
     fn admitted(
         runtime: &RedDBRuntime,
         result: &RuntimeQueryResult,
@@ -215,11 +213,9 @@ mod tests {
             BinaryQueryResponse::Existing(_) => panic!(),
         }
     }
-
     fn fixture() -> RuntimeQueryResult {
         RuntimeQueryResult::ok_records("select".into(), vec![], vec![], "select")
     }
-
     #[test]
     fn binary_encoding_preserves_projected_schema_overflow_and_heterogeneous_rows() {
         let runtime = RedDBRuntime::mem();
@@ -295,7 +291,6 @@ mod tests {
         let buffer = admitted(&runtime, &result).unwrap();
         assert_eq!(u16::from_le_bytes([buffer[5], buffer[6]]), 2);
     }
-
     #[test]
     fn binary_metadata_admission_counts_schema_names_not_available_values() {
         let runtime = RedDBRuntime::mem();
@@ -338,7 +333,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn binary_result_budget_is_shared_and_owned_through_slices() {
         let runtime = RedDBRuntime::with_options(
@@ -397,7 +391,6 @@ mod tests {
                 <= runtime.memory_budget().resolved_bytes
         );
     }
-
     #[test]
     fn binary_json_and_result_limits_use_encoded_size_and_release_metadata() {
         let runtime = RedDBRuntime::with_pool_and_limits(

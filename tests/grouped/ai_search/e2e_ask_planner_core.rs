@@ -53,7 +53,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -70,10 +69,8 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         "CREATE TABLE orders (id TEXT PRIMARY KEY, sku TEXT) WITH CONTEXT INDEX ON (id, sku)",
     );
     exec(&rt, "INSERT INTO orders (id, sku) VALUES ('o1', 'WIDGET')");
-
     configure_planner(&rt);
     rt.exec("SET CONFIG ai.ask.planner_model = 'planner-mini'");
-
     let result = rt.exec("ASK 'who owns passport FDD-1?' STRICT OFF LIMIT 5");
     let record = result.result.records.first().expect("");
     let answer = text(record, "answer").expect("");
@@ -131,7 +128,6 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -148,7 +144,6 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
         .execute_query("ASK 'who owns passport_number PT-9?' STEPS 3 STRICT OFF")
         .unwrap_or_else(|err| panic!("{err:?} {} {:?}", stub.request_count(), stub.chat_bodies()));
     let record = result.result.records.first().expect("");
-
     assert_eq!(
         text(record, "answer").as_deref(),
         Some("Passport PT-9 belongs to Alice [^1]")
@@ -308,7 +303,6 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -346,7 +340,6 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -360,7 +353,6 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     configure_planner(&rt);
     let result = rt.exec("ASK 'find passport_number PT-9' STEPS 1 STRICT OFF");
     let record = result.result.records.first().expect("");
-
     assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));
     assert_eq!(record.get("executed_steps"), Some(&Value::Integer(0)));
     assert_eq!(
@@ -381,7 +373,6 @@ fn multi_collection_question_executes_global_any_candidate() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -401,11 +392,9 @@ fn multi_collection_question_executes_global_any_candidate() {
         &rt,
         "INSERT INTO trips (id, passport, city) VALUES ('tr9', 'FDD-9', 'Lisbon')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'what records mention passport FDD-9?' STRICT OFF LIMIT 10");
     let record = result.result.records.first().expect("");
-
     let executed_query = text(record, "executed_query").expect("");
     assert_eq!(executed_query, "SELECT * WHERE passport = 'FDD-9'");
     let sources_count = match record.get("sources_count") {
@@ -431,7 +420,6 @@ fn mutating_candidate_is_refused_and_never_executed() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -442,7 +430,6 @@ fn mutating_candidate_is_refused_and_never_executed() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'delete traveler passport FDD-1' STRICT OFF");
     let record = result.result.records.first().expect("");
@@ -463,7 +450,6 @@ fn ungrounded_synthesis_stops_after_planning() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -474,18 +460,15 @@ fn ungrounded_synthesis_stops_after_planning() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'quantum dragons volcano wibble' STRICT OFF");
     let record = result.result.records.first().expect("");
-
     assert_eq!(
         record.get("no_matching_sources"),
         Some(&Value::Boolean(true))
     );
     let answer = text(record, "answer").expect("");
     assert!(answer.contains("No matching sources"));
-
     assert_eq!(stub.chat_bodies().len(), 1);
 }
 
@@ -501,7 +484,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -513,7 +495,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         "INSERT INTO incidents (id, title, day) VALUES \
            ('i1', 'checkout outage', 'yesterday'), ('i2', 'latency spike', 'yesterday')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'summarise the incidents from yesterday' STRICT OFF LIMIT 5");
     let record = result.result.records.first().expect("");
@@ -549,7 +530,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -559,7 +539,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         &rt,
         "INSERT INTO orders (id, sku) VALUES ('o1', 'WIDGET'), ('o2', 'GADGET')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'how would I capture events from orders into a queue?' STRICT OFF");
     let record = result.result.records.first().expect("");
@@ -615,7 +594,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -626,7 +604,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'who owns passport FDD-1?' PLAN STRICT OFF");
     let record = result.result.records.first().expect("");
@@ -660,7 +637,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -671,7 +647,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("EXPLAIN ASK 'who owns passport FDD-1?' STRICT OFF");
     let record = result.result.records.first().expect("");
@@ -705,7 +680,6 @@ impl ScriptedStub {
         let server_bodies = Arc::clone(&chat_bodies);
         let mut queue: VecDeque<String> = chat_responses.into();
         let mut last = "(no scripted response) [^1]".to_string();
-
         let handle = thread::spawn(move || {
             while !server_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -729,7 +703,6 @@ impl ScriptedStub {
                 }
             }
         });
-
         Self {
             addr,
             shutdown,
@@ -738,15 +711,12 @@ impl ScriptedStub {
             handle: Some(handle),
         }
     }
-
     fn addr(&self) -> SocketAddr {
         self.addr
     }
-
     fn request_count(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }
-
     fn chat_bodies(&self) -> Vec<String> {
         self.chat_bodies.lock().expect("").clone()
     }

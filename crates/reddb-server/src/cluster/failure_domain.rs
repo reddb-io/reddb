@@ -46,7 +46,6 @@ impl SpreadLevel {
             custom => Self::Custom(custom.to_owned()),
         })
     }
-
     pub fn as_key(&self) -> &str {
         match self {
             Self::Region => FAILURE_DOMAIN_KEY_REGION,
@@ -141,7 +140,6 @@ impl FailureDomainMap {
         }
         Ok(Self { labels })
     }
-
     pub fn parse_member_spec(spec: &str) -> Result<Self, FailureDomainParseError> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -161,7 +159,6 @@ impl FailureDomainMap {
         );
         Ok(map)
     }
-
     pub fn parse_cluster_env(raw: &str) -> Result<BTreeMap<String, Self>, FailureDomainParseError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -176,7 +173,6 @@ impl FailureDomainMap {
         } else {
             vec![trimmed]
         };
-
         let mut parsed = BTreeMap::new();
         for entry in entries {
             let (node_id, domains) = parse_cluster_env_entry(entry)?;
@@ -187,35 +183,27 @@ impl FailureDomainMap {
         }
         Ok(parsed)
     }
-
     pub fn region(&self) -> Option<&str> {
         self.get(FAILURE_DOMAIN_KEY_REGION)
     }
-
     pub fn zone(&self) -> Option<&str> {
         self.get(FAILURE_DOMAIN_KEY_ZONE)
     }
-
     pub fn rack(&self) -> Option<&str> {
         self.get(FAILURE_DOMAIN_KEY_RACK)
     }
-
     pub fn host(&self) -> Option<&str> {
         self.get(FAILURE_DOMAIN_KEY_HOST)
     }
-
     pub fn disk(&self) -> Option<&str> {
         self.get(FAILURE_DOMAIN_KEY_DISK)
     }
-
     pub fn get(&self, key: &str) -> Option<&str> {
         self.labels.get(key).map(String::as_str)
     }
-
     pub fn domain_value(&self, spread_key: &str) -> Option<&str> {
         self.get(spread_key)
     }
-
     pub fn shares_domain(&self, other: &Self, spread_key: &str) -> bool {
         match (
             self.domain_value(spread_key),
@@ -225,19 +213,15 @@ impl FailureDomainMap {
             _ => false,
         }
     }
-
     pub fn as_map(&self) -> &BTreeMap<String, String> {
         &self.labels
     }
-
     pub fn into_map(self) -> BTreeMap<String, String> {
         self.labels
     }
-
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty()
     }
-
     pub fn len(&self) -> usize {
         self.labels.len()
     }
@@ -416,11 +400,9 @@ impl MemberLayoutView {
     pub fn is_active_data_member(&self) -> bool {
         !self.is_witness && self.is_active && !self.is_draining
     }
-
     pub fn is_active_voter(&self) -> bool {
         self.is_voter && self.is_active && !self.is_draining
     }
-
     fn is_in_permitted_regions(&self, permitted_regions: Option<&BTreeSet<String>>) -> bool {
         match permitted_regions {
             None => true,
@@ -580,19 +562,16 @@ pub fn validate_cluster_layout(
     }
     validate_unique_node_ids(members)?;
     validate_unique_grpc_addresses(members)?;
-
     let active_members: Vec<&MemberLayoutView> = members
         .iter()
         .filter(|member| member.is_active && !member.is_draining)
         .collect();
     validate_no_shared_disks_across_hosts(&active_members)?;
-
     let active_voters: Vec<&MemberLayoutView> = members
         .iter()
         .filter(|member| member.is_active_voter())
         .collect();
     validate_voter_count(active_voters.len(), constraint.allow_single_node_dev)?;
-
     let active_data_members: Vec<&MemberLayoutView> = members
         .iter()
         .filter(|member| member.is_active_data_member())
@@ -603,7 +582,6 @@ pub fn validate_cluster_layout(
             available: active_data_members.len(),
         });
     }
-
     if let Some(spread_key) = constraint.spread_key.as_deref() {
         validate_required_spread_labels(&active_data_members, spread_key)?;
         validate_required_spread_labels(&active_voters, spread_key)?;
@@ -616,7 +594,6 @@ pub fn validate_cluster_layout(
             validate_distinct_voter_domains(&active_voters, spread_key)?;
         }
     }
-
     Ok(())
 }
 
@@ -630,7 +607,6 @@ pub fn validate_collection_placement(
         return Err(LayoutRejection::ZeroReplicationFactor);
     }
     validate_unique_node_ids(members)?;
-
     let eligible: Vec<&MemberLayoutView> = members
         .iter()
         .filter(|member| {
@@ -638,19 +614,16 @@ pub fn validate_collection_placement(
         })
         .collect();
     validate_no_shared_disks_across_hosts(&eligible)?;
-
     if eligible.len() < replication_factor {
         return Err(LayoutRejection::InsufficientDataMembers {
             required: replication_factor,
             available: eligible.len(),
         });
     }
-
     if let Some(key) = spread_key {
         validate_required_spread_labels(&eligible, key)?;
         validate_distinct_data_domains(&eligible, key, replication_factor)?;
     }
-
     Ok(())
 }
 
@@ -661,7 +634,6 @@ pub fn validate_drain_feasibility(
     spread_key: Option<&str>,
 ) -> Result<(), LayoutRejection> {
     validate_unique_node_ids(members)?;
-
     let draining_member = members
         .iter()
         .find(|member| member.node_id == draining_node_id);
@@ -673,7 +645,6 @@ pub fn validate_drain_feasibility(
         .iter()
         .filter(|member| member.node_id != draining_node_id && member.is_active_voter())
         .count();
-
     if max_placed_rf > 0 {
         if remaining_data_members.len() < max_placed_rf {
             return Err(LayoutRejection::DrainWouldViolateReplication {
@@ -695,7 +666,6 @@ pub fn validate_drain_feasibility(
             }
         }
     }
-
     let draining_is_voter = draining_member.is_some_and(|member| member.is_voter);
     if draining_is_voter && remaining_voter_count < MIN_HA_VOTER_COUNT {
         return Err(LayoutRejection::DrainWouldBreakVoterQuorum {
@@ -703,7 +673,6 @@ pub fn validate_drain_feasibility(
             remaining_voters: remaining_voter_count,
         });
     }
-
     Ok(())
 }
 
@@ -718,7 +687,6 @@ pub fn select_strict_spread_mirrors(
         return Err(LayoutRejection::ZeroReplicationFactor);
     }
     validate_unique_node_ids(members)?;
-
     let eligible: Vec<&MemberLayoutView> = members
         .iter()
         .filter(|member| {
@@ -726,7 +694,6 @@ pub fn select_strict_spread_mirrors(
         })
         .collect();
     validate_no_shared_disks_across_hosts(&eligible)?;
-
     let Some(owner) = eligible
         .iter()
         .copied()
@@ -737,33 +704,27 @@ pub fn select_strict_spread_mirrors(
             available: eligible.len(),
         });
     };
-
     if eligible.len() < replication_factor {
         return Err(LayoutRejection::InsufficientDataMembers {
             required: replication_factor,
             available: eligible.len(),
         });
     }
-
     if let Some(key) = spread_key {
         validate_required_spread_labels(&eligible, key)?;
     }
-
     let mirror_count_required = replication_factor - 1;
     if mirror_count_required == 0 {
         return Ok(Vec::new());
     }
-
     let mut candidates: Vec<&MemberLayoutView> = eligible
         .into_iter()
         .filter(|member| member.node_id != owner_id)
         .collect();
     candidates.sort_by(|left, right| left.node_id.cmp(&right.node_id));
-
     let mut used_spread_values: BTreeSet<&str> = BTreeSet::new();
     let mut used_hosts: BTreeSet<&str> = BTreeSet::new();
     let mut used_disks: BTreeSet<&str> = BTreeSet::new();
-
     if let Some(key) = spread_key {
         let owner_domain = owner
             .failure_domains
@@ -777,11 +738,9 @@ pub fn select_strict_spread_mirrors(
     if let Some(disk) = owner.failure_domains.disk() {
         used_disks.insert(disk);
     }
-
     let mut chosen: Vec<String> = Vec::with_capacity(mirror_count_required);
     let mut chosen_ids: BTreeSet<&str> = BTreeSet::new();
     chosen_ids.insert(owner.node_id.as_str());
-
     while chosen.len() < mirror_count_required {
         let next = pick_next_strict_mirror(
             &candidates,
@@ -804,7 +763,6 @@ pub fn select_strict_spread_mirrors(
                 available: chosen.len() + 1,
             });
         };
-
         chosen_ids.insert(selected.node_id.as_str());
         chosen.push(selected.node_id.clone());
         if let Some(key) = spread_key {
@@ -825,7 +783,6 @@ pub fn select_strict_spread_mirrors(
             used_disks.insert(disk);
         }
     }
-
     assert_eq!(
         chosen.len(),
         mirror_count_required,
@@ -842,7 +799,6 @@ pub fn select_strict_spread_mirrors(
             "invariant: all replicas must occupy distinct spread_key domains"
         );
     }
-
     Ok(chosen)
 }
 
@@ -1025,11 +981,9 @@ fn validate_distinct_voter_domains(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn domains(spec: &str) -> FailureDomainMap {
         FailureDomainMap::parse_member_spec(spec).expect("")
     }
-
     fn data_voter(node_id: &str, port: u16, spec: &str) -> MemberLayoutView {
         MemberLayoutView {
             node_id: node_id.to_owned(),
@@ -1041,7 +995,6 @@ mod tests {
             failure_domains: domains(spec),
         }
     }
-
     fn witness_voter(node_id: &str, port: u16, spec: &str) -> MemberLayoutView {
         MemberLayoutView {
             node_id: node_id.to_owned(),
@@ -1053,17 +1006,14 @@ mod tests {
             failure_domains: domains(spec),
         }
     }
-
     #[test]
     fn parses_shorthand_structured_and_cluster_env_and_rejects_malformed() {
         let host_only = FailureDomainMap::parse_member_spec("h1").expect("");
         assert_eq!(host_only.host(), Some("h1"));
         assert_eq!(host_only.disk(), None);
-
         let host_disk = FailureDomainMap::parse_member_spec("h1/nvme0").expect("");
         assert_eq!(host_disk.host(), Some("h1"));
         assert_eq!(host_disk.disk(), Some("nvme0"));
-
         let structured = FailureDomainMap::parse_member_spec(
             "region=us-east-1,zone=us-east-1a,rack=r01,host=h1,disk=d1,custom_tier-1=gold",
         )
@@ -1075,12 +1025,10 @@ mod tests {
         assert_eq!(structured.disk(), Some("d1"));
         assert_eq!(structured.get("custom_tier-1"), Some("gold"));
         assert_eq!(structured.domain_value("zone"), Some("us-east-1a"));
-
         let peer = domains("region=us-east-1,zone=us-east-1b,host=h2");
         assert!(structured.shares_domain(&peer, "region"));
         assert!(!structured.shares_domain(&peer, "zone"));
         assert!(!structured.shares_domain(&peer, "disk"));
-
         assert_eq!(SpreadLevel::parse("zone").expect(""), SpreadLevel::Zone);
         assert_eq!(
             SpreadLevel::parse("power_shelf").expect(""),
@@ -1137,7 +1085,6 @@ mod tests {
             assert!(FailureDomainMap::parse_cluster_env(bad_env).is_err());
         }
     }
-
     #[test]
     fn validate_cluster_layout_rejects_impossible_topologies() {
         let valid_3 = vec![
@@ -1217,7 +1164,6 @@ mod tests {
             validate_cluster_layout(&two_voters, &rf2_distinct_voters),
             Err(LayoutRejection::EvenOrInsufficientVoters { voter_count: 2 })
         );
-
         let mut four_voters = valid_3.clone();
         four_voters.push(data_voter(
             "n4",
@@ -1228,7 +1174,6 @@ mod tests {
             validate_cluster_layout(&four_voters, &constraint),
             Err(LayoutRejection::EvenOrInsufficientVoters { voter_count: 4 })
         );
-
         let single_node = vec![data_voter("n1", 5001, "zone=z1,host=h1")];
         let rf1_prod = LayoutConstraint {
             replication_factor: 1,
@@ -1256,7 +1201,6 @@ mod tests {
                 node_id: "n1".to_owned(),
             })
         );
-
         let dup_addr = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5001, "zone=z2,host=h2"),
@@ -1281,7 +1225,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn validate_collection_placement_enforces_permitted_regions_and_spread() {
         let members = vec![
@@ -1292,7 +1235,6 @@ mod tests {
         ];
         let eu_only: BTreeSet<String> = ["eu-west".to_owned()].into_iter().collect();
         let us_only: BTreeSet<String> = ["us-east".to_owned()].into_iter().collect();
-
         assert_eq!(
             validate_collection_placement(&members, 3, Some("zone"), Some(&eu_only)),
             Ok(())
@@ -1319,7 +1261,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn validate_drain_feasibility_refuses_unsafe_drain_until_replacement_joins() {
         let mut members = vec![
@@ -1359,12 +1300,10 @@ mod tests {
             Ok(())
         );
     }
-
     #[test]
     fn select_strict_spread_mirrors_excludes_ineligible_and_fails_closed() {
         let mut draining = data_voter("n4", 5004, "region=us-east,zone=z2,host=h4,disk=d4");
         draining.is_draining = true;
-
         let members = vec![
             data_voter("n1", 5001, "region=us-east,zone=z1,host=h1,disk=d1"),
             data_voter("n2", 5002, "region=us-east,zone=z1,host=h2,disk=d2"),
@@ -1399,7 +1338,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn failure_domain_validator_rejects_impossible_layouts_after_node_kill() {
         let mut n2 = data_voter("n2", 5002, "region=us-east,zone=z1,host=h2,disk=d2");
@@ -1416,7 +1354,6 @@ mod tests {
             require_distinct_voter_domains: true,
             allow_single_node_dev: false,
         };
-
         assert_eq!(validate_cluster_layout(&members, &constraint), Ok(()));
         assert_eq!(
             validate_collection_placement(&members, 3, Some("zone"), None),
@@ -1427,7 +1364,6 @@ mod tests {
             vec!["n3".to_owned(), "n4".to_owned()]
         );
         members[3].is_active = false;
-
         assert_eq!(
             validate_cluster_layout(&members, &constraint),
             Err(LayoutRejection::EvenOrInsufficientVoters { voter_count: 2 })

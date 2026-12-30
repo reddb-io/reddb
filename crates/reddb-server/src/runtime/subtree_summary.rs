@@ -57,7 +57,6 @@ impl OverlayDeltaRing {
             self.floor_revision = min_retained;
         }
     }
-
     pub(crate) fn coalesced_ids_since(&self, applied_revision: u64) -> Option<Vec<EntityId>> {
         if self.latest_revision == applied_revision {
             return Some(Vec::new());
@@ -81,7 +80,6 @@ impl OverlayDeltaRing {
         ids.dedup();
         Some(ids)
     }
-
     pub(crate) fn at_revision(revision: u64) -> Self {
         Self {
             entries: Vec::new(),
@@ -89,7 +87,6 @@ impl OverlayDeltaRing {
             floor_revision: revision,
         }
     }
-
     pub(crate) fn memory_bytes(&self) -> usize {
         self.entries.len() * std::mem::size_of::<EntityId>()
     }
@@ -112,7 +109,6 @@ impl NumericOrderedValue {
             Self::Float(v) => Value::Float(v),
         }
     }
-
     fn as_f64(self) -> f64 {
         match self {
             Self::Integer(v) | Self::BigInt(v) => v as f64,
@@ -120,7 +116,6 @@ impl NumericOrderedValue {
             Self::Float(v) => v,
         }
     }
-
     fn cmp_numeric(self, other: Self) -> CmpOrdering {
         match (self, other) {
             (Self::Integer(a) | Self::BigInt(a), Self::Integer(b) | Self::BigInt(b)) => a.cmp(&b),
@@ -142,7 +137,6 @@ impl NumericOrderedValue {
             _ => self.as_f64().total_cmp(&other.as_f64()),
         }
     }
-
     fn eq_numeric(self, other: Self) -> bool {
         self.cmp_numeric(other) == CmpOrdering::Equal
     }
@@ -167,7 +161,6 @@ impl NumericSum {
             Self::Float(v) => v,
         }
     }
-
     pub(crate) fn to_value(self) -> Value {
         match self {
             Self::Int(v) => {
@@ -180,7 +173,6 @@ impl NumericSum {
             Self::Float(v) => Value::Float(v),
         }
     }
-
     fn add_value(&mut self, value: NumericOrderedValue) -> bool {
         match (*self, value) {
             (Self::Int(acc), NumericOrderedValue::Integer(v) | NumericOrderedValue::BigInt(v)) => {
@@ -215,7 +207,6 @@ impl NumericSum {
             }
         }
     }
-
     fn sub_value(&mut self, value: NumericOrderedValue) -> Option<bool> {
         match (*self, value) {
             (Self::Int(acc), NumericOrderedValue::Integer(v) | NumericOrderedValue::BigInt(v)) => {
@@ -231,7 +222,6 @@ impl NumericSum {
             (Self::Float(_), _) | (Self::Int(_), NumericOrderedValue::Float(_)) => Some(false),
         }
     }
-
     fn merge(&mut self, other: Self) -> bool {
         match (*self, other) {
             (Self::Int(a), Self::Int(b)) => {
@@ -287,7 +277,6 @@ impl NumericSummaryCell {
         }
         true
     }
-
     fn remove_row(&mut self, val: Option<NumericOrderedValue>) -> bool {
         let Some(next_count) = self.count.checked_sub(1) else {
             return false;
@@ -317,7 +306,6 @@ impl NumericSummaryCell {
         }
         true
     }
-
     fn combine(lhs: &Self, rhs: &Self) -> Option<Self> {
         let count = lhs.count.checked_add(rhs.count)?;
         let non_null_count = lhs.non_null_count.checked_add(rhs.non_null_count)?;
@@ -361,7 +349,6 @@ impl NumericSummaryCell {
             sum_dirty,
         })
     }
-
     pub(crate) fn avg(&self) -> Option<f64> {
         (self.non_null_count > 0).then(|| self.sum.to_f64() / self.non_null_count as f64)
     }
@@ -497,7 +484,6 @@ impl SubtreeSummaryStatsSnapshot {
             ),
         ]
     }
-
     pub fn total_fallbacks(&self) -> u64 {
         self.fallback_small_group
             + self.fallback_generation_mismatch
@@ -722,23 +708,18 @@ impl SubtreeSummaryTree {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
-
     pub(crate) fn root_page_id(&self) -> u32 {
         self.root_page_id
     }
-
     pub(crate) fn agg_col_pos(&self) -> usize {
         self.agg_col_pos
     }
-
     pub(crate) fn applied_revision(&self) -> u64 {
         self.applied_revision
     }
-
     pub(crate) fn span_capacity(&self) -> usize {
         self.config.span_capacity
     }
-
     pub(crate) fn memory_bytes(&self) -> usize {
         let spans_bytes: usize = self
             .leaf_spans
@@ -766,7 +747,6 @@ impl SubtreeSummaryTree {
             .sum();
         std::mem::size_of::<Self>() + spans_bytes + nodes_bytes + overrides_bytes
     }
-
     pub(crate) fn build<P: PageStore>(
         index: &SecondaryIndexRead<P>,
         generation: u64,
@@ -782,7 +762,6 @@ impl SubtreeSummaryTree {
         let mut cur_summary = NumericSummaryCell::default();
         let mut cur_raw_postings = 0usize;
         let mut unsupported = false;
-
         index.try_for_each(|key, eid| {
             if unsupported {
                 return Ok(());
@@ -823,11 +802,9 @@ impl SubtreeSummaryTree {
             }
             Ok(())
         })?;
-
         if unsupported {
             return Ok(None);
         }
-
         if let Some(first) = cur_first.take() {
             leaf_spans.push(SealedLeafSpan {
                 eff_first_key: first.clone(),
@@ -838,7 +815,6 @@ impl SubtreeSummaryTree {
                 overlay_added: BTreeMap::new(),
             });
         }
-
         let tree_size = leaf_spans.len().max(1).next_power_of_two();
         let nodes = vec![NumericSummaryCell::default(); tree_size * 2];
         let mut tree = Self {
@@ -895,13 +871,11 @@ impl SubtreeSummaryTree {
                 }
             }
         }
-
         if !tree.rebuild_interior_nodes() {
             return Ok(None);
         }
         Ok(Some(tree))
     }
-
     fn rebuild_interior_nodes(&mut self) -> bool {
         for i in 0..self.leaf_spans.len() {
             self.nodes[self.tree_size + i] = self.leaf_spans[i].summary;
@@ -919,7 +893,6 @@ impl SubtreeSummaryTree {
         }
         true
     }
-
     fn update_node_path(&mut self, leaf_idx: usize) -> bool {
         let mut pos = self.tree_size + leaf_idx;
         self.nodes[pos] = self.leaf_spans[leaf_idx].summary;
@@ -934,7 +907,6 @@ impl SubtreeSummaryTree {
         }
         true
     }
-
     fn route_span_for_key(&self, key: &[u8]) -> usize {
         debug_assert!(!self.leaf_spans.is_empty());
         let pos = self
@@ -942,7 +914,6 @@ impl SubtreeSummaryTree {
             .partition_point(|span| span.base_first_key.as_slice() <= key);
         pos.saturating_sub(1).min(self.leaf_spans.len() - 1)
     }
-
     pub(crate) fn apply_repair_batch(
         &mut self,
         new_revision: u64,
@@ -957,10 +928,8 @@ impl SubtreeSummaryTree {
         if self.applied_overrides.len() + deltas.len() > self.config.max_overlay_churn * 2 {
             return Err(SubtreeFallbackReason::ChurnGate);
         }
-
         let mut dirty_leaves: Vec<usize> = Vec::new();
         let mut repaired = 0usize;
-
         for (eid, new_key_opt, base_prior) in deltas {
             let prev_live: Option<(usize, Option<Vec<u8>>, Option<NumericOrderedValue>, bool)> =
                 if let Some(existing) = self.applied_overrides.get(eid) {
@@ -1017,11 +986,9 @@ impl SubtreeSummaryTree {
                     }
                 }
             };
-
             self.applied_overrides.insert(*eid, new_override);
             repaired += 1;
         }
-
         dirty_leaves.sort_unstable();
         dirty_leaves.dedup();
         for leaf_idx in dirty_leaves {
@@ -1032,7 +999,6 @@ impl SubtreeSummaryTree {
         self.applied_revision = new_revision;
         Ok(repaired)
     }
-
     fn repair_single_leaf<P: PageStore>(
         &mut self,
         index: &SecondaryIndexRead<P>,
@@ -1065,7 +1031,6 @@ impl SubtreeSummaryTree {
         self.leaf_spans[leaf_idx].summary = rebuilt;
         Ok(self.update_node_path(leaf_idx))
     }
-
     pub(crate) fn query_range<P: PageStore>(
         &mut self,
         index: &SecondaryIndexRead<P>,
@@ -1106,7 +1071,6 @@ impl SubtreeSummaryTree {
                 .leaf_spans
                 .partition_point(|s| s.eff_first_key.as_slice() < hi),
         };
-
         if first_span >= last_span_excl {
             return Ok(Some(SubtreeAggResult {
                 summary: NumericSummaryCell::default(),
@@ -1118,7 +1082,6 @@ impl SubtreeSummaryTree {
                 },
             }));
         }
-
         let last_span = last_span_excl - 1;
         let covered_spans = last_span - first_span + 1;
         if covered_spans < MIN_SPANS_FOR_SUBTREE_FOLD {
@@ -1172,7 +1135,6 @@ impl SubtreeSummaryTree {
             }
             full_hi -= 1;
         }
-
         if full_lo > full_hi {
             let Some(direct) = self.eval_direct_range(index, lower, upper)? else {
                 return Ok(None);
@@ -1253,7 +1215,6 @@ impl SubtreeSummaryTree {
                 leaves_visited += last_span - full_hi;
             }
         }
-
         Ok(Some(SubtreeAggResult {
             summary: acc,
             telemetry: SubtreeAggTelemetry {
@@ -1267,7 +1228,6 @@ impl SubtreeSummaryTree {
             },
         }))
     }
-
     fn span_fully_above_lower(&self, idx: usize, lower: Bound<&[u8]>) -> bool {
         let first = self.leaf_spans[idx].eff_first_key.as_slice();
         match lower {
@@ -1276,7 +1236,6 @@ impl SubtreeSummaryTree {
             Bound::Excluded(lo) => first > lo,
         }
     }
-
     fn span_strictly_below_upper(&self, idx: usize, upper: Bound<&[u8]>) -> bool {
         let last = self.leaf_spans[idx].eff_last_key.as_slice();
         match upper {
@@ -1285,7 +1244,6 @@ impl SubtreeSummaryTree {
             Bound::Excluded(hi) => last < hi,
         }
     }
-
     fn fold_tree_range(&self, left: usize, right: usize) -> Option<NumericSummaryCell> {
         let mut l = left + self.tree_size;
         let mut r = right + self.tree_size;
@@ -1307,7 +1265,6 @@ impl SubtreeSummaryTree {
         }
         Some(acc)
     }
-
     fn eval_partial_boundary<P: PageStore>(
         &self,
         index: &SecondaryIndexRead<P>,
@@ -1338,7 +1295,6 @@ impl SubtreeSummaryTree {
         }
         Ok(Some(acc))
     }
-
     fn eval_direct_range<P: PageStore>(
         &self,
         index: &SecondaryIndexRead<P>,
@@ -1368,7 +1324,6 @@ impl SubtreeSummaryTree {
         }
         Ok(Some(acc))
     }
-
     fn next_live_key_ge<P: PageStore>(
         &self,
         index: &SecondaryIndexRead<P>,
@@ -1444,7 +1399,6 @@ impl SubtreeSummaryTree {
                     }
                 }
             }
-
             match (base_cand, overlay_cand) {
                 (Some(b), Some(o)) => {
                     return Ok(Some(if b.as_slice() <= o { b } else { o.to_vec() }));
@@ -1513,7 +1467,6 @@ impl SubtreeSummaryTree {
             }
             Some(_) => return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow)),
         };
-
         let effective_nulls_first = nulls_first;
         let mut total_leaves_skipped = 0usize;
         let mut total_leaves_visited = 0usize;
@@ -1568,7 +1521,6 @@ impl SubtreeSummaryTree {
             .next_live_key_ge(index, Bound::Included(&[0u8]))
             .map_err(crate::RedDBError::from)?
             .is_some_and(|k| k.first() == Some(&0));
-
         let evaluate_null_group = |tree: &mut Self,
                                    skipped: &mut usize,
                                    visited: &mut usize,
@@ -1590,14 +1542,11 @@ impl SubtreeSummaryTree {
                 Ok(Ok(Some((Value::Null, summary))))
             }
         };
-
         let mut results: Vec<(Value, NumericSummaryCell)>;
-
         if ascending {
             let target_groups = limit.map(|lim| offset.saturating_add(lim));
             results = Vec::with_capacity(limit.unwrap_or(64).min(1024));
             let mut groups_seen = 0usize;
-
             if effective_nulls_first {
                 match evaluate_null_group(
                     self,
@@ -1620,7 +1569,6 @@ impl SubtreeSummaryTree {
                     Err(reason) => return Ok(Err(reason)),
                 }
             }
-
             if let Some(fam) = first_non_null_tag {
                 let mut seek_key: Option<Vec<u8>> = Some(vec![fam]);
                 while target_groups.is_none_or(|t| groups_seen < t) {
@@ -1654,7 +1602,6 @@ impl SubtreeSummaryTree {
                         seek_key = next_g;
                         continue;
                     }
-
                     let Some(g_val) = decode_ordered_group_key(g_bytes) else {
                         return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
                     };
@@ -1683,7 +1630,6 @@ impl SubtreeSummaryTree {
                     seek_key = next_g;
                 }
             }
-
             if !effective_nulls_first && target_groups.is_none_or(|t| groups_seen < t) {
                 match evaluate_null_group(
                     self,
@@ -1753,7 +1699,6 @@ impl SubtreeSummaryTree {
                     seek_key = next_g;
                 }
             }
-
             let null_group = match evaluate_null_group(
                 self,
                 &mut total_leaves_skipped,
@@ -1786,7 +1731,6 @@ impl SubtreeSummaryTree {
                 results.drain(0..start);
             }
         }
-
         let used_summary = total_leaves_skipped > 0;
         let fallback_reason = (!used_summary).then_some(SubtreeFallbackReason::SmallGroup);
         Ok(Ok(SubtreeGroupedResult {

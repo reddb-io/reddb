@@ -44,7 +44,6 @@ pub fn capture<T>(execute: impl FnOnce() -> T) -> (T, ScanMetrics) {
             CURRENT.with(|state| state.set(self.0));
         }
     }
-
     let _restore = Restore(CURRENT.with(|state| state.replace(Some(ScanMetrics::default()))));
     let value = execute();
     let metrics = CURRENT.with(|state| state.get().expect("capture owns the measurement scope"));

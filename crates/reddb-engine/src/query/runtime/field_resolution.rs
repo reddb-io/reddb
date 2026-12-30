@@ -67,7 +67,6 @@ pub fn resolve_runtime_field(
                 if let Some(value) = record.get(format!("{table}.{column}").as_str()) {
                     return Some(value.clone());
                 }
-
                 let matches_context =
                     runtime_table_context_matches(table.as_str(), table_name, table_alias);
                 if !matches_context {
@@ -79,7 +78,6 @@ pub fn resolve_runtime_field(
                     return resolve_runtime_document_path(record, &format!("{table}.{column}"));
                 }
             }
-
             record
                 .get(column.as_str())
                 .cloned()
@@ -93,7 +91,6 @@ pub fn resolve_runtime_field(
             if let Some(value) = record.get(format!("{alias}.{property}").as_str()) {
                 return Some(value.clone());
             }
-
             let node = record.nodes.get(alias)?;
             match property.as_str() {
                 "id" => Some(Value::NodeRef(node.id.clone())),
@@ -106,7 +103,6 @@ pub fn resolve_runtime_field(
             if let Some(value) = record.get(format!("{alias}.{property}").as_str()) {
                 return Some(value.clone());
             }
-
             let edge = record.edges.get(alias)?;
             match property.as_str() {
                 "from" | "source" => Some(Value::NodeRef(edge.from.clone())),
@@ -132,11 +128,9 @@ pub fn runtime_table_context_matches(
     if Some(field_table) == table_name || Some(field_table) == table_alias {
         return true;
     }
-
     if !is_universal_entity_source(field_table) {
         return false;
     }
-
     table_name.is_some_and(is_universal_entity_source)
         || table_alias.is_some_and(is_universal_entity_source)
 }
@@ -208,7 +202,6 @@ pub fn resolve_document_value_path(
     if path.is_empty() {
         return Some(value.clone());
     }
-
     match value {
         Value::Json(bytes) | Value::Blob(bytes) => {
             let json = reddb_types::document_body_codec::decode_container_to_json(bytes)
@@ -276,7 +269,6 @@ pub fn parse_runtime_document_path(path: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut chars = path.chars().peekable();
-
     while let Some(ch) = chars.next() {
         match ch {
             '.' => {
@@ -302,11 +294,9 @@ pub fn parse_runtime_document_path(path: &str) -> Vec<String> {
             _ => current.push(ch),
         }
     }
-
     if !current.is_empty() {
         segments.push(current);
     }
-
     segments
 }
 
@@ -340,7 +330,6 @@ pub fn runtime_record_has_document_capability(record: &UnifiedRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn document_path_through_native_arrays_matches_json() {
         let json = br#"[{"sku":"first","lots":[{"code":null},{"code":"blue"}]},{"sku":"second"}]"#;
@@ -374,7 +363,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn compiled_index_keeps_numeric_object_keys_distinct() {
         let path = [CompiledDocumentSegment::from("01".to_owned())];

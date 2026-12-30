@@ -27,7 +27,6 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str) {
 fn sql_select_body_field_with_where_returns_matching_rows() {
     let rt = runtime();
     seed_documents(&rt, "issue551_body_field");
-
     let page = rt.exec(
         "SELECT body.level FROM issue551_body_field \
              WHERE body.level = 'info'",
@@ -192,7 +191,6 @@ fn typed_sql_array_subscripts_remain_one_based() {
 fn sql_json_extract_in_select_projects_leaf_value() {
     let rt = runtime();
     seed_documents(&rt, "issue551_json_extract_select");
-
     let page = rt.exec(
         "SELECT json_extract(body, '$.level') FROM issue551_json_extract_select \
              WHERE level = 'warn'",
@@ -213,7 +211,6 @@ fn sql_json_extract_in_select_projects_leaf_value() {
 fn sql_json_extract_in_where_filters_rows() {
     let rt = runtime();
     seed_documents(&rt, "issue551_json_extract_where");
-
     let page = rt.exec(
         "SELECT seq FROM issue551_json_extract_where \
              WHERE json_extract(body, '$.level') = '\"info\"'",
@@ -225,7 +222,6 @@ fn sql_json_extract_in_where_filters_rows() {
 fn sql_contains_operator_filters_document_arrays() {
     let rt = runtime();
     seed_documents(&rt, "issue551_contains_op");
-
     let page = rt.exec(
         "SELECT seq FROM issue551_contains_op \
              WHERE body.tags CONTAINS 'checkout'",
@@ -237,7 +233,6 @@ fn sql_contains_operator_filters_document_arrays() {
 fn sql_combined_select_body_field_with_contains_where() {
     let rt = runtime();
     seed_documents(&rt, "issue551_combined");
-
     let page = rt.exec(
         "SELECT body.level, seq FROM issue551_combined \
              WHERE body.tags CONTAINS 'checkout' ORDER BY seq",

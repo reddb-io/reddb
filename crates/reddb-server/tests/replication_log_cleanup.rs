@@ -107,14 +107,12 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("").to_string();
     let server = serve(&primary, listener);
-
     let folder = directory.path().to_owned();
     tokio::task::spawn_blocking(move || {
         let replica = open_replica(&folder, &address);
         let log = primary.primary_replication().expect("");
         let away_since = primary.primary_logical_head_lsn();
         log.ensure_replica_registered("away", away_since);
-
         let has_all = || {
             let head = primary.primary_logical_head_lsn();
             let slots = log.slot_snapshots();
@@ -136,7 +134,6 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
             id += 1;
             oldest(&primary) > away_since + 2_048
         });
-
         wait_for("the replica has every row", has_all);
         assert_kept(&primary, head, primary.primary_logical_head_lsn());
         let rows = replica.exec("SELECT id FROM items");
@@ -179,7 +176,6 @@ fn child_that_stops_inside_the_cleanup() {
         wait_for("the replica is stopped", || directory.join("go").exists());
     }
     log.ack_replica_lsn("late", base + 9_000, base + 9_000);
-
     let mut inserted = std::fs::File::create(directory.join("inserted")).expect("");
     let (started, first_row) = std::sync::mpsc::channel();
     let writer = primary.clone();
@@ -218,7 +214,6 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
             .expect("")
             .len();
         let needed = base + 9_000;
-
         let primary = open_primary(directory.path());
         let head = primary.primary_logical_head_lsn();
         assert!(head >= base + 10_000 + inserted);
@@ -278,7 +273,6 @@ fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
         let beside = std::fs::metadata(folder.join("inserted")).expect("");
         let confirmed = 10_000 + beside.len();
         assert!(confirmed > 10_000);
-
         let primary = open_primary(folder);
         assert_eq!(rows_below(&primary, confirmed), confirmed);
         let tokio = tokio::runtime::Runtime::new().expect("");
@@ -307,11 +301,9 @@ impl RemoteBackend for BusyBackend {
     fn name(&self) -> &str {
         "busy"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         if reddb_file::is_archived_snapshot_key(remote_key) {
             if let Some(during_upload) = self.during_upload.lock().expect("").take() {
@@ -320,15 +312,12 @@ impl RemoteBackend for BusyBackend {
         }
         LocalBackend.upload(local_path, remote_key)
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -370,7 +359,6 @@ fn a_cleanup_keeps_what_the_next_backup_needs() {
     let log = primary.primary_replication().expect("");
     log.ensure_replica_registered("fast", primary.primary_logical_head_lsn());
     insert_thousand(&primary, 0);
-
     let writer = primary.clone();
     *backend.during_upload.lock().expect("") =
         Some(Box::new(move || write_and_confirm(&writer, 1_000)));
@@ -379,11 +367,9 @@ fn a_cleanup_keeps_what_the_next_backup_needs() {
     let (head, archived) = primary.wal_archive_progress();
     assert!(archived > 0 && archived + 4_000 <= head);
     assert_kept(&primary, archived, head);
-
     write_and_confirm(&primary, 5_000);
     assert_kept(&primary, archived, primary.primary_logical_head_lsn());
     assert!(backup().uploaded);
-
     write_and_confirm(&primary, 9_000);
     assert!(oldest(&primary) > archived + 4_000);
 }

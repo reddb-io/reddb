@@ -10,7 +10,6 @@ fn window_conformance_corpus_matches_pg17() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/window");
     let cases = discover_cases(&root.join("sql"), &root.join("expected")).expect("");
     assert!(cases.len() >= 10);
-
     let mut failures = Vec::new();
     for case in &cases {
         let runtime = RedDBRuntime::in_memory().expect("");
@@ -19,7 +18,6 @@ fn window_conformance_corpus_matches_pg17() {
             failures.push(format!("case `{}` diff:\n{}", failure.name, failure.diff));
         }
     }
-
     if !failures.is_empty() {
         panic!("{}\n", failures.join("\n"));
     }
@@ -44,7 +42,6 @@ fn format_runtime_result(result: &RuntimeQueryResult) -> String {
             other => format!("{}\n", other.to_ascii_uppercase()),
         };
     }
-
     let columns = if !result.result.columns.is_empty() {
         result.result.columns.clone()
     } else {

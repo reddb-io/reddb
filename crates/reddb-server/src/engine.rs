@@ -48,7 +48,6 @@ impl RedDBEngine {
     pub fn open<P: AsRef<Path>>(path: P) -> RedDBResult<Self> {
         Self::with_options(RedDBOptions::persistent(path.as_ref()))
     }
-
     pub fn with_options(options: RedDBOptions) -> RedDBResult<Self> {
         crate::bail_if!(
             options.mode == StorageMode::InMemory,
@@ -59,12 +58,10 @@ impl RedDBEngine {
             .unwrap_or_default()
             .as_millis();
         let layout = PhysicalLayout::from_options(&options);
-
         let indices = IndexCatalog::register_default_vector_graph(
             options.has_capability(crate::api::Capability::Table),
             options.has_capability(crate::api::Capability::Graph),
         );
-
         let db = {
             let path = options.resolved_path(reddb_file::default_database_path());
             let config = storage::engine::DatabaseConfig {
@@ -76,7 +73,6 @@ impl RedDBEngine {
             };
             Some(storage::engine::Database::open_with_config(path, config)?)
         };
-
         Ok(Self {
             options,
             layout,
@@ -85,23 +81,18 @@ impl RedDBEngine {
             started_at_unix_ms,
         })
     }
-
     pub fn options(&self) -> &RedDBOptions {
         &self.options
     }
-
     pub fn layout(&self) -> &PhysicalLayout {
         &self.layout
     }
-
     pub fn mode(&self) -> StorageMode {
         self.options.mode
     }
-
     pub fn path(&self) -> Option<&Path> {
         self.db.as_ref().map(|db| db.path())
     }
-
     pub fn begin_transaction(&self) -> RedDBResult<storage::wal::Transaction> {
         let db = self
             .db
@@ -109,28 +100,24 @@ impl RedDBEngine {
             .ok_or_else(|| RedDBError::invalid_config("in-memory mode"))?;
         Ok(db.begin()?)
     }
-
     pub fn sync(&self) -> RedDBResult<()> {
         if let Some(db) = &self.db {
             db.sync()?;
         }
         Ok(())
     }
-
     pub fn checkpoint(&self) -> RedDBResult<Option<CheckpointResult>> {
         match &self.db {
             Some(db) => db.checkpoint().map(Some).map_err(RedDBError::from),
             None => Ok(None),
         }
     }
-
     pub fn checkpoint_if_needed(&self) -> RedDBResult<Option<CheckpointResult>> {
         match &self.db {
             Some(db) => db.maybe_auto_checkpoint().map_err(RedDBError::from),
             None => Ok(None),
         }
     }
-
     pub fn stats(&self) -> EngineStats {
         let mut stats = EngineStats {
             page_count: 0,
@@ -139,7 +126,6 @@ impl RedDBEngine {
             file_size_bytes: None,
             path_exists: false,
         };
-
         if let Some(db) = &self.db {
             stats.page_count = db.page_count();
             if let Ok(file_size) = db.file_size() {
@@ -150,21 +136,17 @@ impl RedDBEngine {
             stats.cache_misses = cache.misses;
             stats.path_exists = db.path().exists();
         }
-
         stats
     }
-
     pub fn indices(&self) -> &IndexCatalog {
         &self.indices
     }
-
     pub fn close(self) -> RedDBResult<()> {
         if let Some(db) = self.db {
             db.close().map_err(RedDBError::from)?;
         }
         Ok(())
     }
-
     pub fn info(&self) -> EngineInfo {
         EngineInfo {
             path: self.path().map(Path::to_path_buf),
@@ -175,7 +157,6 @@ impl RedDBEngine {
             options: self.options.clone(),
         }
     }
-
     fn fallback_snapshot(&self) -> CatalogSnapshot {
         CatalogSnapshot {
             name: "reddb_engine".into(),
@@ -191,11 +172,9 @@ impl CatalogService for RedDBEngine {
     fn list_collections(&self) -> Vec<String> {
         Vec::new()
     }
-
     fn collection_stats(&self, _: &str) -> Option<CollectionStats> {
         None
     }
-
     fn catalog_snapshot(&self) -> CatalogSnapshot {
         self.fallback_snapshot()
     }

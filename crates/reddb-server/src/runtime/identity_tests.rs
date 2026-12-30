@@ -41,7 +41,6 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     run(&runtime, "CREATE TABLE t (id SERIAL PRIMARY KEY, x TEXT)");
     run(&runtime, "INSERT INTO t (id, x) VALUES (70, 'given')");
     assert_eq!(new_number("never a replica"), 1);
-
     run(&runtime, "BEGIN");
     run(
         &runtime,

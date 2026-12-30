@@ -202,7 +202,6 @@ fn a_null_in_a_condition_with_a_subquery_rejects_the_same_rows_in_a_join() {
             assert_eq!(sorted(rows(&runtime, &sql)), expected);
         }
     }
-
     let sql = format!(
         "DELETE FROM score WHERE sid IN          (SELECT s.sid FROM score s JOIN emp e ON e.id = s.sid WHERE NOT (s.n < {one}))"
     );
@@ -449,7 +448,6 @@ fn a_view_and_a_prepared_statement_with_such_a_join_run_the_subquery() {
         &format!("CREATE VIEW v_left_out AS {left_out} WHERE amt > 0)"),
     );
     assert_eq!(rows(&runtime, "SELECT * FROM v_left_out"), ["2"]);
-
     let registry = PreparedRegistry::new();
     let run = |sql: &str, value: i64| {
         let prepared = registry.prepare(&runtime, sql).expect(sql);
@@ -468,7 +466,6 @@ fn a_view_and_a_prepared_statement_with_such_a_join_run_the_subquery() {
     run(&format!("DELETE FROM emp WHERE id IN ({select})"), 0);
     let kept = "SELECT id FROM emp ORDER BY id";
     assert_eq!(rows(&runtime, kept), ["1", "3", "4"]);
-
     rows(&runtime, "DELETE FROM pick WHERE pid = 3");
     rows(
         &runtime,
@@ -484,7 +481,6 @@ fn a_joined_view_or_cte_runs_its_own_subqueries() {
     let picked = "SELECT eid FROM ev WHERE eid IN (SELECT pid FROM pick)";
     rows(&runtime, &format!("CREATE VIEW v_top AS {top}"));
     rows(&runtime, &format!("CREATE VIEW v_picked AS {picked}"));
-
     let everyone = ["1", "1", "2", "3"];
     let cases: [(&str, &[&str]); 10] = [
         ("SELECT e.id FROM emp e JOIN v_top y ON e.id = y.eid", &everyone),

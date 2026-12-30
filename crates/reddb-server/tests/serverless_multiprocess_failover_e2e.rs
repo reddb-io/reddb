@@ -148,7 +148,6 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     let root = tempfile::tempdir().expect("");
     let mut children = Vec::with_capacity(CONTENDERS);
     for contender in 0..CONTENDERS {
@@ -158,7 +157,6 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
             .expect("");
         children.push(child);
     }
-
     for contender in 0..CONTENDERS {
         wait_for(
             &root.path().join(format!("ready-{contender}")),
@@ -172,7 +170,6 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
             Duration::from_secs(20),
         );
     }
-
     let results: Vec<_> = (0..CONTENDERS)
         .map(|contender| {
             fs::read_to_string(root.path().join(format!("result-{contender}"))).expect("")
@@ -192,10 +189,8 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
             .count(),
         CONTENDERS - 1
     );
-
     fs::write(root.path().join("release"), b"done").expect("");
     wait_for_children(children);
-
     let remote_key = root.path().join("remote").join("main.rdb");
     let observer = open_runtime(
         &root.path().join("observer").join("data.rdb"),
@@ -229,7 +224,6 @@ fn serverless_multiprocess_contender_child() -> ExitCode {
     let lease = attach_lease(&runtime, &root, format!("writer-{contender}"), 10_000);
     fs::write(root.join(format!("ready-{contender}")), b"ready").expect("");
     wait_for(&root.join("start"), Duration::from_secs(20));
-
     if lease.try_acquire().is_ok() {
         runtime
             .exec(&format!(
@@ -269,11 +263,9 @@ impl RemoteBackend for BlockingUploadBackend {
     fn name(&self) -> &str {
         "blocking-local"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         if matches!(self.phase, BlockPhase::AfterUpload) {
             LocalBackend.upload(local_path, remote_key)?;
@@ -284,15 +276,12 @@ impl RemoteBackend for BlockingUploadBackend {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -307,23 +296,18 @@ impl RemoteBackend for PausedGenerationUploadBackend {
     fn name(&self) -> &str {
         "paused-generation-local"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.upload(local_path, remote_key)
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -336,7 +320,6 @@ impl AtomicRemoteBackend for PausedGenerationUploadBackend {
     ) -> Result<Option<BackendObjectVersion>, BackendError> {
         LocalBackend.object_version(remote_key)
     }
-
     fn upload_conditional(
         &self,
         local_path: &Path,
@@ -350,7 +333,6 @@ impl AtomicRemoteBackend for PausedGenerationUploadBackend {
         }
         LocalBackend.upload_conditional(local_path, remote_key, condition)
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,
@@ -373,7 +355,6 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
         &root.path().join("stale-upload-paused"),
         Duration::from_secs(20),
     );
-
     let successor_path = root.path().join("successor-fenced").join("data.rdb");
     let (successor, successor_lease) = open_fenced_runtime(
         &successor_path,
@@ -391,7 +372,6 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
         assert!(Instant::now() < acquire_deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
-
     fs::write(root.path().join("resume-stale-upload"), b"resume").expect("");
     wait_for(
         &root.path().join("stale-upload-result"),
@@ -402,12 +382,10 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
         "fenced"
     );
     assert!(stale.wait().expect("").success());
-
     successor.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')");
     successor.checkpoint().expect("");
     successor_lease.release().expect("");
     drop(successor);
-
     let observer_path = root.path().join("fenced-observer").join("data.rdb");
     let remote_key = root.path().join("remote").join("main.rdb");
     let publication = SnapshotPublicationStore::new(
@@ -454,7 +432,6 @@ fn lease_only_native_boot_child() -> ExitCode {
     use reddb_server::runtime::lease_loop::prepare_lease_loop_if_required;
     use reddb_server::storage::engine::{page::PageType, pager::Pager};
     use reddb_server::StorageDeployPreset;
-
     let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     for preset in [
         StorageDeployPreset::PrimaryReplicaDev,
@@ -469,7 +446,6 @@ fn lease_only_native_boot_child() -> ExitCode {
         pager.sync().expect("");
         drop(pager);
         let original = fs::read(&local).expect("");
-
         let remote_key = format!("{}/remote.rdb", preset.as_str());
         let head = root.join(reddb_file::serverless_snapshot_head_key(&remote_key));
         fs::create_dir_all(head.parent().expect("")).expect("");
@@ -684,7 +660,6 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for (phase, crashed_row_is_remote) in [("before", false), ("after", true)] {
         let root = tempfile::tempdir().expect("");
         let remote_key = root.path().join("remote").join("main.rdb");
@@ -697,7 +672,6 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
         seed.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (0, 'seed')");
         seed.checkpoint().expect("");
         drop(seed);
-
         let mut crashed = spawn_child("serverless_checkpoint_crash_child", root.path())
             .env(CRASH_PHASE_ENV, phase)
             .spawn()
@@ -709,7 +683,6 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
         crashed.kill().expect("");
         let status = crashed.wait().expect("");
         assert!(!status.success());
-
         let successor = open_runtime(
             &root.path().join("successor").join("data.rdb"),
             Arc::new(LocalBackend),
@@ -731,7 +704,6 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
             assert!(Instant::now() < acquire_deadline);
             std::thread::sleep(Duration::from_millis(50));
         }
-
         assert!(row_exists(&successor, 0));
         assert_eq!(row_exists(&successor, 1), crashed_row_is_remote);
         successor
@@ -739,7 +711,6 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
         successor.checkpoint().expect("");
         successor_lease.release().expect("");
         drop(successor);
-
         let observer = open_runtime(
             &root.path().join("observer").join("data.rdb"),
             Arc::new(LocalBackend),

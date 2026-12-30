@@ -58,7 +58,6 @@ fn sum_partition_by_only_uses_full_partition_as_frame() {
     insert_purchase(&rt, 3, "u1", 300, 30);
     insert_purchase(&rt, 4, "u2", 100, 7);
     insert_purchase(&rt, 5, "u2", 200, 9);
-
     let rows = run(
         &rt,
         "SELECT id, user_id, SUM(amount) OVER (PARTITION BY user_id) AS total \
@@ -83,7 +82,6 @@ fn count_avg_min_max_unordered_aggregate_over_partition() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
     insert_purchase(&rt, 3, "u1", 300, 30);
-
     let rows = run(
         &rt,
         "SELECT id, \
@@ -107,7 +105,6 @@ fn sum_ordered_default_frame_is_running_total() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
     insert_purchase(&rt, 3, "u1", 300, 30);
-
     let rows = run(
         &rt,
         "SELECT id, ts, \
@@ -129,7 +126,6 @@ fn range_default_with_ties_groups_peers() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 100, 5);
     insert_purchase(&rt, 3, "u1", 200, 30);
-
     let rows = run(
         &rt,
         "SELECT id, SUM(amount) OVER (PARTITION BY user_id ORDER BY ts) AS running \
@@ -150,7 +146,6 @@ fn rows_unbounded_preceding_current_row_is_per_row_running() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 100, 5);
     insert_purchase(&rt, 3, "u1", 200, 30);
-
     let rows = run(
         &rt,
         "SELECT id, SUM(amount) OVER (PARTITION BY user_id ORDER BY ts \
@@ -176,7 +171,6 @@ fn rows_n_preceding_current_row_is_trailing_window() {
     insert_purchase(&rt, 3, "u1", 300, 30);
     insert_purchase(&rt, 4, "u1", 400, 40);
     insert_purchase(&rt, 5, "u1", 500, 50);
-
     let rows = run(
         &rt,
         "SELECT id, \
@@ -209,7 +203,6 @@ fn count_min_max_in_trailing_rows_frame() {
     insert_purchase(&rt, 2, "u1", 200, 40);
     insert_purchase(&rt, 3, "u1", 300, 20);
     insert_purchase(&rt, 4, "u1", 400, 30);
-
     let rows = run(
         &rt,
         "SELECT id, \
@@ -242,7 +235,6 @@ fn slice_7b_window_functions_still_work_alongside_aggregate_over() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
     insert_purchase(&rt, 3, "u1", 300, 30);
-
     let rows = run(
         &rt,
         "SELECT id, \

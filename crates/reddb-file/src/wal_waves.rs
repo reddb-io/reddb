@@ -84,14 +84,12 @@ impl Waves {
             marked: header.marked,
         }
     }
-
     fn after(wave: Wave) -> Self {
         Self {
             last: Some(wave),
             marked: true,
         }
     }
-
     fn passed(&mut self, position: u64, frame: &MainWalRecordFrame, by: MainWalRecordAuthority) {
         if is_wal_wave_mark(frame) {
             if let Some(wave) = Wave::at(position, by) {
@@ -106,7 +104,6 @@ impl Waves {
             };
         }
     }
-
     fn end_at(&self, position: u64) -> bool {
         self.last
             .map_or(self.marked, |wave| wave.end == position && self.marked)
@@ -145,7 +142,6 @@ impl<R: Read + Seek> WalFrames<R> {
             failed: false,
         }
     }
-
     pub fn resume_at(&mut self, position: u64) -> io::Result<()> {
         if position > self.position {
             self.reader.seek(SeekFrom::Start(position))?;
@@ -155,40 +151,31 @@ impl<R: Read + Seek> WalFrames<R> {
         }
         Ok(())
     }
-
     pub fn stop_at(&mut self, end: u64) {
         self.stop = end;
     }
-
     pub fn position(&self) -> u64 {
         self.position
     }
-
     pub fn records_end(&self) -> u64 {
         self.records_end
     }
-
     pub fn unfinished(&self) -> bool {
         self.unfinished
     }
-
     pub fn last_wave_is_shorter(&self) -> bool {
         let last = self.waves.and_then(|waves| waves.last);
         last.is_some_and(|wave| self.position < wave.end)
     }
-
     pub fn last_wave_start(&self) -> Option<u64> {
         Some(self.waves?.last?.start)
     }
-
     pub fn last_wave_end(&self) -> Option<u64> {
         Some(self.waves?.last?.end)
     }
-
     pub fn reader_mut(&mut self) -> &mut R {
         &mut self.reader
     }
-
     fn read_frame(&mut self) -> io::Result<Option<(u64, MainWalRecordFrame)>> {
         loop {
             let position = self.position;
@@ -212,7 +199,6 @@ impl<R: Read + Seek> WalFrames<R> {
             }
         }
     }
-
     fn end(&mut self) -> Option<io::Error> {
         if self.header.version != WAL_FILE_VERSION_V4 || self.position >= self.stop {
             return None;
@@ -229,7 +215,6 @@ impl<R: Read + Seek> WalFrames<R> {
             Err(error) => Some(error),
         }
     }
-
     fn explain(&mut self, error: io::Error) -> io::Error {
         use io::ErrorKind::{InvalidData, UnexpectedEof};
         let position = self.position;
@@ -264,7 +249,6 @@ impl<R: Read + Seek> WalFrames<R> {
             },
         }
     }
-
     fn judge(&mut self) -> io::Result<Unreadable> {
         let at = self.position;
         let waves = match self.waves {
@@ -303,7 +287,6 @@ impl<R: Read + Seek> WalFrames<R> {
         }
         Ok(Unreadable::Unmarked)
     }
-
     fn waves_before(&mut self, at: u64) -> io::Result<Waves> {
         let mut waves = Waves::new(self.header);
         let mut position = WAL_FILE_HEADER_BYTES as u64;
@@ -319,7 +302,6 @@ impl<R: Read + Seek> WalFrames<R> {
         }
         Ok(waves)
     }
-
     fn zero_blocks(&mut self, wave: Wave) -> io::Result<u64> {
         const PART: u64 = 128 * BLOCK;
         let mut at = (wave.start + WAL_WAVE_MARK_BYTES as u64).next_multiple_of(BLOCK);
@@ -333,7 +315,6 @@ impl<R: Read + Seek> WalFrames<R> {
         }
         Ok(count)
     }
-
     fn mark_behind(&mut self, at: u64) -> io::Result<bool> {
         const PART: usize = 1024 * 1024;
         let mut from = at + 1;
@@ -359,7 +340,6 @@ impl<R: Read + Seek> WalFrames<R> {
             from += PART as u64;
         }
     }
-
     fn cut_off_without_marks(&mut self) -> io::Result<bool> {
         self.reader.seek(SeekFrom::Start(self.position))?;
         let mut tail = Vec::new();
@@ -378,7 +358,6 @@ impl<R: Read + Seek> WalFrames<R> {
 
 impl<R: Read + Seek> Iterator for WalFrames<R> {
     type Item = io::Result<(u64, MainWalRecordFrame)>;
-
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
             return None;

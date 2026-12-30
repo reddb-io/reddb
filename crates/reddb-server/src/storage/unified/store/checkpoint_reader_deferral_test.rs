@@ -79,7 +79,6 @@ impl HeldScan {
     fn start(runtime: &RedDBRuntime, hold: Option<Duration>) -> Self {
         Self::start_on(runtime, "ratings", hold)
     }
-
     fn start_on(runtime: &RedDBRuntime, table: &str, hold: Option<Duration>) -> Self {
         let manager = runtime.db().store().get_collection(table).expect("");
         assert!(manager.has_backing());
@@ -112,7 +111,6 @@ impl HeldScan {
         entered_rx.recv().expect("");
         Self { release, thread }
     }
-
     fn start_any(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
         let manager = runtime.db().store().get_collection(table).expect("");
         let (entered, entered_rx) = mpsc::channel();
@@ -129,7 +127,6 @@ impl HeldScan {
         entered_rx.recv().expect("");
         Self { release, thread }
     }
-
     fn start_resident(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
         let manager = runtime.db().store().get_collection(table).expect("");
         assert!(!manager.has_backing());
@@ -147,12 +144,10 @@ impl HeldScan {
         entered_rx.recv().expect("");
         Self { release, thread }
     }
-
     fn release(self) {
         drop(self.release);
         self.thread.join().expect("");
     }
-
     fn abandon(self) {
         std::mem::forget(self);
     }
@@ -302,14 +297,12 @@ impl Writers {
             thread,
         }
     }
-
     fn wait_for_progress(&self) {
         let before = self.inserted.load(Ordering::Acquire);
         while self.inserted.load(Ordering::Acquire) == before {
             self.progress.recv().expect("");
         }
     }
-
     fn stop(self) -> (u64, Duration) {
         self.stop.store(true, Ordering::Release);
         let longest = self.thread.join().expect("");
@@ -354,7 +347,6 @@ impl Deadline {
         }
         Self { step, done }
     }
-
     fn step(&self, step: impl Into<String>) {
         let step = step.into();
         eprintln!("step: {step}");
@@ -439,7 +431,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     let path = directory.path().join("deferred.rdb");
     let runtime = open(&path);
     prepare(&runtime);
-
     deadline.step("hold a scan");
     let scan = HeldScan::start(&runtime, None);
     deadline.step("start writers");
@@ -489,7 +480,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     assert_eq!(stats.retained_wal_bytes, 0);
     assert_eq!(state(&runtime), expected(inserted));
     drop(runtime);
-
     deadline.step("reopen");
     let reopened = open(&path);
     assert_eq!(state(&reopened), expected(inserted));
@@ -575,7 +565,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     let runtime = open(&path);
     prepare(&runtime);
     let scan = HeldScan::start(&runtime, None);
-
     let mut inserted = 0;
     let mut wal_bytes = Vec::new();
     for checkpoint in 1..=5 {
@@ -677,7 +666,6 @@ fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     let path = directory.path().join("stopped.rdb");
     let runtime = open(&path);
     prepare(&runtime);
-
     deadline.step("stop with a scan held");
     let scan = HeldScan::start(&runtime, None);
     let started = Instant::now();
@@ -690,12 +678,10 @@ fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
     scan.release();
     drop(runtime);
-
     deadline.step("start again");
     let reopened = open(&path);
     assert_eq!(state(&reopened), expected(0));
     check_invariants(&reopened, &["ratings".to_owned()], "after the stop");
-
     deadline.step("stop without a reader");
     reopened.exec(&format!(
         "INSERT INTO ratings (id, score, payload) VALUES ({ROWS}, 1, 'after')"
@@ -705,7 +691,6 @@ fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     let stats = reopened.db().store().checkpoint_deferral_stats();
     assert_eq!(stats.retained_wal_bytes, 0);
     drop(reopened);
-
     deadline.step("last start");
     assert_eq!(state(&open(&path)), expected(1));
 }
@@ -760,7 +745,6 @@ fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
     assert_eq!(before.0, LARGE);
     take_republished_collections();
     take_deferred_collections();
-
     deadline.step("stop");
     let scan = HeldScan::start(&runtime, None);
     let started = Instant::now();
@@ -770,7 +754,6 @@ fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
     eprintln!("copied: {:?}", take_republished_collections());
     scan.release();
     drop(runtime);
-
     deadline.step("start again");
     let started = Instant::now();
     let reopened = open();
@@ -821,24 +804,20 @@ impl Scenario<'_> {
     fn sql(&self, sql: &str) {
         self.runtime.exec(sql);
     }
-
     fn create(&mut self, table: &str) {
         self.sql(&format!(
             "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
         ));
         self.model.insert(table.into(), Default::default());
     }
-
     fn drop_table(&mut self, table: &str) {
         self.sql(&format!("DROP TABLE {table}"));
         self.model.remove(table);
     }
-
     fn truncate(&mut self, table: &str) {
         self.sql(&format!("TRUNCATE TABLE {table}"));
         self.model.get_mut(table).expect("").clear();
     }
-
     fn insert(&mut self, table: &str, ids: std::ops::Range<i64>, score: impl Fn(i64) -> i64) {
         let ids: Vec<i64> = ids.collect();
         for chunk in ids.chunks(512) {
@@ -856,7 +835,6 @@ impl Scenario<'_> {
             }
         }
     }
-
     fn add_score(&mut self, table: &str, ids: std::ops::Range<i64>, delta: i64) {
         self.sql(&format!(
             "UPDATE {table} SET score = score + {delta} WHERE id >= {} AND id < {}",
@@ -866,7 +844,6 @@ impl Scenario<'_> {
             row.0 += delta;
         }
     }
-
     fn delete(&mut self, table: &str, ids: std::ops::Range<i64>) {
         self.sql(&format!(
             "DELETE FROM {table} WHERE id >= {} AND id < {}",
@@ -877,7 +854,6 @@ impl Scenario<'_> {
             rows.remove(&id);
         }
     }
-
     fn save(&self, directory: &Path) {
         let mut text = String::new();
         for (table, rows) in &self.model {
@@ -1099,7 +1075,6 @@ impl ConcurrentWriter {
         };
         Self { stop, thread }
     }
-
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
         self.thread.join().expect("");
@@ -1314,7 +1289,6 @@ impl Scenario<'_> {
         tables.push("concurrent".into());
         tables
     }
-
     fn add_score_model_only(&mut self, table: &str, ids: std::ops::Range<i64>, delta: i64) {
         for (_, row) in self.model.get_mut(table).expect("").range_mut(ids) {
             row.0 += delta;

@@ -390,9 +390,7 @@ fn fnv1a_hash_bytes(hash: &mut u64, bytes: &[u8]) {
 
 fn fnv1a_hash_value<T: Debug>(hash: &mut u64, value: &T) {
     use std::fmt::Write;
-
     struct HashWriter<'a>(&'a mut u64);
-
     impl std::fmt::Write for HashWriter<'_> {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
             fnv1a_hash_bytes(self.0, text.as_bytes());

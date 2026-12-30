@@ -494,7 +494,6 @@ mod tests {
     use super::*;
     use crate::auth::Role;
     use reddb_rql::ast::PolicyAction;
-
     const POLICIES: [&str; 6] = [
         "NOT (level = 'shut')",
         "level IS NULL OR level = 'open'",
@@ -512,7 +511,6 @@ mod tests {
         r#"(id, note, "LEVEL", "Level") VALUES (6, 'n', 'open', 'shut')"#,
         r#"(id, note, level, "LEVEL") VALUES (7, 'n', 'open', 'shut')"#,
     ];
-
     fn table(runtime: &RedDBRuntime, name: &str, policy: &str) {
         let admin = |sql: &str| {
             as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
@@ -525,7 +523,6 @@ mod tests {
         admin(&format!("CREATE POLICY few ON {name} USING ({policy})"));
         admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
     }
-
     fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         let result = as_user("writer", Role::Write, || runtime.execute_query(sql)).expect(sql);
         let mut ids: Vec<i64> = result
@@ -541,7 +538,6 @@ mod tests {
         ids.sort_unstable();
         ids
     }
-
     #[test]
     fn a_policy_finds_a_column_in_another_spelling() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -620,7 +616,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_policy_finds_a_document_field_in_another_spelling() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -659,7 +654,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn a_policy_finds_an_object_in_another_spelling_beside_a_field() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -683,7 +677,6 @@ mod tests {
             assert_eq!(ids(&runtime, &format!("SELECT id FROM {name}")), [2]);
         }
     }
-
     #[test]
     fn a_condition_reads_the_tags_of_stored_points() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -765,7 +758,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_policy_tests_what_is_stored_beside_the_row() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -822,7 +814,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_policy_covers_every_change_of_points_and_vectors() {
         use crate::application::ports::RuntimeEntityPort;
@@ -831,7 +822,6 @@ mod tests {
         };
         use crate::json::Value as JsonValue;
         use crate::storage::EntityData;
-
         let (runtime, _auth) = setup_auth_runtime();
         let admin = |sql: &str| {
             as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
@@ -950,7 +940,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn an_aggregate_tests_the_metadata_of_vectors() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1040,7 +1029,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_keyword_column_belongs_to_the_rule_in_both_cases() {
         let mut wrong = Vec::new();
@@ -1125,7 +1113,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_policy_finds_a_declared_keyword_column_in_capitals() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1179,7 +1166,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_denied_key_is_denied_in_both_cases() {
         let mut wrong = Vec::new();
@@ -1218,7 +1204,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn a_denied_vault_entry_is_denied_in_both_cases() {
         use crate::auth::policies::Policy;
@@ -1268,7 +1253,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn other_policies_do_not_change() {
         let (runtime, _auth) = setup_auth_runtime();

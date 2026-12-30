@@ -34,7 +34,6 @@ fn batched_migration_idempotent_where_clause_protects_against_replay() {
     assert_eq!(r1, 20);
     assert_eq!(r2, 0);
     assert_eq!(r3, 0);
-
     let done = count_with_predicate(&rt, "replay_targets", "status = 'done'");
     assert_eq!(done, 20);
 }
@@ -48,13 +47,11 @@ fn update_limit_caps_affected_rows() {
             "INSERT INTO limit_targets (id, status) VALUES ({i}, 'pending')"
         ));
     }
-
     let r = affected_rows(
         &rt,
         "UPDATE limit_targets SET status = 'done' WHERE status = 'pending' LIMIT 7",
     );
     assert_eq!(r, 7);
-
     let still_pending = count_with_predicate(&rt, "limit_targets", "status = 'pending'");
     assert_eq!(still_pending, 43);
 }
@@ -68,18 +65,14 @@ fn apply_migration_batched_runs_to_completion_in_chunks() {
             "INSERT INTO batch_targets (id, status) VALUES ({i}, 'pending')"
         ));
     }
-
     rt.exec(
         "CREATE MIGRATION mark_pending_done \
          BATCH 7 ROWS AS \
          UPDATE batch_targets SET status = 'done' WHERE status = 'pending'",
     );
-
     rt.exec("APPLY MIGRATION mark_pending_done");
-
     let done = count_with_predicate(&rt, "batch_targets", "status = 'done'");
     assert_eq!(done, 25);
-
     let pending = count_with_predicate(&rt, "batch_targets", "status = 'pending'");
     assert_eq!(pending, 0);
 }

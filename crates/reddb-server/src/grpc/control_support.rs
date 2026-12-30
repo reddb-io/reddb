@@ -6,7 +6,6 @@ impl GrpcRuntime {
     pub(crate) fn resolve_auth(&self, metadata: &MetadataMap) -> AuthResult {
         self.resolve_auth_with_identity(metadata).result
     }
-
     pub(crate) fn resolve_auth_with_identity(&self, metadata: &MetadataMap) -> ResolvedGrpcAuth {
         let token = grpc_token(metadata);
         if let Some(token_str) = token {
@@ -76,7 +75,6 @@ impl GrpcRuntime {
                 };
             }
         }
-
         if self.oauth_validator().is_some() {
             return ResolvedGrpcAuth {
                 result: AuthResult::Denied(if token.is_some() {
@@ -92,11 +90,9 @@ impl GrpcRuntime {
             identity: None,
         }
     }
-
     pub(crate) fn oauth_validator(&self) -> Option<std::sync::Arc<crate::auth::OAuthValidator>> {
         self.oauth_validator.clone()
     }
-
     pub(crate) async fn replicated_write<T: Send + 'static>(
         &self,
         write: impl FnOnce() -> Result<T, Status> + Send + 'static,
@@ -110,7 +106,6 @@ impl GrpcRuntime {
             .map_err(|err| Status::deadline_exceeded(err.to_string()))?;
         Ok(reply)
     }
-
     pub(crate) fn start_graph_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -126,7 +121,6 @@ impl GrpcRuntime {
             .map(|_| ())
             .map_err(to_status)
     }
-
     pub(crate) fn complete_graph_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -138,7 +132,6 @@ impl GrpcRuntime {
             .map(|_| ())
             .map_err(to_status)
     }
-
     pub(crate) fn fail_graph_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -237,7 +230,6 @@ pub(crate) fn grpc_token(metadata: &MetadataMap) -> Option<&str> {
             return Some(value[prefix.len()..].trim());
         }
     }
-
     metadata.get("x-reddb-token")?.to_str().ok()
 }
 

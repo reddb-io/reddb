@@ -154,7 +154,6 @@ pub(super) fn execute_distinct_on(
             }
         }
     }
-
     let mut unmatched: Vec<_> = keys.iter().collect();
     for clause in &query.order_by {
         if unmatched.is_empty() {
@@ -172,7 +171,6 @@ pub(super) fn execute_distinct_on(
             ));
         }
     }
-
     let table = Some(query.table.as_str());
     let alias = query.alias.as_deref().or(table);
     let mut inputs = relational_inputs(db, query, index_store)?;
@@ -243,7 +241,6 @@ pub(super) fn execute_grouping_sets(
             "GROUPING SETS with DISTINCT, HAVING, expansion or sessionization is unsupported"
         )
     );
-
     let projections = effective_table_projections(query);
     let columns: Vec<_> = projections
         .iter()
@@ -285,7 +282,6 @@ pub(super) fn execute_grouping_sets(
         );
         grouped_keys.push(Some(expr));
     }
-
     let inputs = relational_inputs(db, query, index_store)?;
     let mut output = Vec::new();
     for set in &query.grouping_sets {

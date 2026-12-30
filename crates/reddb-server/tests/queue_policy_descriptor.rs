@@ -21,7 +21,6 @@ fn descriptor_for(runtime: &RedDBRuntime, queue: &str) -> reddb_server::Collecti
 fn create_queue_defaults_land_on_descriptor_hot_fields() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE QUEUE q_defaults");
-
     let desc = descriptor_for(&rt, "q_defaults");
     assert_eq!(desc.queue_max_attempts, Some(DEFAULT_QUEUE_MAX_ATTEMPTS));
     assert_eq!(
@@ -45,7 +44,6 @@ fn create_queue_with_all_policy_clauses_round_trips_to_descriptor() {
          IN_FLIGHT_CAP_PER_GROUP 250 \
          WITH DLQ q_full_dlq",
     );
-
     let desc = descriptor_for(&rt, "q_full");
     assert_eq!(desc.queue_max_attempts, Some(9));
     assert_eq!(desc.queue_lock_deadline_ms, Some(45_000));
@@ -57,22 +55,18 @@ fn create_queue_with_all_policy_clauses_round_trips_to_descriptor() {
 fn alter_queue_mutates_each_policy_field_independently() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE QUEUE q_mut");
-
     rt.exec("ALTER QUEUE q_mut SET MAX_ATTEMPTS 11");
     assert_eq!(descriptor_for(&rt, "q_mut").queue_max_attempts, Some(11));
-
     rt.exec("ALTER QUEUE q_mut SET LOCK_DEADLINE_MS 90000");
     assert_eq!(
         descriptor_for(&rt, "q_mut").queue_lock_deadline_ms,
         Some(90_000)
     );
-
     rt.exec("ALTER QUEUE q_mut SET IN_FLIGHT_CAP_PER_GROUP 17");
     assert_eq!(
         descriptor_for(&rt, "q_mut").queue_in_flight_cap_per_group,
         Some(17)
     );
-
     rt.exec("ALTER QUEUE q_mut SET DLQ q_mut_dlq");
     assert_eq!(
         descriptor_for(&rt, "q_mut").queue_dlq_target.as_deref(),
@@ -84,7 +78,6 @@ fn alter_queue_mutates_each_policy_field_independently() {
 fn descriptor_omits_queue_policy_fields_for_non_queue_collections() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE t (id INT PRIMARY KEY)");
-
     let desc = descriptor_for(&rt, "t");
     assert!(desc.queue_mode.is_none());
     assert!(desc.queue_max_attempts.is_none());

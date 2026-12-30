@@ -35,7 +35,6 @@ fn smoke_health_report() {
 fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
     let db = super::support::temp_db_file("embedded-phase3-census");
     let path = db.path();
-
     {
         let rt = RedDBRuntime::with_options(embedded_options(path)).expect("");
         rt.exec("CREATE TABLE phase3_rows (id INT, label TEXT)");
@@ -52,7 +51,6 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
         assert_eq!(rows.result.records.len(), 96);
         rt.checkpoint().expect("");
     }
-
     let parent = path.parent().expect("");
     let names: Vec<_> = fs::read_dir(parent)
         .expect("")
@@ -69,7 +67,6 @@ fn embedded_phase3_census_has_no_dwb_sidecars_and_no_shm() {
 fn smoke_row_crud() {
     let rt = rt();
     let uc = EntityUseCases::new(rt.runtime());
-
     let out = uc.create_row(CreateRowInput {
         collection: "users".into(),
         fields: vec![
@@ -87,7 +84,6 @@ fn smoke_vector_insert_and_search() {
     let rt = rt();
     let entity = EntityUseCases::new(rt.runtime());
     let query = rt.runtime();
-
     for v in [
         vec![1.0f32, 0.0, 0.0],
         vec![0.0, 1.0, 0.0],
@@ -116,7 +112,6 @@ fn smoke_vector_insert_and_search() {
 fn smoke_graph_crud() {
     let rt = rt();
     let uc = EntityUseCases::new(rt.runtime());
-
     let node_a = uc
         .create_node(CreateNodeInput {
             collection: "network".into(),
@@ -126,7 +121,6 @@ fn smoke_graph_crud() {
             ..Default::default()
         })
         .unwrap();
-
     let node_b = uc
         .create_node(CreateNodeInput {
             collection: "network".into(),
@@ -136,7 +130,6 @@ fn smoke_graph_crud() {
             ..Default::default()
         })
         .unwrap();
-
     let edge = uc.create_edge(CreateEdgeInput {
         collection: "network".into(),
         label: "connects_to".into(),
@@ -154,7 +147,6 @@ fn smoke_query_select() {
     let rt = rt();
     let entity = EntityUseCases::new(rt.runtime());
     let query = rt.runtime();
-
     entity
         .create_row(CreateRowInput {
             collection: "hosts".into(),
@@ -165,7 +157,6 @@ fn smoke_query_select() {
             ..Default::default()
         })
         .unwrap();
-
     let result = query.execute_query("SELECT * FROM hosts");
     assert!(result.is_ok());
 }
@@ -174,7 +165,6 @@ fn smoke_query_select() {
 fn smoke_query_explain_universal() {
     let rt = rt();
     let query = rt.runtime();
-
     let explain = query.explain(ExplainQueryInput {
         query: "SELECT * FROM any".into(),
     });
@@ -188,11 +178,9 @@ fn smoke_artifact_state_machine() {
     assert!(ArtifactState::Ready.is_queryable());
     assert!(!ArtifactState::Building.is_queryable());
     assert!(!ArtifactState::Failed.is_queryable());
-
     assert!(ArtifactState::Declared.can_rebuild());
     assert!(ArtifactState::Failed.can_rebuild());
     assert!(!ArtifactState::Ready.can_rebuild());
-
     assert_eq!(
         ArtifactState::from_build_state("ready", true),
         ArtifactState::Ready
@@ -209,7 +197,6 @@ fn smoke_artifact_state_machine() {
         ArtifactState::from_build_state("stale", true),
         ArtifactState::Stale
     );
-
     assert_eq!(ArtifactState::Ready.to_string(), "ready");
     assert_eq!(
         ArtifactState::RequiresRebuild.to_string(),
@@ -245,12 +232,10 @@ fn smoke_kv_crud() {
 fn smoke_document_crud() {
     let rt = rt();
     let uc = EntityUseCases::new(rt.runtime());
-
     let mut body = reddb::json::Map::new();
     body.insert("name".into(), JsonValue::String("Alice".into()));
     body.insert("age".into(), JsonValue::Number(30.0));
     body.insert("active".into(), JsonValue::Bool(true));
-
     let out = uc.create_document(CreateDocumentInput {
         collection: "profiles".into(),
         body: JsonValue::Object(body),

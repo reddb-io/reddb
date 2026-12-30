@@ -203,14 +203,12 @@ impl<'a> PublishedTrees<'a> {
             Self::Closed(held)
         }
     }
-
     fn without_reads<R>(&mut self, change: impl FnOnce(&HashMap<String, Arc<BTree>>) -> R) -> R {
         match self {
             Self::OpenToReads(trees) => trees.with_upgraded(|trees| change(trees)),
             Self::Closed(trees) => change(trees),
         }
     }
-
     fn close(self) -> parking_lot::RwLockWriteGuard<'a, HashMap<String, Arc<BTree>>> {
         match self {
             Self::OpenToReads(trees) => parking_lot::RwLockUpgradableReadGuard::upgrade(trees),
@@ -221,7 +219,6 @@ impl<'a> PublishedTrees<'a> {
 
 impl std::ops::Deref for PublishedTrees<'_> {
     type Target = HashMap<String, Arc<BTree>>;
-
     fn deref(&self) -> &Self::Target {
         match self {
             Self::OpenToReads(trees) => trees,
@@ -366,7 +363,6 @@ impl<'a> CheckpointTreeBuilder<'a> {
             count: 0,
         })
     }
-
     fn push(&mut self, record: (Vec<u8>, Vec<u8>)) -> Result<(), StoreError> {
         let bytes = record.0.len() + record.1.len();
         if !self.records.is_empty()
@@ -382,7 +378,6 @@ impl<'a> CheckpointTreeBuilder<'a> {
         CHECKPOINT_BUFFERED_BYTES.with(|peak| peak.set(peak.get().max(self.bytes)));
         Ok(())
     }
-
     fn flush(&mut self) -> Result<(), StoreError> {
         let capabilities = reddb_engine::storage::metadata_codec::pack_checkpoint_records(
             &mut self.records,
@@ -410,7 +405,6 @@ impl<'a> CheckpointTreeBuilder<'a> {
         self.bytes = 0;
         Ok(())
     }
-
     fn copy_prefix(&mut self, previous: &BTree, count: usize) -> Result<(), StoreError> {
         let mut cursor = previous.cursor_first_frozen().map_err(io_err)?;
         for _ in 0..count {
@@ -839,7 +833,6 @@ impl UnifiedStore {
         };
         Ok(Arc::new(tree))
     }
-
     pub(super) fn immutable_paged_base(&self) -> Result<bool, StoreError> {
         if self.config.resident_memory_bytes_max.is_some() {
             return Ok(true);
@@ -849,11 +842,9 @@ impl UnifiedStore {
             .as_ref()
             .is_some_and(|pager| pager.required_capabilities() & FILE_CAPABILITY_TREE_PROOFS != 0))
     }
-
     pub(crate) fn publish_native_catalog(pager: &Pager, metadata: &[u8]) -> Result<(), PagerError> {
         publish_paged_metadata(pager, metadata)
     }
-
     pub(crate) fn fence_required_capabilities(&self, capabilities: u64) -> Result<(), StoreError> {
         if capabilities == 0 {
             return Ok(());
@@ -868,13 +859,11 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn set_foreign_key_snapshot_floor(&self, value: bool) -> bool {
         self.resident
             .foreign_keys_required
             .swap(value, Ordering::AcqRel)
     }
-
     fn checkpoint_tree(
         &self,
         pager: &Arc<Pager>,
@@ -950,7 +939,6 @@ impl UnifiedStore {
         builder.flush()?;
         Ok((builder.tree, Some(builder.count)))
     }
-
     fn publish_reclaimable_trees(
         &self,
         pager: &Pager,
@@ -1282,7 +1270,6 @@ impl UnifiedStore {
         );
         Ok(())
     }
-
     pub(super) fn retire_btree(&self, tree: Arc<BTree>) {
         let mut retired = self.retired_btrees.lock();
         if tree.root_page_id() != 0 && !retired.iter().any(|entry| Arc::ptr_eq(&entry.tree, &tree))
@@ -1293,7 +1280,6 @@ impl UnifiedStore {
             });
         }
     }
-
     pub(crate) fn note_paged_insert(
         &self,
         collection: &str,
@@ -1318,7 +1304,6 @@ impl UnifiedStore {
             previous.segments = after;
         }
     }
-
     pub(crate) fn note_paged_delete(
         &self,
         collection: &str,
@@ -1366,7 +1351,6 @@ impl UnifiedStore {
         }
         previous.segments = after;
     }
-
     pub(super) fn project_resident_gc(
         &self,
         collection: &str,
@@ -1424,11 +1408,9 @@ impl UnifiedStore {
         })?;
         Ok(projected)
     }
-
     pub(crate) fn mark_paged_registry_dirty(&self) {
         self.resident.mark_paged_registry_dirty()
     }
-
     pub(crate) fn get_or_create_btree(&self, collection: &str) -> Option<Arc<BTree>> {
         let collection = Self::canonical_collection(collection);
         let pager = self.pager.as_ref()?;
@@ -1442,7 +1424,6 @@ impl UnifiedStore {
             .clone();
         Some(btree)
     }
-
     fn reclaim_prewrite_pages(
         &self,
         pager: &Pager,
@@ -1458,7 +1439,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn encode_cross_refs_meta(
         &self,
         meta_data: &mut Vec<u8>,
@@ -1502,7 +1482,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn flush_paged_state(&self) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
@@ -1515,18 +1494,15 @@ impl UnifiedStore {
         }
         pager.flush().map_err(io_err)
     }
-
     pub(crate) fn flush_paged_registry(&self) -> Result<(), StoreError> {
         self.flush_paged_registry_with(|| Ok(()))
     }
-
     pub(super) fn end_prewrite_epoch(&self) -> Result<(), StoreError> {
         if self.volume_deltas.is_prewrite_idle() {
             return Ok(());
         }
         self.flush_paged_registry()
     }
-
     pub(super) fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
@@ -1570,7 +1546,6 @@ impl UnifiedStore {
         };
         change()?;
         ensure_manifest_page(pager)?;
-
         let format_version = self.format_version().max(STORE_VERSION_V11);
         self.set_format_version(format_version);
         let excluded = self
@@ -1594,7 +1569,6 @@ impl UnifiedStore {
             }),
         );
         self.encode_cross_refs_meta(&mut meta_data, &hidden_graph_ids, true);
-
         #[cfg(test)]
         if let Some(hook) = AFTER_REGISTRY_ROOTS.take() {
             hook(self);
@@ -1621,23 +1595,19 @@ impl UnifiedStore {
             .store(false, Ordering::Release);
         Ok(())
     }
-
     pub fn pager(&self) -> Option<&Arc<Pager>> {
         self.pager.as_ref()
     }
-
     pub(crate) fn ensure_pager_writeback_available(&self) -> Result<(), StoreError> {
         self.pager.as_ref().map_or(Ok(()), |pager| {
             pager.check_writeback_available().map_err(io_err)
         })
     }
-
     pub(crate) fn is_read_only(&self) -> bool {
         self.pager
             .as_ref()
             .is_some_and(|pager| pager.is_read_only())
     }
-
     pub(crate) fn empty_page_cache(&self) {
         let Some(pager) = &self.pager else { return };
         let target = pager.cache_target();
@@ -1648,19 +1618,16 @@ impl UnifiedStore {
         }
         pager.retarget_cache(target);
     }
-
     pub fn page_cache_bytes_in_use(&self) -> u64 {
         self.pager.as_ref().map_or(0, |pager| {
             pager.cache_len() as u64 * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES
         })
     }
-
     pub fn wal_buffer_bytes_in_use(&self) -> u64 {
         self.commit
             .as_ref()
             .map_or(0, |commit| commit.buffered_bytes())
     }
-
     pub fn segment_memory_bytes(&self) -> u64 {
         let managers: Vec<Arc<SegmentManager>> = self
             .resident
@@ -1669,17 +1636,14 @@ impl UnifiedStore {
             .values()
             .map(Arc::clone)
             .collect();
-
         managers
             .iter()
             .map(|manager| manager.resident_bytes())
             .fold(0, u64::saturating_add)
     }
-
     pub fn config(&self) -> &UnifiedStoreConfig {
         &self.config
     }
-
     fn new_inner(
         config: UnifiedStoreConfig,
         resident: ResidentStore,
@@ -1748,23 +1712,19 @@ impl UnifiedStore {
             pending_vault_versions: Default::default(),
         }
     }
-
     pub fn with_config(mut config: UnifiedStoreConfig) -> Self {
         config.manager_config.track_checkpoint_mutations = false;
         Self::new_inner(config, ResidentStore::new(), None, None, None)
     }
-
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_config(path, UnifiedStoreConfig::default())
     }
-
     pub fn open_with_config(
         path: impl AsRef<Path>,
         config: UnifiedStoreConfig,
     ) -> Result<Self, StoreError> {
         Self::open_with_config_for_recovery(path, config, None)
     }
-
     fn activate_result_cache_epoch(&self) -> Result<(), StoreError> {
         self.load_result_cache_epoch()?;
         if self.result_cache_epoch().is_some() {
@@ -1773,7 +1733,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn apply_pending_collection_drops(
         &self,
         collisions: &[SystemCollectionCollision],
@@ -1793,7 +1752,6 @@ impl UnifiedStore {
         }
         Ok(true)
     }
-
     pub fn open_read_only_with_config(
         path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
@@ -1834,7 +1792,6 @@ impl UnifiedStore {
         store.apply_pending_collection_drops(&catalog.collisions, true)?;
         Ok(store)
     }
-
     pub fn retired_collections_present(&self) -> Vec<&'static str> {
         sys_names::RETIRED_NAMES
             .iter()
@@ -1860,7 +1817,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
@@ -1893,7 +1849,6 @@ impl UnifiedStore {
                 .map_err(io_err)?;
         }
         trace_startup_phase(path, "paged_pager_open", started);
-
         let header = pager.header().map_err(io_err)?;
         if let Some(limit) = config.automatic_resident_bytes.take() {
             if !existed_before || header.requires_disk_residency() {
@@ -1912,7 +1867,6 @@ impl UnifiedStore {
                 "this database was prepared for disk residency; reopen with the disk-resident storage profile"
             ))
         );
-
         let wal_path = unified_wal_path(path);
         let commit = Some(Arc::new(
             StoreCommitCoordinator::open_with_options(
@@ -1924,7 +1878,6 @@ impl UnifiedStore {
             )
             .map_err(StoreError::Io)?,
         ));
-
         let resident = ResidentStore::new();
         resident.foreign_keys_required.store(
             header.required_capabilities & FILE_CAPABILITY_FOREIGN_KEYS != 0,
@@ -1983,10 +1936,8 @@ impl UnifiedStore {
             }
         }
         trace_startup_phase(path, "paged_manifest_and_derived_roots", started);
-
         Ok(store)
     }
-
     pub(crate) fn reconcile_replayed_btrees(&self) -> Result<(), StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(());
@@ -2096,7 +2047,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn legacy_pending_collection_drops(&self) -> Result<Option<Vec<String>>, StoreError> {
         match self.try_get_config("storage.legacy_manifest_imported")? {
             Some(Value::Boolean(true)) => return Ok(None),
@@ -2114,7 +2064,6 @@ impl UnifiedStore {
             .read_only_pending_drops_if_present()
             .map_err(|err| storage_integrity("manifest", "current", None, err.to_string()))
     }
-
     fn recover_operational_manifest(
         &self,
         collisions: &[SystemCollectionCollision],
@@ -2127,7 +2076,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(super) fn published_ownership_epoch(&self) -> Result<u64, StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(0);
@@ -2139,7 +2087,6 @@ impl UnifiedStore {
             .map(|epoch| epoch.unwrap_or(0))
             .map_err(ser_err)
     }
-
     fn load_from_pages(
         &self,
         catalog_plan: Option<&CanonicalCatalogPlan>,
@@ -2400,7 +2347,6 @@ impl UnifiedStore {
             }
             migrated_catalog |= name != stored_name;
             let _ = self.create_collection_in_memory(&name);
-
             let shared_alias = outcome
                 .collisions
                 .iter()
@@ -2512,7 +2458,6 @@ impl UnifiedStore {
                         }
                     }
                 }
-
                 if let Some(seed) = count_seed.take() {
                     count_seed_bytes_remaining =
                         count_seed_bytes_remaining.saturating_sub(seed.bytes());
@@ -2606,7 +2551,6 @@ impl UnifiedStore {
                 }
             }
         }
-
         if format_version >= STORE_VERSION_V2 && pos + 4 <= content.len() {
             let cross_ref_count = read_u32_le(content, &mut pos);
             for _ in 0..cross_ref_count {
@@ -2715,7 +2659,6 @@ impl UnifiedStore {
         outcome.migrated = migrated_catalog;
         Ok(outcome)
     }
-
     pub(crate) fn deserialize_entity(
         data: &[u8],
         format_version: u32,
@@ -2723,13 +2666,11 @@ impl UnifiedStore {
         let mut pos = 0;
         Self::read_entity_binary(data, &mut pos, format_version).map_err(ser_err)
     }
-
     pub(crate) fn serialize_entity(entity: &UnifiedEntity, format_version: u32) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
         Self::write_entity_binary(&mut buf, entity, format_version);
         buf
     }
-
     pub(crate) fn serialize_entity_record(
         entity: &UnifiedEntity,
         metadata: Option<&Metadata>,
@@ -2741,7 +2682,6 @@ impl UnifiedStore {
             format_version,
         )
     }
-
     pub(crate) fn serialize_entity_records_batch(
         entities: &[UnifiedEntity],
         format_version: u32,
@@ -2751,7 +2691,6 @@ impl UnifiedStore {
             format_version,
         )
     }
-
     pub(crate) fn deserialize_entity_record(
         data: &[u8],
         format_version: u32,
@@ -2759,11 +2698,9 @@ impl UnifiedStore {
         reddb_engine::storage::metadata_codec::deserialize_entity_record(data, format_version)
             .map_err(StoreError::Serialization)
     }
-
     pub fn persist(&self) -> Result<(), StoreError> {
         self.persist_checkpoint(false, None, ReaderDeferral::Never, None, &HashMap::new())
     }
-
     fn drain_retired_and_deferred(
         &self,
         pager: &Pager,
@@ -2780,14 +2717,12 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn is_compact_clean(&self, pager: &Pager, free_pages: u32, page_count: u32) -> bool {
         (free_pages <= 4 || free_pages.saturating_mul(4) < page_count)
             && self.retired_btrees.lock().is_empty()
             && no_deferred_reclamation(pager)
             && self.all_collections_match_checkpoint()
     }
-
     pub fn vacuum_full_compact(&self, target: Option<&str>) -> Result<u32, StoreError> {
         let pages_at_entry = self
             .pager
@@ -2916,7 +2851,6 @@ impl UnifiedStore {
         self.full_compact_clean.store(clean, Ordering::Release);
         Ok(pages_at_entry.saturating_sub(final_pages))
     }
-
     fn all_collections_match_checkpoint(&self) -> bool {
         let collections = self.resident.collections.read();
         let previous_versions = self.checkpoint_versions.read();
@@ -2927,7 +2861,6 @@ impl UnifiedStore {
                     .is_some_and(|prev| prev.segments == manager.checkpoint_revisions())
             })
     }
-
     fn has_collection_pages_at_or_above(&self, min_page: u32) -> bool {
         if self
             .btree_indices
@@ -2942,18 +2875,15 @@ impl UnifiedStore {
                 .any(|tree| tree_has_pages_at_or_above(tree, min_page))
         })
     }
-
     pub(crate) fn save_holds_writers(&self) -> bool {
         self.save_holds_writers.load(Ordering::Acquire)
     }
-
     fn assert_trees_shut(&self) {
         debug_assert!(
             self.btree_indices.try_read().is_none(),
             "a read can take a tree while it is changed in place"
         );
     }
-
     pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
@@ -2976,7 +2906,6 @@ impl UnifiedStore {
             true,
         )
     }
-
     pub(super) fn persist_replay_checkpoint(&self) -> Result<(), StoreError> {
         self.persist_checkpoint_scoped(
             false,
@@ -2987,7 +2916,6 @@ impl UnifiedStore {
             false,
         )
     }
-
     fn persist_checkpoint_scoped(
         &self,
         runtime_snapshots_durable: bool,
@@ -3056,18 +2984,15 @@ impl UnifiedStore {
         let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         let ownership_guard = pager.lock_ownership_mutations();
         drop(timing);
-
         let mut ownership =
             OwnershipFence(pager, self.commit.is_some() || ready_prewrite.is_some());
         ensure_manifest_page(pager)?;
-
         let timing = CheckpointPhase::start("wal_sync", "");
         if let Some(commit) = &self.commit {
             commit.sync_pending().map_err(StoreError::Io)?;
             commit.force_sync().map_err(StoreError::Io)?;
         }
         drop(timing);
-
         let mut adopted_prewrite: Option<(u64, HashSet<u32>)> = None;
         let checkpoint = if let Some(commit) = &self.commit {
             let boundary = commit.checkpoint_boundary();
@@ -3090,7 +3015,6 @@ impl UnifiedStore {
         } else {
             None
         };
-
         let wal_sync_ms = phase();
         let (visibility_revision, excluded, untracked_visibility_revision) =
             self.snapshot_manager.get().map_or_else(
@@ -3509,7 +3433,6 @@ impl UnifiedStore {
             collection_roots.iter().map(|(n, r)| (n.as_str(), *r)),
         );
         self.encode_cross_refs_meta(&mut meta_data, &hidden_graph_ids, false);
-
         for (name, previous) in btree_indices.iter() {
             if !rebuilt_indices
                 .get(name)
@@ -3603,7 +3526,6 @@ impl UnifiedStore {
         self.maintenance_spent
             .lock()
             .retain(|name, _| deferred_for_readers.contains(name));
-
         if let Some((commit, epoch, boundary)) = checkpoint {
             commit
                 .finish_page_ownership_epoch(self, epoch)
@@ -3721,7 +3643,6 @@ impl UnifiedStore {
             }
         }
         let bases_ms = phase();
-
         let held_ms = held.elapsed().as_millis() as u64;
         self.volume_deltas.record_checkpoint_phases(
             held_ms,
@@ -3749,10 +3670,8 @@ impl UnifiedStore {
             deferred = deferred_for_readers.len(),
             "checkpoint held writers"
         );
-
         Ok(())
     }
-
     fn defer_for_reader(
         &self,
         name: &str,
@@ -3792,11 +3711,9 @@ impl UnifiedStore {
         self.note_reader_deferral();
         kept
     }
-
     pub fn is_paged(&self) -> bool {
         self.pager.is_some()
     }
-
     pub(crate) fn collection_root_page(&self, collection: &str) -> Option<u32> {
         self.btree_indices
             .read()
@@ -3804,7 +3721,6 @@ impl UnifiedStore {
             .map(|btree| btree.root_page_id())
             .filter(|root| *root != 0)
     }
-
     pub(crate) fn operational_manifest_for_path(
         &self,
         path: &Path,
@@ -3819,7 +3735,6 @@ impl UnifiedStore {
         *cached = Some((path.to_owned(), manifest.clone()));
         manifest
     }
-
     pub fn db_path(&self) -> Option<&Path> {
         self.db_path.as_deref()
     }
@@ -3855,20 +3770,16 @@ mod checkpoint_work_tests {
     use reddb_file::native_resume::{decode_catalog_resume, encode_catalog_resume};
     use reddb_file::PAGED_PAGE_SIZE as PAGE_SIZE;
     use std::fs;
-
     const REOPEN_TABLE: &str = "reopen_items";
     const REOPEN_INDEX: &str = "reopen_by_amount";
-
     fn tmp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         (dir, path)
     }
-
     fn open_rt(opts: RedDBOptions) -> RedDBRuntime {
         RedDBRuntime::with_options(opts).unwrap()
     }
-
     fn open_bounded(path: &Path) -> RedDBRuntime {
         let mut rt = open_rt(
             RedDBOptions::persistent(path)
@@ -3880,7 +3791,6 @@ mod checkpoint_work_tests {
         rt.stop_background_tasks_for_test();
         rt
     }
-
     fn seed_reopen_table(path: &Path) {
         let rt = open_bounded(path);
         rt.exec("CREATE TABLE reopen_items (id BIGINT PRIMARY KEY, amount BIGINT)");
@@ -3897,20 +3807,17 @@ mod checkpoint_work_tests {
         rt.checkpoint().unwrap();
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
     }
-
     fn scrub_reopened(path: &Path) {
         let report = scrub_paged(path).unwrap();
         assert!(report.trees.findings.is_empty());
         assert_eq!(report.unclassified_pages, 0);
         assert!(report.assets_verified);
     }
-
     fn finish_and_scrub(rt: RedDBRuntime, path: &Path) {
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(path);
     }
-
     fn assert_reopen_rows(rt: &RedDBRuntime, deleted: bool, amount_at_nine: i64) {
         let rows = rt.rows("SELECT id, amount FROM reopen_items ORDER BY id");
         assert_eq!(rows.len(), if deleted { 9_999 } else { 10_000 });
@@ -3921,39 +3828,30 @@ mod checkpoint_work_tests {
             assert_eq!(row.get("amount"), Some(&Value::BigInt(amount)));
         }
     }
-
     fn eid(id: u64) -> EntityId {
         EntityId::new(id)
     }
-
     fn reopen(path: &Path) -> UnifiedStore {
         UnifiedStore::open(path).unwrap()
     }
-
     fn open_cfg(path: &Path, cfg: UnifiedStoreConfig) -> UnifiedStore {
         UnifiedStore::open_with_config(path, cfg).unwrap()
     }
-
     fn col_count(store: &UnifiedStore, col: &str) -> usize {
         store.get_collection(col).unwrap().count()
     }
-
     fn row(id: u64, value: i64) -> UnifiedEntity {
         UnifiedEntity::table_row(eid(id), "rows", id, vec![Value::Integer(value)])
     }
-
     fn text_row(col: &str, id: u64, text: String) -> UnifiedEntity {
         UnifiedEntity::table_row(eid(id), col, id, vec![Value::text(text)])
     }
-
     fn gnode(id: u64, name: &str) -> UnifiedEntity {
         UnifiedEntity::graph_node(eid(id), name, "person", HashMap::new())
     }
-
     fn gedge(id: u64, from: &str, to: &str) -> UnifiedEntity {
         UnifiedEntity::graph_edge(eid(id), "knows", from, to, 1.0, HashMap::new())
     }
-
     fn link_graph(store: &UnifiedStore, from: u64, to: u64) {
         store
             .add_cross_ref(
@@ -3966,7 +3864,6 @@ mod checkpoint_work_tests {
             )
             .unwrap();
     }
-
     fn row_cols(store: &UnifiedStore, col: &str, id: u64) -> Vec<Value> {
         store
             .get(col, eid(id))
@@ -3977,13 +3874,11 @@ mod checkpoint_work_tests {
             .columns
             .clone()
     }
-
     fn open_store(name: &str) -> (tempfile::TempDir, PathBuf, UnifiedStore) {
         let (dir, path) = tmp_path(name);
         let store = reopen(&path);
         (dir, path, store)
     }
-
     fn open_with_snapshots(
         name: &str,
         collection: &str,
@@ -3999,7 +3894,6 @@ mod checkpoint_work_tests {
         store.create_collection(collection).unwrap();
         (dir, path, store, snapshots)
     }
-
     fn disk_res_config(cache_slots: Option<usize>) -> UnifiedStoreConfig {
         UnifiedStoreConfig {
             page_cache_slots: cache_slots,
@@ -4007,7 +3901,6 @@ mod checkpoint_work_tests {
             ..UnifiedStoreConfig::default()
         }
     }
-
     fn open_disk_pager(path: &Path) -> Pager {
         Pager::open(
             path,
@@ -4018,13 +3911,11 @@ mod checkpoint_work_tests {
         )
         .unwrap()
     }
-
     fn persist_serialized_count(store: &UnifiedStore) -> usize {
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         store.persist().unwrap();
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get())
     }
-
     fn persist_republished(store: &UnifiedStore) -> (usize, Vec<&'static str>) {
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
@@ -4034,14 +3925,12 @@ mod checkpoint_work_tests {
             CHECKPOINT_REPUBLISHED.with(|log| log.borrow().clone()),
         )
     }
-
     fn seed_auto_rows(store: &UnifiedStore, count: u64) {
         for id in 1..=count {
             store.insert_auto("rows", row(id, 1)).unwrap();
         }
         store.persist().unwrap();
     }
-
     fn append_row_wal(store: &UnifiedStore, entity: &UnifiedEntity, fv: u32) {
         let action = StoreWalAction::upsert_entity("rows", entity, None, fv);
         store
@@ -4051,7 +3940,6 @@ mod checkpoint_work_tests {
             .append_actions(&[action])
             .unwrap();
     }
-
     fn append_remember_rows(store: &UnifiedStore, actions: Vec<StoreWalAction>) {
         let refs = store
             .commit
@@ -4061,7 +3949,6 @@ mod checkpoint_work_tests {
             .unwrap();
         store.remember_checkpoint_rows(actions, refs);
     }
-
     fn append_wal_frames(path: &Path, tx_id: u64, frames: Vec<rf::StoreWalActionFrame>) {
         use crate::storage::wal::{WalRecord, WalWriter};
         let mut w = WalWriter::open(unified_wal_path(path)).unwrap();
@@ -4073,7 +3960,6 @@ mod checkpoint_work_tests {
             .unwrap();
         w.sync().unwrap();
     }
-
     fn run_self_test(path_env: (&str, &Path), envs: &[(&str, &str)]) -> std::process::Output {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
@@ -4087,20 +3973,16 @@ mod checkpoint_work_tests {
         }
         cmd.output().unwrap()
     }
-
     fn key_root(s: &UnifiedStore, col: &str) -> Option<u32> {
         s.key_indices.read().get(col).map(|i| i.tree.root_page_id())
     }
-
     fn sec_root(s: &UnifiedStore, col: &str, name: &str, id: &SecondaryIndexIdentity) -> u32 {
         s.secondary_index(col, name, id).unwrap().root_page_id()
     }
-
     fn truncate_resume_trailer(metadata: &mut Vec<u8>) {
         let trailer = metadata.windows(4).rposition(|b| b == b"RDRS").unwrap();
         metadata.truncate(trailer);
     }
-
     fn rewrite_meta_names(path: &Path, names: &[(&str, &str)], reencode_resume: bool) {
         let pager = open_disk_pager(path);
         let mut metadata = read_meta_payload(&pager).unwrap().unwrap();
@@ -4128,7 +4010,6 @@ mod checkpoint_work_tests {
             .rename_collections(names)
             .unwrap();
     }
-
     #[test]
     fn disk_preflight_checks_pending_and_deferred_points_before_counting_on_an_append() {
         let dir = tempfile::tempdir().unwrap();
@@ -4174,7 +4055,6 @@ mod checkpoint_work_tests {
             .deferred_rows = prev;
         assert_eq!(s.why_next_save_copies("ticks"), None);
     }
-
     #[test]
     fn point_checkpoints_append_bounded_batches_and_recover_a_crash() {
         const CHILD: &str = "REDDB_TEST_POINT_CHECKPOINT_PATH";
@@ -4243,7 +4123,6 @@ mod checkpoint_work_tests {
         }
         verify(&open_bounded(&path), 523);
     }
-
     #[test]
     fn b124_clean_reopen_preserves_primary_and_secondary_generations() {
         let (_dir, path) = tmp_path("clean.rdb");
@@ -4285,7 +4164,6 @@ mod checkpoint_work_tests {
         }
         assert_reopen_rows(&open_bounded(&path), false, 9);
     }
-
     #[test]
     fn b124_reopen_preserves_rollback_delete_wal_replay_and_vacuum() {
         let (_dir, path) = tmp_path("dirty.rdb");
@@ -4295,17 +4173,14 @@ mod checkpoint_work_tests {
             rt.exec(sql);
         }
         finish_and_scrub(rt, &path);
-
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, false, 9);
         rt.exec("DELETE FROM reopen_items WHERE id = 7");
         finish_and_scrub(rt, &path);
-
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 9);
         rt.exec("UPDATE reopen_items SET amount = 41000 WHERE id = 9");
         finish_and_scrub(rt, &path);
-
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 41_000);
         rt.exec("UPDATE reopen_items SET amount = 42000 WHERE id = 9");
@@ -4314,7 +4189,6 @@ mod checkpoint_work_tests {
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 42_000);
         finish_and_scrub(rt, &path);
-
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 42_000);
         rt.exec("UPDATE reopen_items SET amount = 43000 WHERE id = 9");
@@ -4322,7 +4196,6 @@ mod checkpoint_work_tests {
         finish_and_scrub(rt, &path);
         assert_reopen_rows(&open_bounded(&path), true, 43_000);
     }
-
     #[test]
     fn b124_clean_reopen_still_allows_index_repair_and_repack() {
         let (_dir, path) = tmp_path("repair.rdb");
@@ -4350,7 +4223,6 @@ mod checkpoint_work_tests {
         );
         drop(s);
         finish_and_scrub(rt, &path);
-
         let rt = open_bounded(&path);
         let s = rt.db().store();
         assert!(s.key_indices.read()[REOPEN_TABLE]
@@ -4384,9 +4256,7 @@ mod checkpoint_work_tests {
         assert_eq!(res.result.records.len(), 1);
         assert_eq!(res.result.records[0].get("id"), Some(&Value::BigInt(9)));
     }
-
     struct SystemNameProjection;
-
     impl super::super::secondary_index::SecondaryIndexProjector for SystemNameProjection {
         fn project(
             &self,
@@ -4397,7 +4267,6 @@ mod checkpoint_work_tests {
             Ok(Some(8))
         }
     }
-
     #[test]
     fn gc_keeps_reader_pins_and_staged_wal_out_of_the_published_generation() {
         let (_dir, _path, s) = open_store("gc.rdb");
@@ -4406,7 +4275,6 @@ mod checkpoint_work_tests {
         s.delete_batch("rows", &[eid(1)]).unwrap();
         assert!(pinned.get(&1_u64.to_be_bytes()).unwrap().is_some());
         drop(pinned);
-
         UnifiedStore::begin_deferred_store_wal_capture();
         s.delete_batch("rows", &[eid(2)]).unwrap();
         let _staged = UnifiedStore::take_deferred_store_wal_capture();
@@ -4415,7 +4283,6 @@ mod checkpoint_work_tests {
             .unwrap()
             .is_some());
     }
-
     #[test]
     fn interrupted_gc_registry_publication_recovers_logged_removals() {
         const CHILD: &str = "REDDB_TEST_GC_PUBLICATION_DB";
@@ -4442,7 +4309,6 @@ mod checkpoint_work_tests {
             s.persist().unwrap();
         }
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_inline_sparse_checkpoint_replays_durable_rows() {
@@ -4508,7 +4374,6 @@ mod checkpoint_work_tests {
             );
         }
     }
-
     #[test]
     fn catalog_ownership_epoch_survives_reopen_and_later_publication() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -4524,7 +4389,6 @@ mod checkpoint_work_tests {
             2
         );
     }
-
     #[test]
     fn metadata_overflow_with_missing_continuation_fails_closed() {
         let (_dir, _path, s) = open_store("data.rdb");
@@ -4547,18 +4411,15 @@ mod checkpoint_work_tests {
         pager.write_page(1, m).unwrap();
         assert!(!existing_overflow_chain(pager).unwrap().is_empty());
         assert_eq!(read_meta_payload(pager).unwrap().unwrap(), valid);
-
         write_hdr(
             META_PAGE_CONTENT_CAP as u32 + 1,
             pager.page_count().unwrap() + 100,
         );
         assert!(existing_overflow_chain(pager).is_err());
-
         let wrong = pager.allocate_page(PageType::BTreeLeaf).unwrap();
         write_hdr(META_PAGE_CONTENT_CAP as u32 + 1, wrong.page_id());
         assert!(existing_overflow_chain(pager).is_err());
         assert!(read_meta_payload(pager).is_err());
-
         let mut cyc = pager.allocate_page(PageType::Overflow).unwrap();
         let cid = cyc.page_id();
         rf::encode_native_metadata_overflow_continuation_header(
@@ -4572,11 +4433,9 @@ mod checkpoint_work_tests {
         pager.write_page(cid, cyc).unwrap();
         write_hdr(META_V3_FIRST_PAYLOAD_CAP as u32 + 3, cid);
         assert!(read_meta_payload(pager).is_err());
-
         write_hdr(META_PAGE_CONTENT_CAP as u32 + 1, 0);
         assert!(read_meta_payload(pager).is_err());
     }
-
     #[test]
     fn retired_tree_pages_remain_pinned_by_a_cursor() {
         let (_dir, _path, s) = open_store("data.rdb");
@@ -4599,7 +4458,6 @@ mod checkpoint_work_tests {
         s.persist().unwrap();
         assert!(s.retired_btrees.lock().is_empty());
     }
-
     #[test]
     fn large_tree_drains_dirty_pages_without_advancing_the_catalog() {
         let dir = tempfile::tempdir().unwrap();
@@ -4623,7 +4481,6 @@ mod checkpoint_work_tests {
             vec![42; 4096 - 8]
         );
     }
-
     #[test]
     fn checkpoint_payload_buffer_is_bounded_for_a_large_collection() {
         let (_dir, _path, s) = open_store("data.rdb");
@@ -4638,7 +4495,6 @@ mod checkpoint_work_tests {
         assert!(peak > 0 && peak <= CHECKPOINT_BATCH_BYTES);
         assert_eq!(col_count(&s, "rows"), 1200);
     }
-
     #[test]
     fn unchanged_checkpoint_does_not_serialize_collection_rows() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -4651,7 +4507,6 @@ mod checkpoint_work_tests {
         drop(s);
         assert_eq!(persist_serialized_count(&reopen(&path)), 0);
     }
-
     #[test]
     fn bounded_cold_create_does_not_checkpoint_an_unrelated_exhausted_wal_collection() {
         const BASE: u64 = 2_048;
@@ -4686,7 +4541,6 @@ mod checkpoint_work_tests {
         assert_eq!(col_count(&rt.db().store(), "payloads"), total);
         assert!(wal_len() > 8 * 1024 * 1024);
         drop(rt);
-
         let rt = open_rt(opts);
         assert!(rt.db().store().get_collection("ddl_probe").is_some());
         assert_eq!(col_count(&rt.db().store(), "payloads"), total);
@@ -4696,7 +4550,6 @@ mod checkpoint_work_tests {
         );
         rt.exec("INSERT INTO ddl_probe (id) VALUES (1)");
     }
-
     #[test]
     fn sparse_wal_replay_does_not_reencode_complete_collections() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -4713,7 +4566,6 @@ mod checkpoint_work_tests {
         s.persist().unwrap();
         append_row_wal(&s, &row(1, 42), STORE_VERSION_V11);
         drop(s);
-
         REPLAY_SERIALIZED_ROWS.with(|c| c.set(0));
         let s = reopen(&path);
         assert_eq!(row_cols(&s, "rows", 1), vec![Value::Integer(42)]);
@@ -4735,7 +4587,6 @@ mod checkpoint_work_tests {
             vec![Value::Integer(42)]
         );
     }
-
     fn replay_test_payload(bytes: usize) -> String {
         let mut st = 0x1234_5678_u32;
         (0..bytes)
@@ -4747,11 +4598,9 @@ mod checkpoint_work_tests {
             })
             .collect()
     }
-
     #[test]
     fn sparse_overflow_inserts_share_leaf_reads_and_survive_reopen() {
         use super::super::checkpoint_delta::BATCH_PAGE_READS;
-
         let (_dir, path, s) = open_store("data.rdb");
         seed_auto_rows(&s, 1);
         let mgr = s.get_collection("rows").unwrap();
@@ -4775,7 +4624,6 @@ mod checkpoint_work_tests {
         s.persist().unwrap();
         assert!((1..24 * 6).contains(&BATCH_PAGE_READS.with(|r| r.take().unwrap())));
         drop(s);
-
         let s = reopen(&path);
         assert_eq!(col_count(&s, "rows"), 25);
         for id in 2..=25 {
@@ -4785,7 +4633,6 @@ mod checkpoint_work_tests {
             );
         }
     }
-
     #[test]
     fn a_saved_page_is_read_and_proved_once_for_all_its_rows() {
         const ROWS: u64 = 4000;
@@ -4808,7 +4655,6 @@ mod checkpoint_work_tests {
             assert_eq!(row_cols(&s, "rows", id), cols);
         }
     }
-
     #[test]
     fn wal_replay_with_exhausted_row_proof_keeps_full_validation() {
         let (_dir, path) = tmp_path("data.rdb");
@@ -4828,7 +4674,6 @@ mod checkpoint_work_tests {
         assert_eq!(col_count(&s, "rows"), 16);
         assert_eq!(&row_cols(&s, "rows", 1), expected);
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_sparse_replay_preserves_rows_and_bounds_growth() {
@@ -4872,7 +4717,6 @@ mod checkpoint_work_tests {
             }
         }
     }
-
     #[test]
     fn paged_reopen_preserves_stored_sequence_identity() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -4889,7 +4733,6 @@ mod checkpoint_work_tests {
             seqs
         );
     }
-
     #[test]
     fn auto_insert_persists_the_assigned_sequence_identity() {
         let (_dir, _path, s) = open_store("data.rdb");
@@ -4906,7 +4749,6 @@ mod checkpoint_work_tests {
             assert_eq!(p.sequence_id, mgr.get(eid(id)).unwrap().sequence_id);
         }
     }
-
     fn change(s: &UnifiedStore, ids: std::ops::RangeInclusive<u64>, value: i64) {
         let mgr = s.get_collection("rows").unwrap();
         let mut actions = Vec::new();
@@ -4922,7 +4764,6 @@ mod checkpoint_work_tests {
         }
         append_remember_rows(s, actions);
     }
-
     #[test]
     fn a_thousand_changed_rows_stay_a_delta_and_a_republish_says_why() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -4945,7 +4786,6 @@ mod checkpoint_work_tests {
             assert_eq!(row_cols(&s, "rows", id), vec![Value::Integer(v)]);
         }
     }
-
     #[cfg(unix)]
     #[test]
     fn a_replaced_key_leaves_its_collection_a_checkpoint_delta() {
@@ -4971,7 +4811,6 @@ mod checkpoint_work_tests {
         );
         assert!(s.get("rows", ids[1]).is_some());
     }
-
     #[test]
     fn a_republished_collection_takes_its_count_projection_with_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -4987,7 +4826,6 @@ mod checkpoint_work_tests {
                 .is_some()
         };
         assert!(!pubd());
-
         s.write_keyed_row("rows", row(2_001, 1), None, None)
             .unwrap();
         assert_eq!(
@@ -4995,7 +4833,6 @@ mod checkpoint_work_tests {
             vec!["an index of the collection is still being built"]
         );
         assert!(pubd());
-
         s.write_keyed_row("rows", row(2_002, 1), None, None)
             .unwrap();
         assert!(!persist_republished(&s)
@@ -5003,7 +4840,6 @@ mod checkpoint_work_tests {
             .contains(&"an index of the collection is still being built"));
         assert!(pubd());
     }
-
     #[test]
     fn registry_roots_and_resume_share_one_collection_snapshot() {
         let (_dir, path) = tmp_path("data.rdb");
@@ -5021,7 +4857,6 @@ mod checkpoint_work_tests {
         let resume = decode_catalog_resume(&meta).unwrap().unwrap();
         assert!(resume.collections.contains_key("first"));
         assert!(!resume.collections.contains_key("late"));
-
         s.get_or_create_collection("late");
         s.flush_paged_state().unwrap();
         drop(s);
@@ -5029,7 +4864,6 @@ mod checkpoint_work_tests {
         assert!(s.get_collection("first").is_some());
         assert!(s.get_collection("late").is_some());
     }
-
     #[test]
     fn a_config_value_survives_a_checkpoint_and_a_reopen_under_bounded_residency() {
         let (_dir, path) = tmp_path("data.rdb");
@@ -5049,7 +4883,6 @@ mod checkpoint_work_tests {
             Some(Value::text("abc"))
         );
     }
-
     #[test]
     fn completed_inline_insert_reuses_history_but_not_untracked_edits() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -5068,7 +4901,6 @@ mod checkpoint_work_tests {
             vec![Value::Integer(99)]
         );
     }
-
     #[test]
     fn replayed_trees_are_reusable_after_durable_reconciliation() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -5079,7 +4911,6 @@ mod checkpoint_work_tests {
         assert!(s.get("rows", eid(2)).is_some());
         assert_eq!(persist_serialized_count(&s), 0);
     }
-
     #[test]
     fn legacy_system_catalog_and_wal_migrate_without_cold_boot_rebuild() {
         let (_dir, path) = tmp_path("data.rdb");
@@ -5142,7 +4973,6 @@ mod checkpoint_work_tests {
         OperationalManifest::for_db_path(&path)
             .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .unwrap();
-
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         let s = open_cfg(&path, cfg);
         assert_eq!(s.collection_root_page("red.queue.meta"), Some(root_after));
@@ -5154,7 +4984,6 @@ mod checkpoint_work_tests {
             .unwrap()
             .is_empty());
     }
-
     struct DuplicateSystemCatalogFixture {
         _directory: tempfile::TempDir,
         path: PathBuf,
@@ -5169,7 +4998,6 @@ mod checkpoint_work_tests {
     const FIXTURE_CANONICAL: &str = "red.queue.meta";
     const FIXTURE_LEGACY_SOURCE: &str = "qm_legacy_name";
     const FIXTURE_CANONICAL_SOURCE: &str = "qm.canon_names";
-
     fn duplicate_system_catalog_fixture(
         legacy_pop: bool,
         canon_pop: bool,
@@ -5239,7 +5067,6 @@ mod checkpoint_work_tests {
             index_identity: idx_id,
         }
     }
-
     const RUNTIME_CATALOG_PAIRS: [(&str, &str, &str, &str); 4] = [
         (
             "old_stats",
@@ -5266,7 +5093,6 @@ mod checkpoint_work_tests {
             "red.materialized_view.definitions",
         ),
     ];
-
     fn legacy_runtime_catalog_fixture(
         case: &str,
     ) -> (tempfile::TempDir, PathBuf, UnifiedStoreConfig) {
@@ -5353,7 +5179,6 @@ mod checkpoint_work_tests {
         rewrite_meta_names(&path, &names, true);
         (dir, path, cfg)
     }
-
     #[test]
     fn legacy_runtime_catalog_recovery_reconciles_all_pairs_and_keeps_missing_index() {
         for case in [
@@ -5453,7 +5278,6 @@ mod checkpoint_work_tests {
             }
         }
     }
-
     fn remove_fixture_catalog_resume(fx: &DuplicateSystemCatalogFixture) {
         let pager = open_disk_pager(&fx.path);
         let mut meta = read_meta_payload(&pager).unwrap().unwrap();
@@ -5467,7 +5291,6 @@ mod checkpoint_work_tests {
                 .is_none()
         );
     }
-
     #[test]
     fn no_resume_catalog_keeps_populated_system_collection_beside_zero_root_alias() {
         for (lp, cp) in [(true, false), (false, true), (false, false)] {
@@ -5488,7 +5311,6 @@ mod checkpoint_work_tests {
             assert_eq!(s.get(FIXTURE_CANONICAL, eid(2)).is_some(), cp);
         }
     }
-
     #[test]
     fn no_resume_catalog_refuses_two_populated_system_collection_roots() {
         let fx = duplicate_system_catalog_fixture(true, true, false);
@@ -5498,7 +5320,6 @@ mod checkpoint_work_tests {
             .unwrap();
         assert!(err.to_string().contains("both legacy collection"));
     }
-
     fn alias_duplicate_system_catalog_state_with(
         fx: &DuplicateSystemCatalogFixture,
         mutate_canonical: impl FnOnce(&mut nr::CollectionResume),
@@ -5512,7 +5333,6 @@ mod checkpoint_work_tests {
         resume
             .collections
             .insert(FIXTURE_CANONICAL.to_string(), can);
-
         let hdr = rf::decode_native_paged_metadata_header(&meta)
             .unwrap()
             .unwrap();
@@ -5529,7 +5349,6 @@ mod checkpoint_work_tests {
         encode_catalog_resume(&mut meta, &resume).unwrap();
         publish_paged_metadata(&pager, &meta).unwrap();
     }
-
     fn assert_alias_recovered(fx: DuplicateSystemCatalogFixture, check_zero_ser: bool) {
         let s = open_cfg(&fx.path, fx.config.clone());
         assert_eq!(s.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
@@ -5544,7 +5363,6 @@ mod checkpoint_work_tests {
             fx.legacy_secondary_root.unwrap()
         );
         drop(s);
-
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         let s = open_cfg(&fx.path, fx.config);
         assert_eq!(s.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
@@ -5553,12 +5371,10 @@ mod checkpoint_work_tests {
         }
         assert_eq!(s.pager().unwrap().page_count().unwrap(), fx.pages_before);
     }
-
     #[test]
     fn populated_legacy_system_collection_replaces_empty_canonical_duplicate() {
         assert_alias_recovered(duplicate_system_catalog_fixture(true, false, true), false);
     }
-
     #[test]
     fn populated_canonical_system_collection_replaces_empty_legacy_duplicate() {
         let fx = duplicate_system_catalog_fixture(false, true, false);
@@ -5570,7 +5386,6 @@ mod checkpoint_work_tests {
         );
         assert!(s.get(FIXTURE_CANONICAL, eid(1)).is_none());
     }
-
     #[test]
     fn empty_canonical_system_collection_replaces_empty_legacy_duplicate() {
         let fx = duplicate_system_catalog_fixture(false, false, false);
@@ -5578,7 +5393,6 @@ mod checkpoint_work_tests {
         assert_eq!(s.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
         assert_eq!(col_count(&s, FIXTURE_CANONICAL), 0);
     }
-
     #[test]
     fn populated_system_collection_duplicates_still_fail_closed() {
         let fx = duplicate_system_catalog_fixture(true, true, false);
@@ -5591,14 +5405,12 @@ mod checkpoint_work_tests {
             "data_root_match=false, key_index_root_match=true, secondary_index_state_match=true"
         ));
     }
-
     #[test]
     fn populated_system_collection_aliases_reconcile_without_rebuild() {
         let fx = duplicate_system_catalog_fixture(true, false, true);
         alias_duplicate_system_catalog_state_with(&fx, |_| {});
         assert_alias_recovered(fx, true);
     }
-
     #[test]
     fn populated_system_collection_aliases_merge_resume_counter_drift() {
         let fx = duplicate_system_catalog_fixture(true, false, false);
@@ -5616,14 +5428,12 @@ mod checkpoint_work_tests {
         assert_eq!(s.collection_root_page(FIXTURE_CANONICAL), fx.legacy_root);
         drop(mgr);
         drop(s);
-
         CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
         let s = open_cfg(&fx.path, fx.config);
         assert_eq!(s.list_collections(), vec![FIXTURE_CANONICAL.to_string()]);
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get()), 0);
         assert_eq!(s.pager().unwrap().page_count().unwrap(), fx.pages_before);
     }
-
     fn b145_batch(rt: &RedDBRuntime, start: usize) {
         let vals = (start..start + 16)
             .map(|i| format!(r#"([1,0], 'item-{i:02}', '{{"category":"batch"}}')"#))
@@ -5633,7 +5443,6 @@ mod checkpoint_work_tests {
             "INSERT INTO emb VECTOR (embedding, content, metadata) VALUES {vals}"
         ));
     }
-
     fn b145_visible(rt: &RedDBRuntime, expected: usize) {
         let rows = rt.rows("SELECT content FROM emb ORDER BY content");
         assert_eq!(rows.len(), expected);
@@ -5648,7 +5457,6 @@ mod checkpoint_work_tests {
         );
         assert_eq!(hits.len(), expected);
     }
-
     #[test]
     fn b145_first_base_preserves_transactions_across_process_exit() {
         use crate::runtime::mvcc::set_current_connection_id as set_conn;
@@ -5724,7 +5532,6 @@ mod checkpoint_work_tests {
             b145_visible(&open_bounded(&path), exp);
         }
     }
-
     #[test]
     fn b145_rollback_alone_does_not_block_the_first_base() {
         let dir = tempfile::tempdir().unwrap();
@@ -5748,7 +5555,6 @@ mod checkpoint_work_tests {
             .unwrap();
         b145_visible(&rt, 16);
     }
-
     #[test]
     fn b145_indexed_table_document_and_kv_keep_their_views() {
         use crate::runtime::mvcc::set_current_connection_id as set_conn;
@@ -5818,7 +5624,6 @@ mod checkpoint_work_tests {
         check(&open_bounded(&path), 400, &["base", "commit"]);
         set_conn(orig);
     }
-
     #[test]
     fn b145_first_base_refuses_an_incomplete_or_changed_cut() {
         for case in [
@@ -5892,14 +5697,12 @@ mod checkpoint_work_tests {
             }
         }
     }
-
     #[test]
     fn paged_checkpoint_excludes_uncommitted_graph_versions() {
         let (_dir, path, s, snaps) = open_with_snapshots("graph.rdb", "graph");
         s.insert("graph", gnode(1, "a")).unwrap();
         s.insert("graph", gedge(2, "1", "1")).unwrap();
         s.persist().unwrap();
-
         let xid = snaps.begin();
         let mgr = s.get_collection("graph").unwrap();
         for id in [1, 2] {
@@ -5918,7 +5721,6 @@ mod checkpoint_work_tests {
         s.persist().unwrap();
         drop(mgr);
         drop(s);
-
         let s = reopen(&path);
         let mgr = s.get_collection("graph").unwrap();
         assert_eq!(mgr.get(eid(1)).unwrap().xmax, 0);
@@ -5933,7 +5735,6 @@ mod checkpoint_work_tests {
             .any(|r| r.target == eid(4)));
         assert!(!s.get_refs_from(eid(1)).iter().any(|(t, _, _)| *t == eid(4)));
     }
-
     #[test]
     fn paged_checkpoint_restores_graph_references_after_commit() {
         let (_dir, path, s, snaps) = open_with_snapshots("graph.rdb", "graph");
@@ -5948,14 +5749,12 @@ mod checkpoint_work_tests {
         snaps.commit(xid);
         s.persist().unwrap();
         drop(s);
-
         let s = reopen(&path);
         let node = s.get("graph", eid(1)).unwrap();
         assert!(s.get("graph", eid(2)).is_some());
         assert!(node.cross_refs().iter().any(|r| r.target == eid(2)));
         assert!(s.get_refs_from(eid(1)).iter().any(|(t, _, _)| *t == eid(2)));
     }
-
     #[test]
     fn checkpoint_reuse_tracks_manager_updates_metadata_deletes_and_bulk_inserts() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -5981,7 +5780,6 @@ mod checkpoint_work_tests {
         assert!(mgr.get(eid(2)).is_none());
         assert!(mgr.get_metadata(eid(1)).unwrap().get("verified").is_some());
     }
-
     #[test]
     fn unrelated_visibility_changes_do_not_serialize_collection_rows() {
         let (_dir, _path, s, snaps) = open_with_snapshots("data.rdb", "rows");
@@ -5997,7 +5795,6 @@ mod checkpoint_work_tests {
         s.pending_vault_versions.write().clear();
         assert_eq!(persist_serialized_count(&s), 0);
     }
-
     #[test]
     fn low_level_rollback_of_a_non_active_xid_invalidates_sparse_visibility() {
         let (_dir, path, s, snaps) = open_with_snapshots("data.rdb", "rows");
@@ -6012,7 +5809,6 @@ mod checkpoint_work_tests {
         drop(s);
         assert_eq!(col_count(&reopen(&path), "rows"), 0);
     }
-
     #[test]
     fn exhausted_deferred_row_cache_keeps_full_validation() {
         let (_dir, path, s, snaps) = open_with_snapshots("data.rdb", "rows");
@@ -6029,7 +5825,6 @@ mod checkpoint_work_tests {
         drop(s);
         assert_eq!(col_count(&reopen(&path), "rows"), 1025);
     }
-
     #[test]
     fn rollback_invalidates_reuse_without_a_segment_mutation() {
         let (_dir, path, s, snaps) = open_with_snapshots("data.rdb", "rows");
@@ -6043,7 +5838,6 @@ mod checkpoint_work_tests {
         drop(s);
         assert_eq!(col_count(&reopen(&path), "rows"), 0);
     }
-
     #[test]
     fn rolled_back_delete_is_normalized_without_a_segment_mutation() {
         let (_dir, path, s, snaps) = open_with_snapshots("data.rdb", "rows");
@@ -6065,7 +5859,6 @@ mod checkpoint_work_tests {
             0
         );
     }
-
     #[test]
     fn publishing_a_pending_vault_version_invalidates_reuse() {
         let (_dir, path, s) = open_store("data.rdb");
@@ -6078,13 +5871,11 @@ mod checkpoint_work_tests {
         drop(s);
         assert_eq!(col_count(&reopen(&path), "rows"), 1);
     }
-
     fn seed_b88a_ticks(rt: &RedDBRuntime) {
         rt.exec("CREATE TIMESERIES ticks");
         rt.exec("INSERT INTO ticks (metric, value, timestamp, id, region, units) VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)");
         rt.exec("INSERT INTO ticks (metric, value, timestamp, id, region, units) VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)");
     }
-
     fn assert_b88a_ticks(rt: &RedDBRuntime) {
         let recs =
             rt.rows("SELECT rid, id, metric, region, units, value FROM ticks ORDER BY id ASC");
@@ -6103,7 +5894,6 @@ mod checkpoint_work_tests {
             assert_eq!(grecs[i].get("a"), Some(&Value::Float(avg)));
         }
     }
-
     #[test]
     fn b88a_new_paged_db_persists_timeseries_fields_across_checkpoint_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -6122,7 +5912,6 @@ mod checkpoint_work_tests {
         assert_eq!(rt.db().store().format_version(), STORE_VERSION_CURRENT);
         assert_b88a_ticks(&rt);
     }
-
     #[test]
     fn b88a_new_paged_db_wal_crash_recovery_preserves_timeseries_fields_all_modes() {
         use crate::replication::ReplicationConfig;
@@ -6139,7 +5928,6 @@ mod checkpoint_work_tests {
         let rt = open_rt(live_opts);
         assert_eq!(rt.db().store().format_version(), STORE_VERSION_CURRENT);
         assert_b88a_ticks(&rt);
-
         for (file, preset, replica) in [
             ("serverless.rdb", StorageDeployPreset::Serverless, false),
             ("cluster.rdb", StorageDeployPreset::Cluster, false),
@@ -6162,7 +5950,6 @@ mod checkpoint_work_tests {
                 STORE_VERSION_CURRENT
             );
         }
-
         let emb_path = dir.path().join("embedded.rdb");
         {
             let rt = open_rt(RedDBOptions::persistent(&emb_path));
@@ -6177,7 +5964,6 @@ mod checkpoint_work_tests {
         assert_eq!(recs[0].get("region"), Some(&Value::text("eu")));
         assert_eq!(recs[0].get("units"), Some(&Value::Integer(99)));
     }
-
     #[test]
     fn b88a_legacy_v11_file_stays_readable_and_fails_closed_before_side_effects() {
         let (_dir, path) = tmp_path("legacy_v11.rdb");

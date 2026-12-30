@@ -34,13 +34,11 @@ fn extending_a_stored_delivery_keeps_the_deliveries_of_other_queues() {
         }
         deliveries.push((queue, read(&rt, queue).expect("")));
     }
-
     let stored = &deliveries[0].1;
     rt.execute_query(&format!(
         "QUEUE EXTEND stored WITH delivery_id = '{stored}'"
     ))
     .expect("");
-
     let mut lost = Vec::new();
     for (queue, delivery) in &deliveries {
         if let Err(error) = rt.execute_query(&format!(

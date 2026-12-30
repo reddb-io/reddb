@@ -51,12 +51,10 @@ fn document_update_order_by_limit_uses_top_level_document_fields() {
         &rt,
         r#"INSERT INTO ordered_docs DOCUMENT VALUES ({"name":"beta","score":20,"touched":0})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_docs SET touched = 1 ORDER BY score ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_docs", "name"),
@@ -80,12 +78,10 @@ fn kv_update_order_by_limit_uses_key_value_fields() {
         &rt,
         "INSERT INTO ordered_kv KV (key, value) VALUES ('b', 2)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_kv SET value += 100 ORDER BY value DESC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     let selected: Vec<String> = exec(
         &rt,
@@ -117,12 +113,10 @@ fn node_update_order_by_limit_uses_graph_properties_before_rid_tie_break() {
         "INSERT INTO ordered_graph_nodes NODE (label, node_type, score, touched) \
          VALUES ('cara', 'person', 20, 0)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_graph_nodes NODES SET touched = 1 ORDER BY score DESC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_graph_nodes", "label"),
@@ -154,12 +148,10 @@ fn edge_update_order_by_limit_uses_graph_edge_properties() {
             ),
         );
     }
-
     let updated = exec(
         &rt,
         "UPDATE ordered_graph_edges EDGES SET touched = 1 ORDER BY score ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_graph_edges", "label"),
@@ -181,13 +173,11 @@ fn ordered_non_row_updates_require_limit_and_top_level_fields() {
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY score"),
         );
         assert!(without_limit.contains("ORDER BY requires LIMIT"));
-
         let expression = err_string(
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY score + 1 LIMIT 1"),
         );
         assert!(expression.contains("top-level fields"));
-
         let nested = err_string(
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY body.score LIMIT 1"),
@@ -212,12 +202,10 @@ fn document_update_order_by_limit_breaks_ties_by_implicit_rid_asc() {
         &rt,
         r#"INSERT INTO ordered_doc_ties DOCUMENT VALUES ({"name":"third","score":7,"touched":0})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_doc_ties SET touched = 1 ORDER BY score ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_doc_ties", "name"),

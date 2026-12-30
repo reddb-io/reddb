@@ -102,7 +102,6 @@ fn unchanged_checkpoint_reuses_the_published_tree_without_growing_the_file() {
         assert_eq!(stable_length, initial_length + PAGE_SIZE as u64);
     }
     drop(store);
-
     let store = open(&path);
     for _ in 0..3 {
         store.persist().unwrap();
@@ -196,7 +195,6 @@ fn physical_metadata_fingerprint_changes_after_an_update_without_a_row_count_cha
     let before = physical_root();
     runtime.checkpoint().expect("");
     assert_eq!(physical_root(), before);
-
     let manager = runtime
         .db()
         .store()
@@ -224,7 +222,6 @@ fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
     runtime.exec("CREATE TABLE inspection_rows (value INT)");
     runtime.exec("INSERT INTO inspection_rows (value) VALUES (1)");
     runtime.checkpoint().expect("");
-
     let sidecar = reddb_server::physical::PhysicalMetadataFile::metadata_binary_path_for(&path);
     assert!(!sidecar.exists());
     let metadata_before = runtime
@@ -257,7 +254,6 @@ fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
         );
         assert!(published_file_bytes(&store) == before);
     }
-
     runtime.db().run_maintenance().expect("");
     assert!(
         runtime
@@ -294,7 +290,6 @@ fn metadata_inspection_reads_a_journal_without_healing_the_primary() {
     let bytes = std::fs::read(&journal).expect("");
     std::fs::write(&primary, b"damaged primary").expect("");
     let before = published_file_bytes(&runtime.db().store());
-
     for _ in 0..3 {
         let inspected = runtime.db().physical_metadata().expect("");
         assert_eq!(inspected.superblock.sequence, metadata.superblock.sequence);
@@ -425,7 +420,6 @@ fn crash_during_freelist_reuse_preserves_allocator() {
 #[test]
 fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery() {
     use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult, StorageDeployPreset};
-
     const CHILD: &str = "REDDB_TEST_INDEX_RECOVERY_PATH";
     let runtime = |path: &Path| {
         RedDBRuntime::with_options(
@@ -462,7 +456,6 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
         rt.exec("UPDATE indexed_docs SET score = 200 WHERE name = 'alice'");
         std::process::exit(0);
     }
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("indexes.rdb");
     {
@@ -486,7 +479,6 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
         .status()
         .expect("");
     assert!(status.success());
-
     let rt = runtime(&path);
     assert!(rt
         .index_store_ref()
@@ -527,7 +519,6 @@ fn malformed_entity_payload_fails_open_instead_of_silently_losing_the_row() {
     pager.sync().expect("");
     drop(tree);
     drop(pager);
-
     let damaged = std::fs::read(&path).expect("");
     let error = UnifiedStore::open(&path).err().expect("");
     assert!(error.to_string().contains("rows"));
@@ -537,7 +528,6 @@ fn malformed_entity_payload_fails_open_instead_of_silently_losing_the_row() {
 #[test]
 fn embedded_options_preserve_document_contracts_when_opening_an_existing_paged_store() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("existing.rdb");
     let options = |preset: StorageDeployPreset| {
@@ -594,7 +584,6 @@ fn embedded_options_preserve_document_contracts_when_opening_an_existing_paged_s
 #[test]
 fn legacy_paged_document_definition_survives_exit_without_checkpoint() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-
     const CHILD: &str = "REDDB_LEGACY_PAGED_CONTRACT_CHILD";
     let options = |path: &Path, preset: StorageDeployPreset| {
         RedDBOptions::persistent(path)
@@ -666,7 +655,6 @@ fn malformed_collection_name_fails_open_instead_of_truncating_the_catalog() {
     pager.sync().expect("");
     pager.publish_manifest_reference(reference).expect("");
     drop(pager);
-
     let damaged = std::fs::read(&path).expect("");
     let error = UnifiedStore::open(&path).err().expect("");
     assert!(error.to_string().contains("utf-8"));

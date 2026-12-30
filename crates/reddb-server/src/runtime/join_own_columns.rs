@@ -372,7 +372,6 @@ impl OwnColumn {
     pub(super) fn has_name(&self, name: &str) -> bool {
         self.names.iter().any(|own| own == name)
     }
-
     pub(super) fn set(&self, row: &mut UnifiedRecord, value: &Value) {
         for name in &self.names {
             if self.hidden && !row.contains_column(name) {
@@ -405,7 +404,6 @@ impl JoinOutput for FillAbsent<'_> {
     fn reserve(&mut self, rows: usize) {
         self.output.reserve(rows);
     }
-
     fn push(&mut self, mut row: UnifiedRecord) -> RedDBResult<()> {
         for own in self.own.iter() {
             if self.relations.contains(&own.relation.as_str())

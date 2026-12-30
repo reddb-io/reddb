@@ -7,7 +7,6 @@ use unreliable_libc::run_typed_workload;
 fn main() -> ExitCode {
     let seed = resolve_seed();
     println!("SEED={seed}");
-
     let dir = match std::env::var_os("UNRELIABLE_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => {
@@ -15,7 +14,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-
     match run_typed_workload(&dir, seed) {
         Ok(model) => {
             println!(

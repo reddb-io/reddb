@@ -97,7 +97,6 @@ impl StoreBlobCacheL2 {
             compression_skipped_count: AtomicU64::new(0),
         })
     }
-
     fn find_record(&self, key: &BlobCacheKey) -> Option<StoredRecord> {
         self.store
             .get_collection(COLLECTION)?
@@ -113,13 +112,11 @@ impl StoreBlobCacheL2 {
             .flatten()
             .flatten()
     }
-
     fn publish_rows(&self, rows: RowPublication) -> Result<(), crate::storage::StoreError> {
         self.store.publish_rows(rows)?;
         self.publication_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
-
     fn publish_record(
         &self,
         key: &BlobCacheKey,
@@ -154,7 +151,6 @@ impl StoreBlobCacheL2 {
         })
         .map_err(store_error)
     }
-
     fn publish_record_without_counter(
         &self,
         key: &BlobCacheKey,
@@ -177,7 +173,6 @@ impl StoreBlobCacheL2 {
         })
         .map_err(store_error)
     }
-
     fn publish_deletions(&self, ids: Vec<EntityId>, bytes_in_use: u64) -> Result<(), CacheError> {
         debug_assert!(self
             .store
@@ -200,7 +195,6 @@ impl StoreBlobCacheL2 {
         })
         .map_err(store_error)
     }
-
     fn delete_key_locked(&self, key: &BlobCacheKey) -> Result<Option<u64>, CacheError> {
         let Some(stored) = self.find_record(key) else {
             return Ok(None);
@@ -213,7 +207,6 @@ impl StoreBlobCacheL2 {
         self.bytes_in_use.store(new_bytes, Ordering::Relaxed);
         Ok(Some(stored.record.byte_len))
     }
-
     fn evict_until_fits(
         &self,
         protected_key: &BlobCacheKey,
@@ -248,7 +241,6 @@ impl StoreBlobCacheL2 {
             self.bytes_in_use.store(new_bytes, Ordering::Relaxed);
         }
     }
-
     fn delete_where(&self, predicate: impl Fn(&L2Record) -> bool) -> usize {
         let _publication = self.store.vault_publication_lock.lock();
         let _operation = self.operation.write();
@@ -280,7 +272,6 @@ impl StoreBlobCacheL2 {
         }
         removed
     }
-
     fn rebuild_expiry_projection(
         &self,
         manager: &crate::storage::SegmentManager,
@@ -313,7 +304,6 @@ impl StoreBlobCacheL2 {
         }
         Ok((scanned, complete))
     }
-
     fn visit_records(
         &self,
         mut visit: impl FnMut(EntityId, L2Record) -> bool,
@@ -330,7 +320,6 @@ impl StoreBlobCacheL2 {
             })
             .map_err(store_error)
     }
-
     fn add_synopsis_key(&self, namespace: &str, key: &str) {
         self.synopsis
             .write()
@@ -344,7 +333,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
     fn publication_epoch(&self) -> u64 {
         self.publication_epoch.load(Ordering::Acquire)
     }
-
     fn namespace_generation(&self, namespace: &str) -> Option<u64> {
         let _operation = self.operation.read();
         match find_value(&self.store, &generation_key(namespace)) {
@@ -352,7 +340,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             _ => None,
         }
     }
-
     fn set_namespace_generation(&self, namespace: &str, generation: u64) -> Result<(), CacheError> {
         let _publication = self.store.vault_publication_lock.lock();
         let _operation = self.operation.write();
@@ -369,7 +356,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         })
         .map_err(store_error)
     }
-
     fn invalidate_namespace(&self, namespace: &str, generation: u64) -> Result<(), CacheError> {
         let _publication = self.store.vault_publication_lock.lock();
         let operation = self.operation.write();
@@ -427,7 +413,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         }
         Ok(())
     }
-
     fn get(&self, key: &BlobCacheKey, now_ms: u64, generation: u64) -> Option<Entry> {
         if !self.synopsis_may_contain(&key.namespace, &key.key) {
             self.negative_skips.fetch_add(1, Ordering::Relaxed);
@@ -493,7 +478,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             extended: ExtendedTtlPolicy::off(),
         })
     }
-
     fn put(
         &self,
         key: &BlobCacheKey,
@@ -521,7 +505,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 max: self.bytes_max,
             });
         }
-
         let framed = encode_compressed_frame(&compressed);
         let record = L2Record {
             namespace: key.namespace.clone(),
@@ -545,7 +528,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         )?;
         self.bytes_in_use.store(projected, Ordering::Relaxed);
         self.add_synopsis_key(&key.namespace, &key.key);
-
         let original_len = entry.size as u64;
         if compressed.is_compressed() {
             self.compression_original_bytes_sum
@@ -560,13 +542,11 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         }
         Ok(())
     }
-
     fn record_size(&self, key: &BlobCacheKey) -> u64 {
         let _operation = self.operation.read();
         self.find_record(key)
             .map_or(0, |stored| stored.record.byte_len)
     }
-
     fn update_expiry(
         &self,
         key: &BlobCacheKey,
@@ -593,19 +573,16 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         )?;
         Ok(true)
     }
-
     fn delete_key(&self, key: &BlobCacheKey) -> Option<u64> {
         let _publication = self.store.vault_publication_lock.lock();
         let _operation = self.operation.write();
         self.delete_key_locked(key).ok().flatten()
     }
-
     fn delete_namespace(&self, namespace: &str) -> usize {
         let removed = self.delete_where(|record| record.namespace == namespace);
         self.synopsis.write().remove(namespace);
         removed
     }
-
     fn has_namespace(&self, namespace: &str) -> bool {
         if self.synopsis_complete.load(Ordering::Acquire) {
             if self.bytes_in_use.load(Ordering::Relaxed) == 0 {
@@ -624,11 +601,9 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         .is_err()
             || found
     }
-
     fn delete_prefix(&self, namespace: &str, prefix: &str) -> usize {
         self.delete_where(|record| record.namespace == namespace && record.key.starts_with(prefix))
     }
-
     fn sweep_expired(
         &self,
         now_ms: u64,
@@ -649,7 +624,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 ..BlobCacheSweepOutcome::default()
             };
         };
-
         let (rebuild_scanned, projection_ready) =
             match self.rebuild_expiry_projection(&manager, hard_limit) {
                 Ok(result) => result,
@@ -674,7 +648,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         let mut expired = Vec::new();
         let mut reclaimed = 0u64;
         let mut by_namespace = BTreeMap::<String, BlobCacheNamespaceSweep>::new();
-
         for id in candidates {
             if time_limit.is_some_and(|limit| started.elapsed() >= limit) {
                 truncated = true;
@@ -701,7 +674,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 manager.restore_metadata_expiry(&entity, metadata.as_ref());
             }
         }
-
         let mut outcome = BlobCacheSweepOutcome {
             entries_scanned: rebuild_scanned.saturating_add(scanned),
             completed: !truncated && scanned == candidate_count,
@@ -712,7 +684,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         if expired.is_empty() {
             return outcome;
         }
-
         let ids = expired.iter().map(|(id, _)| *id).collect();
         let current = self.bytes_in_use.load(Ordering::Relaxed);
         let new_bytes = current.saturating_sub(reclaimed);
@@ -732,23 +703,18 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         outcome.elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         outcome
     }
-
     fn stats_bytes_in_use(&self) -> u64 {
         self.bytes_in_use.load(Ordering::Relaxed)
     }
-
     fn stats_metadata_reads(&self) -> u64 {
         self.metadata_reads.load(Ordering::Relaxed)
     }
-
     fn stats_negative_skips(&self) -> u64 {
         self.negative_skips.load(Ordering::Relaxed)
     }
-
     fn stats_synopsis_metadata_reads(&self) -> u64 {
         self.synopsis_metadata_reads.load(Ordering::Relaxed)
     }
-
     fn stats_synopsis_bytes(&self) -> u64 {
         self.synopsis
             .read()
@@ -756,27 +722,21 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             .map(|filter| (filter.num_blocks() * 32) as u64)
             .sum()
     }
-
     fn resident_metadata_bytes(&self) -> u64 {
         self.stats_synopsis_bytes()
     }
-
     fn stats_compression_original_bytes(&self) -> u64 {
         self.compression_original_bytes_sum.load(Ordering::Relaxed)
     }
-
     fn stats_compression_stored_bytes(&self) -> u64 {
         self.compression_stored_bytes_sum.load(Ordering::Relaxed)
     }
-
     fn stats_compression_skipped_total(&self) -> u64 {
         self.compression_skipped_count.load(Ordering::Relaxed)
     }
-
     fn stats_bytes_saved_total(&self) -> u64 {
         self.compression_bytes_saved.load(Ordering::Relaxed)
     }
-
     fn synopsis_may_contain(&self, namespace: &str, key: &str) -> bool {
         if !self.synopsis_complete.load(Ordering::Acquire) {
             return true;
@@ -786,17 +746,14 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             .get(namespace)
             .is_some_and(|filter| filter.probe_bytes(key.as_bytes()))
     }
-
     #[cfg(test)]
     fn inject_synopsis_maybe_present(&self, namespace: &str, key: &str) {
         self.add_synopsis_key(namespace, key);
     }
-
     #[cfg(test)]
     fn inject_fault_after_blob_write_once(&self) {
         panic!("file-backed L2 fault injection is unavailable for single-file L2");
     }
-
     #[cfg(test)]
     fn inject_v1_entry(&self, _key: &BlobCacheKey, _payload: &[u8]) -> Result<(), CacheError> {
         Err(CacheError::L2Io(
@@ -912,7 +869,6 @@ mod tests {
         BlobCache, BlobCacheConfig, BlobCachePolicy, BlobCachePut, BlobCacheSweeper, L1Admission,
         L2Compression, SweepLimit,
     };
-
     fn internal_cache(store: Arc<UnifiedStore>, l2_bytes_max: u64) -> BlobCache {
         BlobCache::open_with_internal_l2(
             BlobCacheConfig::default()
@@ -924,12 +880,10 @@ mod tests {
         )
         .expect("")
     }
-
     fn l2_only(bytes: &[u8]) -> BlobCachePut {
         BlobCachePut::new(bytes.to_vec())
             .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never))
     }
-
     #[test]
     fn internal_l2_reopens_from_the_same_store() {
         let store = Arc::new(UnifiedStore::new());
@@ -938,14 +892,12 @@ mod tests {
         assert_eq!(cache.stats().entries(), 0);
         assert!(cache.stats().l2_bytes_in_use() > 0);
         drop(cache);
-
         let reopened = internal_cache(store, 1024);
         assert_eq!(
             reopened.get("tenant", "key").unwrap().bytes().as_ref(),
             b"durable"
         );
     }
-
     #[test]
     fn late_reader_cannot_evict_a_newer_namespace_generation() {
         let store = Arc::new(UnifiedStore::new());
@@ -960,7 +912,6 @@ mod tests {
         assert!(l2.get(&key, 0, generation - 1).is_none());
         assert_eq!(l2.get(&key, 0, generation).unwrap().bytes.as_ref(), b"new");
     }
-
     #[test]
     fn internal_l2_invalidation_and_expiry_survive_reopen() {
         let store = Arc::new(UnifiedStore::new());
@@ -979,13 +930,11 @@ mod tests {
             .unwrap();
         assert_eq!(cache.invalidate_key("tenant", "deleted"), 1);
         drop(cache);
-
         let reopened = internal_cache(store, 1024);
         assert!(reopened.get("tenant", "deleted").is_none());
         assert!(reopened.get("tenant", "expired").is_none());
         assert_eq!(reopened.stats().l2_bytes_in_use(), 0);
     }
-
     #[test]
     fn namespace_invalidation_publishes_generation_and_reclamation_atomically() {
         let store = Arc::new(UnifiedStore::new());
@@ -999,7 +948,6 @@ mod tests {
         assert!(cache.try_invalidate_namespace("tenant").is_err());
         assert_eq!(cache.stats().l2_bytes_in_use(), before);
         drop(cache);
-
         let cache = internal_cache(Arc::clone(&store), 4096);
         assert_eq!(
             cache.get("tenant", "first").unwrap().bytes().as_ref(),
@@ -1015,7 +963,6 @@ mod tests {
             u64::try_from(b"other".len()).expect("")
         );
         drop(cache);
-
         let reopened = internal_cache(store, 4096);
         assert!(reopened.get("tenant", "first").is_none());
         assert_eq!(
@@ -1023,7 +970,6 @@ mod tests {
             b"other"
         );
     }
-
     #[test]
     fn namespace_invalidation_reclaims_more_than_one_batch() {
         let store = Arc::new(UnifiedStore::new());
@@ -1045,7 +991,6 @@ mod tests {
             b"y"
         );
     }
-
     #[test]
     fn internal_l2_sweeper_uses_deadlines_without_reading_values() {
         let store = Arc::new(UnifiedStore::new());
@@ -1074,9 +1019,7 @@ mod tests {
             .unwrap();
         let manager = store.get_collection(COLLECTION).expect("");
         assert_eq!(manager.scheduled_metadata_expiry_count(), 2);
-
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(1));
-
         assert_eq!(report.entries_scanned, 1);
         assert_eq!(report.entries_evicted, 1);
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
@@ -1089,7 +1032,6 @@ mod tests {
             b"future"
         );
     }
-
     #[test]
     fn label_invalidation_cannot_resurrect_an_l2_only_entry() {
         let store = Arc::new(UnifiedStore::new());
@@ -1101,21 +1043,17 @@ mod tests {
                 l2_only(b"old").with_tags(["customer:42"]),
             )
             .unwrap();
-
         assert_eq!(cache.invalidate_tags("tenant", &["customer:42"]), 1);
         drop(cache);
-
         let reopened = internal_cache(store, 1024);
         assert!(reopened.get("tenant", "tagged").is_none());
     }
-
     #[test]
     fn internal_l2_enforces_byte_limit_with_eviction() {
         let store = Arc::new(UnifiedStore::new());
         let cache = internal_cache(store, 12);
         cache.put("tenant", "first", l2_only(b"12345678")).unwrap();
         cache.put("tenant", "second", l2_only(b"abcdefgh")).unwrap();
-
         assert!(cache.get("tenant", "first").is_none());
         assert_eq!(
             cache.get("tenant", "second").unwrap().bytes().as_ref(),
@@ -1123,13 +1061,11 @@ mod tests {
         );
         assert!(cache.stats().l2_bytes_in_use() <= 12);
     }
-
     #[test]
     fn zero_internal_l2_budget_disables_the_backend() {
         let store = Arc::new(UnifiedStore::new());
         let cache = internal_cache(store, 0);
         cache.put("tenant", "key", l2_only(b"not-stored")).unwrap();
-
         assert!(cache.get("tenant", "key").is_none());
         assert_eq!(cache.stats().l2_bytes_max(), 0);
         assert_eq!(cache.stats().l2_bytes_in_use(), 0);

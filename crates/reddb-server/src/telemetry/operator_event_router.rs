@@ -117,7 +117,6 @@ impl TokenBucket {
             last: Instant::now(),
         }
     }
-
     fn try_consume(&mut self) -> bool {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
@@ -155,7 +154,6 @@ impl WebhookQueue {
             sent: AtomicU64::new(0),
         })
     }
-
     fn push(&self, payload: WebhookPayload) {
         let mut q = self.inner.lock().expect("webhook queue mutex");
         if q.len() >= QUEUE_CAPACITY {
@@ -166,7 +164,6 @@ impl WebhookQueue {
         drop(q);
         self.not_empty.notify_one();
     }
-
     fn pop_blocking(&self) -> WebhookPayload {
         let mut q = self.inner.lock().expect("webhook queue mutex");
         loop {
@@ -214,12 +211,10 @@ fn spawn_webhook_worker(
                 .http_status_as_error(false)
                 .build()
                 .into();
-
             loop {
                 let payload = queue.pop_blocking();
                 let body = payload.to_json_body();
                 let bearer = format!("Bearer {auth_token}");
-
                 let mut success = false;
                 for attempt in 1u32..=3 {
                     let result = agent
@@ -227,7 +222,6 @@ fn spawn_webhook_worker(
                         .header("content-type", "application/json")
                         .header("authorization", &bearer)
                         .send(body.as_bytes());
-
                     match result {
                         Ok(_) => {
                             queue.sent.fetch_add(1, Ordering::Relaxed);
@@ -240,7 +234,6 @@ fn spawn_webhook_worker(
                         Err(_) => {}
                     }
                 }
-
                 if !success {
                     queue.dropped_max_retries.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
@@ -315,7 +308,6 @@ impl OperatorEventRouter {
         }
         let mut webhook_queues: HashMap<String, Arc<WebhookQueue>> = HashMap::new();
         let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
-
         let pd_handler = config
             .pagerduty
             .as_ref()
@@ -344,7 +336,6 @@ impl OperatorEventRouter {
                 }))
             })
             .transpose()?;
-
         let gw_handler = config
             .generic_webhook
             .as_ref()
@@ -386,18 +377,15 @@ impl OperatorEventRouter {
                 })
                 .collect()
         };
-
         let code_default = vec!["audit_log".to_string(), "tracing".to_string()];
         let default_names = config.default_handlers.as_deref().unwrap_or(&code_default);
         let default_route = resolve(default_names);
-
         let mut variant_routes: HashMap<&'static str, Vec<Arc<EffectiveHandler>>> = HashMap::new();
         for (key, names) in &config.variant_routes {
             if let Some(static_key) = known_variants.iter().copied().find(|v| *v == key.as_str()) {
                 variant_routes.insert(static_key, resolve(names));
             }
         }
-
         Ok(Self {
             audit_logger,
             default_route,
@@ -406,17 +394,14 @@ impl OperatorEventRouter {
             _workers: Mutex::new(workers),
         })
     }
-
     pub fn route(&self, event: OperatorEvent) {
         let variant = event.variant_name();
         let handlers = self
             .variant_routes
             .get(variant)
             .unwrap_or(&self.default_route);
-
         let (action, fields, summary) = event.decompose();
         let ts_ms = crate::utils::now_unix_millis();
-
         for handler in handlers {
             match handler.as_ref() {
                 EffectiveHandler::AuditLog => {
@@ -461,7 +446,6 @@ impl OperatorEventRouter {
             }
         }
     }
-
     pub fn metrics(&self) -> RouterMetricsSnapshot {
         let mut snap = RouterMetricsSnapshot::default();
         for (name, q) in &self.webhook_queues {
@@ -478,13 +462,11 @@ impl OperatorEventRouter {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::runtime::audit_log::AuditLogger;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
-
-    use super::*;
-    use crate::runtime::audit_log::AuditLogger;
-
     fn make_audit_logger() -> (Arc<AuditLogger>, std::path::PathBuf) {
         let mut dir = std::env::temp_dir();
         dir.push(format!(
@@ -497,11 +479,9 @@ mod tests {
         let logger = Arc::new(AuditLogger::with_path(path.clone()));
         (logger, path)
     }
-
     fn drain(logger: &AuditLogger) {
         assert!(logger.wait_idle(Duration::from_secs(2)));
     }
-
     fn last_audit_action(path: &std::path::Path) -> Option<String> {
         let body = std::fs::read_to_string(path).ok()?;
         let line = body.lines().last()?;
@@ -510,13 +490,11 @@ mod tests {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string())
     }
-
     #[test]
     fn empty_config_routes_all_variants_to_audit_and_tracing() {
         let (audit, path) = make_audit_logger();
         let router =
             OperatorEventRouter::new(RouterConfig::default(), Some(Arc::clone(&audit))).expect("");
-
         let variants: &[OperatorEvent] = &[
             OperatorEvent::ReplicationBroken {
                 peer: "p".into(),
@@ -603,12 +581,10 @@ mod tests {
             router.route(clone_event(event));
             let _ = vname;
         }
-
         drain(&audit);
         let action = last_audit_action(&path).expect("");
         assert!(action.starts_with("operator/"));
     }
-
     fn clone_event(e: &OperatorEvent) -> OperatorEvent {
         match e {
             OperatorEvent::ReplicationBroken { peer, reason } => OperatorEvent::ReplicationBroken {
@@ -801,7 +777,6 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn unknown_variant_gives_suggestion() {
         let mut config = RouterConfig::default();
@@ -817,7 +792,6 @@ mod tests {
             other => panic!("{other}"),
         }
     }
-
     #[test]
     fn unknown_handler_name_is_rejected() {
         let mut config = RouterConfig::default();
@@ -827,7 +801,6 @@ mod tests {
         let err = OperatorEventRouter::new(config, None).unwrap_err();
         assert!(matches!(err, ConfigError::UnknownHandler { .. }));
     }
-
     #[test]
     fn per_variant_route_overrides_default() {
         let (audit, path) = make_audit_logger();
@@ -851,7 +824,6 @@ mod tests {
         let action = last_audit_action(&path).expect("");
         assert_eq!(action, "operator/shutdown_forced");
     }
-
     #[test]
     fn token_bucket_throttles_after_burst() {
         let mut bucket = TokenBucket::new(&RateLimitConfig {
@@ -861,7 +833,6 @@ mod tests {
         assert!(bucket.try_consume());
         assert!(!bucket.try_consume());
     }
-
     #[test]
     fn token_bucket_refills_over_time() {
         let mut bucket = TokenBucket::new(&RateLimitConfig {
@@ -875,7 +846,6 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         assert!(bucket.try_consume());
     }
-
     #[test]
     fn queue_drops_oldest_on_saturation() {
         let queue = WebhookQueue::new();
@@ -896,7 +866,6 @@ mod tests {
         let first = queue.pop_blocking();
         assert_eq!(first.action, "ev/1");
     }
-
     #[test]
     fn webhook_delivers_payload_to_mock_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -933,7 +902,6 @@ mod tests {
             String::from_utf8_lossy(&buf).to_string()
         });
         std::env::set_var("TEST_WEBHOOK_TOKEN_ROUTER", "test-token-42");
-
         let config = RouterConfig {
             default_handlers: None,
             variant_routes: {
@@ -948,17 +916,14 @@ mod tests {
                 rate_limit: None,
             }),
         };
-
         let router = OperatorEventRouter::new(config, None).unwrap();
         router.route(OperatorEvent::ShutdownForced {
             reason: "integration-test".into(),
         });
-
         let raw = server_thread.join().expect("");
         assert!(raw.contains("Bearer test-token-42"));
         assert!(raw.contains("shutdown_forced"));
     }
-
     fn http_request_body_complete(buf: &[u8]) -> bool {
         let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
             return false;
@@ -975,7 +940,6 @@ mod tests {
         };
         buf.len().saturating_sub(header_end + 4) >= content_length
     }
-
     #[test]
     fn concurrent_route_calls_safe() {
         let router = Arc::new(OperatorEventRouter::new(RouterConfig::default(), None).unwrap());
@@ -995,7 +959,6 @@ mod tests {
             h.join().unwrap();
         }
     }
-
     #[test]
     fn missing_env_var_fails_at_construction() {
         let config = RouterConfig {

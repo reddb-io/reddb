@@ -88,7 +88,6 @@ impl RedDBRuntime {
                 "tree default max children must be positive".to_string(),
             ));
         }
-
         let created = self.change_tree(&query.collection, &query.name, |_| {
             if self.find_tree(&query.collection, &query.name)?.is_some() {
                 return Ok(None);
@@ -146,7 +145,6 @@ impl RedDBRuntime {
             index: query.name.clone(),
             columns: Vec::new(),
         });
-
         Ok(RuntimeQueryResult::ok_records(
             raw_query.to_string(),
             vec![
@@ -170,7 +168,6 @@ impl RedDBRuntime {
             "create",
         ))
     }
-
     pub fn execute_drop_tree(
         &self,
         raw_query: &str,
@@ -211,14 +208,12 @@ impl RedDBRuntime {
             collection: query.collection.clone(),
             index: query.name.clone(),
         });
-
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!("tree '{}.{}' dropped", query.collection, query.name),
             "drop",
         ))
     }
-
     pub fn execute_tree_command(
         &self,
         raw_query: &str,
@@ -286,7 +281,6 @@ impl RedDBRuntime {
             } => self.execute_tree_rebalance(raw_query, collection, tree_name, *dry_run),
         }
     }
-
     fn execute_tree_insert(
         &self,
         raw_query: &str,
@@ -301,7 +295,6 @@ impl RedDBRuntime {
                 let (definition, state) = self.require_tree(collection, tree_name)?;
                 let validation = self.ensure_tree_operable(&definition, &state)?;
                 self.require_tree_parent(&definition, &state, &validation, parent_id)?;
-
                 let mut children = child_id_list(&state.children_by_parent, parent_id);
                 let (insert_index, shown_index) =
                     self.resolve_shown_tree_position(collection, &children, position)?;
@@ -315,7 +308,6 @@ impl RedDBRuntime {
                         tree_name
                     )));
                 }
-
                 let node = self.build_tree_create_node_input(collection, tree_name, node, true)?;
                 let mut edge = self.build_tree_structural_edge_input(
                     collection,
@@ -338,7 +330,6 @@ impl RedDBRuntime {
                 Ok((definition, created.id, shown_index))
             })?;
         self.note_tree_change(&definition);
-
         Ok(RuntimeQueryResult::ok_records(
             raw_query.to_string(),
             vec![
@@ -367,7 +358,6 @@ impl RedDBRuntime {
             "insert",
         ))
     }
-
     fn execute_tree_move(
         &self,
         raw_query: &str,
@@ -381,7 +371,6 @@ impl RedDBRuntime {
             self.change_tree(collection, tree_name, |writer| {
                 let (definition, state) = self.require_tree(collection, tree_name)?;
                 let validation = self.ensure_tree_operable(&definition, &state)?;
-
                 if node_id.raw() == definition.root_id {
                     return Err(RedDBError::Query("cannot move the tree root".into()));
                 }
@@ -416,7 +405,6 @@ impl RedDBRuntime {
                     )));
                 }
                 new_children.insert(insert_index, node_id);
-
                 let mut changes = TreeEdgeChanges::default();
                 match old_parent {
                     Some(old_parent) if old_parent != new_parent_id => {
@@ -454,7 +442,6 @@ impl RedDBRuntime {
                 Ok((definition, old_parent, shown_index))
             })?;
         self.note_tree_change(&definition);
-
         Ok(RuntimeQueryResult::ok_records(
             raw_query.to_string(),
             vec![
@@ -488,7 +475,6 @@ impl RedDBRuntime {
             "update",
         ))
     }
-
     fn execute_tree_delete(
         &self,
         raw_query: &str,
@@ -499,7 +485,6 @@ impl RedDBRuntime {
         let deleted = self.change_tree(collection, tree_name, |writer| {
             let (definition, state) = self.require_tree(collection, tree_name)?;
             self.ensure_tree_operable(&definition, &state)?;
-
             let subtree =
                 self.require_tree_subtree(&definition, &state, PolicyAction::Delete, node_id)?;
             let edge_ids = self.graph_edges_touching_nodes(collection, &subtree)?;
@@ -512,7 +497,6 @@ impl RedDBRuntime {
             if node_id.raw() == definition.root_id {
                 return Ok(None);
             }
-
             let mut changes = TreeEdgeChanges::default();
             if let Some(link) = state.parent_by_child.get(&node_id) {
                 let mut children = child_id_list(&state.children_by_parent, link.parent_id);
@@ -534,7 +518,6 @@ impl RedDBRuntime {
             );
         };
         self.note_tree_change(&definition);
-
         Ok(RuntimeQueryResult::ok_records(
             raw_query.to_string(),
             vec![
@@ -561,7 +544,6 @@ impl RedDBRuntime {
             "delete",
         ))
     }
-
     fn execute_tree_validate(
         &self,
         raw_query: &str,
@@ -571,7 +553,6 @@ impl RedDBRuntime {
         let (definition, state) = self.require_tree(collection, tree_name)?;
         let mut validation = self.validate_tree_state(&definition, &state);
         self.hide_tree_issues(&definition, &state, &mut validation.issues)?;
-
         if validation.issues.is_empty() {
             return Ok(RuntimeQueryResult::ok_records(
                 raw_query.to_string(),
@@ -593,7 +574,6 @@ impl RedDBRuntime {
                 "select",
             ));
         }
-
         let rows = validation
             .issues
             .iter()
@@ -624,7 +604,6 @@ impl RedDBRuntime {
             "select",
         ))
     }
-
     fn execute_tree_rebalance(
         &self,
         raw_query: &str,
@@ -670,7 +649,6 @@ impl RedDBRuntime {
             self.note_tree_change(&definition);
             (definition, plan)
         };
-
         if self.tree_caller_is_limited(collection) {
             let root_id = EntityId::new(definition.root_id);
             let mut visible = Vec::with_capacity(plan.len());
@@ -684,7 +662,6 @@ impl RedDBRuntime {
             count_shown_siblings(&mut visible);
             plan = visible;
         }
-
         let rows = plan
             .iter()
             .map(|row| {
@@ -721,7 +698,6 @@ impl RedDBRuntime {
                 ]
             })
             .collect();
-
         Ok(RuntimeQueryResult::ok_records(
             raw_query.to_string(),
             vec![
@@ -738,7 +714,6 @@ impl RedDBRuntime {
             "select",
         ))
     }
-
     fn build_tree_create_node_input(
         &self,
         collection: &str,
@@ -770,7 +745,6 @@ impl RedDBRuntime {
             ..Default::default()
         })
     }
-
     fn build_tree_structural_edge_input(
         &self,
         collection: &str,
@@ -798,7 +772,6 @@ impl RedDBRuntime {
             ],
         }
     }
-
     fn ensure_tree_spec_is_user_safe(&self, node: &TreeNodeSpec) -> RedDBResult<()> {
         for (key, _) in &node.metadata {
             if key.starts_with(TREE_METADATA_PREFIX) {
@@ -810,7 +783,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn find_tree(
         &self,
         collection: &str,
@@ -839,7 +811,6 @@ impl RedDBRuntime {
         }
         Ok(without_root)
     }
-
     fn require_tree(
         &self,
         collection: &str,
@@ -849,7 +820,6 @@ impl RedDBRuntime {
             RedDBError::NotFound(format!("tree '{}.{}' not found", collection, tree_name))
         })
     }
-
     fn free_tree_name(&self, collection: &str, tree_name: &str) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let store = db.store();
@@ -876,7 +846,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn remove_tree_definition(&self, definition: &PhysicalTreeDefinition) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         db.remove_tree_definition(definition)
@@ -884,7 +853,6 @@ impl RedDBRuntime {
         db.persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
-
     fn for_each_tree_row(
         &self,
         manager: &SegmentManager,
@@ -900,7 +868,6 @@ impl RedDBRuntime {
         })?;
         Ok(())
     }
-
     fn touch_tree_definition_timestamp(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -919,14 +886,12 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
     }
-
     fn note_tree_change(&self, definition: &PhysicalTreeDefinition) {
         if let Err(error) = self.touch_tree_definition_timestamp(definition) {
             tracing::warn!(%error, "the time of the last change of a tree was not saved");
         }
         self.note_table_write(&definition.collection);
     }
-
     fn ensure_tree_root_metadata(
         &self,
         collection: &str,
@@ -953,7 +918,6 @@ impl RedDBRuntime {
             .set_metadata(collection, root_id, metadata)
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
-
     fn load_tree_state(&self, definition: &PhysicalTreeDefinition) -> RedDBResult<TreeState> {
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(&definition.collection) else {
@@ -964,7 +928,6 @@ impl RedDBRuntime {
                 parent_by_child: BTreeMap::new(),
             });
         };
-
         let mut all_nodes = BTreeMap::new();
         let mut candidate_links = Vec::new();
         let mut member_node_ids = BTreeSet::new();
@@ -1011,7 +974,6 @@ impl RedDBRuntime {
                 _ => {}
             }
         })?;
-
         let mut candidate_children_by_parent: BTreeMap<EntityId, Vec<TreeChildLink>> =
             BTreeMap::new();
         for link in &candidate_links {
@@ -1020,7 +982,6 @@ impl RedDBRuntime {
                 .or_default()
                 .push(link.clone());
         }
-
         for links in candidate_children_by_parent.values_mut() {
             links.sort_by(|left, right| {
                 left.child_index
@@ -1032,7 +993,6 @@ impl RedDBRuntime {
                 link.child_index = derived_index;
             }
         }
-
         let mut queue = VecDeque::new();
         queue.push_back(root_id);
         while let Some(node_id) = queue.pop_front() {
@@ -1047,14 +1007,12 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut nodes = BTreeMap::new();
         for node_id in &member_node_ids {
             if let Some(node) = all_nodes.get(node_id) {
                 nodes.insert(*node_id, node.clone());
             }
         }
-
         let mut structural_edges = BTreeMap::new();
         let mut children_by_parent: BTreeMap<EntityId, Vec<TreeChildLink>> = BTreeMap::new();
         let mut parent_by_child = BTreeMap::new();
@@ -1073,7 +1031,6 @@ impl RedDBRuntime {
                 parent_by_child.insert(link.child_id, link.clone());
             }
         }
-
         for links in children_by_parent.values_mut() {
             links.sort_by(|left, right| {
                 left.child_index
@@ -1081,7 +1038,6 @@ impl RedDBRuntime {
                     .then_with(|| left.child_id.cmp(&right.child_id))
             });
         }
-
         Ok(TreeState {
             nodes,
             structural_edges,
@@ -1089,7 +1045,6 @@ impl RedDBRuntime {
             parent_by_child,
         })
     }
-
     fn validate_tree_state(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -1107,7 +1062,6 @@ impl RedDBRuntime {
                 entity_id: Some(root_id),
             });
         }
-
         for (node_id, node) in &state.nodes {
             match metadata_tree_name(&node.metadata) {
                 Some(name) if name == definition.name => {}
@@ -1136,7 +1090,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         let mut parent_counts: BTreeMap<EntityId, usize> = BTreeMap::new();
         for link in state.structural_edges.values() {
             parent_counts
@@ -1166,7 +1119,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         for (child_id, count) in parent_counts {
             if count > 1 {
                 issues.push(TreeIssue {
@@ -1176,7 +1128,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         if let Some(link) = state.parent_by_child.get(&root_id) {
             issues.push(TreeIssue {
                 code: "root_has_parent",
@@ -1188,7 +1139,6 @@ impl RedDBRuntime {
                 entity_id: Some(root_id),
             });
         }
-
         for node_id in state.nodes.keys() {
             if *node_id == root_id {
                 continue;
@@ -1205,7 +1155,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         for (parent_id, links) in &state.children_by_parent {
             let mut seen = BTreeSet::new();
             for (expected_index, link) in links.iter().enumerate() {
@@ -1232,7 +1181,6 @@ impl RedDBRuntime {
                     break;
                 }
             }
-
             if let Ok(limit) = effective_max_children(definition, state, *parent_id) {
                 if links.len() > limit {
                     issues.push(TreeIssue {
@@ -1248,7 +1196,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut depths = BTreeMap::new();
         let mut visited = BTreeSet::new();
         let mut stack = BTreeSet::new();
@@ -1263,7 +1210,6 @@ impl RedDBRuntime {
                 &mut issues,
             );
         }
-
         for node_id in state.nodes.keys() {
             if !depths.contains_key(node_id) {
                 issues.push(TreeIssue {
@@ -1277,10 +1223,8 @@ impl RedDBRuntime {
                 });
             }
         }
-
         TreeValidation { issues, depths }
     }
-
     fn ensure_tree_operable(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -1305,12 +1249,10 @@ impl RedDBRuntime {
         }
         Ok(validation)
     }
-
     fn tree_caller_is_limited(&self, collection: &str) -> bool {
         crate::runtime::execution_context::row_policies_limit_caller()
             && self.is_rls_enabled(collection)
     }
-
     fn tree_rows_allowed<'a>(
         &self,
         collection: &str,
@@ -1333,7 +1275,6 @@ impl RedDBRuntime {
         }
         Ok(true)
     }
-
     fn require_tree_subtree(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -1356,7 +1297,6 @@ impl RedDBRuntime {
         }
         Ok(subtree)
     }
-
     fn require_tree_parent(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -1391,7 +1331,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn hide_tree_issues(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -1428,7 +1367,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn resolve_shown_tree_position(
         &self,
         collection: &str,
@@ -1454,7 +1392,6 @@ impl RedDBRuntime {
         };
         Ok((index, shown_index))
     }
-
     fn place_tree_children(
         &self,
         writer: &TreeWriter<'_>,
@@ -1468,7 +1405,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn place_tree_child(
         &self,
         writer: &TreeWriter<'_>,
@@ -1514,7 +1450,6 @@ impl RedDBRuntime {
         changes.edges.push(edge);
         Ok(())
     }
-
     fn store_tree_changes(
         &self,
         writer: &TreeWriter<'_>,
@@ -1558,7 +1493,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn graph_edges_touching_nodes(
         &self,
         collection: &str,
@@ -1583,7 +1517,6 @@ impl RedDBRuntime {
         })?;
         Ok(edge_ids)
     }
-
     fn plan_tree_rebalance(
         &self,
         definition: &PhysicalTreeDefinition,
@@ -1597,14 +1530,12 @@ impl RedDBRuntime {
                 definition.collection, definition.name, definition.root_id
             )));
         }
-
         let ordered = flatten_tree_preorder(state, root_id);
         let mut assignment_queue = VecDeque::new();
         assignment_queue.push_back(root_id);
         let mut assigned_children_count: BTreeMap<EntityId, usize> = BTreeMap::new();
         let mut new_depths = BTreeMap::new();
         new_depths.insert(root_id, 0usize);
-
         let mut plan = Vec::with_capacity(ordered.len());
         for node_id in ordered {
             loop {
@@ -1624,7 +1555,6 @@ impl RedDBRuntime {
                 }
                 assignment_queue.pop_front();
             }
-
             let parent_id = assignment_queue.front().copied().ok_or_else(|| {
                 RedDBError::Query(format!(
                     "tree '{}.{}' does not have enough aggregate capacity to rebalance",
@@ -1637,7 +1567,6 @@ impl RedDBRuntime {
             let parent_depth = new_depths.get(&parent_id).copied().unwrap_or(0);
             new_depths.insert(node_id, parent_depth + 1);
             assignment_queue.push_back(node_id);
-
             let old_link = state.parent_by_child.get(&node_id).ok_or_else(|| {
                 RedDBError::Query(format!(
                     "node '{}' is missing a structural parent in tree '{}.{}'",
@@ -1651,7 +1580,6 @@ impl RedDBRuntime {
             let changed = old_link.parent_id != parent_id
                 || old_link.child_index != new_index
                 || old_depth != new_depth;
-
             plan.push(TreeRebalancePlanRow {
                 node_id,
                 old_parent_id: old_link.parent_id,
@@ -1663,7 +1591,6 @@ impl RedDBRuntime {
                 changed,
             });
         }
-
         Ok(plan)
     }
 }
@@ -1928,7 +1855,6 @@ mod tests {
         set_current_tenant,
     };
     use crate::storage::EntityData;
-
     fn stored(runtime: &RedDBRuntime, graph: &str) -> BTreeMap<u64, String> {
         let store = runtime.db().store();
         let manager = store.get_collection(graph).expect("");
@@ -1957,13 +1883,11 @@ mod tests {
             .expect("");
         rows
     }
-
     fn rows(rows: &BTreeMap<u64, String>) -> Vec<String> {
         let mut rows: Vec<_> = rows.values().cloned().collect();
         rows.sort();
         rows
     }
-
     #[test]
     fn tree_commands_change_only_rows_of_the_caller() {
         let directory = tempfile::tempdir().expect("");
@@ -2046,7 +1970,6 @@ mod tests {
                 ]
                 .iter()
                 .fold(command.to_string(), |sql, (from, to)| sql.replace(from, to));
-
                 set_current_auth_identity("ana".into(), Role::Write);
                 set_current_tenant("acme".into());
                 let answer = runtime
@@ -2059,7 +1982,6 @@ mod tests {
                     .map(|sql| format!("{:?}", run(&sql.replace("{t}", &t)).result.records));
                 clear_current_auth_identity();
                 clear_current_tenant();
-
                 let after = stored(&runtime, &t);
                 assert_eq!(answer.is_ok(), works);
                 for id in [g, below] {
@@ -2090,7 +2012,6 @@ mod tests {
             }
         }
     }
-
     fn number(runtime: &RedDBRuntime, sql: &str, column: &str) -> u64 {
         let result = runtime.exec(sql).result;
         match result.records[0].get(column) {
@@ -2098,7 +2019,6 @@ mod tests {
             other => panic!("{sql}: {other:?}"),
         }
     }
-
     fn shape(runtime: &RedDBRuntime, graph: &str) -> (Option<Vec<String>>, Vec<String>) {
         let show = |sql: String| {
             let records = runtime.rows(&sql);
@@ -2139,7 +2059,6 @@ mod tests {
         };
         (tree, rows)
     }
-
     fn grown(runtime: &RedDBRuntime, graph: &str, sql: &[&str]) -> Vec<String> {
         runtime.exec(&format!("CREATE GRAPH {graph}"));
         let root = number(
@@ -2173,7 +2092,6 @@ mod tests {
             })
             .collect()
     }
-
     const CHANGES: [&[&str]; 9] = [
         &["TREE INSERT INTO {t}.org PARENT {root} LABEL new POSITION FIRST"],
         &["TREE DELETE {t}.org NODE {a}"],
@@ -2188,7 +2106,6 @@ mod tests {
         ],
         &["DELETE FROM {t} WHERE label = 'friend'"],
     ];
-
     #[test]
     fn rollback_undoes_tree_commands() {
         let directory = tempfile::tempdir().expect("");
@@ -2255,7 +2172,6 @@ mod tests {
             shape(&runtime, graph);
         }
     }
-
     #[test]
     fn a_transaction_changes_a_tree_like_single_commands() {
         fn labels(runtime: &RedDBRuntime, graph: &str) -> (Option<usize>, Vec<String>) {
@@ -2324,7 +2240,6 @@ mod tests {
         drop(runtime);
         check(&open(), "after a checkpoint and a restart");
     }
-
     #[test]
     fn two_transactions_do_not_make_the_same_tree() {
         let directory = tempfile::tempdir().expect("");
@@ -2351,7 +2266,6 @@ mod tests {
         assert!(on(1, "TREE VALIDATE g.org")
             .unwrap_err()
             .contains("not found"));
-
         on(2, make).expect("");
         on(1, "BEGIN").expect("");
         on(1, "DROP TREE org IN g").expect("");
@@ -2364,7 +2278,6 @@ mod tests {
         assert_eq!(runtime.db().tree_definitions_named("g", "org").len(), 1);
         assert_eq!(shape(&runtime, "g").1.len(), 1);
     }
-
     #[test]
     fn a_move_changes_only_the_place_of_a_foreign_neighbour() {
         let directory = tempfile::tempdir().expect("");
@@ -2473,7 +2386,6 @@ mod tests {
                     (rows, order.join(" "))
                 };
                 let (before, _) = all();
-
                 set_current_auth_identity("ana".into(), Role::Write);
                 set_current_tenant("acme".into());
                 let own = ids["own"];
@@ -2485,7 +2397,6 @@ mod tests {
                 let plan = run(&format!("TREE REBALANCE {t}.org DRY RUN"));
                 clear_current_auth_identity();
                 clear_current_tenant();
-
                 assert!(error.contains("for 2 children"));
                 assert_eq!(answer, shown);
                 for column in ["old_index", "new_index"] {
@@ -2505,13 +2416,11 @@ mod tests {
             }
         }
     }
-
     fn open_in(directory: &std::path::Path) -> RedDBRuntime {
         let options = RedDBOptions::persistent(directory.join("trees.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         RedDBRuntime::with_options(options).expect("")
     }
-
     fn copy(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).expect("");
         for entry in std::fs::read_dir(from).expect("") {
@@ -2524,7 +2433,6 @@ mod tests {
             }
         }
     }
-
     fn with_steps<T>(each: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
         use crate::runtime::tree_writer::AFTER_STEP;
         AFTER_STEP.with(|hook| *hook.borrow_mut() = Some(Box::new(each)));
@@ -2532,7 +2440,6 @@ mod tests {
         AFTER_STEP.with(|hook| hook.borrow_mut().take());
         result
     }
-
     #[test]
     fn a_kill_never_leaves_a_part_of_a_tree_command() {
         for checkpoint in [false, true] {
@@ -2603,7 +2510,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_kill_during_create_tree_leaves_the_name_free() {
         let directory = tempfile::tempdir().expect("");
@@ -2640,7 +2546,6 @@ mod tests {
         }
         assert!(left > 0);
     }
-
     fn cut_off(runtime: &RedDBRuntime, graph: &str, child: u64) {
         let store = runtime.db().store();
         let manager = store.get_collection(graph).expect("");
@@ -2661,7 +2566,6 @@ mod tests {
         };
         assert!(store.delete(graph, edge).expect(""));
     }
-
     #[test]
     fn a_tree_with_a_cut_off_node_can_be_repaired() {
         let directory = tempfile::tempdir().expect("");
@@ -2728,7 +2632,6 @@ mod tests {
         run("DROP TREE org IN rootless");
         assert_eq!(shape(&runtime, "rootless"), (None, Vec::new()));
     }
-
     #[test]
     fn a_failed_command_puts_the_places_back() {
         let directory = tempfile::tempdir().expect("");
@@ -2764,7 +2667,6 @@ mod tests {
         drop(runtime);
         assert_eq!(shape(&open_in(directory.path()), "g"), before);
     }
-
     #[test]
     fn commands_of_many_clients_leave_a_whole_tree() {
         let directory = tempfile::tempdir().expect("");
@@ -2801,7 +2703,6 @@ mod tests {
         drop(runtime);
         assert_eq!(shape(&open_in(directory.path()), "g"), (tree, rows));
     }
-
     #[test]
     fn many_clients_make_one_tree_of_a_name() {
         let directory = tempfile::tempdir().expect("");
@@ -2836,7 +2737,6 @@ mod tests {
             assert_eq!(shape(&runtime, &graph).1.len(), 1);
         }
     }
-
     #[test]
     fn a_replica_gets_a_tree_command_as_a_whole() {
         use crate::replication::cdc::ChangeRecord;

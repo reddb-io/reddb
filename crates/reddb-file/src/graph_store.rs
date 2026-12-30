@@ -61,7 +61,6 @@ pub fn encode_graph_store_frame(frame: &GraphStoreFrame) -> Result<Vec<u8>, Grap
         GRAPH_STORE_VERSION_V2 => {}
         version => return Err(GraphStoreFrameError::UnsupportedVersion(version)),
     }
-
     let node_page_count =
         u32::try_from(frame.node_pages.len()).map_err(|_| GraphStoreFrameError::TooManyPages {
             len: frame.node_pages.len(),
@@ -72,7 +71,6 @@ pub fn encode_graph_store_frame(frame: &GraphStoreFrame) -> Result<Vec<u8>, Grap
             len: frame.edge_pages.len(),
             max: u32::MAX as usize,
         })?;
-
     let registry_len = frame.registry_bytes.as_ref().map(Vec::len).unwrap_or(0);
     let page_bytes: usize = frame
         .node_pages
@@ -90,12 +88,10 @@ pub fn encode_graph_store_frame(frame: &GraphStoreFrame) -> Result<Vec<u8>, Grap
             + GRAPH_STORE_PAGE_COUNT_BYTES * 2
             + page_bytes,
     );
-
     buf.extend_from_slice(&GRAPH_STORE_MAGIC);
     buf.extend_from_slice(&frame.version.to_le_bytes());
     buf.extend_from_slice(&frame.node_count.to_le_bytes());
     buf.extend_from_slice(&frame.edge_count.to_le_bytes());
-
     if frame.version == GRAPH_STORE_VERSION_V2 {
         let registry = frame
             .registry_bytes
@@ -109,7 +105,6 @@ pub fn encode_graph_store_frame(frame: &GraphStoreFrame) -> Result<Vec<u8>, Grap
         buf.extend_from_slice(&registry_len.to_le_bytes());
         buf.extend_from_slice(registry);
     }
-
     buf.extend_from_slice(&node_page_count.to_le_bytes());
     for page in &frame.node_pages {
         buf.extend_from_slice(page);
@@ -118,7 +113,6 @@ pub fn encode_graph_store_frame(frame: &GraphStoreFrame) -> Result<Vec<u8>, Grap
     for page in &frame.edge_pages {
         buf.extend_from_slice(page);
     }
-
     Ok(buf)
 }
 
@@ -138,12 +132,10 @@ pub fn decode_graph_store_frame(
             reason: "invalid magic",
         });
     }
-
     let version = read_u32(data, 4, "version")?;
     let node_count = read_u64(data, 8, "node count")?;
     let edge_count = read_u64(data, 16, "edge count")?;
     let mut offset = GRAPH_STORE_HEADER_LEN;
-
     let registry_bytes = match version {
         GRAPH_STORE_VERSION_V1 => None,
         GRAPH_STORE_VERSION_V2 => {
@@ -161,16 +153,13 @@ pub fn decode_graph_store_frame(
         }
         version => return Err(GraphStoreFrameError::UnsupportedVersion(version)),
     };
-
     let node_page_count = read_u32(data, offset, "node page count")? as usize;
     offset += GRAPH_STORE_PAGE_COUNT_BYTES;
     let (node_pages, next_offset) = read_pages(data, offset, node_page_count, page_size, "node")?;
     offset = next_offset;
-
     let edge_page_count = read_u32(data, offset, "edge page count")? as usize;
     offset += GRAPH_STORE_PAGE_COUNT_BYTES;
     let (edge_pages, _next_offset) = read_pages(data, offset, edge_page_count, page_size, "edge")?;
-
     Ok(GraphStoreFrame {
         version,
         node_count,
@@ -231,7 +220,6 @@ fn read_u64(data: &[u8], offset: usize, reason: &'static str) -> Result<u64, Gra
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn graph_store_v2_frame_round_trips() {
         let frame = GraphStoreFrame {
@@ -242,12 +230,10 @@ mod tests {
             node_pages: vec![vec![10; 8], vec![11; 8]],
             edge_pages: vec![vec![20; 8]],
         };
-
         let encoded = encode_graph_store_frame(&frame).unwrap();
         let decoded = decode_graph_store_frame(&encoded, 8).unwrap();
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn graph_store_v1_frame_has_no_registry() {
         let frame = GraphStoreFrame {
@@ -258,21 +244,18 @@ mod tests {
             node_pages: vec![vec![10; 8]],
             edge_pages: vec![vec![20; 8]],
         };
-
         let encoded = encode_graph_store_frame(&frame).unwrap();
         let decoded = decode_graph_store_frame(&encoded, 8).unwrap();
         assert_eq!(decoded.registry_bytes, None);
         assert_eq!(decoded.node_pages.len(), 1);
         assert_eq!(decoded.edge_pages.len(), 1);
     }
-
     #[test]
     fn graph_store_frame_rejects_truncated_input() {
         assert!(matches!(
             decode_graph_store_frame(&[1, 2, 3], 8),
             Err(GraphStoreFrameError::Malformed { .. })
         ));
-
         let frame = GraphStoreFrame {
             version: GRAPH_STORE_VERSION_V2,
             node_count: 1,

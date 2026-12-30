@@ -18,7 +18,6 @@ pub(crate) fn parse_analytics_job_mutation_input(
     let Some(kind) = json_string_field(payload, "kind") else {
         return Err(RedDBError::query("field 'kind' must be a string"));
     };
-
     Ok(AnalyticsJobMutationInput {
         kind,
         projection: json_string_field(payload, "projection"),
@@ -64,11 +63,9 @@ pub(crate) fn finalize_graph_projection_upsert_input(
         trimmed_name.is_empty(),
         RedDBError::query("graph projection name cannot be empty")
     );
-
     let Some(projection) = projection else {
         return Err(RedDBError::Query(missing_projection_message.to_string()));
     };
-
     Ok(GraphProjectionUpsertInput {
         name: trimmed_name.to_string(),
         projection,

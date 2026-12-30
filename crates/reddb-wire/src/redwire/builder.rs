@@ -46,15 +46,12 @@ impl FrameBuilder {
     pub fn request(correlation_id: u64) -> Self {
         Self::with_correlation(correlation_id)
     }
-
     pub fn reply_to(correlation_id: u64) -> Self {
         Self::with_correlation(correlation_id)
     }
-
     pub fn unsolicited() -> Self {
         Self::with_correlation(0)
     }
-
     fn with_correlation(correlation_id: u64) -> Self {
         Self {
             kind: None,
@@ -66,37 +63,30 @@ impl FrameBuilder {
             more_frames: false,
         }
     }
-
     pub fn kind(mut self, kind: MessageKind) -> Self {
         self.kind = Some(kind);
         self
     }
-
     pub fn payload(mut self, payload: Vec<u8>) -> Self {
         self.payload = payload;
         self
     }
-
     pub fn stream_id(mut self, stream_id: u16) -> Self {
         self.stream_id = stream_id;
         self
     }
-
     pub fn flags(mut self, flags: Flags) -> Self {
         self.flags = flags;
         self
     }
-
     pub fn more_frames(mut self, more: bool) -> Self {
         self.more_frames = more;
         self
     }
-
     pub fn compress(mut self, yes: bool) -> Self {
         self.compress = if yes { Compress::Yes } else { Compress::No };
         self
     }
-
     pub fn build(self) -> Result<Frame, BuildError> {
         let kind = self.kind.ok_or(BuildError::KindMissing)?;
         let encoded_len = FRAME_HEADER_SIZE + self.payload.len();
@@ -106,21 +96,18 @@ impl FrameBuilder {
                 max: MAX_FRAME_SIZE,
             });
         }
-
         if !kind.permits_flags(self.flags) {
             return Err(BuildError::FlagsNotAllowedForKind {
                 kind,
                 flags: self.flags.bits(),
             });
         }
-
         let mut flags = self.flags;
         if self.more_frames {
             flags = flags.insert(Flags::MORE_FRAMES);
         } else {
             flags = Flags::from_bits(flags.bits() & !Flags::MORE_FRAMES.bits());
         }
-
         let compressed = match self.compress {
             Compress::No => false,
             Compress::Yes => is_payload_compressible(&self.payload),
@@ -136,7 +123,6 @@ impl FrameBuilder {
                 flags: flags.bits(),
             });
         }
-
         Ok(Frame {
             kind,
             flags,
@@ -232,11 +218,9 @@ impl<'a> BorrowedLegacyReply<'a> {
         assert_eq!(length, FRAME_HEADER_SIZE + payload.len());
         Ok(Self { frame, payload })
     }
-
     pub fn encoded_len(&self) -> usize {
         FRAME_HEADER_SIZE + self.payload.len()
     }
-
     pub fn encode_into(&self, buffer: &mut Vec<u8>) {
         super::codec::encode_uncompressed_payload_into(&self.frame, self.payload, buffer);
     }
@@ -298,7 +282,6 @@ fn is_payload_compressible(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn borrowed_legacy_reply_matches_existing_bridge_without_payload_allocation() {
         for kind in [crate::legacy::MSG_RESULT, crate::legacy::MSG_ERROR, 255] {
@@ -322,7 +305,6 @@ mod tests {
         let oversized = vec![0; MAX_FRAME_SIZE as usize];
         assert!(BorrowedLegacyReply::new(&oversized, 1).is_err());
     }
-
     #[test]
     fn reply_to_propagates_correlation_id() {
         let frame = FrameBuilder::reply_to(0xABCD)
@@ -334,23 +316,19 @@ mod tests {
         assert_eq!(frame.kind, MessageKind::Result);
         assert_eq!(frame.payload, b"ok");
     }
-
     #[test]
     fn request_builders_choose_client_message_kinds() {
         let query = build_query_frame(1, "select 1").expect("");
         assert_eq!(query.kind, MessageKind::Query);
         assert_eq!(query.correlation_id, 1);
         assert_eq!(query.payload, b"select 1");
-
         let ping = build_ping_frame(2).expect("");
         assert_eq!(ping.kind, MessageKind::Ping);
         assert!(ping.payload.is_empty());
-
         let bye = build_bye_frame(3).expect("");
         assert_eq!(bye.kind, MessageKind::Bye);
         assert!(bye.payload.is_empty());
     }
-
     #[test]
     fn unsolicited_uses_zero_correlation() {
         let frame = FrameBuilder::unsolicited()
@@ -360,13 +338,11 @@ mod tests {
             .expect("");
         assert_eq!(frame.correlation_id, 0);
     }
-
     #[test]
     fn missing_kind_rejected() {
         let err = FrameBuilder::reply_to(1).build().unwrap_err();
         assert_eq!(err, BuildError::KindMissing);
     }
-
     #[test]
     fn more_frames_last_frame_clears_the_flag() {
         let middle = FrameBuilder::reply_to(7)
@@ -376,7 +352,6 @@ mod tests {
             .build()
             .expect("");
         assert!(middle.flags.contains(Flags::MORE_FRAMES));
-
         let last = FrameBuilder::reply_to(7)
             .kind(MessageKind::Result)
             .payload(vec![0; 8])
@@ -385,7 +360,6 @@ mod tests {
             .expect("");
         assert!(!last.flags.contains(Flags::MORE_FRAMES));
     }
-
     #[test]
     fn more_frames_default_is_last_frame() {
         let frame = FrameBuilder::reply_to(1)
@@ -394,7 +368,6 @@ mod tests {
             .expect("");
         assert!(!frame.flags.contains(Flags::MORE_FRAMES));
     }
-
     #[test]
     fn payload_at_max_size_accepted() {
         let payload = vec![0u8; (MAX_FRAME_SIZE as usize) - FRAME_HEADER_SIZE];
@@ -405,7 +378,6 @@ mod tests {
             .expect("");
         assert_eq!(frame.encoded_len(), MAX_FRAME_SIZE);
     }
-
     #[test]
     fn payload_over_max_size_rejected() {
         let oversize = (MAX_FRAME_SIZE as usize) - FRAME_HEADER_SIZE + 1;
@@ -423,7 +395,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compression_fallback_drops_flag_for_incompressible_payload() {
         let frame = FrameBuilder::reply_to(1)
@@ -434,7 +405,6 @@ mod tests {
             .expect("");
         assert!(!frame.flags.contains(Flags::COMPRESSED));
     }
-
     #[test]
     fn compression_kept_for_compressible_payload() {
         let payload = b"abcabcabc".repeat(16);
@@ -446,7 +416,6 @@ mod tests {
             .expect("");
         assert!(frame.flags.contains(Flags::COMPRESSED));
     }
-
     #[test]
     fn flags_not_allowed_for_kind_rejected_at_build() {
         let err = FrameBuilder::reply_to(1)
@@ -462,7 +431,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn stream_id_propagates() {
         let frame = FrameBuilder::reply_to(1)
@@ -472,24 +440,20 @@ mod tests {
             .expect("");
         assert_eq!(frame.stream_id, 0xBEEF);
     }
-
     #[test]
     fn generic_reply_builders_pin_server_frame_contracts() {
         let reply = build_reply_frame(7, MessageKind::Pong, b"ok".to_vec()).expect("");
         assert_eq!(reply.correlation_id, 7);
         assert_eq!(reply.kind, MessageKind::Pong);
         assert_eq!(reply.payload, b"ok");
-
         let err = build_error_frame(8, "bad request").expect("");
         assert_eq!(err.kind, MessageKind::Error);
         assert_eq!(err.correlation_id, 8);
         assert_eq!(err.payload, b"bad request");
-
         let dispatch = build_dispatch_reply_frame(9, MessageKind::Result, b"rows".to_vec());
         assert_eq!(dispatch.kind, MessageKind::Result);
         assert_eq!(dispatch.correlation_id, 9);
     }
-
     #[test]
     fn rewraps_length_prefixed_handler_response() {
         let raw = [4u8, 0, 0, 0, MessageKind::BulkOk as u8, b'o', b'k'];
@@ -497,7 +461,6 @@ mod tests {
         assert_eq!(frame.correlation_id, 12);
         assert_eq!(frame.kind, MessageKind::BulkOk);
         assert_eq!(frame.payload, b"ok");
-
         let truncated = rewrap_length_prefixed_handler_response(&raw[..4], 13);
         assert_eq!(truncated.kind, MessageKind::Error);
         assert_eq!(truncated.correlation_id, 13);
@@ -506,7 +469,6 @@ mod tests {
             b"fast-path handler returned a truncated frame"
         );
     }
-
     #[test]
     fn lossy_error_builder_never_panics_on_oversized_payload() {
         let too_large = "x".repeat(MAX_FRAME_SIZE as usize);

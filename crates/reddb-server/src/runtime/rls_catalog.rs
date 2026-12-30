@@ -17,7 +17,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(super) fn restore_rls_definitions(&self, table: &str) -> RedDBResult<()> {
         for (name, sql) in stored_definitions(&self.db().store(), table)? {
             let (mut policy, refused) = decode_definition(table, &name, &sql)?;
@@ -37,7 +36,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn store_rls_policy(&self, policy: &CreatePolicyQuery) -> RedDBResult<()> {
         self.check_rls_ddl()?;
         let sql = policy
@@ -68,7 +66,6 @@ impl RedDBRuntime {
         );
         self.publish_definition(&policy.table)
     }
-
     pub(super) fn remove_rls_policy(&self, table: &str, name: &str) -> RedDBResult<bool> {
         self.check_rls_ddl()?;
         let store = self.inner.db.snapshot().store();
@@ -85,7 +82,6 @@ impl RedDBRuntime {
         self.publish_definition(table)?;
         Ok(true)
     }
-
     pub(super) fn clear_dropped_rls_definitions(&self, table: &str) -> RedDBResult<()> {
         if !self.inner.rls_requires_policy.read().contains(table) {
             return Ok(());

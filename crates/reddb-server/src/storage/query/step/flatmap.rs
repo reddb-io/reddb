@@ -31,7 +31,6 @@ impl VertexStep {
             return_edges: false,
         }
     }
-
     pub fn in_(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("in_{}", edge_labels.join("_")),
@@ -41,7 +40,6 @@ impl VertexStep {
             return_edges: false,
         }
     }
-
     pub fn both(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("both_{}", edge_labels.join("_")),
@@ -51,7 +49,6 @@ impl VertexStep {
             return_edges: false,
         }
     }
-
     pub fn out_e(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("outE_{}", edge_labels.join("_")),
@@ -61,7 +58,6 @@ impl VertexStep {
             return_edges: true,
         }
     }
-
     pub fn in_e(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("inE_{}", edge_labels.join("_")),
@@ -71,7 +67,6 @@ impl VertexStep {
             return_edges: true,
         }
     }
-
     pub fn both_e(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("bothE_{}", edge_labels.join("_")),
@@ -81,19 +76,15 @@ impl VertexStep {
             return_edges: true,
         }
     }
-
     pub fn direction(&self) -> Direction {
         self.direction
     }
-
     pub fn edge_labels(&self) -> &[String] {
         &self.edge_labels
     }
-
     pub fn returns_edges(&self) -> bool {
         self.return_edges
     }
-
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
@@ -102,7 +93,6 @@ impl VertexStep {
 
 impl Step for VertexStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         match (self.direction, self.return_edges) {
             (Direction::Out, false) => "OutStep",
@@ -113,16 +103,13 @@ impl Step for VertexStep {
             (Direction::Both, true) => "BothEStep",
         }
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_traversers = self.flat_map(&traverser);
         StepResult::emit_many(new_traversers)
     }
-
     fn reset(&mut self) {}
 }
 
@@ -155,7 +142,6 @@ impl EdgeStep {
             edge_labels,
         }
     }
-
     pub fn in_(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("inE_{}", edge_labels.join("_")),
@@ -164,7 +150,6 @@ impl EdgeStep {
             edge_labels,
         }
     }
-
     pub fn both(edge_labels: Vec<String>) -> Self {
         Self {
             id: format!("bothE_{}", edge_labels.join("_")),
@@ -177,7 +162,6 @@ impl EdgeStep {
 
 impl Step for EdgeStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         match self.direction {
             Direction::Out => "OutEStep",
@@ -185,16 +169,13 @@ impl Step for EdgeStep {
             Direction::Both => "BothEStep",
         }
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_traversers = self.flat_map(&traverser);
         StepResult::emit_many(new_traversers)
     }
-
     fn reset(&mut self) {}
 }
 
@@ -219,7 +200,6 @@ impl EdgeVertexStep {
             direction: Direction::Out,
         }
     }
-
     pub fn in_v() -> Self {
         Self {
             id: "inV_0".to_string(),
@@ -227,7 +207,6 @@ impl EdgeVertexStep {
             direction: Direction::In,
         }
     }
-
     pub fn both_v() -> Self {
         Self {
             id: "bothV_0".to_string(),
@@ -235,7 +214,6 @@ impl EdgeVertexStep {
             direction: Direction::Both,
         }
     }
-
     pub fn other_v() -> Self {
         Self {
             id: "otherV_0".to_string(),
@@ -247,7 +225,6 @@ impl EdgeVertexStep {
 
 impl Step for EdgeVertexStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         match self.direction {
             Direction::Out => "OutVStep",
@@ -255,11 +232,9 @@ impl Step for EdgeVertexStep {
             Direction::Both => "BothVStep",
         }
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         if let TraverserValue::Edge {
             id: _,
@@ -285,7 +260,6 @@ impl Step for EdgeVertexStep {
             StepResult::Filter
         }
     }
-
     fn reset(&mut self) {}
 }
 
@@ -313,7 +287,6 @@ impl PropertiesStep {
             keys: Vec::new(),
         }
     }
-
     pub fn with_keys(keys: Vec<String>) -> Self {
         Self {
             id: format!("properties_{}", keys.join("_")),
@@ -331,20 +304,16 @@ impl Default for PropertiesStep {
 
 impl Step for PropertiesStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "PropertiesStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_traversers = self.flat_map(&traverser);
         StepResult::emit_many(new_traversers)
     }
-
     fn reset(&mut self) {}
 }
 
@@ -370,7 +339,6 @@ impl FlatMapStep for PropertiesStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_out_step() {
         let step = VertexStep::out(vec!["knows".to_string()]);
@@ -378,28 +346,24 @@ mod tests {
         assert_eq!(step.edge_labels(), &["knows"]);
         assert!(!step.returns_edges());
     }
-
     #[test]
     fn test_in_step() {
         let step = VertexStep::in_(vec![]);
         assert_eq!(step.direction(), Direction::In);
         assert!(step.edge_labels().is_empty());
     }
-
     #[test]
     fn test_both_step() {
         let step = VertexStep::both(vec!["connects".to_string(), "knows".to_string()]);
         assert_eq!(step.direction(), Direction::Both);
         assert_eq!(step.edge_labels().len(), 2);
     }
-
     #[test]
     fn test_out_e_step() {
         let step = VertexStep::out_e(vec![]);
         assert_eq!(step.direction(), Direction::Out);
         assert!(step.returns_edges());
     }
-
     #[test]
     fn test_edge_vertex_step() {
         let edge = TraverserValue::Edge {
@@ -427,7 +391,6 @@ mod tests {
             assert_eq!(t.len(), 2);
         }
     }
-
     #[test]
     fn test_properties_step() {
         let step = PropertiesStep::with_keys(vec!["name".to_string(), "age".to_string()]);

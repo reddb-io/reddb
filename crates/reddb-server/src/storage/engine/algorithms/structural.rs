@@ -35,7 +35,6 @@ impl HITSResult {
         sorted.truncate(n);
         sorted
     }
-
     pub fn top_authorities(&self, n: usize) -> Vec<(String, f64)> {
         let mut sorted: Vec<_> = self
             .authority_scores
@@ -52,11 +51,9 @@ impl HITS {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn compute(&self, graph: &GraphStore) -> HITSResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
         if n == 0 {
             return HITSResult {
                 hub_scores: HashMap::new(),
@@ -67,7 +64,6 @@ impl HITS {
         }
         let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
         let mut incoming: HashMap<String, Vec<String>> = HashMap::new();
-
         for node in &nodes {
             let out: Vec<String> = graph
                 .outgoing_edges(node)
@@ -75,7 +71,6 @@ impl HITS {
                 .map(|(_, t, _)| t)
                 .collect();
             outgoing.insert(node.clone(), out);
-
             let inc: Vec<String> = graph
                 .incoming_edges(node)
                 .into_iter()
@@ -86,10 +81,8 @@ impl HITS {
         let init = 1.0 / (n as f64).sqrt();
         let mut hub: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), init)).collect();
         let mut auth: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), init)).collect();
-
         let mut converged = false;
         let mut iterations = 0;
-
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut new_auth: HashMap<String, f64> = HashMap::new();
@@ -131,16 +124,13 @@ impl HITS {
                         .abs()
                 })
                 .sum();
-
             hub = new_hub;
             auth = new_auth;
-
             if hub_diff < self.epsilon {
                 converged = true;
                 break;
             }
         }
-
         HITSResult {
             hub_scores: hub,
             authority_scores: auth,
@@ -162,7 +152,6 @@ impl SCCResult {
     pub fn largest(&self) -> Option<&Vec<String>> {
         self.components.iter().max_by_key(|c| c.len())
     }
-
     pub fn component_of(&self, node_id: &str) -> Option<usize> {
         self.components
             .iter()
@@ -173,14 +162,12 @@ impl SCCResult {
 impl StronglyConnectedComponents {
     pub fn find(graph: &GraphStore) -> SCCResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-
         let mut index_counter = 0;
         let mut stack: Vec<String> = Vec::new();
         let mut on_stack: HashSet<String> = HashSet::new();
         let mut indices: HashMap<String, usize> = HashMap::new();
         let mut lowlinks: HashMap<String, usize> = HashMap::new();
         let mut components: Vec<Vec<String>> = Vec::new();
-
         fn strongconnect(
             graph: &GraphStore,
             node: &str,
@@ -196,7 +183,6 @@ impl StronglyConnectedComponents {
             *index_counter += 1;
             stack.push(node.to_string());
             on_stack.insert(node.to_string());
-
             for (_, neighbor, _) in graph.outgoing_edges(node) {
                 if !indices.contains_key(&neighbor) {
                     strongconnect(
@@ -231,7 +217,6 @@ impl StronglyConnectedComponents {
                 components.push(component);
             }
         }
-
         for node in &nodes {
             if !indices.contains_key(node) {
                 strongconnect(
@@ -247,7 +232,6 @@ impl StronglyConnectedComponents {
             }
         }
         components.sort_by_key(|b| std::cmp::Reverse(b.len()));
-
         SCCResult {
             count: components.len(),
             components,
@@ -268,7 +252,6 @@ impl WCCResult {
     pub fn largest(&self) -> Option<&Vec<String>> {
         self.components.iter().max_by_key(|c| c.len())
     }
-
     pub fn component_of(&self, node: &str) -> Option<&Vec<String>> {
         self.node_to_component
             .get(node)
@@ -297,20 +280,16 @@ impl WeaklyConnectedComponents {
         let mut visited: HashSet<String> = HashSet::new();
         let mut components: Vec<Vec<String>> = Vec::new();
         let mut node_to_component: HashMap<String, usize> = HashMap::new();
-
         for node in &nodes {
             if visited.contains(node) {
                 continue;
             }
-
             let mut component: Vec<String> = Vec::new();
             let mut queue: VecDeque<String> = VecDeque::new();
             queue.push_back(node.clone());
             visited.insert(node.clone());
-
             while let Some(current) = queue.pop_front() {
                 component.push(current.clone());
-
                 if let Some(nbrs) = neighbors.get(&current) {
                     for nbr in nbrs {
                         if !visited.contains(nbr) {
@@ -320,7 +299,6 @@ impl WeaklyConnectedComponents {
                     }
                 }
             }
-
             let component_idx = components.len();
             for n in &component {
                 node_to_component.insert(n.clone(), component_idx);
@@ -340,7 +318,6 @@ impl WeaklyConnectedComponents {
                 comp
             })
             .collect();
-
         WCCResult {
             count: new_components.len(),
             components: new_components,
@@ -372,7 +349,6 @@ impl TriangleCounting {
             }
             neighbors.insert(node.clone(), nbrs);
         }
-
         let mut triangles: Vec<(String, String, String)> = Vec::new();
         let mut per_node: HashMap<String, usize> = nodes.iter().map(|n| (n.clone(), 0)).collect();
         for node in &nodes {
@@ -390,7 +366,6 @@ impl TriangleCounting {
                                 existing.sort();
                                 existing == triple
                             });
-
                             if is_new {
                                 triangles.push((
                                     triple[0].clone(),
@@ -406,7 +381,6 @@ impl TriangleCounting {
                 }
             }
         }
-
         TriangleResult {
             count: triangles.len(),
             per_node,
@@ -450,9 +424,7 @@ impl ClusteringCoefficient {
             }
             neighbors.insert(node.clone(), nbrs);
         }
-
         let mut local: HashMap<String, f64> = HashMap::new();
-
         for node in &nodes {
             if let Some(node_nbrs) = neighbors.get(node) {
                 let k = node_nbrs.len();
@@ -489,7 +461,6 @@ impl ClusteringCoefficient {
         } else {
             0.0
         };
-
         ClusteringResult { local, global }
     }
 }

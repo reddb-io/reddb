@@ -177,10 +177,8 @@ fn vector_geo_radius_filter_scores_only_entities_inside_radius() {
     let expected = exhaustive_oracle(2);
     let full_scan = runtime(false);
     let indexed = runtime(true);
-
     let full_scan_hits = hit_names(&full_scan, &geo_query(2));
     let indexed_hits = hit_names(&indexed, &geo_query(2));
-
     assert_eq!(full_scan_hits, expected);
     assert_eq!(indexed_hits, full_scan_hits);
     assert!(!full_scan_hits.contains(&"missing-perfect".to_string()));

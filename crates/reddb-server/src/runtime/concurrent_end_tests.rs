@@ -29,7 +29,6 @@ fn update_during_a_rollback(
     if saved {
         runtime.flush().expect("");
     }
-
     let (rollback, wait_rollback) = mpsc::channel::<()>();
     let (update, wait_update) = mpsc::channel::<()>();
     let (updated, wait_updated) = mpsc::channel::<()>();
@@ -68,7 +67,6 @@ fn update_during_a_rollback(
     runtime
         .index_store_ref()
         .set_mutation_test_hook(Some(Arc::new(hook)));
-
     let affected = std::thread::scope(|scope| {
         set_current_connection_id(OTHER);
         run("BEGIN");

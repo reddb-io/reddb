@@ -17,11 +17,9 @@ impl KeyTarget {
             key: key.into(),
         }
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn key(&self) -> &[u8] {
         &self.key
     }
@@ -40,19 +38,15 @@ impl ResolvedTarget {
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn key(&self) -> &[u8] {
         &self.key
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn owner(&self) -> &NodeIdentity {
         &self.owner
     }
-
     pub fn epoch(&self) -> OwnershipEpoch {
         self.epoch
     }
@@ -69,11 +63,9 @@ impl RangeParticipant {
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn epoch(&self) -> OwnershipEpoch {
         self.epoch
     }
@@ -89,7 +81,6 @@ impl WriterParticipation {
     pub fn writer(&self) -> &NodeIdentity {
         &self.writer
     }
-
     pub fn ranges(&self) -> &[RangeParticipant] {
         &self.ranges
     }
@@ -104,7 +95,6 @@ impl WriteTransactionPlan {
     pub fn writer(&self) -> &NodeIdentity {
         self.participation.writer()
     }
-
     pub fn ranges(&self) -> &[RangeParticipant] {
         self.participation.ranges()
     }
@@ -119,7 +109,6 @@ impl ExactClaimPlan {
     pub fn writer(&self) -> &NodeIdentity {
         self.participation.writer()
     }
-
     pub fn ranges(&self) -> &[RangeParticipant] {
         self.participation.ranges()
     }
@@ -229,7 +218,6 @@ impl ReadLeg {
     pub fn owner(&self) -> &NodeIdentity {
         &self.owner
     }
-
     pub fn targets(&self) -> &[ResolvedTarget] {
         &self.targets
     }
@@ -249,14 +237,12 @@ impl ReadFanoutPolicy {
     pub fn single_owner_only() -> Self {
         Self::SingleOwnerOnly
     }
-
     pub fn explicit(budget: ReadFanoutBudget) -> Self {
         Self::ExplicitFanout {
             budget,
             allow_partial: false,
         }
     }
-
     pub fn allowing_partial(mut self) -> Self {
         if let Self::ExplicitFanout {
             ref mut allow_partial,
@@ -284,15 +270,12 @@ impl ReadFanoutBudget {
             max_targets,
         }
     }
-
     pub fn max_owners(&self) -> usize {
         self.max_owners
     }
-
     pub fn max_ranges(&self) -> usize {
         self.max_ranges
     }
-
     pub fn max_targets(&self) -> usize {
         self.max_targets
     }
@@ -320,15 +303,12 @@ impl ReadFanoutTrace {
     pub fn target_count(&self) -> usize {
         self.target_count
     }
-
     pub fn owner_count(&self) -> usize {
         self.owner_count
     }
-
     pub fn range_count(&self) -> usize {
         self.range_count
     }
-
     pub fn partial_allowed(&self) -> bool {
         self.partial_allowed
     }
@@ -344,11 +324,9 @@ impl ReadFanout {
     pub fn legs(&self) -> &[ReadLeg] {
         &self.legs
     }
-
     pub fn trace(&self) -> ReadFanoutTrace {
         self.trace
     }
-
     pub fn is_cross_range(&self) -> bool {
         self.trace.range_count > 1
     }
@@ -428,7 +406,6 @@ impl GlobalReadWatermark {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with(
         mut self,
         collection: CollectionId,
@@ -438,7 +415,6 @@ impl GlobalReadWatermark {
         self.marks.insert((collection, range_id), watermark);
         self
     }
-
     pub fn insert(
         &mut self,
         collection: CollectionId,
@@ -447,7 +423,6 @@ impl GlobalReadWatermark {
     ) {
         self.marks.insert((collection, range_id), watermark);
     }
-
     pub fn covers(&self, collection: &CollectionId, range_id: RangeId) -> Option<CommitWatermark> {
         self.marks.get(&(collection.clone(), range_id)).copied()
     }
@@ -463,7 +438,6 @@ impl ConsistentReadLeg {
     pub fn owner(&self) -> &NodeIdentity {
         &self.owner
     }
-
     pub fn targets(&self) -> &[PinnedTarget] {
         &self.targets
     }
@@ -479,7 +453,6 @@ impl PinnedTarget {
     pub fn target(&self) -> &ResolvedTarget {
         &self.target
     }
-
     pub fn watermark(&self) -> CommitWatermark {
         self.watermark
     }
@@ -568,7 +541,6 @@ impl ShardOwnershipCatalog {
         }
         Ok(resolved)
     }
-
     pub fn plan_write_transaction(
         &self,
         targets: &[KeyTarget],
@@ -577,7 +549,6 @@ impl ShardOwnershipCatalog {
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| WriteTransactionReject::Unroutable { collection, key })?;
-
         let writers = group_by_owner(&resolved);
         if writers.len() == 1 {
             let (writer, ranges) = writers.into_iter().next().expect("exactly one writer");
@@ -593,7 +564,6 @@ impl ShardOwnershipCatalog {
             })
         }
     }
-
     pub fn plan_exact_claim(
         &self,
         targets: &[KeyTarget],
@@ -602,7 +572,6 @@ impl ShardOwnershipCatalog {
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| ExactClaimReject::Unroutable { collection, key })?;
-
         let writers = group_by_owner(&resolved);
         if writers.len() == 1 {
             let (writer, ranges) = writers.into_iter().next().expect("exactly one writer");
@@ -618,7 +587,6 @@ impl ShardOwnershipCatalog {
             })
         }
     }
-
     pub fn plan_read_fanout(
         &self,
         targets: &[KeyTarget],
@@ -637,7 +605,6 @@ impl ShardOwnershipCatalog {
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| ReadFanoutReject::Unroutable { collection, key })?;
-
         let owner_count = distinct_owner_count(&resolved);
         let range_count = distinct_range_count(&resolved);
         let partial_allowed = match policy {
@@ -671,7 +638,6 @@ impl ShardOwnershipCatalog {
                 allow_partial
             }
         };
-
         Ok(ReadFanout {
             legs: group_targets_by_owner(resolved),
             trace: ReadFanoutTrace {
@@ -682,7 +648,6 @@ impl ShardOwnershipCatalog {
             },
         })
     }
-
     pub fn plan_consistent_read(
         &self,
         targets: &[KeyTarget],
@@ -692,7 +657,6 @@ impl ShardOwnershipCatalog {
         let resolved = self
             .resolve_targets(targets)
             .map_err(|(collection, key)| ConsistentReadReject::Unroutable { collection, key })?;
-
         let snapshot = snapshot.ok_or(ConsistentReadReject::NoSafeSnapshot)?;
         let mut pinned = Vec::with_capacity(resolved.len());
         for target in resolved {
@@ -704,7 +668,6 @@ impl ShardOwnershipCatalog {
                 })?;
             pinned.push(PinnedTarget { target, watermark });
         }
-
         Ok(ConsistentReadPlan {
             legs: group_pinned_by_owner(pinned),
         })
@@ -780,19 +743,15 @@ fn group_pinned_by_owner(pinned: Vec<PinnedTarget>) -> Vec<ConsistentReadLeg> {
 mod tests {
     use super::*;
     use crate::cluster::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn bounds(lower: &[u8], upper: &[u8]) -> RangeBounds {
         RangeBounds::new(RangeBound::key(lower), RangeBound::key(upper)).unwrap()
     }
-
     fn range(
         coll: &CollectionId,
         id: u64,
@@ -809,7 +768,6 @@ mod tests {
             PlacementMetadata::with_replication_factor(3),
         )
     }
-
     fn two_range_catalog() -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -826,11 +784,9 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn target(coll: &CollectionId, key: &[u8]) -> KeyTarget {
         KeyTarget::new(coll.clone(), key.to_vec())
     }
-
     #[test]
     fn single_writer_transaction_succeeds() {
         let orders = collection("orders");
@@ -846,7 +802,6 @@ mod tests {
                 "CN=node-a",
             ))
             .unwrap();
-
         let plan = catalog
             .plan_write_transaction(&[target(&orders, b"alice"), target(&orders, b"zeb")])
             .expect("");
@@ -855,7 +810,6 @@ mod tests {
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(plan.ranges()[0].epoch(), OwnershipEpoch::initial());
     }
-
     #[test]
     fn single_range_transaction_succeeds() {
         let (catalog, orders) = two_range_catalog();
@@ -866,7 +820,6 @@ mod tests {
         assert_eq!(plan.ranges().len(), 1);
         assert_eq!(plan.ranges()[0].range_id(), RangeId::new(1));
     }
-
     #[test]
     fn cross_range_write_transaction_is_rejected() {
         let (catalog, orders) = two_range_catalog();
@@ -884,7 +837,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn empty_write_transaction_is_rejected() {
         let catalog = ShardOwnershipCatalog::new();
@@ -893,7 +845,6 @@ mod tests {
             Err(WriteTransactionReject::Empty)
         );
     }
-
     #[test]
     fn unroutable_write_transaction_is_rejected() {
         let catalog = ShardOwnershipCatalog::new();
@@ -906,7 +857,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn explicit_read_fanout_collects_per_owner_legs() {
         let (catalog, orders) = two_range_catalog();
@@ -934,7 +884,6 @@ mod tests {
         assert_eq!(b.targets().len(), 1);
         assert_eq!(b.targets()[0].key(), b"zeb");
     }
-
     #[test]
     fn cross_owner_read_requires_explicit_fanout() {
         let (catalog, orders) = two_range_catalog();
@@ -948,7 +897,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn explicit_read_fanout_enforces_owner_budget() {
         let (catalog, orders) = two_range_catalog();
@@ -963,7 +911,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn explicit_read_fanout_enforces_range_budget() {
         let (catalog, orders) = two_range_catalog();
@@ -978,7 +925,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn explicit_read_fanout_enforces_target_budget_before_routing() {
         let (catalog, orders) = two_range_catalog();
@@ -993,7 +939,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn single_owner_read_is_not_cross_range() {
         let (catalog, orders) = two_range_catalog();
@@ -1009,7 +954,6 @@ mod tests {
         assert_eq!(fanout.trace().range_count(), 1);
         assert!(!fanout.trace().partial_allowed());
     }
-
     #[test]
     fn single_owner_multi_range_read_is_cross_range_but_not_cross_owner() {
         let orders = collection("orders");
@@ -1025,7 +969,6 @@ mod tests {
                 "CN=node-a",
             ))
             .unwrap();
-
         let fanout = catalog
             .plan_read_fanout(
                 &[target(&orders, b"alice"), target(&orders, b"zeb")],
@@ -1036,7 +979,6 @@ mod tests {
         assert_eq!(fanout.trace().owner_count(), 1);
         assert_eq!(fanout.trace().range_count(), 2);
     }
-
     #[test]
     fn unroutable_read_fanout_is_rejected() {
         let catalog = ShardOwnershipCatalog::new();
@@ -1051,7 +993,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn consistent_read_without_snapshot_is_rejected() {
         let (catalog, orders) = two_range_catalog();
@@ -1061,7 +1002,6 @@ mod tests {
             Err(ConsistentReadReject::NoSafeSnapshot)
         );
     }
-
     #[test]
     fn consistent_read_with_incomplete_snapshot_is_rejected() {
         let (catalog, orders) = two_range_catalog();
@@ -1084,7 +1024,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn consistent_read_with_full_snapshot_succeeds() {
         let (catalog, orders) = two_range_catalog();
@@ -1113,7 +1052,6 @@ mod tests {
         assert_eq!(b.owner(), &ident("CN=node-b"));
         assert_eq!(b.targets()[0].watermark(), CommitWatermark::new(1, 250));
     }
-
     #[test]
     fn empty_consistent_read_is_rejected() {
         let catalog = ShardOwnershipCatalog::new();
@@ -1122,7 +1060,6 @@ mod tests {
             Err(ConsistentReadReject::Empty)
         );
     }
-
     #[test]
     fn cross_range_rejection_message_names_writers() {
         let (catalog, orders) = two_range_catalog();
@@ -1134,28 +1071,22 @@ mod tests {
         assert!(msg.contains("CN=node-a"));
         assert!(msg.contains("CN=node-b"));
     }
-
     #[test]
     fn exact_claim_confined_to_one_owner_is_admitted() {
         let (catalog, orders) = two_range_catalog();
-
         let plan = catalog
             .plan_exact_claim(&[target(&orders, b"alice"), target(&orders, b"bob")])
             .expect("");
-
         assert_eq!(plan.writer(), &ident("CN=node-a"));
         assert_eq!(plan.ranges().len(), 1);
         assert_eq!(plan.ranges()[0].range_id(), RangeId::new(1));
     }
-
     #[test]
     fn cross_owner_exact_claim_is_rejected_explicitly() {
         let (catalog, orders) = two_range_catalog();
-
         let err = catalog
             .plan_exact_claim(&[target(&orders, b"alice"), target(&orders, b"zeb")])
             .expect_err("cross-owner exact claim is outside the first cluster contract");
-
         match &err {
             ExactClaimReject::CrossOwner { writers } => {
                 assert_eq!(writers.len(), 2);

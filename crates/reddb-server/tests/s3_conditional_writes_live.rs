@@ -95,7 +95,6 @@ fn conditional_put_and_delete_follow_the_cas_contract() {
     let dir = tempfile::tempdir().expect("");
     let key = run_key("object");
     let run_prefix = key.split('/').next().expect("").to_string() + "/";
-
     let first = write_payload(dir.path(), "first", b"first");
     let v1 = backend
         .upload_conditional(&first, &key, ConditionalPut::IfAbsent)
@@ -107,7 +106,6 @@ fn conditional_put_and_delete_follow_the_cas_contract() {
         Err(BackendError::PreconditionFailed(_))
     ));
     assert_eq!(read_remote(&backend, &key, dir.path()), b"first");
-
     let v2 = backend
         .upload_conditional(&second, &key, ConditionalPut::IfVersion(v1.clone()))
         .expect("");
@@ -119,7 +117,6 @@ fn conditional_put_and_delete_follow_the_cas_contract() {
         Err(BackendError::PreconditionFailed(_))
     ));
     assert_eq!(read_remote(&backend, &key, dir.path()), b"second");
-
     assert!(matches!(
         backend.delete_conditional(&key, ConditionalDelete::IfVersion(v1)),
         Err(BackendError::PreconditionFailed(_))
@@ -140,7 +137,6 @@ fn concurrent_conditional_puts_have_exactly_one_winner() {
     let dir = tempfile::tempdir().expect("");
     let base_key = run_key("race");
     let run_prefix = base_key.split('/').next().expect("").to_string() + "/";
-
     for round in 0..ROUNDS {
         let key = format!("{base_key}-{round}");
         let base = write_payload(dir.path(), "base", b"base");
@@ -206,7 +202,6 @@ fn lease_store_elects_one_writer_and_fences_a_stale_release() {
     let backend = live_backend(&fixture);
     let run_prefix = run_key("leases").replace("/leases", "/");
     let database = "cas-live-database";
-
     let barrier = Arc::new(Barrier::new(CONTENDERS));
     let handles: Vec<_> = (0..CONTENDERS)
         .map(|contender| {
@@ -228,7 +223,6 @@ fn lease_store_elects_one_writer_and_fences_a_stale_release() {
     let winners: Vec<_> = outcomes.iter().filter_map(|o| o.as_ref().ok()).collect();
     assert_eq!(winners.len(), 1);
     let lease = winners[0].clone();
-
     let store = LeaseStore::new(Arc::new(live_backend(&fixture))).with_prefix(run_prefix.clone());
     std::thread::sleep(Duration::from_millis(ELECTED_TTL_MS + 500));
     let successor = store.try_acquire(database, "successor", 60_000).expect("");

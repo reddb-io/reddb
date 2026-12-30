@@ -27,7 +27,6 @@ impl OverloadReason {
             Self::PreAuthStormShed => "pre_auth_storm_shed",
         }
     }
-
     const fn stage(self) -> &'static str {
         match self {
             Self::GlobalInflightExhausted | Self::HealthReserveExhausted => "request_admission",
@@ -37,7 +36,6 @@ impl OverloadReason {
             Self::PreAuthStormShed => "pre_auth_handshake",
         }
     }
-
     const fn resource(self) -> &'static str {
         match self {
             Self::GlobalInflightExhausted => "http_inflight_requests",
@@ -48,7 +46,6 @@ impl OverloadReason {
             Self::PreAuthStormShed => "pre_auth_handshake_slots",
         }
     }
-
     const fn detail(self) -> &'static str {
         match self {
             Self::GlobalInflightExhausted => "global in-flight request limit reached",
@@ -60,7 +57,6 @@ impl OverloadReason {
             Self::PreAuthStormShed => "pre-auth handshake storm queue is full",
         }
     }
-
     const fn retryable(self) -> bool {
         !matches!(self, Self::HandlerDeadlineExceeded)
     }
@@ -94,7 +90,6 @@ pub(crate) fn problem_json(
         snapshot.execution_queue_limit,
     );
     insert_usize(&mut execution, "queued", snapshot.execution_queued);
-
     let sequence = INCIDENT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut root = Map::new();
     root.insert("ok".to_string(), JsonValue::Bool(false));
@@ -148,7 +143,6 @@ pub(crate) fn problem_json(
         "incident_id".to_string(),
         JsonValue::String(format!("overload-{}-{sequence}", std::process::id())),
     );
-
     crate::json::to_string(&JsonValue::Object(root))
         .unwrap_or_else(|_| "{\"error\":\"server at capacity\"}".to_string())
 }
@@ -196,7 +190,6 @@ pub fn render_pre_auth_overload_problem(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn problem_body_keeps_legacy_fields_and_exposes_stable_reason() {
         let body = problem_json(
@@ -224,7 +217,6 @@ mod tests {
         assert_eq!(parsed["execution"]["active"].as_i64(), Some(2));
         assert_eq!(parsed["execution"]["queued"].as_i64(), Some(6));
     }
-
     #[test]
     fn handler_deadline_is_not_advertised_as_retryable() {
         let body = problem_json(
@@ -244,7 +236,6 @@ mod tests {
         assert!(parsed.get("retry_after_secs").is_none());
         assert!(parsed.get("retry_after_ms").is_none());
     }
-
     #[test]
     fn transaction_and_pre_auth_overload_bodies_expose_stable_codes() {
         let txn_body = render_transaction_overload_problem(
@@ -266,7 +257,6 @@ mod tests {
             JsonValue::String("transaction_queue_full".into())
         );
         assert_eq!(parsed["retryable"], JsonValue::Bool(true));
-
         let pre_body = render_pre_auth_overload_problem(
             super::super::execution_admission::PreAuthAdmissionSnapshot {
                 active: 8,

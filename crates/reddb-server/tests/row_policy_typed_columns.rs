@@ -157,13 +157,11 @@ fn a_policy_on_a_typed_column_shows_only_its_rows() {
                 other => panic!("{other:?}"),
             };
             assert_eq!(count, visible.len());
-
             as_clerk(&runtime, "UPDATE deals SET val = 1").expect(&what);
             assert_eq!(stored(&runtime, "val = 1"), *visible);
             as_clerk(&runtime, "DELETE FROM deals").expect(&what);
             let hidden: Vec<i64> = (1..=4).filter(|id| !visible.contains(id)).collect();
             assert_eq!(stored(&runtime, "id > 0"), hidden);
-
             root(&runtime, "DROP POLICY p ON deals");
             root(&runtime, "ALTER TABLE deals DISABLE ROW LEVEL SECURITY");
             root(&runtime, "DELETE FROM deals");

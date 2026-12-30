@@ -33,7 +33,6 @@ fn red_query_accepts_each_row_format() {
     let path = dir.path().join("people.csv");
     fs::write(&path, "id,name\n1,Ada\n2,Linus\n").expect("");
     let path = path.display().to_string();
-
     for (format, expected) in [
         ("table", "id  name\n--  -----\n1   Ada\n2   Linus\n"),
         (

@@ -57,7 +57,6 @@ pub fn create(store: &UnifiedStore, req: &CreateRankingRequest) -> RedDBResult<R
         req.top_k == 0,
         RedDBError::query("ranking TOP must be greater than zero")
     );
-
     let mut entries = load(store);
     crate::bail_if!(
         entries.iter().any(|entry| entry.name == req.name),
@@ -65,7 +64,6 @@ pub fn create(store: &UnifiedStore, req: &CreateRankingRequest) -> RedDBResult<R
         "ranking '{}' already exists",
         req.name
     );
-
     let descriptor = RankingDescriptor {
         name: req.name.clone(),
         table: req.table.clone(),
@@ -136,7 +134,6 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
              CREATE RANKING <name> ON <table> (<column> [ASC|DESC]) [TOP <k>]"
         )
     };
-
     let name = tokens.get(2).ok_or_else(|| err("missing ranking name"))?;
     crate::bail_if!(
         !tokens.get(3).is_some_and(|t| eq(t, "ON")),
@@ -178,7 +175,6 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
             err("trailing tokens after TOP value")
         );
     }
-
     Ok(CreateRankingRequest {
         name: name.clone(),
         table: table.clone(),
@@ -310,7 +306,6 @@ fn load(store: &UnifiedStore) -> Vec<RankingDescriptor> {
     let Some(arr) = parsed.as_array() else {
         return Vec::new();
     };
-
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else {
@@ -389,7 +384,6 @@ fn entry_to_json(entry: &RankingDescriptor) -> crate::serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn b147f_ranking_recognizers_preserve_results_and_errors() {
         for prefix in [
@@ -425,7 +419,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn parse_create_ranking_full() {
         let req = parse_create_ranking("CREATE RANKING top_players ON players (score DESC) TOP 50")
@@ -442,7 +435,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_create_ranking_defaults_desc_and_top_k() {
         let req = parse_create_ranking("create ranking r ON t (pts)")
@@ -451,7 +443,6 @@ mod tests {
         assert!(req.descending);
         assert_eq!(req.top_k, DEFAULT_TOP_K);
     }
-
     #[test]
     fn parse_create_ranking_asc() {
         let req = parse_create_ranking("CREATE RANKING r ON t (latency ASC)")
@@ -459,7 +450,6 @@ mod tests {
             .expect("");
         assert!(!req.descending);
     }
-
     #[test]
     fn parse_create_ranking_rejects_missing_on() {
         let err = parse_create_ranking("CREATE RANKING r t (score)")
@@ -467,13 +457,11 @@ mod tests {
             .expect_err("malformed");
         assert!(err.to_string().contains("ON"));
     }
-
     #[test]
     fn parse_create_ranking_ignores_other_statements() {
         assert!(parse_create_ranking("SELECT * FROM players").is_none());
         assert!(parse_create_ranking("CREATE TABLE players (id INT)").is_none());
     }
-
     #[test]
     fn parse_rank_of_full() {
         let req = parse_rank_of("RANK OF 42 IN top_players")
@@ -487,7 +475,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_rank_of_rejects_non_numeric_id() {
         let err = parse_rank_of("RANK OF abc IN r")
@@ -495,13 +482,11 @@ mod tests {
             .expect_err("bad id");
         assert!(err.to_string().contains("RANK OF"));
     }
-
     #[test]
     fn parse_rank_of_ignores_other_statements() {
         assert!(parse_rank_of("SELECT 1").is_none());
         assert!(parse_rank_of("SELECT RANK() OVER (ORDER BY s DESC) FROM t").is_none());
     }
-
     #[test]
     fn parse_rank_range_full() {
         let req = parse_rank_range("RANK RANGE 100 TO 110 IN top_players")
@@ -516,7 +501,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_rank_range_is_case_insensitive() {
         let req = parse_rank_range("rank range 1 to 5 in r")
@@ -526,26 +510,22 @@ mod tests {
         assert_eq!(req.hi, 5);
         assert_eq!(req.ranking, "r");
     }
-
     #[test]
     fn parse_rank_range_rejects_bad_bounds() {
         let err = parse_rank_range("RANK RANGE 0 TO 5 IN r")
             .expect("")
             .expect_err("zero lower bound");
         assert!(err.to_string().contains("RANK RANGE"));
-
         let err = parse_rank_range("RANK RANGE 5 TO 4 IN r")
             .expect("")
             .expect_err("inverted bounds");
         assert!(err.to_string().contains("RANK RANGE"));
     }
-
     #[test]
     fn parse_rank_range_does_not_shadow_exact_rank_of() {
         assert!(parse_rank_range("RANK OF 1 IN r").is_none());
         assert!(parse_rank_of("RANK RANGE 1 TO 2 IN r").is_none());
     }
-
     #[test]
     fn parse_approx_rank_of_full() {
         let req = parse_approx_rank_of("APPROX RANK OF 7 IN top_players")
@@ -559,7 +539,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_approx_rank_of_accepts_long_keyword_and_is_case_insensitive() {
         let req = parse_approx_rank_of("approximate rank of 9 in r")
@@ -568,13 +547,11 @@ mod tests {
         assert_eq!(req.entity_id, 9);
         assert_eq!(req.ranking, "r");
     }
-
     #[test]
     fn parse_approx_rank_of_does_not_shadow_exact_rank_of() {
         assert!(parse_approx_rank_of("RANK OF 1 IN r").is_none());
         assert!(parse_rank_of("APPROX RANK OF 1 IN r").is_none());
     }
-
     #[test]
     fn parse_approx_rank_of_rejects_non_numeric_id() {
         let err = parse_approx_rank_of("APPROX RANK OF xyz IN r")
@@ -582,7 +559,6 @@ mod tests {
             .expect_err("bad id");
         assert!(err.to_string().contains("APPROX RANK OF"));
     }
-
     #[test]
     fn parse_show_rankings_recognised() {
         assert!(parse_show_rankings("SHOW RANKINGS"));

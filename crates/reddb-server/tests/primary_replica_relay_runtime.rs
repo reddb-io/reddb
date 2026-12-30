@@ -16,7 +16,6 @@ const PRIMARY_REPLICA_CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 fn replica_persists_relay_manifest_for_applied_batches() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_manifest");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime
         .record_replica_relay_batch(
@@ -28,7 +27,6 @@ fn replica_persists_relay_manifest_for_applied_batches() {
     runtime
         .record_replica_relay_batch("replica-a", &[(3, b"third".to_vec())], 3)
         .expect("");
-
     let manifest_path = runtime.replica_relay_manifest_path("replica-a").expect("");
     assert!(!manifest_path.exists());
     let manifest = runtime
@@ -56,7 +54,6 @@ fn replica_persists_relay_manifest_for_applied_batches() {
         assert_eq!(segment.end_lsn, segment_ref.end_lsn);
         assert_eq!(segment.checksum().expect(""), segment_ref.checksum);
     }
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -64,7 +61,6 @@ fn replica_persists_relay_manifest_for_applied_batches() {
 fn replica_relay_manifest_corruption_fails_closed() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_manifest_corrupt");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime
         .record_replica_relay_batch("replica-a", &[(1, b"first".to_vec())], 1)
@@ -76,7 +72,6 @@ fn replica_relay_manifest_corruption_fails_closed() {
         .store()
         .try_set_storage_metadata(&key, &reddb_server::json!(corrupt))
         .expect("");
-
     let err = runtime
         .record_replica_relay_batch("replica-a", &[(2, b"second".to_vec())], 2)
         .expect_err("corrupt relay manifest must fail closed");
@@ -92,7 +87,6 @@ fn replica_relay_manifest_corruption_fails_closed() {
             .expect(""),
         Some(reddb_types::Value::text(corrupt))
     );
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -142,7 +136,6 @@ fn replica_checks_retained_segments_at_promotion_and_recovery() {
     drop(runtime);
     let err = RedDBRuntime::with_options(options.clone()).err().expect("");
     assert!(err.to_string().contains("checksum"));
-
     fs::remove_file(&first).expect("");
     let err = RedDBRuntime::with_options(options.clone()).err().expect("");
     assert!(err.to_string().contains("relay history"));
@@ -193,7 +186,6 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
     if std::env::var(RELAY_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -203,7 +195,6 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
         let data_path =
             primary_replica_file::temp_data_path(&format!("replica_relay_runtime_crash_{point}"));
         primary_replica_file::cleanup(&data_path);
-
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime
             .record_replica_relay_batch("replica-a", &[(1, b"first".to_vec())], 1)
@@ -214,7 +205,6 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
             .expect("")
             .expect("");
         drop(runtime);
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("replica_relay_runtime_crash_child")
             .arg("--exact")
@@ -225,7 +215,6 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         let manifest = runtime
             .replica_relay_manifest("replica-a")
@@ -243,7 +232,6 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
         } else {
             assert_eq!(manifest, initial);
         }
-
         primary_replica_file::cleanup(&data_path);
     }
 }
@@ -266,14 +254,12 @@ fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
     runtime
         .record_failover_timeline_promotion("old-primary", 10)
         .expect("");
-
     runtime
         .record_replica_relay_batch("replica-tl2", &[(11, b"tl2-rec-1".to_vec())], 11)
         .expect("");
     runtime
         .record_replica_relay_batch("replica-tl2", &[(12, b"tl2-rec-2".to_vec())], 12)
         .expect("");
-
     let manifest = runtime
         .replica_relay_manifest("replica-tl2")
         .expect("")
@@ -285,7 +271,6 @@ fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
         .record_failover_timeline_promotion("replica-tl2", 12)
         .expect("");
     assert_eq!(history.current(), Some(reddb_file::TimelineId(3)));
-
     drop(runtime);
     primary_replica_file::cleanup(&data_path);
 }
@@ -316,7 +301,6 @@ fn replica_relay_prunes_oldest_applied_segments_above_cap() {
     unsafe {
         std::env::remove_var("RED_REPLICA_RELAY_MAX_SEGMENTS");
     }
-
     let manifest = runtime
         .replica_relay_manifest("replica-cap")
         .expect("")
@@ -334,7 +318,6 @@ fn replica_relay_prunes_oldest_applied_segments_above_cap() {
         }
     }
     manifest.validate_segments(&relay_dir).expect("");
-
     drop(runtime);
     primary_replica_file::cleanup(&data_path);
 }

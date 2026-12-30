@@ -46,7 +46,6 @@ impl Decoded {
             contracts,
         }
     }
-
     fn contracts(&self) -> impl Iterator<Item = (&CollectionContract, &str)> {
         self.metadata
             .collection_contracts
@@ -54,7 +53,6 @@ impl Decoded {
             .zip(self.contracts.iter().map(String::as_str))
             .filter(|(_, text)| !text.is_empty())
     }
-
     fn bytes(&self) -> usize {
         3 * self.text.len()
             + self
@@ -69,12 +67,10 @@ impl CatalogCopy {
     fn last(&self) -> Option<Arc<Decoded>> {
         self.last.lock().clone()
     }
-
     fn keep(&self, decoded: Decoded) {
         self.bytes.store(decoded.bytes() as u64, Ordering::Release);
         *self.last.lock() = Some(Arc::new(decoded));
     }
-
     pub(crate) fn encode(&self, metadata: &PhysicalMetadataFile) -> io::Result<EncodedCatalog> {
         let last = self.last();
         let known: HashMap<&str, (&CollectionContract, &str)> = last
@@ -107,7 +103,6 @@ impl CatalogCopy {
             changed,
         })
     }
-
     pub(crate) fn written(&self, metadata: &PhysicalMetadataFile, catalog: EncodedCatalog) {
         let Ok(mut metadata) = metadata.as_read_back() else {
             return;
@@ -128,7 +123,6 @@ impl CatalogCopy {
         }
         self.keep(Decoded::new(catalog.text, metadata, catalog.contracts));
     }
-
     pub(crate) fn decode(
         &self,
         text: &str,
@@ -158,7 +152,6 @@ impl CatalogCopy {
         self.keep(Decoded::new(text.to_string(), metadata.clone(), contracts));
         Ok(metadata)
     }
-
     pub(crate) fn bytes_in_use(&self) -> u64 {
         self.bytes.load(Ordering::Acquire)
     }
@@ -174,7 +167,6 @@ mod tests {
     use crate::storage::unified::RedDB;
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use std::path::Path;
-
     fn open(path: &Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -184,7 +176,6 @@ mod tests {
         )
         .expect("")
     }
-
     fn stored(db: &RedDB) -> String {
         let key = crate::storage::unified::store::PHYSICAL_METADATA_KEY;
         match db.store().try_get_storage_metadata(key).expect("") {
@@ -192,12 +183,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     fn agrees(db: &RedDB) {
         let (again, fresh) = says_the_same(db);
         assert_eq!(again, fresh.to_document_json(false).expect(""));
     }
-
     fn says_the_same(db: &RedDB) -> (String, PhysicalMetadataFile) {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
@@ -216,7 +205,6 @@ mod tests {
         }
         (again, fresh)
     }
-
     pub(super) fn assert_same(kept: &PhysicalMetadataFile, read: &PhysicalMetadataFile) {
         let (kept, read) = (format!("{kept:#?}"), format!("{read:#?}"));
         let sorted = |text: &str| -> Vec<String> {
@@ -228,12 +216,10 @@ mod tests {
         let differ: Vec<_> = kept.iter().zip(&read).filter(|(a, b)| a != b).collect();
         assert!(kept == read, "{:#?}", &differ[..differ.len().min(8)]);
     }
-
     fn work(db: &RedDB) -> u64 {
         db.catalog_copy.contracts_encoded.load(Ordering::Relaxed)
             + db.catalog_copy.contracts_decoded.load(Ordering::Relaxed)
     }
-
     #[test]
     fn the_copy_says_the_same_as_the_store() {
         let folder = tempfile::tempdir().expect("");
@@ -281,7 +267,6 @@ mod tests {
         }
         assert!(!names.iter().any(|name| name == "points"));
     }
-
     #[test]
     fn a_definition_with_a_part_left_out_is_kept_as_it_is_read() {
         let folder = tempfile::tempdir().expect("");
@@ -295,7 +280,6 @@ mod tests {
         assert!(kept.declared_columns[1].sql_type.is_some());
         says_the_same(&db);
     }
-
     #[test]
     fn one_more_table_does_not_work_through_all_of_them() {
         let folder = tempfile::tempdir().expect("");
@@ -312,7 +296,6 @@ mod tests {
         assert!(costs[10..].iter().all(|cost| *cost <= 6));
         agrees(&db);
     }
-
     #[test]
     fn a_definition_that_was_taken_back_or_not_stored_is_not_in_the_copy() {
         let folder = tempfile::tempdir().expect("");
@@ -332,7 +315,6 @@ mod tests {
         db.catalog_copy.written(&metadata, refused);
         assert_eq!(names(), before);
         agrees(&db);
-
         runtime.exec("BEGIN");
         runtime.exec("CREATE TABLE gone (id INT)");
         agrees(&db);
@@ -340,7 +322,6 @@ mod tests {
         runtime.exec("ROLLBACK");
         agrees(&db);
     }
-
     #[test]
     fn a_write_that_fails_leaves_the_copy_with_the_store() {
         let folder = tempfile::tempdir().expect("");
@@ -365,15 +346,12 @@ mod tests {
         agrees(&runtime.db());
         runtime.exec("SELECT id FROM before_it");
     }
-
     struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
-
     impl Drop for Done<'_> {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Release);
         }
     }
-
     #[test]
     fn sixteen_connections_create_tables_beside_readers_and_checkpoints() {
         const WRITERS: usize = 16;

@@ -528,12 +528,10 @@ pub(crate) fn load_partition_tail_and_resident_index(
         lower[0] = 1;
         lower[1..5].copy_from_slice(&partition.to_be_bytes());
         lower[5..13].copy_from_slice(&0u64.to_be_bytes());
-
         let mut upper = [0u8; 13];
         upper[0] = 1;
         upper[1..5].copy_from_slice(&partition.to_be_bytes());
         upper[5..13].copy_from_slice(&u64::MAX.to_be_bytes());
-
         if let Ok(mut cursor) = index.ordered_range(
             Bound::Included(lower.as_slice()),
             Bound::Included(upper.as_slice()),
@@ -581,7 +579,6 @@ pub(crate) fn load_partition_tail_and_resident_index(
             return (max_off, resident_index);
         }
     }
-
     let mut max_off = 0u64;
     let record_resident = !manager.has_backing();
     visit_visible_entities(&manager, None, |entity| {
@@ -649,7 +646,6 @@ pub(crate) fn read_partition_range(
     let shared_schema = manager.column_schema();
     let shared_slice = shared_schema.as_deref().map(Vec::as_slice);
     let budget_limit = read_limit(&manager);
-
     if let Some(index) = store.secondary_index(
         stream,
         OFFSET_INDEX_NAME,
@@ -659,12 +655,10 @@ pub(crate) fn read_partition_range(
         lower[0] = 1;
         lower[1..5].copy_from_slice(&partition.to_be_bytes());
         lower[5..13].copy_from_slice(&from_offset.to_be_bytes());
-
         let mut upper = [0u8; 13];
         upper[0] = 1;
         upper[1..5].copy_from_slice(&partition.to_be_bytes());
         upper[5..13].copy_from_slice(&max_offset.to_be_bytes());
-
         let mut cursor = index.ordered_range(
             Bound::Included(lower.as_slice()),
             Bound::Included(upper.as_slice()),
@@ -918,13 +912,11 @@ pub(crate) fn first_offset_at_or_after_timestamp(
         lower[1..5].copy_from_slice(&partition.to_be_bytes());
         lower[5..13].copy_from_slice(&target_timestamp_ms.to_be_bytes());
         lower[13..21].copy_from_slice(&0u64.to_be_bytes());
-
         let mut upper = [0u8; 21];
         upper[0] = 1;
         upper[1..5].copy_from_slice(&partition.to_be_bytes());
         upper[5..13].copy_from_slice(&u64::MAX.to_be_bytes());
         upper[13..21].copy_from_slice(&u64::MAX.to_be_bytes());
-
         let mut cursor = index.ordered_range(
             Bound::Included(lower.as_slice()),
             Bound::Included(upper.as_slice()),
@@ -971,7 +963,6 @@ pub(crate) fn first_offset_at_or_after_timestamp(
         });
         return Ok(best);
     }
-
     let mut best: Option<u64> = None;
     visit_visible_entities(&manager, snap_ctx, |entity| {
         if let Some(event) =
@@ -1125,7 +1116,6 @@ fn meta_rows_for_stream(
             return out;
         }
     }
-
     let mut out = Vec::new();
     visit_visible_entities(&manager, None, |entity| {
         if let Some(row) = entity.data.as_row() {
@@ -1215,7 +1205,6 @@ pub(crate) fn meta_upsert_offset(
         Value::UnsignedInteger(committed_offset),
     );
     named.insert("updated_at_ms".to_string(), Value::UnsignedInteger(now_ms));
-
     let entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::TableRow {

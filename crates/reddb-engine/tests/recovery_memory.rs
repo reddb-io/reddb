@@ -355,10 +355,8 @@ fn positional_rows_get_the_names_of_the_definition() {
     ));
     manager.restore_snapshot_entity(named).expect("");
     assert_eq!(resident_field(&manager, "tenant_id")[0], None);
-
     manager.set_column_schema_if_empty(declared.clone());
     assert_eq!(manager.name_positional_rows(&declared), 0);
-
     assert!(resident_field(&manager, "tenant_id")
         .iter()
         .all(|value| *value == Some(Value::text("acme"))));
@@ -385,16 +383,13 @@ fn positional_rows_stay_unnamed_when_the_definition_does_not_fit() {
         let seen = resident_field(manager, "tenant_id");
         assert!(seen.iter().all(Option::is_none));
     };
-
     let manager = SegmentManager::new("accounts");
     manager.restore_snapshot_entity(row(1)).expect("");
     check(&manager, 1, "no column list");
-
     let manager = SegmentManager::new("accounts");
     manager.restore_snapshot_entity(row(1)).expect("");
     manager.set_column_schema_if_empty(names(&["tenant_id", "id"]));
     check(&manager, 1, "the list of an INSERT in another order");
-
     let manager = SegmentManager::new("accounts");
     manager.restore_snapshot_entity(row(1)).expect("");
     let dropped = vec![Value::Integer(8), Value::text("old"), Value::text("acme")];

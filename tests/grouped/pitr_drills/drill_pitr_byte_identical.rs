@@ -74,7 +74,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
     let restored = RedDB::open(&restore_path).unwrap();
     let restored_inventory = collection_inventory(&restored);
     drop(restored);
-
     assert_eq!(restored_inventory, snapshot_inventory);
     let snap_sha = SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("");
     let snap_sha_again = SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("");

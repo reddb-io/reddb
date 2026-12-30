@@ -38,7 +38,6 @@ impl TemporaryTables {
             }
         }
     }
-
     pub(crate) fn may_create(sql: &str) -> bool {
         let start = sql.trim_start();
         start
@@ -47,7 +46,6 @@ impl TemporaryTables {
             || start.starts_with("--")
             || start.starts_with("/*")
     }
-
     pub(crate) fn try_execute(
         &mut self,
         primary: &RedDBRuntime,
@@ -95,7 +93,6 @@ impl TemporaryTables {
             result.statement_type = "create table";
             return Ok(Some(result));
         }
-
         let Some(engine) = self.engine.as_ref() else {
             return Ok(None);
         };
@@ -114,7 +111,6 @@ impl TemporaryTables {
             ));
         }
         reject_transaction(primary)?;
-
         if !parameters.is_empty() {
             expr = reddb_engine::query::parameters::bind(&expr, parameters)
                 .map_err(|err| RedDBError::Query(err.to_string()))?;

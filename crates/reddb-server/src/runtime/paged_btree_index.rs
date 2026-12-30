@@ -280,7 +280,6 @@ impl BtreeProjection {
             Err(error) => Err(error),
         }
     }
-
     fn project_fields(
         &self,
         entity_id: EntityId,
@@ -297,7 +296,6 @@ impl BtreeProjection {
         }
         Ok(output[..length].to_vec())
     }
-
     pub(super) fn project_row(
         &self,
         entity: &UnifiedEntity,
@@ -483,17 +481,14 @@ impl OverlayBtree {
             slot.insert(prior);
         }
     }
-
     fn release_base_prior(&mut self, entity_id: EntityId) {
         if let Some(prior) = self.base_prior_keys.remove(&entity_id) {
             self.release(OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES + prior.heap_bytes());
         }
     }
-
     fn insert(&mut self, key: Vec<u8>, entity_id: EntityId) {
         self.insert_with_prior(key, entity_id, subtree_summary::BasePriorKey::Absent);
     }
-
     fn insert_with_prior(
         &mut self,
         key: Vec<u8>,
@@ -522,7 +517,6 @@ impl OverlayBtree {
         self.bytes += key.len();
         self.touch(entity_id, Some(key));
     }
-
     fn remove_current(&mut self, entity_id: EntityId) {
         *self.last_broad_range.get_mut() = 0;
         let Some((_, previous)) = self.touched.remove(&entity_id) else {
@@ -530,7 +524,6 @@ impl OverlayBtree {
         };
         self.release_touch(entity_id, previous.as_deref());
     }
-
     fn release_touch(&mut self, entity_id: EntityId, previous: Option<&[u8]>) {
         self.release(OVERLAY_ROW_BYTES + OVERLAY_REVISION_BYTES);
         let Some(key) = previous else {
@@ -556,11 +549,9 @@ impl OverlayBtree {
             self.release(key.len() + OVERLAY_POSTING_BYTES);
         }
     }
-
     fn release(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);
     }
-
     fn has_others(&self, scope: &ScopedFamily) -> bool {
         scope.others().into_iter().any(|(lower, upper)| {
             self.postings
@@ -569,17 +560,14 @@ impl OverlayBtree {
                 .is_some()
         })
     }
-
     fn remove(&mut self, entity_id: EntityId) {
         self.remove_with_prior(entity_id, subtree_summary::BasePriorKey::Unknown);
     }
-
     fn remove_with_prior(&mut self, entity_id: EntityId, prior: subtree_summary::BasePriorKey) {
         self.record_base_prior(entity_id, prior);
         self.remove_current(entity_id);
         self.touch(entity_id, None);
     }
-
     fn touch(&mut self, id: EntityId, key: Option<Vec<u8>>) {
         self.revision = self
             .revision
@@ -589,7 +577,6 @@ impl OverlayBtree {
         self.delta_ring.record(self.revision, id);
         self.touched.insert(id, (self.revision, key));
     }
-
     fn retire_through(
         &mut self,
         cut: u64,
@@ -640,11 +627,9 @@ impl OverlayBtree {
         self.touched = touched;
         None
     }
-
     fn memory_bytes(&self) -> u64 {
         (self.bytes + self.delta_ring.memory_bytes()) as u64
     }
-
     #[cfg(test)]
     fn recounted_bytes(&self) -> u64 {
         let postings = self
@@ -686,7 +671,6 @@ impl Range {
     fn admits_a_key(&self) -> bool {
         admits_a_key(as_slices(&self.lower), as_slices(&self.upper))
     }
-
     fn bounds_fingerprint(&self) -> u64 {
         let mut hash = DefaultHasher::new();
         self.lower.hash(&mut hash);
@@ -713,7 +697,6 @@ impl ScopedFamily {
             (under(self.family + 1), end),
         ]
     }
-
     fn admits(&self, key: &[u8]) -> Option<bool> {
         let Some(rest) = key.strip_prefix(self.prefix.as_slice()) else {
             return Some(false);
@@ -1108,7 +1091,6 @@ impl Range {
             },
         ))
     }
-
     fn narrowed_by(mut self, other: Self) -> Self {
         if self.families[0].family == ANY_NON_NULL_FAMILY {
             return other;
@@ -1138,7 +1120,6 @@ impl Range {
         }
         self
     }
-
     fn for_index(columns: &[String], filter: &Filter) -> Option<Self> {
         if columns.is_empty() {
             return None;
@@ -1201,13 +1182,11 @@ impl Range {
             may_lack,
         })
     }
-
     fn may_miss_unfiled_rows(&self) -> bool {
         (self.matched_columns > 1 || self.may_lack.len() > 1)
             && self.families.iter().all(|scope| !scope.prefix.is_empty())
             && !self.contains(&[SCAN_REQUIRED])
     }
-
     fn supports_order(
         &self,
         columns: &[String],
@@ -1228,7 +1207,6 @@ impl Range {
             clause.expr.is_none() && clause.ascending && field_matches && null_order_matches
         })
     }
-
     fn contains(&self, key: &[u8]) -> bool {
         let above = match &self.lower {
             Included(low) => key >= low.as_slice(),
@@ -1271,7 +1249,6 @@ impl SkipRange {
             may_lack: Vec::new(),
         }
     }
-
     fn extract_in_keys(column: &str, leaves: &[&Filter]) -> Option<(u8, Vec<Vec<u8>>)> {
         for leaf in leaves {
             if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
@@ -1321,7 +1298,6 @@ impl SkipRange {
         }
         None
     }
-
     fn for_index(columns: &[String], filter: &Filter) -> Option<Self> {
         if columns.len() < 2 {
             return None;
@@ -1418,7 +1394,6 @@ impl SkipRange {
                 .unwrap_or(Unbounded);
             vec![(Included(fixed_prefix), upper)]
         };
-
         let skipped_columns = columns[fixed_cols..seek_col].to_vec();
         let seek_has_suffix = seek_col + 1 < columns.len();
         Some(Self {
@@ -1461,7 +1436,6 @@ impl RuntimeBtreeIndex {
             })
         })
     }
-
     pub(super) fn memory_bytes(&self) -> u64 {
         (std::mem::size_of::<Self>()
             + std::mem::size_of::<BtreeProjection>()
@@ -1486,7 +1460,6 @@ impl RuntimeBtreeIndex {
                 .as_ref()
                 .map_or(0, |tree| tree.memory_bytes() as u64)
     }
-
     fn overlay_insert(
         &self,
         entity_id: EntityId,
@@ -1498,7 +1471,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(())
     }
-
     fn current_key(
         &self,
         entity_id: EntityId,
@@ -1529,7 +1501,6 @@ impl RuntimeBtreeIndex {
             .map_err(|error| error.to_string())?;
         Ok(length.map(|length| key[..length].to_vec()))
     }
-
     fn overlay_insert_columnar_batch(
         &self,
         ids: &[EntityId],
@@ -1578,7 +1549,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(true)
     }
-
     fn overlay_delete(
         &self,
         entity_id: EntityId,
@@ -1588,7 +1558,6 @@ impl RuntimeBtreeIndex {
         self.overlay.write().remove_with_prior(entity_id, prior);
         Ok(())
     }
-
     fn prior_key(
         &self,
         entity_id: EntityId,
@@ -1602,7 +1571,6 @@ impl RuntimeBtreeIndex {
             .map(subtree_summary::BasePriorKey::Known)
             .map_err(|error| error.to_string())
     }
-
     fn overlay_update(
         &self,
         entity_id: EntityId,
@@ -1623,7 +1591,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(())
     }
-
     fn collection_rows(&self) -> Option<usize> {
         let inner = self.runtime.upgrade()?;
         let runtime = RedDBRuntime {
@@ -1633,7 +1600,6 @@ impl RuntimeBtreeIndex {
         let manager = runtime.db().store().get_collection(&self.collection)?;
         Some(manager.count())
     }
-
     fn postings(
         &self,
         store: &UnifiedStore,
@@ -1654,7 +1620,6 @@ impl RuntimeBtreeIndex {
         }
         store.empty_secondary_index()
     }
-
     fn has_unfiled_row(
         index: &SecondaryIndexRead,
         scratch: &mut [u8; SECONDARY_KEY_BYTES_MAX],
@@ -1664,7 +1629,6 @@ impl RuntimeBtreeIndex {
             .next_posting(scratch)?
             .is_some())
     }
-
     fn is_projection_safe(&self, manager: &SegmentManager) -> bool {
         !self.projection.is_document
             && !self.projection.columns.is_empty()
@@ -1673,7 +1637,6 @@ impl RuntimeBtreeIndex {
                 .column_schema()
                 .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")))
     }
-
     fn index_has_other_families(
         index: &SecondaryIndexRead,
         families: &[ScopedFamily],
@@ -1692,7 +1655,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(false)
     }
-
     fn run_with_growing_limit(
         &self,
         wide: bool,
@@ -1728,7 +1690,6 @@ impl RuntimeBtreeIndex {
             }
         }
     }
-
     #[allow(clippy::type_complexity)]
     fn reserve_scan_context(
         &self,
@@ -1760,7 +1721,6 @@ impl RuntimeBtreeIndex {
         let ids_max = read_bytes_max / std::mem::size_of::<EntityId>();
         Ok((store, manager, scratch, output, read_bytes_max, ids_max))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn verify_and_push_posting(
         &self,
@@ -1799,7 +1759,6 @@ impl RuntimeBtreeIndex {
         ids.push(entity_id);
         Ok(true)
     }
-
     fn lookup(
         &self,
         range: &Range,
@@ -2077,7 +2036,6 @@ impl RuntimeBtreeIndex {
             .as_deref()
             .map(|cols| cols.iter().map(String::as_str).collect())
             .unwrap_or_default();
-
         let cancel = super::query_budget::QueryCancellationHandle::capture();
         let mut early: Option<Unfenced> = None;
         manager.try_visit_ids_projected(
@@ -2266,7 +2224,6 @@ impl RuntimeBtreeIndex {
         {
             return Ok(None);
         }
-
         if let Some(walk) = distinct {
             let found = self.distinct_walk(
                 &manager,
@@ -2348,19 +2305,16 @@ impl RuntimeBtreeIndex {
         };
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
-
         let mut accepted = Vec::new();
         accepted
             .try_reserve_exact(sorted_ids.len())
             .map_err(|error| StoreError::Serialization(error.to_string()))?;
         accepted.resize(sorted_ids.len(), false);
-
         let needed_refs: Vec<&str> = if self.is_projection_safe(&manager) {
             self.projection.columns.iter().map(String::as_str).collect()
         } else {
             Vec::new()
         };
-
         let needs_scan = std::cell::Cell::new(false);
         manager.try_visit_ids_projected(
             &sorted_ids,
@@ -2440,7 +2394,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
-
     fn effective_skip_jump_limit(rows: usize) -> usize {
         let base = super::index_store::DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS;
         if rows >= 64 {
@@ -2449,7 +2402,6 @@ impl RuntimeBtreeIndex {
             base
         }
     }
-
     fn skip_scan_preflight(
         index: &SecondaryIndexRead,
         overlay: &OverlayBtree,
@@ -2469,7 +2421,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(true)
     }
-
     fn for_each_skip_prefix(
         index: &SecondaryIndexRead,
         overlay: &OverlayBtree,
@@ -2503,7 +2454,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(true)
     }
-
     fn skip_scan_lookup(&self, skip: &SkipRange) -> crate::RedDBResult<Option<HashCandidates>> {
         if skip.seek_ranges.iter().all(|r| !r.admits_a_key()) {
             return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
@@ -2515,7 +2465,6 @@ impl RuntimeBtreeIndex {
             self.skip_scan_with_limit(runtime, skip, limit)
         })
     }
-
     fn skip_scan_with_limit(
         &self,
         runtime: &RedDBRuntime,
@@ -2527,7 +2476,6 @@ impl RuntimeBtreeIndex {
         let mut ids = Vec::new();
         ids.try_reserve_exact(ids_max)
             .map_err(|error| StoreError::Serialization(error.to_string()))?;
-
         let _publication = store.vault_publication_lock.lock();
         let Some(index) = self.postings(&store, &manager, true) else {
             return Ok(None);
@@ -2536,14 +2484,12 @@ impl RuntimeBtreeIndex {
         if !Self::skip_scan_preflight(&index, &overlay, skip)? {
             return Ok(None);
         }
-
         let rows = manager.count();
         let max_jumps = Self::effective_skip_jump_limit(rows);
         let candidates_max = candidates_max(rows, false);
         let mut stats = super::index_store::SkipScanStats::default();
         let seek_family = skip.seek_ranges[0].families[0].family;
         let mut key = [0u8; SECONDARY_KEY_BYTES_MAX];
-
         let completed = Self::for_each_skip_prefix(&index, &overlay, skip, |cur_prefix| {
             stats.prefix_jumps += 1;
             stats.keys_visited += 1;
@@ -2602,7 +2548,6 @@ impl RuntimeBtreeIndex {
         if !completed {
             return Ok(None);
         }
-
         ids.sort_unstable();
         ids.dedup();
         #[cfg(test)]
@@ -2612,7 +2557,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
-
     fn skip_scan_is_viable(&self, skip: &SkipRange) -> bool {
         if self.misses_rows(&skip.may_lack) {
             return false;
@@ -2706,25 +2650,21 @@ impl RankedBtreeCandidate {
             Self::Range { rank, .. } | Self::InList { rank, .. } => rank,
         }
     }
-
     fn rank_mut(&mut self) -> &mut BtreeChoiceRank {
         match self {
             Self::Range { rank, .. } | Self::InList { rank, .. } => rank,
         }
     }
-
     fn name(&self) -> &str {
         match self {
             Self::Range { provider, .. } | Self::InList { provider, .. } => provider.name.as_str(),
         }
     }
-
     fn provider(&self) -> &Arc<RuntimeBtreeIndex> {
         match self {
             Self::Range { provider, .. } | Self::InList { provider, .. } => provider,
         }
     }
-
     fn probe_count(
         &self,
         store: &UnifiedStore,
@@ -2921,7 +2861,6 @@ impl RuntimeBtreeIndex {
             && range.matched_columns == self.projection.columns.len()
             && range.may_lack.is_empty()
     }
-
     fn probe_posting_count(
         &self,
         store: &UnifiedStore,
@@ -2963,7 +2902,6 @@ impl RuntimeBtreeIndex {
         }
         Some(counted.min(postings_max.saturating_add(1)))
     }
-
     fn probe_in_posting_count(
         &self,
         store: &UnifiedStore,
@@ -3032,7 +2970,6 @@ impl IndexStore {
             .cloned()
             .collect()
     }
-
     fn paged_btree_ranked_candidates(
         &self,
         collection: &str,
@@ -3045,7 +2982,6 @@ impl IndexStore {
         if providers.is_empty() {
             return Vec::new();
         }
-
         let mut candidates: Vec<RankedBtreeCandidate> = Vec::new();
         for provider in &providers {
             if let Some(range) = Range::for_index(&provider.projection.columns, filter) {
@@ -3069,7 +3005,6 @@ impl IndexStore {
                 });
             }
         }
-
         let leaves = conjuncts(filter);
         if include_in_lists {
             if let (Some(rows), Some(ref leaves)) =
@@ -3150,7 +3085,6 @@ impl IndexStore {
                 }
             }
         }
-
         if candidates.len() <= 1 {
             return candidates;
         }
@@ -3224,14 +3158,12 @@ impl IndexStore {
                 }
             }
         }
-
         candidates.sort_by(|left, right| {
             left.rank()
                 .cmp_with_name(left.name(), right.rank(), right.name())
         });
         candidates
     }
-
     pub(crate) fn probe_paged_btree_eq_count(
         &self,
         collection: &str,
@@ -3263,7 +3195,6 @@ impl IndexStore {
         let count = provider.probe_posting_count(&store, &manager, &range, postings_max)?;
         Some((count.min(postings_max), count > postings_max))
     }
-
     pub(crate) fn best_paged_btree_probe_count(
         &self,
         collection: &str,
@@ -3287,7 +3218,6 @@ impl IndexStore {
         let count = best.probe_count(&store, &manager, postings_max)?;
         Some((count.min(postings_max), count > postings_max))
     }
-
     fn paged_btree_choices(
         &self,
         collection: &str,
@@ -3303,7 +3233,6 @@ impl IndexStore {
             })
             .collect()
     }
-
     pub(super) fn paged_btree_checkpoint(&self) -> BtreeCheckpoint {
         let cuts = self
             .paged_btrees
@@ -3316,7 +3245,6 @@ impl IndexStore {
             .collect();
         BtreeCheckpoint(cuts)
     }
-
     pub(crate) fn paged_btree_overlay_insert(
         &self,
         collection: &str,
@@ -3331,7 +3259,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub(crate) fn paged_btree_overlay_insert_columnar_batch(
         &self,
         collection: &str,
@@ -3367,7 +3294,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub(crate) fn paged_btree_overlay_delete(
         &self,
         collection: &str,
@@ -3382,7 +3308,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub(crate) fn paged_btree_forget_rows(&self, collection: &str, rows: &[EntityId]) {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return;
@@ -3396,7 +3321,6 @@ impl IndexStore {
             }
         }
     }
-
     pub(crate) fn paged_btree_overlay_update(
         &self,
         collection: &str,
@@ -3412,7 +3336,6 @@ impl IndexStore {
         }
         Ok(())
     }
-
     pub(crate) fn has_paged_btree_for_columns(&self, collection: &str, columns: &[String]) -> bool {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return false;
@@ -3421,7 +3344,6 @@ impl IndexStore {
             provider.collection == collection && provider.projection.columns == columns
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     fn execute_paged_btree_candidates(
         &self,
@@ -3491,7 +3413,6 @@ impl IndexStore {
             Ok((None, false))
         }
     }
-
     pub(crate) fn paged_btree_lookup(
         &self,
         collection: &str,
@@ -3501,7 +3422,6 @@ impl IndexStore {
             .execute_paged_btree_candidates(collection, filter, &[], false, true, None, true)?
             .0)
     }
-
     fn paged_btree_skip_scan_choices(
         &self,
         collection: &str,
@@ -3513,7 +3433,6 @@ impl IndexStore {
             .filter(|p| p.projection.columns.len() == 1)
             .map(|p| p.projection.columns[0].as_str())
             .collect();
-
         let mut choices: Vec<(Arc<RuntimeBtreeIndex>, SkipRange)> = providers
             .iter()
             .filter_map(|provider| {
@@ -3535,7 +3454,6 @@ impl IndexStore {
                 Some((Arc::clone(provider), skip))
             })
             .collect();
-
         choices.sort_by(|(left, ls), (right, rs)| {
             ls.skipped_columns
                 .len()
@@ -3550,7 +3468,6 @@ impl IndexStore {
         });
         choices
     }
-
     fn paged_btree_skip_scan(
         &self,
         collection: &str,
@@ -3566,7 +3483,6 @@ impl IndexStore {
         }
         Ok(None)
     }
-
     pub(crate) fn paged_btree_skip_scan_hint(
         &self,
         collection: &str,
@@ -3587,7 +3503,6 @@ impl IndexStore {
         }
         Some(Err(()))
     }
-
     pub(crate) fn paged_btree_distinct_groups(
         &self,
         collection: &str,
@@ -3636,7 +3551,6 @@ impl IndexStore {
             exhausted,
         }))
     }
-
     pub(crate) fn paged_btree_lookup_for_query(
         &self,
         collection: &str,
@@ -3645,7 +3559,6 @@ impl IndexStore {
     ) -> crate::RedDBResult<(Option<HashCandidates>, bool)> {
         self.paged_btree_lookup_with_rows(collection, filter, order_by, None)
     }
-
     pub(crate) fn paged_btree_wide_lookup(
         &self,
         collection: &str,
@@ -3655,7 +3568,6 @@ impl IndexStore {
             .execute_paged_btree_candidates(collection, filter, &[], true, true, None, false)?
             .0)
     }
-
     pub(super) fn paged_btree_lookup_with_rows(
         &self,
         collection: &str,
@@ -3710,7 +3622,6 @@ impl CoveringNumericSlot {
             self.has_float = true;
         }
     }
-
     #[inline]
     fn add_float(&mut self, value: f64) {
         if !self.has_float {
@@ -3720,7 +3631,6 @@ impl CoveringNumericSlot {
         self.count += 1;
         self.sum_f64 += value;
     }
-
     #[inline]
     fn add_decoded(&mut self, val: DecodedOrderedNumeric) {
         match val {
@@ -3730,7 +3640,6 @@ impl CoveringNumericSlot {
             DecodedOrderedNumeric::Float(v) => self.add_float(v),
         }
     }
-
     fn sum_value(&self) -> Value {
         if self.count == 0 {
             Value::Null
@@ -3742,7 +3651,6 @@ impl CoveringNumericSlot {
             Value::Float(self.sum_i128 as f64)
         }
     }
-
     fn avg_value(&self) -> Value {
         if self.count == 0 {
             Value::Null
@@ -3964,7 +3872,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(Ok((index, read_limit, snapshot_manager)))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn ensure_base_certified_complete(
         &self,
@@ -4079,7 +3986,6 @@ impl CountVisibility {
         !matches!(row.get_field("body"), Some(Value::Json(_)))
             && !reddb_engine::storage::visibility::entity_moderation_hidden(entity)
     }
-
     fn certify(
         runtime: &RedDBRuntime,
         manager: &SegmentManager,
@@ -4438,7 +4344,6 @@ impl IndexStore {
             record_covering_btree_skip(CoveringBtreeSkipReason::NoIndex);
             return Ok(None);
         };
-
         let total_rows = manager.count();
         let offset = req
             .offset
@@ -4497,7 +4402,6 @@ impl IndexStore {
             };
             (rev, cloned)
         };
-
         let (index, read_limit, snapshot_manager) =
             match provider.open_certified_base(runtime, manager, gen0, cancel)? {
                 Ok(ready) => ready,
@@ -4556,7 +4460,6 @@ impl IndexStore {
                 }
             }
         }
-
         if limit == Some(0) {
             if !self.is_subtree_linearizable(runtime, req.table, &provider, gen0, rev0, mut_gen0) {
                 record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
@@ -4569,7 +4472,6 @@ impl IndexStore {
             first_merged_key(&index, &delta_overlay, Included(&[1u8][..]), Unbounded)
                 .map_err(crate::RedDBError::from)?
                 .and_then(|k| k.first().copied());
-
         if let Some(fam) = first_non_null_tag {
             let mixed = !matches!(fam, 1 | 2 | 3 | 4 | 6)
                 || (fam > 1
@@ -4587,12 +4489,10 @@ impl IndexStore {
                 return Ok(None);
             }
         }
-
         let max_col_pos = agg_col_positions.iter().copied().max().unwrap_or(0);
         let agg_slot_count = req.agg_cols.len();
         let effective_nulls_first = req.nulls_first;
         let mut postings_visited: u64 = 0;
-
         let aggregate_null_group = |postings_visited: &mut u64| -> crate::RedDBResult<
             Result<Option<CoveringBtreeGroupAgg>, CoveringBtreeSkipReason>,
         > {
@@ -4651,7 +4551,6 @@ impl IndexStore {
                 finish_covering_group(Value::Null, rows, &slots, agg_slot_count)
             })))
         };
-
         let scan_non_null = |fam: u8,
                              skip_first: usize,
                              stop_at: Option<usize>,
@@ -4777,9 +4676,7 @@ impl IndexStore {
             }
             Ok(Ok(()))
         };
-
         let mut results: Vec<CoveringBtreeGroupAgg>;
-
         if req.ascending {
             let target_groups = limit.map(|lim| offset.saturating_add(lim));
             results = Vec::with_capacity(limit.unwrap_or(64).min(1024));
@@ -4806,7 +4703,6 @@ impl IndexStore {
                         Err(reason) => Ok(Err(reason)),
                     }
                 };
-
             if effective_nulls_first {
                 if let Err(reason) =
                     push_null(&mut groups_seen, &mut results, &mut postings_visited)?
@@ -4889,7 +4785,6 @@ impl IndexStore {
                 results.drain(0..start);
             }
         }
-
         if !self.is_subtree_linearizable(runtime, req.table, &provider, gen0, rev0, mut_gen0) {
             record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
             return Ok(None);
@@ -4897,7 +4792,6 @@ impl IndexStore {
         record_covering_btree_hit(postings_visited);
         Ok(Some(results))
     }
-
     fn is_subtree_linearizable(
         &self,
         runtime: &RedDBRuntime,
@@ -4912,7 +4806,6 @@ impl IndexStore {
             && self.indexed_mutation_generation_for(table) == mut_gen0
             && !runtime.inner.transaction_state.has_active_transactions()
     }
-
     fn select_subtree_provider(
         &self,
         table: &str,
@@ -4949,7 +4842,6 @@ impl IndexStore {
         });
         candidates.into_iter().next()
     }
-
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn prepare_subtree_summary_provider(
         &self,
@@ -4966,7 +4858,6 @@ impl IndexStore {
         >,
     > {
         use subtree_summary::{BasePriorKey, SubtreeFallbackReason, SubtreeSummaryTree};
-
         if runtime.inner.transaction_state.has_active_transactions()
             || self.indexed_mutation_active_for(table)
         {
@@ -4989,7 +4880,6 @@ impl IndexStore {
                 }
             };
         let index_root = index.root_page_id();
-
         let cached_applied_rev: Option<u64> = {
             let guard = provider.subtree_summary.lock();
             guard.as_ref().and_then(|tree| {
@@ -5000,7 +4890,6 @@ impl IndexStore {
                     .then_some(tree.applied_revision())
             })
         };
-
         let reconcile_entity = |eid: EntityId,
                                 key_opt: &Option<Vec<u8>>|
          -> crate::RedDBResult<
@@ -5024,7 +4913,6 @@ impl IndexStore {
                 (None, Some(_)) => Ok(Err(SubtreeFallbackReason::ActiveTransaction)),
             }
         };
-
         enum OverlayPlan {
             Repair {
                 rev0: u64,
@@ -5035,7 +4923,6 @@ impl IndexStore {
                 touched_seed: std::collections::HashMap<EntityId, Option<Vec<u8>>>,
             },
         }
-
         let plan = {
             let overlay = provider.overlay.read();
             if !overlay.scan_required.is_empty() {
@@ -5079,7 +4966,6 @@ impl IndexStore {
                 OverlayPlan::Build { rev0, touched_seed }
             }
         };
-
         let (rev0, repaired_rows) = match plan {
             OverlayPlan::Repair { rev0, mut deltas } => {
                 for (eid, key_opt, _) in &mut deltas {
@@ -5133,10 +5019,8 @@ impl IndexStore {
                 (rev0, 0)
             }
         };
-
         Ok(Ok((index, mut_gen0, gen0, index_root, rev0, repaired_rows)))
     }
-
     pub(crate) fn paged_btree_subtree_range_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -5228,7 +5112,6 @@ impl IndexStore {
         }
         Ok(Ok(result))
     }
-
     pub(crate) fn paged_btree_subtree_grouped_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -5309,7 +5192,6 @@ impl IndexStore {
         }
         Ok(Ok(result))
     }
-
     pub(crate) fn paged_btree_has_subtree_summary(
         &self,
         collection: &str,
@@ -5475,16 +5357,13 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn paged_btree_has_subtree_summary(&self, table: &str, index_name: &str) -> bool {
         self.index_store_ref()
             .paged_btree_has_subtree_summary(table, index_name)
     }
-
     pub fn paged_btree_subtree_summary_stats(&self) -> SubtreeSummaryStatsSnapshot {
         subtree_summary_stats()
     }
-
     pub(super) fn prepare_paged_btree(
         &self,
         index: &RegisteredIndex,
@@ -5618,7 +5497,6 @@ mod tests {
     use reddb_rql::ast::{FieldRef, Filter};
     use reddb_types::Value;
     use std::sync::Arc;
-
     #[test]
     fn covering_equality_count_checks_saved_moderation_markers() {
         let schema = Some(Arc::new(vec![
@@ -5638,13 +5516,11 @@ mod tests {
             );
         }
     }
-
     thread_local! {
         static POINT_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static RETIRE_ON_FETCH: std::cell::Cell<Option<Arc<super::RuntimeBtreeIndex>>> =
             const { std::cell::Cell::new(None) };
     }
-
     struct NoScan(Arc<dyn CollectionRead + Send + Sync>);
     impl CollectionRead for NoScan {
         fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
@@ -5674,7 +5550,6 @@ mod tests {
             ))
         }
     }
-
     fn paged_opts(name: &str, budget_mb: u64) -> (tempfile::TempDir, RedDBOptions) {
         let dir = tempfile::tempdir().unwrap();
         let opts = RedDBOptions::persistent(dir.path().join(name))
@@ -5685,33 +5560,27 @@ mod tests {
             .unwrap();
         (dir, opts)
     }
-
     fn reopen(runtime: RedDBRuntime, options: &RedDBOptions) -> RedDBRuntime {
         runtime.flush().unwrap();
         drop(runtime);
         open(options)
     }
-
     fn ckpt_reopen(runtime: RedDBRuntime, options: &RedDBOptions) -> RedDBRuntime {
         runtime.checkpoint().unwrap();
         drop(runtime);
         open(options)
     }
-
     fn exec_all(runtime: &RedDBRuntime, stmts: &[&str]) {
         for sql in stmts {
             runtime.exec(sql);
         }
     }
-
     fn assert_ids(runtime: &RedDBRuntime, sql: &str, want: &[i64]) {
         assert_eq!(ids(runtime, sql), want);
     }
-
     fn assert_sorted_ids(runtime: &RedDBRuntime, sql: &str, want: &[i64]) {
         assert_eq!(sorted_ids(runtime, sql), want);
     }
-
     fn f_cmp(table: &str, col: &str, op: reddb_rql::ast::CompareOp, value: Value) -> Filter {
         Filter::Compare {
             field: FieldRef::column(table, col),
@@ -5719,11 +5588,9 @@ mod tests {
             value,
         }
     }
-
     fn f_eq(table: &str, col: &str, value: Value) -> Filter {
         f_cmp(table, col, reddb_rql::ast::CompareOp::Eq, value)
     }
-
     fn f_between(table: &str, col: &str, low: Value, high: Value) -> Filter {
         Filter::Between {
             field: FieldRef::column(table, col),
@@ -5731,21 +5598,18 @@ mod tests {
             high,
         }
     }
-
     fn f_and(filters: impl IntoIterator<Item = Filter>) -> Filter {
         filters
             .into_iter()
             .reduce(|a, b| Filter::And(Box::new(a), Box::new(b)))
             .unwrap()
     }
-
     fn encode_tuple(values: &[Value]) -> Vec<u8> {
         values
             .iter()
             .flat_map(|v| encode_bound(v).unwrap())
             .collect()
     }
-
     fn btree_lookup_len(runtime: &RedDBRuntime, table: &str, filter: &Filter) -> Option<usize> {
         runtime
             .index_store_ref()
@@ -5753,7 +5617,6 @@ mod tests {
             .unwrap()
             .map(|ids| ids.len())
     }
-
     fn fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
         let (directory, options) = paged_opts("btree.rdb", 64);
         let seed = RedDBRuntime::with_options(options.clone()).unwrap();
@@ -5778,18 +5641,15 @@ mod tests {
         let runtime = reopen(seed, &options);
         (directory, runtime, options)
     }
-
     fn open(options: &RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
         .unwrap()
     }
-
     fn deny_scan(runtime: &RedDBRuntime) {
         deny_scan_table(runtime, "ordered_rows");
     }
-
     fn deny_scan_table(runtime: &RedDBRuntime, table: &str) {
         let store = runtime.db().store();
         let manager = store.get_collection(table).unwrap();
@@ -5808,7 +5668,6 @@ mod tests {
             count,
         );
     }
-
     fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         runtime
             .execute_query(sql)
@@ -5822,7 +5681,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn uuid_equality_and_conjunction_survive_reopen() {
         let directory = tempfile::tempdir().unwrap();
@@ -5864,7 +5722,6 @@ mod tests {
         drop(runtime);
         verify(&RedDBRuntime::with_options(options).unwrap());
     }
-
     #[test]
     fn uuid_equality_projects_mixed_legacy_and_native_rows() {
         let uid = "'00112233-4455-6677-8899-aabbccddeeff'";
@@ -5950,7 +5807,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn embedded_1460_uuid_conversion_preserves_declared_type_and_conjunction() {
         let (directory, options) = paged_opts("converted.rdb", 64);
@@ -5992,7 +5848,6 @@ mod tests {
             runtime.flush().unwrap();
         }
     }
-
     #[test]
     fn embedded_conversion_replays_committed_wal_before_publishing() {
         let directory = tempfile::tempdir().unwrap();
@@ -6033,7 +5888,6 @@ mod tests {
             runtime.flush().unwrap();
         }
     }
-
     #[test]
     fn embedded_conversion_keeps_source_on_invalid_contracts() {
         let directory = tempfile::tempdir().unwrap();
@@ -6052,7 +5906,6 @@ mod tests {
         assert!(RedDBRuntime::with_options(options).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
-
     #[test]
     fn in_lists_and_dml_targets_are_answered_by_paged_indexes() {
         let (_dir, rt, _opts) = fixture();
@@ -6116,7 +5969,6 @@ mod tests {
             2
         );
     }
-
     #[test]
     fn range_reads_do_not_wait_for_the_publication_lock() {
         let (_dir, runtime, _opts) = fixture();
@@ -6166,7 +6018,6 @@ mod tests {
         reader.join().unwrap();
         assert_eq!(found, (Some(3), vec![3, 4, 5], vec![7, 40]));
     }
-
     #[test]
     fn unfenced_range_reads_find_every_committed_row_across_checkpoints() {
         use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -6220,7 +6071,6 @@ mod tests {
             &(100..140).collect::<Vec<_>>(),
         );
     }
-
     fn numbers(rows: i64) -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
         let directory = tempfile::tempdir().unwrap();
         let options = RedDBOptions::persistent(directory.path().join("numbers.rdb"))
@@ -6238,7 +6088,6 @@ mod tests {
         add_numbers(&runtime, 0..rows);
         (directory, runtime, options)
     }
-
     fn add_numbers(runtime: &RedDBRuntime, rows: std::ops::Range<i64>) {
         let rows: Vec<String> = rows.map(|id| format!("({id}, {id})")).collect();
         for chunk in rows.chunks(1000) {
@@ -6248,18 +6097,15 @@ mod tests {
             ));
         }
     }
-
     fn v_between(low: i64, high: i64) -> Filter {
         f_between("numbers", "v", Value::Integer(low), Value::Integer(high))
     }
-
     fn v_in(values: std::ops::Range<i64>) -> Filter {
         Filter::In {
             field: FieldRef::column("numbers", "v"),
             values: values.map(Value::Integer).collect(),
         }
     }
-
     fn named(runtime: &RedDBRuntime, filter: &Filter) -> (Option<usize>, Option<usize>) {
         let store = runtime.index_store_ref();
         let (narrow, _) = store
@@ -6268,13 +6114,11 @@ mod tests {
         let wide = store.paged_btree_wide_lookup("numbers", filter).unwrap();
         (narrow.map(|ids| ids.len()), wide.map(|ids| ids.len()))
     }
-
     fn sorted_ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         let mut found = ids(runtime, sql);
         found.sort_unstable();
         found
     }
-
     #[test]
     fn b610_a_range_uses_its_index_before_the_first_checkpoint() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -6283,7 +6127,6 @@ mod tests {
         add_numbers(&runtime, 0..1000);
         assert_eq!(named(&runtime, &v_between(10, 19)).0, Some(10));
         assert_eq!(named(&runtime, &v_in(10..20)).0, Some(10));
-
         set_current_connection_id(61003);
         exec_all(
             &runtime,
@@ -6331,7 +6174,6 @@ mod tests {
         drop(runtime);
         verify(&RedDBRuntime::with_options(options).unwrap());
     }
-
     #[test]
     fn b850_a_range_uses_its_index_after_a_rolled_back_insert_is_removed() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -6385,7 +6227,6 @@ mod tests {
         drop(runtime);
         verify(&RedDBRuntime::with_options(options).unwrap());
     }
-
     #[test]
     fn b610_ranges_find_every_row_during_the_first_checkpoint() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -6415,7 +6256,6 @@ mod tests {
             assert_eq!(named(&runtime, &v_between(100, 109)).0, Some(10));
         }
     }
-
     #[test]
     fn b610_a_wide_range_uses_its_index() {
         let (_dir, runtime, options) = numbers(2000);
@@ -6427,7 +6267,6 @@ mod tests {
         runtime.flush().unwrap();
         verify(&runtime);
         drop(runtime);
-
         let runtime = open(&options);
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         deny_scan_table(&runtime, "numbers");
@@ -6452,7 +6291,6 @@ mod tests {
             .unwrap()
             .is_none());
     }
-
     #[test]
     fn b610_a_long_list_uses_an_index() {
         let (_dir, runtime, _opts) = numbers(12_800);
@@ -6481,7 +6319,6 @@ mod tests {
             runtime.flush().unwrap();
         }
     }
-
     fn document_range_fixture() -> (tempfile::TempDir, RedDBRuntime) {
         let (directory, options) = paged_opts("ranges.rdb", 64);
         let seed = RedDBRuntime::with_options(options.clone()).unwrap();
@@ -6511,7 +6348,6 @@ mod tests {
         deny_scan_table(&runtime, "range_docs");
         (directory, runtime)
     }
-
     #[test]
     fn b147b_document_comparisons_reuse_only_complete_batches() {
         use crate::storage::memory_pools::MemoryPool;
@@ -6548,7 +6384,6 @@ mod tests {
             assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
         }
     }
-
     #[test]
     fn b147b_document_ranges_discard_retired_and_unaffordable_batches() {
         use crate::storage::memory_pools::MemoryPool;
@@ -6604,7 +6439,6 @@ mod tests {
         drop(pressure);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
     }
-
     #[test]
     fn b123_between_reuses_only_complete_bounded_paged_batches() {
         let (_dir, runtime, _opts) = fixture();
@@ -6660,7 +6494,6 @@ mod tests {
             .execute_query("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5")
             .is_err());
     }
-
     #[test]
     fn b123_between_retries_a_generation_change_during_hydration() {
         let (_dir, runtime, _opts) = fixture();
@@ -6682,7 +6515,6 @@ mod tests {
         assert_eq!(ids.len(), 3);
         assert!(batch.rows.iter().map(|r| r.id).eq(ids.iter().copied()));
     }
-
     #[test]
     fn b123_sparse_between_preserves_masking_snapshots_and_expiry() {
         use crate::runtime::execution_context::{
@@ -6745,7 +6577,6 @@ mod tests {
         assert!(ids(&runtime, sql).is_empty());
         assert!(ids(&runtime, "SELECT id FROM sparse_items").is_empty());
     }
-
     #[test]
     fn a_range_with_no_key_between_its_bounds_finds_no_rows() {
         let (_dir, runtime, _opts) = fixture();
@@ -6761,7 +6592,6 @@ mod tests {
         )
         .is_empty());
     }
-
     #[test]
     fn later_sql_writes_remain_searchable_after_an_older_index_cut_is_retired() {
         let (_dir, runtime, _opts) = fixture();
@@ -6795,7 +6625,6 @@ mod tests {
         )
         .is_empty());
     }
-
     #[test]
     fn checkpoint_keeps_index_changes_after_its_cut() {
         use crate::storage::unified::hash_index::DeferredRows;
@@ -6809,7 +6638,6 @@ mod tests {
         overlay.insert(vec![2], ids[2]);
         overlay.insert(vec![2], ids[3]);
         overlay.insert(vec![super::SCAN_REQUIRED], ids[4]);
-
         assert!(overlay.retire_through(cut, DeferredRows::None).is_none());
         assert!(!overlay.touched.contains_key(&ids[0]));
         assert!(overlay.touched[&ids[1]].1.is_none());
@@ -6830,7 +6658,6 @@ mod tests {
         assert!(overlay.retire_through(next, DeferredRows::None).is_none());
         assert!(overlay.postings[&vec![3]].contains(&ids[0]));
     }
-
     #[test]
     fn overlay_memory_is_kept_current_without_recounting() {
         let mut overlay = super::OverlayBtree::default();
@@ -6858,7 +6685,6 @@ mod tests {
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         assert!(overlay.memory_bytes() > 0);
     }
-
     #[test]
     fn a_range_covering_much_of_the_collection_is_read_by_walking_it() {
         let (_dir, runtime, options) = fixture();
@@ -6905,7 +6731,6 @@ mod tests {
             assert_eq!(broad.unwrap(), None);
         });
     }
-
     #[test]
     fn a_declined_index_gives_way_to_one_that_bounds_another_column() {
         use reddb_rql::ast::CompareOp::{Eq, Gt, Lt};
@@ -6941,7 +6766,6 @@ mod tests {
             &[299],
         );
     }
-
     #[test]
     fn statements_do_not_queue_behind_the_publication_fence() {
         let (_dir, runtime, _opts) = fixture();
@@ -6974,7 +6798,6 @@ mod tests {
             outcome.unwrap();
         });
     }
-
     #[test]
     fn one_walk_after_a_restart_finds_the_live_version_of_every_row() {
         let (_dir, runtime, options) = fixture();
@@ -6992,7 +6815,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn maintenance_removal_does_not_queue_behind_a_walk_of_the_collection() {
         use std::time::{Duration, Instant};
@@ -7041,7 +6863,6 @@ mod tests {
             vec![victim]
         );
     }
-
     #[test]
     fn opening_the_store_does_not_checkpoint_for_an_index_a_user_declared() {
         let (_dir, runtime, options) = fixture();
@@ -7062,7 +6883,6 @@ mod tests {
             .rebuild_secondary_indices_on_next_checkpoint("ordered_rows", &["ordered_label_id"]);
         runtime.db().store().flush_paged_registry().unwrap();
         drop(runtime);
-
         let runtime = open(&options);
         assert_eq!(
             runtime
@@ -7084,7 +6904,6 @@ mod tests {
             .is_some());
         assert_eq!(btree_lookup_len(&runtime, "ordered_rows", &pair), Some(1));
     }
-
     #[test]
     fn paged_btree_prepared_restore_and_ranges_never_scan_source() {
         let (_dir, runtime, options) = fixture();
@@ -7110,7 +6929,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn paged_btree_overlay_unique_rollback_and_checkpoint_preserve_results() {
         let (_dir, runtime, options) = fixture();
@@ -7150,7 +6968,6 @@ mod tests {
         );
         assert!(runtime.execute_query(dup_sql).is_err());
     }
-
     #[test]
     fn paged_btree_large_keys_fall_back_without_losing_rows() {
         let (_dir, runtime, options) = fixture();
@@ -7171,7 +6988,6 @@ mod tests {
         assert!(btree_lookup_len(&runtime, "ordered_rows", &filter).is_none());
         assert_ids(&runtime, sql, &[30, 31, 80]);
     }
-
     #[test]
     fn paged_btree_page_errors_are_authoritative() {
         use crate::storage::engine::{Page, PageType};
@@ -7203,7 +7019,6 @@ mod tests {
         drop((index, provider, store, runtime));
         assert_ids(&open(&options), read, &[9, 10, 11, 12]);
     }
-
     #[test]
     fn paged_btree_dangling_posting_requires_authoritative_scan() {
         let (_dir, runtime, _opts) = fixture();
@@ -7223,7 +7038,6 @@ mod tests {
             .unwrap();
         assert!(btree_lookup_len(&runtime, "ordered_rows", &filter).is_none());
     }
-
     #[test]
     fn paged_btree_candidate_owner_retains_and_releases_admission() {
         use crate::storage::memory_pools::MemoryPool;
@@ -7260,7 +7074,6 @@ mod tests {
             &[9, 10, 11, 12],
         );
     }
-
     #[test]
     fn paged_btree_sixteen_clients_retain_bounded_candidates() {
         use crate::storage::memory_pools::MemoryPool;
@@ -7309,7 +7122,6 @@ mod tests {
         assert!(retained <= 16 * 64 * 1024);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
     }
-
     #[test]
     fn paged_btree_drop_recreate_preserves_new_definition() {
         let (_dir, runtime, options) = fixture();
@@ -7334,7 +7146,6 @@ mod tests {
             &[9, 10, 11, 80],
         );
     }
-
     #[test]
     fn like_prefix_reads_the_text_index_and_rechecks_the_upper_bound() {
         let (_dir, runtime, _opts) = fixture();
@@ -7352,7 +7163,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn like_prefix_matches_an_unindexed_column_after_edits_and_with_escapes() {
         let (_dir, runtime, _opts) = fixture();
@@ -7383,7 +7193,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn like_prefix_preserves_unicode_nulls_and_patterns_after_reopening() {
         let (_dir, runtime, options) = fixture();
@@ -7421,7 +7230,6 @@ mod tests {
         check(&runtime);
         check(&reopen(runtime, &options));
     }
-
     #[test]
     fn a_range_beside_null_keys_uses_the_index_and_coerced_numbers_do_not_change_it() {
         let (_dir, runtime, options) = fixture();
@@ -7446,7 +7254,6 @@ mod tests {
             &[29, 30, 31, 80],
         );
     }
-
     fn composite_fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
         let (directory, runtime, options) = fixture();
         for (arity, columns) in [
@@ -7472,7 +7279,6 @@ mod tests {
         let runtime = reopen(reopen(runtime, &options), &options);
         (directory, runtime, options)
     }
-
     #[test]
     fn paged_composite_btree_restore_and_prefix_ranges_do_not_scan_source() {
         let (_dir, runtime, _opts) = composite_fixture();
@@ -7509,7 +7315,6 @@ mod tests {
         }
         assert_eq!(runtime.index_store_ref().sorted.memory_bytes(), 0);
     }
-
     fn compound_filter(bucket: Value) -> Filter {
         f_and([
             f_eq("compound_3", "account", Value::text("alpha")),
@@ -7517,7 +7322,6 @@ mod tests {
             f_between("compound_3", "id", Value::Integer(9), Value::Integer(12)),
         ])
     }
-
     #[test]
     fn composite_prefix_accepts_is_null_without_a_trailing_range() {
         let filter = f_and([
@@ -7544,7 +7348,6 @@ mod tests {
             Value::text("2026-11-06T00:00:00Z"),
         ])));
     }
-
     #[test]
     fn is_not_null_bounds_the_column_after_an_equal_prefix() {
         let field = |col: &str| FieldRef::column("allocations", col);
@@ -7602,7 +7405,6 @@ mod tests {
         assert!(range.contains(&streamed(Value::text("2026-11-29T00:00:30Z"))));
         assert!(!range.contains(&streamed(Value::text("2026-11-29T00:05:00Z"))));
     }
-
     #[test]
     fn two_conditions_on_the_range_column_bound_it_on_both_sides() {
         use reddb_rql::ast::CompareOp::{Ge, Lt};
@@ -7638,7 +7440,6 @@ mod tests {
         assert!(nothing.contains(&key("2026-11-22")));
         assert!(!nothing.contains(&key("2026-11-19")));
     }
-
     #[test]
     fn composite_range_bounds_the_first_column_after_equal_prefix() {
         let filter = f_and([
@@ -7680,7 +7481,6 @@ mod tests {
             Value::Integer(1),
         ])));
     }
-
     #[test]
     fn composite_middle_range_merges_overlay_in_order_before_limit() {
         let (_dir, runtime, options) = fixture();
@@ -7771,7 +7571,6 @@ mod tests {
             &[102, 105, 1050, 106],
         );
     }
-
     #[test]
     fn paged_composite_exact_null_prefix_without_trailing_range_never_scans_source() {
         let (_dir, runtime, options) = fixture();
@@ -7806,7 +7605,6 @@ mod tests {
             .collect();
         assert_eq!(payloads, [Value::text("first"), Value::text("second")]);
     }
-
     #[test]
     fn paged_composite_btree_prefix_families_and_candidate_scope_are_exact() {
         let (_dir, runtime, options) = composite_fixture();
@@ -7830,7 +7628,6 @@ mod tests {
             &[9, 10, 11, 12],
         );
     }
-
     #[test]
     fn paged_composite_btree_unique_overlay_and_rollback_survive_reopen() {
         let (_dir, runtime, options) = composite_fixture();
@@ -7861,7 +7658,6 @@ mod tests {
             .execute_query("INSERT INTO compound_2 (account, id) VALUES ('moved', 1)")
             .is_err());
     }
-
     #[test]
     fn paged_composite_btree_oversized_tuple_keeps_scan_fallback() {
         let (_dir, runtime, options) = composite_fixture();
@@ -7881,7 +7677,6 @@ mod tests {
             Some(&Value::Integer(80))
         );
     }
-
     fn find_explain_node<'a>(
         node: &'a crate::storage::query::planner::CanonicalLogicalNode,
         op: &str,
@@ -7893,7 +7688,6 @@ mod tests {
             .iter()
             .find_map(|child| find_explain_node(child, op))
     }
-
     #[test]
     fn paged_composite_btree_skip_scan_2col_eq_between_in_nulls_never_scans_source() {
         let (_dir, options) = paged_opts("skip2.rdb", 64);
@@ -8042,7 +7836,6 @@ mod tests {
         deny_scan_table(&runtime, "events_paged");
         assert_ids(&runtime, q100, &exp_100);
     }
-
     #[test]
     fn paged_composite_btree_skip_scan_3col_intermediate_skip_never_scans_source() {
         let (_dir, options) = paged_opts("skip3.rdb", 64);
@@ -8113,7 +7906,6 @@ mod tests {
             Some("ts")
         );
     }
-
     #[test]
     fn paged_composite_btree_skip_scan_high_cardinality_falls_back_cleanly() {
         let (_dir, options) = paged_opts("skip_hc.rdb", 64);
@@ -8150,7 +7942,6 @@ mod tests {
             60
         );
     }
-
     fn b71b_values_match(got: &Value, want: &Value) -> bool {
         match (got, want) {
             (Value::Float(a), Value::Float(b)) => {
@@ -8164,7 +7955,6 @@ mod tests {
             _ => got == want,
         }
     }
-
     fn b71b_assert_oracle_parity(
         runtime: &RedDBRuntime,
         sql: &str,
@@ -8188,7 +7978,6 @@ mod tests {
         }
         trace
     }
-
     fn b71b_q(table: &str, with_avg: bool, order: &str) -> String {
         let avg = if with_avg {
             ", AVG(amount) AS mean_val"
@@ -8197,7 +7986,6 @@ mod tests {
         };
         format!("SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total{avg} FROM {table} GROUP BY tenant_id ORDER BY tenant_id {order}")
     }
-
     #[test]
     fn b71b_covering_btree_ordered_agg_oracle_parity_asc_desc_nulls_limits_negatives_overflow() {
         let (_dir, options) = paged_opts("b71b_parity.rdb", 128);
@@ -8277,7 +8065,6 @@ mod tests {
             .memory_accounting
             .elastic_slab_pool()
             .is_enabled());
-
         let mut queries: Vec<String> = [
             "ASC",
             "ASC NULLS FIRST",
@@ -8357,7 +8144,6 @@ mod tests {
             (0, Some(super::CoveringBtreeSkipReason::GenerationRace))
         );
     }
-
     #[test]
     fn b71b_covering_btree_ordered_agg_live_dirty_overlay_merge_and_reopen() {
         let (_dir, options) = paged_opts("b71b_dirty.rdb", 128);
@@ -8406,7 +8192,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn b71b_covering_btree_ordered_agg_counts_a_row_without_the_field() {
         let (_dir, options) = paged_opts("b71b_missing.rdb", 128);
@@ -8434,7 +8219,6 @@ mod tests {
         runtime.exec("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)");
         let (hits_dirty, _, skip_dirty) = b71b_assert_oracle_parity(&runtime, &sql);
         assert_eq!((hits_dirty, skip_dirty), (1, None));
-
         let reopened = ckpt_reopen(runtime, &options);
         let (hits_reopen, _, skip_reopen) = b71b_assert_oracle_parity(&reopened, &sql);
         assert_eq!((hits_reopen, skip_reopen), (1, None));
@@ -8448,7 +8232,6 @@ mod tests {
             .unwrap();
         assert_eq!(tenant_one.get("n"), Some(&Value::Integer(11)));
     }
-
     #[test]
     fn b71b_covering_btree_ordered_agg_ttl_ssi_tx_and_rollback_negative_controls() {
         let (_dir, options) = paged_opts("b71b_safety.rdb", 128);
@@ -8505,7 +8288,6 @@ mod tests {
                 0
             );
         }
-
         let plain_sql = b71b_q("plain_orders", false, "ASC LIMIT 5");
         runtime.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
         let (ssi_hits, _, ssi_skip) = b71b_assert_oracle_parity(&runtime, &plain_sql);
@@ -8553,7 +8335,6 @@ mod tests {
             (0, Some(super::CoveringBtreeSkipReason::SafetyGate))
         );
     }
-
     #[test]
     fn b71b_covering_btree_ordered_agg_cost_gate_low_cardinality_and_high_skew_fallback() {
         let (_dir, options) = paged_opts("b71b_cost.rdb", 4096);
@@ -8638,7 +8419,6 @@ mod tests {
             (0, Some(super::CoveringBtreeSkipReason::CostGate))
         );
     }
-
     fn b74_val_u64(v: Option<&Value>) -> u64 {
         match v.unwrap_or(&Value::Null) {
             Value::Integer(n) | Value::BigInt(n) => *n as u64,
@@ -8646,7 +8426,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     fn b74a_sql_oracle(
         runtime: &RedDBRuntime,
         table: &str,
@@ -8673,7 +8452,6 @@ mod tests {
             row.get("mx").cloned().unwrap_or(Value::Null),
         )
     }
-
     fn b74_range_agg(
         runtime: &RedDBRuntime,
         table: &str,
@@ -8706,7 +8484,6 @@ mod tests {
             .paged_btree_subtree_range_agg(runtime, &req, &cancel)
             .unwrap()
     }
-
     fn b74_open(
         file: &str,
         table: &str,
@@ -8722,7 +8499,6 @@ mod tests {
         ));
         (dir, options, runtime)
     }
-
     fn b74a_assert_summary_matches_oracle(
         runtime: &RedDBRuntime,
         table: &str,
@@ -8769,7 +8545,6 @@ mod tests {
         );
         res
     }
-
     #[test]
     fn b74a_multi_leaf_between_exact_parity_and_leaf_skip() {
         let (_dir, _opts, runtime) = b74_open(
@@ -8858,7 +8633,6 @@ mod tests {
         );
         assert_eq!(json["telemetry"]["used_summary"].as_bool(), Some(true));
     }
-
     #[test]
     fn b74a_repair_on_read_insert_update_delete_extremes_nulls_and_mixed_types() {
         let (_dir, _opts, runtime) = b74_open("b74a_repair.rdb", "b74a_rw", "idx_b74a_rw");
@@ -8979,14 +8753,12 @@ mod tests {
             flt_after.telemetry.used_summary && flt_after.telemetry.repaired_extreme_leaves >= 1
         );
     }
-
     #[test]
     fn b74a_deferred_delete_revision_le_cut_never_resurrects() {
         use super::subtree_summary::{
             BasePriorKey, NumericSum, SubtreeSummaryConfig, SubtreeSummaryTree,
         };
         use crate::storage::unified::hash_index::DeferredRows;
-
         let (_dir, _opts, runtime) = b74_open("b74a_deferred.rdb", "b74a_def", "idx_b74a_def");
         let mut id = 1i64;
         for chunk in (0..60i64).step_by(10) {
@@ -9045,7 +8817,6 @@ mod tests {
             )
             .unwrap();
         overlay.insert_with_prior(new_key, new_eid, BasePriorKey::Absent);
-
         let deferred_set: std::collections::HashSet<EntityId> =
             std::iter::once(victim_id).collect();
         assert!(overlay
@@ -9124,7 +8895,6 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn b74a_ring_overflow_generation_bump_reopen_invalidation_and_zero_disk_diff() {
         use super::subtree_summary::{
@@ -9241,7 +9011,6 @@ mod tests {
         assert!(!runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         drop(runtime);
         let bytes_before = std::fs::read(&db_path).unwrap();
-
         let runtime2 = open(&options);
         assert!(!runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         let after_reopen = b74a_assert_summary_matches_oracle(
@@ -9257,7 +9026,6 @@ mod tests {
         drop(runtime2);
         assert_eq!(bytes_before, std::fs::read(&db_path).unwrap());
     }
-
     #[test]
     fn b74a_duplicate_boundary_keys_stay_strictly_disjoint() {
         let (_dir, _opts, runtime) = b74_open("b74a_dups.rdb", "b74a_dup", "idx_b74a_dup");
@@ -9308,14 +9076,12 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b74c_grouped_deferred_delete_non_resurrection_and_duplicate_boundary_keys() {
         use super::subtree_summary::{
             BasePriorKey, NumericSum, SubtreeSummaryConfig, SubtreeSummaryTree,
         };
         use crate::storage::unified::hash_index::DeferredRows;
-
         let (_dir, _opts, runtime) = b74_open("b74c_def_dup.rdb", "b74c_dup", "idx_b74c_dup");
         let mut id = 1i64;
         for bucket in [1i64, 2, 3] {
@@ -9428,7 +9194,6 @@ mod tests {
             assert_eq!(grouped.groups[i].1.sum, NumericSum::Int(sum));
         }
     }
-
     #[test]
     fn paged_btree_selectivity_ranking_beats_alphabetical_order_and_in_lists() {
         let directory = tempfile::tempdir().unwrap();
@@ -9500,7 +9265,6 @@ mod tests {
         }
         seed.checkpoint().unwrap();
         drop(seed);
-
         for phase in ["without_analyze", "with_analyze"] {
             let runtime = open(&options);
             runtime.exec("SET CONFIG runtime.result_cache.enabled = false");

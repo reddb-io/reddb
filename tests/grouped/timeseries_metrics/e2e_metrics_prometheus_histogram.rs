@@ -94,7 +94,6 @@ fn first_vector_value(response: &JsonValue) -> f64 {
 fn classic_histogram_ingests_buckets_sum_count_and_preserves_tags() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_histogram_fixture(&rt);
-
     let selected = exec(
         &rt,
         "SELECT metric, tags FROM sre WHERE metric = 'http_request_duration_seconds_bucket'",
@@ -127,7 +126,6 @@ fn classic_histogram_ingests_buckets_sum_count_and_preserves_tags() {
 fn histogram_quantile_returns_expected_p50_p95_p99_and_range_matrix() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_histogram_fixture(&rt);
-
     for (quantile, expected) in [("0.50", 0.5), ("0.95", 1.75), ("0.99", 2.35)] {
         let promql = format!(
             "histogram_quantile({quantile}, rate(http_request_duration_seconds_bucket[10s]))"
@@ -138,7 +136,6 @@ fn histogram_quantile_returns_expected_p50_p95_p99_and_range_matrix() {
         let actual = first_vector_value(&response);
         assert!((actual - expected).abs() < 0.000_001);
     }
-
     let (status, response) = query_range(
         &rt,
         "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[10s]))",

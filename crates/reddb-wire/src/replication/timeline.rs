@@ -40,7 +40,6 @@ impl TimelineForkNotice {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -51,7 +50,6 @@ impl TimelineForkNotice {
             created_at_unix_ms: get_opt_u64(&obj, "created_at_unix_ms"),
         })
     }
-
     pub fn decode_legacy_rejoin_plan(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -111,7 +109,6 @@ impl RejoinRewindConfirmation {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -138,7 +135,6 @@ impl RejoinRewindConfirmationReply {
             next_step: "restart or resume replica apply from the confirmed LSN".to_string(),
         }
     }
-
     pub fn encode_json(&self) -> Vec<u8> {
         let mut obj = serde_json::Map::new();
         obj.insert("ok".to_string(), JsonValue::Bool(self.ok));
@@ -156,7 +152,6 @@ impl RejoinRewindConfirmationReply {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -188,7 +183,6 @@ impl FailoverPromotionRequest {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -235,7 +229,6 @@ impl FailoverPromotionReply {
             ),
         }
     }
-
     pub fn encode_json(&self) -> Vec<u8> {
         let mut obj = serde_json::Map::new();
         obj.insert("ok".to_string(), JsonValue::Bool(self.ok));
@@ -270,7 +263,6 @@ impl FailoverPromotionReply {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -290,7 +282,6 @@ impl FailoverPromotionReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn timeline_fork_notice_round_trips() {
         let notice = TimelineForkNotice {
@@ -305,7 +296,6 @@ mod tests {
             notice
         );
     }
-
     #[test]
     fn rejoin_plan_notice_decodes_existing_runtime_shape() {
         let plan = RejoinPlanNotice::decode_json(
@@ -323,7 +313,6 @@ mod tests {
         assert_eq!(plan.target_timeline, 3);
         assert_eq!(plan.rewind_to_lsn, Some(42));
     }
-
     #[test]
     fn rejoin_rewind_confirmation_contract_round_trips() {
         let request = RejoinRewindConfirmation {
@@ -333,14 +322,12 @@ mod tests {
         let request = RejoinRewindConfirmation::decode_json(&request.encode_json()).unwrap();
         assert_eq!(request.target_timeline, 3);
         assert_eq!(request.rewind_to_lsn, 42);
-
         let reply = RejoinRewindConfirmationReply::confirmed(3, 42);
         assert_eq!(
             RejoinRewindConfirmationReply::decode_json(&reply.encode_json()).unwrap(),
             reply
         );
     }
-
     #[test]
     fn failover_promotion_payloads_round_trip() {
         let request = FailoverPromotionRequest {
@@ -350,7 +337,6 @@ mod tests {
         let request = FailoverPromotionRequest::decode_json(&request.encode_json()).unwrap();
         assert_eq!(request.holder_id.as_deref(), Some("replica-a"));
         assert_eq!(request.ttl_ms, Some(30_000));
-
         let reply = FailoverPromotionReply::promoted("replica-a", 7, 100, 200, 8, 2, 42);
         assert_eq!(
             FailoverPromotionReply::decode_json(&reply.encode_json()).unwrap(),

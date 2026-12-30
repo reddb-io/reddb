@@ -49,15 +49,12 @@ fn extract_section<'a>(contents: &'a str, begin: &str, end: &str) -> &'a str {
 fn llms_txt_is_in_sync() {
     let path = llms_txt_path();
     let generated = generate_llms_txt();
-
     if std::env::var_os("REGENERATE_LLMS").is_some() {
         fs::write(&path, &generated).expect("");
         return;
     }
-
     let on_disk =
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
-
     assert_eq!(on_disk, generated);
 }
 

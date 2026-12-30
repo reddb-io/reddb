@@ -70,7 +70,6 @@ impl<P: PageStore> KeyCursor<P> {
             candidates,
         })
     }
-
     fn skip_candidate(&mut self) -> Result<bool, StoreError> {
         match &mut self.candidates {
             Candidates::Found(ids) => Ok(ids.next().is_some()),
@@ -95,7 +94,6 @@ impl<P: PageStore> CollectionCursor for KeyCursor<P> {
             }
         }
     }
-
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError> {
         let Some(id) = self.peek_id()? else {
             return Ok(None);
@@ -115,7 +113,6 @@ impl<P: PageStore> CollectionCursor for KeyCursor<P> {
         self.skip_candidate()?;
         Ok(Some(EncodedRecord { id, bytes }))
     }
-
     fn skip_record(&mut self) -> Result<bool, StoreError> {
         if self.peek_id()?.is_none() {
             return Ok(false);
@@ -139,13 +136,11 @@ pub(crate) mod tests {
         last: AtomicU32,
         copies: AtomicUsize,
     }
-
     impl Pages {
         fn page(&self, id: u32) -> Arc<Page> {
             Arc::clone(&self.pages.lock().unwrap()[&id])
         }
     }
-
     impl PageStore for Pages {
         fn read_page(&self, id: u32) -> Result<Page, PagerError> {
             self.copies.fetch_add(1, Ordering::Relaxed);
@@ -175,7 +170,6 @@ pub(crate) mod tests {
             Ok(self.last.load(Ordering::Relaxed) + 1)
         }
     }
-
     #[test]
     fn a_key_finds_all_its_rows_without_copying_a_page() {
         let pages = Arc::new(Pages::default());
@@ -201,7 +195,6 @@ pub(crate) mod tests {
         for n in 0..500 {
             expected.insert(format!("absent {n}"), Vec::new());
         }
-
         let collection = PagedCollection::with_key_index(records, index);
         for (key, ids) in &expected {
             pages.copies.store(0, Ordering::Relaxed);

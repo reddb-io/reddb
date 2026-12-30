@@ -28,7 +28,6 @@ impl Snapshot {
         self.charged = self.charged.saturating_add(additional);
         Ok(())
     }
-
     fn bytes(&self, record: &UnifiedRecord) -> usize {
         CONTROL_EVENT_COLUMNS
             .iter()
@@ -43,7 +42,6 @@ impl Snapshot {
             .saturating_mul(2usize.saturating_add(self.sort_columns))
             .saturating_add(self.sort_columns.saturating_mul(128))
     }
-
     fn push(&mut self, runtime: &RedDBRuntime, record: UnifiedRecord) -> RedDBResult<()> {
         let bytes = self.bytes(&record);
         self.grow(runtime, bytes)?;
@@ -61,7 +59,6 @@ impl Snapshot {
         self.records.push(record);
         Ok(())
     }
-
     fn prune(&mut self, query: &TableQuery, db: &crate::RedDB, keep: usize) -> RedDBResult<()> {
         let old_capacity = self.records.capacity();
         super::super::join_filter::try_sort_records_by_order_by_with_db(

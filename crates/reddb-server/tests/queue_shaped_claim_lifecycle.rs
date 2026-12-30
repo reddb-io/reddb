@@ -48,7 +48,6 @@ fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qack");
     exec(&rt, "QUEUE PUSH qack 'payload-1'");
-
     let claimed =
         rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 1 ORDER BY enqueued_at ASC");
     assert_eq!(claimed.affected_rows, 1);
@@ -67,7 +66,6 @@ fn queue_claim_descending_order_is_rejected() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qdesc");
     exec(&rt, "QUEUE PUSH qdesc 'job-1'");
-
     let err = rt.exec_err(
         "UPDATE qdesc SET status = 'processing' \
              CLAIM LIMIT 1 ORDER BY enqueued_at DESC",
@@ -81,7 +79,6 @@ fn queue_claim_exact_is_rejected() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qexact");
     exec(&rt, "QUEUE PUSH qexact 'job-1'");
-
     let err = rt
         .exec_err("UPDATE qexact SET status = 'processing' CLAIM EXACT 3 ORDER BY enqueued_at ASC");
     let msg = format!("{err:?}");

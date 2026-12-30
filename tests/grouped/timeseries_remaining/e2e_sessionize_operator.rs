@@ -39,7 +39,6 @@ fn single_actor_back_to_back_shares_session_id() {
     insert(&rt, 1, "u1", 0);
     insert(&rt, 2, "u1", 5_000);
     insert(&rt, 3, "u1", 10_000);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, user_id, ts, session_id FROM events \
@@ -61,7 +60,6 @@ fn gap_boundary_break_starts_new_session() {
     let rt = setup_events();
     insert(&rt, 1, "u1", 0);
     insert(&rt, 2, "u1", 60_000);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, session_id FROM events \
@@ -81,7 +79,6 @@ fn multiple_actors_get_independent_sessions() {
     insert(&rt, 2, "u2", 5_000);
     insert(&rt, 3, "u1", 6_000);
     insert(&rt, 4, "u2", 10_000);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, user_id, session_id FROM events \
@@ -91,7 +88,6 @@ fn multiple_actors_get_independent_sessions() {
         .expect("");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 4);
-
     let mut by_user: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for row in rows {
@@ -101,7 +97,6 @@ fn multiple_actors_get_independent_sessions() {
         };
         by_user.entry(user).or_default().push(session_id(row));
     }
-
     assert_eq!(by_user["u1"][0], by_user["u1"][1]);
     assert_eq!(by_user["u2"][0], by_user["u2"][1]);
     assert_ne!(by_user["u1"][0], by_user["u2"][0]);
@@ -111,7 +106,6 @@ fn multiple_actors_get_independent_sessions() {
 fn single_event_session_assigns_an_id() {
     let rt = setup_events();
     insert(&rt, 1, "u1", 100);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, session_id FROM events \
@@ -131,7 +125,6 @@ fn out_of_order_arrival_within_query_is_sorted() {
     insert(&rt, 2, "u1", 0);
     insert(&rt, 3, "u1", 100_000);
     insert(&rt, 4, "u1", 25_000);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, ts, session_id FROM events \
@@ -178,7 +171,6 @@ fn composes_with_where_filter_before_sessionize() {
     insert(&rt, 2, "u1", 5_000);
     insert(&rt, 3, "u2", 1_000);
     insert(&rt, 4, "u2", 7_000);
-
     let res = &rt
         .execute(ExecuteQueryInput {
             query: "SELECT id, user_id, session_id FROM events \
@@ -200,7 +192,6 @@ fn session_ids_are_stable_across_repeated_queries() {
     let rt = setup_events();
     insert(&rt, 1, "u1", 0);
     insert(&rt, 2, "u1", 5_000);
-
     let run = || -> Vec<String> {
         let res = &rt
             .execute(ExecuteQueryInput {
@@ -211,7 +202,6 @@ fn session_ids_are_stable_across_repeated_queries() {
             .expect("");
         res.result.records.iter().map(session_id).collect()
     };
-
     let first = run();
     let second = run();
     assert_eq!(first, second);

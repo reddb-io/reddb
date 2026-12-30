@@ -142,12 +142,10 @@ impl<'a> GremlinParser<'a> {
     pub fn new(input: &'a str) -> Self {
         Self { input, pos: 0 }
     }
-
     pub fn parse(input: &str) -> Result<GremlinTraversal, GremlinError> {
         let mut parser = GremlinParser::new(input);
         parser.parse_traversal()
     }
-
     fn parse_traversal(&mut self) -> Result<GremlinTraversal, GremlinError> {
         self.skip_whitespace();
         let source = if self.consume_if("g.") {
@@ -157,32 +155,24 @@ impl<'a> GremlinParser<'a> {
         } else {
             return Err(self.error("Expected 'g.' or '__' at start of traversal"));
         };
-
         let mut steps = Vec::new();
         loop {
             self.skip_whitespace();
-
             if self.is_at_end() || self.peek() == Some(')') || self.peek() == Some(',') {
                 break;
             }
             self.consume_if(".");
-
             self.skip_whitespace();
-
             if self.is_at_end() || self.peek() == Some(')') || self.peek() == Some(',') {
                 break;
             }
-
             let step = self.parse_step()?;
             steps.push(step);
         }
-
         Ok(GremlinTraversal { source, steps })
     }
-
     fn parse_step(&mut self) -> Result<GremlinStep, GremlinError> {
         let name = self.parse_identifier()?;
-
         match name.as_str() {
             "V" => {
                 self.expect('(')?;
@@ -460,11 +450,9 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::Fold)
             }
-
             _ => Err(self.error(&format!("Unknown step: {}", name))),
         }
     }
-
     fn parse_inner_traversal(&mut self) -> Result<GremlinTraversal, GremlinError> {
         self.skip_whitespace();
         if self.input[self.pos..].starts_with("__") || self.input[self.pos..].starts_with("g.") {
@@ -473,28 +461,22 @@ impl<'a> GremlinParser<'a> {
         let mut steps = Vec::new();
         loop {
             self.skip_whitespace();
-
             if self.is_at_end() || self.peek() == Some(')') {
                 break;
             }
             self.consume_if(".");
-
             self.skip_whitespace();
-
             if self.is_at_end() || self.peek() == Some(')') {
                 break;
             }
-
             let step = self.parse_step()?;
             steps.push(step);
         }
-
         Ok(GremlinTraversal {
             source: TraversalSource::Anonymous,
             steps,
         })
     }
-
     fn skip_whitespace(&mut self) {
         while let Some(c) = self.peek() {
             if c.is_whitespace() {
@@ -504,15 +486,12 @@ impl<'a> GremlinParser<'a> {
             }
         }
     }
-
     fn peek(&self) -> Option<char> {
         self.input[self.pos..].chars().next()
     }
-
     fn is_at_end(&self) -> bool {
         self.pos >= self.input.len()
     }
-
     fn consume_if(&mut self, s: &str) -> bool {
         if self.input[self.pos..].starts_with(s) {
             self.pos += s.len();
@@ -521,7 +500,6 @@ impl<'a> GremlinParser<'a> {
             false
         }
     }
-
     fn expect(&mut self, c: char) -> Result<(), GremlinError> {
         self.skip_whitespace();
         if self.peek() == Some(c) {
@@ -531,10 +509,8 @@ impl<'a> GremlinParser<'a> {
             Err(self.error(&format!("Expected '{}', found {:?}", c, self.peek())))
         }
     }
-
     fn parse_identifier(&mut self) -> Result<String, GremlinError> {
         self.skip_whitespace();
-
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c.is_alphanumeric() || c == '_' {
@@ -543,23 +519,19 @@ impl<'a> GremlinParser<'a> {
                 break;
             }
         }
-
         if self.pos == start {
             Err(self.error("Expected identifier"))
         } else {
             Ok(self.input[start..self.pos].to_string())
         }
     }
-
     fn parse_string(&mut self) -> Result<String, GremlinError> {
         self.skip_whitespace();
-
         let quote = self.peek();
         if quote != Some('\'') && quote != Some('"') {
             return Err(self.error("Expected string"));
         }
         self.pos += 1;
-
         let start = self.pos;
         while let Some(c) = self.peek() {
             if Some(c) == quote {
@@ -573,10 +545,8 @@ impl<'a> GremlinParser<'a> {
                 self.pos += 1;
             }
         }
-
         Err(self.error("Unterminated string"))
     }
-
     fn parse_optional_string_arg(&mut self) -> Result<Option<String>, GremlinError> {
         self.skip_whitespace();
         if self.peek() == Some(')') {
@@ -599,40 +569,31 @@ impl<'a> GremlinParser<'a> {
             }
         }
     }
-
     fn parse_string_list(&mut self) -> Result<Vec<String>, GremlinError> {
         let mut result = Vec::new();
-
         self.skip_whitespace();
         if self.peek() == Some(')') {
             return Ok(result);
         }
-
         loop {
             self.skip_whitespace();
             if self.peek() == Some(')') {
                 break;
             }
-
             result.push(self.parse_string()?);
-
             self.skip_whitespace();
             if !self.consume_if(",") {
                 break;
             }
         }
-
         Ok(result)
     }
-
     fn parse_integer(&mut self) -> Result<i64, GremlinError> {
         self.skip_whitespace();
-
         let start = self.pos;
         if self.peek() == Some('-') {
             self.pos += 1;
         }
-
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {
                 self.pos += 1;
@@ -640,12 +601,10 @@ impl<'a> GremlinParser<'a> {
                 break;
             }
         }
-
         let s = &self.input[start..self.pos];
         s.parse()
             .map_err(|_| self.error(&format!("Invalid integer: {}", s)))
     }
-
     fn parse_value(&mut self) -> Result<GremlinValue, GremlinError> {
         self.skip_whitespace();
         if self.peek() == Some('\'') || self.peek() == Some('"') {
@@ -668,7 +627,6 @@ impl<'a> GremlinParser<'a> {
                 break;
             }
         }
-
         let s = &self.input[start..self.pos];
         if s.contains('.') {
             let f: f64 = s
@@ -682,7 +640,6 @@ impl<'a> GremlinParser<'a> {
             Ok(GremlinValue::Integer(i))
         }
     }
-
     fn error(&self, message: &str) -> GremlinError {
         GremlinError {
             message: message.to_string(),
@@ -690,17 +647,14 @@ impl<'a> GremlinParser<'a> {
         }
     }
 }
-
 impl GremlinTraversal {
     pub fn to_query_expr(&self) -> QueryExpr {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         let mut filters = Vec::new();
         let mut projections = Vec::new();
-
         let mut current_alias = "n0".to_string();
         let mut alias_counter = 0;
-
         for step in &self.steps {
             match step {
                 GremlinStep::V(id) => {
@@ -754,7 +708,6 @@ impl GremlinTraversal {
                 GremlinStep::Out(label) | GremlinStep::In(label) | GremlinStep::Both(label) => {
                     alias_counter += 1;
                     let new_alias = format!("n{}", alias_counter);
-
                     let direction = match step {
                         GremlinStep::Out(_) => EdgeDirection::Outgoing,
                         GremlinStep::In(_) => EdgeDirection::Incoming,
@@ -776,7 +729,6 @@ impl GremlinTraversal {
                             _ => lower,
                         }
                     });
-
                     edges.push(EdgePattern {
                         alias: None,
                         from: current_alias.clone(),
@@ -786,13 +738,11 @@ impl GremlinTraversal {
                         min_hops: 1,
                         max_hops: 1,
                     });
-
                     nodes.push(NodePattern {
                         alias: new_alias.clone(),
                         node_label: None,
                         properties: Vec::new(),
                     });
-
                     current_alias = new_alias;
                 }
                 GremlinStep::Limit(_n) => {}
@@ -833,7 +783,6 @@ impl GremlinTraversal {
             let first = iter.next().unwrap();
             Some(iter.fold(first, |acc, f| Filter::And(Box::new(acc), Box::new(f))))
         };
-
         QueryExpr::Graph(GraphQuery {
             alias: None,
             pattern: GraphPattern { nodes, edges },
@@ -843,11 +792,9 @@ impl GremlinTraversal {
         })
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_parse_simple_v() {
         let t = GremlinParser::parse("g.V()").unwrap();
@@ -855,20 +802,17 @@ mod tests {
         assert_eq!(t.steps.len(), 1);
         assert!(matches!(t.steps[0], GremlinStep::V(None)));
     }
-
     #[test]
     fn test_parse_v_with_id() {
         let t = GremlinParser::parse("g.V('host:10.0.0.1')").unwrap();
         assert!(matches!(&t.steps[0], GremlinStep::V(Some(id)) if id == "host:10.0.0.1"));
     }
-
     #[test]
     fn test_parse_has_label() {
         let t = GremlinParser::parse("g.V().hasLabel('host')").unwrap();
         assert_eq!(t.steps.len(), 2);
         assert!(matches!(&t.steps[1], GremlinStep::HasLabel(l) if l == "host"));
     }
-
     #[test]
     fn test_parse_has_key_value() {
         let t = GremlinParser::parse("g.V().has('name', 'alice')").unwrap();
@@ -877,32 +821,27 @@ mod tests {
             GremlinStep::Has(k, Some(GremlinValue::String(v))) if k == "name" && v == "alice"
         ));
     }
-
     #[test]
     fn test_parse_out() {
         let t = GremlinParser::parse("g.V().out('knows')").unwrap();
         assert!(matches!(&t.steps[1], GremlinStep::Out(Some(l)) if l == "knows"));
     }
-
     #[test]
     fn test_parse_chain() {
         let t =
             GremlinParser::parse("g.V().hasLabel('host').out('connects').has('port', 22)").unwrap();
         assert_eq!(t.steps.len(), 4);
     }
-
     #[test]
     fn test_parse_limit() {
         let t = GremlinParser::parse("g.V().limit(10)").unwrap();
         assert!(matches!(t.steps[1], GremlinStep::Limit(10)));
     }
-
     #[test]
     fn test_parse_count() {
         let t = GremlinParser::parse("g.V().count()").unwrap();
         assert!(matches!(t.steps[1], GremlinStep::Count));
     }
-
     #[test]
     fn test_parse_repeat_times() {
         let t = GremlinParser::parse("g.V().repeat(out()).times(3)").unwrap();
@@ -910,27 +849,23 @@ mod tests {
         assert!(matches!(&t.steps[1], GremlinStep::Repeat(_)));
         assert!(matches!(t.steps[2], GremlinStep::Times(3)));
     }
-
     #[test]
     fn test_parse_anonymous() {
         let t = GremlinParser::parse("__.out('knows')").unwrap();
         assert_eq!(t.source, TraversalSource::Anonymous);
         assert!(matches!(&t.steps[0], GremlinStep::Out(Some(l)) if l == "knows"));
     }
-
     #[test]
     fn test_parse_values() {
         let t = GremlinParser::parse("g.V().values('name', 'age')").unwrap();
         assert!(matches!(&t.steps[1], GremlinStep::Values(keys) if keys.len() == 2));
     }
-
     #[test]
     fn test_to_query_expr() {
         let t = GremlinParser::parse("g.V().hasLabel('host').out('connects').limit(10)").unwrap();
         let expr = t.to_query_expr();
         assert!(matches!(expr, QueryExpr::Graph(_)));
     }
-
     #[test]
     fn test_parse_edge_vertex_terminal_and_path_steps() {
         let t = GremlinParser::parse(
@@ -946,7 +881,6 @@ mod tests {
         assert!(matches!(t.steps[6], GremlinStep::ToSet));
         assert!(matches!(t.steps[7], GremlinStep::Next));
         assert!(matches!(t.steps[8], GremlinStep::Fold));
-
         let t = GremlinParser::parse(
             "g.V().outE('created').inE('owned').bothE('related').path().simplePath().cyclicPath()",
         )
@@ -958,7 +892,6 @@ mod tests {
         assert!(matches!(t.steps[5], GremlinStep::SimplePath));
         assert!(matches!(t.steps[6], GremlinStep::CyclicPath));
     }
-
     #[test]
     fn test_parse_filter_values_and_map_steps() {
         let t = GremlinParser::parse(
@@ -985,7 +918,6 @@ mod tests {
         assert!(matches!(t.steps[7], GremlinStep::Dedup));
         assert!(matches!(t.steps[8], GremlinStep::Skip(1)));
         assert!(matches!(t.steps[9], GremlinStep::Range(2, 5)));
-
         let t = GremlinParser::parse(
             "g.V().valueMap('name', 'age').id().label().properties('ip').sum().min().max().mean().select('a', 'b').project('x', 'y')",
         )
@@ -1005,7 +937,6 @@ mod tests {
         assert!(matches!(&t.steps[9], GremlinStep::Select(labels) if labels.len() == 2));
         assert!(matches!(&t.steps[10], GremlinStep::Project(keys) if keys.len() == 2));
     }
-
     #[test]
     fn test_parse_branch_side_effect_and_error_paths() {
         let t = GremlinParser::parse(
@@ -1020,13 +951,11 @@ mod tests {
         assert!(matches!(&t.steps[6], GremlinStep::Store(label) if label == "stash"));
         assert!(matches!(t.steps[7], GremlinStep::Group));
         assert!(matches!(t.steps[8], GremlinStep::GroupCount));
-
         let err = GremlinParser::parse("x.V()").expect_err("invalid traversal source");
         assert!(err.to_string().contains("Expected 'g.' or '__'"));
         let err = GremlinParser::parse("g.V().unknown()").expect_err("unknown step");
         assert!(err.to_string().contains("Unknown step"));
     }
-
     #[test]
     fn test_to_query_expr_covers_filters_aliases_edges_and_projections() {
         let traversal = GremlinTraversal {
@@ -1055,7 +984,6 @@ mod tests {
                 GremlinStep::As("renamed".to_string()),
             ],
         };
-
         let QueryExpr::Graph(graph) = traversal.to_query_expr() else {
             panic!();
         };

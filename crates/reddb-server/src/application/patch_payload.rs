@@ -184,11 +184,9 @@ pub(crate) fn check_patch_of_a_key(payload: &JsonValue) -> RedDBResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn json(text: &str) -> JsonValue {
         crate::json::from_str(text).expect(text)
     }
-
     #[test]
     fn a_name_for_the_lifetime_is_an_order_or_a_field() {
         let document = json(r#"{"id": 1, "ttl": 3, "_ttl": 3, "expires_at": 9}"#);
@@ -220,7 +218,6 @@ mod tests {
             assert_eq!(*document_fields(&read, orders), json(fields));
         }
     }
-
     #[test]
     fn every_unknown_name_is_in_the_message() {
         for known in [

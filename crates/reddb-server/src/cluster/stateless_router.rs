@@ -74,7 +74,6 @@ impl StatelessRouterConfig {
         );
         Ok(())
     }
-
     pub fn from_env(
         default_node_id: &str,
         http_bind_addr: String,
@@ -89,7 +88,6 @@ impl StatelessRouterConfig {
                     .filter(|v| !v.trim().is_empty())
             })
             .unwrap_or_else(|| default_node_id.to_string());
-
         let peers_raw = std::env::var("REDDB_CLUSTER_PEERS")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -104,29 +102,24 @@ impl StatelessRouterConfig {
         } else {
             parse_cluster_peers(&peers_raw)?
         };
-
         let shared_secret = std::env::var("REDDB_SUPERVISOR_SHARED_SECRET")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-
         let inventory_id = std::env::var("REDDB_CLUSTER_INVENTORY_ID")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-
         let poll_ms = std::env::var("REDDB_ROUTER_TOPOLOGY_POLL_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 100)
             .unwrap_or(DEFAULT_TOPOLOGY_POLL_MS);
-
         let rpc_timeout_ms = std::env::var("REDDB_ROUTER_RPC_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 100)
             .unwrap_or(DEFAULT_RPC_TIMEOUT_MS);
-
         let cfg = Self {
             node_id,
             seed_peers,
@@ -249,7 +242,6 @@ impl CachedRouterRange {
             shard_column: range.shard_column.clone(),
         }
     }
-
     pub fn from_topology_json(raw: &JsonValue) -> Result<Self, String> {
         let shard_key_mode = match raw.get("shard_key_mode") {
             None | Some(JsonValue::Null) => DEFAULT_SHARD_KEY_MODE.to_string(),
@@ -346,20 +338,16 @@ impl CachedRouterRange {
                 .to_string(),
         })
     }
-
     pub fn is_ordered(&self) -> bool {
         self.shard_key_mode.eq_ignore_ascii_case("ordered")
     }
-
     pub fn contains_slot(&self, slot: u32) -> bool {
         slot >= self.slot_start && slot < self.slot_end
     }
-
     pub fn contains_ordered_key(&self, key: &[u8]) -> bool {
         self.lower_bound.as_deref().is_none_or(|lo| key >= lo)
             && self.upper_bound.as_deref().is_none_or(|hi| key < hi)
     }
-
     pub fn contains_key(&self, key: &[u8]) -> bool {
         if self.is_ordered() {
             self.contains_ordered_key(key)
@@ -490,17 +478,14 @@ impl CachedTopology {
                 .or_default()
                 .push(cached);
         }
-
         for routes in ranges_by_collection.values_mut() {
             sort_cached_router_ranges(routes);
         }
-
         Self {
             reply,
             ranges_by_collection,
         }
     }
-
     fn find_range_for_key(&self, collection: &str, key: &[u8]) -> Option<&CachedRouterRange> {
         let routes = self.ranges_by_collection.get(collection)?;
         let first = routes.first()?;
@@ -515,7 +500,6 @@ impl CachedTopology {
             (!candidate.is_ordered() && candidate.contains_slot(slot)).then_some(candidate)
         }
     }
-
     fn all_ranges<'a>(
         &'a self,
         collection: Option<&'a str>,
@@ -592,15 +576,12 @@ impl StatelessRouterNode {
             ready: AtomicBool::new(false),
         }))
     }
-
     pub fn config(&self) -> &StatelessRouterConfig {
         &self.config
     }
-
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
-
     pub fn topology_snapshot(&self) -> Option<ClusterTopologyReply> {
         self.topology
             .read()
@@ -608,7 +589,6 @@ impl StatelessRouterNode {
             .filter(|_| self.is_ready())
             .map(|cached| cached.reply.clone())
     }
-
     pub fn cached_ranges_for_collection(&self, collection: &str) -> Vec<CachedRouterRange> {
         self.topology
             .read()
@@ -618,7 +598,6 @@ impl StatelessRouterNode {
             .cloned()
             .unwrap_or_default()
     }
-
     pub fn route_range_for_key(
         &self,
         collection: &str,
@@ -631,7 +610,6 @@ impl StatelessRouterNode {
             .and_then(|cached| cached.find_range_for_key(collection, shard_key))
             .cloned()
     }
-
     pub fn install_collection_routes(
         &self,
         collection: impl Into<String>,
@@ -679,7 +657,6 @@ impl StatelessRouterNode {
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
-
     fn cached_topology_json(&self) -> Option<JsonValue> {
         self.topology
             .read()
@@ -687,7 +664,6 @@ impl StatelessRouterNode {
             .filter(|_| self.is_ready())
             .map(cached_topology_to_json)
     }
-
     fn decorate_outbound<T>(&self, message: T) -> Request<T> {
         let mut req = Request::new(message);
         if let Some(id) = &self.config.inventory_id {
@@ -706,7 +682,6 @@ impl StatelessRouterNode {
         }
         req
     }
-
     async fn peer_channel(&self, raw_addr: &str) -> Result<Channel, String> {
         let addr = normalize_grpc_addr(raw_addr);
         if let Some(existing) = self.channels.lock().get(&addr).cloned() {
@@ -723,7 +698,6 @@ impl StatelessRouterNode {
         self.channels.lock().insert(addr, channel.clone());
         Ok(channel)
     }
-
     async fn authenticate(&self, token: Option<&str>) -> Result<Caller, StatelessRouterError> {
         use reddb_grpc_proto::{red_db_client::RedDbClient, Empty};
         use StatelessRouterError::Unauthorized;
@@ -763,7 +737,6 @@ impl StatelessRouterNode {
             "no authentication seed available".into(),
         ))
     }
-
     async fn http_caller(
         &self,
         headers: &HeaderMap,
@@ -806,12 +779,10 @@ impl StatelessRouterNode {
             .map(|peer| peer.0.ip());
         Ok(caller)
     }
-
     fn evict_channel(&self, raw_addr: &str) {
         let addr = normalize_grpc_addr(raw_addr);
         self.channels.lock().remove(&addr);
     }
-
     pub async fn refresh_topology(&self) -> Result<ClusterTopologyReply, String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(current) = self.topology.read().as_ref() {
@@ -832,7 +803,6 @@ impl StatelessRouterNode {
                 }
             }
         }
-
         let mut last_err = "no data seed peers configured".to_string();
         for addr in candidates {
             let channel = match self.peer_channel(&addr).await {
@@ -868,11 +838,9 @@ impl StatelessRouterNode {
                 }
             }
         }
-
         self.ready.store(false, Ordering::Release);
         Err(format!("cluster topology refresh failed: {last_err}"))
     }
-
     pub fn spawn_topology_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let router = Arc::clone(self);
         tokio::spawn(async move {
@@ -891,7 +859,6 @@ impl StatelessRouterNode {
             }
         })
     }
-
     pub fn select_target(
         &self,
         collection: Option<&str>,
@@ -908,7 +875,6 @@ impl StatelessRouterNode {
                 StatelessRouterError::Unavailable("cluster topology not yet loaded".to_string())
             })?;
         let snapshot = &cached.reply;
-
         if let (Some(coll), Some(key)) = (collection.filter(|c| !c.is_empty()), shard_key) {
             if let Some(range) = cached.find_range_for_key(coll, key) {
                 return self.select_target_from_range(
@@ -957,7 +923,6 @@ impl StatelessRouterNode {
                 )
             );
         }
-
         let data_peers: Vec<(String, String)> = snapshot
             .peers
             .iter()
@@ -968,7 +933,6 @@ impl StatelessRouterNode {
             data_peers.is_empty(),
             StatelessRouterError::Unavailable("no live data peers in cluster topology".to_string(),)
         );
-
         if !read_only && !snapshot.supervisor_leader_addr.trim().is_empty() {
             let leader_addr = normalize_grpc_addr(&snapshot.supervisor_leader_addr);
             if let Some((node_id, grpc_addr)) = data_peers
@@ -986,7 +950,6 @@ impl StatelessRouterNode {
                 });
             }
         }
-
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % data_peers.len();
         let (node_id, grpc_addr) = data_peers[idx].clone();
         Ok(RoutedPeerTarget {
@@ -999,7 +962,6 @@ impl StatelessRouterNode {
             read_preference: "owner_strong".into(),
         })
     }
-
     fn select_target_from_range(
         &self,
         snapshot: &ClusterTopologyReply,
@@ -1042,7 +1004,6 @@ impl StatelessRouterNode {
                     range.collection, range.range_id
                 )));
         }
-
         let owner_addr = if !range.owner_grpc_addr.trim().is_empty() {
             normalize_grpc_addr(&range.owner_grpc_addr)
         } else if let Some(peer) = snapshot
@@ -1057,7 +1018,6 @@ impl StatelessRouterNode {
                 range.owner_id, range.collection, range.range_id
             )));
         };
-
         Ok(RoutedPeerTarget {
             node_id: range.owner_id.clone(),
             grpc_addr: owner_addr,
@@ -1098,7 +1058,6 @@ impl StatelessRouterNode {
                 "mutating or read-write statement rejected on read-only router session".to_string(),
             )
         );
-
         if !self.is_ready() {
             self.refresh_topology()
                 .await
@@ -1129,7 +1088,6 @@ impl StatelessRouterNode {
             )
         };
         let mut target = resolve()?;
-
         for attempt in 0..2 {
             let channel = self
                 .peer_channel(&target.grpc_addr)
@@ -1187,11 +1145,9 @@ impl StatelessRouterNode {
                     )));
                 }
             };
-
             if reply.ok {
                 return forward_reply_to_json(&reply);
             }
-
             if !reply.moved_json.is_empty() {
                 if let Ok(moved) = decode_moved_redirect(&reply.moved_json) {
                     crate::bail_if!(
@@ -1210,7 +1166,6 @@ impl StatelessRouterNode {
                     continue;
                 }
             }
-
             crate::bail_if!(
                 reply.error.to_ascii_lowercase().contains("read-only")
                     || reply.error.to_ascii_lowercase().contains("read only"),
@@ -1222,12 +1177,10 @@ impl StatelessRouterNode {
                 reply.error
             }));
         }
-
         Err(StatelessRouterError::Unavailable(
             "router forwarding retry budget exhausted".to_string(),
         ))
     }
-
     pub fn build_http_router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/health/live", get(http_health_live))
@@ -1242,7 +1195,6 @@ impl StatelessRouterNode {
             )
             .with_state(Arc::clone(self))
     }
-
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         let app = self.build_http_router();
         axum::serve(
@@ -1252,7 +1204,6 @@ impl StatelessRouterNode {
         .await
         .map_err(|err| format!("stateless router HTTP server: {err}"))
     }
-
     pub async fn serve_redwire(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         loop {
             let (socket, peer) = listener
@@ -1966,7 +1917,6 @@ async fn handle_redwire_connection(
             preamble[0], preamble[1]
         )
     );
-
     let Some(hello_frame) = read_redwire_frame(&mut socket).await? else {
         return Ok(());
     };
@@ -1977,7 +1927,6 @@ async fn handle_redwire_connection(
     let hello = Hello::from_payload(&hello_frame.payload)
         .map_err(|err| format!("parse RedWire Hello: {err}"))?;
     let session_read_only = hello.read_only || (hello.features & FEATURE_READ_ONLY) != 0;
-
     let version = choose_hello_minor_version(&hello.versions)
         .ok_or_else(|| "no supported RedWire version".to_string())?;
     let Some(method) = hello
@@ -2002,7 +1951,6 @@ async fn handle_redwire_connection(
     )
     .map_err(|err| err.to_string())?;
     write_redwire_frame(&mut socket, &ack).await?;
-
     let Some(auth_frame) = read_redwire_frame(&mut socket).await? else {
         return Ok(());
     };
@@ -2050,7 +1998,6 @@ async fn handle_redwire_connection(
         &build_dispatch_reply_frame(auth_frame.correlation_id, MessageKind::AuthOk, auth_ok_body),
     )
     .await?;
-
     while let Some(frame) = read_redwire_frame(&mut socket).await? {
         match frame.kind {
             MessageKind::Bye => return Ok(()),
@@ -2103,7 +2050,6 @@ async fn handle_redwire_connection(
                             }
                         }
                     };
-
                 let reply_frame = match router
                     .forward_sql(
                         &caller,
@@ -2156,7 +2102,6 @@ async fn handle_redwire_connection(
             }
         }
     }
-
     Ok(())
 }
 
@@ -2171,7 +2116,6 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::{Response as TonicResponse, Status, Streaming};
-
     struct MockDataNode {
         node_id: String,
         expected_secret: String,
@@ -2180,11 +2124,9 @@ mod tests {
         moved_reason: Option<String>,
         killed: Arc<AtomicBool>,
     }
-
     #[tonic::async_trait]
     impl RedDbSupervisor for MockDataNode {
         type ReplicateRangeStreamStream = ReceiverStream<Result<ClusterRangeStreamAck, Status>>;
-
         async fn get_cluster_topology(
             &self,
             req: Request<ClusterTopologyRequest>,
@@ -2364,7 +2306,6 @@ mod tests {
             Err(Status::unimplemented("mock"))
         }
     }
-
     async fn spawn_killable_mock_data_node(
         node_id: &str,
         secret: &str,
@@ -2396,7 +2337,6 @@ mod tests {
         });
         (addr, forwards, killed)
     }
-
     async fn spawn_mock_data_node(
         node_id: &str,
         secret: &str,
@@ -2407,7 +2347,6 @@ mod tests {
             spawn_killable_mock_data_node(node_id, secret, topology, moved_reason).await;
         (addr, forwards)
     }
-
     #[test]
     fn b118e_forwarded_results_preserve_columns_and_reject_broken_envelopes() {
         let mut reply = ClusterForwardReply {
@@ -2430,7 +2369,6 @@ mod tests {
             assert!(forward_reply_to_json(&reply).is_err());
         }
     }
-
     #[test]
     fn b118e_routes_bound_point_queries_without_guessing_scatter_keys() {
         let topology = ClusterTopologyReply {
@@ -2468,7 +2406,6 @@ mod tests {
         assert_eq!(key("INSERT INTO orders (id) VALUES (1), (2)", b""), None);
         assert_eq!(key("SELECT * FROM orders WHERE price = 42", b""), None);
     }
-
     #[test]
     fn b118e_stateless_router_rejects_missing_supervisor_secret_fail_closed() {
         let cfg = StatelessRouterConfig {
@@ -2501,17 +2438,14 @@ mod tests {
         let err = StatelessRouterNode::new(no_seeds).err().expect("");
         assert!(err.contains("REDDB_CLUSTER_PEERS"));
     }
-
     #[tokio::test]
     async fn b118e_stateless_router_watches_topology_and_routes_owner_and_hot_mirror_read_only() {
         let secret = "b118e-shared-secret";
         let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
-
         let (owner_addr, owner_forwards) =
             spawn_mock_data_node("node-owner", secret, Arc::clone(&shared_topo), None).await;
         let (mirror_addr, mirror_forwards) =
             spawn_mock_data_node("node-mirror", secret, Arc::clone(&shared_topo), None).await;
-
         *shared_topo.write() = ClusterTopologyReply {
             cluster_id: "test-cluster".into(),
             supervisor_term: 3,
@@ -2638,7 +2572,6 @@ mod tests {
         assert_eq!(owner_forwards.lock()[0].commit_policy, "quorum");
         assert_eq!(owner_forwards.lock().len(), 1);
         assert_eq!(mirror_forwards.lock().len(), 0);
-
         let ro_reply = router
             .forward_sql(
                 &Caller::default(),
@@ -2682,7 +2615,6 @@ mod tests {
         let wire_task = tokio::spawn(async move {
             let _ = wire_router.serve_redwire(wire_listener).await;
         });
-
         let mut sock = TcpStream::connect(wire_addr).await.expect("");
         sock.write_all(&[REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION])
             .await
@@ -2744,7 +2676,6 @@ mod tests {
         let err_text = String::from_utf8_lossy(&err_frame.payload);
         assert!(err_text.contains("READ_ONLY"));
         assert_eq!(owner_forwards.lock().len(), 1);
-
         wire_task.abort();
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -2838,7 +2769,6 @@ mod tests {
         watcher.abort();
         assert_eq!(owner_forwards.lock().len(), 1);
     }
-
     #[tokio::test]
     async fn b118e_stateless_router_moved_transaction_is_terminal_and_non_retryable() {
         let secret = "b118e-tx-secret";
@@ -2850,7 +2780,6 @@ mod tests {
             Some("transaction".to_string()),
         )
         .await;
-
         *shared_topo.write() = ClusterTopologyReply {
             cluster_id: "tx-cluster".into(),
             supervisor_term: 1,
@@ -2882,7 +2811,6 @@ mod tests {
                 owner_applied_lsn: 10,
             }],
         };
-
         let router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-tx".into(),
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
@@ -2895,7 +2823,6 @@ mod tests {
         })
         .expect("");
         router.refresh_topology().await.expect("");
-
         let err = router
             .forward_sql(
                 &Caller::default(),
@@ -2913,11 +2840,9 @@ mod tests {
         assert!(matches!(err, StatelessRouterError::Moved(ref m) if m.reason == "transaction"));
         assert_eq!(owner_forwards.lock().len(), 1);
     }
-
     #[test]
     fn ordered_range_routing_supports_open_bounds_composite_prefixes_and_half_open_boundaries() {
         use crate::cluster::partitioning::encode_partition_key_prefix;
-
         const HOUR_NS: i64 = 3_600_000_000_000;
         let router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-ordered".into(),
@@ -2935,11 +2860,9 @@ mod tests {
             rpc_timeout: Duration::from_secs(3),
         })
         .expect("");
-
         let eu_h_neg = encode_partition_key_prefix(Some("eu"), Some(-HOUR_NS), Some(0));
         let eu_h0 = encode_partition_key_prefix(Some("eu"), Some(0), Some(0));
         let us_h0 = encode_partition_key_prefix(Some("us"), Some(0), Some(0));
-
         let routes = vec![
             CachedRouterRange {
                 collection: "metrics".into(),
@@ -3097,20 +3020,16 @@ mod tests {
             )
             .is_err());
     }
-
     #[tokio::test]
     async fn ordered_range_routing_survives_topology_refresh_after_owner_kill() {
         use crate::cluster::partitioning::encode_partition_key_prefix;
-
         const HOUR_NS: i64 = 3_600_000_000_000;
         let secret = "ordered-failover-secret";
         let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
-
         let (node_a_addr, node_a_forwards, node_a_killed) =
             spawn_killable_mock_data_node("node-a", secret, Arc::clone(&shared_topo), None).await;
         let (node_b_addr, node_b_forwards, _node_b_killed) =
             spawn_killable_mock_data_node("node-b", secret, Arc::clone(&shared_topo), None).await;
-
         *shared_topo.write() = ClusterTopologyReply {
             cluster_id: "ordered-cluster".into(),
             supervisor_term: 1,
@@ -3170,7 +3089,6 @@ mod tests {
                 },
             ],
         };
-
         let router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-failover".into(),
             seed_peers: vec![
@@ -3186,7 +3104,6 @@ mod tests {
         })
         .expect("");
         router.refresh_topology().await.expect("");
-
         let split = encode_partition_key_prefix(Some("us"), Some(0), Some(0));
         let mut initial_routes = router.cached_ranges_for_collection("metrics");
         assert_eq!(initial_routes.len(), 2);
@@ -3204,7 +3121,6 @@ mod tests {
         router
             .install_collection_routes("metrics", initial_routes)
             .expect("");
-
         let eu_key = encode_partition_key_prefix(Some("eu"), Some(-HOUR_NS), Some(123));
         let us_key = encode_partition_key_prefix(Some("us"), Some(HOUR_NS), Some(456));
         let eu_before = router
@@ -3225,7 +3141,6 @@ mod tests {
         assert_eq!(node_a_forwards.lock().len(), 1);
         assert_eq!(node_a_forwards.lock()[0].expected_range_id, 1);
         assert_eq!(node_a_forwards.lock()[0].expected_epoch, 1);
-
         let us_before = router
             .forward_sql(
                 &Caller::default(),
@@ -3284,7 +3199,6 @@ mod tests {
             refreshed_route.upper_bound.as_deref(),
             Some(split.as_slice())
         );
-
         let eu_after = router
             .forward_sql(
                 &Caller::default(),

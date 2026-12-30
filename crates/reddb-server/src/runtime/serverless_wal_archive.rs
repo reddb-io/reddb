@@ -76,7 +76,6 @@ impl ServerlessArchiveConfig {
             )),
         }
     }
-
     pub fn lag_bound(&self) -> Duration {
         self.interval + UPLOAD_ALLOWANCE
     }
@@ -250,7 +249,6 @@ pub fn restore_generation(
             .map_err(|err| format!("restored WAL header: {err}"))?
             .version
     };
-
     let mut wal_out = std::fs::OpenOptions::new()
         .append(true)
         .open(&wal_path)
@@ -478,30 +476,24 @@ impl ServerlessWalArchive {
             generation_thread: Mutex::new(None),
         }
     }
-
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
-
     pub fn config(&self) -> &ServerlessArchiveConfig {
         &self.config
     }
-
     pub(crate) fn attach_lease(&self, lease: Arc<LeaseLifecycle>) {
         let _ = self.lease.set(lease);
     }
-
     pub fn note_out_of_wal_write(&self) {
         self.hold_from(self.tap.status().next_lsn);
         self.request_generation();
     }
-
     fn hold_from(&self, first_dependent_lsn: u64) {
         let mut holds = self.out_of_wal_holds.lock().expect("poisoned holds");
         let write = self.out_of_wal_writes.fetch_add(1, Ordering::AcqRel) + 1;
         holds.push_back((write, first_dependent_lsn));
     }
-
     fn upload_floor(&self) -> u64 {
         self.out_of_wal_holds
             .lock()
@@ -509,7 +501,6 @@ impl ServerlessWalArchive {
             .front()
             .map_or(u64::MAX, |(_, lsn)| *lsn)
     }
-
     fn release_holds_through(&self, covered_write: u64) {
         self.out_of_wal_covered
             .fetch_max(covered_write, Ordering::AcqRel);
@@ -521,19 +512,16 @@ impl ServerlessWalArchive {
             holds.pop_front();
         }
     }
-
     fn out_of_wal_pending(&self) -> bool {
         self.out_of_wal_writes.load(Ordering::Acquire)
             > self.out_of_wal_covered.load(Ordering::Acquire)
     }
-
     pub fn publish_if_out_of_wal_pending(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         if self.out_of_wal_pending() {
             self.publish_generation(runtime)?;
         }
         Ok(())
     }
-
     pub fn status(&self) -> ServerlessArchiveStatus {
         let tap = self.tap.status();
         let lag = tap
@@ -551,7 +539,6 @@ impl ServerlessWalArchive {
             over_bound: lag > lag_bound || self.tap.discontinuity().is_some(),
         }
     }
-
     pub(crate) fn stage_and_upload_generation(
         &self,
         runtime: &RedDBRuntime,
@@ -628,7 +615,6 @@ impl ServerlessWalArchive {
             total,
         ))
     }
-
     fn put_immutable(&self, path: &Path, key: &str) -> RedDBResult<()> {
         self.metrics
             .put_requests_total
@@ -637,11 +623,9 @@ impl ServerlessWalArchive {
             .upload_if_absent(path, key)
             .map_err(|err| RedDBError::Internal(format!("upload {key}: {err}")))
     }
-
     pub(crate) fn publish_generation(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         self.publish_generation_inner(runtime, false)
     }
-
     fn publish_generation_inner(
         &self,
         runtime: &RedDBRuntime,
@@ -747,7 +731,6 @@ impl ServerlessWalArchive {
             }
         }
     }
-
     fn collect_garbage(
         &self,
         previous: &reddb_file::ServerlessSnapshotHead,
@@ -785,7 +768,6 @@ impl ServerlessWalArchive {
             let _ = self.backend.delete(&key);
         }
     }
-
     fn upload_segment(&self, segment: &SealedWalSegment) -> Result<(), BackendError> {
         let key = reddb_file::serverless_wal_segment_key(
             &self.database_key,
@@ -816,7 +798,6 @@ impl ServerlessWalArchive {
             Err(err) => Err(err),
         }
     }
-
     fn archive_tick(&self, runtime: &RedDBRuntime, force_seal: bool) -> Result<(), String> {
         let _uploads = self.upload_lock.lock().expect("poisoned upload lock");
         let store = runtime.db().store();
@@ -875,11 +856,9 @@ impl ServerlessWalArchive {
         }
         result
     }
-
     fn tick(&self) -> Duration {
         (self.config.interval / 5).clamp(Duration::from_millis(20), Duration::from_secs(1))
     }
-
     fn account_lag(&self, runtime: &RedDBRuntime) {
         let status = self.status();
         let now_ms = unix_ms_now();
@@ -907,7 +886,6 @@ impl ServerlessWalArchive {
             );
         }
     }
-
     fn generation_due(&self) -> bool {
         let since = self.metrics.bytes_since_generation.load(Ordering::Acquire);
         if since == 0 {
@@ -924,13 +902,11 @@ impl ServerlessWalArchive {
                 .elapsed()
                 >= self.config.generation_interval
     }
-
     fn request_generation(&self) {
         let (flag, wake) = &self.generation_request;
         *flag.lock().expect("poisoned generation request") = true;
         wake.notify_all();
     }
-
     pub(crate) fn spawn(self: &Arc<Self>, runtime: RedDBRuntime) {
         if self.config.pause_on_lag_secs > 0 {
             runtime
@@ -965,7 +941,6 @@ impl ServerlessWalArchive {
             .lock()
             .expect("poisoned generation thread") = handle;
     }
-
     fn run_lag_monitor(&self, runtime: RedDBRuntime) {
         let tick = self.tick();
         while !self.stop.load(Ordering::Acquire) && runtime.lifecycle().phase() != Phase::Stopped {
@@ -973,7 +948,6 @@ impl ServerlessWalArchive {
             std::thread::sleep(tick);
         }
     }
-
     fn run_archiver(&self, runtime: RedDBRuntime) {
         let tick = self.tick();
         let mut last_error_log: Option<Instant> = None;
@@ -997,7 +971,6 @@ impl ServerlessWalArchive {
             std::thread::sleep(tick);
         }
     }
-
     fn run_generations(&self, runtime: RedDBRuntime) {
         let (flag, wake) = &self.generation_request;
         loop {
@@ -1036,7 +1009,6 @@ impl ServerlessWalArchive {
             }
         }
     }
-
     fn stop_archiver_threads(&self) {
         self.stop.store(true, Ordering::Release);
         self.generation_request.1.notify_all();
@@ -1045,7 +1017,6 @@ impl ServerlessWalArchive {
             let _ = handle.join();
         }
     }
-
     pub(crate) fn archive_last_writes(&self, runtime: &RedDBRuntime) {
         if let Err(err) = self.archive_tick(runtime, true) {
             tracing::warn!(
@@ -1055,7 +1026,6 @@ impl ServerlessWalArchive {
             );
         }
     }
-
     pub(crate) fn note_clean_stop(&self, runtime: &RedDBRuntime) {
         if runtime.db().store().capture_wal_archive_frames().is_err() || self.out_of_wal_pending() {
             return;
@@ -1076,7 +1046,6 @@ impl ServerlessWalArchive {
             );
         }
     }
-
     fn join_generation_thread(&self) {
         let handle = self
             .generation_thread
@@ -1087,7 +1056,6 @@ impl ServerlessWalArchive {
             let _ = handle.join();
         }
     }
-
     pub(crate) fn flush_for_shutdown(&self, runtime: &RedDBRuntime) -> ShutdownFlush {
         self.stop_archiver_threads();
         let mut last_error = None;
@@ -1237,11 +1205,9 @@ impl RedDBRuntime {
     pub fn serverless_wal_archive(&self) -> Option<&Arc<ServerlessWalArchive>> {
         self.inner.serverless_wal_archive.get()
     }
-
     pub(crate) fn set_serverless_wal_archive(&self, archive: Arc<ServerlessWalArchive>) {
         let _ = self.inner.serverless_wal_archive.set(archive);
     }
-
     pub(crate) fn stage_serverless_generation(&self) -> RedDBResult<StagedGeneration> {
         let data_path = self
             .inner
@@ -1353,7 +1319,6 @@ impl RedDBRuntime {
         }
         Ok(staged)
     }
-
     fn copy_main_data_file(&self, source: &Path, target: &Path) -> RedDBResult<()> {
         use reddb_file::VfsFile;
         let store = self.inner.db.snapshot().store();
@@ -1444,20 +1409,17 @@ fn copy_tree(
 mod tests {
     use super::*;
     use crate::storage::backend::LocalBackend;
-
     struct Fixture {
         _root: tempfile::TempDir,
         database_key: String,
         head: reddb_file::ServerlessSnapshotHead,
         wal_header: Vec<u8>,
     }
-
     fn write(path: &str, bytes: &[u8]) {
         let path = Path::new(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
-
     fn fixture(wal_lsn: u64, epochs: &[(u64, u64)]) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let database_key = root
@@ -1543,7 +1505,6 @@ mod tests {
             wal_header,
         }
     }
-
     fn segment(
         fixture: &Fixture,
         epoch: u64,
@@ -1576,13 +1537,11 @@ mod tests {
         );
         sha
     }
-
     fn restored_wal(fixture: &Fixture, stream: &RestoredStream) -> String {
         let bytes = std::fs::read(reddb_file::unified_wal_path(&stream.data_path)).unwrap();
         assert!(bytes.starts_with(&fixture.wal_header));
         String::from_utf8(bytes[fixture.wal_header.len()..].to_vec()).unwrap()
     }
-
     #[test]
     fn garbage_collection_never_deletes_newer_generations() {
         let key = |epoch: u64, sequence: u64, file: &str| {
@@ -1604,7 +1563,6 @@ mod tests {
             victims,
             vec![key(1, 2, "MANIFEST.json"), key(1, 2, "files/data.rdb")]
         );
-
         let segment = |first: u64, last: u64| {
             reddb_file::serverless_wal_segment_key("db/main.rdb", 1, first, last)
         };
@@ -1615,7 +1573,6 @@ mod tests {
             Some((3, 11))
         );
     }
-
     #[test]
     fn generation_ids_match_relative_and_absolute_keys() {
         let relative = "db/main.rdb.serverless/generations/00000000000000000001/00000000000000000002-ab/MANIFEST.json";
@@ -1627,7 +1584,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn restore_replays_only_frames_after_the_generation_across_epochs() {
         let fixture = fixture(3, &[(1, 1), (4, 7)]);
@@ -1650,7 +1606,6 @@ mod tests {
         let second = restore_generation(&LocalBackend, &fixture.head, again.path()).unwrap();
         assert_eq!(restored_wal(&fixture, &second), "genf4f5f6f7f8");
     }
-
     #[test]
     fn restore_fails_closed_on_gaps_corruption_and_broken_links() {
         let fx = fixture(0, &[(1, 1)]);

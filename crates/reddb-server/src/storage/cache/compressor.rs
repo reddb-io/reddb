@@ -36,14 +36,12 @@ impl Compressed {
             Self::Zstd { bytes, .. } => bytes.len(),
         }
     }
-
     pub fn original_len(&self) -> usize {
         match self {
             Self::Raw(b) => b.len(),
             Self::Zstd { original_len, .. } => *original_len as usize,
         }
     }
-
     pub fn is_compressed(&self) -> bool {
         matches!(self, Self::Zstd { .. })
     }
@@ -100,13 +98,11 @@ impl L2BlobCompressor {
         if (encoded.len() as f64) >= cutoff {
             return Ok(Compressed::Raw(bytes.to_vec()));
         }
-
         Ok(Compressed::Zstd {
             bytes: encoded,
             original_len: bytes.len() as u32,
         })
     }
-
     pub fn decompress(c: &Compressed) -> Result<Vec<u8>, CompressError> {
         match c {
             Compressed::Raw(b) => Ok(b.clone()),
@@ -116,7 +112,6 @@ impl L2BlobCompressor {
             } => Self::decompress_zstd(bytes, *original_len),
         }
     }
-
     pub(super) fn decompress_zstd(
         bytes: &[u8],
         original_len: u32,
@@ -136,7 +131,6 @@ impl L2BlobCompressor {
 fn is_precompressed_media(content_type: &str) -> bool {
     let head = content_type.split(';').next().unwrap_or("").trim();
     let lower = head.to_ascii_lowercase();
-
     if let Some(rest) = lower.strip_prefix("image/") {
         return rest != "svg+xml";
     }
@@ -146,7 +140,6 @@ fn is_precompressed_media(content_type: &str) -> bool {
     if let Some(rest) = lower.strip_prefix("audio/") {
         return !matches!(rest, "wav" | "x-wav");
     }
-
     matches!(
         lower.as_str(),
         "application/zip"
@@ -160,7 +153,6 @@ fn is_precompressed_media(content_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         let mut out = Vec::with_capacity(len);
@@ -172,7 +164,6 @@ mod tests {
         }
         out
     }
-
     fn lorem_4kb() -> Vec<u8> {
         let unit = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. \
                      Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. \
@@ -185,7 +176,6 @@ mod tests {
         out.truncate(4096);
         out
     }
-
     #[test]
     fn round_trip_property_across_sizes() {
         let opts = CompressOpts::default();
@@ -200,7 +190,6 @@ mod tests {
             assert_eq!(compressed.original_len(), input.len());
         }
     }
-
     #[test]
     fn text_payload_shrinks_at_least_thirty_percent() {
         let input = lorem_4kb();
@@ -218,7 +207,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn tiny_payload_returns_raw() {
         let input = vec![0xABu8; 64];
@@ -229,7 +217,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn image_png_content_type_returns_raw_even_when_large() {
         let input = vec![0u8; 8 * 1024];
@@ -237,7 +224,6 @@ mod tests {
         let out = L2BlobCompressor::compress(&input, Some("image/png"), &opts).unwrap();
         assert!(matches!(out, Compressed::Raw(_)));
     }
-
     #[test]
     fn image_svg_is_compressed_as_exception() {
         let mut input = Vec::new();
@@ -250,7 +236,6 @@ mod tests {
         let out = L2BlobCompressor::compress(&input, Some("image/svg+xml"), &opts).unwrap();
         assert!(out.is_compressed());
     }
-
     #[test]
     fn high_entropy_payload_returns_raw_via_max_ratio_gate() {
         let input = pseudo_random(0xCAFE_F00D, 8 * 1024);
@@ -263,7 +248,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn malformed_zstd_bytes_yield_decode_error() {
         let bogus = Compressed::Zstd {
@@ -273,7 +257,6 @@ mod tests {
         let err = L2BlobCompressor::decompress(&bogus).expect_err("must fail to decode");
         assert!(matches!(err, CompressError::ZstdDecode(_)));
     }
-
     #[test]
     fn decoded_length_mismatch_yields_decode_error() {
         let input = lorem_4kb();
@@ -290,7 +273,6 @@ mod tests {
         let err = L2BlobCompressor::decompress(&lying).expect_err("must fail length check");
         assert!(matches!(err, CompressError::ZstdDecode(_)));
     }
-
     #[test]
     fn zstd_output_cannot_exceed_the_declared_length() {
         let input = vec![7; 64 * 1024];
@@ -304,7 +286,6 @@ mod tests {
             input
         );
     }
-
     #[test]
     fn oversize_input_returns_oversize_error() {
         let backing = [0u8; 16];
@@ -317,7 +298,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn precompressed_media_classifier_handles_known_buckets() {
         assert!(is_precompressed_media("image/png"));

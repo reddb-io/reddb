@@ -29,7 +29,6 @@ impl FaultClass {
         Self::BitRot,
         Self::LostWrite,
     ];
-
     pub const fn name(self) -> &'static str {
         match self {
             Self::TornWrite => "torn_write",
@@ -38,11 +37,9 @@ impl FaultClass {
             Self::LostWrite => "lost_write",
         }
     }
-
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|class| class.name() == name)
     }
-
     const fn index(self) -> usize {
         match self {
             Self::TornWrite => 0,
@@ -136,7 +133,6 @@ impl SimulationContext {
             fault_ppm: [0; 4],
         }
     }
-
     pub fn with_buggify_ppm(seed: u64, buggify_ppm: u64) -> Self {
         Self {
             buggify_ppm: buggify_ppm.min(PPM_DENOMINATOR),
@@ -148,11 +144,9 @@ impl SimulationContext {
         self.fault_ppm[class.index()] = ppm.min(PPM_DENOMINATOR);
         self
     }
-
     pub fn fault_ppm(&self, class: FaultClass) -> u64 {
         self.fault_ppm[class.index()]
     }
-
     pub fn install(self) -> SimulationGuard {
         let active = Rc::new(RefCell::new(ActiveSimulation::new(self)));
         let previous = ACTIVE.with(|slot| slot.replace(Some(Rc::clone(&active))));
@@ -169,11 +163,9 @@ impl SimulationGuard {
     pub fn trace(&self) -> Vec<u8> {
         self.active.borrow().trace.clone()
     }
-
     pub fn fault_log(&self) -> Vec<FaultRecord> {
         self.active.borrow().fault_log.clone()
     }
-
     pub fn fault_log_lines(&self) -> String {
         self.fault_log()
             .iter()
@@ -215,7 +207,6 @@ impl ActiveSimulation {
             fault_log: Vec::new(),
         }
     }
-
     fn boundary(&mut self, env: &str, point: &str, ppm: u64) -> bool {
         self.tick = self.tick.saturating_add(1);
         self.clock.advance_ms(1);
@@ -337,7 +328,6 @@ impl SplitMix64 {
     fn new(seed: u64) -> Self {
         Self { state: seed }
     }
-
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -345,7 +335,6 @@ impl SplitMix64 {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-
     fn below(&mut self, bound: u64) -> u64 {
         if bound == 0 {
             0
@@ -389,9 +378,7 @@ macro_rules! buggify_fault {
 mod tests {
     use crate::dst::{FaultClass, FaultDecision, FaultRecord, SECTOR_BYTES};
     use crate::SimulationContext;
-
     const ENV: &str = "REDDB_EMBEDDED_RDB_CRASH_AT";
-
     fn trace_for(seed: u64) -> Vec<u8> {
         let context = SimulationContext::with_buggify_ppm(seed, 1_000_000);
         let guard = context.install();
@@ -400,14 +387,12 @@ mod tests {
         assert!(crate::buggify!(ENV, "wal_after_superblock_write"));
         guard.trace()
     }
-
     #[test]
     fn same_seed_produces_byte_identical_buggify_trace() {
         let first = trace_for(0x5EED);
         let second = trace_for(0x5EED);
         assert_eq!(first, second);
     }
-
     #[test]
     fn buggify_can_fire_at_named_crash_boundary() {
         let context = SimulationContext::with_buggify_ppm(123, 1_000_000);
@@ -418,7 +403,6 @@ mod tests {
         assert!(trace.contains("point=snapshot_after_manifest_write"));
         assert!(trace.contains("fired=true"));
     }
-
     #[test]
     fn fault_classes_round_trip_through_their_names() {
         for class in FaultClass::ALL {
@@ -426,7 +410,6 @@ mod tests {
         }
         assert_eq!(FaultClass::from_name("not_a_class"), None);
     }
-
     #[test]
     fn every_fault_class_is_off_by_default() {
         let context = SimulationContext::new(7);
@@ -442,7 +425,6 @@ mod tests {
             .unwrap()
             .contains("env=REDDB_DST_FAULT"));
     }
-
     #[test]
     fn each_class_is_individually_triggerable_by_name_and_ppm() {
         for armed in FaultClass::ALL {
@@ -462,7 +444,6 @@ mod tests {
             assert!(trace.contains(&format!("point={armed}")));
         }
     }
-
     #[test]
     fn a_torn_write_crossing_a_sector_is_cut_at_a_sector_boundary() {
         let guard = SimulationContext::new(5)
@@ -478,7 +459,6 @@ mod tests {
         assert!(persisted < 1_200);
         drop(guard);
     }
-
     #[test]
     fn a_torn_write_inside_one_sector_is_cut_at_a_strict_byte_prefix() {
         let _guard = SimulationContext::new(6)
@@ -491,7 +471,6 @@ mod tests {
         };
         assert!(persisted < 48);
     }
-
     #[test]
     fn a_misdirected_write_lands_a_whole_number_of_sectors_away() {
         let _guard = SimulationContext::new(11)
@@ -507,7 +486,6 @@ mod tests {
             assert_eq!(actual_offset.abs_diff(offset) % SECTOR_BYTES, 0);
         }
     }
-
     #[test]
     fn bit_rot_targets_a_byte_inside_the_read_region() {
         let _guard = SimulationContext::new(13)
@@ -523,7 +501,6 @@ mod tests {
             assert!(bit < 8);
         }
     }
-
     #[test]
     fn the_fault_log_records_class_file_offset_and_length() {
         let guard = SimulationContext::new(21)
@@ -531,7 +508,6 @@ mod tests {
             .install();
         let decision = crate::buggify_fault!(FaultClass::LostWrite, 4_096, 512).expect("");
         crate::dst::record_fault(FaultRecord::new("/db/wal.log", 4_096, 512, decision));
-
         let log = guard.fault_log();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].class, FaultClass::LostWrite);
@@ -543,7 +519,6 @@ mod tests {
             "class=lost_write file=/db/wal.log offset=4096 length=512\n"
         );
     }
-
     #[test]
     fn same_seed_produces_an_identical_fault_schedule() {
         fn schedule(seed: u64) -> Vec<String> {
@@ -567,13 +542,11 @@ mod tests {
             }
             guard.fault_log().iter().map(ToString::to_string).collect()
         }
-
         let first = schedule(0xDEAD);
         assert!(!first.is_empty());
         assert_eq!(first, schedule(0xDEAD));
         assert_ne!(first, schedule(0xBEEF));
     }
-
     #[test]
     fn fault_classes_compose_with_the_crash_knob_deterministically() {
         fn run(seed: u64) -> Vec<u8> {
@@ -592,14 +565,12 @@ mod tests {
         }
         assert_eq!(run(1234), run(1234));
     }
-
     #[test]
     fn no_fault_fires_without_an_installed_context() {
         for class in FaultClass::ALL {
             assert_eq!(crate::buggify_fault!(class, 0, 64), None);
         }
     }
-
     #[test]
     fn the_fault_macro_is_release_inert() {
         let _guard = SimulationContext::new(3)

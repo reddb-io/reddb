@@ -22,14 +22,12 @@ fn analytics_source_profile_persists_and_keeps_backing_collection_writable() {
         &rt,
         "CREATE TABLE events (ts INTEGER, event_name TEXT, actor_id TEXT, session_id TEXT, props TEXT)",
     );
-
     exec(
         &rt,
         "CREATE ANALYTICS SOURCE product_events ON events \
          TIME FIELD ts EVENT FIELD event_name ACTOR FIELD actor_id \
          SESSION FIELD session_id PROPERTIES FIELD props",
     );
-
     exec(
         &rt,
         "INSERT INTO events (ts, event_name, actor_id, session_id, props) \
@@ -37,7 +35,6 @@ fn analytics_source_profile_persists_and_keeps_backing_collection_writable() {
     );
     let raw_rows = exec(&rt, "SELECT event_name, actor_id FROM events");
     assert_eq!(raw_rows.result.records.len(), 1);
-
     let source_rows = exec(
         &rt,
         "SELECT name, collection, time_field, event_field, actor_field, session_field, properties_field \
@@ -52,13 +49,11 @@ fn analytics_source_profile_persists_and_keeps_backing_collection_writable() {
     assert_eq!(text(row, "actor_field"), "actor_id");
     assert_eq!(null_or_text(row, "session_field"), Some("session_id"));
     assert_eq!(null_or_text(row, "properties_field"), Some("props"));
-
     let collections = exec(
         &rt,
         "SELECT name FROM red.collections WHERE name = 'product_events'",
     );
     assert!(collections.result.records.is_empty());
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -83,7 +78,6 @@ fn analytics_source_profile_validates_backing_collection_and_fields() {
         "CREATE TABLE events (ts INTEGER, event_name TEXT, actor_id TEXT)",
     );
     exec(&rt, "CREATE TIMESERIES samples RETENTION 1 d");
-
     for sql in [
         "CREATE ANALYTICS SOURCE missing_source ON missing \
          TIME FIELD ts EVENT FIELD event_name ACTOR FIELD actor_id",

@@ -118,7 +118,6 @@ impl TemporaryTables {
                     .collect()
             })
             .collect();
-
         table.temporary = false;
         let mut result = engine.execute_create_table(sql, table)?;
         if !values.is_empty() {

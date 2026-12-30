@@ -83,7 +83,6 @@ impl SemanticCache {
             backend: None,
         }
     }
-
     pub fn with_backend(config: SemanticCacheConfig, backend: Arc<dyn MlPersistence>) -> Self {
         let cache = Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -96,23 +95,19 @@ impl SemanticCache {
         let _ = cache.load_from_backend();
         cache
     }
-
     fn backend_namespace(&self) -> String {
         format!("cache:{}", self.config.namespace)
     }
-
     fn persist_entry(&self, key: &str, entry: &SemanticCacheEntry) {
         if let Some(backend) = self.backend.as_ref() {
             let _ = backend.put(&self.backend_namespace(), key, &encode_entry(entry));
         }
     }
-
     fn forget_entry(&self, key: &str) {
         if let Some(backend) = self.backend.as_ref() {
             let _ = backend.delete(&self.backend_namespace(), key);
         }
     }
-
     pub fn load_from_backend(&self) -> MlPersistenceResult<usize> {
         let Some(backend) = self.backend.as_ref() else {
             return Ok(0);
@@ -138,7 +133,6 @@ impl SemanticCache {
         guard.stats.entries = guard.entries.len();
         Ok(loaded)
     }
-
     pub fn lookup(&self, scope: &str, embedding: &[f32]) -> Option<String> {
         if embedding.is_empty() {
             return None;
@@ -152,7 +146,6 @@ impl SemanticCache {
         guard.entries.retain(|e| !e.is_expired_at(now));
         let evicted = before - guard.entries.len();
         guard.stats.expired_evictions += evicted as u64;
-
         let mut best: Option<(usize, f32)> = None;
         for (idx, entry) in guard.entries.iter().enumerate() {
             if entry.scope != scope {
@@ -186,7 +179,6 @@ impl SemanticCache {
             }
         }
     }
-
     pub fn insert(
         &self,
         scope: impl Into<String>,
@@ -246,7 +238,6 @@ impl SemanticCache {
         }
         self.persist_entry(&stored_key, &persist_entry);
     }
-
     pub fn evict_expired(&self) -> usize {
         let now = now_ms();
         let evicted_keys: Vec<String>;
@@ -276,7 +267,6 @@ impl SemanticCache {
         }
         count
     }
-
     pub fn stats(&self) -> SemanticCacheStats {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -287,7 +277,6 @@ impl SemanticCache {
             ..guard.stats.clone()
         }
     }
-
     pub fn config(&self) -> &SemanticCacheConfig {
         &self.config
     }
@@ -372,7 +361,6 @@ fn decode_entry(raw: &str) -> Option<SemanticCacheEntry> {
 mod tests {
     use super::super::persist::InMemoryMlPersistence;
     use super::*;
-
     fn cfg(threshold: f32, max: usize, ttl: u64) -> SemanticCacheConfig {
         SemanticCacheConfig {
             similarity_threshold: threshold,
@@ -381,7 +369,6 @@ mod tests {
             namespace: "t".to_string(),
         }
     }
-
     #[test]
     fn cosine_similarity_is_symmetric_and_bounded() {
         let a = [1.0, 0.0, 0.0];
@@ -391,13 +378,11 @@ mod tests {
         assert!(cosine_similarity(&a, &b).abs() < 1e-6);
         assert!((cosine_similarity(&a, &b) - cosine_similarity(&b, &a)).abs() < 1e-6);
     }
-
     #[test]
     fn cosine_zero_on_mismatched_dims_or_zero_vec() {
         assert_eq!(cosine_similarity(&[1.0], &[1.0, 0.0]), 0.0);
         assert_eq!(cosine_similarity(&[0.0, 0.0], &[0.0, 0.0]), 0.0);
     }
-
     #[test]
     fn miss_returns_none_and_increments_miss_counter() {
         let c = SemanticCache::new(cfg(0.9, 100, 0));
@@ -405,7 +390,6 @@ mod tests {
         assert_eq!(c.stats().misses, 1);
         assert_eq!(c.stats().hits, 0);
     }
-
     #[test]
     fn inserted_entry_is_found_on_identical_vector() {
         let c = SemanticCache::new(cfg(0.9, 100, 0));
@@ -414,14 +398,12 @@ mod tests {
         assert_eq!(got, "hello world");
         assert_eq!(c.stats().hits, 1);
     }
-
     #[test]
     fn below_threshold_is_a_miss() {
         let c = SemanticCache::new(cfg(0.99, 100, 0));
         c.insert("me", "p", "r", vec![1.0, 0.0, 0.0], None);
         assert!(c.lookup("me", &[0.8, 0.6, 0.0]).is_none());
     }
-
     #[test]
     fn expired_entries_are_skipped_and_evicted() {
         let c = SemanticCache::new(cfg(0.9, 100, 1));
@@ -432,7 +414,6 @@ mod tests {
         assert_eq!(stats.entries, 0);
         assert!(stats.expired_evictions >= 1);
     }
-
     #[test]
     fn capacity_limit_evicts_oldest_inserted() {
         let c = SemanticCache::new(cfg(0.9, 2, 0));
@@ -448,7 +429,6 @@ mod tests {
                 || c.lookup("me", &[1.0, 0.0]) != Some("r1".to_string())
         );
     }
-
     #[test]
     fn best_candidate_wins_when_multiple_match() {
         let c = SemanticCache::new(cfg(0.5, 100, 0));
@@ -457,7 +437,6 @@ mod tests {
         let got = c.lookup("me", &[1.0, 0.0, 0.0]).unwrap();
         assert_eq!(got, "HI");
     }
-
     #[test]
     fn backend_round_trips_entry() {
         let backend: Arc<dyn MlPersistence> = Arc::new(InMemoryMlPersistence::new());
@@ -467,7 +446,6 @@ mod tests {
         let got = c2.lookup("me", &[1.0, 0.0]).unwrap();
         assert_eq!(got, "response one");
     }
-
     #[test]
     fn encode_decode_entry_round_trips() {
         let e = SemanticCacheEntry {
@@ -489,7 +467,6 @@ mod tests {
         }
         assert_eq!(back.expires_at_ms, e.expires_at_ms);
     }
-
     #[test]
     fn a_lookup_finds_only_entries_of_its_scope() {
         let backend: Arc<dyn MlPersistence> = Arc::new(InMemoryMlPersistence::new());
@@ -506,7 +483,6 @@ mod tests {
             assert_eq!(cache.lookup("", &[1.0, 0.0]), None);
         }
     }
-
     #[test]
     fn an_entry_without_a_scope_is_not_loaded() {
         let stored = r#"{"prompt":"p","response":"r","embedding":[1.0],"expires_at":0,"last_hit":1,"inserted_at":1}"#;
@@ -514,7 +490,6 @@ mod tests {
         let owned = stored.replacen('{', r#"{"scope":"me","#, 1);
         assert_eq!(decode_entry(&owned).expect("").scope, "me");
     }
-
     #[test]
     fn stats_entries_reflect_live_set() {
         let c = SemanticCache::new(cfg(0.9, 100, 0));

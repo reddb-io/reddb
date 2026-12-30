@@ -168,15 +168,12 @@ impl OAuthValidator {
             verifier,
         }
     }
-
     pub fn set_jwks(&self, keys: Vec<Jwk>) {
         *self.jwks.write() = keys;
     }
-
     pub fn config(&self) -> &OAuthConfig {
         &self.config
     }
-
     pub fn extract_bearer(&self, header_value: &str) -> Option<String> {
         if !self.config.accept_bearer {
             return None;
@@ -189,7 +186,6 @@ impl OAuthValidator {
             None
         }
     }
-
     pub fn validate<F>(
         &self,
         token: &DecodedJwt,
@@ -272,7 +268,6 @@ impl OAuthValidator {
             .as_deref()
             .and_then(|name| token.claims.claim(name).map(|s| s.to_string()))
             .filter(|s| !s.is_empty());
-
         Ok(OAuthIdentity {
             username,
             tenant,
@@ -282,7 +277,6 @@ impl OAuthValidator {
             expires_at_unix_secs: token.claims.exp,
         })
     }
-
     fn derive_role_from_claims(&self, claims: &JwtClaims) -> Result<Role, OAuthError> {
         let Some(name) = &self.config.role_claim else {
             return Ok(self.config.default_role);
@@ -297,11 +291,9 @@ impl OAuthValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn noop_verifier() -> JwtVerifier {
         Box::new(|_jwk, _input, _sig| Ok(()))
     }
-
     fn base_config() -> OAuthConfig {
         OAuthConfig {
             enabled: true,
@@ -316,7 +308,6 @@ mod tests {
             accept_bearer: true,
         }
     }
-
     fn base_token(now: i64) -> DecodedJwt {
         DecodedJwt {
             header: JwtHeader {
@@ -336,7 +327,6 @@ mod tests {
             signing_input: b"header.payload".to_vec(),
         }
     }
-
     fn seeded_validator() -> OAuthValidator {
         let v = OAuthValidator::with_verifier(base_config(), noop_verifier());
         v.set_jwks(vec![Jwk {
@@ -346,7 +336,6 @@ mod tests {
         }]);
         v
     }
-
     #[test]
     fn extract_bearer_case_insensitive() {
         let v = seeded_validator();
@@ -357,7 +346,6 @@ mod tests {
         assert_eq!(v.extract_bearer("bearer xyz").as_deref(), Some("xyz"));
         assert!(v.extract_bearer("Basic QQ==").is_none());
     }
-
     #[test]
     fn valid_token_yields_sub_identity() {
         let v = seeded_validator();
@@ -366,7 +354,6 @@ mod tests {
         assert_eq!(id.username, "alice");
         assert_eq!(id.role, Role::Read);
     }
-
     #[test]
     fn issuer_mismatch_rejected() {
         let v = seeded_validator();
@@ -377,7 +364,6 @@ mod tests {
             Err(OAuthError::WrongIssuer { .. })
         ));
     }
-
     #[test]
     fn audience_mismatch_rejected() {
         let v = seeded_validator();
@@ -388,7 +374,6 @@ mod tests {
             Err(OAuthError::WrongAudience { .. })
         ));
     }
-
     #[test]
     fn expired_token_rejected() {
         let v = seeded_validator();
@@ -399,7 +384,6 @@ mod tests {
             Err(OAuthError::Expired { .. })
         ));
     }
-
     #[test]
     fn not_yet_valid_rejected() {
         let v = seeded_validator();
@@ -410,7 +394,6 @@ mod tests {
             Err(OAuthError::NotYetValid { .. })
         ));
     }
-
     #[test]
     fn missing_jwk_fails_signature() {
         let v = OAuthValidator::with_verifier(base_config(), noop_verifier());
@@ -420,7 +403,6 @@ mod tests {
             Err(OAuthError::BadSignature(_))
         ));
     }
-
     #[test]
     fn role_claim_parses_from_extra() {
         let mut config = base_config();
@@ -439,7 +421,6 @@ mod tests {
         let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
         assert_eq!(id.role, Role::Admin);
     }
-
     #[test]
     fn claim_field_identity_mode() {
         let mut config = base_config();
@@ -458,7 +439,6 @@ mod tests {
         let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
         assert_eq!(id.username, "alice.smith");
     }
-
     #[test]
     fn tenant_claim_extracted_when_configured() {
         let mut config = base_config();
@@ -474,7 +454,6 @@ mod tests {
         let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
         assert_eq!(id.tenant.as_deref(), Some("acme"));
     }
-
     #[test]
     fn tenant_absent_when_claim_unconfigured() {
         let v = seeded_validator();
@@ -483,7 +462,6 @@ mod tests {
         let id = v.validate(&token, 1_700_000_000, |_| None).unwrap();
         assert!(id.tenant.is_none());
     }
-
     #[test]
     fn tenant_claim_custom_name() {
         let mut config = base_config();

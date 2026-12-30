@@ -48,15 +48,11 @@ pub(crate) enum LockIntent {
 
 pub(crate) trait ReadFrame {
     fn effective_scope(&self) -> Option<&str>;
-
     fn identity(&self) -> Option<(&str, Role)>;
-
     fn auth_principal(&self) -> Option<&crate::auth::UserId> {
         None
     }
-
     fn snapshot(&self) -> &Snapshot;
-
     fn snapshot_context(&self, runtime: &RedDBRuntime) -> SnapshotContext {
         SnapshotContext {
             branch: None,
@@ -68,17 +64,11 @@ pub(crate) trait ReadFrame {
             serializable_reader: None,
         }
     }
-
     fn as_of_floor(&self) -> Option<Xid>;
-
     fn cache_key(&self) -> &str;
-
     fn should_cache_result(&self) -> bool;
-
     fn required_privilege(&self) -> Privilege;
-
     fn lock_intent(&self) -> LockIntent;
-
     fn visible_collections(&self) -> Option<&std::collections::HashSet<String>>;
 }
 
@@ -447,10 +437,8 @@ impl StatementExecutionFrame {
         let identity = current_auth_identity();
         let required_privilege = classify_privilege(query);
         let lock_intent = classify_lock_intent(query);
-
         let auth_store = runtime.inner.auth_store.read().clone();
         let db_snapshot = runtime.inner.db.snapshot();
-
         Ok(Self {
             sql_time_ms: tx_context
                 .as_ref()
@@ -482,7 +470,6 @@ impl StatementExecutionFrame {
             row_arena: RefCell::new(None),
         })
     }
-
     pub(super) fn row_arena(&self) -> Rc<RefCell<super::query_exec::RowBufferArena>> {
         let mut slot = self.row_arena.borrow_mut();
         Rc::clone(
@@ -491,7 +478,6 @@ impl StatementExecutionFrame {
             }),
         )
     }
-
     pub(super) fn install(&self, runtime: &RedDBRuntime) -> StatementFrameGuards {
         StatementFrameGuards {
             _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
@@ -518,15 +504,12 @@ impl StatementExecutionFrame {
             }),
         }
     }
-
     pub(super) fn cache_key(&self) -> &str {
         &self.cache_key
     }
-
     pub(super) fn can_read_result_cache(&self) -> bool {
         <Self as ReadFrame>::should_cache_result(self)
     }
-
     pub(super) fn should_write_result_cache(&self, result: &RuntimeQueryResult) -> bool {
         <Self as ReadFrame>::should_cache_result(self)
             && !super::execution_context::universal_source_was_read()
@@ -540,7 +523,6 @@ impl StatementExecutionFrame {
             && result.result.pre_serialized_json.is_none()
             && (is_graph_tvf_engine(result.engine) || result.result.records.len() <= 5)
     }
-
     pub(super) fn read_result_cache(&self, runtime: &RedDBRuntime) -> Option<RuntimeQueryResult> {
         if runtime.resource_limits().read_execution_limits_enabled() {
             return None;
@@ -558,7 +540,6 @@ impl StatementExecutionFrame {
             None
         }
     }
-
     pub(super) fn write_result_cache(
         &self,
         runtime: &RedDBRuntime,
@@ -567,7 +548,6 @@ impl StatementExecutionFrame {
     ) {
         self.write_result_cache_for_query(runtime, result, scopes, None);
     }
-
     pub(super) fn write_result_cache_for_query(
         &self,
         runtime: &RedDBRuntime,
@@ -606,7 +586,6 @@ impl StatementExecutionFrame {
             );
         }
     }
-
     pub(super) fn prepare_cte(&self, query: &str) -> RedDBResult<Option<QueryExpr>> {
         if !has_with_prefix(query) {
             return Ok(None);
@@ -619,7 +598,6 @@ impl StatementExecutionFrame {
         }
         Ok(None)
     }
-
     pub(super) fn prepare_statement(
         &self,
         runtime: &RedDBRuntime,
@@ -649,7 +627,6 @@ impl StatementExecutionFrame {
                 (shape, binds)
             }
         };
-
         let expr = if bypass_plan_cache {
             parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
         } else {
@@ -659,7 +636,6 @@ impl StatementExecutionFrame {
                 .read()
                 .peek(&cache_key)
                 .map(|cached| cached.statement_for(query, &prescan_binds));
-
             if let Some(statement) = cached {
                 match statement {
                     Some(statement) => statement,
@@ -696,10 +672,8 @@ impl StatementExecutionFrame {
             }
         };
         let expr = runtime.rewrite_view_refs(expr)?;
-
         Ok(PreparedStatement { expr, mode })
     }
-
     pub(super) fn check_query_privilege(
         &self,
         runtime: &RedDBRuntime,
@@ -727,7 +701,6 @@ impl StatementExecutionFrame {
             .check_query_privilege(expr)
             .map_err(|err| RedDBError::Query(format!("permission denied: {err}")))
     }
-
     pub(super) fn prepare_dispatch(
         &self,
         runtime: &RedDBRuntime,
@@ -756,12 +729,10 @@ impl StatementExecutionFrame {
             _lock: lock,
         }))
     }
-
     fn check_rights(&self, runtime: &RedDBRuntime, expr: &QueryExpr) -> RedDBResult<()> {
         runtime.validate_model_operations_before_auth(expr)?;
         self.check_query_privilege(runtime, expr)
     }
-
     fn try_short_circuit_if_not_exists(
         &self,
         runtime: &RedDBRuntime,
@@ -770,7 +741,6 @@ impl StatementExecutionFrame {
     ) -> RedDBResult<Option<super::RuntimeQueryResult>> {
         use crate::runtime::lock_manager::LockMode;
         use crate::runtime::locking::{LockerGuard, Resource};
-
         let is_candidate = matches!(
             expr,
             QueryExpr::CreateTable(q) if q.if_not_exists && !q.temporary
@@ -793,14 +763,12 @@ impl StatementExecutionFrame {
         } else {
             None
         };
-
         match expr {
             QueryExpr::CreateTable(q) => runtime.try_noop_create_table_if_not_exists(raw_query, q),
             QueryExpr::CreateIndex(q) => runtime.try_noop_create_index_if_not_exists(raw_query, q),
             _ => Ok(None),
         }
     }
-
     pub(super) fn release_snapshot_for_maintenance(&self, expr: &QueryExpr) {
         if matches!(
             expr,
@@ -809,7 +777,6 @@ impl StatementExecutionFrame {
             self.snapshot_retention.borrow_mut().take();
         }
     }
-
     pub(super) fn acquire_intent_locks(
         &self,
         runtime: &RedDBRuntime,
@@ -821,14 +788,12 @@ impl StatementExecutionFrame {
         lock_statement(runtime, expr)
     }
 }
-
 pub(super) fn lock_statement(
     runtime: &RedDBRuntime,
     expr: &QueryExpr,
 ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
     use crate::runtime::lock_manager::LockMode;
     use crate::runtime::locking::{LockerGuard, Resource};
-
     if !runtime.config_bool("concurrency.locking.enabled", true) {
         return Ok(None);
     }
@@ -871,7 +836,6 @@ pub(super) fn lock_statement(
     }
     Ok(Some(guard))
 }
-
 impl ReadFrame for StatementExecutionFrame {
     fn snapshot_context(&self, runtime: &RedDBRuntime) -> SnapshotContext {
         SnapshotContext {
@@ -884,42 +848,33 @@ impl ReadFrame for StatementExecutionFrame {
             serializable_reader: self.serializable_reader,
         }
     }
-
     fn effective_scope(&self) -> Option<&str> {
         self.effective_scope.as_deref()
     }
-
     fn identity(&self) -> Option<(&str, Role)> {
         self.identity.as_ref().map(|(u, r)| (u.as_str(), *r))
     }
     fn auth_principal(&self) -> Option<&crate::auth::UserId> {
         self.auth_principal.as_ref()
     }
-
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
-
     fn as_of_floor(&self) -> Option<Xid> {
         self.as_of_floor
     }
-
     fn cache_key(&self) -> &str {
         &self.cache_key
     }
-
     fn should_cache_result(&self) -> bool {
         !self.is_volatile_query && self.cache_safe
     }
-
     fn required_privilege(&self) -> Privilege {
         self.required_privilege
     }
-
     fn lock_intent(&self) -> LockIntent {
         self.lock_intent
     }
-
     fn visible_collections(&self) -> Option<&HashSet<String>> {
         self.visible_collections
             .get_or_init(
@@ -936,7 +891,6 @@ impl ReadFrame for StatementExecutionFrame {
             .as_ref()
     }
 }
-
 pub struct EffectiveScope {
     pub(crate) captured_snapshot: Option<SnapshotContext>,
     pub(crate) tenant: Option<String>,
@@ -945,13 +899,11 @@ pub struct EffectiveScope {
     pub(crate) snapshot: Snapshot,
     pub(crate) visible_collections: Option<HashSet<String>>,
 }
-
 impl EffectiveScope {
     pub fn has_capability(&self, _capability: &str) -> bool {
         false
     }
 }
-
 impl ReadFrame for EffectiveScope {
     fn snapshot_context(&self, runtime: &RedDBRuntime) -> SnapshotContext {
         self.captured_snapshot
@@ -966,7 +918,6 @@ impl ReadFrame for EffectiveScope {
                 serializable_reader: None,
             })
     }
-
     fn effective_scope(&self) -> Option<&str> {
         self.tenant.as_deref()
     }
@@ -998,7 +949,6 @@ impl ReadFrame for EffectiveScope {
         self.visible_collections.as_ref()
     }
 }
-
 fn own_transaction_xids(
     ctx: Option<&crate::storage::transaction::snapshot::TxnContext>,
 ) -> HashSet<Xid> {
@@ -1014,7 +964,6 @@ fn own_transaction_xids(
     }
     set
 }
-
 impl RedDBRuntime {
     pub(crate) fn ai_scope(&self) -> EffectiveScope {
         let tenant = super::impl_core::current_tenant();
@@ -1044,21 +993,18 @@ impl RedDBRuntime {
         }
     }
 }
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{LockIntent, Privilege, ReadFrame};
     use crate::auth::Role;
     use crate::storage::transaction::snapshot::{Snapshot, Xid};
     use std::collections::HashSet;
-
     pub(crate) struct FakeReadFrame {
         pub tenant: Option<String>,
         pub identity: Option<(String, Role)>,
         pub snapshot: Snapshot,
         pub visible: Option<HashSet<String>>,
     }
-
     impl FakeReadFrame {
         pub(crate) fn without_scope() -> Self {
             Self {
@@ -1071,7 +1017,6 @@ pub(crate) mod test_support {
                 visible: None,
             }
         }
-
         pub(crate) fn with_visible(visible: HashSet<String>) -> Self {
             Self {
                 tenant: Some("acme".to_string()),
@@ -1084,7 +1029,6 @@ pub(crate) mod test_support {
             }
         }
     }
-
     impl ReadFrame for FakeReadFrame {
         fn effective_scope(&self) -> Option<&str> {
             self.tenant.as_deref()
@@ -1115,7 +1059,6 @@ pub(crate) mod test_support {
         }
     }
 }
-
 impl RedDBRuntime {
     fn statement_snapshot(
         &self,
@@ -1160,7 +1103,6 @@ impl RedDBRuntime {
             },
         }
     }
-
     pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
         let has_unsafe_xids = self
             .inner
@@ -1171,11 +1113,9 @@ impl RedDBRuntime {
         !has_unsafe_xids && !in_own_tx
     }
 }
-
 fn is_graph_tvf_engine(engine: &str) -> bool {
     matches!(engine, "runtime-graph-tvf" | "runtime-graph-tvf-inline")
 }
-
 fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
     let Some(store) = runtime
         .auth_store()
@@ -1190,7 +1130,6 @@ fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
             .any(|policy| policy.depends_on_time())
     })
 }
-
 pub(super) fn answer_cache_caller() -> String {
     use super::execution_context as context;
     let caller = (
@@ -1205,12 +1144,10 @@ pub(super) fn answer_cache_caller() -> String {
     );
     format!("{caller:?}")
 }
-
 pub(super) fn result_cache_key(query: &str) -> String {
     let caller = answer_cache_caller();
     format!("{}\u{001e}{query}\u{001e}{caller}", query.len())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,11 +1156,9 @@ mod tests {
         set_current_tenant,
     };
     use crate::runtime::RedDBRuntime;
-
     fn fresh_runtime() -> RedDBRuntime {
         RedDBRuntime::in_memory().expect("")
     }
-
     #[test]
     fn a_local_tenant_holds_for_the_whole_statement() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1381,7 +1316,6 @@ mod tests {
         clear_current_connection_id();
         reset_thread_locals();
     }
-
     #[test]
     fn work_for_another_tenant_puts_the_tenants_back() {
         use crate::runtime::ask_pipeline::AskScopeGuard;
@@ -1425,16 +1359,13 @@ mod tests {
         }
         reset_thread_locals();
     }
-
     enum HeldFrame {
         Ordinary,
         Nested,
         Historical,
     }
-
     fn verify_frame_survives_vacuum(delete: bool, kind: HeldFrame) {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
         reset_thread_locals();
         clear_current_connection_id();
         let runtime = fresh_runtime();
@@ -1502,32 +1433,26 @@ mod tests {
         assert_eq!(physical, usize::from(!delete));
         clear_current_connection_id();
     }
-
     #[test]
     fn autocommit_frame_retains_update_until_scan_completes() {
         verify_frame_survives_vacuum(false, HeldFrame::Ordinary);
     }
-
     #[test]
     fn autocommit_frame_retains_delete_until_scan_completes() {
         verify_frame_survives_vacuum(true, HeldFrame::Ordinary);
     }
-
     #[test]
     fn nested_frame_retains_history_after_parent_frame_drops() {
         verify_frame_survives_vacuum(false, HeldFrame::Nested);
     }
-
     #[test]
     fn historical_frame_retains_history_until_scan_completes() {
         verify_frame_survives_vacuum(true, HeldFrame::Historical);
     }
-
     fn reset_thread_locals() {
         clear_current_tenant();
         clear_current_auth_identity();
     }
-
     #[test]
     fn sql_comments_and_whitespace_preserve_results() {
         reset_thread_locals();
@@ -1555,7 +1480,6 @@ mod tests {
             assert_eq!(result.result.records[0].get("id"), Some(&value));
         }
     }
-
     #[test]
     fn autocommit_select_takes_live_snapshot() {
         reset_thread_locals();
@@ -1567,7 +1491,6 @@ mod tests {
         assert_eq!(f.snapshot().xid, rt.snapshot_manager().peek_next_xid() - 1);
         assert!(!f.snapshot().sees(rt.snapshot_manager().peek_next_xid(), 0));
     }
-
     #[test]
     fn autocommit_snapshot_does_not_lose_rows_after_index_publication() {
         reset_thread_locals();
@@ -1597,7 +1520,6 @@ mod tests {
         ids.sort();
         assert_eq!(ids, ["1", "2"]);
     }
-
     #[test]
     fn captured_dml_snapshot_finds_rows_after_index_publication() {
         reset_thread_locals();
@@ -1626,7 +1548,6 @@ mod tests {
         .expect("");
         assert_eq!(ids.len(), 2);
     }
-
     #[test]
     fn captured_snapshot_survives_indexed_update_and_delete_for_range_queries() {
         reset_thread_locals();
@@ -1656,7 +1577,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, ["1", "2"]);
     }
-
     #[test]
     fn dml_target_scan_does_not_retry_inside_stored_function_budget() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1701,7 +1621,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         *rt.index_store_ref().mutation_hook.lock() = None;
     }
-
     #[test]
     fn dml_target_selection_preserves_snapshot_when_publication_races() {
         use std::sync::{mpsc, Arc, Mutex};
@@ -1767,7 +1686,6 @@ mod tests {
         });
         *rt.index_store_ref().mutation_hook.lock() = None;
     }
-
     #[test]
     fn replica_replay_preserves_snapshots_across_insert_update_and_delete() {
         use crate::replication::cdc::{change_record_from_entity, ChangeOperation};
@@ -1858,7 +1776,6 @@ mod tests {
         }
         assert_eq!(replica.exec(all_sql).result.records.len(), 0);
     }
-
     #[test]
     fn autocommit_index_reads_keep_old_rows_while_another_transaction_is_open() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1907,18 +1824,15 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn frame_captures_identity_and_scope() {
         reset_thread_locals();
         set_current_tenant("acme".to_string());
         set_current_auth_identity("alice".to_string(), Role::Write);
-
         let rt = fresh_runtime();
         let frame =
             StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1")).expect("");
         let f: &dyn ReadFrame = &frame;
-
         assert_eq!(f.effective_scope(), Some("acme"));
         let id = f.identity().expect("");
         assert_eq!(id.0, "alice");
@@ -1928,10 +1842,8 @@ mod tests {
             "{:?}",
             f.cache_key()
         );
-
         reset_thread_locals();
     }
-
     #[test]
     fn as_of_rejects_non_versioned_user_collection() {
         reset_thread_locals();
@@ -1943,17 +1855,14 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!(),
         };
-
         let msg = format!("{err}");
         assert!(msg.contains("AS OF requires a versioned collection"));
     }
-
     #[test]
     fn select_path_routes_through_frame_cache_key() {
         reset_thread_locals();
         set_current_tenant("acme".to_string());
         set_current_auth_identity("alice".to_string(), Role::Read);
-
         let rt = fresh_runtime();
         let result = rt.exec("SELECT 1");
         assert_eq!(result.statement_type, "select");
@@ -1963,10 +1872,8 @@ mod tests {
             .keys()
             .any(|k| k.contains("acme") && k.contains("alice"));
         assert!(any_keyed_with_scope);
-
         reset_thread_locals();
     }
-
     #[test]
     fn volatile_select_does_not_populate_result_cache() {
         reset_thread_locals();
@@ -1986,10 +1893,8 @@ mod tests {
             "{key:?} {:?}",
             cache.0.keys().collect::<Vec<_>>()
         );
-
         reset_thread_locals();
     }
-
     #[test]
     fn every_caller_has_a_result_cache_key_of_its_own() {
         use crate::auth::UserId;
@@ -2039,14 +1944,12 @@ mod tests {
         reset_thread_locals();
         assert_eq!(keys.len(), callers.len() + named.len());
     }
-
     #[test]
     fn result_cache_populates_blob_path() {
         reset_thread_locals();
         let rt = fresh_runtime();
         let result = rt.exec("SELECT 1");
         assert_eq!(result.statement_type, "select");
-
         let key = result_cache_key("SELECT 1");
         rt.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
         rt.promote_volatile_result_cache_entry();
@@ -2057,7 +1960,6 @@ mod tests {
             .is_some());
         assert!(rt.inner.result_blob_entries.read().0.contains_key(&key));
     }
-
     #[test]
     fn b172_time_conditions_are_not_outlived_by_a_cached_result() {
         use crate::auth::policies::Policy;

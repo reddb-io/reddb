@@ -185,7 +185,6 @@ impl RedDBRuntime {
             self.invalidate_result_cache();
         }
     }
-
     pub(crate) fn close_runtime_index_gate(&self, name: &str) {
         if let Some(collection) = self
             .inner
@@ -197,7 +196,6 @@ impl RedDBRuntime {
             self.close_runtime_index_collection_gate(&collection);
         }
     }
-
     pub(crate) fn close_runtime_index_collection_gate(&self, collection: &str) {
         self.inner
             .index_store
@@ -205,7 +203,6 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
         self.invalidate_result_cache();
     }
-
     pub(crate) fn rebuild_runtime_indexes_for_table(&self, table: &str) -> RedDBResult<()> {
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
@@ -222,7 +219,6 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
         Ok(())
     }
-
     pub(crate) fn persist_runtime_index_descriptor(
         &self,
         index: super::index_store::RegisteredIndex,
@@ -251,7 +247,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn append_runtime_index_descriptor(
         &self,
         index: &super::index_store::RegisteredIndex,
@@ -307,7 +302,6 @@ impl RedDBRuntime {
             .map_err(|err| crate::err!(Internal, "{err:?}"))?;
         Ok(())
     }
-
     pub(crate) fn persist_runtime_index_drop(
         &self,
         collection: &str,
@@ -347,7 +341,6 @@ impl RedDBRuntime {
         self.unregister_index_storage(collection, name);
         Ok(())
     }
-
     pub(super) fn unregister_index_storage(&self, collection: &str, name: &str) {
         let store = self.inner.db.snapshot().store();
         store.unregister_secondary_index(collection, name);
@@ -360,20 +353,17 @@ impl RedDBRuntime {
             &super::paged_btree_index::equality_storage_name(name),
         );
     }
-
     pub(super) fn reserve_index_scan(
         &self,
         manager: &SegmentManager,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
         self.reserve_index_scan_with_limit(manager, self.index_read_bytes_max())
     }
-
     fn index_read_bytes_max(&self) -> usize {
         usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .max(1)
     }
-
     pub(super) fn reserve_index_scan_with_limit(
         &self,
         manager: &SegmentManager,
@@ -395,7 +385,6 @@ impl RedDBRuntime {
         };
         self.reserve_index_workspace_with_limit(read_bytes_max, overlay_bytes)
     }
-
     pub(super) fn reserve_index_probe_with_limit(
         &self,
         read_bytes_max: usize,
@@ -415,7 +404,6 @@ impl RedDBRuntime {
         })?;
         Ok((reservation, read_bytes_max))
     }
-
     fn reclaim_index_probe_workspace(&self, scratch: usize) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if self.inner.db.snapshot().options().read_only
@@ -436,7 +424,6 @@ impl RedDBRuntime {
         };
         self.checkpoint_local()
     }
-
     fn reserve_index_workspace_with_limit(
         &self,
         mut read_bytes_max: usize,
@@ -458,7 +445,6 @@ impl RedDBRuntime {
             read_bytes_max = (read_bytes_max / 2).max(read_bytes_min);
         }
     }
-
     pub(super) fn build_cron_index(
         &self,
         query: &CreateIndexQuery,
@@ -507,7 +493,6 @@ impl RedDBRuntime {
             .install_cron_index(&query.table, &query.name, index);
         Ok(count)
     }
-
     fn restore_index_collection(
         &self,
         collection: &str,
@@ -624,7 +609,6 @@ impl RedDBRuntime {
             .replace_collection_from(collection, prepared);
         Ok(())
     }
-
     pub(crate) fn rehydrate_runtime_index_registry(&self) -> RedDBResult<()> {
         let _lifecycle = self.inner.index_store.lifecycle_transition();
         let store = self.inner.db.snapshot().store();
@@ -741,7 +725,6 @@ mod tests {
     use super::*;
     use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
-
     #[test]
     fn runtime_index_registry_uses_canonical_control_collection_name() {
         assert_eq!(RUNTIME_INDEX_REGISTRY_COLLECTION, "red.index.registry");
@@ -752,7 +735,6 @@ mod tests {
         assert!(collections.iter().any(|name| name == "red.index.registry"));
         assert!(!collections.iter().any(|name| name == "red_index_registry"));
     }
-
     #[test]
     fn the_scan_leaves_room_for_the_index_of_rows_in_memory() {
         const MIB: u64 = 1024 * 1024;
@@ -786,7 +768,6 @@ mod tests {
         let found = runtime.exec("SELECT id FROM t WHERE id = 49999");
         assert_eq!(found.result.records.len(), 1);
     }
-
     #[test]
     fn resident_index_backfill_borrows_payloads_and_still_enforces_workspace_budget() {
         const MIB: u64 = 1024 * 1024;
@@ -826,7 +807,6 @@ mod tests {
         runtime
             .rebuild_runtime_indexes_for_table("eager_scan_payloads")
             .expect("");
-
         let held = runtime
             .try_reserve_query_buffer(16 * MIB as usize)
             .expect("");

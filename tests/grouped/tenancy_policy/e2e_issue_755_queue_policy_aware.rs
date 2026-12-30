@@ -62,7 +62,6 @@ fn enqueue_allowed_with_queue_enqueue_grant() {
             {"effect":"allow","actions":["queue:enqueue"],"resources":["queue:jobs"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE PUSH jobs 'work'")
     })
@@ -80,7 +79,6 @@ fn enqueue_denied_returns_structured_reason() {
             {"effect":"allow","actions":["queue:peek"],"resources":["queue:jobs"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE PUSH jobs 'work'")
     }));
@@ -103,7 +101,6 @@ fn peek_allowed_with_queue_peek_grant() {
             {"effect":"allow","actions":["queue:peek"],"resources":["queue:jobs"]}
         ]"#,
     );
-
     let r = as_user("alice", Role::Write, || rt.execute_query("QUEUE PEEK jobs")).unwrap();
     assert_eq!(r.result.records.len(), 1);
 }
@@ -142,7 +139,6 @@ fn read_pop_denied_without_queue_read_grant() {
             {"effect":"allow","actions":["queue:enqueue"],"resources":["queue:jobs"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE POP jobs")
     }));
@@ -188,7 +184,6 @@ fn purge_requires_dedicated_grant() {
             ],"resources":["queue:jobs"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE PURGE jobs")
     }));
@@ -251,12 +246,10 @@ fn a_move_needs_the_right_to_push_into_the_target() {
         let answer = as_user("alice", Role::Write, || rt.execute_query(&sql)).unwrap();
         answer.result.records.len()
     };
-
     let err = err_string(moved());
     assert!(err.contains("action=`queue:enqueue`"));
     assert!(err.contains("resource=`queue:other`"));
     assert_eq!((peek("jobs"), peek("other")), (1, 0));
-
     attach_alice_policy(
         &store,
         "queue-target",
@@ -282,7 +275,6 @@ fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
         ]"#,
     );
     let run = |sql: &str| as_user("alice", Role::Write, || rt.execute_query(sql));
-
     for sql in [
         "CREATE QUEUE jobs_a WITH DLQ other",
         "CREATE QUEUE IF NOT EXISTS jobs_a WITH DLQ other",
@@ -295,7 +287,6 @@ fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
     run("CREATE QUEUE IF NOT EXISTS jobs WITH DLQ other").unwrap();
     run("CREATE QUEUE jobs_a WITH DLQ jobs_a_failed").unwrap();
     run("ALTER QUEUE jobs SET DLQ jobs_a_failed").unwrap();
-
     attach_alice_policy(
         &store,
         "queue-target",
@@ -321,7 +312,6 @@ fn queue_wildcard_grants_every_operation() {
             {"effect":"allow","actions":["queue:*"],"resources":["queue:jobs"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.exec("QUEUE PUSH jobs 'a'");
         rt.exec("QUEUE PEEK jobs");

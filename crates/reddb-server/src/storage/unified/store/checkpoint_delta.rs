@@ -149,7 +149,6 @@ impl PublicationDeferral {
             last: now,
         }
     }
-
     pub(super) fn again(&self) -> Self {
         Self {
             checkpoints: self.checkpoints.saturating_add(1),
@@ -223,7 +222,6 @@ impl ReaderWaits {
             until: Instant::now() + total,
         }
     }
-
     pub(super) fn next(&self) -> Duration {
         let wait = self
             .step
@@ -250,7 +248,6 @@ pub(super) struct PostingLimits {
 
 impl PostingLimits {
     const ENTRY_BYTES: usize = 128;
-
     pub(super) fn for_memory(limit: Option<u64>) -> Self {
         const MIB: u64 = 1024 * 1024;
         let bytes = (limit.unwrap_or(0) / 32).clamp(16 * MIB, 64 * MIB) as usize;
@@ -259,7 +256,6 @@ impl PostingLimits {
             bytes,
         }
     }
-
     fn rows(self, trees: usize, entry_bytes: usize) -> usize {
         self.entries.min(self.bytes / entry_bytes.max(1)) / trees.max(1)
     }
@@ -435,25 +431,20 @@ impl VolumeDeltaCoordinator {
     fn bump(&self, f: impl FnOnce(&mut VolumeDeltaTelemetry)) {
         f(&mut self.state.lock().telemetry);
     }
-
     fn inc(&self, f: impl FnOnce(&mut VolumeDeltaTelemetry) -> &mut u64, n: usize) {
         sat_add(f(&mut self.state.lock().telemetry), n as u64);
     }
-
     #[inline]
     pub(super) fn has_in_flight(&self) -> bool {
         self.in_flight_count.load(Ordering::Acquire) != 0
     }
-
     #[inline]
     pub(super) fn has_in_flight_staging(&self) -> bool {
         self.staging_in_flight_count.load(Ordering::Acquire) != 0
     }
-
     pub(super) fn in_flight_collections(&self) -> Vec<String> {
         self.state.lock().in_flight.iter().cloned().collect()
     }
-
     pub(super) fn register_first_pub_staging(
         &self,
         mgr: &Arc<SegmentManager>,
@@ -475,7 +466,6 @@ impl VolumeDeltaCoordinator {
         self.staging_in_flight_count.store(len, Ordering::Release);
         id
     }
-
     pub(super) fn unregister_first_pub_staging(&self, id: u64) {
         let mut s = self.state.lock();
         if s.staging_first_pubs.remove(&id).is_some() {
@@ -483,7 +473,6 @@ impl VolumeDeltaCoordinator {
             self.staging_in_flight_count.store(len, Ordering::Release);
         }
     }
-
     fn drain_entry(e: &mut ActiveFirstPubStaging, min_delta: usize) -> bool {
         if e.lost {
             return false;
@@ -507,7 +496,6 @@ impl VolumeDeltaCoordinator {
         e.mark = next;
         true
     }
-
     pub(super) fn try_drain_first_pub_staging(&self) -> u64 {
         let Some(mut s) = self.state.try_lock() else {
             return 0;
@@ -521,14 +509,12 @@ impl VolumeDeltaCoordinator {
         }
         drained
     }
-
     pub(super) fn drain_first_pub_staging_for(&self, id: u64, min_delta: usize) -> bool {
         let mut s = self.state.lock();
         s.staging_first_pubs
             .get_mut(&id)
             .is_some_and(|e| Self::drain_entry(e, min_delta))
     }
-
     pub(super) fn collect_first_pub_mutations(
         &self,
         id: u64,
@@ -552,18 +538,15 @@ impl VolumeDeltaCoordinator {
         all.extend(tail);
         Some((all, true))
     }
-
     pub(super) fn reset_first_pub_staging_to(&self, id: u64, next: Vec<(u64, u64)>) {
         if let Some(e) = self.state.lock().staging_first_pubs.get_mut(&id) {
             e.drained.clear();
             (e.base, e.mark, e.lost) = (next.clone(), next, false);
         }
     }
-
     fn announced_rows_ended(&self) -> u64 {
         self.state.lock().announced_rows_ended
     }
-
     fn announce_rows(
         self: &Arc<Self>,
         c: &str,
@@ -591,7 +574,6 @@ impl VolumeDeltaCoordinator {
             rows,
         })
     }
-
     fn take_back_announced_rows(&self, c: &str, rows: usize) {
         let mut s = self.state.lock();
         if let Some(a) = s.announced_rows.get_mut(c) {
@@ -604,7 +586,6 @@ impl VolumeDeltaCoordinator {
         drop(s);
         self.changed.notify_all();
     }
-
     fn wait_headroom(
         &self,
         max_wait: Duration,
@@ -626,7 +607,6 @@ impl VolumeDeltaCoordinator {
         t.handoff_headroom_wait_ms_max = t.handoff_headroom_wait_ms_max.max(ms);
         sat_add(&mut t.handoff_headroom_wait_ms_total, ms);
     }
-
     fn wait_for_announced_rows(&self, c: &str, ended: u64, max_wait: Duration) {
         let mut in_flight = None;
         self.wait_headroom(max_wait, false, |s| {
@@ -634,7 +614,6 @@ impl VolumeDeltaCoordinator {
             s.announced_rows_ended == ended && s.in_flight.contains(c) == was
         });
     }
-
     pub(super) fn try_claim(&self, c: &str) -> bool {
         let mut s = self.state.lock();
         if !s.in_flight.insert(c.to_owned()) {
@@ -646,11 +625,9 @@ impl VolumeDeltaCoordinator {
         s.telemetry.handoff_enqueued += 1;
         true
     }
-
     pub(super) fn is_in_flight(&self, c: &str) -> bool {
         self.has_in_flight() && self.state.lock().in_flight.contains(c)
     }
-
     pub(super) fn note_entry_bytes(&self, c: &str, bytes: Option<usize>) {
         let Some(b) = bytes else {
             return;
@@ -662,7 +639,6 @@ impl VolumeDeltaCoordinator {
             s.long_entries.remove(c);
         }
     }
-
     fn entry_bytes(&self, c: &str) -> usize {
         let s = self.state.lock();
         s.long_entries
@@ -670,7 +646,6 @@ impl VolumeDeltaCoordinator {
             .copied()
             .unwrap_or(PostingLimits::ENTRY_BYTES)
     }
-
     vd_note!(
         note_coalesced => handoff_coalesced,
         note_inline_fallback => handoff_inline_fallback,
@@ -684,25 +659,21 @@ impl VolumeDeltaCoordinator {
         note_off_lock_overflow_attached => off_lock_overflow_pages_attached,
         note_off_lock_overflow_reclaimed => off_lock_overflow_pages_reclaimed,
     );
-
     pub(super) fn note_off_lock_catchup(&self, rows: usize) {
         self.bump(|t| {
             t.off_lock_catchup_passes += 1;
             sat_add(&mut t.off_lock_catchup_rows, rows as u64);
         });
     }
-
     pub(super) fn note_off_lock_consumed(&self, rows: usize) {
         self.bump(|t| {
             t.off_lock_consumed += 1;
             sat_add(&mut t.off_lock_tail_rows, rows as u64);
         });
     }
-
     pub(super) fn is_prewrite_idle(&self) -> bool {
         matches!(self.state.lock().prewrite, PrewriteEpochState::Idle)
     }
-
     pub(super) fn begin_prewrite_streaming(&self, epoch: u64) -> bool {
         let mut s = self.state.lock();
         if !matches!(s.prewrite, PrewriteEpochState::Idle) {
@@ -711,11 +682,9 @@ impl VolumeDeltaCoordinator {
         s.prewrite = PrewriteEpochState::Streaming(epoch, false);
         true
     }
-
     pub(super) fn is_prewrite_cancel_requested(&self, epoch: u64) -> bool {
         !matches!(self.state.lock().prewrite, PrewriteEpochState::Streaming(a, false) if a == epoch)
     }
-
     fn end_prewrite_streaming(&self, epoch: u64, next: PrewriteEpochState) {
         let mut s = self.state.lock();
         if matches!(s.prewrite, PrewriteEpochState::Streaming(a, _) if a == epoch) {
@@ -723,15 +692,12 @@ impl VolumeDeltaCoordinator {
             self.changed.notify_all();
         }
     }
-
     pub(super) fn finish_prewrite_streaming(&self, epoch: u64, page_ids: Vec<u32>) {
         self.end_prewrite_streaming(epoch, PrewriteEpochState::Ready(epoch, page_ids));
     }
-
     pub(super) fn fail_prewrite_streaming(&self, epoch: u64) {
         self.end_prewrite_streaming(epoch, PrewriteEpochState::Failed(epoch));
     }
-
     pub(super) fn take_ready_prewrite_waiting(
         &self,
     ) -> Result<Option<(u64, Vec<u32>)>, StoreError> {
@@ -759,14 +725,12 @@ impl VolumeDeltaCoordinator {
             }
         }
     }
-
     pub(super) fn begin_checkpoint_phase_accum(&self) {
         let mut s = self.state.lock();
         s.cur_sparse_validate_ms = 0;
         s.cur_sparse_data_ms = 0;
         s.cur_sparse_postings_ms = 0;
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_checkpoint_phases(
         &self,
@@ -801,7 +765,6 @@ impl VolumeDeltaCoordinator {
         t.sparse_data_ms_last = sd;
         t.sparse_postings_ms_last = sp;
     }
-
     pub(super) fn record_publication_phases(&self, proofs: u64, switch: u64, release: u64) {
         self.bump(|t| {
             t.pub_proofs_ms_last = proofs;
@@ -809,7 +772,6 @@ impl VolumeDeltaCoordinator {
             t.pub_release_ms_last = release;
         });
     }
-
     pub(super) fn record_sparse_delta_phases(
         &self,
         val: u64,
@@ -830,12 +792,10 @@ impl VolumeDeltaCoordinator {
             s.last_heavy_sorted_delta_at = Some(Instant::now());
         }
     }
-
     pub(super) fn heavy_sorted_cooldown_active(&self) -> bool {
         let at = self.state.lock().last_heavy_sorted_delta_at;
         at.is_some_and(|at| at.elapsed() < VOLUME_DELTA_HEAVY_SORTED_COOLDOWN)
     }
-
     fn record_trigger(&self, slot: fn(&mut VolumeDeltaTelemetry) -> &mut u64, critical: bool) {
         self.bump(|t| {
             sat_add(slot(t), 1);
@@ -844,7 +804,6 @@ impl VolumeDeltaCoordinator {
             }
         });
     }
-
     pub(super) fn release(&self, c: &str, completed: bool) {
         let mut s = self.state.lock();
         s.in_flight.remove(c);
@@ -855,11 +814,9 @@ impl VolumeDeltaCoordinator {
         }
         self.changed.notify_all();
     }
-
     pub(crate) fn wait_while_in_flight(&self, c: &str, max_wait: Duration) {
         self.wait_headroom(max_wait, true, |s| s.in_flight.contains(c));
     }
-
     pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
         self.state.lock().telemetry
     }
@@ -905,7 +862,6 @@ impl AnnouncedRowsScope {
     pub(crate) fn enter() -> Self {
         Self(ANNOUNCED_ROWS.with(|slot| slot.borrow_mut().take()))
     }
-
     pub(crate) fn inside_one_with_rows(&self) -> bool {
         self.0.as_ref().is_some_and(|a| a.rows > 0)
     }
@@ -974,7 +930,6 @@ impl FirstPublicationTracker {
             .saturating_mul(1u64 << shift)
             .min(FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS)
     }
-
     fn try_claim(&mut self, c: &str, now: u64) -> Option<(u8, u32)> {
         let s = self.collections.entry(c.to_owned()).or_default();
         if s.in_flight_claims > 0 {
@@ -992,7 +947,6 @@ impl FirstPublicationTracker {
         self.telemetry.asked += 1;
         Some((s.attempts, s.busy_misses))
     }
-
     fn note_busy(&mut self, c: &str, now: u64) -> (u32, u64) {
         let s = self.collections.entry(c.to_owned()).or_default();
         s.in_flight_claims = s.in_flight_claims.saturating_sub(1);
@@ -1002,7 +956,6 @@ impl FirstPublicationTracker {
         self.telemetry.busy += 1;
         (s.busy_misses, backoff)
     }
-
     fn note_started(&mut self, c: &str, now: u64) -> u8 {
         let s = self.collections.entry(c.to_owned()).or_default();
         s.attempts = s.attempts.saturating_add(1);
@@ -1010,7 +963,6 @@ impl FirstPublicationTracker {
         (s.busy_misses, s.next_retry_after_ms) = (0, 0);
         s.attempts
     }
-
     fn note_finished(&mut self, c: &str, installed: bool) -> FirstPublicationTelemetry {
         self.release_staging_claim(c);
         if installed {
@@ -1018,24 +970,20 @@ impl FirstPublicationTracker {
         }
         self.telemetry
     }
-
     fn acquire_staging_claim(&mut self, c: &str) {
         let s = self.collections.entry(c.to_owned()).or_default();
         s.in_flight_claims = s.in_flight_claims.saturating_add(1);
     }
-
     fn release_staging_claim(&mut self, c: &str) {
         if let Some(s) = self.collections.get_mut(c) {
             s.in_flight_claims = s.in_flight_claims.saturating_sub(1);
         }
     }
-
     fn recently_first_published(&self, c: &str, now: u64, window: u64) -> bool {
         self.collections
             .get(c)
             .is_some_and(|s| s.attempts > 0 && now.saturating_sub(s.last_attempt_ms) < window)
     }
-
     fn record_lock_timings(&mut self, wait_us: u64, hold_us: u64) {
         let t = &mut self.telemetry;
         t.outer_lock_wait_us_max = t.outer_lock_wait_us_max.max(wait_us);
@@ -1060,7 +1008,6 @@ impl StagingFirstPublicationGuard {
             self.tracker.lock().telemetry.watermark_drains += 1;
         }
     }
-
     pub(super) fn collect_mutations(
         &self,
         expected_base_revisions: &[(u64, u64)],
@@ -1072,7 +1019,6 @@ impl StagingFirstPublicationGuard {
             manager,
         )
     }
-
     pub(super) fn reset_to_revisions(&self, next_revisions: &[(u64, u64)]) {
         self.coordinator
             .reset_first_pub_staging_to(self.staging_id, next_revisions.to_vec());
@@ -1134,7 +1080,6 @@ impl VolumeCheckpointTrigger<'_> {
             started: false,
         })
     }
-
     pub(crate) fn try_into_volume_delta_handoff(
         mut self,
         store: Arc<UnifiedStore>,
@@ -1153,7 +1098,6 @@ impl VolumeCheckpointTrigger<'_> {
             completed: false,
         })
     }
-
     pub(crate) fn mark_started(&mut self) {
         if self.first_publication && !self.started && !self.handed_off {
             self.started = true;
@@ -1242,7 +1186,6 @@ impl UnifiedStore {
             .note_started(c, crate::utils::now_unix_millis());
         tracing::debug!(target: "reddb::checkpoint", collection = %c, attempt, handoff, "first_publication_started");
     }
-
     fn finish_first_publication(&self, c: &str, started: bool, handoff: bool) {
         if !started {
             let (busy_misses, retry_in_ms) = self
@@ -1280,7 +1223,6 @@ impl UnifiedStore {
             log_fp!(debug, c, installed, t, "first_publication_finished");
         }
     }
-
     fn large_collections(
         &self,
         mut keep: impl FnMut(&str, &Arc<SegmentManager>) -> bool,
@@ -1293,7 +1235,6 @@ impl UnifiedStore {
             .map(|(n, m)| (n.clone(), Arc::clone(m)))
             .collect()
     }
-
     fn trigger(
         &self,
         collection: String,
@@ -1311,7 +1252,6 @@ impl UnifiedStore {
             handed_off: false,
         }
     }
-
     fn make_handoff(self: &Arc<Self>, c: &str) -> VolumeDeltaHandoff {
         VolumeDeltaHandoff {
             store: Arc::clone(self),
@@ -1319,11 +1259,9 @@ impl UnifiedStore {
             completed: false,
         }
     }
-
     pub(super) fn posting_limits(&self) -> PostingLimits {
         PostingLimits::for_memory(self.config.resident_memory_bytes_max)
     }
-
     fn delta_room(&self, c: &str) -> DeltaRoom {
         let trees = self
             .key_indices
@@ -1337,11 +1275,9 @@ impl UnifiedStore {
                 .clamp(CHECKPOINT_BATCH_ROWS, CHECKPOINT_MUTATIONS_MAX),
         )
     }
-
     pub(crate) fn maintenance_allowance(&self, collection: &str) -> usize {
         self.maintenance_allowance_up_to(collection, usize::MAX)
     }
-
     pub(crate) fn maintenance_allowance_up_to(&self, collection: &str, wanted: usize) -> usize {
         if self.pager.is_none() {
             return usize::MAX;
@@ -1401,29 +1337,24 @@ impl UnifiedStore {
         }
         allowance
     }
-
     pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<VolumeCheckpointTrigger<'_>> {
         self.outgrowing_collection(None)
     }
-
     pub(crate) fn collection_without_room(
         &self,
         collection: &str,
     ) -> Option<VolumeCheckpointTrigger<'_>> {
         self.outgrowing_collection(Some(Self::canonical_collection(collection)))
     }
-
     fn ref_bytes(&self) -> usize {
         self.checkpoint_durable_rows
             .read()
             .references
             .memory_bytes()
     }
-
     fn refs_critical(&self, bytes: usize) -> bool {
         bytes >= (self.row_references_limit() / 4) * 3
     }
-
     fn outgrowing_collection(
         &self,
         without_room: Option<&str>,
@@ -1559,7 +1490,6 @@ impl UnifiedStore {
             Some(self.trigger(name, false, pending, critical))
         })
     }
-
     pub(crate) fn await_readers_of_changed_collections(
         &self,
         patience: Duration,
@@ -1588,7 +1518,6 @@ impl UnifiedStore {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-
     pub(crate) fn chunks_checkpoint_by_volume(&self, collection: &str, rows: usize) -> bool {
         if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
             return false;
@@ -1601,7 +1530,6 @@ impl UnifiedStore {
             || (stored > MAINTENANCE_PACED_FROM_ROWS
                 && (rows as u64).saturating_mul(COPIED_ROWS_PER_UPDATED_ROW) <= stored)
     }
-
     fn first_publication_due(&self, c: &str, now: u64) -> bool {
         let Some((prior_attempts, prior_busy)) = self.first_publications.lock().try_claim(c, now)
         else {
@@ -1615,7 +1543,6 @@ impl UnifiedStore {
         );
         true
     }
-
     pub(super) fn claim_staging_first_publication(
         &self,
         c: &str,
@@ -1631,36 +1558,28 @@ impl UnifiedStore {
             staging_id,
         }
     }
-
     pub(crate) fn first_publication_telemetry(&self) -> FirstPublicationTelemetry {
         self.first_publications.lock().telemetry
     }
-
     pub(crate) fn note_first_publication_handoff_enqueued(&self) {
         self.first_publications.lock().telemetry.handoff_enqueued += 1;
     }
-
     pub(crate) fn note_first_publication_inline_fallback(&self) {
         let mut fp = self.first_publications.lock();
         fp.telemetry.handoff_inline_fallback += 1;
     }
-
     pub(crate) fn volume_delta_telemetry(&self) -> VolumeDeltaTelemetry {
         self.volume_deltas.telemetry()
     }
-
     pub(crate) fn note_volume_delta_inline_fallback(&self) {
         self.volume_deltas.note_inline_fallback();
     }
-
     pub(crate) fn wait_for_in_flight_volume_delta(&self, c: &str, max_wait: Duration) {
         self.volume_deltas.wait_while_in_flight(c, max_wait);
     }
-
     pub(crate) fn is_volume_delta_in_flight(&self, c: &str) -> bool {
         self.volume_deltas.is_in_flight(c)
     }
-
     pub(crate) fn claim_delta_for_maintenance(
         self: &Arc<Self>,
         c: &str,
@@ -1675,7 +1594,6 @@ impl UnifiedStore {
         (!def && mgr.backing_is_free() && !vd.heavy_sorted_cooldown_active() && vd.try_claim(c))
             .then(|| self.make_handoff(c))
     }
-
     #[cfg(test)]
     pub(crate) fn claim_volume_delta_handoff_for_test(
         self: &Arc<Self>,
@@ -1685,7 +1603,6 @@ impl UnifiedStore {
             .try_claim(c)
             .then(|| self.make_handoff(c))
     }
-
     #[cfg(test)]
     pub(crate) fn record_sparse_delta_phases_for_test(
         &self,
@@ -1697,33 +1614,27 @@ impl UnifiedStore {
     ) {
         self.volume_deltas.record_sparse_delta_phases(v, d, p, b, s);
     }
-
     #[cfg(test)]
     pub(crate) fn reset_delta_sample_clock_for_test(&self) {
         self.delta_sampled_ms.store(0, Ordering::Relaxed);
     }
-
     #[cfg(test)]
     pub(crate) fn record_recent_first_publication_for_test(&self, c: &str) {
         let now = crate::utils::now_unix_millis();
         self.first_publications.lock().note_started(c, now);
     }
-
     #[cfg(test)]
     pub(crate) fn expire_heavy_sorted_cooldown_for_test(&self) {
         let past = Instant::now().checked_sub(VOLUME_DELTA_HEAVY_SORTED_COOLDOWN);
         self.volume_deltas.state.lock().last_heavy_sorted_delta_at = past;
     }
-
     #[cfg(test)]
     pub(crate) fn heavy_sorted_cooldown_active_for_test(&self) -> bool {
         self.volume_deltas.heavy_sorted_cooldown_active()
     }
-
     pub(crate) fn note_volume_delta_pace_skipped_unrelated(&self) {
         self.volume_deltas.note_pace_skipped_unrelated();
     }
-
     pub(crate) fn admit_rows(&self, collection: &str, rows: usize, max_wait: Duration) -> bool {
         if rows <= ROWS_NOT_ANNOUNCED || ANNOUNCED_ROWS.with(|s| s.borrow().is_some()) {
             return true;
@@ -1766,7 +1677,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn announce_rows_without_room(&self, collection: &str, rows: usize) {
         if ANNOUNCED_ROWS.with(|s| s.borrow().is_some()) {
             return;
@@ -1778,19 +1688,16 @@ impl UnifiedStore {
             ANNOUNCED_ROWS.with(|s| *s.borrow_mut() = Some(a));
         }
     }
-
     fn announced_rows_limit(&self, c: &str) -> usize {
         let r = self.delta_room(c);
         r.rows
             .saturating_sub(STATEMENT_ROWS_RESERVED)
             .max(r.writers_wait)
     }
-
     pub(crate) fn checkpoint_makes_room(&self, collection: &str, saved: &SavedPoint) -> bool {
         let c = Self::canonical_collection(collection);
         self.volume_deltas.is_in_flight(c) || self.saved_point(c) != *saved
     }
-
     #[cfg(test)]
     pub(crate) fn note_room_event(&self, collection: &str, what: &str) {
         let c = Self::canonical_collection(collection);
@@ -1808,12 +1715,10 @@ impl UnifiedStore {
         );
         self.volume_deltas.room_events.lock().push(ev);
     }
-
     #[cfg(test)]
     pub(crate) fn room_events_for_test(&self) -> Vec<String> {
         self.volume_deltas.room_events.lock().clone()
     }
-
     pub(crate) fn saved_point(&self, collection: &str) -> SavedPoint {
         let vers = self.checkpoint_versions.read();
         let c = Self::canonical_collection(collection);
@@ -1822,7 +1727,6 @@ impl UnifiedStore {
                 .map(|v| (v.segments.clone(), v.deferred_rows.clone())),
         )
     }
-
     fn rows_of_next_delta(&self, c: &str, mgr: &Arc<SegmentManager>) -> Option<usize> {
         if mgr.backing_root_page().unwrap_or(0) == 0 {
             return None;
@@ -1833,7 +1737,6 @@ impl UnifiedStore {
                 .filter(|&r| r <= CHECKPOINT_MUTATIONS_MAX)
         })
     }
-
     pub(super) fn announced_rows_arrived(&self, c: &str, rows: usize) {
         ANNOUNCED_ROWS.with(|slot| {
             if let Some(a) = slot.borrow_mut().as_mut().filter(|a| {
@@ -1845,13 +1748,11 @@ impl UnifiedStore {
             }
         });
     }
-
     #[cfg(test)]
     pub(crate) fn announced_rows_for_test(&self, c: &str) -> usize {
         let s = self.volume_deltas.state.lock();
         s.announced_rows.get(c).copied().unwrap_or(0)
     }
-
     #[cfg(test)]
     pub(crate) fn next_checkpoint_is_a_delta_for_test(&self, c: &str) -> bool {
         let mgr = self.get_collection(c).expect("collection");
@@ -1865,7 +1766,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn pace_in_flight_volume_deltas(
         &self,
         touches: impl Fn(&str) -> bool,
@@ -1898,13 +1798,11 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn record_publication_lock_timings(&self, wait_us: u64, hold_us: u64) {
         self.first_publications
             .lock()
             .record_lock_timings(wait_us, hold_us);
     }
-
     fn matched_checkpoint_version(
         &self,
         name: &str,
@@ -1920,12 +1818,10 @@ impl UnifiedStore {
             Arc::clone(prev.deferred_rows.as_ref()?),
         ))
     }
-
     fn checkpoint_row_bound(&self, name: &str, mgr: &Arc<SegmentManager>) -> Option<usize> {
         let (segs, def) = self.matched_checkpoint_version(name, mgr)?;
         Some(mgr.checkpoint_row_bound(&segs)?.saturating_add(def.len()))
     }
-
     fn checkpoint_mutations(&self, c: &str, mgr: &Arc<SegmentManager>) -> u64 {
         let before: HashMap<u64, u64> = {
             let vers = self.checkpoint_versions.read();
@@ -1939,13 +1835,11 @@ impl UnifiedStore {
             .map(|(s, r)| r.saturating_sub(before.get(&s).copied().unwrap_or(0)))
             .sum()
     }
-
     pub(crate) fn mutations_since_checkpoint(&self, collection: &str) -> u64 {
         let c = Self::canonical_collection(collection);
         self.get_collection(c)
             .map_or(0, |m| self.checkpoint_mutations(c, &m))
     }
-
     pub(crate) fn note_volume_checkpoint(&self) -> Option<u64> {
         let now = crate::utils::now_unix_millis();
         let prev = self.volume_checkpoint_ms.swap(now, Ordering::Relaxed);
@@ -1960,7 +1854,6 @@ impl UnifiedStore {
         self.volume_warned_ms.store(now, Ordering::Relaxed);
         Some(apart / 1_000)
     }
-
     pub(crate) fn charge_maintenance(&self, collection: &str, rows: usize, before: u64) {
         if rows == 0 || self.pager.is_none() {
             return;
@@ -1974,7 +1867,6 @@ impl UnifiedStore {
         p.rows = p.rows.saturating_add(rows);
         sat_add(&mut p.mutations, muts);
     }
-
     fn checkpoint_pending_rows_at_most(
         &self,
         c: &str,
@@ -2015,7 +1907,6 @@ impl UnifiedStore {
         });
         rows
     }
-
     fn checkpoint_pending_rows(&self, c: &str, mgr: &Arc<SegmentManager>) -> Option<usize> {
         let (segs, def) = self.matched_checkpoint_version(c, mgr)?;
         #[cfg(test)]
@@ -2067,23 +1958,18 @@ impl DurableRows {
             sat_add(e, bytes);
         }
     }
-
     pub(super) fn has_cached_rows(&self) -> bool {
         !self.rows.is_empty()
     }
-
     pub(super) fn get_cached_row(&self, c: &str, id: EntityId) -> Option<&Vec<u8>> {
         self.rows.get(&(c.to_owned(), id))
     }
-
     pub(super) fn get_reference(&self, c: &str, id: EntityId) -> Option<WalRowReference> {
         self.references.get(c, id)
     }
-
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes + self.references.memory_bytes()
     }
-
     fn bytes_after_insert(&self, key: &(String, EntityId), cap: usize) -> usize {
         let prev = self.rows.get(key);
         let ov = key.0.len() + 128;
@@ -2094,7 +1980,6 @@ impl DurableRows {
             .saturating_add(cap)
             .saturating_add(extra)
     }
-
     fn forget_collection(&mut self, c: &str) {
         if self.collection_rows.remove(c).is_none() {
             return;
@@ -2111,7 +1996,6 @@ impl DurableRows {
         self.collection_rows.shrink_to_fit();
         self.bytes = self.bytes.saturating_sub(reclaimed);
     }
-
     fn insert_record(&mut self, c: &str, id: EntityId, rec: Vec<u8>, limit: usize) {
         let cap = rec.capacity();
         let standalone = cap.saturating_add(2 * (c.len() + 128));
@@ -2143,7 +2027,6 @@ impl DurableRows {
         }
         self.bytes = bytes;
     }
-
     fn remember(&mut self, c: &str, rec: Vec<u8>, limit: usize) {
         let Ok(frame) = reddb_file::decode_native_entity_record_frame(&rec) else {
             return;
@@ -2153,7 +2036,6 @@ impl DurableRows {
             self.insert_record(c, id, rec, limit);
         }
     }
-
     fn remember_preparsed(&mut self, c: &str, id: EntityId, rec: &[u8], limit: usize) {
         if rec.len().saturating_add(2 * (c.len() + 128)) <= limit {
             self.insert_record(c, id, rec.to_vec(), limit);
@@ -2250,7 +2132,6 @@ impl UnifiedStore {
         (!self.published_as_they_are(c, mgr, &missing, &ex))
             .then_some("a changed row has no retained WAL record")
     }
-
     fn published_as_they_are(
         &self,
         c: &str,
@@ -2288,7 +2169,6 @@ impl UnifiedStore {
             })
         })
     }
-
     pub(crate) fn checkpoint_delta_progress(
         &self,
         threshold: usize,
@@ -2312,7 +2192,6 @@ impl UnifiedStore {
         }
         Some((rows, wal))
     }
-
     fn checkpoint_rows_budget(&self) -> usize {
         let slots = self
             .config
@@ -2321,11 +2200,9 @@ impl UnifiedStore {
         let bytes = slots.saturating_mul(crate::storage::engine::PAGE_SIZE) / 32;
         bytes.clamp(16 * 1024, 8 * 1024 * 1024)
     }
-
     fn row_references_limit(&self) -> usize {
         (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
     }
-
     pub(super) fn remember_replayed_rows(&self, references: CheckpointWalBatch) {
         if self.pager.is_some() && self.commit.is_some() {
             let lim = self.row_references_limit();
@@ -2335,14 +2212,12 @@ impl UnifiedStore {
                 .remember(references, lim);
         }
     }
-
     pub(super) fn carry_replayed_rows_past_tail_cut(&self, generation: u64) {
         self.checkpoint_durable_rows
             .write()
             .references
             .carry_past_tail_cut(generation);
     }
-
     pub(super) fn remember_checkpoint_rows(
         &self,
         actions: Vec<StoreWalAction>,
@@ -2418,7 +2293,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(super) fn remember_precomputed_checkpoint_rows(
         &self,
         c: &str,
@@ -2444,7 +2318,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn checkpoint_deferred_rows(&self) -> DeferredRowsByCollection {
         let vers = self.checkpoint_versions.read();
         vers.iter()
@@ -2458,11 +2331,9 @@ impl UnifiedStore {
             })
             .collect()
     }
-
     pub(crate) fn wal_bytes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |c| c.wal_len())
     }
-
     pub(crate) fn reader_deferral_wal_bytes_max(&self) -> u64 {
         #[cfg(test)]
         {
@@ -2476,26 +2347,21 @@ impl UnifiedStore {
             .resident_memory_bytes_max
             .map_or(max, |l| max.min(l / 4))
     }
-
     pub(super) fn reader_wal_has_room(&self) -> bool {
         self.commit.is_some() && self.wal_bytes() < self.reader_deferral_wal_bytes_max()
     }
-
     pub(super) fn deferral_due(&self) -> bool {
         let u = *self.reader_deferrals.uncut.lock();
         u.is_some_and(|s| {
             s.checkpoints >= UNCUT_CHECKPOINTS_MAX || s.since.elapsed() >= UNCUT_AGE_MAX
         })
     }
-
     pub(super) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
         deferral == ReaderDeferral::Allowed && self.reader_wal_has_room()
     }
-
     pub(crate) fn checkpoint_may_defer_without_waiting(&self, deferral: ReaderDeferral) -> bool {
         self.may_defer_for_reader(deferral) && !self.deferral_due()
     }
-
     pub(crate) fn checkpoint_deferred_collections(&self) -> Vec<String> {
         let vers = self.checkpoint_versions.read();
         let mut out: Vec<_> = vers
@@ -2506,19 +2372,16 @@ impl UnifiedStore {
         out.sort();
         out
     }
-
     pub(super) fn note_reader_deferral(&self) {
         self.reader_deferrals
             .deferrals_total
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub(super) fn note_forced_publication(&self) {
         self.reader_deferrals
             .forced_total
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub(super) fn note_deferral_state(&self, collections: usize, wal_bytes: u64) {
         let d = &self.reader_deferrals;
         d.collections.store(collections as u64, Ordering::Relaxed);
@@ -2535,7 +2398,6 @@ impl UnifiedStore {
             },
         });
     }
-
     pub(crate) fn checkpoint_deferral_stats(&self) -> CheckpointDeferralStats {
         let d = &self.reader_deferrals;
         CheckpointDeferralStats {
@@ -2545,7 +2407,6 @@ impl UnifiedStore {
             retained_wal_bytes: d.wal_bytes.load(Ordering::Relaxed),
         }
     }
-
     pub(super) fn keep_checkpoint_rows_of(&self, kept: &HashSet<&str>) {
         let mut ret = self.checkpoint_durable_rows.write();
         let drops: Vec<_> = ret
@@ -2559,7 +2420,6 @@ impl UnifiedStore {
         }
         ret.references.retain_collections(kept);
     }
-
     pub(crate) fn lock_for_saved_answer(
         &self,
         rows: usize,
@@ -2570,14 +2430,12 @@ impl UnifiedStore {
         }
         self.vault_publication_lock.try_lock_for(w)
     }
-
     pub(crate) fn published_segments(&self, collection: &str) -> Option<Vec<(u64, u64)>> {
         self.checkpoint_versions
             .read()
             .get(collection)
             .map(|v| v.segments.clone())
     }
-
     pub(crate) fn projection_tree(
         &self,
         c: &str,
@@ -2598,7 +2456,6 @@ impl UnifiedStore {
         }
         Some(Arc::new(PagedCollection::new(Arc::clone(trees.get(c)?))))
     }
-
     pub(crate) fn take_primary_changes(&self, collection: &str) -> Option<PrimaryChanges> {
         self.checkpoint_versions
             .write()
@@ -2606,7 +2463,6 @@ impl UnifiedStore {
             .primary_changes
             .take()
     }
-
     fn maybe_exit_after_sparse_batch(&self) -> Result<(), StoreError> {
         #[cfg(debug_assertions)]
         if std::env::var_os("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH").is_some() {
@@ -2619,7 +2475,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_checkpoint_tree(
         &self,
@@ -2643,7 +2498,6 @@ impl UnifiedStore {
         }
         self.apply_sparse_checkpoint_tree(c, mgr, tree, prev, cur, &Default::default())
     }
-
     pub(super) fn apply_sparse_checkpoint_tree(
         &self,
         c: &str,
@@ -2657,7 +2511,6 @@ impl UnifiedStore {
             c, mgr, tree, prev, cur, removed, None, None, None, None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_sparse_checkpoint_tree_with(
         &self,
@@ -2991,23 +2844,18 @@ mod reader_deferral_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const SAMPLE_BLOBS: &[(u64, u64)] = &[(1, 1), (40, 40), (41, 41), (320, 320), (640, 640)];
-
     fn temp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         (dir, path)
     }
-
     fn eid(id: u64) -> EntityId {
         EntityId::new(id)
     }
-
     fn epoch(s: &UnifiedStore) -> u64 {
         s.ownership_active_epoch.load(Ordering::Acquire)
     }
-
     fn ov_pages(s: &UnifiedStore) -> (u64, u64, u64) {
         let t = s.volume_delta_telemetry();
         (
@@ -3016,7 +2864,6 @@ mod tests {
             t.off_lock_overflow_pages_reclaimed,
         )
     }
-
     fn open_paged_opts(
         path: &Path,
         mib: u64,
@@ -3034,14 +2881,12 @@ mod tests {
         }
         o
     }
-
     fn open_paged_rt(path: &Path, mib: u64, grouped: bool) -> crate::RedDBRuntime {
         let o = open_paged_opts(path, mib, true, grouped);
         let mut rt = crate::RedDBRuntime::with_options(o).unwrap();
         rt.stop_background_tasks_for_test();
         rt
     }
-
     fn shutdown_scrub(rt: crate::RedDBRuntime, path: &Path, assert_final: bool) {
         let res = rt.graceful_shutdown(false).unwrap();
         if assert_final {
@@ -3050,7 +2895,6 @@ mod tests {
         drop(rt);
         b114b2_assert_scrub_clean(path);
     }
-
     fn insert_id_n(rt: &crate::RedDBRuntime, t: &str, rows: usize, step: usize, same: bool) {
         for s in (0..rows).step_by(step) {
             let vs: Vec<_> = (s..(s + step).min(rows))
@@ -3059,7 +2903,6 @@ mod tests {
             rt.exec(&format!("INSERT INTO {t} (id, n) VALUES {}", vs.join(", ")));
         }
     }
-
     #[test]
     fn the_bound_on_pending_rows_is_never_below_the_rows() {
         let (_dir, path) = temp_path("pending.rdb");
@@ -3103,7 +2946,6 @@ mod tests {
         rt.checkpoint().unwrap();
         assert_eq!(pending(), 0);
     }
-
     #[test]
     fn a_delta_takes_fewer_rows_with_more_indexes_and_never_none() {
         const MIB: u64 = 1024 * 1024;
@@ -3130,7 +2972,6 @@ mod tests {
             }
         }
     }
-
     fn update_a_table_with_indexes(
         indexes: usize,
         sparse: usize,
@@ -3229,33 +3070,27 @@ mod tests {
         shutdown_scrub(rt, &path, true);
         (cps, copied)
     }
-
     #[test]
     fn updates_of_a_table_with_fourteen_index_trees_never_copy_it() {
         updates_never_copy_it(12, 256);
     }
-
     #[test]
     fn updates_of_a_table_with_twenty_four_index_trees_never_copy_it() {
         updates_never_copy_it(22, 256);
     }
-
     #[test]
     fn updates_of_a_table_with_twenty_four_index_trees_and_more_memory_never_copy_it() {
         updates_never_copy_it(22, 2_048);
     }
-
     fn updates_never_copy_it(sparse: usize, mib: u64) {
         let (cps, copied) = update_a_table_with_indexes(1, sparse, mib, 8, 8_000);
         assert!(copied.is_empty() && cps >= 1);
     }
-
     #[test]
     fn long_index_keys_copy_a_table_once_at_most() {
         let (cps, copied) = update_a_table_with_indexes(2, 0, 256, 500, 13_000);
         assert!(cps >= 2 && copied.len() <= 1);
     }
-
     #[test]
     fn transactions_do_not_count_the_rows_of_a_delta_again_and_again() {
         let (_dir, path) = temp_path("counted.rdb");
@@ -3293,7 +3128,6 @@ mod tests {
         assert_eq!(cps, 1);
         assert!(samples >= 20 && counted <= samples / 2);
     }
-
     #[test]
     fn b129_vector_metadata_paces_at_distinct_row_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -3375,7 +3209,6 @@ mod tests {
             shutdown_scrub(rt, &path, true);
         }
     }
-
     #[test]
     fn physical_changes_only_shift_groups_from_first_insert_or_removal() {
         let c = PrimaryChanges {
@@ -3393,20 +3226,17 @@ mod tests {
         assert!(!c.unchanged(Some(119), 120));
         assert!(!c.unchanged(Some(120), 160));
     }
-
     fn record(id: u64, payload_bytes: usize) -> Vec<u8> {
         let v = vec![Value::text("p".repeat(payload_bytes))];
         let mut e = UnifiedEntity::table_row(eid(id), "rows", id, v);
         (e.created_at, e.updated_at) = (0, 0);
         UnifiedStore::serialize_entity_record(&e, None, STORE_VERSION_V11)
     }
-
     fn oversized_rec(id: u64, payload: usize, limit: usize) -> Vec<u8> {
         let mut r = record(id, payload);
         r.reserve_exact(limit + 1);
         r
     }
-
     #[test]
     fn row_capacity_eviction_keeps_accepting_exact_wal_images() {
         let (mut ret, lim) = (DurableRows::default(), 8 * 1024 * 1024);
@@ -3418,7 +3248,6 @@ mod tests {
         let last = record(1025, 16);
         assert_eq!(ret.get_cached_row("rows", eid(1025)), Some(&last));
     }
-
     #[test]
     fn byte_capacity_and_oversized_images_do_not_disable_later_retention() {
         let (mut ret, lim) = (DurableRows::default(), 16 * 1024);
@@ -3437,7 +3266,6 @@ mod tests {
         let r202 = record(202, 16);
         assert_eq!(ret.get_cached_row("rows", eid(202)), Some(&r202));
     }
-
     fn check_unrelated_pressure(lim: usize, payload: usize, n: u64, sz: usize, oversized: bool) {
         let (mut ret, exp) = (DurableRows::default(), record(1, payload));
         ret.remember("payload", exp.clone(), lim);
@@ -3452,17 +3280,14 @@ mod tests {
             assert!(ret.memory_bytes() <= lim);
         }
     }
-
     #[test]
     fn unrelated_row_pressure_preserves_earlier_exact_images() {
         check_unrelated_pressure(8 * 1024 * 1024, 4096, 1100, 16, false);
     }
-
     #[test]
     fn unrelated_byte_pressure_and_oversized_images_preserve_earlier_proofs() {
         check_unrelated_pressure(16 * 1024, 16, 200, 256, true);
     }
-
     #[test]
     fn first_publication_tracker_busy_backoff_hysteresis_and_attempt_cap() {
         let (mut tr, t0, c) = (FirstPublicationTracker::default(), 1_000_000u64, "accounts");
@@ -3490,7 +3315,6 @@ mod tests {
         assert_eq!(tr.note_finished(c, true).installed, 1);
         assert_eq!(tr.try_claim(c, t2 + w * 2), None);
     }
-
     #[test]
     fn overlapping_staging_first_publication_guards_keep_isolated_watermarks() {
         let (_dir, path) = temp_path("overlapping_guards.rdb");
@@ -3525,7 +3349,6 @@ mod tests {
         drop(g1);
         assert!(!st.volume_deltas.has_in_flight_staging());
     }
-
     fn b114b2_incompressible_body(seed: u64) -> String {
         let mut out = [0u8; 9_216];
         let mut h = blake3::Hasher::new();
@@ -3542,7 +3365,6 @@ mod tests {
         }
         s
     }
-
     fn b114b2_insert_blobs(rt: &crate::RedDBRuntime, range: std::ops::Range<u64>) {
         let ids: Vec<u64> = range.collect();
         for ch in ids.chunks(32) {
@@ -3556,29 +3378,24 @@ mod tests {
             ));
         }
     }
-
     fn b114b2_seed_blobs(rt: &crate::RedDBRuntime) {
         rt.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)");
         b114b2_insert_blobs(rt, 1..41);
         rt.checkpoint().unwrap();
         b114b2_insert_blobs(rt, 41..641);
     }
-
     fn seeded_blobs_rt(path: &Path) -> crate::RedDBRuntime {
         let rt = open_paged_rt(path, 256, true);
         b114b2_seed_blobs(&rt);
         rt
     }
-
     fn prepare_16m(s: &UnifiedStore) -> super::super::PreparedPrimary {
         s.prepare_paced_primary(16 * 1024 * 1024).unwrap().unwrap()
     }
-
     fn b114b2_assert_scrub_clean(path: &Path) {
         let r = crate::storage::compact::scrub_paged(path).unwrap();
         assert!(r.trees.findings.is_empty() && r.unclassified_pages == 0);
     }
-
     fn b114b2_verify_reopened(path: &Path, count: i64, checks: &[(u64, u64)], cp: bool) {
         let rt = open_paged_rt(path, 256, true);
         let cnt = rt.rows("SELECT COUNT(*) AS c FROM blobs")[0]
@@ -3596,12 +3413,10 @@ mod tests {
         }
         shutdown_scrub(rt, path, false);
     }
-
     fn persist_prepared(s: &UnifiedStore, p: &super::super::PreparedPrimary) {
         s.persist_checkpoint(false, Some(p), ReaderDeferral::Never, None, &HashMap::new())
             .unwrap();
     }
-
     #[test]
     fn b114b2_offlock_overflow_prewrite_attaches_and_reopens_clean() {
         let (_dir, path) = temp_path("b114b2_attach.rdb");
@@ -3616,7 +3431,6 @@ mod tests {
         }
         b114b2_verify_reopened(&path, 640, SAMPLE_BLOBS, false);
     }
-
     #[test]
     fn b114b2_superseded_and_registry_reclaimed_prewritten_pages_stay_clean() {
         let (_dir, path) = temp_path("b114b2_reclaim.rdb");
@@ -3649,7 +3463,6 @@ mod tests {
         checks.extend([(41, 41), (645, 645), (646, 646), (1245, 1245)]);
         b114b2_verify_reopened(&path, 1245, &checks, false);
     }
-
     #[test]
     fn a_catalog_change_gets_past_a_checkpoint_that_prepares_large_rows() {
         use std::sync::mpsc;
@@ -3684,7 +3497,6 @@ mod tests {
         rt.checkpoint().unwrap();
         shutdown_scrub(rt, &path, false);
     }
-
     fn with_prepared_large_rows(
         path: &Path,
     ) -> (crate::RedDBRuntime, Option<super::super::PreparedPrimary>) {
@@ -3696,7 +3508,6 @@ mod tests {
         assert_ne!(epoch(&s), 0);
         (rt, prep)
     }
-
     fn assert_saves_and_keeps(rt: crate::RedDBRuntime, path: &Path, fresh: usize) {
         rt.checkpoint().unwrap();
         for (t, rows) in [("blobs", 640), ("fresh", fresh)] {
@@ -3706,7 +3517,6 @@ mod tests {
         assert_eq!(epoch(&rt.db().store()), 0);
         shutdown_scrub(rt, path, false);
     }
-
     #[test]
     fn a_table_is_copied_while_another_checkpoint_has_large_rows_prepared() {
         let (_dir, path) = temp_path("copy.rdb");
@@ -3720,7 +3530,6 @@ mod tests {
         drop((prep, s));
         assert_saves_and_keeps(rt, &path, 2_000);
     }
-
     #[test]
     fn a_count_is_built_while_a_checkpoint_has_large_rows_prepared() {
         let (_dir, path) = temp_path("count.rdb");
@@ -3733,7 +3542,6 @@ mod tests {
         drop((build, prep, s));
         assert_saves_and_keeps(rt, &path, 0);
     }
-
     #[test]
     fn b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch() {
         let (_dir, path) = temp_path("b114b2_crash.rdb");

@@ -33,7 +33,6 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
         });
     }
     model.fit(&examples);
-
     let db = rt.db();
     let hyperparams = r#"{"kind":"logreg"}"#.to_string();
     let version = ModelVersion {
@@ -154,7 +153,6 @@ fn model_register_then_classify_roundtrip() {
     }
     model.fit(&examples);
     let weights_json = model.to_json();
-
     let q = rt.runtime();
     let sql = format!(
         "SELECT MODEL_REGISTER('sql_reg_model', 'logreg', '{}') AS v",

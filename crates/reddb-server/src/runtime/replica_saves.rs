@@ -62,7 +62,6 @@ mod tests {
     use crate::{GrpcServerOptions, RedDBGrpcServer};
     use std::path::Path;
     use std::sync::Arc;
-
     fn open(path: &Path, replication: ReplicationConfig) -> crate::api::RedDBResult<RedDBRuntime> {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -72,7 +71,6 @@ mod tests {
                 .with_replica_loop_enabled(false),
         )
     }
-
     #[test]
     fn a_wave_ends_before_it_has_too_many_rows() {
         let change = |rows: usize| {
@@ -92,7 +90,6 @@ mod tests {
         assert_eq!(of(&[5_000, 5_000]), [(0, 1), (1, 2)]);
         assert_eq!(of(&[1, 5_000, 1]), [(0, 1), (1, 2), (2, 3)]);
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replica_saves_before_a_table_has_to_be_copied() {
         const ROWS: i64 = 40_000;
@@ -123,7 +120,6 @@ mod tests {
         let path = folder.path().join("replica.rdb");
         let replica = open(&path, config.clone()).expect("");
         replica.start_replica_loop(endpoint);
-
         let (writer, reader) = (primary.clone(), replica.clone());
         tokio::task::spawn_blocking(move || {
             let run = |sql: &str| {
@@ -150,7 +146,6 @@ mod tests {
             for table in TABLES {
                 assert_eq!(store.why_next_save_copies(table), None);
             }
-
             for from in (0..GONE).step_by(500) {
                 let gone = format!("WHERE id >= {from} AND id < {}", from + 500);
                 run(&format!("DELETE FROM one {gone}"));
@@ -169,7 +164,6 @@ mod tests {
         })
         .await
         .expect("");
-
         replica.stop_replica_loop();
         task.abort();
         drop(replica);

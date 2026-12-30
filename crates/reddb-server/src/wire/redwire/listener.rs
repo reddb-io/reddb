@@ -110,7 +110,6 @@ pub async fn start_redwire_unix_listener(
     runtime: Arc<RedDBRuntime>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::net::UnixListener;
-
     let path: &str = socket_path.strip_prefix("unix://").unwrap_or(socket_path);
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
@@ -290,7 +289,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn configured_listener_accepts_the_same_runtime_authority() {
         let config = crate::auth::AuthConfig {

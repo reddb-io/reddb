@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_create_timeseries_roundtrips(s in timeseries_grammar::create_timeseries_stmt()) {
         harness::roundtrip_property::<TimeseriesParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "create timeseries did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_create_hypertable_roundtrips(s in timeseries_grammar::create_hypertable_stmt()) {
         harness::roundtrip_property::<TimeseriesParser>(&s);
@@ -39,7 +37,6 @@ proptest! {
             "create hypertable did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_chunk_interval_units_roundtrip(
         s in timeseries_grammar::chunk_interval_focused_stmt()
@@ -50,7 +47,6 @@ proptest! {
             "chunk interval focused stmt did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_retention_clause_roundtrip(
         s in timeseries_grammar::retention_focused_stmt()
@@ -61,7 +57,6 @@ proptest! {
             "retention focused stmt did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_continuous_aggregate_roundtrips(
         s in timeseries_grammar::continuous_aggregate_stmt()
@@ -72,7 +67,6 @@ proptest! {
             "continuous aggregate did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_timeseries_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -86,7 +80,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<TimeseriesParser>(&s);
     }
-
     #[test]
     fn proptest_timeseries_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {

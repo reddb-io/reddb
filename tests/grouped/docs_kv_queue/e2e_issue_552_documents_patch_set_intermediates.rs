@@ -59,7 +59,6 @@ fn http_patch_set_on_nested_body_path_creates_intermediate_object() {
         "issue552_set_intermediates",
         json!({ "event_type": "login", "attempts": 1 }),
     );
-
     let (status, patched) = http_request(
         &addr,
         "PATCH",
@@ -71,7 +70,6 @@ fn http_patch_set_on_nested_body_path_creates_intermediate_object() {
         })),
     );
     assert_eq!(status, 200);
-
     let fetched = fetch_document(&addr, "issue552_set_intermediates", id);
     assert_eq!(
         fetched["data"]["named"]["body"]["meta"]["ip"],
@@ -94,7 +92,6 @@ fn http_patch_unset_on_missing_path_is_noop_success() {
         json!({ "event_type": "logout", "attempts": 2 }),
     );
     let before = fetch_document(&addr, "issue552_unset_missing", id);
-
     let (status, patched) = http_request(
         &addr,
         "PATCH",
@@ -107,7 +104,6 @@ fn http_patch_unset_on_missing_path_is_noop_success() {
         })),
     );
     assert_eq!(status, 200);
-
     let after = fetch_document(&addr, "issue552_unset_missing", id);
     assert_eq!(
         after["data"]["named"]["body"],
@@ -124,7 +120,6 @@ fn http_patch_array_positional_path_rejected_with_clear_error() {
         "issue552_array_position",
         json!({ "tags": ["alpha", "beta"] }),
     );
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -157,7 +152,6 @@ fn sql_update_documents_set_creates_missing_top_level_body_field() {
         r#"INSERT INTO issue552_sql_patch DOCUMENT
            VALUES ({"event_type":"login","attempts":1})"#,
     );
-
     let updated = rt.exec(
         "UPDATE issue552_sql_patch SET status = 'reviewed' \
              WHERE event_type = 'login' RETURNING event_type, attempts, status",

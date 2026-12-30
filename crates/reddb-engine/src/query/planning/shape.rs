@@ -113,13 +113,11 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         }
         None => None,
     };
-
     let select_items = query
         .select_items
         .iter()
         .map(|item| parameterize_select_item(item, next_index))
         .collect::<Option<Vec<_>>>()?;
-
     let where_expr = query
         .where_expr
         .as_ref()
@@ -130,7 +128,6 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
                 .as_ref()
                 .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
         });
-
     let group_by_exprs = if !query.group_by_exprs.is_empty() {
         query
             .group_by_exprs
@@ -140,7 +137,6 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
     } else {
         Vec::new()
     };
-
     let having_expr = query
         .having_expr
         .as_ref()
@@ -151,13 +147,11 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
                 .as_ref()
                 .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
         });
-
     let order_by = query
         .order_by
         .iter()
         .map(|clause| parameterize_order_by(clause, next_index))
         .collect::<Option<Vec<_>>>()?;
-
     Some(TableQuery {
         table: query.table.clone(),
         source,
@@ -1825,7 +1819,6 @@ mod tests {
     use super::*;
     use reddb_rql::ast::{BinOp, FieldRef, SelectItem, TableQuery};
     use reddb_rql::modes::parse_multi;
-
     #[test]
     fn table_shape_round_trips_with_new_binds() {
         let query = QueryExpr::Table(TableQuery {
@@ -1857,17 +1850,14 @@ mod tests {
             }),
             ..Default::default()
         });
-
         let prepared = parameterize_query_expr(&query).unwrap();
         assert_eq!(prepared.parameter_count, 1);
-
         let rebound = bind_parameterized_query(
             &prepared.shape,
             &[Value::Integer(42)],
             prepared.parameter_count,
         )
         .unwrap();
-
         let QueryExpr::Table(bound_table) = rebound else {
             panic!();
         };
@@ -1879,7 +1869,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn user_param_binding_preserves_literal_projection_columns() {
         let query = parse_multi("SELECT $1").unwrap();
@@ -1892,7 +1881,6 @@ mod tests {
             vec![Projection::Column("LIT:42".into())]
         );
     }
-
     #[test]
     fn folded_negative_literals_preserve_sign_on_rebind() {
         let update = parse_multi("UPDATE ledger SET delta = -5 WHERE amount = -10").unwrap();

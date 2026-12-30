@@ -18,7 +18,6 @@ impl PagedIndexSalvageReport {
     pub fn machine_json(&self) -> String {
         self.json_with(self.lost_pages)
     }
-
     pub(super) fn json_with(&self, lost_pages: u64) -> String {
         let indexes: Vec<_> = self
             .indexes
@@ -93,7 +92,6 @@ impl PagedCollectionSalvageReport {
     pub fn machine_json(&self) -> String {
         self.json_with(self.lost_pages)
     }
-
     pub(super) fn json_with(&self, lost_pages: u64) -> String {
         let collections: Vec<_> = self
             .collections

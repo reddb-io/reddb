@@ -19,7 +19,6 @@ use tokio::net::{TcpListener, TcpStream};
 async fn start_server() -> (SocketAddr, Arc<RedDBRuntime>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
     let addr = listener.local_addr().expect("");
-
     let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     let rt_for_listener = runtime.clone();
     let handle = tokio::spawn(async move {
@@ -79,7 +78,6 @@ async fn wait_for_started(
 async fn wait_returns_empty_after_budget_over_redwire() {
     let (addr, runtime, _server) = start_server().await;
     let mut client = connect(addr).await;
-
     client.query("CREATE QUEUE qrw_empty").await.expect("");
     client
         .query("QUEUE GROUP CREATE qrw_empty workers")
@@ -91,17 +89,14 @@ async fn wait_returns_empty_after_budget_over_redwire() {
         .await
         .expect("");
     let elapsed = started.elapsed();
-
     assert!(result.affected == 0);
     assert!(elapsed >= Duration::from_millis(900));
     assert!(elapsed < Duration::from_secs(3));
-
     let (started_n, woken, timed_out, cancelled) = wait_counts(&runtime, "qrw_empty");
     assert_eq!(started_n, 1);
     assert_eq!(timed_out, 1);
     assert_eq!(woken, 0);
     assert_eq!(cancelled, 0);
-
     client.close().await.ok();
 }
 
@@ -124,7 +119,6 @@ async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
         .await
         .expect("");
     setup.close().await.ok();
-
     let mut waiter = connect(addr).await;
     let mut producer = connect(addr).await;
     let rt_for_producer = runtime.clone();
@@ -137,7 +131,6 @@ async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
             .await
             .expect("");
     });
-
     let started = Instant::now();
     let sql = "QUEUE READ qrw_wake GROUP workers CONSUMER c1 COUNT 1 WAIT 5s";
     if legacy_query {
@@ -148,13 +141,11 @@ async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
     }
     let elapsed = started.elapsed();
     producer_task.await.expect("");
-
     assert!(elapsed < Duration::from_secs(4));
     let (started_n, woken, timed_out, _cancelled) = wait_counts(&runtime, "qrw_wake");
     assert_eq!(started_n, 1);
     assert_eq!(woken, 1);
     assert_eq!(timed_out, 0);
-
     waiter.close().await.ok();
 }
 
@@ -162,7 +153,6 @@ async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
 async fn wait_above_server_cap_is_rejected_over_redwire() {
     let (addr, runtime, _server) = start_server().await;
     let mut client = connect(addr).await;
-
     client.query("CREATE QUEUE qrw_cap").await.expect("");
     client
         .query("QUEUE GROUP CREATE qrw_cap workers")
@@ -174,7 +164,6 @@ async fn wait_above_server_cap_is_rejected_over_redwire() {
         .await
         .expect_err("WAIT above the cap must surface as an Error frame");
     let elapsed = started.elapsed();
-
     assert_eq!(err.code, ErrorCode::Engine);
     let msg = format!("{err}");
     assert!(msg.contains("queue.max_wait_ms"));
@@ -182,7 +171,6 @@ async fn wait_above_server_cap_is_rejected_over_redwire() {
     assert!(elapsed < Duration::from_millis(500));
     let (started_n, _, _, _) = wait_counts(&runtime, "qrw_cap");
     assert_eq!(started_n, 0);
-
     client.close().await.ok();
 }
 
@@ -205,7 +193,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
         .await
         .expect("");
     setup.close().await.ok();
-
     let mut waiter = connect(addr).await;
     let cancel_rt = runtime.clone();
     let cancel_task = tokio::spawn(async move {
@@ -213,7 +200,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
         assert!(parked);
         cancel_rt.queue_wait_registry().cancel_all();
     });
-
     let started = Instant::now();
     let sql = "QUEUE READ qrw_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s";
     let error = if legacy_query {
@@ -228,7 +214,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
     assert!(error.message.contains("QUEUE READ WAIT cancelled"));
     let elapsed = started.elapsed();
     cancel_task.await.expect("");
-
     assert!(elapsed < Duration::from_secs(4));
     let (started_n, woken, timed_out, cancelled) = wait_counts(&runtime, "qrw_cancel");
     assert_eq!(started_n, 1);

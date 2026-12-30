@@ -137,7 +137,6 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(child);
-
     let runtime = open(&path);
     verify_vectors(&runtime, name, VECTOR_COLLECTIONS + 1);
     let store = runtime.db().store();
@@ -165,7 +164,6 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
     add_vectors(&runtime, name, VECTOR_COLLECTIONS);
     drop(store);
     close_and_scrub(runtime, &path);
-
     let runtime = open(&path);
     verify_healthy(&runtime);
     verify_vectors(&runtime, name, VECTOR_COLLECTIONS + 1);
@@ -206,7 +204,6 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
         store.persist().expect("");
         assert!(store.read_native_vector_artifact_store(page_id).is_err());
     }
-
     let runtime = open(&path);
     verify_vectors(&runtime, vectors, 3);
     add_vectors(&runtime, vectors, 3);

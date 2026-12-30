@@ -91,7 +91,6 @@ impl HistogramCell {
         self.sum_ms.fetch_add(value_ms, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
     }
-
     fn snapshot(&self) -> WaitDurationHistogram {
         WaitDurationHistogram {
             bucket_counts: self
@@ -129,11 +128,9 @@ impl QueueTelemetryCounters {
             .value
             .fetch_add(n, Ordering::Relaxed);
     }
-
     pub(crate) fn record_acked(&self, queue: &str, group: &str, mode: &str) {
         self.record_acked_many(queue, group, mode, 1);
     }
-
     pub(crate) fn record_acked_many(&self, queue: &str, group: &str, mode: &str, n: u64) {
         if n == 0 {
             return;
@@ -145,7 +142,6 @@ impl QueueTelemetryCounters {
             .value
             .fetch_add(n, Ordering::Relaxed);
     }
-
     pub(crate) fn record_nacked(
         &self,
         queue: &str,
@@ -165,28 +161,24 @@ impl QueueTelemetryCounters {
             .value
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn delivered_snapshot(&self) -> Vec<((String, String, String), u64)> {
         let map = self.delivered.lock().unwrap_or_else(|p| p.into_inner());
         map.iter()
             .map(|(k, v)| (k.clone(), v.value.load(Ordering::Relaxed)))
             .collect()
     }
-
     pub(crate) fn acked_snapshot(&self) -> Vec<((String, String, String), u64)> {
         let map = self.acked.lock().unwrap_or_else(|p| p.into_inner());
         map.iter()
             .map(|(k, v)| (k.clone(), v.value.load(Ordering::Relaxed)))
             .collect()
     }
-
     pub(crate) fn nacked_snapshot(&self) -> Vec<((String, String, String, &'static str), u64)> {
         let map = self.nacked.lock().unwrap_or_else(|p| p.into_inner());
         map.iter()
             .map(|(k, v)| (k.clone(), v.value.load(Ordering::Relaxed)))
             .collect()
     }
-
     pub(crate) fn record_wait_started(&self, scope: &str, queue: &str) {
         let key = (scope.to_string(), queue.to_string());
         let mut map = self.wait_started.lock().unwrap_or_else(|p| p.into_inner());
@@ -195,7 +187,6 @@ impl QueueTelemetryCounters {
             .value
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn record_wait_outcome(
         &self,
         scope: &str,
@@ -219,7 +210,6 @@ impl QueueTelemetryCounters {
         let mut h = self.wait_duration.lock().unwrap_or_else(|p| p.into_inner());
         h.entry(key).or_default().observe(duration_ms);
     }
-
     fn pair_snapshot(
         map: &Mutex<BTreeMap<(String, String), CounterCell>>,
     ) -> Vec<((String, String), u64)> {
@@ -228,23 +218,18 @@ impl QueueTelemetryCounters {
             .map(|(k, v)| (k.clone(), v.value.load(Ordering::Relaxed)))
             .collect()
     }
-
     pub(crate) fn wait_started_snapshot(&self) -> Vec<((String, String), u64)> {
         Self::pair_snapshot(&self.wait_started)
     }
-
     pub(crate) fn wait_woken_snapshot(&self) -> Vec<((String, String), u64)> {
         Self::pair_snapshot(&self.wait_woken)
     }
-
     pub(crate) fn wait_timed_out_snapshot(&self) -> Vec<((String, String), u64)> {
         Self::pair_snapshot(&self.wait_timed_out)
     }
-
     pub(crate) fn wait_cancelled_snapshot(&self) -> Vec<((String, String), u64)> {
         Self::pair_snapshot(&self.wait_cancelled)
     }
-
     pub(crate) fn wait_duration_snapshot(&self) -> Vec<((String, String), WaitDurationHistogram)> {
         let map = self.wait_duration.lock().unwrap_or_else(|p| p.into_inner());
         map.iter().map(|(k, v)| (k.clone(), v.snapshot())).collect()
@@ -254,7 +239,6 @@ impl QueueTelemetryCounters {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn delivered_accumulates_per_label_set() {
         let c = QueueTelemetryCounters::default();
@@ -268,7 +252,6 @@ mod tests {
         assert_eq!(by_group["workers"], 3);
         assert_eq!(by_group["audit"], 1);
     }
-
     #[test]
     fn wait_started_and_outcomes_increment_independently() {
         let c = QueueTelemetryCounters::default();
@@ -278,28 +261,22 @@ mod tests {
         c.record_wait_outcome("", "q1", WaitOutcomeLabel::Woken, 42);
         c.record_wait_outcome("", "q1", WaitOutcomeLabel::Timeout, 200);
         c.record_wait_outcome("", "q2", WaitOutcomeLabel::Cancelled, 5);
-
         let started: BTreeMap<_, _> = c.wait_started_snapshot().into_iter().collect();
         assert_eq!(started[&("".to_string(), "q1".to_string())], 2);
         assert_eq!(started[&("".to_string(), "q2".to_string())], 1);
-
         let woken: BTreeMap<_, _> = c.wait_woken_snapshot().into_iter().collect();
         assert_eq!(woken[&("".to_string(), "q1".to_string())], 1);
         assert!(!woken.contains_key(&("".to_string(), "q2".to_string())));
-
         let timed: BTreeMap<_, _> = c.wait_timed_out_snapshot().into_iter().collect();
         assert_eq!(timed[&("".to_string(), "q1".to_string())], 1);
-
         let cancelled: BTreeMap<_, _> = c.wait_cancelled_snapshot().into_iter().collect();
         assert_eq!(cancelled[&("".to_string(), "q2".to_string())], 1);
     }
-
     #[test]
     fn wait_duration_histogram_buckets_observations_correctly() {
         let c = QueueTelemetryCounters::default();
         c.record_wait_outcome("", "q", WaitOutcomeLabel::Woken, 42);
         c.record_wait_outcome("", "q", WaitOutcomeLabel::Timeout, 750);
-
         let hist: BTreeMap<_, _> = c.wait_duration_snapshot().into_iter().collect();
         let h = &hist[&("".to_string(), "q".to_string())];
         assert_eq!(h.count, 2);
@@ -311,7 +288,6 @@ mod tests {
         assert_eq!(h.bucket_counts[4], 2);
         assert_eq!(h.bucket_counts[7], 2);
     }
-
     #[test]
     fn nacked_separates_by_outcome() {
         let c = QueueTelemetryCounters::default();

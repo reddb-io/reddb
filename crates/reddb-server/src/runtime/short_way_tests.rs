@@ -46,7 +46,6 @@ impl Client {
             _ => [true, true],
         }
     }
-
     async fn run(&mut self, sql: &str, values: &[i64]) {
         let list = values.iter().map(i64::to_string).collect::<Vec<_>>();
         let list = list.join(",");
@@ -236,14 +235,12 @@ async fn clients(runtime: &Arc<RedDBRuntime>) -> Vec<(&'static str, Client)> {
     let grpc = RedDbClient::connect(format!("http://{grpc}"))
         .await
         .unwrap();
-
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let wire = listener.local_addr().unwrap();
     let served = Arc::clone(runtime);
     tokio::spawn(async move {
         let _ = crate::wire::redwire::start_redwire_listener_on(listener, served).await;
     });
-
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg = listener.local_addr().unwrap();
     let served = Arc::clone(runtime);
@@ -254,7 +251,6 @@ async fn clients(runtime: &Arc<RedDBRuntime>) -> Vec<(&'static str, Client)> {
     tokio::spawn(async move {
         let _ = crate::wire::postgres::start_pg_wire_listener_on(listener, config, served).await;
     });
-
     let http = crate::server::RedDBServer::new(runtime.as_ref().clone());
     let session = || EmbeddedRpcSession::new(Arc::clone(runtime));
     vec![

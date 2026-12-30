@@ -173,7 +173,6 @@ fn sparse_checkpoint_with_pending_writer_survives_process_exit() {
 #[test]
 fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     struct ClearConnection;
     impl Drop for ClearConnection {
         fn drop(&mut self) {
@@ -222,7 +221,6 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
         );
         assert!(reads < limit);
     };
-
     set_current_connection_id(101);
     runtime.exec("BEGIN");
     runtime.exec("UPDATE pending_payload SET n=9 WHERE id=1");
@@ -233,7 +231,6 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     runtime.exec("ROLLBACK");
     set_current_connection_id(202);
     bounded_checkpoint("rollback visibility", 128);
-
     set_current_connection_id(303);
     runtime.exec("BEGIN");
     runtime.exec("UPDATE pending_payload SET n=3 WHERE id=3");
@@ -245,7 +242,6 @@ fn sparse_checkpoint_tracks_pending_commit_and_rollback_without_scanning_history
     bounded_checkpoint("committed visibility without a new row mutation", 128);
     drop(runtime);
     clear_current_connection_id();
-
     let recovered = RedDBRuntime::with_options(options()).expect("");
     for (id, expected) in [(1, 0), (2, 2), (3, 3)] {
         let read = recovered.exec(&format!("SELECT n FROM pending_payload WHERE id={id}"));

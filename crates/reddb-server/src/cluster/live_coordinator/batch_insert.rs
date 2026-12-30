@@ -201,7 +201,6 @@ impl LiveClusterCoordinator {
         }
         BlockedBatch { coord: self, keys }
     }
-
     pub(super) fn batch_waiting(&self, range: &RangeOwnership) -> bool {
         let waiting = self.blocked_batches.lock();
         !waiting.is_empty()
@@ -210,7 +209,6 @@ impl LiveClusterCoordinator {
                 range.range_id().value(),
             ))
     }
-
     pub(super) fn blocks_batch(&self, range: &RangeOwnership) -> bool {
         self.batch_waiting(range)
             || self.supervisor.peer_pending_write(
@@ -220,7 +218,6 @@ impl LiveClusterCoordinator {
                 Duration::from_millis(self.config.failover_unreachable_ms),
             )
     }
-
     fn batch_probes(
         &self,
         catalog: &ShardOwnershipCatalog,
@@ -242,7 +239,6 @@ impl LiveClusterCoordinator {
         }
         Some(peers)
     }
-
     pub(super) fn group_insert(
         &self,
         collection: &CollectionId,
@@ -268,7 +264,6 @@ impl LiveClusterCoordinator {
         }
         Ok(groups)
     }
-
     pub(super) fn degraded_write_peers(
         &self,
         coll: &CollectionId,
@@ -285,7 +280,6 @@ impl LiveClusterCoordinator {
         }
         required_probes(range, policy).unwrap_or_default().to_vec()
     }
-
     pub(super) fn peers_reachable(
         &self,
         peers: impl IntoIterator<Item = NodeIdentity>,
@@ -293,7 +287,6 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<bool> {
         self.probe_inventory(peers, deadline, || false)
     }
-
     fn probe_inventory(
         &self,
         peers: impl IntoIterator<Item = NodeIdentity>,
@@ -332,7 +325,6 @@ impl LiveClusterCoordinator {
             .unwrap_or(false)
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_groups(
         self: &Arc<Self>,
@@ -481,7 +473,6 @@ impl LiveClusterCoordinator {
             groups = self.group_insert(coll, keys, retry)?;
         }
     }
-
     async fn forward_insert_group(
         &self,
         owner: &NodeIdentity,
@@ -544,7 +535,6 @@ fn retryable(err: &RedDBError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn split_insert_keeps_the_model_and_selected_values() {
         let runtime = RedDBRuntime::mem();
@@ -587,7 +577,6 @@ mod tests {
             assert_eq!(insert.values, [original.values[1].clone()]);
         }
     }
-
     #[test]
     fn unmanaged_batch_keeps_the_original_reply_for_one_mirror_wait() {
         let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -598,7 +587,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn attachment_ack_survives_overlapping_mirror_checkpoints() {
         let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -615,7 +603,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
         let end = Instant::now();
@@ -631,7 +618,6 @@ mod tests {
         assert!(insert_reply_budget(Some(end), true, end, 250_000).is_none());
         assert!(insert_reply_budget(Some(end), true, end + rpc, 250_000).is_none());
     }
-
     #[tokio::test]
     async fn blocked_batches_prioritize_their_ranges_only_while_waiting() {
         let (peer, lower, upper) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
@@ -667,7 +653,6 @@ mod tests {
         assert!(advertised().is_empty());
         assert!(peer.blocked_batches.lock().is_empty());
     }
-
     #[tokio::test]
     async fn batch_checks_the_last_required_mirror_before_dispatch_and_notices_repair() {
         let (peer, lower, upper) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
@@ -691,7 +676,6 @@ mod tests {
         assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
         assert_eq!(plan(CommitPolicy::AckN(2)), None);
         assert_eq!(plan(CommitPolicy::RemoteWal), required);
-
         let restored = degraded.update_replicas([last, other]);
         apply(&restored);
         assert_eq!(restored.epoch(), degraded.epoch());
@@ -702,12 +686,10 @@ mod tests {
         assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
             .await
             .expect(""));
-
         apply(&restored.update_replicas([]));
         assert_eq!(plan(CommitPolicy::Quorum), None);
         assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
     }
-
     #[tokio::test]
     async fn committed_catalog_wakes_blocked_batches_even_before_their_first_poll() {
         let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
@@ -739,7 +721,6 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
     }
-
     #[tokio::test]
     async fn obsolete_owner_probe_cannot_admit_a_batch_or_consume_the_write_budget() {
         let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());

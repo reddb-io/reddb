@@ -49,7 +49,6 @@ impl ReplicaLinkMetrics {
             _ => {}
         }
     }
-
     pub fn reconnects_total(&self) -> u64 {
         self.reconnects_total.load(Ordering::Relaxed)
     }
@@ -58,7 +57,6 @@ impl ReplicaLinkMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn initial_connect_is_not_a_reconnect() {
         let metrics = ReplicaLinkMetrics::default();
@@ -66,7 +64,6 @@ mod tests {
         metrics.observe_state("healthy");
         assert_eq!(metrics.reconnects_total(), 0);
     }
-
     #[test]
     fn drop_and_restore_counts_one_reconnect() {
         let metrics = ReplicaLinkMetrics::default();
@@ -76,7 +73,6 @@ mod tests {
         metrics.observe_state("healthy");
         assert_eq!(metrics.reconnects_total(), 1);
     }
-
     #[test]
     fn repeated_connecting_during_one_outage_counts_once() {
         let metrics = ReplicaLinkMetrics::default();
@@ -87,7 +83,6 @@ mod tests {
         metrics.observe_state("healthy");
         assert_eq!(metrics.reconnects_total(), 1);
     }
-
     #[test]
     fn multiple_outages_accumulate() {
         let metrics = ReplicaLinkMetrics::default();
@@ -98,7 +93,6 @@ mod tests {
         }
         assert_eq!(metrics.reconnects_total(), 5);
     }
-
     #[test]
     fn apply_errors_are_not_reconnects() {
         let metrics = ReplicaLinkMetrics::default();
@@ -110,7 +104,6 @@ mod tests {
         metrics.observe_state("healthy");
         assert_eq!(metrics.reconnects_total(), 0);
     }
-
     #[test]
     fn apply_error_during_outage_does_not_disarm_reconnect() {
         let metrics = ReplicaLinkMetrics::default();

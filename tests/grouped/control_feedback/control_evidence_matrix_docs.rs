@@ -7,7 +7,6 @@ fn control_evidence_matrix_separates_current_foundations_from_required_capabilit
         "## Required evidence surfaces",
     );
     let required = section_between("## Required capabilities still open", "## Non-goals");
-
     for implemented in [
         "`red.control_events`",
         "`red.registry`",
@@ -21,7 +20,6 @@ fn control_evidence_matrix_separates_current_foundations_from_required_capabilit
     ] {
         assert!(current.contains(implemented));
     }
-
     for required_surface in [
         "`red.vault_metadata`",
         "`red.secret_events`",

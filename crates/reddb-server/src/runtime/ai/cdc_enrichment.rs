@@ -80,35 +80,28 @@ impl CdcEnrichmentConsumer {
             ..Default::default()
         }
     }
-
     pub fn with_defaults() -> Self {
         Self::new(EnrichmentConfig::default())
     }
-
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
-
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
-
     pub fn is_pending(&self, collection: &str, entity_id: u64) -> bool {
         self.pending
             .iter()
             .any(|w| w.collection == collection && w.entity_id == entity_id)
     }
-
     pub fn is_pending_kind(&self, collection: &str, entity_id: u64, kind: EnrichmentKind) -> bool {
         self.pending
             .iter()
             .any(|w| w.collection == collection && w.entity_id == entity_id && w.kind == kind)
     }
-
     pub fn dead_letters(&self) -> &[DeadLetter] {
         &self.dead_letters
     }
-
     pub fn redrive(&mut self) -> usize {
         let drained: Vec<DeadLetter> = self.dead_letters.drain(..).collect();
         let count = drained.len();
@@ -117,7 +110,6 @@ impl CdcEnrichmentConsumer {
         }
         count
     }
-
     pub fn tick(&mut self, rt: &RedDBRuntime, now_ms: u64) -> RedDBResult<TickStats> {
         let mut stats = TickStats::default();
         let events = rt.cdc_poll(self.cursor, self.config.poll_max);
@@ -212,10 +204,8 @@ impl CdcEnrichmentConsumer {
             }
         }
         self.pending = still_pending;
-
         Ok(stats)
     }
-
     fn enqueue(&mut self, collection: String, entity_id: u64, kind: EnrichmentKind) -> bool {
         if self
             .pending
@@ -317,19 +307,16 @@ impl RedDBRuntime {
             .collection_contract_arc(collection)
             .and_then(|contract| contract.ai_policy.as_ref().and_then(|p| p.embed.clone()))
     }
-
     pub fn collection_vision_policy(&self, collection: &str) -> Option<VisionPolicy> {
         self.db()
             .collection_contract_arc(collection)
             .and_then(|contract| contract.ai_policy.as_ref().and_then(|p| p.vision.clone()))
     }
-
     pub fn collection_moderate_policy(&self, collection: &str) -> Option<ModeratePolicy> {
         self.db()
             .collection_contract_arc(collection)
             .and_then(|contract| contract.ai_policy.as_ref().and_then(|p| p.moderate.clone()))
     }
-
     pub(crate) fn row_is_moderation_pending(&self, collection: &str, entity_id: u64) -> bool {
         self.db()
             .store()
@@ -342,7 +329,6 @@ impl RedDBRuntime {
             })
             .unwrap_or(false)
     }
-
     pub(crate) fn apply_sync_moderation_gate(
         &self,
         collection: &str,
@@ -354,7 +340,6 @@ impl RedDBRuntime {
         if !policy.sync_gate || rows.is_empty() {
             return Ok(());
         }
-
         for row in rows.iter_mut() {
             let text = combine_moderate_text(&row.fields, &policy.fields);
             if text.is_empty() {
@@ -386,7 +371,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn remoderate_pending_row(
         &self,
         collection: &str,
@@ -406,7 +390,6 @@ impl RedDBRuntime {
         ) {
             return Ok(());
         }
-
         let text = combine_moderate_text_from_row(&entity.data, &policy.fields);
         let outcome = if text.is_empty() {
             ModerationOutcome::Allow
@@ -427,7 +410,6 @@ impl RedDBRuntime {
         };
         self.apply_moderation_decision(collection, &entity, marker)
     }
-
     pub(crate) fn enrich_row_embedding(
         &self,
         collection: &str,
@@ -441,16 +423,13 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-
         let Some(text) = combine_embed_text(&entity.data, &policy.fields) else {
             return Ok(());
         };
-
         let dense = embed_one(self, policy, &text)?;
         if dense.is_empty() {
             return Ok(());
         }
-
         self.create_vector(CreateVectorInput {
             collection: collection.to_string(),
             dense,
@@ -459,7 +438,6 @@ impl RedDBRuntime {
         })?;
         Ok(())
     }
-
     pub(crate) fn enrich_row_vision(
         &self,
         collection: &str,
@@ -475,7 +453,6 @@ impl RedDBRuntime {
                 )));
             }
         }
-
         let db = self.db();
         let Some(entity) = db
             .store()
@@ -483,7 +460,6 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-
         let Some(reference) = row_text_field(&entity.data, &policy.image_field) else {
             return Ok(());
         };
@@ -496,7 +472,6 @@ impl RedDBRuntime {
         if !want_detections && !want_embedding {
             return Ok(());
         }
-
         let image_bytes = crate::runtime::ai::vision::fetch_image_bytes(&reference)?;
         let result = crate::runtime::ai::vision::analyze_local(
             &policy.model,
@@ -504,7 +479,6 @@ impl RedDBRuntime {
             want_detections,
             want_embedding,
         )?;
-
         if want_detections {
             let detections_json = detections_to_json(&result.detections);
             self.patch_derived_fields(PatchEntityInput {
@@ -514,7 +488,6 @@ impl RedDBRuntime {
                 operations: Vec::new(),
             })?;
         }
-
         if want_embedding {
             if let Some(embedding) = result.embedding {
                 if !embedding.is_empty() {
@@ -527,7 +500,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         Ok(())
     }
 }

@@ -44,7 +44,6 @@ impl MemoryFile {
             ..Self::default()
         }
     }
-
     fn operation(&self, operation: Operation) -> io::Result<()> {
         let mut operations = self.operations.borrow_mut();
         operations.push(operation);
@@ -53,7 +52,6 @@ impl MemoryFile {
         }
         Ok(())
     }
-
     fn write_prefix(&self, buffer: &[u8]) {
         let start = usize::try_from(self.position).expect("");
         let mut bytes = self.bytes.borrow_mut();
@@ -72,14 +70,12 @@ impl VfsFile for MemoryFile {
     fn try_clone(&self) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
-
     fn file_len(&self) -> io::Result<u64> {
         if self.fail_len.get() {
             return Err(io::Error::other("injected metadata failure"));
         }
         Ok(self.bytes.borrow().len() as u64)
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         if self.max_len.is_some_and(|max_len| len > max_len) {
             return Err(io::Error::other("injected storage capacity exhausted"));
@@ -95,7 +91,6 @@ impl VfsFile for MemoryFile {
         }
         Ok(())
     }
-
     fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
         let end = self
             .position
@@ -122,7 +117,6 @@ impl VfsFile for MemoryFile {
         self.position += buffer.len() as u64;
         Ok(())
     }
-
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let start = usize::try_from(self.position).map_err(|_| io::ErrorKind::InvalidInput)?;
         let bytes = self.bytes.borrow();
@@ -133,7 +127,6 @@ impl VfsFile for MemoryFile {
         self.position += count as u64;
         Ok(count)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.position = match position {
             SeekFrom::Start(offset) => Some(offset),
@@ -143,7 +136,6 @@ impl VfsFile for MemoryFile {
         .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.operation(Operation::Sync)?;
         if self.incremental_sync {

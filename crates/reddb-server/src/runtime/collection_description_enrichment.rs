@@ -42,7 +42,6 @@ impl RedDBRuntime {
             self.enqueue_collection_description(collection.clone());
         }
     }
-
     pub(super) fn finish_collection_description_transaction(
         &self,
         result: &RedDBResult<RuntimeQueryResult>,
@@ -66,7 +65,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn enqueue_collection_description(&self, collection: String) {
         let Some(tasks) = &self.background_tasks else {
             return;
@@ -96,7 +94,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn generate_collection_descriptions(&self, collection: &str) -> RedDBResult<()> {
         if !self.config_bool(CONFIG_KEY, false) {
             return Ok(());
@@ -213,7 +210,6 @@ mod tests {
     use crate::auth::AuthConfig;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-
     #[test]
     fn rollback_discards_schema_enrichment_event() {
         let runtime = RedDBRuntime::mem();
@@ -242,7 +238,6 @@ mod tests {
             .get(&connection)
             .is_none());
     }
-
     #[test]
     fn commit_releases_schema_enrichment_event() {
         let runtime = RedDBRuntime::mem();
@@ -260,7 +255,6 @@ mod tests {
         assert!(state.pending.get(&connection).is_none());
         assert!(state.sender.is_some());
     }
-
     fn read_provider_request(mut input: impl BufRead) {
         let mut line = String::new();
         input.read_line(&mut line).expect("");
@@ -283,14 +277,12 @@ mod tests {
         assert!((1..=body.len()).contains(&len));
         input.read_exact(&mut body[..len]).expect("");
     }
-
     #[test]
     fn provider_reads_the_complete_request_across_short_reads() {
         let mut data = &b"POST /v1/chat/completions HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}"[..];
         read_provider_request(BufReader::with_capacity(1, &mut data));
         assert!(data.is_empty());
     }
-
     #[test]
     fn configured_inference_provider_enriches_missing_descriptions() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -319,7 +311,6 @@ mod tests {
             }
             panic!();
         });
-
         let runtime = RedDBRuntime::mem();
         runtime.exec(
             "CREATE TABLE contacts_for_ai (email EMAIL, amount MONEY DESCRIPTION 'Manual amount')",

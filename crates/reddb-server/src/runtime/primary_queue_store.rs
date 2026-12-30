@@ -193,21 +193,17 @@ impl PrimaryQueueStore {
     pub(crate) fn new(runtime: RedDBRuntime) -> Self {
         Self { runtime }
     }
-
     pub(crate) fn new_txn(&self) -> QueueTxn {
         QueueTxn::with_context(Arc::new(RuntimeQueueBridge {
             runtime: self.runtime.clone(),
         }))
     }
-
     fn store(&self) -> Arc<UnifiedStore> {
         self.runtime.db().store()
     }
-
     fn hot(&self) -> &QueueHotIndex {
         self.runtime.queue_hot_index()
     }
-
     fn capture_meta_cdc(&self, rows: &RowPublication) -> QueueMetaCdcChanges {
         if rows.records.is_some() || self.runtime.primary_replication().is_none() {
             return QueueMetaCdcChanges::default();
@@ -231,7 +227,6 @@ impl PrimaryQueueStore {
         }
         out
     }
-
     fn emit_meta_cdc(&self, c: &QueueMetaCdcChanges) -> Result<()> {
         if self.runtime.primary_replication().is_none() {
             return Ok(());
@@ -255,19 +250,16 @@ impl PrimaryQueueStore {
         }
         sent
     }
-
     fn send_rows(&self, recs: &Option<Arc<QueueRecords>>, cdc: &QueueMetaCdcChanges) -> Result<()> {
         match recs {
             Some(r) => recorded(r.send()),
             None => self.emit_meta_cdc(cdc),
         }
     }
-
     fn require_pending(&self, did: &str) -> Result<(EntityId, PendingRow)> {
         self.find_pending_by_delivery(did)
             .ok_or_else(|| unknown_delivery(did))
     }
-
     fn require_queue(&self, q: &str) -> Result<()> {
         bail_if!(
             !self.queue_exists(q),
@@ -275,7 +267,6 @@ impl PrimaryQueueStore {
         );
         Ok(())
     }
-
     fn subject_eids(
         &self,
         kinds: &[&str],
@@ -289,13 +280,11 @@ impl PrimaryQueueStore {
             .map(|(id, _)| id)
             .collect()
     }
-
     fn load_cached_config(&self, q: &str) -> impl_queue::QueueRuntimeConfig {
         let store = self.store();
         self.hot()
             .get_or_load_config(q, || impl_queue::load_queue_config(store.as_ref(), q))
     }
-
     fn publish_direct_rows(
         &self,
         store: &UnifiedStore,
@@ -307,14 +296,12 @@ impl PrimaryQueueStore {
         store.publish_rows(rows).map_err(queue_error)?;
         Ok((recs, cdc))
     }
-
     fn delete_meta_best_effort(&self, ids: impl IntoIterator<Item = EntityId>) -> Vec<EntityId> {
         let store = self.store();
         ids.into_iter()
             .filter(|&id| vcs_queue::delete_metadata(store.as_ref(), id).is_ok())
             .collect()
     }
-
     fn publish_prepared<T: Send + 'static>(
         &self,
         on_err: impl FnOnce(),
@@ -346,7 +333,6 @@ impl PrimaryQueueStore {
             }
         }
     }
-
     fn finish_work_delete(
         &self,
         q: &str,
@@ -366,7 +352,6 @@ impl PrimaryQueueStore {
         }
         impl_queue::forget_queue_message_lock(&self.runtime, q, EntityId::new(id));
     }
-
     fn change_meta_rows(
         &self,
         removed: &[EntityId],
@@ -388,12 +373,10 @@ impl PrimaryQueueStore {
         let stored = self.runtime.store_queue_rows(rows).map_err(queue_error)?;
         recorded(stored.send())
     }
-
     fn sends_meta_rows(&self) -> bool {
         self.runtime.primary_replication().is_some()
             && vcs_queue::runtime(self.store().as_ref()).is_none()
     }
-
     fn emit_meta_delete_ids(&self, deleted: &[EntityId]) -> Result<()> {
         if deleted.is_empty() || !self.sends_meta_rows() {
             return Ok(());
@@ -408,7 +391,6 @@ impl PrimaryQueueStore {
             .map_err(queue_error)?;
         Ok(())
     }
-
     fn emit_meta_insert_id(&self, eid: EntityId) -> Result<()> {
         if !self.sends_meta_rows() {
             return Ok(());
@@ -423,7 +405,6 @@ impl PrimaryQueueStore {
             .map_err(queue_error)?;
         Ok(())
     }
-
     fn retire_message_mvcc(&self, txn: &QueueTxn, q: &str, mid: MessageId) -> Result<()> {
         let store = self.store();
         if vcs_queue::runtime(store.as_ref()).is_some() {
@@ -435,7 +416,6 @@ impl PrimaryQueueStore {
         }
         Ok(())
     }
-
     pub(crate) fn ack_many(&self, txn: &QueueTxn, dids: &[String], fanout: bool) -> Result<()> {
         let store = self.store();
         if !self.publishes_alone() {
@@ -469,7 +449,6 @@ impl PrimaryQueueStore {
         }
         sent
     }
-
     pub(crate) fn ack_batch_by_message_ids(
         &self,
         txn: &QueueTxn,
@@ -507,7 +486,6 @@ impl PrimaryQueueStore {
         }
         sent
     }
-
     fn prepare_ack_rows_by_keys(
         &self,
         store: &UnifiedStore,
@@ -558,7 +536,6 @@ impl PrimaryQueueStore {
             );
             targets.push(target);
         }
-
         let mut rows = RowPublication::default();
         let (mut acked_hot, mut acked_ids, mut fanout_del) = (
             Vec::with_capacity(targets.len()),
@@ -586,7 +563,6 @@ impl PrimaryQueueStore {
         }
         Ok((rows, acked_ids))
     }
-
     fn collect_previous_meta_eids(
         prev: &[RowPublication],
     ) -> (HashSet<EntityId>, HashSet<EntityId>) {
@@ -611,7 +587,6 @@ impl PrimaryQueueStore {
         }
         (ins, del)
     }
-
     fn plan_and_emit_fanout_ack_rows(
         &self,
         store: &UnifiedStore,
@@ -649,7 +624,6 @@ impl PrimaryQueueStore {
             }
         }
     }
-
     fn apply_fanout_hot_plan(&self, q: &str, g: &str, p: FanoutHotApply) {
         self.hot().apply_fanout_watermark_ack(
             q,
@@ -662,7 +636,6 @@ impl PrimaryQueueStore {
             &p.residual_acked,
         );
     }
-
     fn check_no_overlap(deletes: &[(String, EntityId)], prev: &[RowPublication]) -> Result<()> {
         if !prev.is_empty() && !deletes.is_empty() {
             let prior: HashSet<(&str, EntityId)> = prev
@@ -678,7 +651,6 @@ impl PrimaryQueueStore {
         }
         Ok(())
     }
-
     fn prepare_ack_rows(
         &self,
         dids: &[String],
@@ -693,7 +665,6 @@ impl PrimaryQueueStore {
             HashMap::new();
         let mut fanout_batches: HashMap<(String, String), (Vec<MessageId>, Vec<HotPendingEntry>)> =
             HashMap::new();
-
         for d in dids {
             bail_if!(
                 dids.len() > 1 && !seen.insert(d),
@@ -776,7 +747,6 @@ impl PrimaryQueueStore {
         }
         Ok((rows, pending))
     }
-
     fn prepare_deadline_refresh(
         &self,
         did: &str,
@@ -795,7 +765,6 @@ impl PrimaryQueueStore {
         push_meta_insert(&self.store(), &mut rows, pending_fields(pending, deadline));
         Ok((rows, q))
     }
-
     fn hot_index_eligible(&self, q: &str) -> bool {
         let store = self.store();
         self.publishes_alone()
@@ -803,7 +772,6 @@ impl PrimaryQueueStore {
             && super::impl_core::capture_current_snapshot().is_none_or(|s| s.branch.is_none())
             && vcs_queue::runtime(store.as_ref()).is_none()
     }
-
     fn ensure_pending_seeded(&self, q: &str) {
         let hot = self.hot();
         if hot.is_pending_seeded(q) {
@@ -839,7 +807,6 @@ impl PrimaryQueueStore {
         self.drop_finished_acks_later(q, &mut seed);
         hot.seed_pending(q, seed);
     }
-
     fn drop_finished_acks_later(&self, q: &str, seed: &mut PendingSeed) {
         if seed.acked_by_group.is_empty() || seed.group_offsets.is_empty() {
             return;
@@ -868,7 +835,6 @@ impl PrimaryQueueStore {
             !finished
         });
     }
-
     fn ensure_ready_seeded(&self, q: &str) {
         let (store, hot) = (self.store(), self.hot());
         if hot.is_ready_seeded(store.as_ref(), q) {
@@ -883,7 +849,6 @@ impl PrimaryQueueStore {
         let has = !ordered.is_empty();
         hot.seed_ready(q, ordered, true, has, has, leaving);
     }
-
     fn prepare_pending_read_rows(
         &self,
         q: &str,
@@ -935,7 +900,6 @@ impl PrimaryQueueStore {
         }
         (rows, dels)
     }
-
     fn publish_volatile_work_acks(
         &self,
         store: &UnifiedStore,
@@ -960,7 +924,6 @@ impl PrimaryQueueStore {
         }
         sent
     }
-
     pub(crate) fn ack_volatile_batch(&self, q: &str, g: &str, mids: &[MessageId]) -> Result<()> {
         let store = self.store();
         self.hot()
@@ -969,7 +932,6 @@ impl PrimaryQueueStore {
         ensure_messages_exist(&store, q, mids)?;
         self.publish_volatile_work_acks(&store, q, mids)
     }
-
     fn ack_volatile_one(
         &self,
         q: &str,
@@ -1001,7 +963,6 @@ impl PrimaryQueueStore {
         }
         Ok(Some(lease))
     }
-
     pub(crate) fn ack_volatile_delivery(
         &self,
         q: &str,
@@ -1009,7 +970,6 @@ impl PrimaryQueueStore {
     ) -> Result<Option<VolatileLeaseSnapshot>> {
         self.ack_volatile_one(q, did, false)
     }
-
     pub(crate) fn ack_volatile_fanout_batch(
         &self,
         q: &str,
@@ -1051,7 +1011,6 @@ impl PrimaryQueueStore {
             Err(e) => Err(queue_error(e)),
         }
     }
-
     pub(crate) fn ack_volatile_fanout_delivery(
         &self,
         q: &str,
@@ -1059,7 +1018,6 @@ impl PrimaryQueueStore {
     ) -> Result<Option<VolatileLeaseSnapshot>> {
         self.ack_volatile_one(q, did, true)
     }
-
     fn ensure_dlq(&self, target: &str) -> Result<()> {
         if self.store().get_collection(target).is_none()
             && super::ddl::polymorphic_resolver::create_if_missing(
@@ -1073,7 +1031,6 @@ impl PrimaryQueueStore {
         }
         Ok(())
     }
-
     pub(super) fn retire_exhausted(
         &self,
         q: &str,
@@ -1178,7 +1135,6 @@ impl PrimaryQueueStore {
         }
         Ok(())
     }
-
     pub(crate) fn seek_group_offset(
         &self,
         q: &str,
@@ -1257,11 +1213,9 @@ impl PrimaryQueueStore {
         self.send_rows(&recs, &cdc)?;
         Ok(outcome)
     }
-
     pub(crate) fn is_fanout_queue(&self, q: &str) -> bool {
         impl_queue::load_queue_config(self.store().as_ref(), q).mode == QueueMode::Fanout
     }
-
     pub(crate) fn resolve_fanout_ack_group(
         &self,
         q: &str,
@@ -1289,7 +1243,6 @@ impl PrimaryQueueStore {
             .filter(|(_, r)| r.queue == q)
             .map(|(_, r)| r.group)
     }
-
     pub(crate) fn snapshot_fanout_group_durable_state(
         &self,
         q: &str,
@@ -1302,7 +1255,6 @@ impl PrimaryQueueStore {
             residual_acked_ids,
         }
     }
-
     pub(crate) fn apply_replicated_fanout_group_state(
         &self,
         q: &str,
@@ -1359,7 +1311,6 @@ impl PrimaryQueueStore {
         hot.volatile().invalidate_fanout_group(q, g);
         Ok(())
     }
-
     pub(crate) fn try_group_read_batched(
         &self,
         q: &str,
@@ -1402,7 +1353,6 @@ impl PrimaryQueueStore {
         }
         Ok(None)
     }
-
     fn ensure_volatile_seeded(&self, q: &str) {
         let (store, vol) = (self.store(), self.hot().volatile());
         if vol.is_seeded(store.as_ref(), q) {
@@ -1423,7 +1373,6 @@ impl PrimaryQueueStore {
         let has = !ordered.is_empty();
         vol.seed_queue(q, ordered, has, has);
     }
-
     fn inspect_read_candidate(
         &self,
         store: &UnifiedStore,
@@ -1471,7 +1420,6 @@ impl PrimaryQueueStore {
         }
         ReadCandidate::Ready(payload, max_att)
     }
-
     fn try_group_read_volatile(
         &self,
         q: &str,
@@ -1516,7 +1464,6 @@ impl PrimaryQueueStore {
             }
         };
         let (mut lim, mut at_end) = (count.saturating_mul(2).max(count), false);
-
         'search: while msgs.len() < count {
             let claimed = if fanout {
                 vol.fanout_claim_with(q, g, c, now_ns, dl_ns, |active| {
@@ -1639,7 +1586,6 @@ impl PrimaryQueueStore {
         }
         Ok(Some(msgs))
     }
-
     fn prepare_group_read(
         &self,
         q: &str,
@@ -1760,7 +1706,6 @@ impl PrimaryQueueStore {
         hot.record_pending_deliveries(q, &hot_entries, &upd_att);
         Ok((rows, Some((cfg.mode, msgs))))
     }
-
     fn pop_listed(
         &self,
         q: &str,
@@ -1869,7 +1814,6 @@ impl PrimaryQueueStore {
         let enough = popped.len() >= count;
         Ok((popped, enough))
     }
-
     fn take_messages(&self, q: &str, ids: Vec<MessageId>) -> Result<HashSet<MessageId>> {
         #[cfg(test)]
         before_take();
@@ -1890,7 +1834,6 @@ impl PrimaryQueueStore {
         }
         Ok(taken.into_iter().collect())
     }
-
     fn prepare_take(
         &self,
         store: &UnifiedStore,
@@ -1929,7 +1872,6 @@ impl PrimaryQueueStore {
         hot.record_popped(q, &taken);
         Ok((rows, taken))
     }
-
     pub(crate) fn lifecycle_config(&self, q: &str) -> LifecycleConfig {
         let cfg = if self.hot_index_eligible(q) {
             self.load_cached_config(q)
@@ -1942,11 +1884,9 @@ impl PrimaryQueueStore {
             mode: cfg.mode,
         }
     }
-
     fn queue_exists(&self, q: &str) -> bool {
         self.store().get_collection(q).is_some()
     }
-
     fn meta_rows<F: Fn(&RowData) -> bool + Sync>(&self, pred: F) -> Vec<(EntityId, RowData)> {
         match vcs_queue::metadata_rows(self.store().as_ref(), pred) {
             Ok(rows) => rows,
@@ -1957,7 +1897,6 @@ impl PrimaryQueueStore {
             }
         }
     }
-
     fn subject_rows(
         &self,
         kind: &str,
@@ -1978,7 +1917,6 @@ impl PrimaryQueueStore {
             },
         )
     }
-
     fn delivery_rows(&self, did: &str) -> Vec<(EntityId, RowData)> {
         indexed_or(
             queue_storage_index::delivery_rows(&self.runtime, did),
@@ -1986,11 +1924,9 @@ impl PrimaryQueueStore {
             || self.meta_rows(|r| row_text(r, "delivery_id").as_deref() == Some(did)),
         )
     }
-
     fn insert_meta_row_raw(&self, fields: HashMap<String, Value>) -> Result<EntityId> {
         impl_queue::insert_meta_row(self.store().as_ref(), fields).map_err(queue_error)
     }
-
     fn insert_meta_row(&self, fields: HashMap<String, Value>) -> Result<()> {
         if self.runtime.queue_autocommit(&self.store()) {
             return self.change_meta_rows(&[], Some(fields));
@@ -2000,7 +1936,6 @@ impl PrimaryQueueStore {
             .send_queue_meta(ChangeOperation::Insert, &[eid])
             .map_err(queue_error)
     }
-
     fn find_pending_by_delivery(&self, did: &str) -> Option<(EntityId, PendingRow)> {
         self.delivery_rows(did)
             .into_iter()
@@ -2008,7 +1943,6 @@ impl PrimaryQueueStore {
             .and_then(|(id, r)| Some((id, PendingRow::from_row(&r)?)))
             .filter(|(_, r)| self.read_message(&r.queue, r.message_id).is_some())
     }
-
     fn find_pending_entry_by_key(
         &self,
         q: &str,
@@ -2021,7 +1955,6 @@ impl PrimaryQueueStore {
             .and_then(|(id, r)| Some((id, PendingRow::from_row(&r)?)))
             .or_else(|| self.migrate_legacy_pending(q, mid, g))
     }
-
     fn migrate_legacy_pending(
         &self,
         q: &str,
@@ -2052,14 +1985,12 @@ impl PrimaryQueueStore {
         self.hot().invalidate_pending(q);
         self.find_pending_by_delivery(&did)
     }
-
     fn legacy_pending_message_ids(&self, q: &str, g: Option<&str>) -> Vec<MessageId> {
         self.subject_rows(KIND_PENDING_LEGACY, q, g, None)
             .into_iter()
             .filter_map(|(_, r)| row_u64(&r, "message_id"))
             .collect()
     }
-
     fn read_attempts_row_only(&self, q: &str, mid: MessageId, g: &str) -> u32 {
         self.subject_rows(KIND_ATTEMPTS_LC, q, Some(g), Some(mid))
             .into_iter()
@@ -2067,7 +1998,6 @@ impl PrimaryQueueStore {
             .and_then(|(_, r)| row_u64(&r, "attempts").map(|v| v as u32))
             .unwrap_or(0)
     }
-
     pub(crate) fn read_attempts(&self, q: &str, mid: MessageId, g: &str) -> u32 {
         let from_att = self.read_attempts_row_only(q, mid, g);
         let from_pend = self
@@ -2078,7 +2008,6 @@ impl PrimaryQueueStore {
             .unwrap_or(0);
         from_att.max(from_pend)
     }
-
     pub(crate) fn recorded_attempts(&self, q: &str) -> HashMap<MessageId, u64> {
         let mut out = HashMap::new();
         for kind in [KIND_ATTEMPTS_LC, KIND_PENDING_LC] {
@@ -2092,7 +2021,6 @@ impl PrimaryQueueStore {
         }
         out
     }
-
     fn write_attempts(&self, q: &str, mid: MessageId, g: &str, att: u32) -> Result<()> {
         let old = self.attempts_rows(q, mid, g);
         self.change_meta_rows(&old, Some(attempts_fields(q, g, mid, att)))?;
@@ -2104,7 +2032,6 @@ impl PrimaryQueueStore {
         self.show_attempts(q, mid, att);
         Ok(())
     }
-
     fn show_attempts(&self, q: &str, mid: MessageId, att: u32) {
         if let Some(mgr) = self.store().get_collection(q) {
             if let Some(mut e) = mgr.get(EntityId::new(mid)) {
@@ -2115,11 +2042,9 @@ impl PrimaryQueueStore {
             }
         }
     }
-
     fn publishes_alone(&self) -> bool {
         !UnifiedStore::deferred_store_wal_capture_active() && self.runtime.current_xid().is_none()
     }
-
     fn publish_failed_delivery(
         &self,
         pid: EntityId,
@@ -2138,15 +2063,12 @@ impl PrimaryQueueStore {
         self.hot().reload_pending(q);
         Ok(res)
     }
-
     fn attempts_rows(&self, q: &str, mid: MessageId, g: &str) -> Vec<EntityId> {
         self.subject_eids(&[KIND_ATTEMPTS_LC], q, Some(g), Some(mid))
     }
-
     fn clear_attempts(&self, q: &str, mid: MessageId, g: &str) {
         let _ = self.change_meta_rows(&self.attempts_rows(q, mid, g), None);
     }
-
     fn pending_message_ids(&self, q: &str, g: Option<&str>) -> Vec<MessageId> {
         let mut ids: Vec<_> = self
             .subject_rows(KIND_PENDING_LC, q, g, None)
@@ -2156,14 +2078,12 @@ impl PrimaryQueueStore {
         ids.extend(self.legacy_pending_message_ids(q, g));
         ids
     }
-
     fn acked_message_ids(&self, q: &str, g: &str) -> Vec<MessageId> {
         self.subject_rows(KIND_ACKED_LC, q, Some(g), None)
             .into_iter()
             .filter_map(|(_, r)| row_u64(&r, "message_id"))
             .collect()
     }
-
     fn group_offset_watermark(&self, q: &str, g: &str) -> Option<(u64, MessageId)> {
         self.subject_rows(KIND_GROUP_OFFSET_LC, q, Some(g), None)
             .into_iter()
@@ -2175,7 +2095,6 @@ impl PrimaryQueueStore {
             })
             .max()
     }
-
     fn list_queue_messages(&self, q: &str) -> Vec<QueueMessageOrdered> {
         let idx = queue_storage_index::ordered_messages(&self.runtime, q).map(|opt| {
             opt.map(|rows| {
@@ -2209,7 +2128,6 @@ impl PrimaryQueueStore {
             },
         )
     }
-
     fn list_free_messages(&self, q: &str) -> Vec<QueueMessageOrdered> {
         let mut msgs = self.list_queue_messages(q);
         if vcs_queue::runtime(self.store().as_ref()).is_none() {
@@ -2217,7 +2135,6 @@ impl PrimaryQueueStore {
         }
         msgs
     }
-
     fn available_messages_inner(
         &self,
         q: &str,
@@ -2246,7 +2163,6 @@ impl PrimaryQueueStore {
         }
         out
     }
-
     fn committed_messages(&self, q: &str) -> (Vec<QueueMessageOrdered>, Option<u64>) {
         let mgr = self.runtime.snapshot_manager();
         let (snapshot, _ret) = mgr.fresh_retained_snapshot();
@@ -2266,7 +2182,6 @@ impl PrimaryQueueStore {
             .partition(|m| self.runtime.queue_message_is_leaving(m.xmax));
         (free, leaving.iter().map(|m| m.position).min())
     }
-
     #[cfg(test)]
     fn next_position(&self, q: &str) -> Result<u64> {
         let store = self.store();
@@ -2632,7 +2547,6 @@ impl PendingRow {
             attempts: row_u64(r, "attempts").map(|v| v as u32),
         })
     }
-
     fn from_hot(e: &HotPendingEntry) -> Self {
         Self {
             queue: e.queue.clone(),
@@ -2644,7 +2558,6 @@ impl PendingRow {
             attempts: e.attempts,
         }
     }
-
     fn into_hot(self, entity_id: EntityId) -> HotPendingEntry {
         HotPendingEntry {
             entity_id,
@@ -2657,7 +2570,6 @@ impl PendingRow {
             attempts: self.attempts,
         }
     }
-
     fn into_bumped(self, attempts: u32) -> BumpedAttempt {
         BumpedAttempt {
             attempts,
@@ -2681,20 +2593,16 @@ impl QueueStore for PrimaryQueueStore {
         self.runtime
             .queue_message_admitted(q, EntityId::new(mid), &[PolicyAction::Select])
     }
-
     fn available_messages(&self, q: &str, side: QueueSide) -> Vec<MessageId> {
         self.available_messages_inner(q, None, side)
     }
-
     fn available_messages_for_group(&self, q: &str, g: &str, side: QueueSide) -> Vec<MessageId> {
         self.available_messages_inner(q, Some(g), side)
     }
-
     fn find_pending_by_key(&self, q: &str, mid: MessageId, g: &str) -> Option<DeliveryId> {
         self.find_pending_entry_by_key(q, mid, g)
             .map(|(_, r)| r.delivery_id)
     }
-
     fn mark_pending(
         &self,
         _txn: &QueueTxn,
@@ -2718,7 +2626,6 @@ impl QueueStore for PrimaryQueueStore {
         self.hot().invalidate_pending(q);
         Ok(did)
     }
-
     fn mark_pending_for_read(
         &self,
         txn: &QueueTxn,
@@ -2734,7 +2641,6 @@ impl QueueStore for PrimaryQueueStore {
             .pop()
             .unwrap())
     }
-
     fn mark_pending_many_for_read(
         &self,
         txn: &QueueTxn,
@@ -2774,7 +2680,6 @@ impl QueueStore for PrimaryQueueStore {
         let _ = self.send_rows(&recs, &cdc);
         Ok(dels)
     }
-
     fn release_pending(&self, _txn: &QueueTxn, did: &str) -> Result<()> {
         if let Some((eid, row)) = self.find_pending_by_delivery(did) {
             if let Some(att) = row.attempts.filter(|&a| a > 0) {
@@ -2792,7 +2697,6 @@ impl QueueStore for PrimaryQueueStore {
         }
         Ok(())
     }
-
     fn ack_pending(&self, txn: &QueueTxn, did: &str) -> Result<()> {
         if self.publishes_alone() {
             return self.ack_many(txn, &[did.to_string()], false);
@@ -2805,7 +2709,6 @@ impl QueueStore for PrimaryQueueStore {
         self.hot().invalidate_queue(&row.queue);
         Ok(())
     }
-
     fn retire_for_group(&self, txn: &QueueTxn, did: &str) -> Result<()> {
         bail_if!(
             self.runtime.current_xid().is_some(),
@@ -2825,7 +2728,6 @@ impl QueueStore for PrimaryQueueStore {
         self.hot().invalidate_pending(&row.queue);
         res
     }
-
     fn bump_attempt(&self, _txn: &QueueTxn, did: &str) -> Result<BumpedAttempt> {
         let (_, row) = self.require_pending(did)?;
         let next = self
@@ -2835,7 +2737,6 @@ impl QueueStore for PrimaryQueueStore {
         self.hot().invalidate_pending(&row.queue);
         Ok(row.into_bumped(next))
     }
-
     fn release_failed(&self, txn: &QueueTxn, did: &str) -> Result<()> {
         if !self.publishes_alone() {
             self.bump_attempt(txn, did)?;
@@ -2852,14 +2753,12 @@ impl QueueStore for PrimaryQueueStore {
         drop(pub_lock);
         self.send_rows(&recs, &cdc)
     }
-
     fn read_pending_attempt(&self, did: &str) -> Result<BumpedAttempt> {
         let (_, row) = self.require_pending(did)?;
         let r_att = self.read_attempts_row_only(&row.queue, row.message_id, &row.group);
         let att = row.attempts.unwrap_or(0).max(r_att);
         Ok(row.into_bumped(att))
     }
-
     fn refresh_pending_deadline(
         &self,
         _txn: &QueueTxn,
@@ -2886,14 +2785,12 @@ impl QueueStore for PrimaryQueueStore {
         self.emit_meta_delete_ids(&[eid])?;
         self.emit_meta_insert_id(new_eid)
     }
-
     fn read_max_attempts(&self, q: &str, mid: MessageId) -> u32 {
         match self.store().get(q, EntityId::new(mid)).map(|e| e.data) {
             Some(EntityData::QueueMessage(d)) => d.max_attempts,
             _ => DEFAULT_READ_MAX_ATTEMPTS,
         }
     }
-
     fn promote_dlq(&self, txn: &QueueTxn, did: &str, fanout: bool, target: &str) -> Result<()> {
         let pending = self.read_pending_attempt(did)?;
         if !self.publishes_alone() {
@@ -2922,7 +2819,6 @@ impl QueueStore for PrimaryQueueStore {
             Some(target),
         )
     }
-
     fn enqueue_dlq(
         &self,
         _txn: &QueueTxn,
@@ -2944,7 +2840,6 @@ impl QueueStore for PrimaryQueueStore {
             .map(|_| ())
             .map_err(queue_error)
     }
-
     fn read_lock_deadline(&self, did: &str) -> Option<Instant> {
         let (_, row) = self.find_pending_by_delivery(did)?;
         Some(
@@ -2952,7 +2847,6 @@ impl QueueStore for PrimaryQueueStore {
                 + Duration::from_nanos(row.lock_deadline_ns.saturating_sub(now_unix_ns())),
         )
     }
-
     fn read_message(&self, q: &str, mid: MessageId) -> Option<Value> {
         let entity = match self.store().try_get(q, EntityId::new(mid), usize::MAX) {
             Ok(e) => e?,
@@ -2972,22 +2866,18 @@ impl QueueStore for PrimaryQueueStore {
             _ => None,
         }
     }
-
     fn read_ordering_key(&self, q: &str, mid: MessageId) -> Option<String> {
         impl_queue::read_message_ordering_key(self.store().as_ref(), q, EntityId::new(mid))
     }
-
     fn ordering_key_in_flight(&self, q: &str, g: &str, key: &str) -> bool {
         self.pending_message_ids(q, Some(g))
             .into_iter()
             .any(|mid| self.read_ordering_key(q, mid).is_some_and(|k| k == key))
     }
-
     fn read_pending_payload(&self, did: &str) -> Option<Value> {
         let (_, row) = self.find_pending_by_delivery(did)?;
         self.read_message(&row.queue, row.message_id)
     }
-
     fn purge_queue(&self, txn: &QueueTxn, q: &str) -> Result<usize> {
         let mut ids: Vec<_> = self
             .list_queue_messages(q)
@@ -3027,7 +2917,6 @@ impl QueueStore for PrimaryQueueStore {
         self.hot().invalidate_queue(q);
         Ok(ids.len())
     }
-
     fn pending_deliveries_for_queue(&self, q: &str) -> Vec<PendingDeliveryView> {
         let (now_i, now_w) = (Instant::now(), now_unix_ns());
         self.subject_rows(KIND_PENDING_LC, q, None, None)
@@ -3049,7 +2938,6 @@ impl QueueStore for PrimaryQueueStore {
             })
             .collect()
     }
-
     fn reclaim_expired(&self, txn: &QueueTxn, q: &str, now: Instant) -> Result<()> {
         let (now_ns, alone, store) = (
             instant_to_unix_ns(now),
@@ -3124,7 +3012,6 @@ impl QueueStore for PrimaryQueueStore {
         }
         Ok(())
     }
-
     fn pop_available(
         &self,
         txn: &QueueTxn,
@@ -3189,7 +3076,6 @@ impl QueueStore for PrimaryQueueStore {
         }
         Ok(popped)
     }
-
     fn delete_with_state(&self, txn: &QueueTxn, q: &str, mid: MessageId) -> Result<()> {
         self.require_queue(q)?;
         let store = self.store();
@@ -3203,7 +3089,6 @@ impl QueueStore for PrimaryQueueStore {
         self.hot().invalidate_queue(q);
         res
     }
-
     fn move_to_queue(
         &self,
         txn: &QueueTxn,
@@ -3245,20 +3130,17 @@ impl QueueStore for PrimaryQueueStore {
             .map_err(queue_error)?;
         Ok(popped.len())
     }
-
     fn reclaim_expired_dedup(&self, _txn: &QueueTxn, q: &str, now_ns: u64) -> Result<usize> {
         let expired = impl_queue::reclaim_expired_queue_dedup(self.store().as_ref(), q, now_ns)
             .map_err(queue_error)?;
         let _ = self.emit_meta_delete_ids(&expired);
         Ok(expired.len())
     }
-
     fn find_dedup(&self, q: &str, key: &str, now_ns: u64) -> Result<Option<MessageId>> {
         impl_queue::find_queue_dedup(self.store().as_ref(), q, key, now_ns)
             .map(|id| id.map(|id| id.raw()))
             .map_err(queue_error)
     }
-
     fn record_dedup(
         &self,
         _txn: &QueueTxn,
@@ -3369,65 +3251,53 @@ mod tests {
     use crate::RedDBRuntime;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
-
     const WORK_DEFAULT_GROUP: &str = "_work_default";
-
     fn boot() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     fn open_db(opts: &RedDBOptions) -> RedDBRuntime {
         RedDBRuntime::with_options(opts.clone()).unwrap()
     }
-
     fn temp_db(name: &str) -> (tempfile::TempDir, RedDBOptions, RedDBRuntime) {
         let dir = tempfile::tempdir().unwrap();
         let opts = RedDBOptions::persistent(dir.path().join(name));
         let rt = open_db(&opts);
         (dir, opts, rt)
     }
-
     fn push(rt: &RedDBRuntime, q: &str, payload: &str) {
         rt.exec(&format!("QUEUE PUSH {q} '{payload}'"));
     }
-
     fn push_all(rt: &RedDBRuntime, q: &str, vals: &[&str]) {
         for v in vals {
             push(rt, q, v);
         }
     }
-
     fn create_q(rt: &RedDBRuntime, ddl: &str, q: &str, groups: &[&str]) {
         rt.exec(ddl);
         for g in groups {
             rt.exec(&format!("QUEUE GROUP CREATE {q} {g}"));
         }
     }
-
     fn mem_q(ddl: &str, q: &str, groups: &[&str]) -> RedDBRuntime {
         let rt = boot();
         create_q(&rt, ddl, q, groups);
         rt
     }
-
     fn plen(rt: &RedDBRuntime, q: &str, g: &str) -> usize {
         rt.rows(&format!("QUEUE PENDING {q} GROUP {g}")).len()
     }
-
     fn rec_u64(r: &UnifiedRecord, col: &str) -> Option<u64> {
         match r.get(col) {
             Some(Value::UnsignedInteger(n)) => Some(*n),
             _ => None,
         }
     }
-
     fn rec_txt<'a>(r: &'a UnifiedRecord, col: &str) -> Option<&'a str> {
         match r.get(col) {
             Some(Value::Text(s)) => Some(s.as_ref()),
             _ => None,
         }
     }
-
     fn mark_p(
         ps: &PrimaryQueueStore,
         txn: &QueueTxn,
@@ -3440,7 +3310,6 @@ mod tests {
         let dl = Instant::now() + Duration::from_millis(ms);
         ps.mark_pending(txn, q, mid, g, c, dl).unwrap()
     }
-
     fn expire_del(
         rt: &RedDBRuntime,
         ps: &PrimaryQueueStore,
@@ -3461,7 +3330,6 @@ mod tests {
                 .unwrap();
         }
     }
-
     fn assert_failed_pub_restores(q: &str, vals: &[&str], multi: bool) {
         let rt = boot();
         rt.exec(&format!("CREATE QUEUE {q}"));
@@ -3514,7 +3382,6 @@ mod tests {
             assert!(ps.find_pending_by_key(q, msgs[0], "workers").is_none());
         }
     }
-
     fn push_seq(rt: &RedDBRuntime, q: &str, pfx: &str, n: usize) -> (u64, usize) {
         let vals = (0..n)
             .map(|i| format!("'{pfx}-{i:02}'"))
@@ -3523,36 +3390,30 @@ mod tests {
         let res = rt.exec(&format!("QUEUE PUSH {q} BATCH ({vals})"));
         (res.affected_rows, res.result.records.len())
     }
-
     fn msg_ids(ps: &PrimaryQueueStore, q: &str) -> Vec<MessageId> {
         ps.list_queue_messages(q)
             .into_iter()
             .map(|m| m.id.raw())
             .collect()
     }
-
     fn rec_str(r: &UnifiedRecord, col: &str) -> String {
         match r.get(col) {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("{col} {other:?}"),
         }
     }
-
     fn rg(rt: &RedDBRuntime, q: &str, g: &str, c: &str, n: usize) -> Vec<UnifiedRecord> {
         rt.rows(&format!("QUEUE READ {q} GROUP {g} CONSUMER {c} COUNT {n}"))
     }
-
     fn read_did(rt: &RedDBRuntime, q: &str, g: &str, c: &str) -> String {
         rec_str(&rg(rt, q, g, c, 1)[0], "delivery_id")
     }
-
     fn bids(rt: &RedDBRuntime, q: &str, g: &str, n: usize) -> Vec<String> {
         rg(rt, q, g, "c", n)
             .iter()
             .map(|r| format!("'{}'", rec_str(r, "message_id")))
             .collect()
     }
-
     fn ack_recs(rt: &RedDBRuntime, q: &str, g: &str, recs: &[UnifiedRecord]) {
         let ids = recs
             .iter()
@@ -3561,22 +3422,18 @@ mod tests {
             .join(", ");
         rt.exec(&format!("QUEUE ACK {q} BATCH GROUP {g} ({ids})"));
     }
-
     fn did_cmd(rt: &RedDBRuntime, verb: &str, q: &str, did: &str) {
         rt.exec(&format!("QUEUE {verb} {q} WITH delivery_id = '{did}'"));
     }
-
     fn fail_next_wal(rt: &RedDBRuntime) {
         rt.db()
             .store()
             .test_fail_deferred_wal_append
             .store(true, Ordering::Release);
     }
-
     fn chk_meta(ps: &PrimaryQueueStore, kind: &str, q: &str, g: Option<&str>, n: usize) {
         assert_eq!(ps.subject_rows(kind, q, g, None).len(), n);
     }
-
     fn chk_qlen(rt: &RedDBRuntime, q: &str, n: u64) {
         let got = rt
             .rows(&format!("QUEUE LEN {q}"))
@@ -3585,13 +3442,11 @@ mod tests {
             .cloned();
         assert_eq!(got, Some(Value::UnsignedInteger(n)));
     }
-
     fn payloads(recs: &[UnifiedRecord]) -> Vec<Value> {
         recs.iter()
             .filter_map(|r| r.get("payload").cloned())
             .collect()
     }
-
     fn setup_tx_ack(
         q: &str,
     ) -> (
@@ -3610,17 +3465,14 @@ mod tests {
         let did = mark_p(&ps, &txn, q, mid, "g", "c", 30_000);
         (rt, ps, txn, mid, did)
     }
-
     fn dids_of(recs: &[UnifiedRecord]) -> Vec<String> {
         recs.iter().map(|r| rec_str(r, "delivery_id")).collect()
     }
-
     fn bounded_opts(path: &std::path::Path, bounded: bool) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_memory_budget(64 << 20)
             .with_bounded_disk_residency(bounded)
     }
-
     fn run_concurrent_drain(
         rt: &RedDBRuntime,
         q: &str,
@@ -3700,7 +3552,6 @@ mod tests {
         }
         total
     }
-
     #[cfg(unix)]
     fn committed_queue_batches(path: &std::path::Path) -> usize {
         use crate::storage::wal::{WalReader, WalRecord::TxCommitBatch};
@@ -3713,7 +3564,6 @@ mod tests {
             .filter(|(_, r)| matches!(r, TxCommitBatch { .. }))
             .count()
     }
-
     #[cfg(unix)]
     #[test]
     fn concurrent_queue_delivery_and_ack_preserve_ownership_after_cold_boot() {
@@ -3800,7 +3650,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn ack_batch_validates_all_handles_and_preserves_fanout_groups() {
         let rt = boot();
@@ -3826,7 +3675,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn ack_batch_rollback_restores_messages() {
         let rt = mem_q("CREATE QUEUE batch_tx", "batch_tx", &["workers"]);
@@ -3841,7 +3689,6 @@ mod tests {
         rt.exec(&ack);
         assert!(rt.rows("SELECT payload FROM QUEUE batch_tx").is_empty());
     }
-
     #[test]
     fn queue_table_join_filters_relevance_without_consuming_messages() {
         let rt = boot();
@@ -3857,7 +3704,6 @@ mod tests {
         assert!(rt.rows(sql).is_empty());
         assert_eq!(rt.rows("QUEUE PEEK email_jobs 10").len(), 2);
     }
-
     #[cfg(unix)]
     #[test]
     fn paged_delivery_and_ack_each_publish_one_wal_batch() {
@@ -3885,12 +3731,10 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn failed_delivery_and_ack_do_not_publish_partial_queue_state() {
         assert_failed_pub_restores("publication_queue", &["payload"], false);
     }
-
     #[test]
     fn a_queue_change_without_a_record_for_the_replicas_is_an_error() {
         let opts = RedDBOptions::in_memory()
@@ -3911,7 +3755,6 @@ mod tests {
         ));
         ps.emit_meta_cdc(&c).unwrap();
     }
-
     #[test]
     fn a_full_dead_letter_queue_does_not_keep_the_other_messages_from_the_reader() {
         let rt = boot();
@@ -3936,12 +3779,10 @@ mod tests {
         ps.release_pending(&txn, &retry_id).unwrap();
         assert!(jobs.group_read(&txn, "jobs", "workers", "c", 2).is_err());
     }
-
     #[test]
     fn failed_multi_message_publication_restores_every_delivery_and_ack() {
         assert_failed_pub_restores("batch_failure", &["one", "two", "three"], true);
     }
-
     #[test]
     fn queue_selection_and_next_position_do_not_copy_payloads() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -3989,7 +3830,6 @@ mod tests {
             empty.allocated_bytes, large.allocated_bytes
         );
     }
-
     #[test]
     fn lifecycle_config_reads_from_descriptor() {
         let rt = boot();
@@ -4003,7 +3843,6 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(ps.read_max_attempts("qcfg", msgs[0].id.raw()), 7);
     }
-
     #[test]
     fn queue_delivery_and_ack_do_not_scan_catalog_payloads() {
         let rt = boot();
@@ -4025,7 +3864,6 @@ mod tests {
             assert_eq!(crate::catalog::take_observed_entities_for_test(), 0);
         }
     }
-
     #[test]
     fn queue_lifecycle_policy_tracks_alter_and_cold_boot() {
         let dir = tempfile::tempdir().unwrap();
@@ -4056,7 +3894,6 @@ mod tests {
             rt.checkpoint().unwrap();
         }
     }
-
     #[test]
     fn lifecycle_config_falls_back_to_defaults_for_unknown_queue() {
         use reddb_rql::ast::DEFAULT_QUEUE_LOCK_DEADLINE_MS;
@@ -4072,7 +3909,6 @@ mod tests {
             DEFAULT_READ_MAX_ATTEMPTS
         );
     }
-
     #[test]
     fn deliver_then_ack_round_trip_against_real_engine() {
         let rt = boot();
@@ -4091,7 +3927,6 @@ mod tests {
         lc.ack(&t, &b[0].delivery_id).unwrap();
         assert!(msg_ids(&lc.store_ref(), "qround").is_empty());
     }
-
     #[test]
     fn nack_requeues_below_max_then_promotes_to_dlq_against_real_engine() {
         let rt = boot();
@@ -4117,7 +3952,6 @@ mod tests {
         let got = lc.store_ref().read_message("qdlq_dlq", dlq[0].id.raw());
         assert_eq!(got, Some(Value::text("payload")));
     }
-
     #[test]
     fn mark_pending_persists_delivery_id_and_lock_deadline() {
         let rt = boot();
@@ -4133,7 +3967,6 @@ mod tests {
         assert!(obs >= now && obs - now <= Duration::from_millis(2500));
         assert_eq!(id, mark_p(&ps, &t, "qpersist", mid, "g", "c", 2000));
     }
-
     #[test]
     fn mark_pending_on_unknown_queue_errors() {
         let ps = PrimaryQueueStore::new(boot());
@@ -4143,7 +3976,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, QueueStoreError::UnknownQueue(_)));
     }
-
     #[test]
     fn cold_reopen_uses_persisted_queue_indices_without_changing_ack_retry() {
         const Q: &str = "indexed_queue";
@@ -4212,14 +4044,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn ack_unknown_delivery_errors() {
         let ps = PrimaryQueueStore::new(boot());
         let err = ps.ack_pending(&QueueTxn::new(), "nope").unwrap_err();
         assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
     }
-
     #[test]
     fn legacy_pending_is_resolvable_and_ackable_via_lifecycle() {
         let rt = boot();
@@ -4239,7 +4069,6 @@ mod tests {
         ps.ack_pending(&QueueTxn::new(), &did).unwrap();
         assert!(ps.list_queue_messages("qlegacy").is_empty());
     }
-
     #[test]
     fn legacy_pending_excluded_from_available_and_counters_agree() {
         let rt = boot();
@@ -4260,7 +4089,6 @@ mod tests {
             .count();
         assert_eq!(cnt, 1);
     }
-
     #[test]
     fn lifecycle_ack_rolled_back_revives_message() {
         let (rt, ps, txn, _, did) = setup_tx_ack("qrollback");
@@ -4269,7 +4097,6 @@ mod tests {
         rt.exec("ROLLBACK");
         assert_eq!(rt.rows("QUEUE READ qrollback CONSUMER c COUNT 5").len(), 1);
     }
-
     #[test]
     fn lifecycle_ack_committed_removes_message_matches_legacy() {
         let (rt, ps, txn, mid, did) = setup_tx_ack("qcommit");
@@ -4283,7 +4110,6 @@ mod tests {
         };
         assert_eq!(txn.recorded_tombstones(), vec![exp]);
     }
-
     #[test]
     fn fanout_ack_retires_only_caller_group_against_real_engine() {
         let rt = boot();
@@ -4305,7 +4131,6 @@ mod tests {
         assert!(lc.deliver(&t, "qfan", "subs.a", 1).unwrap().is_empty());
         lc.ack(&t, &b[0].delivery_id).unwrap();
     }
-
     #[test]
     fn push_batch_delivers_fifo_skips_first_attempts_row_and_acks_cleanly() {
         let rt = mem_q("CREATE QUEUE qbatch", "qbatch", &["workers"]);
@@ -4324,7 +4149,6 @@ mod tests {
         chk_qlen(&rt, "qbatch", 0);
         chk_meta(&ps, KIND_PENDING_LC, "qbatch", None, 0);
     }
-
     #[test]
     fn merged_attempts_persist_across_reopen_and_nack_reaches_dlq() {
         let (_dir, opts, rt) = temp_db("queue_attempts_reopen.rdb");
@@ -4349,7 +4173,6 @@ mod tests {
         let dlq = rt2.rows("QUEUE POP qretry_dlq COUNT 5");
         assert_eq!((dlq.len(), rec_txt(&dlq[0], "payload")), (1, Some("job-1")));
     }
-
     #[test]
     fn merged_attempts_preserved_across_lease_expiry_reclaim() {
         let ddl = "CREATE QUEUE qexpire MAX_ATTEMPTS 5 LOCK_DEADLINE_MS 50";
@@ -4361,7 +4184,6 @@ mod tests {
         let r2 = rg(&rt, "qexpire", "workers", "c1", 1);
         assert_eq!((r2.len(), rec_u64(&r2[0], "delivery_count")), (1, Some(2)));
     }
-
     #[test]
     fn push_batch_respects_transaction_rollback_and_commit() {
         let rt = mem_q("CREATE QUEUE qtxn", "qtxn", &["workers"]);
@@ -4375,14 +4197,12 @@ mod tests {
         let got = payloads(&rg(&rt, "qtxn", "workers", "c0", 10));
         assert_eq!(got, vec![Value::text("ok1"), Value::text("ok2")]);
     }
-
     #[test]
     fn concurrent_push_batch_read_and_ack_batch_preserves_exact_integrity() {
         let rt = mem_q("CREATE QUEUE qconc", "qconc", &["workers"]);
         run_concurrent_drain(&rt, "qconc", "p", &["workers"], 4, 15, 16, 4, 5);
         chk_qlen(&rt, "qconc", 0);
     }
-
     #[test]
     fn b170c_dlq_reads_use_target_policy_after_nack_or_expiry() {
         for volatile in [false, true] {
@@ -4429,7 +4249,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b170c_fanout_expiry_promotes_only_the_exhausted_group() {
         for dur in ["DURABLE", "VOLATILE"] {
@@ -4451,7 +4270,6 @@ mod tests {
             assert_eq!(msg_ids(&ps, "dead").len(), 1);
         }
     }
-
     #[test]
     fn b170a_volatile_restart_rejects_stale_work_and_fanout_handles() {
         for mode in ["", "FANOUT"] {
@@ -4489,7 +4307,6 @@ mod tests {
             assert!(rg(&rt, "jobs", "workers", "c", 2).is_empty());
         }
     }
-
     #[test]
     fn volatile_lease_queue_writes_zero_pending_meta_and_survives_reopen() {
         let (_dir, opts, rt) = temp_db("queue_volatile_crash.rdb");
@@ -4518,7 +4335,6 @@ mod tests {
         let exp: Vec<_> = (25..50).map(|i| format!("vmsg-{i:02}")).collect();
         assert_eq!(got, exp);
     }
-
     #[test]
     fn volatile_lease_extend_expiry_and_nack_to_dlq() {
         let ddl = "CREATE QUEUE qvol_dlq LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 2 LOCK_DEADLINE_MS 60 WITH DLQ qvol_failed";
@@ -4537,7 +4353,6 @@ mod tests {
             (1, Some("fragile"))
         );
     }
-
     #[test]
     fn volatile_lease_concurrent_striped_work_stealing_zero_loss_zero_dups() {
         let ddl = "CREATE QUEUE qvol_conc LEASE_DURABILITY VOLATILE";
@@ -4547,7 +4362,6 @@ mod tests {
         chk_meta(&ps, KIND_PENDING_LC, "qvol_conc", None, 0);
         chk_qlen(&rt, "qvol_conc", 0);
     }
-
     #[test]
     fn fanout_contiguous_ack_persists_single_watermark_row_not_per_message_acked() {
         let rt = mem_q(
@@ -4567,7 +4381,6 @@ mod tests {
         assert!(rg(&rt, "ev_o1", "analytics", "a0", 10).is_empty());
         assert_eq!(rg(&rt, "ev_o1", "billing", "b0", 50).len(), 40);
     }
-
     #[test]
     fn fanout_out_of_order_acks_compact_into_single_watermark_when_gap_closes() {
         let rt = mem_q("CREATE QUEUE ev_ooo FANOUT", "ev_ooo", &["g1"]);
@@ -4587,7 +4400,6 @@ mod tests {
         chk_meta(&ps, KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), 1);
         assert!(rg(&rt, "ev_ooo", "g1", "c0", 5).is_empty());
     }
-
     #[test]
     fn fanout_group_seek_earliest_latest_offset_position_and_cold_reopen() {
         let (_dir, opts, rt) = temp_db("fanout_seek_reopen.rdb");
@@ -4595,12 +4407,10 @@ mod tests {
         assert!(rt
             .execute_query("QUEUE GROUP SEEK work_only wg TO EARLIEST")
             .is_err());
-
         create_q(&rt, "CREATE QUEUE ev_seek FANOUT", "ev_seek", &["g1", "g2"]);
         push_seq(&rt, "ev_seek", "s", 20);
         ack_recs(&rt, "ev_seek", "g1", &rg(&rt, "ev_seek", "g1", "c1", 20));
         ack_recs(&rt, "ev_seek", "g2", &rg(&rt, "ev_seek", "g2", "c2", 5));
-
         let off = rt.rows("QUEUE GROUP SEEK ev_seek g1 TO OFFSET 10");
         assert_eq!(
             (
@@ -4610,7 +4420,6 @@ mod tests {
             (Some(10), Some(10))
         );
         let mid_pos = rec_u64(&off[0], "committed_position").unwrap();
-
         let r_mid = rg(&rt, "ev_seek", "g1", "c1", 5);
         let seq = |r: std::ops::Range<usize>| {
             r.map(|i| Value::text(format!("s-{i:02}")))
@@ -4620,12 +4429,10 @@ mod tests {
         ack_recs(&rt, "ev_seek", "g1", &r_mid);
         rt.flush().unwrap();
         drop(rt);
-
         let rt2 = open_db(&opts);
         assert_eq!(payloads(&rg(&rt2, "ev_seek", "g1", "c1", 10)), seq(15..20));
         let g2 = rg(&rt2, "ev_seek", "g2", "c2", 20);
         assert_eq!((g2.len(), rec_txt(&g2[0], "payload")), (15, Some("s-05")));
-
         let seek_pos = format!("QUEUE GROUP SEEK ev_seek g1 TO POSITION '{}'", mid_pos + 1);
         assert_eq!(rec_u64(&rt2.rows(&seek_pos)[0], "lag"), Some(10));
         assert_eq!(
@@ -4655,7 +4462,6 @@ mod tests {
             (1, Some("s-20"))
         );
     }
-
     #[test]
     fn failed_volatile_fanout_ack_preserves_live_handles_and_the_gap() {
         const Q: &str = "fanout_failure";
@@ -4720,7 +4526,6 @@ mod tests {
             [format!("'{}'", other[2].message_id)]
         );
     }
-
     #[test]
     fn volatile_fanout_leases_zero_pending_meta_watermark_ack_and_reopen() {
         let (_dir, opts, rt) = temp_db("fanout_volatile_reopen.rdb");
@@ -4752,7 +4557,6 @@ mod tests {
         let g2 = rg(&rt2, "ev_vol", "g2", "b1", 30);
         assert_eq!((g2.len(), rec_txt(&g2[0], "payload")), (24, Some("vf-01")));
     }
-
     #[test]
     fn messages_in_progress_survive_a_change_to_volatile() {
         for kind in ["WORK", "FANOUT"] {
@@ -4798,7 +4602,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn first_read_of_a_queue_waits_for_writes_in_progress() {
         for kind in ["FANOUT", "WORK"] {
@@ -4829,7 +4632,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_list_loaded_by_an_older_statement_has_the_committed_messages() {
         use crate::runtime::impl_core::{CurrentSnapshotGuard, SnapshotContext};
@@ -4874,7 +4676,6 @@ mod tests {
         }
         assert!(wrong.is_empty());
     }
-
     #[test]
     fn fanout_volatile_multi_group_concurrent_drain_zero_loss_zero_dups() {
         let ddl = "CREATE QUEUE ev_conc FANOUT LEASE_DURABILITY VOLATILE";
@@ -4906,13 +4707,11 @@ mod tests {
         }
         chk_qlen(&rt, "ev_conc", total as u64);
     }
-
     fn take_one(rt: &RedDBRuntime, q: &str, g: &str) {
         let recs = rt.rows(&format!("QUEUE READ {q} GROUP {g} CONSUMER c"));
         assert_eq!(recs.len(), 1);
         ack_recs(rt, q, g, &recs);
     }
-
     #[test]
     fn single_acks_behind_the_progress_are_deleted_after_a_reload() {
         for lease in ["DURABLE", "VOLATILE"] {

@@ -24,7 +24,6 @@ fn verify_waiting_statement_retains_history(delete: bool) {
     );
     execute(&runtime, 1, "INSERT INTO frame_gate (id) VALUES ('row')");
     execute(&runtime, 2, "BEGIN");
-
     let locks = runtime.lock_manager();
     let mut gate = LockerGuard::new(locks.clone());
     gate.acquire(

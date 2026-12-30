@@ -22,7 +22,6 @@ fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
         ])
         .expect("");
     drop(portable);
-
     let native = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(
         EmbeddedRdbArtifact::read_snapshot(&native).expect(""),
@@ -37,7 +36,6 @@ fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
     );
     EmbeddedRdbArtifact::write_snapshot(&path, b"RDSTcheckpoint").expect("");
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"native transaction".to_vec()]).expect("");
-
     let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
     let mut portable = EmbeddedRdbFile::open(file, &path).expect("");
     assert_eq!(
@@ -79,7 +77,6 @@ impl Image {
         }
         Ok(())
     }
-
     fn crash(&mut self) {
         self.bytes = self.durable.clone();
         self.fail_at = None;
@@ -177,7 +174,6 @@ fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
         .expect("");
     let operations = successful.borrow().operations;
     assert!(operations >= 2);
-
     for failure in 1..=operations {
         let (image, mut file) = seeded_file();
         image.borrow_mut().fail_at = Some(failure);
@@ -207,7 +203,6 @@ fn checkpoint_failure_at_each_write_or_barrier_preserves_previous_root_and_wal()
     file.write_snapshot(b"RDSTnew image", 0).expect("");
     let operations = successful.borrow().operations;
     assert!(operations >= 6);
-
     for failure in 1..=operations {
         let (image, mut file) = seeded_file();
         image.borrow_mut().fail_at = Some(failure);
@@ -303,7 +298,6 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
             })
             .collect();
         assert!(pages.len() >= 4);
-
         for written in 0..1_u32 << pages.len() {
             let mut bytes = old.clone();
             for (bit, &at) in pages.iter().enumerate() {
@@ -319,7 +313,6 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
             if complete {
                 expected.push(interrupted.clone());
             }
-
             let image = Rc::new(RefCell::new(Image {
                 bytes: bytes.clone(),
                 ..Image::default()
@@ -332,7 +325,6 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
                 assert_eq!((tail.file_offset, tail.sequence), (end as u64, 2));
             }
             assert_eq!(portable.read_wal_payloads().expect(""), expected);
-
             let path = directory
                 .path()
                 .join(format!("{confirmed_len}-{written}.rdb"));
@@ -343,7 +335,6 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
                 EmbeddedRdbArtifact::append_wal_payloads(&path, std::slice::from_ref(&after))
                     .unwrap_or_else(|error| panic!("{context} {error}"));
             assert_eq!(appended.ignored_wal_tail, None);
-
             expected.push(after.clone());
             portable
                 .append_wal_payloads(std::slice::from_ref(&after))
@@ -385,7 +376,6 @@ fn damage_before_a_complete_commit_is_refused_without_changing_the_file() {
             .to_string();
         assert!(error.contains("wal zone of memory.rdb failed validation"));
         assert!(error.contains("red salvage --source \"memory.rdb\" --destination recovered.rdb"));
-
         std::fs::write(&path, &bytes).expect("");
         assert!(EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"new".to_vec()]).is_err());
         assert_eq!(std::fs::read(&path).expect(""), bytes);
@@ -435,7 +425,6 @@ fn damage_inside_the_published_log_length_is_refused() {
         EmbeddedRdbArtifact::read_wal_payloads(&open).expect(""),
         commits
     );
-
     let first = usize::try_from(state.manifest.wal_region_offset).expect("");
     let second = first + FRAME_HEADER + commits[0].len();
     for frame in [first, second] {
@@ -512,7 +501,6 @@ fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
     let fourth = wal_offset(&other) + 3 * frame;
     let mut stored = other[fourth..fourth + frame].to_vec();
     stored.extend_from_slice(&value(2 * PAGE));
-
     let mut bytes = file_with(&[b"confirmed".to_vec(), stored.clone()]);
     let start = wal_offset(&bytes) + FRAME_HEADER + b"confirmed".len();
     let missing = start + FRAME_HEADER + stored.len() - 100;
@@ -634,7 +622,6 @@ fn one_append_is_recovered_completely_or_not_at_all() {
         let start = wal_offset(&old) + FRAME_HEADER + first.len();
         let end = start + live_bytes as usize;
         assert_eq!(old[end..], new[end..]);
-
         let recovers = |bytes: Vec<u8>, complete: bool, context: &str| {
             let mut expected = vec![first.clone()];
             if complete {

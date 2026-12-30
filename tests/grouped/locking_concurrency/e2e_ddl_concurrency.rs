@@ -40,7 +40,6 @@ fn ddl_on_one_collection_does_not_block_writes_on_another() {
     for t in 0..5 {
         exec(&rt, &format!("CREATE TABLE w{t} (id INT)"));
     }
-
     let started = std::time::Instant::now();
     let mut handles = Vec::new();
     for t in 0..5 {
@@ -57,7 +56,6 @@ fn ddl_on_one_collection_does_not_block_writes_on_another() {
     }
     let elapsed = started.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(60));
-
     for t in 0..5 {
         let r = rt.exec(&format!("SELECT * FROM w{t}"));
         assert_eq!(r.result.records.len(), 50);
@@ -142,7 +140,6 @@ fn prepared_insert_is_refused_while_ddl_holds_the_table() {
         .resolve_prepared_fast_insert_token("INSERT INTO t (id, v) VALUES ($1, $2)")
         .expect("");
     let row = |id| [Value::Integer(id), Value::Integer(0)];
-
     let ddl = hold_ddl_lock(&rt, "t");
     assert!(rt
         .try_execute_prepared_fast_insert_token(token.as_ref(), &row(2))
@@ -173,7 +170,6 @@ fn a_transaction_with_changed_rows_finishes_while_ddl_waits() {
     set_current_connection_id(9_235);
     exec(&rt, "BEGIN");
     exec(&rt, "UPDATE t SET v = v + 1 WHERE id = 1");
-
     let table = Resource::Collection("t".into()).key();
     let locks = rt.lock_manager();
     let (write, ddl) = (fresh_txn_id(), fresh_txn_id());
@@ -192,7 +188,6 @@ fn a_transaction_with_changed_rows_finishes_while_ddl_waits() {
     }
     let new_write = run_in_thread(&rt, "INSERT INTO t (id, v) VALUES (2, 20)", vec![]);
     assert!(new_write.recv_timeout(Duration::from_millis(300)).is_err());
-
     exec(&rt, "INSERT INTO t (id, v) VALUES (3, 30)");
     exec(&rt, "COMMIT");
     clear_current_connection_id();
@@ -237,7 +232,6 @@ impl DiskProbe {
         });
         probe
     }
-
     fn longest_sync(&self) -> Duration {
         let (longest, current) = *self.syncs.lock().expect("");
         longest.max(current.map_or(Duration::ZERO, |started| started.elapsed()))
@@ -285,7 +279,6 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
     const ROUNDS: usize = 6;
     const SEED: i64 = 2_000;
     const WRITERS: i64 = 4;
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("alter.rdb");
     let disk = Arc::new(DiskProbe::start(dir.path()));
@@ -338,7 +331,6 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
             &format!("ALTER TABLE {table} ADD COLUMN extra INT DEFAULT 7"),
         );
         stop.store(true, Ordering::Release);
-
         let mut values: BTreeMap<_, _> = (0..SEED).map(|id| (id, Some(0))).collect();
         for writer in writers {
             let (updated_id, updates, inserted) = writer.join().expect("");
@@ -347,7 +339,6 @@ fn writes_during_alter_survive_with_the_new_default_after_reopen() {
         }
         expected.push((table, values));
     }
-
     let check = |rt: &RedDBRuntime, when: &str| {
         for (table, values) in &expected {
             let stored = int_column(rt, table, "v");
@@ -376,7 +367,6 @@ fn writes_during_drop_are_the_same_after_reopen() {
     const WRITERS: i64 = 4;
     const RUNNING: u8 = 1;
     const DROPPED: u8 = 2;
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("drop.rdb");
     let disk = Arc::new(DiskProbe::start(dir.path()));
@@ -421,7 +411,6 @@ fn writes_during_drop_are_the_same_after_reopen() {
         phase.store(RUNNING, Ordering::Release);
         exec_with_retry(&rt, &disk, &format!("DROP TABLE {table}"));
         phase.store(DROPPED, Ordering::Release);
-
         let results: Vec<_> = writers
             .into_iter()
             .map(|writer| writer.join().expect(""))
@@ -441,7 +430,6 @@ fn writes_during_drop_are_the_same_after_reopen() {
         }
         stored_before.push((table, stored));
     }
-
     drop(rt);
     let rt = open_persistent(&path);
     for (table, stored) in stored_before {

@@ -93,7 +93,6 @@ impl LabelRegistry {
         }
         reg
     }
-
     pub fn empty() -> Self {
         Self {
             inner: RwLock::new(RegistryInner {
@@ -103,7 +102,6 @@ impl LabelRegistry {
             }),
         }
     }
-
     pub fn intern(&self, ns: Namespace, label: &str) -> Result<LabelId, LabelRegistryError> {
         if label.len() > MAX_LABEL_LEN {
             return Err(LabelRegistryError::LabelTooLong {
@@ -132,12 +130,10 @@ impl LabelRegistry {
         g.by_id[idx] = Some(key);
         Ok(id)
     }
-
     pub fn lookup(&self, ns: Namespace, label: &str) -> Option<LabelId> {
         let g = self.inner.read().ok()?;
         g.by_label.get(&(ns, label.to_string())).copied()
     }
-
     pub fn resolve(&self, id: LabelId) -> Option<(Namespace, String)> {
         if id.is_unset() {
             return None;
@@ -145,21 +141,17 @@ impl LabelRegistry {
         let g = self.inner.read().ok()?;
         g.by_id.get(id.0 as usize).cloned().flatten()
     }
-
     pub fn label_of(&self, ns: Namespace, id: LabelId) -> Option<String> {
         self.resolve(id)
             .filter(|(found_ns, _)| *found_ns == ns)
             .map(|(_, l)| l)
     }
-
     pub fn len(&self) -> usize {
         self.inner.read().map(|g| g.by_label.len()).unwrap_or(0)
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     pub fn legacy_node_label_id(disc: u8) -> LabelId {
         if (disc as usize) < LEGACY_NODE_LABELS.len() {
             LabelId(legacy_node_id(disc))
@@ -167,7 +159,6 @@ impl LabelRegistry {
             UNSET_LABEL_ID
         }
     }
-
     pub fn legacy_edge_label_id(disc: u8) -> LabelId {
         if (disc as usize) < LEGACY_EDGE_LABELS.len() {
             LabelId(legacy_edge_id(disc))
@@ -175,7 +166,6 @@ impl LabelRegistry {
             UNSET_LABEL_ID
         }
     }
-
     pub fn encode(&self) -> Result<Vec<u8>, LabelRegistryError> {
         let g = self
             .inner
@@ -196,7 +186,6 @@ impl LabelRegistry {
             .collect();
         reddb_file::encode_graph_label_registry_frame(&entries).map_err(Self::map_frame_error)
     }
-
     pub fn decode(data: &[u8]) -> Result<Self, LabelRegistryError> {
         let reg = Self::empty();
         let entries =
@@ -220,7 +209,6 @@ impl LabelRegistry {
         }
         Ok(reg)
     }
-
     fn map_frame_error(e: reddb_file::GraphLabelRegistryFrameError) -> LabelRegistryError {
         match e {
             reddb_file::GraphLabelRegistryFrameError::LabelTooLong { len, max } => {
@@ -231,7 +219,6 @@ impl LabelRegistry {
             }
         }
     }
-
     fn intern_with_id(
         &self,
         ns: Namespace,
@@ -310,7 +297,6 @@ fn legacy_edge_id(disc: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_registry_has_no_entries_but_sentinel_resolves_to_none() {
         let r = LabelRegistry::empty();
@@ -318,7 +304,6 @@ mod tests {
         assert_eq!(r.resolve(UNSET_LABEL_ID), None);
         assert_eq!(r.lookup(Namespace::Node, "anything"), None);
     }
-
     #[test]
     fn intern_is_idempotent() {
         let r = LabelRegistry::empty();
@@ -327,7 +312,6 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(r.len(), 1);
     }
-
     #[test]
     fn namespaces_are_independent() {
         let r = LabelRegistry::empty();
@@ -338,7 +322,6 @@ mod tests {
         assert_eq!(r.label_of(Namespace::Edge, e).as_deref(), Some("host"));
         assert_eq!(r.label_of(Namespace::Node, e), None);
     }
-
     #[test]
     fn legacy_seed_populates_reserved_range() {
         let r = LabelRegistry::with_legacy_seed();
@@ -349,7 +332,6 @@ mod tests {
         assert_eq!(edge_id, LabelId(10));
         assert_eq!(LabelRegistry::legacy_edge_label_id(0), edge_id);
     }
-
     #[test]
     fn user_labels_start_at_first_user_id() {
         let r = LabelRegistry::with_legacy_seed();
@@ -358,7 +340,6 @@ mod tests {
         let id2 = r.intern(Namespace::Node, "product").unwrap();
         assert_eq!(id2, LabelId(FIRST_USER_LABEL_ID + 1));
     }
-
     #[test]
     fn round_trip_encode_decode() {
         let r = LabelRegistry::with_legacy_seed();
@@ -380,7 +361,6 @@ mod tests {
         let prior_max = r.lookup(Namespace::Node, "product").unwrap();
         assert!(new_id.0 > prior_max.0);
     }
-
     #[test]
     fn decode_rejects_truncated_input() {
         let bad = vec![0xff, 0xff, 0xff];
@@ -389,7 +369,6 @@ mod tests {
             Err(LabelRegistryError::Malformed { .. })
         ));
     }
-
     #[test]
     fn decode_rejects_invalid_namespace() {
         let mut bad = Vec::new();
@@ -401,7 +380,6 @@ mod tests {
         let err = LabelRegistry::decode(&bad).unwrap_err();
         assert!(matches!(err, LabelRegistryError::Malformed { .. }));
     }
-
     #[test]
     fn label_too_long_is_rejected() {
         let r = LabelRegistry::empty();
@@ -411,12 +389,10 @@ mod tests {
             Err(LabelRegistryError::LabelTooLong { .. })
         ));
     }
-
     #[test]
     fn concurrent_intern_yields_consistent_ids() {
         use std::sync::Arc;
         use std::thread;
-
         let r = Arc::new(LabelRegistry::empty());
         let handles: Vec<_> = (0..16)
             .map(|i| {
@@ -444,7 +420,6 @@ mod tests {
         }
         assert_eq!(seen_ids.len(), 200);
     }
-
     #[test]
     fn unset_id_never_resolves() {
         let r = LabelRegistry::with_legacy_seed();

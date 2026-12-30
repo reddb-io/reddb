@@ -49,9 +49,7 @@ pub fn decide(inputs: &HotUpdateInputs<'_>) -> HotUpdateDecision {
         .iter()
         .find(|col| inputs.indexed_columns.contains(col.as_str()))
         .cloned();
-
     let fits_page = inputs.new_tuple_size <= inputs.page_free_space;
-
     HotUpdateDecision {
         can_hot: blocker.is_none() && fits_page,
         indexed_blocker: blocker,

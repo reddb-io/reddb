@@ -47,7 +47,6 @@ impl RedDBRuntime {
         }
         Err(error)
     }
-
     fn insert_can_run_again(&self, query: &InsertQuery) -> bool {
         let one_unit = !Self::has_multiple_insert_rows(query)
             || (self.is_document_batch(query)
@@ -64,7 +63,6 @@ impl RedDBRuntime {
                 .vault_publication_lock
                 .is_owned_by_current_thread()
     }
-
     fn await_key_owner(&self, owner: Xid, deadline: Instant) -> RedDBResult<bool> {
         let manager = self.snapshot_manager();
         let cancellation = QueryCancellationHandle::capture();
@@ -79,7 +77,6 @@ impl RedDBRuntime {
             cancellation.check()?;
         }
     }
-
     fn install_fresh_snapshot(&self) -> RedDBResult<Option<CurrentSnapshotGuard>> {
         let Some(mut context) = capture_current_snapshot() else {
             return Ok(None);
@@ -115,9 +112,7 @@ mod tests {
     use crate::runtime::mvcc::set_current_connection_id;
     use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
     use std::thread::JoinHandle;
-
     const LONG: Duration = Duration::from_secs(30);
-
     fn profiles() -> RedDBRuntime {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
@@ -128,7 +123,6 @@ mod tests {
         }
         runtime
     }
-
     fn insert(emails: &[&str], writer: u32, on_conflict: &str) -> String {
         let rows = emails
             .iter()
@@ -137,7 +131,6 @@ mod tests {
             .join(", ");
         format!("INSERT INTO profiles DOCUMENT VALUES {rows} {on_conflict}")
     }
-
     fn writers(runtime: &RedDBRuntime) -> Vec<String> {
         let rows = runtime.exec("SELECT email, writer FROM profiles ORDER BY email");
         rows.result
@@ -154,7 +147,6 @@ mod tests {
             })
             .collect()
     }
-
     fn committing(
         runtime: &RedDBRuntime,
         ends: RedDBResult<()>,
@@ -174,7 +166,6 @@ mod tests {
         is_stored.recv_timeout(LONG).expect("writer 1 stored");
         (commit, writer)
     }
-
     fn start(runtime: &RedDBRuntime, sql: String) -> Receiver<RedDBResult<RuntimeQueryResult>> {
         let runtime = runtime.clone();
         let (done, result) = channel();
@@ -184,7 +175,6 @@ mod tests {
         });
         result
     }
-
     fn after_writer_1(
         runtime: &RedDBRuntime,
         ends: RedDBResult<()>,
@@ -203,7 +193,6 @@ mod tests {
         let _ = writer.join().expect("writer 1");
         result.recv_timeout(LONG).expect("the INSERT ended")
     }
-
     #[test]
     fn an_insert_waits_for_the_commit_that_owns_its_key() {
         let runtime = profiles();
@@ -215,7 +204,6 @@ mod tests {
         .expect("");
         assert_eq!(skipped.affected_rows, 0);
         assert_eq!(writers(&runtime), ["ada:1"]);
-
         let runtime = profiles();
         let updated = after_writer_1(
             &runtime,
@@ -229,7 +217,6 @@ mod tests {
         .expect("");
         assert_eq!(updated.affected_rows, 1);
         assert_eq!(writers(&runtime), ["ada:2"]);
-
         let runtime = profiles();
         let error = after_writer_1(&runtime, Ok(()), insert(&["ada"], 2, ""))
             .expect_err("a duplicate")
@@ -237,7 +224,6 @@ mod tests {
         assert!(!error.contains("serialization conflict"));
         assert_eq!(writers(&runtime), ["ada:1"]);
     }
-
     #[test]
     fn a_batch_that_waited_stores_each_row_once() {
         let runtime = profiles();
@@ -250,7 +236,6 @@ mod tests {
         assert_eq!(stored.affected_rows, 2);
         assert_eq!(writers(&runtime), ["ada:1", "bob:2", "eve:2"]);
     }
-
     #[test]
     fn an_insert_takes_the_key_of_a_statement_that_failed() {
         let runtime = profiles();
@@ -263,7 +248,6 @@ mod tests {
         assert_eq!(stored.affected_rows, 1);
         assert_eq!(writers(&runtime), ["ada:2"]);
     }
-
     #[test]
     fn an_insert_does_not_wait_for_an_open_transaction() {
         let runtime = profiles();
@@ -291,7 +275,6 @@ mod tests {
         assert!(started.elapsed() < limit / 2);
         runtime.exec("ROLLBACK");
     }
-
     #[test]
     fn a_wait_ends_with_the_lock_timeout() {
         let runtime = profiles();

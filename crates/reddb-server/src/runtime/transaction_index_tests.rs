@@ -62,7 +62,6 @@ impl Server {
         }
         server
     }
-
     pub(super) fn at_phase(&self, action: impl Fn(MutationTestPhase) + Send + Sync + 'static) {
         let count = Arc::clone(&self.by_index);
         let hook = move |table: &str, phase| {
@@ -79,7 +78,6 @@ impl Server {
             .index_store_ref()
             .set_mutation_test_hook(Some(Arc::new(hook)));
     }
-
     pub(super) fn try_run(
         &self,
         connection: u64,
@@ -99,17 +97,14 @@ impl Server {
         clear_current_connection_id();
         result
     }
-
     pub(super) fn run(&self, connection: u64, sql: &str) -> u64 {
         self.try_run(connection, sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
             .affected_rows
     }
-
     pub(super) fn checkpoint(&self) {
         self.runtime.flush().expect("");
     }
-
     fn ids(&self, connection: u64, condition: &str) -> Vec<i64> {
         let sql = format!("SELECT id FROM items WHERE {condition}");
         let answer = self
@@ -127,7 +122,6 @@ impl Server {
         ids.sort_unstable();
         ids
     }
-
     fn with_value(&self, connection: u64, v: i64) -> (Vec<i64>, bool) {
         let before = self.by_index.load(Ordering::SeqCst);
         let found = self.ids(connection, &format!("v = {v}"));
@@ -186,7 +180,6 @@ fn a_transaction_finds_its_own_changes_through_an_index() {
                 check(6, vec![], true);
                 server.run(1, "INSERT INTO items (id, v, owner) VALUES (6, 6, 1)");
                 check(6, vec![6], true);
-
                 server.run(1, "SAVEPOINT here");
                 assert_eq!(server.run(1, "UPDATE items SET v = 50 WHERE v = 5"), 12);
                 check(5, vec![], true);
@@ -225,7 +218,6 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
             server.run(2, "UPDATE items SET v = 50 WHERE id = 5");
             server.run(3, "BEGIN");
             server.run(3, "INSERT INTO others (id) VALUES (1)");
-
             server.run(1, "BEGIN");
             let unchanged = |step: &str| {
                 for (v, expected) in [(5, first_rows(5)), (50, vec![]), (6, first_rows(6))] {
@@ -327,7 +319,6 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
                 assert_eq!(found, expected, "{setup}");
                 allowed
             };
-
             server.run(2, "BEGIN");
             assert_eq!(server.run(2, "UPDATE items SET v = 50 WHERE id = 5"), 1);
             server.run(1, "BEGIN");
@@ -342,7 +333,6 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
                 check("another owner", &first);
             }
             server.run(1, "COMMIT");
-
             let now: &[i64] = if tenancy {
                 &[1, 65, 125, 185, 245]
             } else {

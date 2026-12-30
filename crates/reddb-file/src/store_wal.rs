@@ -649,7 +649,6 @@ pub fn decode_store_wal_action_frame(bytes: &[u8]) -> io::Result<StoreWalActionF
             format!("unsupported store wal version: {}", bytes[0]),
         ));
     }
-
     let mut pos = 2usize;
     match bytes[1] {
         1 => Ok(StoreWalActionFrame::CreateCollection {
@@ -896,7 +895,6 @@ fn read_bytes(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn store_wal_action_frames_round_trip() {
         let frames = [
@@ -937,14 +935,12 @@ mod tests {
                 entity_ids: vec![10, 20, 30],
             },
         ];
-
         for frame in frames {
             let encoded = encode_store_wal_action_frame(&frame).unwrap();
             assert_eq!(encoded[0], STORE_WAL_ACTION_VERSION);
             assert_eq!(decode_store_wal_action_frame(&encoded).unwrap(), frame);
         }
     }
-
     #[test]
     fn record_lists_reject_impossible_counts_before_allocation() {
         for tag in [5, 6, 9] {
@@ -983,7 +979,6 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidData
             );
-
             let mut trailing_stamp =
                 encode_store_wal_action_frame(&StoreWalActionFrame::BulkStampXmax {
                     collection: "data".into(),
@@ -999,7 +994,6 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidData
             );
-
             let mut trailing_del =
                 encode_store_wal_action_frame(&StoreWalActionFrame::BulkDeleteEntityRecords {
                     collection: "data".into(),
@@ -1021,7 +1015,6 @@ mod tests {
         let encoded = encode_store_wal_action_frame(&valid).expect("");
         assert_eq!(decode_store_wal_action_frame(&encoded).expect(""), valid);
     }
-
     #[test]
     fn store_wal_action_frames_preserve_legacy_errors() {
         assert_eq!(
@@ -1043,7 +1036,6 @@ mod tests {
             "unsupported store wal action tag: 99"
         );
     }
-
     #[test]
     fn b73_store_wal_tx_batch_envelope_round_trip_and_strict_validation() {
         assert_ne!(STORE_WAL_TX_BATCH_MAGIC[0], STORE_WAL_ACTION_VERSION);
@@ -1062,7 +1054,6 @@ mod tests {
         })
         .unwrap();
         assert!(!is_store_wal_tx_batch_envelope(&a1));
-
         let envelope = encode_store_wal_tx_batch(&[a1.clone(), a2.clone(), a3.clone()]).unwrap();
         assert!(is_store_wal_tx_batch_envelope(&envelope));
         let decoded = decode_store_wal_tx_batch_slices(&envelope).unwrap();

@@ -72,7 +72,6 @@ impl RedDBRuntime {
                 None,
             );
         }
-
         crate::bail_if!(
             table.source.is_some() && !matches!(table.source, Some(TableSource::Name(_))),
             query_error("HAVING EXISTS requires an ordinary outer table",)
@@ -115,7 +114,6 @@ impl RedDBRuntime {
         table.having_expr = Some(having);
         table.having = None;
         self.check_table_column_projection_authz_with_columns(&table, frame, outer_columns)?;
-
         let exists = |query: &QueryExpr, parameters: &[Value]| {
             let bound = bind(query, parameters).map_err(|err| query_error(err.to_string()))?;
             let QueryExpr::Table(inner) = bound else {
@@ -134,7 +132,6 @@ impl RedDBRuntime {
             Some(&exists),
         )
     }
-
     fn resolve_where_exists<'a>(
         &'a self,
         table: &mut TableQuery,
@@ -194,7 +191,6 @@ impl RedDBRuntime {
         table.filter = Some(selected);
         Ok(Some(plan.memory))
     }
-
     fn having_exists_matches(&self, inner: &TableQuery) -> RedDBResult<bool> {
         if inner.limit == Some(0) {
             return Ok(false);
@@ -239,7 +235,6 @@ impl RedDBRuntime {
         )?;
         Ok(!records.is_empty())
     }
-
     fn bind_exists(
         &self,
         inner: &mut TableQuery,
@@ -347,7 +342,6 @@ impl RedDBRuntime {
             })?;
             inner.filter = None;
         }
-
         if local.is_select() {
             match self.select_behind_view(&local, inner, only_tests_rows)? {
                 Some(behind) => {
@@ -403,7 +397,6 @@ impl RedDBRuntime {
         super::virtual_columns::expand_virtual_generated_columns(self, inner)?;
         Ok((parameters, None))
     }
-
     fn any_row_matches(&self, rows: &[UnifiedRecord], inner: TableQuery) -> RedDBResult<bool> {
         if inner.limit == Some(0) {
             return Ok(false);
@@ -629,7 +622,6 @@ impl<'a> RowExists<'a> {
         *filter = expr_to_filter(&predicate);
         Ok(Some(plan))
     }
-
     pub(super) fn matches(&self, query: &QueryExpr, params: &[Value]) -> RedDBResult<bool> {
         let QueryExpr::Table(inner) =
             bind(query, params).map_err(|err| query_error(err.to_string()))?

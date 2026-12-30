@@ -79,12 +79,10 @@ fn attach_user_policy(auth: &AuthStore, user: &str, id: &str, statements: &str) 
 #[test]
 fn bootstrap_creates_protected_system_config_and_vault_collections() {
     let (_path, rt) = runtime("system_config_vault_bootstrap");
-
     let rows = rt.rows(
         "SELECT name, model, profile, internal FROM red.collections \
              WHERE name IN ('red.config', 'red.vault') ORDER BY name",
     );
-
     assert_eq!(rows.len(), 2);
     assert_eq!(text(&rows[0], "name"), "red.config");
     assert_eq!(text(&rows[0], "model"), "kv");
@@ -99,7 +97,6 @@ fn bootstrap_creates_protected_system_config_and_vault_collections() {
 #[test]
 fn system_config_and_vault_reject_public_create_drop_and_truncate() {
     let (_path, rt) = runtime("system_config_vault_protection");
-
     for sql in [
         "CREATE CONFIG red.config",
         "CREATE VAULT red.vault",
@@ -115,7 +112,6 @@ fn system_config_and_vault_reject_public_create_drop_and_truncate() {
     ] {
         assert_system_schema_denied(&rt, sql);
     }
-
     rt.exec("CREATE TABLE red_config_user (id INTEGER)");
     rt.exec("TRUNCATE COLLECTION red_config_user");
     rt.exec("DROP COLLECTION red_config_user");
@@ -127,7 +123,6 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("alice", "p", Role::Write).unwrap();
     rt.set_auth_store(Arc::clone(&auth));
-
     rt.exec("PUT CONFIG red.config mode = 'dark'");
     rt.exec("CREATE TABLE probes (id INTEGER)");
     rt.exec("INSERT INTO probes (id) VALUES (1)");
@@ -136,7 +131,6 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
         projected.result.records[0].get("cfg_mode"),
         Some(&Value::text("dark"))
     );
-
     attach_user_policy(
         &auth,
         "alice",
@@ -145,7 +139,6 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
             {"effect":"allow","actions":["config:read"],"resources":["config:red.config/mode"]}
         ]"#,
     );
-
     let get = as_user("alice", Role::Write, || {
         rt.execute_query("GET CONFIG red.config mode")
     })
@@ -154,7 +147,6 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
         get.result.records[0].get("value"),
         Some(&Value::text("dark"))
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("PUT CONFIG red.config mode = 'light'")
     })
@@ -162,7 +154,6 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
     .to_string();
     assert!(denied.contains("config:write"));
     assert!(denied.contains("config:red.config/mode"));
-
     attach_user_policy(
         &auth,
         "alice",
@@ -181,7 +172,6 @@ fn system_config_reads_and_writes_require_normalized_system_capabilities() {
 fn system_vault_reads_and_writes_require_normalized_system_capabilities() {
     let (_path, rt, auth) = runtime_with_vault("system_vault_capabilities");
     auth.create_user("alice", "p", Role::Write).unwrap();
-
     rt.exec("VAULT PUT red.vault.api_key = 'first'");
     attach_user_policy(
         &auth,
@@ -191,12 +181,10 @@ fn system_vault_reads_and_writes_require_normalized_system_capabilities() {
             {"effect":"allow","actions":["vault:read_metadata"],"resources":["vault:red.vault/api_key"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("VAULT GET red.secret.api_key")
     })
     .expect("");
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("VAULT PUT red.secret.api_key = 'second'")
     })
@@ -204,7 +192,6 @@ fn system_vault_reads_and_writes_require_normalized_system_capabilities() {
     .to_string();
     assert!(denied.contains("vault:write"));
     assert!(denied.contains("vault:red.vault/api_key"));
-
     attach_user_policy(
         &auth,
         "alice",

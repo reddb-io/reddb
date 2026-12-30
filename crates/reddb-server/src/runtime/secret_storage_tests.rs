@@ -171,7 +171,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
             &["25", "#a", "#c", "26", "#b", "#d"],
         ),
     ];
-
     for paged in [true, false] {
         let dir = tempfile::tempdir().expect("");
         let (runtime, _key) = open(dir.path(), paged);
@@ -205,7 +204,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
                 panic!("{paged} {statement} {error}");
             }
         }
-
         let mut wrong = Vec::new();
         for table in ["pw_plain", "pw_keyed", "both_plain", "both_keyed"] {
             let first = needles
@@ -262,7 +260,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
         let mut control = Vec::new();
         files_with(dir.path(), "zqcontroltext", &mut control);
         assert!(!control.is_empty());
-
         readable(dir.path(), "before the checkpoint", &needles, &mut wrong);
         runtime.checkpoint().expect("");
         readable(dir.path(), "after the checkpoint", &needles, &mut wrong);
@@ -602,7 +599,6 @@ fn a_row_from_an_older_version_can_still_be_updated() {
             runtime.create_rows_batch(typed_rows(table, 1, 2, "@@plain@@old password"))
         })
         .expect("");
-
         for statement in [
             format!("UPDATE {table} SET n = n + 1 WHERE id = 1"),
             format!("UPDATE {table} SET n = 7 WHERE id > 0"),

@@ -34,7 +34,6 @@ impl PartitionState {
             offset_index,
         }
     }
-
     fn last_stable_offset(&self) -> u64 {
         match self.active_uncommitted.first() {
             Some(&(min_uncommitted, _)) => {
@@ -72,7 +71,6 @@ impl<'a> AutoCommitOffsetGuard<'a> {
             .as_ref()
             .expect("invariant: reservation active until commit or drop")
     }
-
     pub(crate) fn commit(mut self, scope: &str) {
         if let Some(res) = self.reservation.take() {
             self.coordinator.complete_reservation(&res, true, scope);
@@ -122,11 +120,9 @@ impl StreamWaitRegistry {
             cancelled: AtomicBool::new(false),
         }
     }
-
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-
     fn slot_for(&self, scope: &str, stream: &str) -> Arc<WaitSlot> {
         let key = (scope.to_string(), stream.to_string());
         let mut slots = self.slots.lock();
@@ -136,13 +132,11 @@ impl StreamWaitRegistry {
                 .or_insert_with(|| Arc::new(WaitSlot::new())),
         )
     }
-
     pub(crate) fn snapshot_generation(&self, scope: &str, stream: &str) -> (Arc<WaitSlot>, u64) {
         let slot = self.slot_for(scope, stream);
         let generation = *slot.generation.lock();
         (slot, generation)
     }
-
     pub(crate) fn notify(&self, scope: &str, stream: &str) {
         let slot = {
             let slots = self.slots.lock();
@@ -155,7 +149,6 @@ impl StreamWaitRegistry {
             slot.notify.notify_waiters();
         }
     }
-
     pub(crate) fn wait_sync(
         &self,
         slot: &Arc<WaitSlot>,
@@ -189,7 +182,6 @@ impl StreamWaitRegistry {
             }
         }
     }
-
     pub(crate) async fn wait_async(
         &self,
         slot: &Arc<WaitSlot>,
@@ -226,7 +218,6 @@ impl StreamWaitRegistry {
             }
         }
     }
-
     pub(crate) fn cancel_all(&self) {
         self.cancelled.store(true, Ordering::Release);
         let slots: Vec<Arc<WaitSlot>> = self.slots.lock().values().cloned().collect();
@@ -315,7 +306,6 @@ impl StreamCoordinator {
             telemetry: Arc::new(StreamTelemetry::default()),
         }
     }
-
     pub(crate) fn choose_partition(
         &self,
         stream: &str,
@@ -343,7 +333,6 @@ impl StreamCoordinator {
         *counter = counter.wrapping_add(1);
         u32::try_from(chosen).expect("invariant: modulo u32 fits u32")
     }
-
     fn ensure_partition_loaded<'a>(
         map: &'a mut HashMap<(String, u32), PartitionState>,
         store: &UnifiedStore,
@@ -359,7 +348,6 @@ impl StreamCoordinator {
                 PartitionState::from_persisted(persisted, resident_index)
             })
     }
-
     pub(crate) fn record_appended_entities(
         &self,
         store: &UnifiedStore,
@@ -375,7 +363,6 @@ impl StreamCoordinator {
             state.offset_index.insert(offset, entity_id);
         }
     }
-
     pub(crate) fn remove_indexed_offsets(&self, stream: &str, partition: u32, offsets: &[u64]) {
         if offsets.is_empty() {
             return;
@@ -387,7 +374,6 @@ impl StreamCoordinator {
             }
         }
     }
-
     pub(crate) fn collect_indexed_offsets_window(
         &self,
         store: &UnifiedStore,
@@ -409,7 +395,6 @@ impl StreamCoordinator {
             .map(|(&off, &id)| (off, id))
             .collect()
     }
-
     pub(crate) fn reserve_autocommit(
         &self,
         store: &UnifiedStore,
@@ -423,7 +408,6 @@ impl StreamCoordinator {
             reservation: Some(reservation),
         }
     }
-
     pub(crate) fn reserve_transactional(
         &self,
         store: &UnifiedStore,
@@ -441,7 +425,6 @@ impl StreamCoordinator {
             .push((reservation.clone(), scope.to_string()));
         reservation
     }
-
     fn reserve_inner(
         &self,
         store: &UnifiedStore,
@@ -465,7 +448,6 @@ impl StreamCoordinator {
             token,
         }
     }
-
     fn complete_reservation(&self, res: &OffsetReservation, committed: bool, scope: &str) {
         let advanced = {
             let mut map = self.partitions.lock();
@@ -494,7 +476,6 @@ impl StreamCoordinator {
             self.wait_registry.notify(scope, &res.stream);
         }
     }
-
     pub(crate) fn finalize_tx(&self, conn_id: u64) {
         let Some(entries) = self.tx_reservations.lock().remove(&conn_id) else {
             return;
@@ -522,7 +503,6 @@ impl StreamCoordinator {
             self.wait_registry.notify(&scope, &stream);
         }
     }
-
     pub(crate) fn discard_tx(&self, conn_id: u64) {
         let Some(entries) = self.tx_reservations.lock().remove(&conn_id) else {
             return;
@@ -550,7 +530,6 @@ impl StreamCoordinator {
             self.wait_registry.notify(&scope, &stream);
         }
     }
-
     pub(crate) fn last_stable_offset(
         &self,
         store: &UnifiedStore,
@@ -561,25 +540,21 @@ impl StreamCoordinator {
         let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
         state.last_stable_offset()
     }
-
     pub(crate) fn committed_tail(&self, store: &UnifiedStore, stream: &str, partition: u32) -> u64 {
         let mut map = self.partitions.lock();
         let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
         state.committed_tail
     }
-
     pub(crate) fn drop_stream(&self, stream: &str) {
         self.partitions.lock().retain(|(s, _), _| s != stream);
         self.round_robin.lock().remove(stream);
         self.group_members.lock().retain(|(s, _), _| s != stream);
     }
-
     pub(crate) fn drop_group(&self, stream: &str, group: &str) {
         self.group_members
             .lock()
             .remove(&(stream.to_string(), group.to_string()));
     }
-
     pub(crate) fn heartbeat_and_assign_partitions(
         &self,
         stream: &str,
@@ -606,7 +581,6 @@ impl StreamCoordinator {
             .filter(|p| (*p as usize) % member_count == rank)
             .collect()
     }
-
     pub(crate) fn partition_owner(
         &self,
         stream: &str,

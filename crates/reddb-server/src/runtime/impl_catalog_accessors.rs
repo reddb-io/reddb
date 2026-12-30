@@ -34,11 +34,9 @@ impl RedDBRuntime {
     pub fn acquire(&self) -> RedDBResult<RuntimeConnection> {
         self.acquire_connection(true)
     }
-
     pub(crate) fn acquire_wire_connection(&self) -> RedDBResult<RuntimeConnection> {
         self.acquire_connection(false)
     }
-
     fn acquire_connection(&self, uses_pool_slot: bool) -> RedDBResult<RuntimeConnection> {
         let mut pool = self
             .inner
@@ -49,7 +47,6 @@ impl RedDBRuntime {
             uses_pool_slot && pool.pooled_active >= self.inner.pool_config.max_connections,
             RedDBError::internal("connection pool exhausted")
         );
-
         let id = if let Some(id) = pool.idle.pop() {
             id
         } else {
@@ -64,7 +61,6 @@ impl RedDBRuntime {
         pool.total_checkouts += 1;
         drop(pool);
         self.inner.node_load_telemetry.record_connect();
-
         Ok(RuntimeConnection {
             background_tasks: self.background_tasks.clone(),
             id,
@@ -72,7 +68,6 @@ impl RedDBRuntime {
             inner: Arc::clone(&self.inner),
         })
     }
-
     pub fn checkpoint(&self) -> RedDBResult<()> {
         let started = std::time::Instant::now();
         self.checkpoint_and_publish(None)?;
@@ -92,7 +87,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub fn compact_append_only_history(&self, collection: &str) -> RedDBResult<()> {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
@@ -110,7 +104,6 @@ impl RedDBRuntime {
         );
         self.checkpoint_and_publish(Some(&contract.name))
     }
-
     pub(super) fn checkpoint_and_publish(
         &self,
         repack_collection: Option<&str>,
@@ -126,7 +119,6 @@ impl RedDBRuntime {
         }
         self.publish_remote_snapshot()
     }
-
     pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Option<Vec<String>>> {
         if !self.reader_deferral_available() {
             self.checkpoint()?;
@@ -141,14 +133,12 @@ impl RedDBRuntime {
                 .checkpoint_deferred_collections(),
         ))
     }
-
     pub(super) fn reader_deferral_available(&self) -> bool {
         self.inner.db.snapshot().remote_backend.is_none()
             && self.inner.db.snapshot().remote_backend_atomic.is_none()
             && self.serverless_wal_archive().is_none()
             && self.lease_lifecycle().is_none()
     }
-
     pub(super) fn flush_local_for_shutdown(&self) -> Result<(), Box<dyn std::error::Error>> {
         let (deferral, patience) = if self.reader_deferral_available() {
             (
@@ -172,11 +162,9 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
         self.checkpoint_local_with(Default::default(), None)
     }
-
     fn checkpoint_local_metadata_cut(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
@@ -184,7 +172,6 @@ impl RedDBRuntime {
         fn noop() {}
         self.checkpoint_local_with_options(deferral, None, true, noop as fn())
     }
-
     pub(super) fn checkpoint_local_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
@@ -193,7 +180,6 @@ impl RedDBRuntime {
         fn noop() {}
         self.checkpoint_local_with_options(deferral, repack_collection, false, noop as fn())
     }
-
     pub(super) fn checkpoint_local_with_options(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
@@ -343,7 +329,6 @@ impl RedDBRuntime {
         checkpoint_phase(started, "complete");
         Ok(())
     }
-
     pub(crate) fn assert_remote_write_allowed(&self, action: &str) -> RedDBResult<()> {
         if self.inner.db.snapshot().remote_backend.is_none() {
             return Ok(());
@@ -373,7 +358,6 @@ impl RedDBRuntime {
             _ => Ok(()),
         }
     }
-
     pub(super) fn publish_remote_snapshot(&self) -> RedDBResult<()> {
         self.assert_remote_write_allowed("snapshot publication")?;
         if let Some(archive) = self.serverless_wal_archive() {
@@ -405,7 +389,6 @@ impl RedDBRuntime {
             .upload_to_remote_backend()
             .map_err(RedDBError::engine)
     }
-
     pub(crate) fn capture_serverless_snapshot(
         &self,
     ) -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile> {
@@ -441,7 +424,6 @@ impl RedDBRuntime {
         }
         Ok(snapshot)
     }
-
     pub fn run_maintenance(&self) -> RedDBResult<()> {
         self.inner
             .db
@@ -449,7 +431,6 @@ impl RedDBRuntime {
             .run_maintenance()
             .map_err(RedDBError::internal)
     }
-
     pub fn scan_collection(
         &self,
         collection: &str,
@@ -457,7 +438,6 @@ impl RedDBRuntime {
         limit: usize,
     ) -> RedDBResult<ScanPage> {
         use reddb_rql::ast::PolicyAction;
-
         self.check_collection_privilege(PolicyAction::Select, collection)?;
         let denied = self.check_whole_rows(collection)?;
         let _masking_guard = super::masking::ActiveMaskingGuard::enter(self);
@@ -465,7 +445,6 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
-
         let offset = cursor.map(|cursor| cursor.offset).unwrap_or(0);
         let limit = limit.max(1);
         let read_bytes = usize::try_from(self.memory_budget().resolved_bytes / 16)
@@ -508,7 +487,6 @@ impl RedDBRuntime {
                 )
             })
             .collect();
-
         Ok(ScanPage {
             collection: collection.to_string(),
             items,
@@ -516,7 +494,6 @@ impl RedDBRuntime {
             total,
         })
     }
-
     pub fn get_collection_entity(
         &self,
         collection: &str,
@@ -524,7 +501,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.get_collection_entity_for_action(collection, id, reddb_rql::ast::PolicyAction::Select)
     }
-
     pub(crate) fn get_collection_entity_for_action(
         &self,
         collection: &str,
@@ -598,7 +574,6 @@ impl RedDBRuntime {
             }
         }))
     }
-
     pub(crate) fn native_read_snapshot(
         &self,
     ) -> RedDBResult<(super::impl_core::SnapshotContext, SnapshotRetentionGuard)> {
@@ -636,7 +611,6 @@ impl RedDBRuntime {
             retention,
         ))
     }
-
     pub(crate) fn caller_may_list_collection(&self, collection: &str) -> bool {
         super::red_schema::catalog_collection_visible(
             self,
@@ -644,7 +618,6 @@ impl RedDBRuntime {
             collection,
         )
     }
-
     pub(crate) fn event_sources(&self) -> EventSources {
         let db = self.inner.db.snapshot();
         let mut sources = EventSources::new();
@@ -659,7 +632,6 @@ impl RedDBRuntime {
         }
         sources
     }
-
     pub(crate) fn has_only_hidden_events(
         &self,
         tenant: Option<&str>,
@@ -674,7 +646,6 @@ impl RedDBRuntime {
                 .any(|source| super::red_schema::catalog_collection_visible(self, tenant, source))
         })
     }
-
     pub(crate) fn hidden_collections(&self, tenant: Option<&str>) -> HashSet<String> {
         let sources = self.event_sources();
         let mut names = self.inner.db.snapshot().store().list_collections();
@@ -684,11 +655,9 @@ impl RedDBRuntime {
         });
         names.into_iter().collect()
     }
-
     pub(crate) fn hidden_collections_for_caller(&self) -> HashSet<String> {
         self.hidden_collections(super::execution_context::current_tenant().as_deref())
     }
-
     pub(crate) fn caller_may_see_layout(&self) -> bool {
         self.caller_is_platform_admin()
             && self
@@ -696,7 +665,6 @@ impl RedDBRuntime {
                 .iter()
                 .all(|name| super::impl_ddl::is_system_schema_name(name))
     }
-
     pub(crate) fn retain_listable<T>(
         &self,
         items: &mut Vec<T>,
@@ -706,11 +674,9 @@ impl RedDBRuntime {
             collection(item).is_none_or(|collection| self.caller_may_list_collection(collection))
         });
     }
-
     pub(crate) fn caller_is_platform_admin(&self) -> bool {
         super::authz::privilege::caller_is_platform_admin()
     }
-
     pub(crate) fn leave_out_row_counts(&self, catalog: &mut CatalogModelSnapshot) {
         use crate::catalog::COUNT_LEFT_OUT;
         for item in &mut catalog.collections {
@@ -728,7 +694,6 @@ impl RedDBRuntime {
         self.leave_out_index_counts(&mut catalog.declared_indexes);
         self.leave_out_index_counts(&mut catalog.operational_indexes);
     }
-
     pub(crate) fn leave_out_index_counts(&self, indexes: &mut [crate::PhysicalIndexState]) {
         for index in indexes {
             if index
@@ -740,7 +705,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn catalog_for_caller(&self) -> CatalogModelSnapshot {
         let mut catalog = self.catalog();
         let tenant =
@@ -761,7 +725,6 @@ impl RedDBRuntime {
             .collect::<HashSet<_>>();
         let shown =
             |collection: Option<&str>| collection.is_some_and(|name| visible.contains(name));
-
         catalog
             .summary
             .stats_by_collection
@@ -808,7 +771,6 @@ impl RedDBRuntime {
         catalog
             .analytics_job_statuses
             .retain(|status| runs_on_shown(status.projection.as_deref()));
-
         let indexes = &catalog.index_statuses;
         catalog.queryable_index_count = indexes.iter().filter(|item| item.queryable).count();
         catalog.indexes_requiring_rebuild_count =
@@ -827,7 +789,6 @@ impl RedDBRuntime {
         self.leave_out_row_counts(&mut catalog);
         catalog
     }
-
     pub fn catalog(&self) -> CatalogModelSnapshot {
         let db = self.inner.db.snapshot();
         db.stored_catalog_model_snapshot().unwrap_or_else(|error| {
@@ -835,7 +796,6 @@ impl RedDBRuntime {
             db.catalog_model_snapshot()
         })
     }
-
     pub fn try_catalog(&self) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
@@ -870,7 +830,6 @@ impl RedDBRuntime {
             .snapshot()
             .try_catalog_model_snapshot(read_bytes)?)
     }
-
     pub(crate) fn try_catalog_for_collections(
         &self,
         collection_names: Option<&HashSet<String>>,
@@ -921,31 +880,24 @@ impl RedDBRuntime {
                 read_bytes,
             )?)
     }
-
     pub fn catalog_consistency_report(&self) -> CatalogConsistencyReport {
         crate::catalog::consistency_report(&self.catalog_for_caller())
     }
-
     pub fn catalog_attention_summary(&self) -> CatalogAttentionSummary {
         crate::catalog::attention_summary(&self.catalog_for_caller())
     }
-
     pub fn collection_attention(&self) -> Vec<CollectionDescriptor> {
         crate::catalog::collection_attention(&self.catalog_for_caller())
     }
-
     pub fn index_attention(&self) -> Vec<CatalogIndexStatus> {
         crate::catalog::index_attention(&self.catalog_for_caller())
     }
-
     pub fn graph_projection_attention(&self) -> Vec<CatalogGraphProjectionStatus> {
         crate::catalog::graph_projection_attention(&self.catalog_for_caller())
     }
-
     pub fn analytics_job_attention(&self) -> Vec<CatalogAnalyticsJobStatus> {
         crate::catalog::analytics_job_attention(&self.catalog_for_caller())
     }
-
     pub(crate) fn stats_for_caller(&self) -> RuntimeStats {
         let mut stats = self.stats();
         if super::authz::privilege::caller_has_tenant() {
@@ -954,7 +906,6 @@ impl RedDBRuntime {
         }
         stats
     }
-
     pub fn stats(&self) -> RuntimeStats {
         let pool = runtime_pool_lock(self);
         RuntimeStats {
@@ -981,7 +932,6 @@ mod security_boundary_tests {
     use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
     use crate::storage::{EntityData, UnifiedEntity};
     use reddb_types::Value;
-
     fn text_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<&'a str> {
         let EntityData::Row(row) = &entity.data else {
             return None;
@@ -1003,7 +953,6 @@ mod security_boundary_tests {
             _ => None,
         }
     }
-
     #[test]
     fn typed_entity_boundary_filters_before_pagination_and_hides_foreign_ids() {
         let runtime = RedDBRuntime::mem();
@@ -1012,7 +961,6 @@ mod security_boundary_tests {
             "INSERT INTO docs (id, tenant_id, body) VALUES \
                  (1, 'acme', 'first'), (2, 'globex', 'hidden'), (3, 'acme', 'second')",
         );
-
         let unfiltered = runtime.scan_collection("docs", None, 10).expect("");
         let foreign_id = unfiltered
             .items
@@ -1020,7 +968,6 @@ mod security_boundary_tests {
             .find(|entity| text_field(entity, "tenant_id") == Some("globex"))
             .map(|entity| entity.id)
             .expect("");
-
         let bundle = SnapshotBundle {
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -1033,13 +980,11 @@ mod security_boundary_tests {
             assert_eq!(first.items.len(), 1);
             assert_eq!(text_field(&first.items[0], "tenant_id"), Some("acme"));
             assert_eq!(first.next, Some(ScanCursor { offset: 1 }));
-
             let second = runtime.scan_collection("docs", first.next, 1).expect("");
             assert_eq!(second.total, 2);
             assert_eq!(second.items.len(), 1);
             assert_eq!(text_field(&second.items[0], "tenant_id"), Some("acme"));
             assert_eq!(second.next, None);
-
             assert!(runtime
                 .get_collection_entity("docs", foreign_id)
                 .expect("")
@@ -1061,22 +1006,18 @@ mod security_boundary_tests {
                 .expect("");
             assert!(!deleted.deleted);
         });
-
         assert!(runtime.db().store().get("docs", foreign_id).is_some());
     }
-
     #[test]
     fn scan_collection_pages_the_mvcc_view_across_rollback() {
         let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE docs (id INT, body TEXT)");
         runtime.exec("INSERT INTO docs (id, body) VALUES (1, 'kept')");
-
         runtime.exec("BEGIN");
         runtime.exec("DELETE FROM docs WHERE id = 1");
         let deleted = runtime.scan_collection("docs", None, 1).expect("");
         assert_eq!(deleted.total, 0);
         assert!(deleted.items.is_empty());
-
         runtime.exec("ROLLBACK");
         let restored = runtime.scan_collection("docs", None, 1).expect("");
         assert_eq!(restored.total, 1);
@@ -1084,7 +1025,6 @@ mod security_boundary_tests {
         assert_eq!(text_field(&restored.items[0], "body"), Some("kept"));
         assert_eq!(restored.next, None);
     }
-
     #[test]
     fn typed_entity_boundary_uses_model_specific_rls_policies() {
         let runtime = RedDBRuntime::mem();
@@ -1102,7 +1042,6 @@ mod security_boundary_tests {
         ] {
             runtime.execute_query(query).expect(query);
         }
-
         let bundle = SnapshotBundle {
             auth: Some(("alice".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),
@@ -1112,13 +1051,11 @@ mod security_boundary_tests {
             let nodes = runtime.scan_collection("links", None, 10).expect("");
             assert_eq!(nodes.total, 1);
             assert_eq!(nodes.items.len(), 1);
-
             let documents = runtime.scan_collection("papers", None, 10).expect("");
             assert_eq!(documents.total, 1);
             assert_eq!(documents.items.len(), 1);
         });
     }
-
     #[test]
     fn b128_http_collection_reads_mask_fields_and_honor_unmask() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -1126,7 +1063,6 @@ mod security_boundary_tests {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::Arc;
-
         fn request(server: &RedDBServer, token: &str, path: &str) -> String {
             let listener = TcpListener::bind("127.0.0.1:0").expect("");
             let address = listener.local_addr().expect("");
@@ -1143,7 +1079,6 @@ mod security_boundary_tests {
             assert!(response.starts_with("HTTP/1.1 200"));
             response.split_once("\r\n\r\n").expect("").1.to_string()
         }
-
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
@@ -1181,7 +1116,6 @@ mod security_boundary_tests {
                     "/collections/b128_masked/scan".to_string(),
                     format!("/collections/b128_masked/entities/{id}"),
                 ];
-
                 for path in &paths {
                     for token in &tokens[..2] {
                         let body = request(&server, token, path);
@@ -1191,7 +1125,6 @@ mod security_boundary_tests {
                     let admin = request(&server, &tokens[2], path);
                     assert!(admin.contains("b128_secret_canary"));
                 }
-
                 let admin_scope = SnapshotBundle {
                     auth: Some(("b128_admin".to_string(), Role::Admin)),
                     auth_principal: Some(crate::auth::UserId::platform("b128_admin")),
@@ -1224,11 +1157,9 @@ mod security_boundary_tests {
 pub(super) mod checkpoint_cut_test {
     use crate::{api::DurabilityMode, RedDBOptions, RedDBRuntime};
     use std::{cell::RefCell, path::Path, sync::mpsc, sync::Arc, thread, time::Duration};
-
     thread_local! {
         static CUT: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { RefCell::new(None) };
     }
-
     pub(super) fn after_data_cut() {
         if let Some((ready, resume)) = CUT.take() {
             ready.send(()).unwrap();
@@ -1237,14 +1168,12 @@ pub(super) mod checkpoint_cut_test {
                 .expect("resume metadata publication");
         }
     }
-
     pub(in crate::runtime) fn install_cut_barrier(
         ready: mpsc::Sender<()>,
         resume: mpsc::Receiver<()>,
     ) {
         CUT.with(|slot| *slot.borrow_mut() = Some((ready, resume)));
     }
-
     fn open(path: &Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -1254,7 +1183,6 @@ pub(super) mod checkpoint_cut_test {
         )
         .unwrap()
     }
-
     #[test]
     fn cluster_delta_checkpoint_recovers_the_cut_and_a_later_commit() {
         use crate::runtime::memory_admission::CLUSTER_DELTA_ROWS;
@@ -1332,7 +1260,6 @@ pub(super) mod checkpoint_cut_test {
         ids.sort_unstable();
         assert_eq!(ids, (-1..=CLUSTER_DELTA_ROWS as i64).collect::<Vec<_>>());
     }
-
     #[test]
     fn completed_metadata_pass_preserves_post_snapshot_sql_and_sketch() {
         const CHILD: &str = "REDDB_TEST_POST_SNAPSHOT_SQL_AND_SKETCH";
@@ -1427,7 +1354,6 @@ pub(super) mod checkpoint_cut_test {
             );
         }
     }
-
     #[test]
     fn b120_checkpoint_after_sql_table_projection_leaves_clean_wal_for_scrub() {
         let dir = tempfile::tempdir().expect("");
@@ -1454,7 +1380,6 @@ pub(super) mod checkpoint_cut_test {
             .filter(|i| (1..=5).contains(&(i % 16)))
             .map(|i| i % 1009)
             .sum();
-
         {
             let rt = open(&path);
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
@@ -1475,7 +1400,6 @@ pub(super) mod checkpoint_cut_test {
             rt.checkpoint().expect("");
             let after_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
             assert_eq!(after_noop, before_noop + 1);
-
             let plan_row = rt.exec(&explain).result;
             assert_eq!(
                 plan_row.records[0].get("table_scan"),
@@ -1518,13 +1442,11 @@ pub(super) mod checkpoint_cut_test {
             let after_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
             assert_eq!(after_cp, before_cp + 1);
         }
-
         let scrub_after = crate::storage::compact::scrub_paged(&path).expect("");
         assert!(scrub_after.trees.findings.is_empty());
         assert!(scrub_after.assets_verified);
         assert_eq!(scrub_after.unclassified_pages, 0);
     }
-
     #[test]
     fn b120_small_table_checkpoint_skips_extra_projection_cut_and_scrubs_clean() {
         let dir = tempfile::tempdir().expect("tempdir");

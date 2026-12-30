@@ -25,7 +25,6 @@ impl BatchBuilder {
         self.runtime = runtime;
         self
     }
-
     pub(crate) fn new(store: Arc<UnifiedStore>, preprocessors: SharedPreprocessors) -> Self {
         Self {
             runtime: None,
@@ -37,7 +36,6 @@ impl BatchBuilder {
             rows: Vec::new(),
         }
     }
-
     pub fn add_node(
         mut self,
         collection: impl Into<String>,
@@ -56,7 +54,6 @@ impl BatchBuilder {
         );
         self
     }
-
     pub fn add_node_with_type(
         mut self,
         collection: impl Into<String>,
@@ -68,12 +65,10 @@ impl BatchBuilder {
         let collection = collection.into();
         let label_str = label.into();
         let id = self.store.next_entity_id();
-
         let kind = EntityKind::GraphNode(Box::new(GraphNodeKind {
             label: label_str.clone(),
             node_type: node_type.into(),
         }));
-
         let entity = UnifiedEntity::new(
             id,
             kind,
@@ -82,7 +77,6 @@ impl BatchBuilder {
         self.nodes.push((collection, entity, metadata));
         self
     }
-
     pub fn add_edge(
         mut self,
         collection: impl Into<String>,
@@ -119,7 +113,6 @@ impl BatchBuilder {
         self.edges.push((collection, entity, metadata));
         self
     }
-
     pub fn add_vector(
         mut self,
         collection: impl Into<String>,
@@ -128,21 +121,16 @@ impl BatchBuilder {
         metadata: HashMap<String, MetadataValue>,
     ) -> Self {
         let collection = collection.into();
-
         let id = self.store.next_entity_id();
-
         let kind = EntityKind::Vector {
             collection: collection.clone(),
         };
-
         let mut vec_data = VectorData::new(dense);
         vec_data.content = content;
-
         let entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
         self.vectors.push((collection, entity, metadata));
         self
     }
-
     pub fn add_row(
         mut self,
         collection: impl Into<String>,
@@ -157,7 +145,6 @@ impl BatchBuilder {
             table: Arc::from(collection.as_str()),
             row_id: 0,
         };
-
         let mut row = RowData::new(fields.iter().map(|(_, value)| value.clone()).collect());
         row.named = Some(Box::new(fields.into_iter().collect()));
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
@@ -177,11 +164,9 @@ impl BatchBuilder {
                 RefType::RowToVector,
             ));
         }
-
         self.rows.push((collection, entity, metadata));
         self
     }
-
     pub(crate) fn with_graph_xmin(mut self, xmin: Option<u64>) -> Self {
         if let Some(xmin) = xmin {
             for (_, entity, _) in self.nodes.iter_mut().chain(self.edges.iter_mut()) {
@@ -190,7 +175,6 @@ impl BatchBuilder {
         }
         self
     }
-
     pub(crate) fn with_graph_branch(mut self, branch: Option<u64>) -> Self {
         if let Some(epoch) = branch {
             for (_, entity, _) in self.nodes.iter_mut().chain(self.edges.iter_mut()) {
@@ -199,7 +183,6 @@ impl BatchBuilder {
         }
         self
     }
-
     pub fn execute(mut self) -> Result<BatchResult, DevXError> {
         let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
         let store = self.store.clone();
@@ -234,7 +217,6 @@ impl BatchBuilder {
         }
         self.execute_inner()
     }
-
     fn execute_inner(mut self) -> Result<BatchResult, DevXError> {
         for (_, entity, _) in self.nodes.iter_mut().chain(self.edges.iter_mut()) {
             run_preprocessors(&self.preprocessors, entity)?;
@@ -260,7 +242,6 @@ impl BatchBuilder {
             let mut metadata_items = Vec::new();
             entities.push(first_entity);
             metadata_items.push(first_metadata);
-
             while let Some((next_collection, _, _)) = nodes.peek() {
                 if next_collection != &collection {
                     break;
@@ -269,12 +250,10 @@ impl BatchBuilder {
                 entities.push(entity);
                 metadata_items.push(metadata);
             }
-
             let ids = self
                 .store
                 .bulk_insert(&collection, entities)
                 .map_err(|err| DevXError::Storage(format!("{err:?}")))?;
-
             for (id, metadata) in ids.iter().zip(metadata_items) {
                 if !metadata.is_empty() {
                     let _ =
@@ -313,7 +292,6 @@ impl BatchBuilder {
             let mut metadata_items = Vec::new();
             entities.push(first_entity);
             metadata_items.push(first_metadata);
-
             while let Some((next_collection, _, _)) = edges.peek() {
                 if next_collection != &collection {
                     break;
@@ -322,12 +300,10 @@ impl BatchBuilder {
                 entities.push(entity);
                 metadata_items.push(metadata);
             }
-
             let ids = self
                 .store
                 .bulk_insert(&collection, entities)
                 .map_err(|err| DevXError::Storage(format!("{err:?}")))?;
-
             for (id, metadata) in ids.iter().zip(metadata_items) {
                 if !metadata.is_empty() {
                     let _ =
@@ -350,7 +326,6 @@ impl BatchBuilder {
             run_preprocessors(&self.preprocessors, &mut first_entity)?;
             entities.push(first_entity);
             metadata_items.push(first_metadata);
-
             while let Some((next_collection, _, _)) = rows.peek() {
                 if next_collection != &collection {
                     break;
@@ -360,12 +335,10 @@ impl BatchBuilder {
                 entities.push(entity);
                 metadata_items.push(metadata);
             }
-
             let ids = self
                 .store
                 .bulk_insert(&collection, entities)
                 .map_err(|err| DevXError::Storage(format!("{err:?}")))?;
-
             for (id, metadata) in ids.iter().zip(metadata_items) {
                 if !metadata.is_empty() {
                     let _ =
@@ -381,7 +354,6 @@ impl BatchBuilder {
                 inserted_rows.push(*id);
             }
         }
-
         Ok(BatchResult {
             nodes: inserted_nodes,
             edges: inserted_edges,

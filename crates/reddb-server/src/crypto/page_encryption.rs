@@ -12,7 +12,6 @@ pub fn key_from_env() -> Result<Option<[u8; 32]>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn key() -> [u8; 32] {
         let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
@@ -20,7 +19,6 @@ mod tests {
         }
         k
     }
-
     #[test]
     fn facade_round_trips_through_canonical_crate() {
         let plaintext = b"facade still encrypts";

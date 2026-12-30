@@ -187,7 +187,6 @@ fn reads_beside_many_saves_find_the_right_rows() {
         load(&runtime, &format!("t{table}"), ROWS);
     }
     runtime.checkpoint().expect("");
-
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
     let removed: Arc<Vec<AtomicI64>> = Arc::new((0..TABLES).map(|_| AtomicI64::new(0)).collect());
@@ -231,14 +230,12 @@ fn reads_beside_many_saves_find_the_right_rows() {
                 let point = format!("SELECT id, score FROM t{table} WHERE id = {id}");
                 let found = rows(&runtime, &point);
                 assert!(found.len() == 1 && found[0].0 == id);
-
                 let gone = removed[table].load(Ordering::Acquire) - 1;
                 if gone >= 0 {
                     let point = format!("SELECT id, score FROM t{table} WHERE id = {gone}");
                     let found = rows(&runtime, &point);
                     assert!(found.is_empty());
                 }
-
                 let team = 10 + turn % 19;
                 for (sql, first, count) in [
                     (

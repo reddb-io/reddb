@@ -19,7 +19,6 @@ pub fn try_decode_value(data: &[u8], pos: &mut usize) -> Result<Value, &'static 
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
-
     #[test]
     fn borrowed_text_and_blob_encoding_never_allocate_temporary_value_copies() {
         for value in [

@@ -88,7 +88,6 @@ fn signed_collection_accepts_valid_signature() {
     let payload = canonical_for(&[("name", "alice")]);
     let sig = sign_payload(&sk, &payload);
     rt.exec(&signed_insert_sql("sc", "alice", &pk, &sig));
-
     let res = rt.exec("SELECT * FROM sc");
     let row = record_with_name(&res, "alice");
     let stored_pk = match row.get("signer_pubkey") {
@@ -212,7 +211,6 @@ fn where_signer_pubkey_filter_returns_only_matching_rows() {
     let sk_a = signing_key(1);
     let sk_b = signing_key(2);
     create_signed_collection(&rt, "sc", &[&sk_a, &sk_b]);
-
     let pk_a = pubkey_of(&sk_a);
     let pk_b = pubkey_of(&sk_b);
     let payload_a = canonical_for(&[("name", "from-a")]);
@@ -249,7 +247,6 @@ fn concurrent_inserts_from_two_distinct_signers_both_land() {
     let sk_a = signing_key(1);
     let sk_b = signing_key(2);
     create_signed_collection(&rt, "sc", &[&sk_a, &sk_b]);
-
     let pk_a = pubkey_of(&sk_a);
     let pk_b = pubkey_of(&sk_b);
     let payload_a = canonical_for(&[("name", "alpha")]);
@@ -258,14 +255,12 @@ fn concurrent_inserts_from_two_distinct_signers_both_land() {
     let sig_b = sign_payload(&sk_b, &payload_b);
     let stmt_a = signed_insert_sql("sc", "alpha", &pk_a, &sig_a);
     let stmt_b = signed_insert_sql("sc", "bravo", &pk_b, &sig_b);
-
     let rt_a = Arc::clone(&rt);
     let rt_b = Arc::clone(&rt);
     let h_a = std::thread::spawn(move || rt_a.execute_query(&stmt_a));
     let h_b = std::thread::spawn(move || rt_b.execute_query(&stmt_b));
     h_a.join().expect("").expect("");
     h_b.join().expect("").expect("");
-
     let res = rt.exec("SELECT * FROM sc");
     assert_eq!(res.result.records.len(), 3);
     let _ = record_with_name(&res, "alpha");

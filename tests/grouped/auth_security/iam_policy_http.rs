@@ -146,13 +146,10 @@ fn put_get_delete_policy_roundtrip() {
 fn attach_then_detach_user() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
-
     let (s1, _) = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     assert_eq!(s1, 200);
-
     let (s2, _) = http_request(&addr, "PUT", "/admin/users/alice/policies/p1", None);
     assert_eq!(s2, 200);
-
     let (s3, eff) = http_request(
         &addr,
         "GET",
@@ -161,7 +158,6 @@ fn attach_then_detach_user() {
     );
     assert_eq!(s3, 200);
     assert!(eff.contains("\"id\":\"p1\""));
-
     let (s4, _) = http_request(&addr, "DELETE", "/admin/users/alice/policies/p1", None);
     assert_eq!(s4, 204);
 }
@@ -170,16 +166,12 @@ fn attach_then_detach_user() {
 fn group_membership_makes_group_policy_effective() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
-
     let (s1, _) = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     assert_eq!(s1, 200);
-
     let (s2, _) = http_request(&addr, "PUT", "/admin/groups/analysts/policies/p1", None);
     assert_eq!(s2, 200);
-
     let (s3, _) = http_request(&addr, "PUT", "/admin/users/alice/groups/analysts", None);
     assert_eq!(s3, 200);
-
     let (s4, eff) = http_request(
         &addr,
         "GET",
@@ -188,10 +180,8 @@ fn group_membership_makes_group_policy_effective() {
     );
     assert_eq!(s4, 200);
     assert!(eff.contains("\"id\":\"p1\""));
-
     let (s5, _) = http_request(&addr, "DELETE", "/admin/users/alice/groups/analysts", None);
     assert_eq!(s5, 204);
-
     let (s6, eff) = http_request(
         &addr,
         "GET",
@@ -206,10 +196,8 @@ fn group_membership_makes_group_policy_effective() {
 fn simulate_returns_decision_envelope() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"],"condition":{"source_ip":["10.0.0.5"]}}]}"#;
-
     let _ = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     let _ = http_request(&addr, "PUT", "/admin/users/alice/policies/p1", None);
-
     let sim_body = r#"{"principal":"alice","action":"select","resource":{"kind":"table","name":"public.orders"},"ctx":{"source_ip":"10.0.0.5"}}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/simulate", Some(sim_body));
@@ -240,7 +228,6 @@ fn migrate_policy_mode_dry_run_returns_delta() {
         Some(r#"{"query":"CREATE TABLE orders (id INT)"}"#),
     );
     assert_eq!(status, 200);
-
     let body = r#"{"target":"policy_only","dry_run":true}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/migrate-mode", Some(body));
@@ -261,7 +248,6 @@ fn migrate_policy_mode_refuses_with_delta() {
         Some(r#"{"query":"CREATE TABLE orders (id INT)"}"#),
     );
     assert_eq!(status, 200);
-
     let body = r#"{"target":"policy_only","dry_run":false}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/migrate-mode", Some(body));

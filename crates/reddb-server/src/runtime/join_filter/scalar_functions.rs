@@ -322,7 +322,6 @@ fn evaluate_native_scalar_function(
     source: &UnifiedRecord,
 ) -> Option<Value> {
     let func_name = name.split(':').next().unwrap_or(name);
-
     match func_name {
         "H3_INDEX" => {
             let lat = value_as_number(&resolve_scalar_arg(args, 0, source)?)?.as_f64();

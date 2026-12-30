@@ -133,7 +133,6 @@ impl LazyTsBlockSummary {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn invalidate(&mut self) {
         self.generation = None;
         self.closed_blocks.clear();
@@ -156,7 +155,6 @@ impl LazyTsBlockSummary {
     pub fn closed_blocks(&self) -> &[ClosedBlockSummary] {
         &self.closed_blocks
     }
-
     pub fn sync_closed_blocks<F>(
         &mut self,
         generation: u64,
@@ -232,7 +230,6 @@ impl LazyTsBlockSummary {
         if k == 0 {
             return (Vec::new(), stats);
         }
-
         let mut heap: BinaryHeap<MinHeapItem<V>> = BinaryHeap::with_capacity(k);
         for ov_idx in 0..overlay_count {
             stats.overlay_rows_inspected += 1;
@@ -253,7 +250,6 @@ impl LazyTsBlockSummary {
         stats.closed_blocks_total = closed_count;
         stats.closed_blocks_built = built;
         stats.closed_blocks_reused = reused;
-
         if self.auto_disabled {
             stats.auto_disabled = true;
             for row_idx in (0..closed_rows).rev() {
@@ -277,7 +273,6 @@ impl LazyTsBlockSummary {
                         continue;
                     }
                 }
-
                 let start = block_idx * TS_BLOCK_ROWS;
                 let end = start + TS_BLOCK_ROWS;
                 for row_idx in (start..end).rev() {
@@ -286,7 +281,6 @@ impl LazyTsBlockSummary {
                         push_bounded(&mut heap, k, tie_order, entry);
                     }
                 }
-
                 if heap.len() == k {
                     let kth_ts = heap.peek().expect("non-empty heap").entry.ts;
                     if summary.prefix_max_ts < kth_ts {
@@ -296,7 +290,6 @@ impl LazyTsBlockSummary {
                     }
                 }
             }
-
             if closed_count >= AUTO_DISABLE_MIN_CLOSED_BLOCKS && heap.len() == k {
                 if stats.blocks_skipped.saturating_mul(4) < closed_count {
                     self.consecutive_no_prune_queries =
@@ -311,7 +304,6 @@ impl LazyTsBlockSummary {
                 }
             }
         }
-
         let mut results: Vec<TsTopKEntry<V>> = heap.into_iter().map(|item| item.entry).collect();
         results.sort_by(|a, b| {
             if a.ts == b.ts && a.tie_key == b.tie_key {
@@ -329,7 +321,6 @@ impl LazyTsBlockSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct SampleRow {
         ts: i64,
@@ -337,7 +328,6 @@ mod tests {
         metric: i64,
         row_id: u64,
     }
-
     fn oracle_top_k(
         base: &[SampleRow],
         overlay: &[SampleRow],
@@ -361,7 +351,6 @@ mod tests {
         all.truncate(k);
         all
     }
-
     fn run_summary_top_k(
         summary: &mut LazyTsBlockSummary,
         gen: u64,
@@ -408,7 +397,6 @@ mod tests {
             .collect();
         (out, stats)
     }
-
     fn build_dataset(total_rows: usize, disorder_mode: u8) -> Vec<SampleRow> {
         let mut rows = Vec::with_capacity(total_rows);
         for i in 0..total_rows {
@@ -447,7 +435,6 @@ mod tests {
         }
         rows
     }
-
     #[test]
     fn b79a_chronological_100500_rows_prunes_to_under_500_rows_and_matches_oracle() {
         let rows = build_dataset(100_500, 0);
@@ -484,7 +471,6 @@ mod tests {
             summary.memory_bytes()
         );
     }
-
     #[test]
     fn b79a_late_5pct_disorder_matches_all_16_devices_and_incremental_appends() {
         let mut rows = build_dataset(100_500, 1);
@@ -538,13 +524,11 @@ mod tests {
             (rows.len() / TS_BLOCK_ROWS) - before_blocks
         );
     }
-
     #[test]
     fn b79a_uniform_shuffle_auto_disables_and_preserves_exact_parity() {
         let rows = build_dataset(20_000, 2);
         let empty = std::collections::HashSet::new();
         let mut summary = LazyTsBlockSummary::new();
-
         for round in 0..4u32 {
             let dev = round % 16;
             let expected = oracle_top_k(&rows, &[], &empty, dev, 10, TieBreakOrder::Desc);
@@ -582,7 +566,6 @@ mod tests {
         assert!(!stats.auto_disabled);
         assert!(stats.blocks_skipped > 30);
     }
-
     #[test]
     fn b79a_ties_sparse_windows_overlay_and_generation_invalidation() {
         let mut rows = Vec::new();

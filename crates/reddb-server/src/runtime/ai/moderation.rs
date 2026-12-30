@@ -18,7 +18,6 @@ impl ModerationOutcome {
     pub fn is_reject(&self) -> bool {
         matches!(self, Self::Reject { .. })
     }
-
     pub fn is_provider_down(&self) -> bool {
         matches!(self, Self::ProviderDown { .. })
     }
@@ -84,14 +83,12 @@ pub fn moderate_local(model: &str, text: String) -> RedDBResult<ModerationOutcom
 mod tests {
     use super::*;
     static BACKEND_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     struct AllowAll;
     impl LocalModerationBackend for AllowAll {
         fn moderate(&self, _request: &ModerationRequest) -> RedDBResult<ModerationOutcome> {
             Ok(ModerationOutcome::Allow)
         }
     }
-
     #[test]
     fn missing_backend_is_feature_disabled_error() {
         let _guard = BACKEND_TEST.lock();
@@ -99,7 +96,6 @@ mod tests {
         let err = moderate_local("m", "hello".to_string()).expect_err("no backend");
         assert!(matches!(err, RedDBError::FeatureNotEnabled(_)));
     }
-
     #[test]
     fn installed_backend_drives_outcome() {
         let _guard = BACKEND_TEST.lock();
@@ -112,7 +108,6 @@ mod tests {
             Err(RedDBError::FeatureNotEnabled(_))
         ));
     }
-
     #[test]
     fn outcome_predicates() {
         assert!(ModerationOutcome::Reject {

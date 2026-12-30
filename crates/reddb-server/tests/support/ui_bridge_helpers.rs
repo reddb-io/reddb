@@ -72,7 +72,6 @@ pub async fn handshake_without_token(ws: &mut WsStream, buf: &mut Vec<u8>, clien
     ])))
     .await
     .expect("");
-
     send_frame(
         ws,
         &build_client_hello_frame(1, ["anonymous"], 0, Some(client)).expect(""),
@@ -80,7 +79,6 @@ pub async fn handshake_without_token(ws: &mut WsStream, buf: &mut Vec<u8>, clien
     .await;
     let ack = next_frame(ws, buf).await;
     assert_eq!(ack.kind, MessageKind::HelloAck);
-
     send_frame(
         ws,
         &build_auth_response_frame(2, build_auth_response_anonymous_payload()).expect(""),

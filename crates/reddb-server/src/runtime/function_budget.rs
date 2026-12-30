@@ -161,7 +161,6 @@ pub(crate) fn visit_result<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn scan_fixture() -> UnifiedEntity {
         UnifiedEntity::table_row(
             crate::storage::unified::entity::EntityId::new(1),
@@ -170,7 +169,6 @@ mod tests {
             vec![],
         )
     }
-
     #[test]
     fn consumer_failure_rejects_partial_scan_without_a_call_budget() {
         assert!(!active());
@@ -198,7 +196,6 @@ mod tests {
             .contains("read memory limit fixture"));
         assert_eq!(consumed, 2);
     }
-
     #[test]
     fn first_consumer_failure_survives_a_later_visitor_failure() {
         let entity = scan_fixture();
@@ -214,7 +211,6 @@ mod tests {
             .to_string();
         assert!(error.contains("first consumer failure"));
     }
-
     #[test]
     fn fallible_scan_charges_once_per_row_and_preserves_budget_exhaustion() {
         let _scope = Scope::enter(3, 60_000).expect("");
@@ -238,7 +234,6 @@ mod tests {
         assert!(error.contains("work_max"));
         assert_eq!(consumed, 3);
     }
-
     #[test]
     fn fallible_index_visit_preserves_prepaid_work_and_successful_stop() {
         let _scope = Scope::enter(3, 60_000).expect("");
@@ -264,7 +259,6 @@ mod tests {
         charge(0).expect("");
         assert!(charge(1).is_err());
     }
-
     #[test]
     fn graph_pattern_expansion_consumes_the_call_budget() {
         use crate::storage::engine::GraphStore;
@@ -299,7 +293,6 @@ mod tests {
         let result = UnifiedExecutor::execute_on(&graph, &query).expect("");
         assert_eq!(result.records.len(), 64);
     }
-
     #[test]
     fn exact_work_boundary_is_sticky_and_scope_does_not_leak() {
         let scope = Scope::enter(3, 60_000).expect("");
@@ -316,7 +309,6 @@ mod tests {
         let _next = Scope::enter(1, 60_000).expect("");
         charge(1).expect("");
     }
-
     #[test]
     fn deadline_is_observed_and_scope_is_thread_local() {
         let _scope = Scope::enter(1_000, 1).expect("");
@@ -336,7 +328,6 @@ mod tests {
         .join()
         .expect("");
     }
-
     #[test]
     fn charged_loop_observes_deadline_without_a_statement_boundary() {
         let _scope = Scope::enter(1_000, 1).expect("");
@@ -353,7 +344,6 @@ mod tests {
             .to_string()
             .contains("timeout_ms"));
     }
-
     #[test]
     fn scan_stops_before_consuming_over_budget_entity() {
         let _scope = Scope::enter(3, 60_000).expect("");

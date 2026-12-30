@@ -29,7 +29,6 @@ impl Member {
             state: VotingState::Voting,
         }
     }
-
     pub fn data_catching_up(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -37,7 +36,6 @@ impl Member {
             state: VotingState::CatchingUp,
         }
     }
-
     pub fn witness(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -45,11 +43,9 @@ impl Member {
             state: VotingState::Voting,
         }
     }
-
     pub fn is_voter(&self) -> bool {
         matches!(self.state, VotingState::Voting)
     }
-
     pub fn is_electable(&self) -> bool {
         self.kind == MemberKind::Data && self.is_voter()
     }
@@ -73,7 +69,6 @@ impl LastVote {
             voted_for: value.voted_for,
         }
     }
-
     fn to_file(&self) -> reddb_file::DurableLastVote {
         reddb_file::DurableLastVote::new(self.term, self.voted_for.clone())
     }
@@ -123,7 +118,6 @@ impl MemoryLastVoteStore {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn seeded(vote: LastVote) -> Self {
         Self {
             inner: std::sync::Mutex::new(vote),
@@ -135,7 +129,6 @@ impl LastVoteStore for MemoryLastVoteStore {
     fn load(&self) -> Result<LastVote, LastVoteError> {
         Ok(self.inner.lock().expect("last-vote mutex").clone())
     }
-
     fn persist(&self, vote: &LastVote) -> Result<(), LastVoteError> {
         *self.inner.lock().expect("last-vote mutex") = vote.clone();
         Ok(())
@@ -148,7 +141,6 @@ impl LastVoteStore for FileLastVoteStore {
             .map(LastVote::from_file)
             .map_err(LastVoteError::from)
     }
-
     fn persist(&self, vote: &LastVote) -> Result<(), LastVoteError> {
         self.persist_file(&vote.to_file())
             .map_err(LastVoteError::from)
@@ -172,7 +164,6 @@ impl VoteRequest {
             dry_run: true,
         }
     }
-
     pub fn real(candidate_id: impl Into<String>, term: u64, last_log_lsn: u64) -> Self {
         Self {
             candidate_id: candidate_id.into(),
@@ -223,15 +214,12 @@ impl<S: LastVoteStore> Voter<S> {
             store,
         }
     }
-
     pub fn id(&self) -> &str {
         &self.id
     }
-
     pub fn current_term(&self) -> Result<u64, LastVoteError> {
         Ok(self.store.load()?.term)
     }
-
     pub fn consider(
         &self,
         req: &VoteRequest,
@@ -243,7 +231,6 @@ impl<S: LastVoteStore> Voter<S> {
                 watermark: commit_watermark,
             }));
         }
-
         let last = self.store.load()?;
         if req.term < last.term {
             return Ok(VoteDecision::Refused(RefusalReason::StaleTerm {
@@ -326,13 +313,9 @@ impl ElectionOutcome {
 
 pub trait ElectionTransport {
     fn members(&self) -> Vec<Member>;
-
     fn request_vote(&mut self, peer_id: &str, req: &VoteRequest) -> VoteDecision;
-
     fn elapsed(&self) -> Duration;
-
     fn bump_term(&mut self, new_term: u64);
-
     fn promote(&mut self, new_term: u64);
 }
 
@@ -347,7 +330,6 @@ impl ElectionCoordinator {
         if !req.candidate.is_electable() || req.last_log_lsn < req.commit_watermark {
             return ElectionOutcome::NotElectable;
         }
-
         let members = tx.members();
         let needed = quorum_threshold(&members);
         let new_term = req.new_term();
@@ -384,7 +366,6 @@ impl ElectionCoordinator {
             CollectResult::TimedOut(votes) => ElectionOutcome::TimedOut { votes, needed },
         }
     }
-
     fn collect(
         tx: &mut dyn ElectionTransport,
         peers: &[String],

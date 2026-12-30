@@ -26,23 +26,18 @@ impl GroupCommit {
             cond: Condvar::new(),
         }
     }
-
     pub fn flushed_lsn(&self) -> u64 {
         self.flushed_lsn.load(Ordering::Acquire)
     }
-
     pub fn commit_at_least(&self, target: u64, wal: &Mutex<WalWriter>) -> io::Result<()> {
         if self.flushed_lsn.load(Ordering::Acquire) >= target {
             return Ok(());
         }
-
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-
         loop {
             if self.flushed_lsn.load(Ordering::Acquire) >= target {
                 return Ok(());
             }
-
             if state.in_progress {
                 state = self
                     .cond
@@ -67,10 +62,8 @@ impl GroupCommit {
             wal_guard.mark_durable(&sync);
         }
         self.flushed_lsn.store(sync.target_lsn(), Ordering::Release);
-
         Ok(())
     }
-
     fn release_leadership(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.in_progress = false;
@@ -102,17 +95,14 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
     struct FileGuard {
         path: PathBuf,
     }
-
     impl Drop for FileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
-
     fn temp_wal(name: &str) -> (FileGuard, PathBuf) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -127,7 +117,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         (FileGuard { path: path.clone() }, path)
     }
-
     #[test]
     fn fast_path_when_already_flushed() {
         let (_g, path) = temp_wal("fast_path");
@@ -137,7 +126,6 @@ mod tests {
         gc.commit_at_least(initial, &wal).unwrap();
         assert_eq!(gc.flushed_lsn(), initial);
     }
-
     #[test]
     fn single_writer_advances_flushed_lsn() {
         let (_g, path) = temp_wal("single_writer");
@@ -151,11 +139,9 @@ mod tests {
             w.current_lsn()
         };
         assert!(target > initial);
-
         gc.commit_at_least(target, &wal).unwrap();
         assert!(gc.flushed_lsn() >= target);
     }
-
     #[test]
     fn flushed_lsn_is_monotonic() {
         let (_g, path) = temp_wal("monotonic");
@@ -176,19 +162,16 @@ mod tests {
         };
         gc.commit_at_least(hi, &wal).unwrap();
         let after_hi = gc.flushed_lsn();
-
         assert!(after_hi >= after_lo);
         gc.commit_at_least(lo, &wal).unwrap();
         assert_eq!(gc.flushed_lsn(), after_hi);
     }
-
     #[test]
     fn concurrent_writers_coalesce_through_one_coordinator() {
         let (_g, path) = temp_wal("two_writers");
         let wal = Arc::new(Mutex::new(WalWriter::open(&path).unwrap()));
         let initial = wal.lock().unwrap().durable_lsn();
         let gc = Arc::new(GroupCommit::new(initial));
-
         let mut handles = Vec::new();
         for tx in 0..2u64 {
             let wal_c = Arc::clone(&wal);
@@ -210,35 +193,29 @@ mod tests {
                 Ok(())
             }));
         }
-
         for h in handles {
             h.join().unwrap().unwrap();
         }
-
         let final_durable = wal.lock().unwrap().durable_lsn();
         assert!(gc.flushed_lsn() >= final_durable);
         assert!(final_durable >= 8 + 520);
     }
-
     #[test]
     fn waiter_retries_after_wakeup_if_previous_flush_was_too_small() {
         let (_g, path) = temp_wal("waiter_retry");
         let wal = Arc::new(Mutex::new(WalWriter::open(&path).unwrap()));
         let initial = wal.lock().unwrap().durable_lsn();
         let gc = Arc::new(GroupCommit::new(initial));
-
         let target = {
             let mut w = wal.lock().unwrap();
             w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
             w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
             w.current_lsn()
         };
-
         {
             let mut state = gc.state.lock().unwrap();
             state.in_progress = true;
         }
-
         let (done_tx, done_rx) = mpsc::channel();
         let wal_c = Arc::clone(&wal);
         let gc_c = Arc::clone(&gc);
@@ -246,32 +223,26 @@ mod tests {
             let result = gc_c.commit_at_least(target, &wal_c);
             let _ = done_tx.send(result);
         });
-
         thread::sleep(Duration::from_millis(50));
-
         {
             let mut state = gc.state.lock().unwrap_or_else(|p| p.into_inner());
             state.in_progress = false;
         }
         gc.cond.notify_all();
-
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("")
             .unwrap();
         waiter.join().unwrap();
-
         assert!(gc.flushed_lsn() >= target);
         assert!(wal.lock().unwrap().durable_lsn() >= target);
     }
-
     #[test]
     fn high_concurrency_eight_writers_no_deadlock() {
         let (_g, path) = temp_wal("eight_writers");
         let wal = Arc::new(Mutex::new(WalWriter::open(&path).unwrap()));
         let initial = wal.lock().unwrap().durable_lsn();
         let gc = Arc::new(GroupCommit::new(initial));
-
         let mut handles = Vec::new();
         for tx in 0..8u64 {
             let wal_c = Arc::clone(&wal);
@@ -293,17 +264,14 @@ mod tests {
                 Ok(())
             }));
         }
-
         for h in handles {
             h.join().unwrap().unwrap();
         }
-
         let current = wal.lock().unwrap().current_lsn();
         let durable = wal.lock().unwrap().durable_lsn();
         assert_eq!(durable, current);
         assert!(gc.flushed_lsn() >= current);
     }
-
     #[test]
     fn writers_recover_from_poisoned_state() {
         let (_g, path) = temp_wal("poison_recovery");

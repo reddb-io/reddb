@@ -10,7 +10,6 @@ pub(crate) fn handle_ec_mutate(
     body: Vec<u8>,
 ) -> HttpResponse {
     let body: JsonValue = json_from_slice(&body).unwrap_or(JsonValue::Null);
-
     let id = match &body {
         JsonValue::Object(ref obj) => obj.get("id").and_then(|v| match v {
             JsonValue::Integer(n) => u64::try_from(*n).ok(),
@@ -20,7 +19,6 @@ pub(crate) fn handle_ec_mutate(
         }),
         _ => None,
     };
-
     let value = match &body {
         JsonValue::Object(ref obj) => obj.get("value").and_then(|v| match v {
             JsonValue::Integer(n) => Some(*n as f64),
@@ -29,14 +27,12 @@ pub(crate) fn handle_ec_mutate(
         }),
         _ => None,
     };
-
     let (Some(id), Some(value)) = (id, value) else {
         return json_error(
             400,
             "the body must be JSON with 'id', the rid of a row, and 'value', a number",
         );
     };
-
     let source = match &body {
         JsonValue::Object(ref obj) => obj.get("source").and_then(|v| match v {
             JsonValue::String(s) => Some(s.clone()),
@@ -44,14 +40,12 @@ pub(crate) fn handle_ec_mutate(
         }),
         _ => None,
     };
-
     let result = match operation {
         "add" => runtime.ec_add(collection, field, id, value, source.as_deref()),
         "sub" => runtime.ec_sub(collection, field, id, value, source.as_deref()),
         "set" => runtime.ec_set(collection, field, id, value, source.as_deref()),
         _ => Err(crate::RedDBError::Query("unknown EC operation".into())),
     };
-
     match result {
         Ok(tx_id) => json_response(
             200,
@@ -106,7 +100,6 @@ pub(crate) fn handle_ec_status(
         .get("id")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-
     let status = runtime.ec_status(collection, field, id);
     json_response(
         200,
@@ -138,7 +131,6 @@ pub(crate) fn handle_ec_global_status(runtime: &RedDBRuntime) -> HttpResponse {
             })
         })
         .collect();
-
     json_response(
         200,
         crate::json!({
@@ -155,11 +147,9 @@ mod tests {
     use crate::ec::config::{EcFieldConfig, EcMode};
     use crate::RedDBOptions;
     use reddb_types::Value;
-
     fn run(runtime: &RedDBRuntime, sql: &str) {
         runtime.exec(sql);
     }
-
     fn ids(runtime: &RedDBRuntime, collection: &str) -> Vec<u64> {
         let store = runtime.db().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -168,13 +158,11 @@ mod tests {
         let rows = manager.query_all(|_| true);
         rows.iter().map(|entity| entity.id.raw()).collect()
     }
-
     fn wallet(runtime: &RedDBRuntime, balance: Value) -> u64 {
         let fields = vec![("name", Value::text("Alice")), ("balance", balance)];
         let id = runtime.db().row("wallets", fields).save().expect("");
         id.raw()
     }
-
     #[test]
     fn b359_counters_refuse_rows_they_cannot_change() {
         let runtime = RedDBRuntime::mem();
@@ -215,7 +203,6 @@ mod tests {
             assert!(ids(&runtime, &log).is_empty());
         }
     }
-
     #[test]
     fn b359_counters_need_a_row_and_an_amount() {
         let runtime = RedDBRuntime::mem();
@@ -239,11 +226,9 @@ mod tests {
         assert_eq!(answer.status, 200);
         assert_eq!(balance(&runtime, id), 7.0);
     }
-
     fn balance(runtime: &RedDBRuntime, id: u64) -> f64 {
         runtime.ec_status("wallets", "balance", id).consolidated
     }
-
     #[test]
     fn b359_counters_still_change_rows_of_the_embedded_api() {
         let runtime = RedDBRuntime::mem();
@@ -286,7 +271,6 @@ mod tests {
         });
         assert_eq!(balance(&runtime, id), 100.0);
     }
-
     #[test]
     fn b359_cold_amounts_survive_a_failed_publication_and_apply_once() {
         let directory = tempfile::tempdir().expect("");
@@ -302,7 +286,6 @@ mod tests {
             .expect("");
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open();
         assert!(ids(&runtime, "wallets").is_empty());
         let store = runtime.db().store();
@@ -329,7 +312,6 @@ mod tests {
         drop(store);
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open();
         assert!(ids(&runtime, "wallets").is_empty());
         assert_eq!(

@@ -34,7 +34,6 @@ fn seeded_runtime(budget: u64, document: bool) -> RedDBRuntime {
 fn compressed_secret_expression_input_respects_the_decode_budget() {
     use reddb_types::Value;
     use std::sync::Arc;
-
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024))
             .expect("");
@@ -72,7 +71,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
     let error = result.expect_err("compressed secret input must not bypass memory admission");
     assert!(error.to_string().contains("read memory limit"));
     assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
-
     runtime.exec("CREATE TABLE secret_inputs (id INTEGER, payload SECRET)");
     runtime.exec_params(
         "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
@@ -120,7 +118,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
             }
         }
     }
-
     for query in [
         "SELECT COUNT(*) AS total FROM secret_inputs",
         "SELECT SUM(CASE WHEN id > 0 THEN 1 ELSE LENGTH(payload) END) AS total FROM secret_inputs",
@@ -133,7 +130,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
             Some(Value::Integer(3))
         );
     }
-
     runtime.exec("CREATE INDEX secret_inputs_id ON secret_inputs (id) USING BTREE");
     runtime.refresh_memory_accounting();
     assert!(
@@ -160,7 +156,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
         );
     }
     assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
-
     let larger =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024))
             .expect("");
@@ -190,7 +185,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
 fn recovered_row_patch_preserves_fields_outside_the_patch() {
     use crate::storage::{EntityData, EntityId, UnifiedEntity};
     use reddb_types::Value;
-
     for document in [false, true] {
         let runtime = RedDBRuntime::mem();
         runtime.exec(if document {
@@ -938,21 +932,17 @@ fn reopened_catalog_ddl_does_not_rewrite_unrelated_collection_pages() {
     use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
     use std::os::unix::fs::MetadataExt;
-
     fn space(path: &std::path::Path) -> (u64, u64) {
         let metadata = std::fs::metadata(path).expect("");
         (metadata.len(), metadata.blocks() * 512)
     }
-
     const COLLECTIONS: u64 = 24;
     const ROWS_PER_COLLECTION: u64 = 512;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("ddl-reopen.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_bounded_disk_residency(true)
         .with_memory_budget(64 * 1024 * 1024);
-
     {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for collection_index in 0..COLLECTIONS {
@@ -993,7 +983,6 @@ fn reopened_catalog_ddl_does_not_rewrite_unrelated_collection_pages() {
         }
         runtime.checkpoint().expect("");
     }
-
     let compact_directory = directory.path().join("compact");
     let report = crate::storage::compact::compact_paged(&path, &compact_directory).expect("");
     let compacted_path = compact_directory.join("ddl-reopen.rdb");
@@ -1019,7 +1008,6 @@ fn reopened_catalog_ddl_does_not_rewrite_unrelated_collection_pages() {
     runtime.checkpoint().expect("");
     let after = space(&compacted_path);
     eprintln!("reopened DDL space: {before:?} -> {after:?}");
-
     let growth = after.1.saturating_sub(before.1);
     assert!(growth <= 1024 * 1024);
     for collection_index in 0..COLLECTIONS {

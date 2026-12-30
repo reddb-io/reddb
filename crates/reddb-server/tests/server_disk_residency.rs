@@ -116,7 +116,6 @@ fn explicit_residency_does_not_convert_legacy_snapshots_or_create_missing_files(
     options.create_if_missing = false;
     assert!(RedDB::open_with_options(&options).is_err());
     assert!(!path.exists());
-
     let ordinary = options.clone().with_bounded_disk_residency(false);
     let mut ordinary = ordinary;
     ordinary.create_if_missing = true;

@@ -55,7 +55,6 @@ impl RedDB {
         let operational = self.physical_indexes_from_declarations(metadata.indexes.clone());
         Arc::new(IndexView::new(metadata.indexes, operational))
     }
-
     fn kept_index_view(&self) -> Option<Arc<IndexView>> {
         let _publication = self.store.vault_publication_lock.lock();
         let document = self.internal_metadata_document().ok()??;
@@ -71,7 +70,6 @@ impl RedDB {
         });
         Some(view)
     }
-
     fn lasting_index_view(
         &self,
         document: &str,
@@ -95,7 +93,6 @@ impl RedDB {
             IndexView::new(metadata.indexes, operational)
         })
     }
-
     pub(crate) fn collection_model(&self, name: &str) -> Option<CollectionModel> {
         let manager = self
             .store
@@ -112,13 +109,11 @@ impl RedDB {
 mod tests {
     use super::*;
     use crate::catalog::take_observed_entities_for_test;
-
     fn run(runtime: &crate::RedDBRuntime, statements: &[&str]) {
         for sql in statements {
             runtime.execute_query(sql).expect(sql);
         }
     }
-
     fn assert_as_in_the_catalog(db: &RedDB, step: &str) {
         let view = db.index_view();
         let catalog = db.catalog_model_snapshot();
@@ -150,7 +145,6 @@ mod tests {
         }
         assert_eq!(db.collection_model("absent"), None);
     }
-
     #[test]
     fn the_index_view_follows_every_change_and_a_restart() {
         let directory = tempfile::tempdir().expect("");
@@ -173,12 +167,10 @@ mod tests {
         }
         runtime.checkpoint().expect("");
         assert_as_in_the_catalog(&runtime.db(), "a checkpoint");
-
         let view = runtime.db().index_view();
         assert!(!view.declared.is_empty());
         run(&runtime, &["INSERT INTO one (id, name) VALUES (2, 'b')"]);
         assert!(Arc::ptr_eq(&view, &runtime.db().index_view()));
-
         let name = view.declared[0].name.clone();
         for enabled in [false, true] {
             runtime.db().set_index_enabled(&name, enabled).expect("");
@@ -194,7 +186,6 @@ mod tests {
         drop(runtime);
         assert_as_in_the_catalog(&open().db(), "a restart");
     }
-
     #[test]
     fn planning_a_statement_reads_no_rows() {
         let runtime =

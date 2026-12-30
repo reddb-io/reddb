@@ -27,7 +27,6 @@ impl Random {
             .wrapping_add(1_442_695_040_888_963_407);
         self.0 >> 33
     }
-
     fn near(&mut self, center: (f64, f64), degrees: f64) -> (f64, f64) {
         let mut offset = || (self.next() % 20_001) as f64 / 10_000.0 - 1.0;
         let lat = (center.0 + offset() * degrees).clamp(-90.0, 90.0);
@@ -226,7 +225,6 @@ fn check_areas(runtime: &RedDBRuntime, points: &Points, center: (f64, f64), half
         number(right)
     );
     assert_eq!(run(runtime, &sql).result.records.len(), inside);
-
     if center.0.abs() > 80.0 {
         return;
     }
@@ -500,7 +498,6 @@ fn check_open_transaction(saved: bool) {
         check_near_centers(&runtime, &both);
     });
     as_connection(reader, || check_near_centers(&runtime, &both));
-
     as_connection(writer, || {
         run(&runtime, "BEGIN");
         change_near_centers(&mut both.clone(), write);
@@ -563,7 +560,6 @@ fn rows_of_a_table_are_the_same_with_and_without_the_index() {
     );
     assert_eq!(read(false), without_index);
     assert_eq!(read(true), without_index);
-
     let mut inside = Vec::new();
     as_connection(81_103, || {
         run(&runtime, "BEGIN");

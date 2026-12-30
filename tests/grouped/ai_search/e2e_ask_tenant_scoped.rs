@@ -23,7 +23,6 @@ fn ask_corpus_scoped_to_current_tenant() {
            (1, 'acme launch plan', 'acme'), \
            (2, 'globex quarterly revenue', 'globex')",
     );
-
     set_current_connection_id(100);
     set_current_tenant("acme".to_string());
     let result = rt
@@ -71,7 +70,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         })
         .expect("");
     assert!(total_matches(&result) > 0);
-
     clear_current_connection_id();
 }
 

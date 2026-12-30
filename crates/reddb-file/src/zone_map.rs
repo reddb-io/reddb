@@ -153,7 +153,6 @@ fn read_str<R: Read>(r: &mut R) -> Result<String, ZoneMapPersistError> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
-
     fn temp_path() -> std::path::PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -161,7 +160,6 @@ mod tests {
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-file-zone-map-{suffix}.zonemap"))
     }
-
     #[test]
     fn zone_map_sidecar_round_trips() {
         let path = temp_path();
@@ -173,12 +171,10 @@ mod tests {
             null_count: 1,
             row_count: 50,
         }];
-
         write_zone_map_sidecar(&path, 4, &zones).expect("");
         let (column_count, decoded) = read_zone_map_sidecar(&path).expect("");
         assert_eq!(column_count, 4);
         assert_eq!(decoded, zones);
-
         let _ = std::fs::remove_file(path);
     }
 }

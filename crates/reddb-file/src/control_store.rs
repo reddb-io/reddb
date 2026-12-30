@@ -42,7 +42,6 @@ impl DurableControlPlaneKind {
             ))),
         }
     }
-
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
@@ -66,11 +65,9 @@ impl DurableControlPlaneLogState {
     pub fn last_index(&self) -> u64 {
         self.entries.last().map(|e| e.index).unwrap_or(0)
     }
-
     pub fn last_term(&self) -> u64 {
         self.entries.last().map(|e| e.term).unwrap_or(0)
     }
-
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         let mut entries_json = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -97,7 +94,6 @@ impl DurableControlPlaneLogState {
             RdbFileError::InvalidOperation(format!("serialize control-plane log: {err}"))
         })
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         let value: JsonValue = serde_json::from_slice(bytes).map_err(|err| {
             RdbFileError::InvalidOperation(format!("parse control-plane log: {err}"))
@@ -168,7 +164,6 @@ impl CachedControlPlaneLog {
         let dense = is_dense_entries(&state.entries);
         Self { state, dense }
     }
-
     fn contains_entry(&self, entry: &DurableControlPlaneEntry) -> bool {
         if self.dense {
             entry
@@ -206,19 +201,15 @@ impl FileControlPlaneLog {
             disk_writes: AtomicU64::new(0),
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn disk_read_count(&self) -> u64 {
         self.disk_reads.load(Ordering::Relaxed)
     }
-
     pub fn disk_write_count(&self) -> u64 {
         self.disk_writes.load(Ordering::Relaxed)
     }
-
     fn with_cached<T>(&self, f: impl FnOnce(&CachedControlPlaneLog) -> T) -> RdbFileResult<T> {
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
@@ -233,15 +224,12 @@ impl FileControlPlaneLog {
         }
         Ok(f(guard.as_ref().expect("control-plane cache initialized")))
     }
-
     pub fn load_state(&self) -> RdbFileResult<DurableControlPlaneLogState> {
         self.with_cached(|cached| cached.state.clone())
     }
-
     pub fn entries(&self) -> RdbFileResult<Vec<DurableControlPlaneEntry>> {
         self.with_cached(|cached| cached.state.entries.clone())
     }
-
     pub fn summary(&self) -> RdbFileResult<(u64, u64, u64)> {
         self.with_cached(|cached| {
             (
@@ -251,23 +239,18 @@ impl FileControlPlaneLog {
             )
         })
     }
-
     pub fn last_index(&self) -> RdbFileResult<u64> {
         self.with_cached(|cached| cached.state.last_index())
     }
-
     pub fn last_term(&self) -> RdbFileResult<u64> {
         self.with_cached(|cached| cached.state.last_term())
     }
-
     pub fn commit_index(&self) -> RdbFileResult<u64> {
         self.with_cached(|cached| cached.state.commit_index)
     }
-
     pub fn contains_entry(&self, entry: &DurableControlPlaneEntry) -> RdbFileResult<bool> {
         self.with_cached(|cached| cached.contains_entry(entry))
     }
-
     pub fn entries_after(
         &self,
         since_index: u64,
@@ -295,7 +278,6 @@ impl FileControlPlaneLog {
             (commit_index, last_index, delta)
         })
     }
-
     fn load_from_disk_unlocked(&self) -> RdbFileResult<DurableControlPlaneLogState> {
         self.disk_reads.fetch_add(1, Ordering::Relaxed);
         match fs::read(&self.path) {
@@ -306,14 +288,12 @@ impl FileControlPlaneLog {
             Err(err) => Err(err.into()),
         }
     }
-
     fn persist_unlocked(&self, state: &DurableControlPlaneLogState) -> RdbFileResult<()> {
         let bytes = state.encode()?;
         write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &bytes)?;
         self.disk_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-
     pub fn append(
         &self,
         term: u64,
@@ -340,7 +320,6 @@ impl FileControlPlaneLog {
         *guard = Some(CachedControlPlaneLog { state: next, dense });
         Ok(entry)
     }
-
     pub fn replicate_entries(
         &self,
         incoming: &[DurableControlPlaneEntry],
@@ -355,7 +334,6 @@ impl FileControlPlaneLog {
                 }
             }
         }
-
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let loaded = self.load_from_disk_unlocked()?;
@@ -394,11 +372,9 @@ impl FileControlPlaneLog {
         if !needs_mutation {
             return Ok(cached.state.clone());
         }
-
         let mut state = cached.state.clone();
         let dense = cached.dense;
         let mut changed = false;
-
         for entry in incoming {
             if entry.index == 0 {
                 return Err(RdbFileError::InvalidOperation(
@@ -435,13 +411,11 @@ impl FileControlPlaneLog {
                 }
             }
         }
-
         let bounded_commit = leader_commit.min(state.last_index());
         if bounded_commit > state.commit_index {
             state.commit_index = bounded_commit;
             changed = true;
         }
-
         if changed {
             self.persist_unlocked(&state)?;
             let next_dense = if dense {
@@ -456,18 +430,15 @@ impl FileControlPlaneLog {
         }
         Ok(state)
     }
-
     pub fn advance_commit_index(&self, target_index: u64) -> RdbFileResult<u64> {
         Ok(self.commit(target_index, None)?.commit_index)
     }
-
     pub fn commit_entry(
         &self,
         entry: &DurableControlPlaneEntry,
     ) -> RdbFileResult<DurableControlPlaneLogState> {
         self.commit(entry.index, Some(entry))
     }
-
     fn commit(
         &self,
         target_index: u64,
@@ -522,7 +493,6 @@ impl DurableLastVote {
     pub fn new(term: u64, voted_for: Option<String>) -> Self {
         Self { term, voted_for }
     }
-
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         let mut obj = serde_json::Map::new();
         obj.insert("term".to_string(), JsonValue::Number(self.term.into()));
@@ -536,7 +506,6 @@ impl DurableLastVote {
         serde_json::to_vec(&JsonValue::Object(obj))
             .map_err(|err| RdbFileError::InvalidOperation(format!("serialize last-vote: {err}")))
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         let value: JsonValue = serde_json::from_slice(bytes)
             .map_err(|err| RdbFileError::InvalidOperation(format!("parse last-vote: {err}")))?;
@@ -572,11 +541,9 @@ impl FileLastVoteStore {
             write_lock: Mutex::new(()),
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn load_file(&self) -> RdbFileResult<DurableLastVote> {
         let _guard = self
             .write_lock
@@ -590,7 +557,6 @@ impl FileLastVoteStore {
             Err(err) => Err(err.into()),
         }
     }
-
     pub fn persist_file(&self, vote: &DurableLastVote) -> RdbFileResult<()> {
         let _guard = self
             .write_lock
@@ -614,7 +580,6 @@ impl FileTermStore {
             write_lock: Mutex::new(()),
         }
     }
-
     pub fn with_default_term(path: impl Into<PathBuf>, default_term: u64) -> Self {
         Self {
             path: path.into(),
@@ -622,11 +587,9 @@ impl FileTermStore {
             write_lock: Mutex::new(()),
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn load_file(&self) -> RdbFileResult<u64> {
         let _guard = self
             .write_lock
@@ -638,7 +601,6 @@ impl FileTermStore {
             Err(err) => Err(err.into()),
         }
     }
-
     pub fn persist_file(&self, term: u64) -> RdbFileResult<()> {
         let _guard = self
             .write_lock
@@ -660,11 +622,9 @@ impl FileWatermarkStore {
             write_lock: Mutex::new(()),
         }
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn load_file(&self) -> RdbFileResult<u64> {
         let _guard = self
             .write_lock
@@ -672,7 +632,6 @@ impl FileWatermarkStore {
             .unwrap_or_else(|err| err.into_inner());
         self.load_unlocked()
     }
-
     pub fn persist_monotonic(&self, watermark: u64) -> RdbFileResult<u64> {
         let _guard = self
             .write_lock
@@ -689,7 +648,6 @@ impl FileWatermarkStore {
         )?;
         Ok(watermark)
     }
-
     fn load_unlocked(&self) -> RdbFileResult<u64> {
         match fs::read(&self.path) {
             Ok(bytes) => decode_watermark(&bytes),
@@ -1016,7 +974,6 @@ impl ClusterNodeIdentityRecord {
             failure_domains,
         }
     }
-
     pub fn validate(&self) -> Result<(), ClusterIdentityValidationError> {
         if self.version != CLUSTER_IDENTITY_VERSION {
             return Err(ClusterIdentityValidationError::UnsupportedVersion {
@@ -1052,7 +1009,6 @@ impl ClusterNodeIdentityRecord {
         }
         Ok(())
     }
-
     pub fn verify_matches(
         &self,
         expected_cluster_id: &str,
@@ -1186,7 +1142,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
-
     fn temp_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1194,32 +1149,25 @@ mod tests {
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-file-control-{name}-{suffix}.json"))
     }
-
     #[test]
     fn last_vote_round_trips_and_defaults() {
         let path = temp_path("lastvote");
         let store = FileLastVoteStore::new(&path);
         assert_eq!(store.load_file().expect(""), DurableLastVote::default());
-
         let vote = DurableLastVote::new(9, Some("replica-a".into()));
         store.persist_file(&vote).expect("");
         assert_eq!(FileLastVoteStore::new(&path).load_file().expect(""), vote);
-
         let _ = fs::remove_file(path);
     }
-
     #[test]
     fn term_round_trips_and_defaults() {
         let path = temp_path("term");
         let store = FileTermStore::with_default_term(&path, 3);
         assert_eq!(store.load_file().expect(""), 3);
-
         store.persist_file(12).expect("");
         assert_eq!(FileTermStore::new(&path).load_file().expect(""), 12);
-
         let _ = fs::remove_file(path);
     }
-
     #[test]
     fn watermark_store_is_monotonic_across_reopen() {
         let path = temp_path("watermark");
@@ -1230,14 +1178,12 @@ mod tests {
         assert_eq!(FileWatermarkStore::new(&path).load_file().expect(""), 42);
         let _ = fs::remove_file(path);
     }
-
     #[test]
     fn concurrent_term_and_vote_persists_do_not_collide() {
         let term_path = temp_path("term-concurrent");
         let vote_path = temp_path("vote-concurrent");
         let term_store = Arc::new(FileTermStore::new(&term_path));
         let vote_store = Arc::new(FileLastVoteStore::new(&vote_path));
-
         let mut handles = Vec::new();
         for worker in 0..4u64 {
             let term_store = Arc::clone(&term_store);
@@ -1259,11 +1205,9 @@ mod tests {
         }
         assert!(term_store.load_file().expect("") > 0);
         assert!(vote_store.load_file().expect("").term > 0);
-
         let _ = fs::remove_file(term_path);
         let _ = fs::remove_file(vote_path);
     }
-
     #[test]
     fn control_plane_replays_full_heartbeats_and_replaces_only_uncommitted_suffixes() {
         let path = temp_path("control-replay");
@@ -1279,7 +1223,6 @@ mod tests {
         let first = log.replicate_entries(&entries, 250).expect("");
         assert_eq!(first.entries, entries);
         assert_eq!(log.replicate_entries(&entries, 249).expect(""), first);
-
         entries[250].term = 2;
         entries.truncate(252);
         let replaced = log.replicate_entries(&entries[250..], 252).expect("");
@@ -1293,7 +1236,6 @@ mod tests {
         assert_eq!(log.load_state().expect(""), replaced);
         let _ = fs::remove_file(path);
     }
-
     #[test]
     fn control_plane_log_appends_replicates_and_protects_committed_entries() {
         let path = temp_path("cplog");
@@ -1302,7 +1244,6 @@ mod tests {
             log.load_state().expect(""),
             DurableControlPlaneLogState::default()
         );
-
         let e1 = log
             .append(
                 1,
@@ -1345,10 +1286,8 @@ mod tests {
         let reopened = FileControlPlaneLog::new(&path).load_state().expect("");
         assert_eq!(reopened.commit_index, 2);
         assert_eq!(reopened.entries.len(), 2);
-
         let _ = fs::remove_file(path);
     }
-
     #[test]
     fn control_plane_log_caches_reads_serves_deltas_and_skips_noop_disk_io() {
         let path = temp_path("cplog-cache");
@@ -1375,7 +1314,6 @@ mod tests {
             .expect("");
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 3);
-
         assert_eq!(log.advance_commit_index(2).expect(""), 2);
         assert_eq!(log.disk_write_count(), 4);
         assert_eq!(log.advance_commit_index(2).expect(""), 2);
@@ -1426,10 +1364,8 @@ mod tests {
         assert_eq!(reopened.summary().expect(""), (3, 4, 2));
         assert_eq!(reopened.entries().expect(""), vec![e1, e2, e3, e4]);
         assert_eq!(reopened.disk_read_count(), 1);
-
         let _ = fs::remove_file(path);
     }
-
     #[test]
     fn control_plane_log_cache_is_not_corrupted_when_persist_fails() {
         let path = temp_path("cplog-persist-fail");
@@ -1445,7 +1381,6 @@ mod tests {
             .is_err());
         assert_eq!(log.last_index().expect(""), 0);
         assert_eq!(log.disk_write_count(), 0);
-
         fs::remove_dir(&path).expect("");
         let persisted = log
             .append(
@@ -1457,10 +1392,8 @@ mod tests {
         assert_eq!(persisted.index, 1);
         assert_eq!(log.last_index().expect(""), 1);
         assert_eq!(log.disk_write_count(), 1);
-
         let _ = fs::remove_file(path);
     }
-
     fn sample_cluster_identity(
         cluster_id: &str,
         node_id: &str,
@@ -1479,19 +1412,15 @@ mod tests {
             failure_domains,
         )
     }
-
     #[test]
     fn cluster_identity_round_trip_and_bind_preserves_pinned_entity_id_node_tag() {
         let dir = tempfile::tempdir().expect("");
         assert_eq!(load_cluster_identity(dir.path()).expect(""), None);
-
         let initial = sample_cluster_identity("cluster-prod", "node-1", 7, ClusterMemberKind::Data);
         let bound = bind_or_verify_cluster_identity(dir.path(), &initial).expect("");
         assert_eq!(bound, initial);
-
         let raw_json = fs::read_to_string(cluster_identity_path(dir.path())).expect("");
         assert!(raw_json.contains("\"member_kind\": \"data\""));
-
         let reloaded = load_cluster_identity(dir.path()).expect("").expect("");
         assert_eq!(reloaded, initial);
         let restart_candidate =
@@ -1508,11 +1437,9 @@ mod tests {
         let witness_json = fs::read_to_string(cluster_identity_path(witness_dir.path())).expect("");
         assert!(witness_json.contains("\"member_kind\": \"witness\""));
     }
-
     #[test]
     fn cluster_identity_validation_rejects_invalid_records() {
         let dir = tempfile::tempdir().expect("");
-
         let zero_tag = sample_cluster_identity("cluster-a", "node-1", 0, ClusterMemberKind::Data);
         assert_eq!(
             zero_tag.validate(),
@@ -1525,27 +1452,23 @@ mod tests {
                 ClusterIdentityValidationError::ZeroEntityIdNodeTag
             ))
         ));
-
         let empty_cluster = sample_cluster_identity("", "node-1", 1, ClusterMemberKind::Data);
         assert!(matches!(
             empty_cluster.validate(),
             Err(ClusterIdentityValidationError::InvalidClusterId { .. })
         ));
-
         let padded_cluster =
             sample_cluster_identity(" cluster-a ", "node-1", 1, ClusterMemberKind::Data);
         assert!(matches!(
             padded_cluster.validate(),
             Err(ClusterIdentityValidationError::InvalidClusterId { .. })
         ));
-
         let control_node =
             sample_cluster_identity("cluster-a", "node\n1", 1, ClusterMemberKind::Data);
         assert!(matches!(
             control_node.validate(),
             Err(ClusterIdentityValidationError::InvalidNodeId { .. })
         ));
-
         let mut wrong_version =
             sample_cluster_identity("cluster-a", "node-1", 1, ClusterMemberKind::Data);
         wrong_version.version = CLUSTER_IDENTITY_VERSION + 1;
@@ -1556,7 +1479,6 @@ mod tests {
                 expected: CLUSTER_IDENTITY_VERSION,
             })
         );
-
         let mut bad_domain_key =
             sample_cluster_identity("cluster-a", "node-1", 1, ClusterMemberKind::Data);
         bad_domain_key
@@ -1566,7 +1488,6 @@ mod tests {
             bad_domain_key.validate(),
             Err(ClusterIdentityValidationError::InvalidFailureDomainKey { .. })
         ));
-
         let mut bad_domain_value =
             sample_cluster_identity("cluster-a", "node-1", 1, ClusterMemberKind::Data);
         bad_domain_value
@@ -1577,13 +1498,11 @@ mod tests {
             Err(ClusterIdentityValidationError::InvalidFailureDomainValue { .. })
         ));
     }
-
     #[test]
     fn cluster_identity_bind_rejects_mismatched_cluster_node_or_kind() {
         let dir = tempfile::tempdir().expect("");
         let initial = sample_cluster_identity("cluster-a", "node-1", 3, ClusterMemberKind::Data);
         bind_or_verify_cluster_identity(dir.path(), &initial).expect("");
-
         let wrong_cluster =
             sample_cluster_identity("cluster-b", "node-1", 3, ClusterMemberKind::Data);
         assert!(matches!(
@@ -1595,7 +1514,6 @@ mod tests {
                 }
             )) if persisted == "cluster-a" && expected == "cluster-b"
         ));
-
         let wrong_node = sample_cluster_identity("cluster-a", "node-2", 3, ClusterMemberKind::Data);
         assert!(matches!(
             bind_or_verify_cluster_identity(dir.path(), &wrong_node),
@@ -1606,7 +1524,6 @@ mod tests {
                 }
             )) if persisted == "node-1" && expected == "node-2"
         ));
-
         let wrong_kind =
             sample_cluster_identity("cluster-a", "node-1", 3, ClusterMemberKind::Witness);
         assert!(matches!(
@@ -1620,7 +1537,6 @@ mod tests {
         ));
         assert_eq!(load_cluster_identity(dir.path()).expect(""), Some(initial));
     }
-
     #[test]
     fn cluster_identity_torn_temp_and_crash_recovery_preserves_stable_identity() {
         let dir = tempfile::tempdir().expect("");
@@ -1630,10 +1546,8 @@ mod tests {
             "cluster-identity.99999.0.{CLUSTER_IDENTITY_TEMP_EXTENSION}"
         ));
         fs::write(&orphan_tmp, b"{\"version\":1,\"cluster_id\":\"tru").expect("");
-
         let loaded = load_cluster_identity(dir.path()).expect("").expect("");
         assert_eq!(loaded, initial);
-
         let rebound = bind_or_verify_cluster_identity(
             dir.path(),
             &sample_cluster_identity("cluster-prod", "node-1", 88, ClusterMemberKind::Data),
@@ -1643,11 +1557,9 @@ mod tests {
         let identity_path = cluster_identity_path(dir.path());
         let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-prod\",\"node_id\":\"no";
         fs::write(&identity_path, torn_bytes).expect("");
-
         let load_err = load_cluster_identity(dir.path())
             .expect_err("invariant: truncated identity file must fail closed");
         assert_eq!(load_err.kind(), io::ErrorKind::InvalidData);
-
         let bind_err = bind_or_verify_cluster_identity(dir.path(), &initial)
             .expect_err("invariant: bind must fail closed on torn identity file");
         assert!(matches!(

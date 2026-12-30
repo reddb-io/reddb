@@ -41,7 +41,6 @@ fn limited_offset_scan_keeps_materialization_bounded() {
     assert_eq!(all.result.records.len(), 5_000);
     let expected = all.result.records[4_095].get("id").expect("").clone();
     drop(all);
-
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_BYTES.store(baseline, Ordering::Relaxed);
     let page = runtime.exec("SELECT id, payload FROM wide_rows LIMIT 1 OFFSET 4095");

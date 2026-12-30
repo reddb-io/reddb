@@ -97,13 +97,11 @@ impl ReverseIndex {
             .expect("invariant: total_doc_tokens overflow");
         previous
     }
-
     fn remove(&mut self, entity_id: u64) -> Option<EntityKeys> {
         let removed = self.entries.remove(&entity_id)?;
         self.subtract_tokens(removed.doc_len_u64());
         Some(removed)
     }
-
     fn subtract_tokens(&mut self, doc_len: u64) {
         assert!(
             self.total_doc_tokens >= doc_len,
@@ -112,7 +110,6 @@ impl ReverseIndex {
         );
         self.total_doc_tokens -= doc_len;
     }
-
     fn clear(&mut self) {
         self.entries.clear();
         self.total_doc_tokens = 0;
@@ -170,7 +167,6 @@ impl CollectionRegistry {
             .map(String::as_str)
             .expect("invariant: interned collection id must exist")
     }
-
     fn resolve_allowed(&self, allowed: Option<&BTreeSet<String>>) -> AllowedCollections {
         let Some(allowed) = allowed else {
             return AllowedCollections::All;
@@ -267,7 +263,6 @@ impl ContextIndex {
             has_indexed: AtomicBool::new(false),
         }
     }
-
     pub fn set_collection_enabled(&self, collection: &str, enabled: bool) {
         let reset_id = {
             let mut registry = self.collections.write();
@@ -305,14 +300,12 @@ impl ContextIndex {
         }
         self.collections.read().hydrated.contains(collection)
     }
-
     pub fn mark_collection_hydrated(&self, collection: &str) {
         let mut registry = self.collections.write();
         if registry.enabled.contains(collection) {
             registry.hydrated.insert(collection.to_string());
         }
     }
-
     pub fn collection_seen_count(&self, collection: &str) -> usize {
         let Some(collection_id) = self.collections.read().id_of(collection) else {
             return 0;
@@ -324,15 +317,12 @@ impl ContextIndex {
             .copied()
             .unwrap_or(0)
     }
-
     pub fn lock_hydration(&self) -> MutexGuard<'_, ()> {
         self.hydration_lock.lock()
     }
-
     pub fn total_doc_tokens(&self) -> u64 {
         self.reverse.read().total_doc_tokens
     }
-
     pub fn clear(&self) {
         let _write_guard = self.write_lock.lock();
         let mut tokens = self.tokens.write();
@@ -345,14 +335,12 @@ impl ContextIndex {
         collections.hydrated.clear();
         self.has_indexed.store(false, Ordering::Release);
     }
-
     pub fn index_entity(&self, collection: &str, entity: &UnifiedEntity) {
         if !self.is_collection_enabled(collection) {
             return;
         }
         self.index_entities(collection, std::iter::once(entity));
     }
-
     pub fn index_entities<'a, I>(&self, collection: &str, entities: I)
     where
         I: IntoIterator<Item = &'a UnifiedEntity>,
@@ -367,7 +355,6 @@ impl ContextIndex {
         }
         self.apply_prepared_entities(collection_id, prepared, false);
     }
-
     pub fn index_entities_if_absent<'a, I>(&self, collection: &str, entities: I)
     where
         I: IntoIterator<Item = &'a UnifiedEntity>,
@@ -392,7 +379,6 @@ impl ContextIndex {
         }
         self.apply_prepared_entities(collection_id, prepared, true);
     }
-
     fn apply_prepared_entities(
         &self,
         collection_id: CollectionId,
@@ -403,7 +389,6 @@ impl ContextIndex {
         let mut token_index = self.tokens.write();
         let mut field_index = self.field_values.write();
         let mut reverse = self.reverse.write();
-
         let previous_keys: Vec<(u64, EntityKeys)> = if skip_if_present {
             prepared.retain(|item| !reverse.entries.contains_key(&item.entity_id));
             if prepared.is_empty() {
@@ -420,14 +405,12 @@ impl ContextIndex {
                 })
                 .collect()
         };
-
         let replaced_same_collection: HashSet<u64> = previous_keys
             .iter()
             .filter_map(|(entity_id, keys)| {
                 (keys.collection_id == collection_id).then_some(*entity_id)
             })
             .collect();
-
         for (entity_id, keys) in &previous_keys {
             let entity_id = EntityId::new(*entity_id);
             for key in &keys.token_keys {
@@ -437,7 +420,6 @@ impl ContextIndex {
                 remove_field_posting(&mut field_index, key, keys.collection_id, entity_id);
             }
         }
-
         for item in prepared {
             let entity_id = EntityId::new(item.entity_id);
             let posting = CompactTokenPosting {
@@ -454,12 +436,10 @@ impl ContextIndex {
             let count_as_new = !replaced_same_collection.contains(&item.entity_id);
             let _ = reverse.insert(item.entity_id, item.keys, count_as_new);
         }
-
         if !reverse.entries.is_empty() {
             self.has_indexed.store(true, Ordering::Release);
         }
     }
-
     pub fn remove_entity(&self, entity_id: EntityId) {
         if !self.has_indexed.load(Ordering::Acquire) {
             return;
@@ -477,7 +457,6 @@ impl ContextIndex {
         if reverse.entries.is_empty() {
             self.has_indexed.store(false, Ordering::Release);
         }
-
         for key in &keys.token_keys {
             remove_token_posting(&mut token_index, key, keys.collection_id, entity_id);
         }
@@ -485,7 +464,6 @@ impl ContextIndex {
             remove_field_posting(&mut field_index, key, keys.collection_id, entity_id);
         }
     }
-
     pub fn search(
         &self,
         query: &str,
@@ -497,12 +475,10 @@ impl ContextIndex {
             return Vec::new();
         }
         let max_results = limit.max(1);
-
         let allowed = self.collections.read().resolve_allowed(allowed_collections);
         if matches!(allowed, AllowedCollections::Empty) {
             return Vec::new();
         }
-
         let mut scored: HashMap<u64, (CollectionId, usize)> = HashMap::new();
         {
             let index = self.tokens.read();
@@ -523,11 +499,9 @@ impl ContextIndex {
                 }
             }
         }
-
         if scored.is_empty() {
             return Vec::new();
         }
-
         let total_tokens = query_tokens.len();
         let total_tokens_f32 = total_tokens.max(1) as f32;
         let mut ranked: Vec<(u64, CollectionId, usize, f32)> = scored
@@ -537,7 +511,6 @@ impl ContextIndex {
                 (entity_id, collection_id, overlap, score)
             })
             .collect();
-
         let cmp = |a: &(u64, CollectionId, usize, f32), b: &(u64, CollectionId, usize, f32)| {
             b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0))
         };
@@ -546,7 +519,6 @@ impl ContextIndex {
             ranked.truncate(max_results);
         }
         ranked.sort_unstable_by(cmp);
-
         let registry = self.collections.read();
         ranked
             .into_iter()
@@ -561,7 +533,6 @@ impl ContextIndex {
             )
             .collect()
     }
-
     pub fn search_bm25(
         &self,
         query: &str,
@@ -573,12 +544,10 @@ impl ContextIndex {
             return Vec::new();
         }
         let max_results = limit.max(1);
-
         let allowed = self.collections.read().resolve_allowed(allowed_collections);
         if matches!(allowed, AllowedCollections::Empty) {
             return Vec::new();
         }
-
         let token_index = self.tokens.read();
         let (doc_count_usize, total_doc_tokens) = {
             let reverse = self.reverse.read();
@@ -616,9 +585,7 @@ impl ContextIndex {
                 })
                 .collect();
         }
-
         let mut scored: HashMap<u64, (CollectionId, f32, usize)> = HashMap::new();
-
         for token in &query_tokens {
             let Some(buckets) = token_index.get(token) else {
                 continue;
@@ -627,10 +594,8 @@ impl ContextIndex {
             if df_usize == 0 {
                 continue;
             }
-
             let df = df_usize as f32;
             let idf = bm25_idf(doc_count, df);
-
             for (collection_id, postings) in buckets {
                 if !allowed.contains(*collection_id) {
                     continue;
@@ -647,18 +612,15 @@ impl ContextIndex {
             }
         }
         drop(token_index);
-
         if scored.is_empty() {
             return Vec::new();
         }
-
         let mut ranked: Vec<(u64, CollectionId, f32, usize)> = scored
             .into_iter()
             .map(|(entity_id, (collection_id, score, matched_tokens))| {
                 (entity_id, collection_id, score, matched_tokens)
             })
             .collect();
-
         let cmp = |a: &(u64, CollectionId, f32, usize), b: &(u64, CollectionId, f32, usize)| {
             b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
         };
@@ -667,7 +629,6 @@ impl ContextIndex {
             ranked.truncate(max_results);
         }
         ranked.sort_unstable_by(cmp);
-
         let total_tokens = query_tokens.len();
         let registry = self.collections.read();
         ranked
@@ -683,7 +644,6 @@ impl ContextIndex {
             )
             .collect()
     }
-
     pub fn search_field(
         &self,
         field: &str,
@@ -698,20 +658,16 @@ impl ContextIndex {
         } else {
             tokenize_query(value)
         };
-
         if field_tokens.is_empty() || value_tokens.is_empty() {
             return Vec::new();
         }
         let max_results = limit.max(1);
-
         let allowed = self.collections.read().resolve_allowed(allowed_collections);
         if matches!(allowed, AllowedCollections::Empty) {
             return Vec::new();
         }
-
         let mut scored: HashMap<u64, (CollectionId, usize)> = HashMap::new();
         let mut total_pairs = 0usize;
-
         {
             let index = self.field_values.read();
             for field_token in &field_tokens {
@@ -732,11 +688,9 @@ impl ContextIndex {
                 }
             }
         }
-
         if scored.is_empty() {
             return Vec::new();
         }
-
         let total_pairs_f32 = total_pairs.max(1) as f32;
         let mut ranked: Vec<(u64, CollectionId, usize, f32)> = scored
             .into_iter()
@@ -745,7 +699,6 @@ impl ContextIndex {
                 (entity_id, collection_id, overlap, score)
             })
             .collect();
-
         let cmp = |a: &(u64, CollectionId, usize, f32), b: &(u64, CollectionId, usize, f32)| {
             b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0))
         };
@@ -754,7 +707,6 @@ impl ContextIndex {
             ranked.truncate(max_results);
         }
         ranked.sort_unstable_by(cmp);
-
         let registry = self.collections.read();
         ranked
             .into_iter()
@@ -769,7 +721,6 @@ impl ContextIndex {
             )
             .collect()
     }
-
     pub fn stats(&self) -> ContextIndexStats {
         let (token_count, total_postings) = {
             let token_index = self.tokens.read();
@@ -783,7 +734,6 @@ impl ContextIndex {
         };
         let field_value_count = self.field_values.read().len();
         let indexed_entities = self.reverse.read().entries.len();
-
         ContextIndexStats {
             indexed_entities,
             token_count,
@@ -835,7 +785,6 @@ fn bm25_single_token_candidates(
         return Vec::new();
     }
     let idf = bm25_idf(doc_count, df_usize as f32);
-
     if max_results < df_usize {
         let mut heap = BinaryHeap::with_capacity(max_results.saturating_add(1));
         for (collection_id, postings) in buckets {
@@ -920,7 +869,6 @@ where
             prepared = deduped;
         }
     }
-
     prepared
 }
 
@@ -1137,23 +1085,19 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
         push_text_tokens(&mut scratch, &format!("{:?}", xref.ref_type), false);
         flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
     }
-
     ordered
 }
 
 fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
     let mut pairs = BTreeSet::new();
-
     fn push_field_value_pairs(pairs: &mut BTreeSet<(String, String)>, field: &str, value: &Value) {
         if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
             return;
         }
         let mut field_tokens = BTreeSet::new();
         push_text_tokens(&mut field_tokens, field, false);
-
         let mut value_tokens = BTreeSet::new();
         push_value_tokens(&mut value_tokens, value);
-
         for field_token in &field_tokens {
             for value_token in &value_tokens {
                 if field_token.is_empty() || value_token.is_empty() {
@@ -1207,7 +1151,6 @@ fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
         }
         EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => {}
     }
-
     pairs.into_iter().collect()
 }
 
@@ -1216,7 +1159,6 @@ mod tests {
     use super::*;
     use crate::storage::entity::{EntityData, EntityKind, RowData};
     use std::collections::HashMap;
-
     fn make_row_entity(id: u64, table: &str, fields: Vec<(&str, Value)>) -> UnifiedEntity {
         let named: HashMap<String, Value> = fields
             .into_iter()
@@ -1234,7 +1176,6 @@ mod tests {
             }),
         )
     }
-
     #[test]
     fn test_index_and_search() {
         let index = ContextIndex::new();
@@ -1248,13 +1189,11 @@ mod tests {
             ],
         );
         index.index_entity("customers", &entity);
-
         let results = index.search("000.000.000-00", 10, None);
         assert!(!results.is_empty());
         assert_eq!(results[0].entity_id, EntityId::new(1));
         assert_eq!(results[0].collection, "customers");
     }
-
     #[test]
     fn test_field_search() {
         let index = ContextIndex::new();
@@ -1265,25 +1204,20 @@ mod tests {
             vec![("cpf", Value::text("000.000.000-00".to_string()))],
         );
         index.index_entity("customers", &entity);
-
         let results = index.search_field("cpf", "000.000.000-00", true, 10, None);
         assert!(!results.is_empty());
         assert_eq!(results[0].entity_id, EntityId::new(42));
     }
-
     #[test]
     fn test_remove_entity() {
         let index = ContextIndex::new();
         index.set_collection_enabled("test", true);
         let entity = make_row_entity(1, "test", vec![("key", Value::text("value".to_string()))]);
         index.index_entity("test", &entity);
-
         assert!(!index.search("value", 10, None).is_empty());
-
         index.remove_entity(EntityId::new(1));
         assert!(index.search("value", 10, None).is_empty());
     }
-
     #[test]
     fn test_collection_filtering() {
         let index = ContextIndex::new();
@@ -1293,16 +1227,13 @@ mod tests {
         let e2 = make_row_entity(2, "col_b", vec![("name", Value::text("Alice".to_string()))]);
         index.index_entity("col_a", &e1);
         index.index_entity("col_b", &e2);
-
         let all = index.search("alice", 10, None);
         assert_eq!(all.len(), 2);
-
         let allowed: BTreeSet<String> = ["col_a".to_string()].into();
         let filtered = index.search("alice", 10, Some(&allowed));
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].collection, "col_a");
     }
-
     #[test]
     fn test_bm25_search_ranks_more_specific_document_first() {
         let index = ContextIndex::new();
@@ -1324,14 +1255,11 @@ mod tests {
         );
         index.index_entity("docs", &specific);
         index.index_entity("docs", &broad);
-
         let results = index.search_bm25("passport renewal", 10, None);
-
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].entity_id, EntityId::new(1));
         assert!(results[0].score > results[1].score);
     }
-
     #[test]
     fn test_bm25_search_respects_collection_filter() {
         let index = ContextIndex::new();
@@ -1341,32 +1269,26 @@ mod tests {
         let hidden = make_row_entity(2, "hidden", vec![("body", Value::text("alice"))]);
         index.index_entity("visible", &visible);
         index.index_entity("hidden", &hidden);
-
         let allowed: BTreeSet<String> = ["visible".to_string()].into();
         let filtered = index.search_bm25("alice", 10, Some(&allowed));
-
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].collection, "visible");
     }
-
     #[test]
     fn test_stats() {
         let index = ContextIndex::new();
         index.set_collection_enabled("test", true);
         let entity = make_row_entity(1, "test", vec![("k", Value::text("v".to_string()))]);
         index.index_entity("test", &entity);
-
         let stats = index.stats();
         assert_eq!(stats.indexed_entities, 1);
         assert!(stats.token_count > 0);
         assert!(index.total_doc_tokens() > 0);
     }
-
     #[test]
     fn test_total_doc_tokens_incremental_and_clear() {
         let index = ContextIndex::new();
         index.set_collection_enabled("docs", true);
-
         let short = make_row_entity(1, "docs", vec![("body", Value::text("reddb"))]);
         let long = make_row_entity(
             2,
@@ -1378,11 +1300,9 @@ mod tests {
         );
         let short_len = extract_entity_tokens(&short).len().max(1) as u64;
         let long_len = extract_entity_tokens(&long).len().max(1) as u64;
-
         index.index_entity("docs", &short);
         assert_eq!(index.total_doc_tokens(), short_len);
         assert_eq!(index.collection_seen_count("docs"), 1);
-
         index.index_entity("docs", &long);
         assert_eq!(index.total_doc_tokens(), short_len + long_len);
         assert_eq!(index.collection_seen_count("docs"), 2);
@@ -1401,22 +1321,18 @@ mod tests {
             index.total_doc_tokens(),
             short_len + replacement_len + dup_new_len
         );
-
         index.remove_entity(EntityId::new(1));
         assert_eq!(index.total_doc_tokens(), replacement_len + dup_new_len);
-
         index.clear();
         assert_eq!(index.total_doc_tokens(), 0);
         assert_eq!(index.stats().indexed_entities, 0);
         assert!(index.is_collection_enabled("docs"));
         assert!(!index.is_collection_hydrated("docs"));
     }
-
     #[test]
     fn test_bm25_single_token_topk_and_tie_breaking() {
         let index = ContextIndex::new();
         index.set_collection_enabled("docs", true);
-
         let entities: Vec<UnifiedEntity> = (1..=30u64)
             .map(|id| {
                 let padding = " extra".repeat((id % 5) as usize);
@@ -1428,10 +1344,8 @@ mod tests {
             })
             .collect();
         index.index_entities("docs", entities.iter());
-
         let all = index.search_bm25("reddb", 100, None);
         assert_eq!(all.len(), 30);
-
         let top5 = index.search_bm25("reddb", 5, None);
         assert_eq!(top5.len(), 5);
         for (got, expected) in top5.iter().zip(all.iter().take(5)) {
@@ -1441,19 +1355,15 @@ mod tests {
         let top5_ids: Vec<u64> = top5.iter().map(|h| h.entity_id.raw()).collect();
         assert_eq!(top5_ids, vec![5, 10, 15, 20, 25]);
     }
-
     #[test]
     fn test_index_entities_if_absent_preserves_existing_versions() {
         let index = ContextIndex::new();
         index.set_collection_enabled("docs", true);
-
         let newer = make_row_entity(1, "docs", vec![("body", Value::text("fresh"))]);
         index.index_entity("docs", &newer);
-
         let stale = make_row_entity(1, "docs", vec![("body", Value::text("stale"))]);
         let missing = make_row_entity(2, "docs", vec![("body", Value::text("hydrated"))]);
         index.index_entities_if_absent("docs", [&stale, &missing]);
-
         assert!(index.search_bm25("stale", 10, None).is_empty());
         assert_eq!(index.search_bm25("fresh", 10, None).len(), 1);
         assert_eq!(index.search_bm25("hydrated", 10, None).len(), 1);

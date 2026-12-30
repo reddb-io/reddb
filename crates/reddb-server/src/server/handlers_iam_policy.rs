@@ -57,7 +57,6 @@ impl RedDBServer {
             .audit_log()
             .record(action, &actor, target, outcome, JsonValue::Null);
     }
-
     fn authorize_group_change(
         &self,
         headers: &BTreeMap<String, String>,
@@ -77,7 +76,6 @@ impl RedDBServer {
             .err()
             .map(|message| json_error(403, message))
     }
-
     pub(super) fn authorize_policy_mutation(
         &self,
         headers: &BTreeMap<String, String>,
@@ -108,7 +106,6 @@ impl RedDBServer {
             ))
         }
     }
-
     pub(crate) fn handle_iam_policy_put(
         &self,
         headers: &BTreeMap<String, String>,
@@ -141,7 +138,6 @@ impl RedDBServer {
         obj.insert("id".to_string(), JsonValue::String(id.to_string()));
         json_response(200, JsonValue::Object(obj))
     }
-
     pub(crate) fn handle_iam_policy_get(&self, id: &str) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
@@ -157,7 +153,6 @@ impl RedDBServer {
             extra_headers: Vec::new(),
         }
     }
-
     pub(crate) fn handle_iam_policy_list(&self) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
@@ -188,10 +183,8 @@ impl RedDBServer {
         envelope.insert("items".to_string(), JsonValue::Array(items));
         json_response(200, JsonValue::Object(envelope))
     }
-
     pub(crate) fn handle_iam_policy_actions(&self) -> HttpResponse {
         use crate::auth::action_catalog::{LifecycleState, ACTIONS};
-
         let items: Vec<JsonValue> = ACTIONS
             .iter()
             .map(|entry| {
@@ -236,7 +229,6 @@ impl RedDBServer {
         envelope.insert("items".to_string(), JsonValue::Array(items));
         json_response(200, JsonValue::Object(envelope))
     }
-
     pub(crate) fn handle_iam_policy_lint(&self, body: Vec<u8>) -> HttpResponse {
         let Ok(text) = std::str::from_utf8(&body) else {
             return json_error(400, "body must be utf-8 JSON");
@@ -248,7 +240,6 @@ impl RedDBServer {
         envelope.insert("diagnostics".to_string(), JsonValue::Array(items));
         json_response(200, JsonValue::Object(envelope))
     }
-
     pub(crate) fn handle_iam_policy_migrate_mode(
         &self,
         headers: &BTreeMap<String, String>,
@@ -259,7 +250,6 @@ impl RedDBServer {
             principal_label, simulate_migration_delta, MigratePolicyDelta,
         };
         use crate::auth::policies::ResourceRef;
-
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
         };
@@ -288,7 +278,6 @@ impl RedDBServer {
         if let Some(response) = self.authorize_policy_mutation(headers, action, "*") {
             return response;
         }
-
         let Some(parsed_mode) = PolicyEnforcementMode::parse(&target) else {
             return json_error(
                 400,
@@ -301,7 +290,6 @@ impl RedDBServer {
                 format!("target `{target}` is not supported — only `policy_only` may be migrated to via this endpoint"),
             );
         }
-
         let snapshot = self.runtime.catalog();
         let resources: Vec<ResourceRef> = snapshot
             .collections
@@ -311,7 +299,6 @@ impl RedDBServer {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let deltas: Vec<MigratePolicyDelta> =
             simulate_migration_delta(store.as_ref(), &resources, now_ms);
-
         let outcome_str = if dry_run {
             "dry_run"
         } else if deltas.is_empty() {
@@ -320,7 +307,6 @@ impl RedDBServer {
             "refused"
         };
         self.iam_audit(headers, "iam/policy.migrate_mode", &target, outcome_str);
-
         let items: Vec<JsonValue> = deltas
             .iter()
             .map(|d| {
@@ -354,7 +340,6 @@ impl RedDBServer {
         );
         envelope.insert("count".to_string(), JsonValue::Number(items.len() as f64));
         envelope.insert("delta".to_string(), JsonValue::Array(items));
-
         if !dry_run && !deltas.is_empty() {
             return json_response(409, JsonValue::Object(envelope));
         }
@@ -368,7 +353,6 @@ impl RedDBServer {
         }
         self.warn_unsaved_accounts(response)
     }
-
     pub(crate) fn handle_iam_policy_delete(
         &self,
         headers: &BTreeMap<String, String>,
@@ -397,7 +381,6 @@ impl RedDBServer {
             ),
         }
     }
-
     pub(crate) fn handle_iam_attach_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -428,7 +411,6 @@ impl RedDBServer {
             Err(e) => json_error(400, e.to_string()),
         }
     }
-
     pub(crate) fn handle_iam_detach_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -462,7 +444,6 @@ impl RedDBServer {
             Err(e) => json_error(400, e.to_string()),
         }
     }
-
     pub(crate) fn handle_iam_add_user_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -494,7 +475,6 @@ impl RedDBServer {
             Err(e) => json_error(400, e.to_string()),
         }
     }
-
     pub(crate) fn handle_iam_remove_user_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -529,7 +509,6 @@ impl RedDBServer {
             Err(e) => json_error(400, e.to_string()),
         }
     }
-
     pub(crate) fn handle_iam_attach_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -559,7 +538,6 @@ impl RedDBServer {
             Err(e) => json_error(400, e.to_string()),
         }
     }
-
     pub(crate) fn handle_iam_detach_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -592,7 +570,6 @@ impl RedDBServer {
             Err(e) => json_error(400, e.to_string()),
         }
     }
-
     pub(crate) fn handle_iam_effective_permissions(
         &self,
         user: &str,
@@ -625,7 +602,6 @@ impl RedDBServer {
         envelope.insert("policies".to_string(), JsonValue::Array(items));
         json_response(200, JsonValue::Object(envelope))
     }
-
     pub(crate) fn handle_iam_simulate(
         &self,
         headers: &BTreeMap<String, String>,
@@ -702,14 +678,12 @@ impl RedDBServer {
         let outcome = store.simulate(&principal, &action, &resource, sim_ctx);
         let (decision_str, matched_pid, matched_sid) =
             crate::runtime::impl_core::decision_to_strings(&outcome.decision);
-
         self.iam_audit(
             headers,
             "iam/policy.simulate",
             &principal.to_string(),
             &decision_str,
         );
-
         let mut envelope = Map::new();
         envelope.insert("decision".to_string(), JsonValue::String(decision_str));
         envelope.insert(

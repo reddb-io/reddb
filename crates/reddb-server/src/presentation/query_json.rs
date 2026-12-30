@@ -109,7 +109,6 @@ where
         JsonValue::Number(result.stats.dimension as f64),
     );
     stats.insert("trained".to_string(), JsonValue::Bool(result.stats.trained));
-
     crate::json!({
         "collection": result.collection.clone(),
         "k": result.k as f64,
@@ -198,7 +197,6 @@ where
             .unwrap_or(Ordering::Equal)
             .then_with(|| left.entity.id.raw().cmp(&right.entity.id.raw()))
     });
-
     crate::json!({
         "matches": JsonValue::Array(matches.into_iter().map(scored_match_to_json).collect()),
         "scanned": result.scanned as f64,
@@ -222,7 +220,6 @@ where
         .components
         .vector_similarity
         .and_then(|value| (value.is_finite()).then_some((1.0 - value).max(0.0)));
-
     crate::json!({
         "entity": entity_to_json(&item.entity),
         "score": item.score as f64,
@@ -263,14 +260,12 @@ fn entity_capability_profile(entity: &UnifiedEntity) -> (String, String) {
         (crate::storage::EntityKind::TableRow { .. }, crate::storage::EntityData::Row(row)) => {
             let entity_type = if row.has_kv_shape() { "kv" } else { "table" };
             let mut capabilities = vec!["table".to_string(), "structured".to_string()];
-
             if row.has_kv_shape() {
                 capabilities.push("kv".to_string());
             }
             if row_has_document_capability(row) {
                 capabilities.push("document".to_string());
             }
-
             (entity_type.to_string(), capabilities.join(","))
         }
         (crate::storage::EntityKind::GraphNode(_), crate::storage::EntityData::Node(_)) => {
@@ -339,11 +334,9 @@ pub(crate) fn context_search_result_json(
         ContextConnection, ContextConnectionType, ContextEntity, ContextSearchResult,
         ContextSummary, DiscoveryMethod,
     };
-
     fn entity_item_json(item: &ContextEntity) -> JsonValue {
         let (entity_type, capabilities) =
             crate::runtime::record_search_helpers::entity_type_and_capabilities(&item.entity);
-
         crate::json!({
             "entity": crate::presentation::entity_json::entity_json(&item.entity),
             "score": item.score as f64,
@@ -410,7 +403,6 @@ pub(crate) fn context_search_result_json(
             "collection": item.collection.clone(),
         })
     }
-
     fn connection_json(conn: &ContextConnection) -> JsonValue {
         let mut obj =
             crate::json_map!({ "from_id": conn.from_id as f64, "to_id": conn.to_id as f64 });
@@ -437,12 +429,10 @@ pub(crate) fn context_search_result_json(
         obj.insert("weight".to_string(), JsonValue::Number(conn.weight as f64));
         JsonValue::Object(obj)
     }
-
     let mut root = crate::json_map!({
         "query": result.query.clone(),
         "tables": JsonValue::Array(result.tables.iter().map(entity_item_json).collect()),
     });
-
     let mut graph = Map::new();
     graph.insert(
         "nodes".to_string(),
@@ -453,7 +443,6 @@ pub(crate) fn context_search_result_json(
         JsonValue::Array(result.graph.edges.iter().map(entity_item_json).collect()),
     );
     root.insert("graph".to_string(), JsonValue::Object(graph));
-
     root.insert(
         "vectors".to_string(),
         JsonValue::Array(result.vectors.iter().map(entity_item_json).collect()),
@@ -470,7 +459,6 @@ pub(crate) fn context_search_result_json(
         "connections".to_string(),
         JsonValue::Array(result.connections.iter().map(connection_json).collect()),
     );
-
     let mut summary = Map::new();
     summary.insert(
         "total_entities".to_string(),
@@ -516,6 +504,5 @@ pub(crate) fn context_search_result_json(
         JsonValue::Number(result.summary.entities_reindexed as f64),
     );
     root.insert("summary".to_string(), JsonValue::Object(summary));
-
     JsonValue::Object(root)
 }

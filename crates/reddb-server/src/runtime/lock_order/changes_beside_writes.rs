@@ -518,7 +518,6 @@ fn views_defined_twice_at_once() {
 fn a_waiting_definition_costs_short_reads_a_tenth() {
     use crate::runtime::lock_manager::LockMode;
     use crate::runtime::locking::{LockerGuard, Resource};
-
     let runtime = RedDBRuntime::mem();
     for name in ["p", "q"] {
         let create = format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)");

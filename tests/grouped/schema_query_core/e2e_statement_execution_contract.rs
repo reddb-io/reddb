@@ -149,10 +149,8 @@ fn assert_update_and_delete_target_same_rows(predicate: &str, expected_ids: &[i6
     let delete_rt = runtime();
     seed_target_scan_fixture(&update_rt);
     seed_target_scan_fixture(&delete_rt);
-
     let updated = update_rt.exec(&format!("UPDATE items SET touched = 1 WHERE {predicate}"));
     let deleted = delete_rt.exec(&format!("DELETE FROM items WHERE {predicate}"));
-
     assert_eq!(updated.affected_rows, expected_ids.len() as u64);
     assert_eq!(deleted.affected_rows, expected_ids.len() as u64);
     assert_eq!(
@@ -173,7 +171,6 @@ fn assert_update_and_delete_target_same_rows(predicate: &str, expected_ids: &[i6
 #[test]
 fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
     let rt = runtime();
-
     exec(
         &rt,
         "CREATE TABLE table_matrix (id INT, status TEXT, score INT)",
@@ -190,7 +187,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         ),
         vec![1, 2]
     );
-
     exec(
         &rt,
         "CREATE INDEX idx_table_matrix_status ON table_matrix (status) USING HASH",
@@ -209,7 +205,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         "op",
     );
     assert!(explain_ops.iter().any(|op| op == "index_seek"));
-
     exec(
         &rt,
         "UPDATE table_matrix SET status = 'done', score = 25 WHERE id = 2",
@@ -221,13 +216,11 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         ),
         vec![2]
     );
-
     exec(&rt, "DELETE FROM table_matrix WHERE status = 'stale'");
     assert_eq!(
         selected_ids(&rt, "SELECT id FROM table_matrix ORDER BY id"),
         vec![1, 2]
     );
-
     exec(&rt, "ALTER TABLE table_matrix ADD COLUMN urgency INT");
     let columns = || {
         text_values(
@@ -237,7 +230,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         )
     };
     assert!(columns().contains(&"urgency".to_string()));
-
     exec(
         &rt,
         "ALTER TABLE table_matrix RENAME COLUMN urgency TO rank",
@@ -245,18 +237,14 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
     let renamed = columns();
     assert!(renamed.contains(&"rank".to_string()));
     assert!(!renamed.contains(&"urgency".to_string()));
-
     exec(&rt, "ALTER TABLE table_matrix DROP COLUMN rank");
     assert!(!columns().contains(&"rank".to_string()));
-
     exec(&rt, "DROP INDEX idx_table_matrix_status ON table_matrix");
     let indexes_after_drop = text_values(&rt, "SHOW INDEXES ON table_matrix", "name");
     assert!(!indexes_after_drop.contains(&"idx_table_matrix_status".to_string()));
-
     exec(&rt, "TRUNCATE TABLE table_matrix");
     let ids_after_truncate = selected_ids(&rt, "SELECT id FROM table_matrix ORDER BY id");
     assert_eq!(ids_after_truncate, Vec::<i64>::new());
-
     exec(&rt, "DROP TABLE table_matrix");
     assert_eq!(
         row_count(
@@ -270,7 +258,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
 #[test]
 fn graph_command_matrix_executes_core_runtime_surface() {
     let rt = runtime();
-
     exec(&rt, "CREATE GRAPH graph_matrix");
     assert_eq!(
         row_count(
@@ -299,7 +286,6 @@ fn graph_command_matrix_executes_core_runtime_surface() {
         &rt,
         "INSERT INTO graph_matrix EDGE (label, from_rid, to_rid, weight) VALUES ('CONNECTS', 'beta', 'gamma', 1.0)",
     );
-
     let matched = text_values(
         &rt,
         "MATCH (a)-[r:CONNECTS]->(b) \
@@ -308,32 +294,27 @@ fn graph_command_matrix_executes_core_runtime_surface() {
         "b.name",
     );
     assert_eq!(matched, vec!["Beta".to_string()]);
-
     assert_eq!(
         text_values(&rt, "GRAPH PROPERTIES 'alpha'", "label"),
         vec!["alpha".to_string()]
     );
-
     let neighborhood = text_values(
         &rt,
         "GRAPH NEIGHBORHOOD 'alpha' DEPTH 2 EDGES IN ('CONNECTS')",
         "label",
     );
     assert!(neighborhood.contains(&"gamma".to_string()));
-
     let traversal = text_values(
         &rt,
         "GRAPH TRAVERSE FROM 'alpha' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 2 EDGES IN ('CONNECTS')",
         "label",
     );
     assert!(traversal.contains(&"gamma".to_string()));
-
     assert!(bool_value(
         &rt,
         "GRAPH SHORTEST_PATH FROM 'alpha' TO 'gamma' ALGORITHM dijkstra",
         "path_found",
     ));
-
     assert_eq!(
         row_count(&rt, "GRAPH CENTRALITY ALGORITHM degree LIMIT 3"),
         3
@@ -342,13 +323,11 @@ fn graph_command_matrix_executes_core_runtime_surface() {
     assert!(row_count(&rt, "GRAPH COMPONENTS MODE connected LIMIT 5") >= 1);
     assert!(row_count(&rt, "GRAPH CLUSTERING") >= 1);
     assert!(row_count(&rt, "GRAPH TOPOLOGICAL_SORT") >= 1);
-
     exec(
         &rt,
         "INSERT INTO graph_matrix EDGE (label, from_rid, to_rid, weight) VALUES ('CONNECTS', 'gamma', 'alpha', 1.0)",
     );
     assert!(row_count(&rt, "GRAPH CYCLES MAX_LENGTH 4") >= 1);
-
     exec(&rt, "DROP GRAPH graph_matrix");
     assert_eq!(
         row_count(
@@ -364,7 +343,6 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
     clear_current_tenant();
     clear_current_auth_identity();
     let rt = runtime();
-
     exec(&rt, "CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT)");
     exec(
         &rt,
@@ -372,10 +350,8 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
          (1, 'acme', 'a'), (2, 'acme', 'b'), (3, 'globex', 'g')",
     );
     exec(&rt, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
-
     assert_eq!(row_count(&rt, "SELECT * FROM docs"), 0);
     assert_eq!(row_count(&rt, "WITHIN TENANT 'acme' SELECT * FROM docs"), 0);
-
     exec(
         &rt,
         "CREATE POLICY scoped_read ON docs FOR SELECT \
@@ -394,7 +370,6 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
         ),
         2
     );
-
     set_current_auth_identity("reader".to_string(), Role::Read);
     let read = rt.execute_query("SELECT 1");
     assert!(read.is_ok());
@@ -412,7 +387,6 @@ fn show_config_as_json_reconstructs_config_subtree() {
         "SET CONFIG runtime.result_cache.capacity_entries = 128",
     );
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = true");
-
     let result = rt.exec("SHOW CONFIG runtime.result_cache AS JSON");
     assert_eq!(result.result.columns, vec!["key", "value"]);
     let record = result.result.records.first().expect("");
@@ -433,7 +407,6 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
     clear_current_tenant();
     clear_current_auth_identity();
     let path = temp_db_path("result-cache-warm-restart");
-
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_blob_cache().stats().insertions();
@@ -449,10 +422,8 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
         assert_eq!(rt.result_blob_cache().stats().insertions(), before + 3);
         rt.checkpoint().expect("");
     }
-
     {
         let rt = persistent_runtime(&path);
-
         set_current_auth_identity("alice".to_string(), Role::Read);
         set_current_tenant("acme".to_string());
         assert_eq!(selected_text(&rt, "SELECT CURRENT_TENANT()"), "acme");
@@ -463,12 +434,10 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
         assert_eq!(selected_text(&rt, "SELECT CURRENT_USER()"), "bob");
         set_current_auth_identity("alice".to_string(), Role::Read);
         assert_eq!(selected_text(&rt, "SELECT CURRENT_USER()"), "alice");
-
         let stats = rt.stats().result_blob_cache;
         assert_eq!(stats.hits(), 3);
         assert_eq!(stats.misses(), 1);
     }
-
     clear_current_tenant();
     clear_current_auth_identity();
 }
@@ -478,7 +447,6 @@ fn blob_result_cache_write_after_restart_invalidates_unrehydrated_l2_entries() {
     clear_current_tenant();
     clear_current_auth_identity();
     let path = temp_db_path("result-cache-restart-invalidation");
-
     {
         let rt = persistent_runtime(&path);
         exec(&rt, "CREATE TABLE items (id INT)");
@@ -497,7 +465,6 @@ fn blob_result_cache_write_after_restart_invalidates_unrehydrated_l2_entries() {
         );
         rt.checkpoint().expect("");
     }
-
     {
         let rt = persistent_runtime(&path);
         exec(&rt, "INSERT INTO items (id) VALUES (2)");
@@ -700,7 +667,6 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         read(empty).result.records[0].get("id"),
         Some(&reddb_types::Value::Integer(1))
     );
-
     runtime.exec("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)");
     assert_eq!(
         read(low).result.records[0].get("id"),
@@ -848,19 +814,15 @@ fn blob_result_cache_invalidates_entries_evicted_from_tracking() {
 fn collection_contract_enforces_insert_and_mutation_paths_through_application_api() {
     let rt = runtime();
     let q = &rt;
-
     q.exec("CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY");
     let inserted = q.exec("INSERT INTO audit_log (id, body) VALUES (1, 'created')");
     assert_eq!(inserted.affected_rows, 1);
-
     let update = q.execute_query("UPDATE audit_log SET body = 'mutated' WHERE id = 1");
     let update_err = update.expect_err("APPEND ONLY should reject UPDATE");
     assert!(update_err.to_string().contains("APPEND ONLY"));
-
     let delete = q.execute_query("DELETE FROM audit_log WHERE id = 1");
     let delete_err = delete.expect_err("APPEND ONLY should reject DELETE");
     assert!(delete_err.to_string().contains("APPEND ONLY"));
-
     let surviving = q.exec("SELECT id FROM audit_log");
     assert_eq!(surviving.result.records.len(), 1);
 }

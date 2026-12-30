@@ -50,7 +50,6 @@ impl IntentOp {
             Self::ReplicaBootstrap => "replica_bootstrap",
         }
     }
-
     fn from_str(s: &str) -> Option<Self> {
         match s {
             "replica_bootstrap" => Some(Self::ReplicaBootstrap),
@@ -82,11 +81,9 @@ impl IntentPhase {
             Self::Aborted => "aborted".to_string(),
         }
     }
-
     fn is_terminal(&self) -> bool {
         matches!(self, Self::Completed | Self::Aborted)
     }
-
     fn from_str(s: &str) -> Option<Self> {
         match s {
             "running" => Some(Self::Running),
@@ -134,12 +131,10 @@ impl IntentArgs {
     pub fn new() -> Self {
         Self(Map::new())
     }
-
     pub fn insert(mut self, key: impl Into<String>, value: JsonValue) -> Self {
         self.0.insert(key.into(), value);
         self
     }
-
     fn to_json_value(&self) -> JsonValue {
         redact_map(&self.0)
     }
@@ -152,12 +147,10 @@ impl IntentProgress {
     pub fn new() -> Self {
         Self(Map::new())
     }
-
     pub fn insert(mut self, key: impl Into<String>, value: JsonValue) -> Self {
         self.0.insert(key.into(), value);
         self
     }
-
     fn to_json_value(&self) -> JsonValue {
         redact_map(&self.0)
     }
@@ -170,12 +163,10 @@ impl IntentSummary {
     pub fn new() -> Self {
         Self(Map::new())
     }
-
     pub fn insert(mut self, key: impl Into<String>, value: JsonValue) -> Self {
         self.0.insert(key.into(), value);
         self
     }
-
     fn to_json_value(&self) -> JsonValue {
         redact_map(&self.0)
     }
@@ -229,7 +220,6 @@ impl AdminIntentLog {
             file: Mutex::new(file),
         })
     }
-
     pub fn begin(
         &self,
         op: IntentOp,
@@ -250,7 +240,6 @@ impl AdminIntentLog {
             None,
         );
         let line = serialize_record(&record)?;
-
         {
             let mut bytes = line.into_bytes();
             bytes.push(b'\n');
@@ -259,7 +248,6 @@ impl AdminIntentLog {
             file.flush()?;
             file.sync_data().map_err(IntentLogError::SyncFailed)?;
         }
-
         Ok(IntentHandle {
             log: self,
             id,
@@ -271,11 +259,9 @@ impl AdminIntentLog {
             done: false,
         })
     }
-
     pub fn list_unfinished(&self) -> Vec<UnfinishedIntent> {
         self.scan_intents_internal()
     }
-
     pub fn scan_and_report(&self) {
         for item in self.scan_intents_internal() {
             crate::telemetry::operator_event::OperatorEvent::DanglingAdminIntent {
@@ -287,7 +273,6 @@ impl AdminIntentLog {
             .emit_global();
         }
     }
-
     fn write_record(
         &self,
         id: Uuid,
@@ -317,12 +302,10 @@ impl AdminIntentLog {
         file.flush()?;
         Ok(())
     }
-
     fn scan_intents_internal(&self) -> Vec<UnfinishedIntent> {
         let Ok(content) = std::fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-
         struct ScanEntry {
             op: IntentOp,
             started_at_ms: u64,
@@ -331,15 +314,12 @@ impl AdminIntentLog {
             args: Map<String, JsonValue>,
             last_progress: Option<Map<String, JsonValue>>,
         }
-
         let mut intents: HashMap<String, ScanEntry> = HashMap::new();
-
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
-
             let v: JsonValue = match crate::json::from_str(line) {
                 Ok(v) => v,
                 Err(_) => {
@@ -350,7 +330,6 @@ impl AdminIntentLog {
                     continue;
                 }
             };
-
             let Some(id) = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()) else {
                 continue;
             };
@@ -372,14 +351,12 @@ impl AdminIntentLog {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-
             let args_map = v
                 .get("args")
                 .and_then(|x| x.as_object())
                 .cloned()
                 .unwrap_or_default();
             let progress_map = v.get("progress").and_then(|x| x.as_object()).cloned();
-
             intents
                 .entry(id)
                 .and_modify(|e| {
@@ -397,7 +374,6 @@ impl AdminIntentLog {
                     last_progress: progress_map,
                 });
         }
-
         intents
             .into_iter()
             .filter(|(_, e)| !e.phase.is_terminal())
@@ -415,7 +391,6 @@ impl AdminIntentLog {
             })
             .collect()
     }
-
     pub fn resume_unfinished<'a>(&'a self, item: &UnfinishedIntent) -> IntentHandle<'a> {
         IntentHandle {
             log: self,
@@ -455,11 +430,9 @@ impl<'a> IntentHandle<'a> {
     pub fn id(&self) -> Uuid {
         self.id
     }
-
     pub fn last_phase(&self) -> &IntentPhase {
         &self.last_phase
     }
-
     pub fn checkpoint(
         &mut self,
         n: u32,
@@ -478,7 +451,6 @@ impl<'a> IntentHandle<'a> {
         self.last_phase = phase;
         Ok(())
     }
-
     pub fn complete(mut self, summary: Option<IntentSummary>) -> Result<(), IntentLogError> {
         let result = self.log.write_record(
             self.id,
@@ -516,29 +488,23 @@ impl Drop for IntentHandle<'_> {
 mod tests {
     use super::*;
     use crate::json::Value as JsonValue;
-
     struct TempLogPath(PathBuf);
-
     impl std::ops::Deref for TempLogPath {
         type Target = PathBuf;
-
         fn deref(&self) -> &PathBuf {
             &self.0
         }
     }
-
     impl AsRef<Path> for TempLogPath {
         fn as_ref(&self) -> &Path {
             &self.0
         }
     }
-
     impl Drop for TempLogPath {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-
     fn tmp_path(label: &str) -> TempLogPath {
         let mut p = std::env::temp_dir();
         p.push(format!(
@@ -549,13 +515,11 @@ mod tests {
         ));
         TempLogPath(p)
     }
-
     fn last_line_json(path: &Path) -> JsonValue {
         let body = std::fs::read_to_string(path).unwrap();
         let line = body.lines().last().expect("");
         crate::json::from_str(line).expect("")
     }
-
     fn all_lines_json(path: &Path) -> Vec<JsonValue> {
         let body = std::fs::read_to_string(path).unwrap();
         body.lines()
@@ -563,7 +527,6 @@ mod tests {
             .map(|l| crate::json::from_str(l).expect(""))
             .collect()
     }
-
     #[test]
     fn begin_writes_running_record() {
         let path = tmp_path("begin");
@@ -572,7 +535,6 @@ mod tests {
             .begin(IntentOp::ReplicaBootstrap, "ops-bot", IntentArgs::new())
             .unwrap();
         drop(handle);
-
         let body = std::fs::read_to_string(&path).unwrap();
         let first_line = body.lines().next().unwrap();
         let v: JsonValue = crate::json::from_str(first_line).unwrap();
@@ -583,7 +545,6 @@ mod tests {
         );
         assert_eq!(v.get("actor").and_then(|x| x.as_str()), Some("ops-bot"));
     }
-
     #[test]
     fn complete_writes_completed_phase() {
         let path = tmp_path("complete");
@@ -592,7 +553,6 @@ mod tests {
             .begin(IntentOp::ReplicaBootstrap, "admin", IntentArgs::new())
             .unwrap();
         handle.complete(None).unwrap();
-
         let lines = all_lines_json(&path);
         assert_eq!(lines.len(), 2);
         assert_eq!(
@@ -600,7 +560,6 @@ mod tests {
             Some("completed")
         );
     }
-
     #[test]
     fn drop_without_complete_writes_aborted() {
         let path = tmp_path("drop-abort");
@@ -610,11 +569,9 @@ mod tests {
                 .begin(IntentOp::ReplicaBootstrap, "admin", IntentArgs::new())
                 .unwrap();
         }
-
         let last = last_line_json(&path);
         assert_eq!(last.get("phase").and_then(|x| x.as_str()), Some("aborted"));
     }
-
     #[test]
     fn checkpoint_writes_intermediate_records() {
         let path = tmp_path("checkpoint");
@@ -625,7 +582,6 @@ mod tests {
         handle.checkpoint(1, None).unwrap();
         handle.checkpoint(2, None).unwrap();
         handle.complete(None).unwrap();
-
         let lines = all_lines_json(&path);
         assert_eq!(lines.len(), 4);
         assert_eq!(
@@ -637,7 +593,6 @@ mod tests {
             Some("checkpoint_2")
         );
     }
-
     #[test]
     fn scan_and_report_finds_unfinished_intents() {
         let path = tmp_path("scan");
@@ -654,12 +609,10 @@ mod tests {
             .begin(IntentOp::ReplicaBootstrap, "c", IntentArgs::new())
             .unwrap();
         h3.complete(None).unwrap();
-
         let log2 = AdminIntentLog::open(&path).unwrap();
         let unfinished = log2.list_unfinished();
         assert_eq!(unfinished.len(), 2);
     }
-
     #[test]
     fn record_too_large_returns_error_no_write() {
         let path = tmp_path("toolarge");
@@ -675,7 +628,6 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(content.lines().all(|l| l.trim().is_empty()));
     }
-
     #[test]
     fn corrupted_line_skipped_in_scan() {
         let path = tmp_path("corrupt");
@@ -691,7 +643,6 @@ mod tests {
         let unfinished = log2.list_unfinished();
         assert_eq!(unfinished.len(), 0);
     }
-
     #[test]
     fn sensitive_keys_are_redacted() {
         let path = tmp_path("redact");
@@ -703,7 +654,6 @@ mod tests {
             .begin(IntentOp::ReplicaBootstrap, "admin", args)
             .unwrap();
         h.complete(None).unwrap();
-
         let body = std::fs::read_to_string(&path).unwrap();
         let first_line = body.lines().next().unwrap();
         let v: JsonValue = crate::json::from_str(first_line).unwrap();
@@ -713,7 +663,6 @@ mod tests {
         let host = args_obj.get("host").and_then(|x| x.as_str());
         assert_eq!(host, Some("db.internal"));
     }
-
     #[test]
     fn multi_process_posix_atomicity() {
         const LOG_PATH_ENV: &str = "INTENT_LOG_CHILD_PATH";
@@ -738,7 +687,6 @@ mod tests {
             crate::utils::now_unix_nanos()
         ));
         let log = AdminIntentLog::open(&path).unwrap();
-
         let exe = std::env::current_exe().unwrap();
         let spawn_child = || {
             std::process::Command::new(&exe)
@@ -749,7 +697,6 @@ mod tests {
                 .spawn()
                 .expect("")
         };
-
         let mut child1 = spawn_child();
         let mut child2 = spawn_child();
         for _ in 0..CHILD_OPS {
@@ -758,7 +705,6 @@ mod tests {
                 .unwrap();
             h.complete(None).unwrap();
         }
-
         let s1 = wait_child_with_deadline(&mut child1, "child1");
         let s2 = wait_child_with_deadline(&mut child2, "child2");
         assert!(s1.success());
@@ -774,10 +720,8 @@ mod tests {
             line_count += 1;
         }
         assert!(line_count >= 120);
-
         let _ = std::fs::remove_file(&path);
     }
-
     fn wait_child_with_deadline(
         child: &mut std::process::Child,
         name: &str,

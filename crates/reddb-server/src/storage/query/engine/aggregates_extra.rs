@@ -13,23 +13,18 @@ impl UniqAggregator {
             hll: HyperLogLog::new(),
         }
     }
-
     pub fn add(&mut self, bytes: &[u8]) {
         self.hll.add(bytes);
     }
-
     pub fn add_str(&mut self, s: &str) {
         self.hll.add(s.as_bytes());
     }
-
     pub fn add_i64(&mut self, v: i64) {
         self.hll.add(&v.to_le_bytes());
     }
-
     pub fn merge(&mut self, other: &Self) {
         self.hll.merge(&other.hll);
     }
-
     pub fn estimate(&self) -> u64 {
         self.hll.count()
     }
@@ -44,15 +39,12 @@ impl QuantileTDigestAggregator {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn add(&mut self, value: f64) {
         self.digest.add(value);
     }
-
     pub fn merge(&mut self, other: &Self) {
         self.digest.merge(&other.digest);
     }
-
     pub fn quantile(&self, q: f64) -> f64 {
         self.digest.quantile(q)
     }
@@ -72,7 +64,6 @@ impl CovarianceAggregator {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn add(&mut self, x: f64, y: f64) {
         if !x.is_finite() || !y.is_finite() {
             return;
@@ -88,21 +79,18 @@ impl CovarianceAggregator {
         self.m2_y += dy * dy2;
         self.c2 += dx * dy2;
     }
-
     pub fn covar_pop(&self) -> f64 {
         if self.n == 0 {
             return 0.0;
         }
         self.c2 / self.n as f64
     }
-
     pub fn covar_samp(&self) -> f64 {
         if self.n < 2 {
             return 0.0;
         }
         self.c2 / (self.n - 1) as f64
     }
-
     pub fn corr(&self) -> f64 {
         if self.n < 2 {
             return f64::NAN;
@@ -113,7 +101,6 @@ impl CovarianceAggregator {
         }
         self.c2 / denom
     }
-
     pub fn merge(&mut self, other: &Self) {
         if other.n == 0 {
             return;
@@ -145,17 +132,14 @@ impl CountIfAggregator {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn add(&mut self, cond: bool) {
         if cond {
             self.count += 1;
         }
     }
-
     pub fn merge(&mut self, other: &Self) {
         self.count += other.count;
     }
-
     pub fn finalize(&self) -> u64 {
         self.count
     }
@@ -171,23 +155,19 @@ impl SumAvgIfAggregator {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn add(&mut self, value: f64, cond: bool) {
         if cond && value.is_finite() {
             self.sum += value;
             self.count += 1;
         }
     }
-
     pub fn merge(&mut self, other: &Self) {
         self.sum += other.sum;
         self.count += other.count;
     }
-
     pub fn sum(&self) -> f64 {
         self.sum
     }
-
     pub fn avg(&self) -> f64 {
         if self.count == 0 {
             0.0
@@ -195,7 +175,6 @@ impl SumAvgIfAggregator {
             self.sum / self.count as f64
         }
     }
-
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -210,13 +189,11 @@ impl<T: Clone> AnyAggregator<T> {
     pub fn new() -> Self {
         Self { first: None }
     }
-
     pub fn add(&mut self, value: T) {
         if self.first.is_none() {
             self.first = Some(value);
         }
     }
-
     pub fn merge(&mut self, other: &Self) {
         if self.first.is_none() {
             if let Some(v) = &other.first {
@@ -224,7 +201,6 @@ impl<T: Clone> AnyAggregator<T> {
             }
         }
     }
-
     pub fn finalize(&self) -> Option<T> {
         self.first.clone()
     }
@@ -239,17 +215,14 @@ impl<T: Clone> AnyLastAggregator<T> {
     pub fn new() -> Self {
         Self { last: None }
     }
-
     pub fn add(&mut self, value: T) {
         self.last = Some(value);
     }
-
     pub fn merge(&mut self, other: &Self) {
         if let Some(v) = &other.last {
             self.last = Some(v.clone());
         }
     }
-
     pub fn finalize(&self) -> Option<T> {
         self.last.clone()
     }
@@ -268,14 +241,12 @@ impl<T: Clone> GroupArrayAggregator<T> {
             buffer: VecDeque::new(),
         }
     }
-
     pub fn add(&mut self, value: T) {
         if self.limit != 0 && self.buffer.len() >= self.limit {
             return;
         }
         self.buffer.push_back(value);
     }
-
     pub fn merge(&mut self, other: &Self) {
         for v in &other.buffer {
             if self.limit != 0 && self.buffer.len() >= self.limit {
@@ -284,15 +255,12 @@ impl<T: Clone> GroupArrayAggregator<T> {
             self.buffer.push_back(v.clone());
         }
     }
-
     pub fn finalize(&self) -> Vec<T> {
         self.buffer.iter().cloned().collect()
     }
-
     pub fn len(&self) -> usize {
         self.buffer.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
     }
@@ -305,7 +273,6 @@ pub fn array_join<T: Clone>(arr: &[T]) -> impl Iterator<Item = T> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn uniq_estimates_roughly_distinct_count() {
         let mut u = UniqAggregator::new(12);
@@ -316,7 +283,6 @@ mod tests {
         let err = ((est as f64 - 10_000.0).abs() / 10_000.0) * 100.0;
         assert!(err < 5.0);
     }
-
     #[test]
     fn uniq_merges_two_sets_without_double_counting_overlap() {
         let mut a = UniqAggregator::new(12);
@@ -332,7 +298,6 @@ mod tests {
         let err = ((est as f64 - 7500.0).abs() / 7500.0) * 100.0;
         assert!(err < 5.0);
     }
-
     #[test]
     fn quantile_tdigest_agrees_with_sorted_median_within_mvp_tolerance() {
         let mut q = QuantileTDigestAggregator::new();
@@ -342,7 +307,6 @@ mod tests {
         let m = q.quantile(0.5);
         assert!(m > 2000.0 && m < 8000.0);
     }
-
     #[test]
     fn corr_is_one_on_perfect_positive_line() {
         let mut c = CovarianceAggregator::new();
@@ -352,7 +316,6 @@ mod tests {
         let r = c.corr();
         assert!((r - 1.0).abs() < 1e-9);
     }
-
     #[test]
     fn corr_is_negative_on_inverse_line() {
         let mut c = CovarianceAggregator::new();
@@ -362,7 +325,6 @@ mod tests {
         let r = c.corr();
         assert!((r + 1.0).abs() < 1e-9);
     }
-
     #[test]
     fn covar_pop_vs_covar_samp_relationship() {
         let mut c = CovarianceAggregator::new();
@@ -374,7 +336,6 @@ mod tests {
         assert!(samp > pop);
         assert!((samp - pop * 4.0 / 3.0).abs() < 1e-9);
     }
-
     #[test]
     fn merge_combines_parallel_aggregators() {
         let mut left = CovarianceAggregator::new();
@@ -393,7 +354,6 @@ mod tests {
         assert!((left.corr() - full.corr()).abs() < 1e-9);
         assert!((left.covar_pop() - full.covar_pop()).abs() < 1e-9);
     }
-
     #[test]
     fn count_if_only_counts_truthy_rows() {
         let mut c = CountIfAggregator::new();
@@ -402,7 +362,6 @@ mod tests {
         }
         assert_eq!(c.finalize(), 7);
     }
-
     #[test]
     fn sum_if_skips_non_finite_values() {
         let mut s = SumAvgIfAggregator::new();
@@ -414,7 +373,6 @@ mod tests {
         assert_eq!(s.count(), 2);
         assert_eq!(s.avg(), 2.0);
     }
-
     #[test]
     fn any_and_any_last_track_endpoints() {
         let mut first = AnyAggregator::<i32>::new();
@@ -426,7 +384,6 @@ mod tests {
         assert_eq!(first.finalize(), Some(0));
         assert_eq!(last.finalize(), Some(9));
     }
-
     #[test]
     fn group_array_respects_limit() {
         let mut g = GroupArrayAggregator::<i32>::new(3);
@@ -435,7 +392,6 @@ mod tests {
         }
         assert_eq!(g.finalize(), vec![0, 1, 2]);
     }
-
     #[test]
     fn group_array_unbounded_when_limit_zero() {
         let mut g = GroupArrayAggregator::<i32>::new(0);
@@ -444,14 +400,12 @@ mod tests {
         }
         assert_eq!(g.finalize(), vec![0, 1, 2, 3, 4]);
     }
-
     #[test]
     fn array_join_flattens_vec() {
         let v = vec![1, 2, 3];
         let out: Vec<i32> = array_join(&v).collect();
         assert_eq!(out, v);
     }
-
     #[test]
     fn group_array_merge_respects_limit() {
         let mut a = GroupArrayAggregator::<i32>::new(4);

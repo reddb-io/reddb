@@ -207,7 +207,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -217,7 +216,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -243,25 +241,21 @@ fn http_value<'a>(record: &'a JsonValue, column: &str) -> &'a JsonValue {
 #[test]
 fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice' 'bob' 'alice'");
     let hll = exec(&rt, "SELECT CARDINALITY FROM visitors");
     assert_eq!(hll.result.columns, vec!["cardinality"]);
     assert_eq!(uint_value(only_record(&hll), "cardinality"), 2);
-
     exec(&rt, "CREATE SKETCH clicks");
     exec(&rt, "SKETCH ADD clicks 'signup' 5");
     let sketch = exec(&rt, "SELECT FREQ('signup') FROM clicks");
     assert_eq!(sketch.result.columns, vec!["freq"]);
     assert_eq!(uint_value(only_record(&sketch), "freq"), 5);
-
     exec(&rt, "CREATE FILTER sessions");
     exec(&rt, "FILTER ADD sessions 'sess:abc'");
     let filter = exec(&rt, "SELECT CONTAINS('sess:abc') FROM sessions");
     assert_eq!(filter.result.columns, vec!["contains"]);
     assert!(bool_value(only_record(&filter), "contains"));
-
     let star = rt.exec_err("SELECT * FROM visitors");
     let message = format!("{star:?}");
     assert!(message.contains("SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms"));
@@ -271,20 +265,15 @@ fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
 fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
     let path = PersistentDbPath::new("probabilistic_public_contract");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice' 'bob' 'alice'");
-
     exec(&rt, "CREATE SKETCH clicks");
     exec(&rt, "SKETCH ADD clicks 'signup' 5");
     exec(&rt, "SKETCH ADD clicks 'login' 2");
-
     exec(&rt, "CREATE FILTER sessions");
     exec(&rt, "FILTER ADD sessions 'sess:abc'");
     exec(&rt, "FILTER ADD sessions 'sess:def'");
-
     let reopened = checkpoint_and_reopen(&path, rt);
-
     let hll_command = exec(&reopened, "HLL COUNT visitors");
     assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
     let hll_sql = exec(
@@ -293,7 +282,6 @@ fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
     );
     assert_eq!(hll_sql.result.columns, vec!["unique_count"]);
     assert_eq!(uint_value(only_record(&hll_sql), "unique_count"), 2);
-
     let sketch_command = exec(&reopened, "SKETCH COUNT clicks 'signup'");
     assert_eq!(uint_value(only_record(&sketch_command), "estimate"), 5);
     let sketch_info = exec(&reopened, "SKETCH INFO clicks");
@@ -301,7 +289,6 @@ fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
     let sketch_sql = exec(&reopened, "SELECT FREQ('signup') AS freq FROM clicks");
     assert_eq!(sketch_sql.result.columns, vec!["freq"]);
     assert_eq!(uint_value(only_record(&sketch_sql), "freq"), 5);
-
     let filter_command = exec(&reopened, "FILTER CHECK sessions 'sess:abc'");
     assert!(bool_value(only_record(&filter_command), "exists"));
     let filter_info = exec(&reopened, "FILTER INFO sessions");
@@ -317,22 +304,18 @@ fn probabilistic_state_survives_reopen_for_commands_and_sql_read_forms() {
 #[test]
 fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors");
     for i in 0..8 {
         exec(&rt, &format!("HLL ADD visitors 'user-{i}'"));
     }
-
     exec(&rt, "CREATE SKETCH clicks WIDTH 16 DEPTH 3");
     for i in 0..8 {
         exec(&rt, &format!("SKETCH ADD clicks 'button-{i}' {}", i + 1));
     }
-
     exec(&rt, "CREATE FILTER sessions CAPACITY 100");
     for i in 0..8 {
         exec(&rt, &format!("FILTER ADD sessions 'sess-{i}'"));
     }
-
     for (name, legacy_key) in [
         ("visitors", state_key(PROB_HLL_STATE_PREFIX, "visitors")),
         ("clicks", state_key(PROB_SKETCH_STATE_PREFIX, "clicks")),
@@ -372,7 +355,6 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         sketches.result.records[2].get("kind"),
         Some(&Value::text("hll"))
     );
-
     let user_collections = exec(
         &rt,
         "SELECT name FROM red.collections WHERE internal = false",
@@ -389,7 +371,6 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
     for sketch_name in ["visitors", "clicks", "sessions"] {
         assert!(!collection_names.contains(&sketch_name.to_string()));
     }
-
     let insert_err = rt.exec_err("INSERT INTO visitors (id) VALUES (1)");
     assert!(format!("{insert_err:?}").contains("red.sketches"));
 }
@@ -398,19 +379,15 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
 fn hll_add_persists_delta_bytes_and_recovers_from_wal_tail() {
     let db = support::temp_db_file("probabilistic-hll-delta-wal");
     let rt = open_wal_durable_runtime(db.path());
-
     exec(&rt, "CREATE HLL visitors");
     let before_add_len = wal_file_len(db.path());
     exec(&rt, "HLL ADD visitors 'alice'");
     let add_bytes = wal_file_len(db.path()) - before_add_len;
-
     assert!(add_bytes < 4096);
-
     drop(rt);
     let reopened = open_wal_durable_runtime(db.path());
     let hll_command = exec(&reopened, "HLL COUNT visitors");
     assert_eq!(uint_value(only_record(&hll_command), "count"), 1);
-
     let records: Vec<_> = WalReader::open(reddb_file::unified_wal_path(db.path()))
         .expect("")
         .iter()
@@ -425,7 +402,6 @@ fn hll_add_persists_delta_bytes_and_recovers_from_wal_tail() {
 fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     let path = PersistentDbPath::new("probabilistic_legacy_migration");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice' 'bob'");
     rt.checkpoint().expect("");
@@ -438,7 +414,6 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     delete_config_key(&rt, PROB_ENCODING_MARKER_KEY);
     delete_config_key(&rt, &key);
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
-
     drop(rt);
     let reopened = path.open_runtime();
     let hll_command = exec(&reopened, "HLL COUNT visitors");
@@ -458,7 +433,6 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
         .expect("");
     let path = dir.path().join("data.rdb");
     let rt = open_persistent_runtime(&path).expect("");
-
     exec(&rt, "CREATE HLL visitors");
     exec(&rt, "HLL ADD visitors 'alice'");
     rt.checkpoint().expect("");
@@ -470,7 +444,6 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
     insert_config_value(&rt, PROB_ENCODING_MARKER_KEY, Value::text("raw-v1"));
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
     drop(rt);
-
     let message = match open_persistent_runtime(&path) {
         Ok(_) => panic!(),
         Err(err) => err,
@@ -481,15 +454,12 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
 #[test]
 fn hll_union_preserves_non_default_precision() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors_a PRECISION 12");
     exec(&rt, "CREATE HLL visitors_b PRECISION 12");
     exec(&rt, "HLL ADD visitors_a 'alice' 'bob'");
     exec(&rt, "HLL ADD visitors_b 'carol' 'dave'");
-
     let count = exec(&rt, "HLL COUNT visitors_a visitors_b");
     assert_eq!(uint_value(only_record(&count), "count"), 4);
-
     exec(&rt, "HLL MERGE visitors_all visitors_a visitors_b");
     let info = exec(&rt, "HLL INFO visitors_all");
     let row = only_record(&info);
@@ -500,14 +470,11 @@ fn hll_union_preserves_non_default_precision() {
 #[test]
 fn hll_union_rejects_precision_mismatch() {
     let rt = runtime();
-
     exec(&rt, "CREATE HLL visitors_a PRECISION 12");
     exec(&rt, "CREATE HLL visitors_b PRECISION 14");
-
     let count_err = rt.exec_err("HLL COUNT visitors_a visitors_b");
     let count_message = format!("{count_err:?}");
     assert!(count_message.contains("HLL COUNT requires matching precision"));
-
     let merge_err = rt.exec_err("HLL MERGE visitors_all visitors_a visitors_b");
     let merge_message = format!("{merge_err:?}");
     assert!(merge_message.contains("HLL MERGE requires matching precision"));
@@ -516,11 +483,9 @@ fn hll_union_rejects_precision_mismatch() {
 #[test]
 fn hll_count_and_merge_require_operands() {
     let rt = runtime();
-
     let count_err = rt.exec_err("HLL COUNT");
     let count_message = format!("{count_err:?}");
     assert!(count_message.contains("HLL COUNT requires at least one HLL name"));
-
     let merge_err = rt.exec_err("HLL MERGE visitors_all");
     let merge_message = format!("{merge_err:?}");
     assert!(merge_message.contains("HLL MERGE requires at least one source HLL"));
@@ -529,7 +494,6 @@ fn hll_count_and_merge_require_operands() {
 #[test]
 fn http_query_covers_probabilistic_commands_and_sql_read_forms() {
     let (_db, addr) = spawn_http_server();
-
     post_query(&addr, "CREATE HLL visitors");
     post_query(&addr, "HLL ADD visitors 'alice' 'bob' 'alice'");
     let hll_command = post_query(&addr, "HLL COUNT visitors");
@@ -542,7 +506,6 @@ fn http_query_covers_probabilistic_commands_and_sql_read_forms() {
         http_value(http_only_record(&hll_sql), "unique_count"),
         &json!(2)
     );
-
     post_query(&addr, "CREATE SKETCH clicks");
     post_query(&addr, "SKETCH ADD clicks 'signup' 5");
     let sketch_command = post_query(&addr, "SKETCH COUNT clicks 'signup'");
@@ -552,7 +515,6 @@ fn http_query_covers_probabilistic_commands_and_sql_read_forms() {
     );
     let sketch_sql = post_query(&addr, "SELECT FREQ('signup') AS freq FROM clicks");
     assert_eq!(http_value(http_only_record(&sketch_sql), "freq"), &json!(5));
-
     post_query(&addr, "CREATE FILTER sessions");
     post_query(&addr, "FILTER ADD sessions 'sess:abc'");
     let filter_command = post_query(&addr, "FILTER CHECK sessions 'sess:abc'");

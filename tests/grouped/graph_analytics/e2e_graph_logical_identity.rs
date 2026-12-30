@@ -215,7 +215,6 @@ fn assert_stored_node(runtime: &RedDBRuntime, rid: u64, score: Option<i64>) {
         panic!();
     };
     assert_eq!(stored, &rid.to_string());
-
     let target = runtime.execute_query(&format!("GRAPH PROPERTIES '{stored}'"));
     if let Some(score) = score {
         let result = target.expect("");
@@ -250,7 +249,6 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
         &format!("INSERT INTO bookmarks (node_key) VALUES (CAST('{rid}' AS NODEREF))"),
     );
     assert_stored_node(&runtime, rid, Some(1));
-
     execute(&runtime, "BEGIN");
     execute(&runtime, "UPDATE links NODES SET score=2 WHERE label='bob'");
     assert_ne!(physical_bob(&runtime), rid);
@@ -263,7 +261,6 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
     execute(&runtime, "COMMIT");
     assert_stored_node(&runtime, rid, Some(2));
     drop(runtime);
-
     let runtime = open();
     assert_stored_node(&runtime, rid, Some(2));
     let delete = "DELETE FROM links WHERE label='bob'";
@@ -277,7 +274,6 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
     execute(&runtime, "COMMIT");
     assert_stored_node(&runtime, rid, None);
     drop(runtime);
-
     let runtime = open();
     assert_stored_node(&runtime, rid, None);
     execute(

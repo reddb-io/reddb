@@ -19,7 +19,6 @@ impl CapabilityState {
             Self::Preview => "preview",
         }
     }
-
     pub(crate) fn from_enabled(enabled: bool) -> Self {
         if enabled {
             Self::Supported
@@ -143,7 +142,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
         preview.insert(name.clone(), state_json(*state, None));
     }
     object.insert("preview_features".to_string(), JsonValue::Object(preview));
-
     JsonValue::Object(object)
 }
 
@@ -176,7 +174,6 @@ pub(crate) fn principal_capabilities_json(inputs: &PrincipalCapabilitiesInputs) 
             None => JsonValue::Null,
         },
     });
-
     let mut effective = Map::new();
     effective.insert(
         "read".to_string(),
@@ -209,14 +206,12 @@ pub(crate) fn principal_capabilities_json(inputs: &PrincipalCapabilitiesInputs) 
         ),
     );
     object.insert("effective".to_string(), JsonValue::Object(effective));
-
     JsonValue::Object(object)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn obj(v: &JsonValue) -> &Map<String, JsonValue> {
         v.as_object().expect("")
     }
@@ -231,7 +226,6 @@ mod tests {
     fn state_of<'a>(section: &'a JsonValue, key: &str) -> &'a str {
         s(obj(section).get(key).expect(""), "state")
     }
-
     fn baseline_inputs() -> SystemCapabilitiesInputs {
         SystemCapabilitiesInputs {
             snapshot_at_unix_ms: 1_700_000_000_000,
@@ -258,7 +252,6 @@ mod tests {
             preview_features: vec![],
         }
     }
-
     #[test]
     fn capability_state_strings_are_the_four_documented_tokens() {
         assert_eq!(CapabilityState::Supported.as_str(), "supported");
@@ -274,11 +267,9 @@ mod tests {
         let unique: std::collections::BTreeSet<_> = all.iter().collect();
         assert_eq!(unique.len(), 4);
     }
-
     #[test]
     fn system_capabilities_baseline_standalone_shape() {
         let json = system_capabilities_json(&baseline_inputs());
-
         assert_eq!(s(&json, "version"), "9.9.9");
         assert_eq!(
             obj(&json)
@@ -329,7 +320,6 @@ mod tests {
             Some(JsonValue::Object(_))
         ));
     }
-
     #[test]
     fn system_capabilities_auth_enabled_marks_methods_supported() {
         let mut inputs = baseline_inputs();
@@ -340,7 +330,6 @@ mod tests {
             ("mtls".to_string(), CapabilityState::Disabled),
         ];
         let json = system_capabilities_json(&inputs);
-
         let auth = obj(&json).get("auth").expect("");
         assert_eq!(
             obj(auth).get("enabled").and_then(JsonValue::as_bool),
@@ -351,19 +340,16 @@ mod tests {
         assert_eq!(state_of(methods, "oauth_jwt"), "supported");
         assert_eq!(state_of(methods, "mtls"), "disabled");
     }
-
     #[test]
     fn system_capabilities_unavailable_transport_carries_reason() {
         let mut inputs = baseline_inputs();
         inputs.transports_failed = vec![("grpc".to_string(), "address in use".to_string())];
         let json = system_capabilities_json(&inputs);
-
         let contracts = obj(&json).get("api_contracts").expect("");
         let grpc = obj(contracts).get("grpc").expect("");
         assert_eq!(s(grpc, "state"), "unavailable");
         assert_eq!(s(grpc, "reason"), "address in use");
     }
-
     #[test]
     fn system_capabilities_no_simd_probe_is_unavailable() {
         let mut inputs = baseline_inputs();
@@ -375,7 +361,6 @@ mod tests {
         assert_eq!(s(simd, "state"), "unavailable");
         assert_eq!(s(simd, "reason"), "simd_probe_unavailable");
     }
-
     #[test]
     fn system_capabilities_preview_feature_renders_preview_state() {
         let mut inputs = baseline_inputs();
@@ -385,7 +370,6 @@ mod tests {
         let preview = obj(&json).get("preview_features").expect("");
         assert_eq!(state_of(preview, "binary_quantization"), "preview");
     }
-
     #[test]
     fn principal_capabilities_anonymous_read_only_access() {
         let json = principal_capabilities_json(&PrincipalCapabilitiesInputs {
@@ -408,7 +392,6 @@ mod tests {
         assert_eq!(state_of(eff, "write"), "disabled");
         assert_eq!(state_of(eff, "admin"), "disabled");
     }
-
     #[test]
     fn principal_capabilities_writer_on_readonly_node_is_unavailable() {
         let json = principal_capabilities_json(&PrincipalCapabilitiesInputs {
@@ -433,7 +416,6 @@ mod tests {
         assert_eq!(s(write, "reason"), "node_read_only");
         assert_eq!(state_of(eff, "admin"), "disabled");
     }
-
     #[test]
     fn principal_capabilities_admin_has_full_effective_access() {
         let json = principal_capabilities_json(&PrincipalCapabilitiesInputs {

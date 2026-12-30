@@ -42,7 +42,6 @@ impl RedDBRuntime {
         };
         let report = reddb_file::scrub_embedded_store(path, start_cursor, max_objects)
             .map_err(|err| crate::err!(Internal, "SCRUB failed: {err}"))?;
-
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
@@ -71,7 +70,6 @@ impl RedDBRuntime {
                 state.background_total_objects = report.total_objects;
             }
         }
-
         let result = scrub_result_rows(&report);
         Ok(RuntimeQueryResult::select(
             query.to_string(),
@@ -85,7 +83,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     pub(crate) fn scrub_stats_snapshot(&self) -> ScrubStatsSnapshot {
         self.inner.scrub_state.lock().snapshot()
     }
@@ -143,7 +140,6 @@ fn scrub_result_rows(report: &reddb_file::StorageScrubReport) -> UnifiedResult {
         record.set("duration_ms", Value::UnsignedInteger(report.duration_ms));
         result.push(record);
     }
-
     let mut summary = UnifiedRecord::new();
     summary.set("row_kind", Value::text("summary"));
     summary.set("zone_kind", Value::text("summary"));

@@ -99,10 +99,8 @@ fn v3_single_barrier_append_never_rewrites_superblock_and_fences_checkpoints() {
             append_file(&mut file, &path, &[vec![i; 64]], open, scan, true, true).expect("");
         open = published.open;
     }
-
     let after_sb_bytes = std::fs::read(&path).expect("")[..8192].to_vec();
     assert_eq!(after_sb_bytes, initial_sb_bytes);
-
     let reopened = EmbeddedRdbArtifact::open(&path).expect("");
     let recovered = EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("");
     assert_eq!(recovered.len(), 8);
@@ -132,7 +130,6 @@ fn v2_legacy_embedded_wal_recovers_and_upgrades_to_v3_seamlessly() {
     let header_crc = crc32(&v2_frame);
     v2_frame.extend_from_slice(&header_crc.to_le_bytes());
     v2_frame.extend_from_slice(payload);
-
     let mut raw = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -152,7 +149,6 @@ fn v2_legacy_embedded_wal_recovers_and_upgrades_to_v3_seamlessly() {
     EmbeddedRdbArtifact::write_superblock_copy(&mut raw, &next_sb).expect("");
     raw.sync_all().expect("");
     drop(raw);
-
     let opened = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(
         EmbeddedRdbArtifact::read_wal_payloads(&opened).expect(""),

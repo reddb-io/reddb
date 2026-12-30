@@ -242,7 +242,6 @@ fn read_bytes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn binary_bulk_payload_round_trips_values() {
         let rows = vec![vec![
@@ -256,7 +255,6 @@ mod tests {
         assert_eq!(decoded.columns, vec!["id", "name", "active"]);
         assert_eq!(decoded.rows, rows);
     }
-
     #[test]
     fn binary_bulk_decode_preserves_error_prefixes() {
         assert_eq!(

@@ -125,7 +125,6 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
         .expect("")
         .flush()
         .expect("");
-
     let child_path = replica_path.clone();
     let lsn = acknowledged.commit_lsn();
     let status = tokio::task::spawn_blocking(move || {
@@ -161,7 +160,6 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
         .relay_dir(&slot.id)
         .join(format!("relay-{lsn:020}-{lsn:020}.redwal"));
     assert!(!segment.exists());
-
     RedDBRuntime::with_options(options.clone())
         .expect("")
         .flush()
@@ -210,7 +208,6 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
         .expect("");
     replica.flush().expect("");
     drop(replica);
-
     let promoted = RedDBRuntime::with_options(
         options.with_replication(ReplicationConfig::primary().with_term(8)),
     )
@@ -279,7 +276,6 @@ impl ReplicaFixture {
         })
         .await
         .expect("");
-
         let primary_address = serve_grpc(primary.clone(), primary_listener);
         let replica_address = serve_grpc(replica.clone(), listen());
         let redwire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -292,7 +288,6 @@ impl ReplicaFixture {
                 .await
                 .expect("");
         });
-
         let mut raw = RedDBClient::connect(&replica_address.to_string(), None)
             .await
             .expect("");
@@ -310,20 +305,17 @@ impl ReplicaFixture {
             seed_bookmark,
         }
     }
-
     async fn commit(&self, id: u64) -> CausalBookmark {
         let primary = self.primary.clone();
         tokio::task::spawn_blocking(move || insert(&primary, id))
             .await
             .expect("")
     }
-
     async fn redwire(&self) -> RedWireClient {
         RedWireClient::connect(ConnectOptions::new("127.0.0.1", self.redwire_port))
             .await
             .expect("")
     }
-
     async fn sdk(&self) -> GrpcClient {
         let primary_url = format!("http://{}", self.primary_address);
         let replica_url = format!("http://{}", self.replica_address);
@@ -351,7 +343,6 @@ async fn sdk_causal_cte_waits_for_wal_while_redwire_reads_the_current_replica() 
     let bookmark = cluster.commit(3).await;
     let read =
         "WITH picked AS (SELECT label FROM causal_items WHERE id > 1) SELECT label FROM picked";
-
     let mut query = tokio::spawn(async move {
         client
             .query_causal(read, bookmark, CausalReadOptions::with_deadline(DEADLINE))
@@ -362,7 +353,6 @@ async fn sdk_causal_cte_waits_for_wal_while_redwire_reads_the_current_replica() 
     assert!(tokio::time::timeout(Duration::from_millis(80), &mut query)
         .await
         .is_err());
-
     cluster.replay.send(true).expect("");
     let causal = query.await.expect("").expect("");
     assert_eq!(causal.rows.len(), 2);
@@ -510,7 +500,6 @@ async fn causal_and_redwire_release_latency() {
     report("ready_causal_round_trip", causal);
     report("ready_bookmark_wait", waited);
     report("ready_causal_server_execution", execution);
-
     let mut waited = Vec::new();
     let mut execution = Vec::new();
     let mut causal = Vec::new();

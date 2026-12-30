@@ -40,7 +40,6 @@ fn unmarked_updates_resolve_row_document_and_kv_models_from_catalog() {
     assert_eq!(rows.affected_rows, 1);
     let selected_row = exec(&rt, "SELECT status FROM accounts WHERE id = 1");
     assert_eq!(text_field(only_record(&selected_row), "status"), "active");
-
     exec(&rt, "CREATE DOCUMENT docs");
     exec(
         &rt,
@@ -56,7 +55,6 @@ fn unmarked_updates_resolve_row_document_and_kv_models_from_catalog() {
         text_field(only_record(&selected_doc), "status"),
         "published"
     );
-
     exec(&rt, "CREATE KV settings");
     exec(
         &rt,
@@ -79,9 +77,7 @@ fn document_update_keeps_body_and_promoted_columns_in_sync() {
         &rt,
         r#"INSERT INTO docs_sync DOCUMENT VALUES ({"name":"orig","score":1})"#,
     );
-
     let updated = exec(&rt, "UPDATE docs_sync SET score = 99 WHERE name = 'orig'");
-
     assert_eq!(updated.affected_rows, 1);
     let selected = exec(&rt, "SELECT body, score FROM docs_sync WHERE name = 'orig'");
     let record = only_record(&selected);
@@ -110,7 +106,6 @@ fn explicit_nodes_and_edges_targets_update_graph_collections_independently() {
              VALUES ('knows', {alice_rid}, {bob_rid}, 'new')"
         ),
     );
-
     let nodes = exec(
         &rt,
         "UPDATE social NODES SET status = 'seen' WHERE name = 'Alice'",
@@ -118,7 +113,6 @@ fn explicit_nodes_and_edges_targets_update_graph_collections_independently() {
     assert_eq!(nodes.affected_rows, 1);
     let selected_node = exec(&rt, "SELECT status FROM social WHERE name = 'Alice'");
     assert_eq!(text_field(only_record(&selected_node), "status"), "seen");
-
     let edges = exec(
         &rt,
         &format!("UPDATE social EDGES SET status = 'linked' WHERE from_rid = {alice_rid}"),
@@ -143,12 +137,10 @@ fn implicit_dynamic_collections_accept_supported_explicit_targets() {
         "INSERT INTO flexible NODE (label, name, status) VALUES ('user', 'Ada', 'node-new') RETURNING *",
     );
     let node_rid = uint_field(only_record(&node), "rid");
-
     let row_update = exec(&rt, "UPDATE flexible SET status = 'row-seen' WHERE id = 1");
     assert_eq!(row_update.affected_rows, 1);
     let selected_row = exec(&rt, "SELECT status FROM flexible WHERE id = 1");
     assert_eq!(text_field(only_record(&selected_row), "status"), "row-seen");
-
     let node_update = exec(
         &rt,
         &format!("UPDATE flexible NODES SET status = 'node-seen' WHERE rid = {node_rid}"),
@@ -166,16 +158,13 @@ fn removed_document_marker_is_rejected_and_graph_marker_still_gated_by_model() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE accounts (id INT, status TEXT)");
     exec(&rt, "INSERT INTO accounts (id, status) VALUES (1, 'new')");
-
     let documents = err_string(
         &rt,
         "UPDATE accounts DOCUMENTS SET status = 'bad' WHERE id = 1",
     );
     assert!(documents.contains("has been removed"));
-
     let nodes = err_string(&rt, "UPDATE accounts NODES SET status = 'bad' WHERE id = 1");
     assert!(nodes.contains("does not allow 'graph' updates"));
-
     let selected = exec(&rt, "SELECT status FROM accounts WHERE id = 1");
     assert_eq!(text_field(only_record(&selected), "status"), "new");
 }
@@ -185,10 +174,8 @@ fn dotted_set_target_is_rejected_off_a_document_collection() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE ledger (id INT, status TEXT)");
     exec(&rt, "INSERT INTO ledger (id, status) VALUES (1, 'new')");
-
     let dotted = err_string(&rt, "UPDATE ledger SET meta.tier = 'gold' WHERE id = 1");
     assert!(dotted.contains("only valid on document collections"));
-
     let selected = exec(&rt, "SELECT status FROM ledger WHERE id = 1");
     assert_eq!(text_field(only_record(&selected), "status"), "new");
 }

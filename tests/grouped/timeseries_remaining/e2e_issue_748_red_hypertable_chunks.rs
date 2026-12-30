@@ -68,10 +68,8 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
     reg.route("metrics", 0).expect("");
     reg.route("metrics", HOUR_NS).expect("");
     reg.route("metrics", 2 * HOUR_NS).expect("");
-
     let result = select(&rt, "SELECT * FROM red.hypertable_chunks");
     assert_columns(&result.result.columns, &HYPERTABLE_CHUNK_COLUMNS);
-
     let mut rows: Vec<&UnifiedRecord> = result
         .result
         .records
@@ -80,13 +78,11 @@ fn red_hypertable_chunks_exposes_chunk_shaped_columns_and_ranges() {
         .collect();
     rows.sort_by_key(|r| uint(r, "chunk_start_ms"));
     assert_eq!(rows.len(), 3);
-
     assert_eq!(uint(rows[0], "chunk_start_ms"), 0);
     assert_eq!(uint(rows[0], "chunk_end_ms"), HOUR_MS);
     assert_eq!(uint(rows[1], "chunk_start_ms"), HOUR_MS);
     assert_eq!(uint(rows[1], "chunk_end_ms"), 2 * HOUR_MS);
     assert_eq!(uint(rows[2], "chunk_start_ms"), 2 * HOUR_MS);
-
     for row in &rows {
         assert_eq!(uint(row, "row_count"), 1);
         assert_eq!(uint(row, "min_ts_ms"), uint(row, "chunk_start_ms"));
@@ -121,7 +117,6 @@ fn red_hypertable_chunks_includes_plain_timeseries_chunks() {
         "INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 0)",
     );
     exec(&rt, "CREATE TABLE plain_table (id INT)");
-
     let result = select(&rt, "SELECT * FROM red.hypertable_chunks");
     assert_columns(&result.result.columns, &HYPERTABLE_CHUNK_COLUMNS);
     let names: HashSet<String> = result
@@ -157,7 +152,6 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
         &rt,
         "SELECT CA_REGISTER('other_ca', 'other', '5m', 'sum_v', 'sum', 'v') AS ok",
     );
-
     let result = select(&rt, "SELECT * FROM red.timeseries WHERE name = 'metrics'");
     let row = result
         .result
@@ -183,7 +177,6 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
 fn red_timeseries_reports_null_indicators_when_features_absent() {
     let rt = rt();
     exec(&rt, "CREATE TIMESERIES bare RETENTION 1 d");
-
     let result = select(&rt, "SELECT * FROM red.timeseries WHERE name = 'bare'");
     let row = result
         .result
@@ -191,7 +184,6 @@ fn red_timeseries_reports_null_indicators_when_features_absent() {
         .iter()
         .find(|r| matches!(r.get("name"), Some(Value::Text(t)) if &**t == "bare"))
         .expect("");
-
     assert!(matches!(row.get("downsample_policies"), Some(Value::Null)));
     assert_eq!(uint(row, "continuous_aggregate_count"), 0);
     assert!(matches!(
@@ -216,7 +208,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
     }
     let result = select(&rt, "SELECT * FROM red.timeseries_writes");
     assert_columns(&result.result.columns, &TIMESERIES_WRITES_COLUMNS);
-
     let mut totals_by_cohort: std::collections::HashMap<u64, u64> =
         std::collections::HashMap::new();
     for r in &result.result.records {
@@ -265,7 +256,6 @@ fn red_timeseries_writes_collection_filter_narrows_to_one_hypertable() {
     );
     exec(&rt, "INSERT INTO alpha (ts, value) VALUES (0, 1)");
     exec(&rt, "INSERT INTO beta (ts, value) VALUES (0, 2)");
-
     let result = select(
         &rt,
         "SELECT * FROM red.timeseries_writes WHERE collection = 'alpha'",
@@ -290,12 +280,10 @@ fn red_timeseries_writes_buckets_plain_timeseries_points() {
         &rt,
         "INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 0)",
     );
-
     let result = select(&rt, "SELECT * FROM red.timeseries_writes");
     assert!(result.result.records.iter().any(
         |row| matches!(row.get("collection"), Some(Value::Text(name)) if &**name == "legacy")
     ));
-
     let filtered = select(
         &rt,
         "SELECT * FROM red.timeseries_writes WHERE collection = 'legacy'",
@@ -317,14 +305,12 @@ fn red_hypertable_chunks_respects_tenant_scope() {
         "CREATE HYPERTABLE acme_ht TIME_COLUMN ts CHUNK_INTERVAL '1h'",
     );
     rt.db().hypertables().route("acme_ht", 0).unwrap();
-
     exec(&rt, "SET TENANT 'globex'");
     exec(
         &rt,
         "CREATE HYPERTABLE globex_ht TIME_COLUMN ts CHUNK_INTERVAL '1h'",
     );
     rt.db().hypertables().route("globex_ht", 0).unwrap();
-
     let visible: HashSet<String> = select(&rt, "SELECT hypertable FROM red.hypertable_chunks")
         .result
         .records
@@ -336,7 +322,6 @@ fn red_hypertable_chunks_respects_tenant_scope() {
         .collect();
     assert!(visible.contains("globex_ht"));
     assert!(!visible.contains("acme_ht"));
-
     exec(&rt, "SET TENANT NULL");
     let admin: HashSet<String> = select(&rt, "SELECT hypertable FROM red.hypertable_chunks")
         .result
@@ -359,7 +344,6 @@ fn red_hypertable_chunks_marks_expired_chunks_against_now() {
         "CREATE HYPERTABLE shortlived TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1ms'",
     );
     rt.db().hypertables().route("shortlived", 0).unwrap();
-
     let result = select(
         &rt,
         "SELECT * FROM red.hypertable_chunks WHERE hypertable = 'shortlived'",

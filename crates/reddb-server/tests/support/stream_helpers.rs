@@ -66,7 +66,6 @@ pub fn request_raw(
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.shutdown(Shutdown::Write).expect("");
-
     let mut out = Vec::new();
     match read_chunk_size {
         None => {

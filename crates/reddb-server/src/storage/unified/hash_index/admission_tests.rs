@@ -56,7 +56,6 @@ impl HashCandidateAdmission for ReplacingAdmission {
         manager.replace_collection_from("table", prepared);
         Ok(())
     }
-
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError> {
         let manager = self.manager.upgrade().unwrap();
         let handle = manager.get_index_handle("table", "index").unwrap();

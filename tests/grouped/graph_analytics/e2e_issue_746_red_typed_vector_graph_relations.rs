@@ -85,10 +85,8 @@ fn assert_columns(actual: &[String], expected: &[&str]) {
 fn red_vectors_exposes_vector_shaped_columns() {
     let rt = open_runtime();
     exec(&rt, "CREATE VECTOR embeddings DIM 3 METRIC cosine");
-
     let result = select(&rt, "SELECT * FROM red.vectors");
     assert_columns(&result.result.columns, &VECTOR_COLUMNS);
-
     let row = find_row(&result.result.records, "embeddings").expect("");
     assert_eq!(uint(row, "dimensions"), 3);
     assert_eq!(text(row, "metric"), "cosine");
@@ -103,7 +101,6 @@ fn red_vectors_skips_tables_and_graphs() {
     exec(&rt, "CREATE TABLE plain_table (id INT)");
     exec(&rt, "CREATE VECTOR plain_vec DIM 2 METRIC l2");
     exec(&rt, "CREATE GRAPH plain_graph");
-
     let result = select(&rt, "SELECT name FROM red.vectors");
     let names = names(&result.result.records);
     assert!(names.contains("plain_vec"));
@@ -127,10 +124,8 @@ fn red_graphs_exposes_graph_shaped_columns() {
         &rt,
         "INSERT INTO tales EDGE (label, from, to) VALUES ('HAS_TRAIT', 'hansel', 'gretel')",
     );
-
     let result = select(&rt, "SELECT * FROM red.graphs");
     assert_columns(&result.result.columns, &GRAPH_COLUMNS);
-
     let row = find_row(&result.result.records, "tales").expect("");
     assert_eq!(uint(row, "node_count"), 2);
     assert_eq!(uint(row, "edge_count"), 1);
@@ -145,7 +140,6 @@ fn red_graphs_skips_tables_and_vectors() {
     exec(&rt, "CREATE TABLE only_table (id INT)");
     exec(&rt, "CREATE VECTOR only_vec DIM 2 METRIC l2");
     exec(&rt, "CREATE GRAPH only_graph");
-
     let result = select(&rt, "SELECT name FROM red.graphs");
     let names = names(&result.result.records);
     assert!(names.contains("only_graph"));
@@ -159,14 +153,12 @@ fn red_vector_and_graph_relations_respect_tenant_scope() {
     exec(&rt, "SET TENANT 'acme'");
     exec(&rt, "CREATE VECTOR acme_vecs DIM 2 METRIC cosine");
     exec(&rt, "CREATE GRAPH acme_graph");
-
     exec(&rt, "SET TENANT 'globex'");
     exec(&rt, "CREATE VECTOR globex_vecs DIM 4 METRIC l2");
     exec(&rt, "CREATE GRAPH globex_graph");
     let vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
     assert!(vecs.contains("globex_vecs"));
     assert!(!vecs.contains("acme_vecs"));
-
     let graphs = names(&select(&rt, "SELECT name FROM red.graphs").result.records);
     assert!(graphs.contains("globex_graph"));
     assert!(!graphs.contains("acme_graph"));

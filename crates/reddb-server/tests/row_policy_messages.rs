@@ -122,7 +122,6 @@ fn reads_skip_the_messages_of_another_tenant() {
         assert_eq!(owners(as_tenant(&runtime, "acme", read)), ["acme"]);
         assert!(owners(as_tenant(&runtime, "acme", read)).is_empty());
         assert_eq!(owners(as_tenant(&runtime, "globex", read)), ["globex"]);
-
         let runtime = jobs("MAX_ATTEMPTS 50", protection);
         assert_eq!(
             owners(as_tenant(
@@ -161,7 +160,6 @@ fn removing_leaves_the_messages_of_another_tenant() {
             ["acme"]
         );
         assert_eq!(stored(&runtime, "jobs"), ["globex"]);
-
         let runtime = jobs("MAX_ATTEMPTS 50", protection);
         let purged = as_tenant(&runtime, "acme", "QUEUE PURGE jobs").expect("");
         assert_eq!(
@@ -169,7 +167,6 @@ fn removing_leaves_the_messages_of_another_tenant() {
             "1 messages purged from queue 'jobs'"
         );
         assert_eq!(stored(&runtime, "jobs"), ["globex"]);
-
         let runtime = jobs("MAX_ATTEMPTS 50", protection);
         root(&runtime, &["CREATE QUEUE archive"]);
         as_tenant(&runtime, "acme", "QUEUE MOVE FROM jobs TO archive LIMIT 10").expect("");
@@ -419,7 +416,6 @@ fn seek_on_a_protected_queue_needs_an_administrator_without_a_tenant() {
     assert_eq!(owners(as_tenant(&runtime, "globex", read)), ["globex"]);
     acting(Role::Admin, None, || runtime.execute_query(seek)).expect("");
     root(&runtime, &[seek]);
-
     let open = jobs("FANOUT", &[]);
     as_tenant(&open, "acme", seek).expect("");
 }
@@ -453,7 +449,6 @@ fn dead_letters_do_not_depend_on_the_policies_of_the_caller() {
     )
     .expect("");
     assert_eq!(stored(&runtime, "dead"), ["globex"]);
-
     let runtime = jobs(&format!("{options} LOCK_DEADLINE_MS 1"), &setup);
     delivered_to_globex(&runtime);
     std::thread::sleep(std::time::Duration::from_millis(50));

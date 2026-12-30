@@ -29,14 +29,11 @@ fn red_queue_pending_exposes_ordering_key() {
         &rt,
         "QUEUE READ keyed GROUP workers CONSUMER worker1 COUNT 1",
     );
-
     let result = rt.exec("SELECT queue, key FROM red.queue_pending").result;
-
     assert_eq!(result.records.len(), 1);
     let row = &result.records[0];
     assert_eq!(row.get("queue"), Some(&Value::text("keyed")));
     assert_eq!(row.get("key"), Some(&Value::text("tenant-7")));
-
     cleanup_scope();
 }
 
@@ -60,11 +57,9 @@ fn red_queue_pending_lists_active_delivery_row() {
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
     );
-
     let result = rt.exec("SELECT * FROM red.queue_pending").result;
     let cols: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     assert_eq!(cols, QUEUE_PENDING_COLUMNS);
-
     assert_eq!(result.records.len(), 1);
     let row = &result.records[0];
     assert_eq!(row.get("queue"), Some(&Value::text("tasks")));
@@ -84,7 +79,6 @@ fn red_queue_pending_lists_active_delivery_row() {
         Some(Value::TimestampMs(value)) => assert!(*value > 0),
         other => panic!("{other:?}"),
     }
-
     cleanup_scope();
 }
 
@@ -95,10 +89,8 @@ fn red_queue_pending_is_empty_before_deliver() {
     exec(&rt, "CREATE QUEUE q WITH MAX_ATTEMPTS 3");
     exec(&rt, "QUEUE GROUP CREATE q g");
     exec(&rt, "QUEUE PUSH q 'msg'");
-
     let result = rt.exec("SELECT * FROM red.queue_pending").result;
     assert_eq!(result.records.len(), 0);
-
     cleanup_scope();
 }
 

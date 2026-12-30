@@ -34,13 +34,11 @@ fn backfill_enqueues_synthetic_events_with_where_and_limit() {
         "INSERT INTO users (id, email, status) VALUES (1, 'a@example.com', 'active'), (2, 'b@example.com', 'inactive'), (3, 'c@example.com', 'active')",
     );
     exec(&rt, "ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit");
-
     let result = exec(
         &rt,
         "EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 1",
     );
     assert_eq!(result.affected_rows, 1);
-
     let payloads = read_event_payloads(&rt, "audit", 5);
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0]["synthetic"], serde_json::Value::Bool(true));
@@ -69,10 +67,8 @@ fn backfill_rerun_is_idempotent_and_uses_subscription_redact() {
         &rt,
         "ALTER TABLE accounts ADD SUBSCRIPTION masked TO audit REDACT (email)",
     );
-
     exec(&rt, "EVENTS BACKFILL accounts TO audit");
     exec(&rt, "EVENTS BACKFILL accounts TO audit");
-
     assert_eq!(queue_len(&rt, "audit"), 2);
     let payloads = read_event_payloads(&rt, "audit", 5);
     assert_eq!(payloads.len(), 2);
@@ -97,19 +93,15 @@ fn backfill_respects_tenant_scope() {
         &rt,
         "CREATE TABLE users (id INT, tenant_id TEXT, name TEXT) TENANT BY (tenant_id)",
     );
-
     set_current_tenant("acme".to_string());
     exec(&rt, "INSERT INTO users (id, name) VALUES (1, 'Alice')");
     set_current_tenant("globex".to_string());
     exec(&rt, "INSERT INTO users (id, name) VALUES (2, 'Bob')");
     clear_current_tenant();
-
     exec(&rt, "ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit");
-
     set_current_tenant("acme".to_string());
     exec(&rt, "EVENTS BACKFILL users TO audit");
     clear_current_tenant();
-
     let payloads = read_event_payloads(&rt, "acme__audit", 5);
     assert_eq!(payloads.len(), 1);
     assert_eq!(

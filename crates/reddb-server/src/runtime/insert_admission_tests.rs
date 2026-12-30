@@ -303,7 +303,6 @@ fn a_server_that_refuses_writes_refuses_them_on_every_road() {
         }
     }
     assert_eq!(fast_updates(&runtime), vec![Some(true); 3]);
-
     let refuse: [(&str, fn(&RedDBRuntime)); 3] = [
         ("read-only", |runtime| {
             runtime.write_gate().set_read_only(true);
@@ -409,7 +408,6 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     refused_when_read_only("no login", &|statement, params| {
         run_update(&runtime, statement, params)
     });
-
     let store = policy_only_store();
     store
         .create_user("no_grant", "password", Role::Write)
@@ -492,7 +490,6 @@ fn a_denied_column_is_denied_on_every_road() {
             .expect("");
     }
     runtime.set_auth_store(store);
-
     let mut wrong = Vec::new();
     for (name, allowed) in [("all_columns", true), ("not_n", false)] {
         let user = caller(name, Role::Write);
@@ -528,7 +525,6 @@ fn a_denied_column_is_denied_on_every_road() {
 #[test]
 fn a_refused_insert_does_not_tell_whether_the_key_exists() {
     use crate::application::{CreateRowInput, CreateRowsBatchInput};
-
     let (_dir, runtime) = runtime_with_tables();
     runtime.exec("INSERT INTO keyed (id, n) VALUES (700, 1)");
     install_users(&runtime);
@@ -722,7 +718,6 @@ fn every_direct_store_writer_is_known() {
         let end = start.find(|c: char| !c.is_alphanumeric() && c != '_')?;
         (matches!(start.as_bytes()[end], b'(' | b'<') && end > 0).then(|| &start[..end])
     }
-
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     visit(&root, &mut files);

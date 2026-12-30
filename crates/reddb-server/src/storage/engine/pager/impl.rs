@@ -28,12 +28,10 @@ pub(super) fn classify_cow_filesystem(
             if mount_options.split(',').any(|option| option == "nodatacow") {
                 return None;
             }
-
             let inode_flags = inode_flags?;
             if inode_flags & FS_NOCOW_FL != 0 {
                 return None;
             }
-
             Some(CowFilesystemKind::BtrfsDataCow)
         }
         _ => None,
@@ -44,7 +42,6 @@ pub(super) fn classify_cow_filesystem(
 fn linux_fstatfs_type(file: &File) -> Option<i64> {
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
-
     let mut stat = MaybeUninit::<libc::statfs>::uninit();
     let rc = unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) };
     if rc != 0 {
@@ -58,7 +55,6 @@ fn linux_fstatfs_type(file: &File) -> Option<i64> {
 #[cfg(target_os = "linux")]
 fn linux_inode_flags(file: &File) -> Option<u64> {
     use std::os::fd::AsRawFd;
-
     let mut flags: libc::c_long = 0;
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
     if rc != 0 {
@@ -77,30 +73,25 @@ fn linux_mount_options_for_path(path: &Path) -> Option<String> {
 #[cfg(target_os = "linux")]
 pub(super) fn parse_mountinfo_options_for_path(mountinfo: &str, path: &Path) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
-
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
         if fields.len() < 10 {
             continue;
         }
-
         let Some(separator) = fields.iter().position(|field| *field == "-") else {
             continue;
         };
         if separator + 3 >= fields.len() || separator < 6 {
             continue;
         }
-
         let mount_point = mountinfo_unescape_path(fields[4]);
         if !path.starts_with(&mount_point) {
             continue;
         }
-
         let fs_type = fields[separator + 1];
         if fs_type != "btrfs" && fs_type != "zfs" {
             continue;
         }
-
         let mount_options = fields[5];
         let super_options = fields[separator + 3];
         let options = format!("{mount_options},{super_options}");
@@ -113,7 +104,6 @@ pub(super) fn parse_mountinfo_options_for_path(mountinfo: &str, path: &Path) -> 
             best = Some((depth, options));
         }
     }
-
     best.map(|(_, options)| options)
 }
 
@@ -122,7 +112,6 @@ fn mountinfo_unescape_path(value: &str) -> PathBuf {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             let octal = &value[i + 1..i + 4];

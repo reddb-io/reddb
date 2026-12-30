@@ -51,12 +51,10 @@ fn run_workload(connections: usize, conflict_rows: usize) -> usize {
             )
         })
         .collect();
-
     let rt = Arc::new(rt);
     let begin_barrier = Arc::new(Barrier::new(connections));
     let update_barrier = Arc::new(Barrier::new(connections));
     let mut handles = Vec::with_capacity(connections);
-
     for writer in 0..connections {
         let rt = Arc::clone(&rt);
         let begin_barrier = Arc::clone(&begin_barrier);
@@ -82,7 +80,6 @@ fn run_workload(connections: usize, conflict_rows: usize) -> usize {
             committed
         }));
     }
-
     handles
         .into_iter()
         .map(|handle| handle.join().expect("writer thread should not panic"))

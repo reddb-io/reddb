@@ -243,20 +243,17 @@ mod tests {
     use reddb_types::Value;
     const BASE: &str = "environment = 'stg' AND park_id = 'p1' \
                         AND completed_at IS NULL AND streamed_at IS NOT NULL";
-
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Path {
         Indexed,
         Old,
         Any,
     }
-
     struct Case {
         sql: String,
         params: Vec<Value>,
         path: Path,
     }
-
     fn case(sql: &str, path: Path) -> Case {
         Case {
             sql: sql.replace("{base}", BASE),
@@ -264,7 +261,6 @@ mod tests {
             path,
         }
     }
-
     fn cases() -> Vec<Case> {
         use Path::{Any, Indexed, Old};
         let mut cases = vec![
@@ -406,11 +402,9 @@ mod tests {
         });
         cases
     }
-
     fn reads() -> u64 {
         EXPRESSION_RESIDUAL_READS.with(|reads| reads.get())
     }
-
     fn operators(node: &crate::storage::query::planner::CanonicalLogicalNode) -> Vec<String> {
         let mut operators = Vec::new();
         let mut node = Some(node);
@@ -423,7 +417,6 @@ mod tests {
         }
         operators
     }
-
     fn assert_plans_match(runtime: &RedDBRuntime, cases: &[Case]) {
         use crate::storage::query::planner::CanonicalPlanner;
         use reddb_rql::ast::QueryExpr;
@@ -439,11 +432,9 @@ mod tests {
             assert_eq!(operators(&candidates.root), operators(&scan.root));
         }
     }
-
     fn exec(runtime: &RedDBRuntime, sql: &str) {
         runtime.exec(sql);
     }
-
     fn observe(
         runtime: &RedDBRuntime,
         sql: &str,
@@ -477,7 +468,6 @@ mod tests {
         };
         Ok((columns, rows))
     }
-
     fn observe_indexed(
         runtime: &RedDBRuntime,
         case: &Case,
@@ -493,7 +483,6 @@ mod tests {
         }
         observed
     }
-
     fn rows() -> Vec<String> {
         (0..400)
             .map(|i| {
@@ -535,7 +524,6 @@ mod tests {
             })
             .collect()
     }
-
     fn create_and_fill(runtime: &RedDBRuntime, table: &str) {
         exec(
             runtime,
@@ -556,7 +544,6 @@ mod tests {
             );
         }
     }
-
     fn differential(runtime: &RedDBRuntime, indexes: &[&str], checkpoint: bool) {
         create_and_fill(runtime, "jobs");
         if checkpoint {
@@ -588,7 +575,6 @@ mod tests {
             let actual = observe_indexed(runtime, case);
             assert_eq!(&actual, expected);
         }
-
         for statement in [
             "INSERT INTO {t} (id, environment, park_id, completed_at, streamed_at, window_start, \
              reconcile_after, attempts, note) VALUES ('job-late', 'stg', 'p1', NULL, \
@@ -621,7 +607,6 @@ mod tests {
         }
         assert!(mismatches.is_empty());
     }
-
     #[test]
     fn expression_residual_matches_the_scan_over_resident_indexes() {
         let runtime = RedDBRuntime::mem();
@@ -634,7 +619,6 @@ mod tests {
             false,
         );
     }
-
     #[test]
     fn expression_residual_matches_the_scan_over_paged_composite_indexes() {
         let directory = tempfile::tempdir().expect("");
@@ -656,7 +640,6 @@ mod tests {
             true,
         );
     }
-
     #[test]
     fn only_trailing_pure_expression_conjuncts_are_admitted() {
         use reddb_rql::ast::QueryExpr;

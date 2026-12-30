@@ -50,7 +50,6 @@ impl SimFaultConfig {
         }
         self
     }
-
     pub fn fault_ppm(&self, class: FaultClass) -> u64 {
         match class {
             FaultClass::TornWrite => self.torn_write_ppm,
@@ -87,7 +86,6 @@ impl SimState {
         }
         ppm != 0 && self.rng.below(PPM_DENOMINATOR) < ppm
     }
-
     fn roll(&mut self, class: FaultClass, offset: u64, length: u64) -> Option<FaultDecision> {
         if length == 0 {
             return None;
@@ -104,13 +102,11 @@ impl SimState {
             rng.next_u64()
         }))
     }
-
     fn record(&mut self, path: &Path, offset: u64, length: u64, decision: FaultDecision) {
         let record = FaultRecord::new(path.display().to_string(), offset, length, decision);
         dst::record_fault(record.clone());
         self.fault_log.push(record);
     }
-
     fn charge(&mut self) -> io::Result<()> {
         if self.crashed {
             return Err(power_cut_error());
@@ -124,7 +120,6 @@ impl SimState {
         }
         Ok(())
     }
-
     fn trip_power_cut(&mut self) {
         let mut paths: Vec<PathBuf> = self.files.keys().cloned().collect();
         paths.sort();
@@ -216,39 +211,32 @@ impl SimVfs {
             })),
         }
     }
-
     pub fn fault_log(&self) -> Vec<FaultRecord> {
         self.lock().fault_log.clone()
     }
-
     pub fn fault_log_lines(&self) -> String {
         self.fault_log()
             .iter()
             .map(|record| format!("{record}\n"))
             .collect()
     }
-
     pub fn power_cut(&self) {
         let mut state = self.lock();
         if !state.crashed {
             state.trip_power_cut();
         }
     }
-
     pub fn is_crashed(&self) -> bool {
         self.lock().crashed
     }
-
     pub fn syscalls(&self) -> u64 {
         self.lock().syscalls
     }
-
     pub fn crash_image(&self) -> HashMap<PathBuf, Vec<u8>> {
         let mut state = self.lock();
         let crashed = state.crashed;
         let mut paths: Vec<PathBuf> = state.files.keys().cloned().collect();
         paths.sort();
-
         let mut images: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(paths.len());
         for path in paths {
             let image = if crashed {
@@ -261,13 +249,11 @@ impl SimVfs {
                 images.push((path, image));
             }
         }
-
         for (path, bytes) in &mut images {
             rot_bits(&mut state, path, 0, bytes);
         }
         images.into_iter().collect()
     }
-
     pub fn materialize(&self, dir: &Path) -> io::Result<()> {
         for (path, bytes) in self.crash_image() {
             let name = path
@@ -277,7 +263,6 @@ impl SimVfs {
         }
         Ok(())
     }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, SimState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -304,7 +289,6 @@ impl VfsFile for SimFileHandle {
             pos: self.pos,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
         let state = self.lock();
         state
@@ -313,7 +297,6 @@ impl VfsFile for SimFileHandle {
             .map(|file| file.live.len() as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not open"))
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         let len = usize::try_from(len)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file length too large"))?;
@@ -326,7 +309,6 @@ impl VfsFile for SimFileHandle {
         file.dirty.clear();
         Ok(())
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
@@ -337,7 +319,6 @@ impl VfsFile for SimFileHandle {
         if !state.files.contains_key(&self.path) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "file not open"));
         }
-
         let offset = self.pos;
         let length = buf.len() as u64;
         let lost = state.roll(FaultClass::LostWrite, offset, length);
@@ -353,7 +334,6 @@ impl VfsFile for SimFileHandle {
             }
             _ => (offset, buf.len(), None),
         };
-
         if persisted > 0 {
             let at = as_usize(target);
             if let Some(file) = state.files.get_mut(&self.path) {
@@ -370,12 +350,10 @@ impl VfsFile for SimFileHandle {
             state.trip_power_cut();
             return Err(power_cut_error());
         }
-
         drop(state);
         self.pos += length;
         Ok(())
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut state = self.lock();
         let file = state
@@ -393,7 +371,6 @@ impl VfsFile for SimFileHandle {
         self.pos += n as u64;
         Ok(n)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let len = {
             let state = self.lock();
@@ -410,7 +387,6 @@ impl VfsFile for SimFileHandle {
         self.pos = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
@@ -430,7 +406,6 @@ impl VfsFile for SimFileHandle {
 
 impl Vfs for SimVfs {
     type File = SimFileHandle;
-
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<SimFileHandle> {
         let mut state = self.lock();
         if state.crashed {
@@ -458,7 +433,6 @@ impl Vfs for SimVfs {
             pos: 0,
         })
     }
-
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
@@ -488,7 +462,6 @@ impl Vfs for SimVfs {
         state.files.insert(to.to_path_buf(), dest);
         Ok(())
     }
-
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         let mut state = self.lock();
         state.charge()?;
@@ -498,11 +471,9 @@ impl Vfs for SimVfs {
         }
         Ok(())
     }
-
     fn create_dir_all(&self, _dir: &Path) -> io::Result<()> {
         Ok(())
     }
-
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<VfsDirEntry>> {
         let state = self.lock();
         let mut entries = Vec::new();
@@ -534,7 +505,6 @@ impl Vfs for SimVfs {
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(entries)
     }
-
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         let mut state = self.lock();
         state
@@ -543,7 +513,6 @@ impl Vfs for SimVfs {
             .map(|_| ())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
     }
-
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         let mut state = self.lock();
         state
@@ -551,7 +520,6 @@ impl Vfs for SimVfs {
             .retain(|candidate, _| !candidate.starts_with(path));
         Ok(())
     }
-
     fn exists(&self, path: &Path) -> bool {
         let state = self.lock();
         state.files.contains_key(path)
@@ -560,7 +528,6 @@ impl Vfs for SimVfs {
                 .keys()
                 .any(|candidate| candidate.starts_with(path))
     }
-
     fn is_file(&self, path: &Path) -> bool {
         self.lock().files.contains_key(path)
     }
@@ -569,7 +536,6 @@ impl Vfs for SimVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn read_back<V: Vfs>(vfs: &V, path: &Path) -> Vec<u8> {
         let mut f = vfs.open(path, OpenMode::create_keep()).unwrap();
         let mut out = Vec::new();
@@ -583,7 +549,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn sim_vfs_no_faults_mirrors_std() {
         let vfs = SimVfs::new(7, SimFaultConfig::none());
@@ -594,7 +559,6 @@ mod tests {
         let image = vfs.crash_image();
         assert_eq!(image.get(path).unwrap().as_slice(), b"durable");
     }
-
     #[test]
     fn unsynced_write_is_torn_or_lost_on_crash() {
         let vfs = SimVfs::new(3, SimFaultConfig::none());
@@ -609,7 +573,6 @@ mod tests {
         assert!(bytes.starts_with(b"committed"));
         assert!(bytes.len() <= b"committed-volatile".len());
     }
-
     #[test]
     fn enospc_is_seed_controlled_and_reproducible() {
         let cfg = SimFaultConfig {
@@ -623,7 +586,6 @@ mod tests {
         let err = f.write_all(b"x").unwrap_err();
         assert_eq!(err.raw_os_error(), Some(28));
     }
-
     #[test]
     fn dropped_fsync_fails_loudly_and_keeps_nothing_durable() {
         let cfg = SimFaultConfig {
@@ -641,7 +603,6 @@ mod tests {
         assert!(bytes.len() <= b"data".len());
         assert!(b"data".starts_with(bytes.as_slice()));
     }
-
     #[test]
     fn power_cut_after_budget_stops_io() {
         let cfg = SimFaultConfig {
@@ -658,7 +619,6 @@ mod tests {
         assert!(vfs.is_crashed());
         assert!(f.write_all(b"three").is_err());
     }
-
     #[test]
     fn revert_rename_keeps_old_target() {
         let cfg = SimFaultConfig {
@@ -683,7 +643,6 @@ mod tests {
             b"OLD"
         );
     }
-
     #[test]
     fn synced_rename_survives_crash() {
         let vfs = SimVfs::new(2, SimFaultConfig::none());
@@ -700,14 +659,12 @@ mod tests {
             b"NEWVALUE"
         );
     }
-
     fn armed(seed: u64, class: FaultClass) -> SimVfs {
         SimVfs::new(
             seed,
             SimFaultConfig::none().with_fault_class(class, 1_000_000),
         )
     }
-
     #[test]
     fn no_named_fault_class_fires_by_default() {
         let vfs = SimVfs::new(17, SimFaultConfig::none());
@@ -718,7 +675,6 @@ mod tests {
         assert_eq!(read_back(&vfs, path), b"untouched");
         assert!(vfs.fault_log().is_empty());
     }
-
     #[test]
     fn lost_write_reports_success_and_persists_nothing() {
         let vfs = armed(31, FaultClass::LostWrite);
@@ -727,7 +683,6 @@ mod tests {
         f.write_all(b"acknowledged").unwrap();
         f.sync_all().unwrap();
         assert!(vfs.crash_image().get(path).unwrap().is_empty());
-
         let log = vfs.fault_log();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].class, FaultClass::LostWrite);
@@ -735,7 +690,6 @@ mod tests {
         assert_eq!(log[0].offset, 0);
         assert_eq!(log[0].length, b"acknowledged".len() as u64);
     }
-
     #[test]
     fn torn_write_persists_only_a_prefix_but_reports_the_full_length() {
         let vfs = armed(37, FaultClass::TornWrite);
@@ -744,7 +698,6 @@ mod tests {
         let payload = [0xABu8; 64];
         f.write_all(&payload).unwrap();
         f.sync_all().unwrap();
-
         let durable = vfs.crash_image().get(path).unwrap().clone();
         assert!(durable.len() < payload.len());
         assert!(payload.starts_with(&durable));
@@ -757,7 +710,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn torn_write_can_take_the_power_with_it() {
         let cfg = SimFaultConfig {
@@ -772,7 +724,6 @@ mod tests {
         assert!(err.to_string().contains(POWER_CUT_MESSAGE));
         assert!(vfs.is_crashed());
     }
-
     #[test]
     fn misdirected_write_lands_the_right_bytes_at_the_wrong_offset() {
         let vfs = armed(43, FaultClass::MisdirectedWrite);
@@ -781,20 +732,17 @@ mod tests {
         f.seek(SeekFrom::Start(4_096)).unwrap();
         f.write_all(b"PAYLOAD").unwrap();
         f.sync_all().unwrap();
-
         let log = vfs.fault_log();
         assert_eq!(log[0].class, FaultClass::MisdirectedWrite);
         let FaultDecision::MisdirectedWrite { actual_offset } = log[0].decision else {
             panic!()
         };
         assert_ne!(actual_offset, 4_096);
-
         let durable = vfs.crash_image().get(path).unwrap().clone();
         let at = as_usize(actual_offset);
         assert_eq!(&durable[at..at + 7], b"PAYLOAD");
         assert_ne!(durable.get(4_096..4_103), Some(&b"PAYLOAD"[..]));
     }
-
     #[test]
     fn bit_rot_flips_a_bit_on_read_without_touching_the_write_path() {
         let vfs = armed(47, FaultClass::BitRot);
@@ -804,18 +752,15 @@ mod tests {
         f.write_all(&payload).unwrap();
         f.sync_all().unwrap();
         assert!(vfs.fault_log().is_empty());
-
         let served = read_back(&vfs, path);
         assert_eq!(served.len(), payload.len());
         let flipped: Vec<usize> = (0..payload.len()).filter(|&i| served[i] != 0).collect();
         assert_eq!(flipped.len(), 1);
         assert_eq!(served[flipped[0]].count_ones(), 1);
-
         let log = vfs.fault_log();
         assert_eq!(log[0].class, FaultClass::BitRot);
         assert_eq!(log[0].file, "rot.bin");
     }
-
     #[test]
     fn a_fired_class_is_the_only_one_logged_for_that_write() {
         let mut cfg = SimFaultConfig::none();
@@ -831,7 +776,6 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].class, FaultClass::LostWrite);
     }
-
     #[test]
     fn same_seed_produces_an_identical_fault_log() {
         let mut cfg = SimFaultConfig {
@@ -857,7 +801,6 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(first, run());
     }
-
     #[test]
     fn same_seed_same_fault_decisions() {
         let cfg = SimFaultConfig {

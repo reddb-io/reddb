@@ -52,20 +52,17 @@ fn node_compound_update_uses_graph_shape_where_and_post_image_returning() {
         "INSERT INTO graph_scores NODE (label, node_type, name, score) \
          VALUES ('router', 'device', 'Router', 100)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE graph_scores NODES SET score += 5 \
          WHERE node_type = 'person' RETURNING label, node_type, name, score",
     );
-
     assert_eq!(updated.affected_rows, 1);
     let returned = only_record(&updated);
     assert_eq!(text_field(returned, "label"), "alice");
     assert_eq!(text_field(returned, "node_type"), "person");
     assert_eq!(text_field(returned, "name"), "Alice");
     assert_eq!(int_field(returned, "score"), 15);
-
     let selected = exec(&rt, "SELECT score FROM graph_scores WHERE label = 'alice'");
     assert_eq!(int_field(only_record(&selected), "score"), 15);
     let untouched = exec(&rt, "SELECT score FROM graph_scores WHERE label = 'router'");
@@ -99,7 +96,6 @@ fn edge_weight_compound_update_uses_graph_shape_where_and_post_image_returning()
              VALUES ('ignores', {bob_rid}, {alice_rid}, 5.0, 99)"
         ),
     );
-
     let updated = exec(
         &rt,
         &format!(
@@ -107,7 +103,6 @@ fn edge_weight_compound_update_uses_graph_shape_where_and_post_image_returning()
              WHERE from_rid = {alice_rid} RETURNING label, from_rid, to_rid, weight, score"
         ),
     );
-
     assert_eq!(updated.affected_rows, 1);
     let returned = only_record(&updated);
     assert_eq!(text_field(returned, "label"), "knows");
@@ -115,7 +110,6 @@ fn edge_weight_compound_update_uses_graph_shape_where_and_post_image_returning()
     assert_eq!(uint_field(returned, "to_rid"), bob_rid);
     assert_eq!(float_field(returned, "weight"), 1.75);
     assert_eq!(int_field(returned, "score"), 12);
-
     let selected = exec(
         &rt,
         &format!("SELECT weight, score FROM graph_weights WHERE to_rid = {bob_rid}"),
@@ -138,18 +132,15 @@ fn node_type_update_changes_structural_graph_type() {
         "INSERT INTO graph_node_types NODE (label, node_type, score) \
          VALUES ('web-01', 'host', 10)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE graph_node_types NODES SET node_type = 'service' \
          WHERE node_type = 'host' RETURNING label, node_type",
     );
-
     assert_eq!(updated.affected_rows, 1);
     let returned = only_record(&updated);
     assert_eq!(text_field(returned, "label"), "web-01");
     assert_eq!(text_field(returned, "node_type"), "service");
-
     let selected = exec(
         &rt,
         "SELECT label, node_type FROM graph_node_types WHERE node_type = 'service'",
@@ -184,19 +175,16 @@ fn graph_identity_and_topology_update_fields_are_rejected() {
              VALUES ('knows', {alice_rid}, {bob_rid}, 1.0)"
         ),
     );
-
     let statements = [
         "UPDATE graph_immutable NODES SET rid = 999 WHERE label = 'alice'".to_string(),
         "UPDATE graph_immutable NODES SET label = 'mallory' WHERE label = 'alice'".to_string(),
         "UPDATE graph_immutable EDGES SET from_rid = 999 WHERE label = 'knows'".to_string(),
         "UPDATE graph_immutable EDGES SET to_rid = 999 WHERE label = 'knows'".to_string(),
     ];
-
     for sql in statements {
         let err = err_string(&rt, &sql);
         assert!(err.contains("immutable graph field"));
     }
-
     let node = exec(
         &rt,
         "SELECT label FROM graph_immutable WHERE label = 'alice'",
@@ -223,13 +211,11 @@ fn graph_compound_failure_aborts_without_partial_write() {
         "INSERT INTO graph_atomic NODE (label, node_type, batch, score) \
          VALUES ('bad', 'person', 'same', 'text')",
     );
-
     let err = err_string(
         &rt,
         "UPDATE graph_atomic NODES SET score += 1 WHERE batch = 'same'",
     );
     assert!(err.contains("numeric field 'score'"));
-
     let ok = exec(&rt, "SELECT score FROM graph_atomic WHERE label = 'ok'");
     assert_eq!(int_field(only_record(&ok), "score"), 10);
     let bad = exec(&rt, "SELECT score FROM graph_atomic WHERE label = 'bad'");
@@ -254,12 +240,10 @@ fn graph_compound_updates_respect_update_rls_policy() {
         "CREATE POLICY tenant_update ON graph_rls FOR UPDATE USING (tenant_id = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE graph_rls ENABLE ROW LEVEL SECURITY");
-
     let updated = exec(
         &rt,
         "WITHIN TENANT 'acme' UPDATE graph_rls NODES SET score += 1 RETURNING label, score",
     );
-
     assert_eq!(updated.affected_rows, 1);
     assert_eq!(text_field(only_record(&updated), "label"), "a");
     assert_eq!(int_field(only_record(&updated), "score"), 11);

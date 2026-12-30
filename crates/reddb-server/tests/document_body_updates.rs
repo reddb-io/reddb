@@ -145,7 +145,6 @@ fn an_upsert_and_an_update_from_a_table_too() {
             r#"{"id": 1, "note": "sent", "extra": "keep", "n": 10, "pay": {"net": 6, "gross": 7}}"#,
         );
         assert_eq!(body(&runtime), expected);
-
         run(&runtime, "CREATE TABLE s (id INT, n INT, v TEXT)");
         run(&runtime, "INSERT INTO s (id, n, v) VALUES (1, 100, 'from')");
         run(
@@ -235,7 +234,6 @@ fn a_document_can_have_a_field_body_of_its_own() {
         assert_eq!(text(&runtime, "note"), "b");
         assert_eq!(text(&runtime, "n"), "2");
         assert_eq!(body(&runtime), json(r#"{"note": "own", "n": 50}"#));
-
         run(
             &runtime,
             "UPDATE docs SET body.body.note = 'new' WHERE id = 1",
@@ -300,11 +298,9 @@ fn a_patch_of_fields_body_changes_the_document() {
         assert!(matches!(body(&documents), Json::Object(body) if body.contains_key("extra")));
         let found = "SELECT id FROM docs WHERE note = 'b'";
         assert_eq!(value(&documents, found, "id").to_string(), "1");
-
         let error = patch(&documents, r#"{"fields": {"body": "text"}}"#, vec![]);
         assert!(error.expect_err("no document").contains("object"));
         assert_eq!(text(&documents, "note"), "b");
-
         let documents = runtime(binary, START);
         let set = |path: &[&str], value: Json| PatchEntityOperation {
             op: PatchEntityOperationType::Set,

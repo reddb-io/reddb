@@ -9,7 +9,6 @@ impl super::RedDBRuntime {
         }
         Ok(())
     }
-
     #[cfg(not(test))]
     pub(super) fn start_count_projection_worker(&self) {
         use std::sync::atomic::Ordering;
@@ -55,7 +54,6 @@ mod tests {
     use reddb_engine::storage::collection_read::{CollectionCursor, CollectionRead, EncodedRecord};
     use reddb_types::Value;
     use std::sync::Arc;
-
     struct NoPayloadReads;
     impl CollectionRead for NoPayloadReads {
         fn get_record(&self, _: EntityId, _: usize) -> Result<Option<EncodedRecord>, StoreError> {
@@ -74,7 +72,6 @@ mod tests {
             ))
         }
     }
-
     fn fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
         let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("count.rdb"))
@@ -105,14 +102,12 @@ mod tests {
         runtime.flush().expect("");
         (directory, runtime, options)
     }
-
     fn open(options: &RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("")
     }
-
     fn deny_payload_reads(runtime: &RedDBRuntime) {
         let store = runtime.db().store();
         let manager = store.get_collection("count_rows").expect("");
@@ -126,7 +121,6 @@ mod tests {
             count,
         );
     }
-
     fn count(runtime: &RedDBRuntime) -> u64 {
         let result = runtime.exec("SELECT COUNT(*) AS n FROM count_rows");
         match result.result.records[0].get("n").expect("") {
@@ -135,7 +129,6 @@ mod tests {
             value => panic!("{value:?}"),
         }
     }
-
     #[test]
     fn paged_count_matches_rows_after_contested_delete_and_savepoint_rollback() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -171,7 +164,6 @@ mod tests {
         clear_current_connection_id();
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_reopen_reads_no_row_payloads() {
         let (_directory, runtime, options) = fixture();
@@ -181,7 +173,6 @@ mod tests {
         deny_payload_reads(&runtime);
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_excludes_expired_rows_before_the_sweeper_deletes_them() {
         let (_directory, mut runtime, _options) = fixture();
@@ -194,10 +185,8 @@ mod tests {
             .get_collection("count_rows")
             .expect("")
             .restore_metadata_expiry_projection(&[], false);
-
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn missing_count_projection_falls_back_until_the_next_checkpoint() {
         let (_directory, runtime, options) = fixture();
@@ -207,7 +196,6 @@ mod tests {
         store.persist().expect("");
         drop(store);
         drop(runtime);
-
         let runtime = open(&options);
         let store = runtime.db().store();
         assert_eq!(
@@ -224,7 +212,6 @@ mod tests {
         deny_payload_reads(&runtime);
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_overlay_checkpoint_and_rollback_preserve_exact_count() {
         let (_directory, runtime, options) = fixture();
@@ -252,7 +239,6 @@ mod tests {
         deny_payload_reads(&runtime);
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_filtered_and_column_counts_keep_payload_scan() {
         let (_directory, runtime, _options) = fixture();
@@ -277,7 +263,6 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[test]
     fn paged_count_concurrent_readers_writes_and_checkpoints_finish() {
         let (_directory, runtime, _options) = fixture();

@@ -104,7 +104,6 @@ pub fn log_while_opening(cfg: &TelemetryConfig) -> Option<tracing::subscriber::D
 pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level_filter));
-
     let log_buffer_lines = resolved_log_buffer_lines();
     let (stderr_writer, stderr_worker) = NonBlockingBuilder::default()
         .buffered_lines_limit(log_buffer_lines)
@@ -173,7 +172,6 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
             }
         }
     };
-
     if result.is_err() {
         return None;
     }
@@ -183,7 +181,6 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
         format = ?cfg.format,
         "telemetry initialised"
     );
-
     Some(TelemetryGuard {
         _stderr_worker: Some(stderr_worker),
         _file_worker: file_worker,

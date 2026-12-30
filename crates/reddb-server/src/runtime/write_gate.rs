@@ -67,7 +67,6 @@ impl WriteKind {
             WriteKind::History => "branch or checkpoint change",
         }
     }
-
     pub(crate) fn room_use(self) -> RoomUse {
         match self {
             WriteKind::Dml | WriteKind::Ddl | WriteKind::IndexBuild | WriteKind::History => {
@@ -98,7 +97,6 @@ impl LeaseGateState {
             _ => Self::NotRequired,
         }
     }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::NotRequired => "not_required",
@@ -152,15 +150,12 @@ impl WriteGate {
             stopping: AtomicBool::new(false),
         }
     }
-
     pub(crate) fn begin_stop(&self) {
         self.stopping.store(true, Ordering::Release);
     }
-
     pub fn check(&self, kind: WriteKind) -> RedDBResult<()> {
         self.check_consent(kind).map(|_| ())
     }
-
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
         let role = self.role_gate.load(Ordering::Acquire);
         if role != ROLE_OPEN {
@@ -217,7 +212,6 @@ impl WriteGate {
             _seal: crate::application::WriteConsentSeal::new(),
         })
     }
-
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
             || self.auto_paused.load(Ordering::Acquire)
@@ -229,23 +223,18 @@ impl WriteGate {
                 .as_ref()
                 .is_some_and(|gate| gate.is_fenced())
     }
-
     pub fn is_manual_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
     }
-
     pub fn is_auto_paused(&self) -> bool {
         self.auto_paused.load(Ordering::Acquire)
     }
-
     pub fn role(&self) -> ReplicationRole {
         self.role.read().clone()
     }
-
     pub fn is_replica(&self) -> bool {
         self.role_gate.load(Ordering::Acquire) == ROLE_REPLICA
     }
-
     pub(super) fn begin_demotion(&self) {
         let _ = self.role_gate.compare_exchange(
             ROLE_OPEN,
@@ -254,26 +243,21 @@ impl WriteGate {
             Ordering::Acquire,
         );
     }
-
     pub fn set_role(&self, new_role: ReplicationRole) {
         let gate = role_gate(&new_role);
         let mut guard = self.role.write();
         *guard = new_role;
         self.role_gate.store(gate, Ordering::Release);
     }
-
     pub fn flow_control(&self) -> &FlowController {
         &self.flow
     }
-
     pub fn is_flow_throttled(&self) -> bool {
         self.flow.is_throttled()
     }
-
     pub fn set_read_only(&self, enabled: bool) -> bool {
         self.read_only.swap(enabled, Ordering::AcqRel)
     }
-
     pub fn lease_state(&self) -> LeaseGateState {
         let state = LeaseGateState::from_u8(self.lease.load(Ordering::Acquire));
         if state == LeaseGateState::Held
@@ -287,7 +271,6 @@ impl WriteGate {
             state
         }
     }
-
     pub(crate) fn grant_lease_until(&self, deadline: std::time::Instant) -> LeaseGateState {
         *self.lease_deadline.write() = Some(deadline);
         LeaseGateState::from_u8(
@@ -295,33 +278,27 @@ impl WriteGate {
                 .swap(LeaseGateState::Held as u8, Ordering::AcqRel),
         )
     }
-
     pub(crate) fn lease_remaining(&self) -> std::time::Duration {
         self.lease_deadline
             .read()
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
             .unwrap_or_default()
     }
-
     pub fn configure_archive_lag_pause(&self, threshold_secs: u64, baseline_ms: u64) {
         self.pause_threshold_secs
             .store(threshold_secs, Ordering::Release);
         self.last_archive_at_ms
             .store(baseline_ms, Ordering::Release);
     }
-
     pub fn record_archive_success(&self, now_ms: u64) {
         self.last_archive_at_ms.store(now_ms, Ordering::Release);
     }
-
     pub fn archive_pause_threshold_secs(&self) -> u64 {
         self.pause_threshold_secs.load(Ordering::Acquire)
     }
-
     pub fn last_archive_at_ms(&self) -> u64 {
         self.last_archive_at_ms.load(Ordering::Acquire)
     }
-
     pub fn evaluate_archive_lag(&self, now_ms: u64) -> bool {
         let threshold = self.pause_threshold_secs.load(Ordering::Acquire);
         if threshold == 0 {
@@ -336,7 +313,6 @@ impl WriteGate {
         self.auto_paused.store(should_pause, Ordering::Release);
         should_pause
     }
-
     pub(crate) fn set_lease_state(&self, state: LeaseGateState) -> LeaseGateState {
         assert_ne!(
             state,
@@ -346,7 +322,6 @@ impl WriteGate {
         *self.lease_deadline.write() = None;
         LeaseGateState::from_u8(self.lease.swap(state as u8, Ordering::AcqRel))
     }
-
     fn check_ownership(&self, kind: WriteKind) -> RedDBResult<()> {
         let Some(gate) = self.ownership.read().as_ref().cloned() else {
             return Ok(());
@@ -369,7 +344,6 @@ impl WriteGate {
             }
         }
     }
-
     pub fn promote_primary_replica_owner(
         &self,
         new_owner_subject: &str,
@@ -382,7 +356,6 @@ impl WriteGate {
         };
         gate.promote_to(new_owner, new_term)
     }
-
     pub fn assume_primary_replica_owner(
         &self,
         self_owner_subject: &str,
@@ -401,14 +374,12 @@ impl WriteGate {
             }
         }
     }
-
     pub fn sync_primary_replica_term(&self, term: u64) {
         let mut guard = self.ownership.write();
         if let Some(gate) = guard.as_mut() {
             gate.sync_term(term);
         }
     }
-
     pub fn register_primary_replica_hot_mirror(&self, mirror_subject: &str) -> RedDBResult<()> {
         let mirror = node_identity(mirror_subject)?;
         let mut guard = self.ownership.write();
@@ -417,7 +388,6 @@ impl WriteGate {
         };
         gate.register_hot_mirror(mirror)
     }
-
     pub fn cooperative_handoff_primary_replica_owner(
         &self,
         new_owner_subject: &str,
@@ -452,7 +422,6 @@ impl WriteGate {
         .emit_global();
         Ok(outcome)
     }
-
     pub fn primary_replica_range_authority(&self) -> Option<RangeAuthority> {
         self.ownership
             .read()
@@ -513,7 +482,6 @@ impl OwnershipAdmissionGate {
             now_ms: 0,
         }
     }
-
     fn admit(&self) -> Result<(), DurableWriteReject> {
         admit_durable_write(
             &self.catalog,
@@ -526,11 +494,9 @@ impl OwnershipAdmissionGate {
         )
         .map(|_| ())
     }
-
     fn is_fenced(&self) -> bool {
         self.admit().is_err()
     }
-
     fn range_authority(&self) -> RangeAuthority {
         let epoch = self
             .catalog
@@ -543,7 +509,6 @@ impl OwnershipAdmissionGate {
             min_ownership_epoch: epoch,
         }
     }
-
     fn promote_to(&mut self, new_owner: NodeIdentity, new_term: u64) -> RedDBResult<()> {
         let current = self
             .catalog
@@ -556,7 +521,6 @@ impl OwnershipAdmissionGate {
         self.current_term = SupervisorTerm::new(new_term);
         Ok(())
     }
-
     fn assume_owner(&mut self, self_owner: NodeIdentity, new_term: u64) -> RedDBResult<()> {
         let current = self
             .catalog
@@ -595,7 +559,6 @@ impl OwnershipAdmissionGate {
         self.holder = LeasedOwner::with_lease(lease);
         Ok(())
     }
-
     fn sync_term(&mut self, term: u64) {
         let next_term = SupervisorTerm::new(term);
         if next_term <= self.current_term {
@@ -621,7 +584,6 @@ impl OwnershipAdmissionGate {
             self.holder = LeasedOwner::with_lease(lease);
         }
     }
-
     fn register_hot_mirror(&mut self, mirror: NodeIdentity) -> RedDBResult<()> {
         let current = self
             .catalog
@@ -641,7 +603,6 @@ impl OwnershipAdmissionGate {
             .map(|_| ())
             .map_err(RedDBError::catalog)
     }
-
     fn cooperative_handoff_to(
         &mut self,
         new_owner: NodeIdentity,
@@ -760,7 +721,6 @@ impl WriteGate {
         *self.ownership.write() =
             Some(OwnershipAdmissionGate::primary_replica(owner_subject, term));
     }
-
     fn promote_primary_replica_owner_for_test(&self, new_owner_subject: &str, new_term: u64) {
         self.promote_primary_replica_owner(new_owner_subject, new_term)
             .expect("test promotion succeeds");
@@ -770,7 +730,6 @@ impl WriteGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn gate(read_only: bool, role: ReplicationRole) -> WriteGate {
         WriteGate {
             read_only: AtomicBool::new(read_only),
@@ -786,7 +745,6 @@ mod tests {
             stopping: AtomicBool::new(false),
         }
     }
-
     #[test]
     fn a_stopped_server_refuses_writes_and_keeps_what_it_accepted() {
         let directory = tempfile::tempdir().expect("");
@@ -821,7 +779,6 @@ mod tests {
         assert_eq!(rows(&reopened), 1);
         reopened.exec("INSERT INTO kept (id, n) VALUES (2, 1)");
     }
-
     #[test]
     fn hot_promotion_regrants_ownership_and_opens_write_gate_while_demotion_fences() {
         let g = gate(
@@ -834,7 +791,6 @@ mod tests {
         assert!(g.is_replica());
         assert!(g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_err());
-
         g.assume_primary_replica_owner("CN=replica-a,O=reddb", 2)
             .expect("");
         g.set_role(ReplicationRole::Primary);
@@ -844,7 +800,6 @@ mod tests {
         let auth = g.primary_replica_range_authority().expect("");
         assert_eq!(auth.min_term, 2);
         assert!(auth.min_ownership_epoch >= 1);
-
         g.set_role(ReplicationRole::Replica {
             primary_addr: "127.0.0.1:5051".into(),
         });
@@ -854,7 +809,6 @@ mod tests {
         assert!(g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_err());
     }
-
     #[test]
     fn standalone_allows_writes() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -862,14 +816,12 @@ mod tests {
         assert!(g.check(WriteKind::Ddl).is_ok());
         assert!(!g.is_read_only());
     }
-
     #[test]
     fn primary_allows_writes() {
         let g = gate(false, ReplicationRole::Primary);
         assert!(g.check(WriteKind::Dml).is_ok());
         assert!(!g.is_read_only());
     }
-
     #[test]
     fn replica_rejects_every_kind() {
         let g = gate(
@@ -894,7 +846,6 @@ mod tests {
         }
         assert!(g.is_read_only());
     }
-
     #[test]
     fn read_only_flag_rejects_writes_on_standalone() {
         let g = gate(true, ReplicationRole::Standalone);
@@ -904,7 +855,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn lease_not_held_rejects_writes_on_primary() {
         let g = gate(false, ReplicationRole::Primary);
@@ -916,7 +866,6 @@ mod tests {
         }
         assert!(g.is_read_only());
     }
-
     #[test]
     fn lease_held_allows_writes_on_primary() {
         let g = gate(false, ReplicationRole::Primary);
@@ -924,7 +873,6 @@ mod tests {
         assert!(g.check(WriteKind::Dml).is_ok());
         assert!(!g.is_read_only());
     }
-
     #[test]
     fn expired_lease_rejects_every_write_kind_without_refresh() {
         let g = gate(false, ReplicationRole::Primary);
@@ -942,7 +890,6 @@ mod tests {
         assert_eq!(g.lease_state(), LeaseGateState::NotHeld);
         assert!(g.is_read_only());
     }
-
     #[test]
     fn lease_state_transitions_return_previous() {
         let g = gate(false, ReplicationRole::Primary);
@@ -956,7 +903,6 @@ mod tests {
         );
         assert_eq!(g.lease_state(), LeaseGateState::NotHeld);
     }
-
     #[test]
     fn lease_loss_overrides_writable_read_only_flag() {
         let g = gate(false, ReplicationRole::Primary);
@@ -967,7 +913,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn archive_lag_disabled_threshold_is_noop() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -976,7 +921,6 @@ mod tests {
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn archive_lag_triggers_auto_pause_past_threshold() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -992,7 +936,6 @@ mod tests {
         }
         assert!(g.is_read_only());
     }
-
     #[test]
     fn archive_lag_auto_resume_after_recovery() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -1004,7 +947,6 @@ mod tests {
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn manual_read_only_blocks_auto_pause_writes_and_is_sticky() {
         let g = gate(true, ReplicationRole::Standalone);
@@ -1026,7 +968,6 @@ mod tests {
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_err());
     }
-
     #[test]
     fn manual_clearing_resumes_auto_evaluation() {
         let g = gate(true, ReplicationRole::Standalone);
@@ -1036,7 +977,6 @@ mod tests {
         assert!(g.evaluate_archive_lag(1_000_000 + 120_000));
         assert!(g.is_auto_paused());
     }
-
     #[test]
     fn archive_lag_pause_state_independent_from_manual_flag() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -1050,7 +990,6 @@ mod tests {
         assert!(g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_err());
     }
-
     fn gate_with_flow(soft_target: u64, quorum: crate::replication::QuorumConfig) -> WriteGate {
         WriteGate {
             read_only: AtomicBool::new(false),
@@ -1066,7 +1005,6 @@ mod tests {
             stopping: AtomicBool::new(false),
         }
     }
-
     fn flow_replica(
         id: &str,
         region: Option<&str>,
@@ -1081,7 +1019,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn flow_throttle_rejects_writes_when_in_quorum_replica_lags_and_releases() {
         let g = gate_with_flow(100, crate::replication::QuorumConfig::sync(1));
@@ -1101,7 +1038,6 @@ mod tests {
         assert!(!g.is_flow_throttled());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn flow_throttle_excludes_async_read_replica() {
         let g = gate_with_flow(100, crate::replication::QuorumConfig::regions(["us"]));
@@ -1115,7 +1051,6 @@ mod tests {
         assert!(!g.is_flow_throttled());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn flow_throttle_disabled_by_default() {
         let g = gate(false, ReplicationRole::Primary);
@@ -1124,7 +1059,6 @@ mod tests {
         assert!(!g.is_flow_throttled());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn replica_role_overrides_missing_read_only_flag() {
         let g = gate(
@@ -1139,33 +1073,27 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn replica_role_carries_apply_authority_but_stays_public_read_only() {
         let options = RedDBOptions::in_memory().with_replication(
             crate::replication::ReplicationConfig::replica("http://primary:55055").with_term(8),
         );
         let g = WriteGate::from_options(&options);
-
         let authority = g.primary_replica_range_authority().expect("");
         assert_eq!(authority.range_id, RESERVED_GLOBAL_SYSTEM_RANGE_ID);
         assert_eq!(authority.min_term, 8);
         assert_eq!(authority.min_ownership_epoch, 1);
-
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn ownership_admission_fences_deposed_primary() {
         let g = gate(false, ReplicationRole::Primary);
         g.install_primary_replica_ownership_gate_for_test("CN=node-a,O=reddb", 7);
-
         assert!(g.check(WriteKind::Dml).is_ok());
-
         g.promote_primary_replica_owner_for_test("CN=node-b,O=reddb", 8);
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
@@ -1178,13 +1106,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn primary_replica_authority_reports_current_term_epoch_and_range() {
         let g = gate(false, ReplicationRole::Primary);
         g.install_primary_replica_ownership_gate_for_test("CN=node-a,O=reddb", 7);
         g.promote_primary_replica_owner_for_test("CN=node-b,O=reddb", 8);
-
         let authority = g.primary_replica_range_authority().expect("");
         assert_eq!(authority.range_id, RESERVED_GLOBAL_SYSTEM_RANGE_ID);
         assert_eq!(authority.min_term, 8);

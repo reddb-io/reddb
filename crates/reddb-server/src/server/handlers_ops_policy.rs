@@ -13,7 +13,6 @@ impl RedDBServer {
         if !auth_store.iam_authorization_enabled() {
             return None;
         }
-
         let (principal, role) = match resolve_caller(self, auth_store, headers) {
             CallerOutcome::Resolved { id, role } => (id, role),
             CallerOutcome::Anonymous => {
@@ -33,7 +32,6 @@ impl RedDBServer {
                 ));
             }
         };
-
         let tenant = principal.tenant.clone();
         let mut resource = ResourceRef::new("ops", resource_name);
         if let Some(ref t) = tenant {
@@ -51,7 +49,6 @@ impl RedDBServer {
             principal_is_platform_scoped: principal.tenant.is_none(),
             ..Default::default()
         };
-
         if auth_store.check_policy_authz_with_role(&principal, action, &resource, &ctx, role) {
             None
         } else {

@@ -445,7 +445,6 @@ fn field<'a>(row: &'a RowData, schema: Option<&Vec<String>>, name: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn row_entity_roundtrips_through_decode() {
         let d = MaterializedViewDescriptor {
@@ -463,7 +462,6 @@ mod tests {
         let back = decode_row(&entity).expect("");
         assert_eq!(d, back);
     }
-
     #[test]
     fn null_options_decode_to_none() {
         let d = MaterializedViewDescriptor {

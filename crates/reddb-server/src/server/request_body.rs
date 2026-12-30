@@ -108,7 +108,6 @@ pub(crate) fn extract_query_request_with_http_context(
         "X-RedDB-Min-Bookmark",
     )?;
     let query_range_trace = parse_query_bool(query_params, "range_trace", "INVALID_RANGE_TRACE")?;
-
     Ok(ParsedQueryRequest {
         query: raw.query,
         entity_types: raw.entity_types,
@@ -137,7 +136,6 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
         std::str::from_utf8(body).map_err(|_| json_error(400, "request body must be UTF-8"))?;
     let trimmed = text.trim();
     crate::bail_if!(trimmed.is_empty(), json_error(400, "missing query body"));
-
     if trimmed.starts_with('{') {
         let parsed = parse_json(trimmed)
             .map_err(|err| json_error(400, format!("invalid JSON body: {err}")))?;
@@ -147,7 +145,6 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
                 query.trim().is_empty(),
                 json_error(400, "query field cannot be empty")
             );
-
             let (entity_types, capabilities) =
                 crate::application::query_payload::parse_json_search_selection(&json)
                     .map_err(|err| json_error(400, err.to_string()))?;
@@ -184,7 +181,6 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
             )?
             .map(|timeout_ms| timeout_ms.min(MAX_BOOKMARK_WAIT_TIMEOUT_MS));
             let causal_fallback = parse_causal_fallback_field(&json)?;
-
             return Ok(RawBodyQueryRequest {
                 query: query.to_string(),
                 entity_types,
@@ -205,7 +201,6 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
             "JSON body must contain a string field named 'query'",
         ));
     }
-
     Ok(RawBodyQueryRequest {
         query: trimmed.to_string(),
         entity_types: None,
@@ -460,7 +455,6 @@ pub(crate) fn parse_json_body_allow_empty(body: &[u8]) -> Result<JsonValue, Http
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn latency_reserve_classifier_accepts_only_trivial_scalar_queries() {
         for sql in ["SELECT 1", " select 1; ", "SELECT 1 AS health"] {
@@ -482,7 +476,6 @@ mod tests {
             br#"{"query":"SELECT * FROM users"}"#
         ));
     }
-
     fn expect_parsed(
         res: Result<ParsedQueryRequest, HttpResponse>,
         label: &str,
@@ -496,7 +489,6 @@ mod tests {
             ),
         }
     }
-
     #[test]
     fn extract_query_request_defaults_additive_fields_for_json_and_raw_sql() {
         for body in [
@@ -514,7 +506,6 @@ mod tests {
             assert_eq!(parsed.causal_fallback, None);
         }
     }
-
     #[test]
     fn extract_query_request_parses_all_additive_json_fields_and_clamps_timeout() {
         let body = br#"{
@@ -554,7 +545,6 @@ mod tests {
             assert_eq!(req.causal_fallback.as_deref(), Some("fail_closed"));
         }
     }
-
     #[test]
     fn extract_query_request_with_http_context_parses_headers_query_and_precedence() {
         let mut headers = BTreeMap::new();
@@ -620,12 +610,10 @@ mod tests {
         assert!(!body_wins.range_trace);
         assert_eq!(body_wins.min_bookmark.as_deref(), Some("rbm2:body"));
     }
-
     #[test]
     fn extract_query_request_rejects_invalid_additive_inputs_fail_closed() {
         let overlong_op_id = "x".repeat(MAX_QUERY_OPERATION_ID_BYTES + 1);
         let overlong_bookmark = "b".repeat(MAX_QUERY_MIN_BOOKMARK_BYTES + 1);
-
         let invalid_bodies = [
             r#"{"query":"SELECT 1","operation_id":""}"#.to_string(),
             r#"{"query":"SELECT 1","operation_id":"   "}"#.to_string(),
@@ -660,7 +648,6 @@ mod tests {
             r#"{"query":"SELECT 1","causal_fallback":"WAIT_THEN_FORWARD"}"#.to_string(),
             r#"{"query":"SELECT 1","causal_fallback":true}"#.to_string(),
         ];
-
         for body in invalid_bodies {
             let err = extract_query_request(body.as_bytes())
                 .expect_err(&format!("expected 400 for body: {body}"));
@@ -681,7 +668,6 @@ mod tests {
                     .expect_err(&format!("expected 400 for header {name}={val}"));
             assert_eq!(err.status, 400);
         }
-
         let mut bad_query = BTreeMap::new();
         bad_query.insert("range_trace".to_string(), "definitely".to_string());
         let err = extract_query_request_with_http_context(valid_body, &BTreeMap::new(), &bad_query)

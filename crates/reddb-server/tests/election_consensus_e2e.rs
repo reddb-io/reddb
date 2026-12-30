@@ -58,7 +58,6 @@ impl Cluster {
             promoted: None,
         }
     }
-
     fn partition_away(&mut self, id: &str) {
         self.peers.get_mut(id).unwrap().reachable = false;
     }
@@ -68,7 +67,6 @@ impl ElectionTransport for Cluster {
     fn members(&self) -> Vec<Member> {
         self.members.clone()
     }
-
     fn request_vote(&mut self, peer_id: &str, req: &VoteRequest) -> VoteDecision {
         let p = self.peers.get(peer_id).expect("");
         if !p.reachable {
@@ -80,18 +78,15 @@ impl ElectionTransport for Cluster {
         let voter = Voter::new(peer_id, FileLastVoteStore::new(&p.path));
         voter.consider(req, p.watermark).expect("")
     }
-
     fn elapsed(&self) -> Duration {
         let mut e = self.elapsed.lock().unwrap();
         let now = *e;
         *e += self.tick;
         now
     }
-
     fn bump_term(&mut self, new_term: u64) {
         self.bumped.push(new_term);
     }
-
     fn promote(&mut self, new_term: u64) {
         self.promoted = Some(new_term);
     }
@@ -116,11 +111,9 @@ fn covering_replica_is_elected_by_majority_within_timeout() {
     ];
     let mut cluster = Cluster::new(dir.path().to_path_buf(), members, 100);
     let req = candidate("r1", 4, 150, 100);
-
     let timeout =
         randomized_election_timeout(Duration::from_millis(150), Duration::from_millis(150), 7);
     let outcome = ElectionCoordinator::run(&req, &mut cluster, timeout);
-
     assert!(matches!(outcome, ElectionOutcome::Elected { term: 5, .. }));
     assert_eq!(cluster.promoted, Some(5));
 }
@@ -135,9 +128,7 @@ fn candidate_below_watermark_cannot_win() {
     ];
     let mut cluster = Cluster::new(dir.path().to_path_buf(), members, 100);
     let req = candidate("r1", 4, 90, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-
     assert_eq!(outcome, ElectionOutcome::NotElectable);
     assert!(cluster.bumped.is_empty());
     assert_eq!(cluster.promoted, None);
@@ -180,7 +171,6 @@ fn failed_probe_does_not_bump_term() {
     cluster.partition_away("r2");
     cluster.partition_away("r3");
     let req = candidate("r1", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
     assert!(matches!(outcome, ElectionOutcome::ProbeFailed { .. }));
     assert!(cluster.bumped.is_empty());
@@ -197,7 +187,6 @@ fn witness_completes_the_quorum() {
     let mut cluster = Cluster::new(dir.path().to_path_buf(), members, 100);
     cluster.partition_away("r2");
     let req = candidate("r1", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
     assert!(matches!(
         outcome,
@@ -219,7 +208,6 @@ fn catching_up_replica_is_non_voting() {
     ];
     let mut cluster = Cluster::new(dir.path().to_path_buf(), members, 100);
     let req = candidate("r1", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
     assert!(matches!(
         outcome,
@@ -249,7 +237,6 @@ fn no_two_primaries_in_a_term_under_partition() {
         }
     ));
     assert_eq!(majority.promoted, Some(5));
-
     let mut minority = Cluster::new(dir.path().to_path_buf(), members, 100);
     minority.partition_away("c");
     minority.partition_away("d");

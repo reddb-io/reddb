@@ -368,10 +368,8 @@ fn snapshot_store_observations<E>(
         .unwrap_or_default();
     let graph_projection_statuses = graph_projection_statuses(declarations);
     let analytics_job_statuses = analytics_job_statuses(declarations);
-
     let mut stats_by_collection = BTreeMap::new();
     let mut collections = Vec::new();
-
     for collection_name in store
         .list_collections()
         .into_iter()
@@ -392,7 +390,6 @@ fn snapshot_store_observations<E>(
         let segments = manager_stats
             .map(|stats| stats.growing_count + stats.sealed_count + stats.archived_count)
             .unwrap_or(0);
-
         stats_by_collection.insert(
             collection_name.clone(),
             CollectionStats {
@@ -401,7 +398,6 @@ fn snapshot_store_observations<E>(
                 segments,
             },
         );
-
         let declared_indices = declared_indices(&collection_name, declarations);
         let operational_indices =
             operational_indices(&collection_name, index_catalog, declarations);
@@ -454,7 +450,6 @@ fn snapshot_store_observations<E>(
             + graph_projections_requiring_rematerialization_count.saturating_mul(4)
             + analytics_jobs_requiring_rerun_count.saturating_mul(2)
             + usize::from(!resources_in_sync);
-
         let profile = contract
             .map(|contract| contract.profile_name())
             .unwrap_or_else(|| model.profile_name())
@@ -468,7 +463,6 @@ fn snapshot_store_observations<E>(
                     .collect()
             })
             .unwrap_or_default();
-
         collections.push(CollectionDescriptor {
             name: collection_name.clone(),
             model,
@@ -564,9 +558,7 @@ fn snapshot_store_observations<E>(
             attention_reasons,
         });
     }
-
     collections.sort_by(|left, right| left.name.cmp(&right.name));
-
     let summary = CatalogSnapshot {
         name: name.to_string(),
         total_entities: stats_by_collection
@@ -577,7 +569,6 @@ fn snapshot_store_observations<E>(
         stats_by_collection,
         updated_at: SystemTime::now(),
     };
-
     Ok(CatalogModelSnapshot {
         summary,
         collections,
@@ -715,7 +706,6 @@ impl CollectionObservations {
         self.cross_refs += entity.cross_refs().len();
         self.kinds.insert(EntityKinds::of(&entity.kind));
     }
-
     fn finish(self) -> (CollectionModel, usize, usize) {
         (model_of(self.kinds), self.entities, self.cross_refs)
     }
@@ -784,12 +774,10 @@ fn infer_indices(
     if !declared.is_empty() {
         return declared;
     }
-
     let available = index_catalog
         .map(IndexCatalog::snapshot)
         .unwrap_or_default();
     let mut selected = Vec::new();
-
     for metric in available {
         let relevant = matches!(
             (model, metric.kind),
@@ -802,12 +790,10 @@ fn infer_indices(
                 | (CollectionModel::Document, IndexKind::DocumentPathValue)
                 | (CollectionModel::Kv(_), IndexKind::Hash)
         );
-
         if relevant && metric.enabled {
             selected.push(metric.name);
         }
     }
-
     selected
 }
 
@@ -846,7 +832,6 @@ fn operational_indices(
         selected.dedup();
         return selected;
     }
-
     let mut selected = index_catalog
         .map(IndexCatalog::snapshot)
         .unwrap_or_default()
@@ -967,7 +952,6 @@ fn graph_projection_statuses(
     let operational_jobs = declarations
         .map(|declarations| declarations.operational_analytics_jobs.as_slice())
         .unwrap_or(&[]);
-
     let mut names = declared
         .iter()
         .map(|projection| projection.name.clone())
@@ -975,7 +959,6 @@ fn graph_projection_statuses(
         .collect::<Vec<_>>();
     names.sort();
     names.dedup();
-
     names
         .into_iter()
         .map(|name| {
@@ -1094,7 +1077,6 @@ pub(crate) fn index_statuses(
             by_name.entry(&index.name).or_default()[side].get_or_insert(index);
         }
     }
-
     by_name
         .into_iter()
         .map(|(name, [declared_index, operational_index])| {
@@ -1121,7 +1103,6 @@ pub(crate) fn index_statuses(
                 enabled,
                 build_state.as_deref(),
             );
-
             let mut attention_reasons = Vec::new();
             if declared_present != operational_present {
                 attention_reasons.push("declaration_drift".to_string());
@@ -1155,7 +1136,6 @@ pub(crate) fn index_statuses(
                 + usize::from(!enabled && declared_present)
                 + usize::from(declared_present != operational_present)
                 + usize::from(!queryable);
-
             CatalogIndexStatus {
                 name,
                 collection,
@@ -1194,7 +1174,6 @@ fn index_lifecycle_state(
     if !operational {
         return "declared".to_string();
     }
-
     match build_state.unwrap_or_default() {
         "ready" | "catalog-derived" | "registry-loaded" => "ready".to_string(),
         "failed" => "failed".to_string(),
@@ -1236,7 +1215,6 @@ fn analytics_job_statuses(
     let operational_projections = declarations
         .map(|declarations| declarations.operational_graph_projections.as_slice())
         .unwrap_or(&[]);
-
     let mut ids = declared
         .iter()
         .map(|job| job.id.clone())
@@ -1244,7 +1222,6 @@ fn analytics_job_statuses(
         .collect::<Vec<_>>();
     ids.sort();
     ids.dedup();
-
     ids.into_iter()
         .map(|id| {
             let declared_job = declared.iter().find(|job| job.id == id);
@@ -1391,7 +1368,6 @@ pub fn consistency_report(snapshot: &CatalogModelSnapshot) -> CatalogConsistency
         .iter()
         .map(|job| job.id.clone())
         .collect::<BTreeSet<_>>();
-
     CatalogConsistencyReport {
         declared_index_count: declared_indexes.len(),
         operational_index_count: operational_indexes.len(),
@@ -1545,7 +1521,6 @@ pub fn analytics_job_attention(snapshot: &CatalogModelSnapshot) -> Vec<CatalogAn
 mod observation_tests {
     use super::*;
     use crate::storage::{CrossRef, EntityId, RefType};
-
     fn btree_index(name: &str, build_state: &str) -> PhysicalIndexState {
         PhysicalIndexState {
             name: name.to_string(),
@@ -1562,7 +1537,6 @@ mod observation_tests {
             build_state: build_state.to_string(),
         }
     }
-
     #[test]
     fn reopened_operational_btree_indexes_remain_queryable() {
         for recovered_state in ["catalog-derived", "registry-loaded"] {
@@ -1577,7 +1551,6 @@ mod observation_tests {
             assert!(!status.requires_rebuild);
         }
     }
-
     #[test]
     fn borrowed_catalog_preserves_models_counts_and_cross_references() {
         let store = UnifiedStore::new();
@@ -1621,7 +1594,6 @@ mod observation_tests {
                 UnifiedEntity::vector(EntityId::new(5), "mixed", vec![0.0, 1.0]),
             )
             .expect("");
-
         let snapshot = snapshot_store("test", &store, None);
         assert_eq!(snapshot.summary.total_entities, 5);
         for (name, model, count, references) in [

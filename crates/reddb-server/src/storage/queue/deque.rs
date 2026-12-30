@@ -36,7 +36,6 @@ impl QueueStore {
             priority_index: None,
         }
     }
-
     pub fn new_priority(max_size: usize) -> Self {
         Self {
             messages: BTreeMap::new(),
@@ -46,7 +45,6 @@ impl QueueStore {
             priority_index: Some(BTreeMap::new()),
         }
     }
-
     pub fn push_back(&mut self, payload: Value, priority: Option<i32>) -> Result<u64, QueueError> {
         if self.max_size > 0 && self.messages.len() >= self.max_size {
             return Err(QueueError::Full);
@@ -69,7 +67,6 @@ impl QueueStore {
         self.messages.insert(seq, msg);
         Ok(seq)
     }
-
     pub fn push_front(&mut self, payload: Value, priority: Option<i32>) -> Result<u64, QueueError> {
         if self.max_size > 0 && self.messages.len() >= self.max_size {
             return Err(QueueError::Full);
@@ -98,7 +95,6 @@ impl QueueStore {
         self.messages.insert(seq, msg);
         Ok(seq)
     }
-
     pub fn pop_front(&mut self) -> Option<QueueMessage> {
         if self.priority_mode {
             if let Some(ref mut idx) = self.priority_index {
@@ -114,7 +110,6 @@ impl QueueStore {
         }
         Some(msg)
     }
-
     pub fn pop_back(&mut self) -> Option<QueueMessage> {
         let seq = *self.messages.keys().next_back()?;
         let msg = self.messages.remove(&seq)?;
@@ -123,7 +118,6 @@ impl QueueStore {
         }
         Some(msg)
     }
-
     pub fn peek_front(&self, count: usize) -> Vec<&QueueMessage> {
         if self.priority_mode {
             if let Some(ref idx) = self.priority_index {
@@ -136,19 +130,15 @@ impl QueueStore {
         }
         self.messages.values().take(count).collect()
     }
-
     pub fn len(&self) -> usize {
         self.messages.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
-
     pub fn is_full(&self) -> bool {
         self.max_size > 0 && self.messages.len() >= self.max_size
     }
-
     pub fn purge(&mut self) -> usize {
         let count = self.messages.len();
         self.messages.clear();
@@ -157,11 +147,9 @@ impl QueueStore {
         }
         count
     }
-
     pub fn get(&self, seq: u64) -> Option<&QueueMessage> {
         self.messages.get(&seq)
     }
-
     pub fn remove(&mut self, seq: u64) -> Option<QueueMessage> {
         let msg = self.messages.remove(&seq)?;
         if let Some(ref mut idx) = self.priority_index {
@@ -169,7 +157,6 @@ impl QueueStore {
         }
         Some(msg)
     }
-
     pub fn increment_attempts(&mut self, seq: u64) -> Option<u32> {
         if let Some(msg) = self.messages.get_mut(&seq) {
             msg.attempts += 1;
@@ -178,11 +165,9 @@ impl QueueStore {
             None
         }
     }
-
     pub fn is_priority(&self) -> bool {
         self.priority_mode
     }
-
     pub fn memory_bytes(&self) -> usize {
         let mut size = std::mem::size_of::<Self>();
         size += self.messages.len() * (std::mem::size_of::<QueueMessage>() + 48);
@@ -213,41 +198,34 @@ impl std::error::Error for QueueError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_queue_fifo() {
         let mut q = QueueStore::new(0);
         q.push_back(Value::text("first"), None).unwrap();
         q.push_back(Value::text("second"), None).unwrap();
         q.push_back(Value::text("third"), None).unwrap();
-
         assert_eq!(q.len(), 3);
         let msg = q.pop_front().unwrap();
         assert_eq!(msg.payload, Value::text("first"));
         let msg = q.pop_front().unwrap();
         assert_eq!(msg.payload, Value::text("second"));
     }
-
     #[test]
     fn test_queue_lifo() {
         let mut q = QueueStore::new(0);
         q.push_back(Value::text("first"), None).unwrap();
         q.push_back(Value::text("second"), None).unwrap();
-
         let msg = q.pop_back().unwrap();
         assert_eq!(msg.payload, Value::text("second"));
     }
-
     #[test]
     fn test_queue_lpush() {
         let mut q = QueueStore::new(0);
         q.push_back(Value::text("middle"), None).unwrap();
         q.push_front(Value::text("front"), None).unwrap();
-
         let msg = q.pop_front().unwrap();
         assert_eq!(msg.payload, Value::text("front"));
     }
-
     #[test]
     fn test_queue_max_size() {
         let mut q = QueueStore::new(2);
@@ -256,7 +234,6 @@ mod tests {
         assert_eq!(q.push_back(Value::Integer(3), None), Err(QueueError::Full));
         assert!(q.is_full());
     }
-
     #[test]
     fn test_queue_priority() {
         let mut q = QueueStore::new_priority(0);
@@ -270,47 +247,39 @@ mod tests {
         let msg = q.pop_front().unwrap();
         assert_eq!(msg.payload, Value::text("low"));
     }
-
     #[test]
     fn test_queue_peek() {
         let mut q = QueueStore::new(0);
         q.push_back(Value::text("a"), None).unwrap();
         q.push_back(Value::text("b"), None).unwrap();
         q.push_back(Value::text("c"), None).unwrap();
-
         let peeked = q.peek_front(2);
         assert_eq!(peeked.len(), 2);
         assert_eq!(q.len(), 3);
     }
-
     #[test]
     fn test_queue_purge() {
         let mut q = QueueStore::new(0);
         q.push_back(Value::Integer(1), None).unwrap();
         q.push_back(Value::Integer(2), None).unwrap();
-
         let purged = q.purge();
         assert_eq!(purged, 2);
         assert!(q.is_empty());
     }
-
     #[test]
     fn test_queue_remove_by_seq() {
         let mut q = QueueStore::new(0);
         let seq1 = q.push_back(Value::Integer(1), None).unwrap();
         let seq2 = q.push_back(Value::Integer(2), None).unwrap();
-
         let removed = q.remove(seq1).unwrap();
         assert_eq!(removed.payload, Value::Integer(1));
         assert_eq!(q.len(), 1);
         assert!(q.get(seq2).is_some());
     }
-
     #[test]
     fn test_queue_attempts() {
         let mut q = QueueStore::new(0);
         let seq = q.push_back(Value::text("msg"), None).unwrap();
-
         assert_eq!(q.get(seq).unwrap().attempts, 0);
         q.increment_attempts(seq);
         assert_eq!(q.get(seq).unwrap().attempts, 1);

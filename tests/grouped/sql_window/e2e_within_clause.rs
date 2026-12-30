@@ -29,7 +29,6 @@ fn within_tenant_filters_select() {
         "INSERT INTO orders (id, amount, client_id) VALUES \
          (1, 100, 'acme'), (2, 200, 'acme'), (3, 300, 'globex')",
     );
-
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM orders"), 2);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM orders"), 1);
 }
@@ -84,7 +83,6 @@ fn within_overrides_set_tenant_for_one_call() {
         &rt,
         "INSERT INTO t (id, tenant_id) VALUES (1, 'acme'), (2, 'globex')",
     );
-
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
@@ -105,7 +103,6 @@ fn within_tenant_null_clears_for_call() {
         &rt,
         "INSERT INTO t (id, tenant_id) VALUES (1, 'acme'), (2, 'globex')",
     );
-
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT NULL SELECT * FROM t"), 0);
@@ -159,7 +156,6 @@ fn within_filters_join_between_two_tenant_tables() {
         "INSERT INTO orders (id, customer_id, tenant_id) VALUES \
          (10, 1, 'acme'), (20, 2, 'globex')",
     );
-
     let r = rt.exec(
         "WITHIN TENANT 'acme' \
              FROM customers JOIN orders ON customers.id = orders.customer_id",
@@ -219,29 +215,24 @@ fn within_does_not_elevate_actual_role() {
 #[test]
 fn within_inside_transaction() {
     use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     let rt = open_runtime();
     exec(
         &rt,
         "CREATE TABLE t (id INT, tenant_id TEXT) TENANT BY (tenant_id)",
     );
-
     set_current_connection_id(900);
-
     exec(&rt, "BEGIN");
     exec(&rt, "WITHIN TENANT 'acme' INSERT INTO t (id) VALUES (1)");
     exec(&rt, "WITHIN TENANT 'acme' INSERT INTO t (id) VALUES (2)");
     exec(&rt, "COMMIT");
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM t"), 2);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 0);
-
     clear_current_connection_id();
 }
 
 #[test]
 fn set_local_tenant_scopes_to_transaction() {
     use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     let rt = open_runtime();
     exec(
         &rt,
@@ -251,7 +242,6 @@ fn set_local_tenant_scopes_to_transaction() {
         &rt,
         "INSERT INTO t (id, tenant_id) VALUES (1, 'acme'), (2, 'globex')",
     );
-
     set_current_connection_id(910);
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
@@ -264,7 +254,6 @@ fn set_local_tenant_scopes_to_transaction() {
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     let r = rt.exec("SELECT id FROM t");
     assert!(format!("{:?}", r.result.records).contains("Integer(1)"));
-
     clear_current_connection_id();
 }
 
@@ -280,7 +269,6 @@ fn set_local_tenant_outside_transaction_errors() {
 #[test]
 fn set_local_tenant_rollback_clears_override() {
     use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     let rt = open_runtime();
     exec(
         &rt,
@@ -304,7 +292,6 @@ fn set_local_tenant_rollback_clears_override() {
 #[test]
 fn within_overrides_set_local_tenant() {
     use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     let rt = open_runtime();
     exec(
         &rt,
@@ -328,12 +315,10 @@ fn within_overrides_set_local_tenant() {
 #[test]
 fn scalar_select_returns_session_context() {
     let rt = open_runtime();
-
     exec(&rt, "SET TENANT 'acme'");
     let r = rt.exec("SELECT CURRENT_TENANT()");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("acme"));
-
     let r = rt.exec(
         "WITHIN TENANT 'globex' USER 'filipe' AS ROLE 'admin' \
              SELECT CURRENT_TENANT(), CURRENT_USER(), CURRENT_ROLE()",
@@ -347,7 +332,6 @@ fn scalar_select_returns_session_context() {
 #[test]
 fn execute_query_with_scope_typed_api() {
     use reddb::runtime::within_clause::{FieldOverride, ScopeOverride};
-
     let rt = open_runtime();
     exec(
         &rt,
@@ -358,7 +342,6 @@ fn execute_query_with_scope_typed_api() {
         "INSERT INTO jobs (id, body, tenant_id) VALUES \
          (1, 'a', 'acme'), (2, 'g', 'globex')",
     );
-
     let acme = ScopeOverride {
         tenant: FieldOverride::Set("acme".into()),
         ..Default::default()
@@ -367,7 +350,6 @@ fn execute_query_with_scope_typed_api() {
         .execute_query_with_scope("SELECT * FROM jobs", acme)
         .unwrap();
     assert_eq!(r.result.records.len(), 1);
-
     let globex = ScopeOverride {
         tenant: FieldOverride::Set("globex".into()),
         ..Default::default()
@@ -387,11 +369,9 @@ fn user_id_column_filter_works() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, val INT)");
     exec(&rt, "INSERT INTO t (id, val) VALUES (1, 10), (2, 20)");
-
     let r = rt.exec("SELECT val FROM t WHERE id = 1");
     assert_eq!(r.result.records.len(), 1);
     assert!(format!("{:?}", r.result.records).contains("Integer(10)"));
-
     exec(&rt, "UPDATE t SET val = 99 WHERE id = 1");
     let r = rt.exec("SELECT val FROM t WHERE id = 1");
     assert!(format!("{:?}", r.result.records).contains("Integer(99)"));

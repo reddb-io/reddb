@@ -56,7 +56,6 @@ impl ServerChild {
     fn has_exited(&mut self) -> bool {
         self.child.try_wait().expect("").is_some()
     }
-
     fn stop_and_read_output(&mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -247,7 +246,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         (ports[0], ports[1], ports[2], ports[3]);
     let mut primary = spawn_primary(&temp.join("primary.rdb"), primary_http, primary_grpc);
     wait_for_health(&mut primary, primary_http, "primary");
-
     for query in [
         "CREATE TABLE repl_probe (id INTEGER, name TEXT)",
         "INSERT INTO repl_probe (id, name) VALUES (1, 'backlog')",
@@ -256,7 +254,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         let (status, response) = http_request(primary_http, "POST", "/query", Some(&body));
         assert_eq!(status, 200);
     }
-
     let mut replica = spawn_replica(
         &temp.join("replica.rdb"),
         replica_http,
@@ -264,7 +261,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         primary_grpc,
     );
     wait_for_health(&mut replica, replica_http, "replica");
-
     let healthy_deadline = Instant::now() + REPLICATION_TIMEOUT;
     loop {
         assert!(!replica.has_exited());
@@ -275,7 +271,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         assert!(Instant::now() < healthy_deadline);
         std::thread::sleep(Duration::from_millis(100));
     }
-
     let visible_deadline = Instant::now() + REPLICATION_TIMEOUT;
     loop {
         assert!(!replica.has_exited());
@@ -291,7 +286,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         assert!(Instant::now() < visible_deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
-
     let (status, response) = http_request(
         primary_http,
         "POST",
@@ -299,7 +293,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         Some(r#"{"query":"INSERT INTO repl_probe (id, name) VALUES (2, 'live')"}"#),
     );
     assert_eq!(status, 200);
-
     let live_deadline = Instant::now() + REPLICATION_TIMEOUT;
     loop {
         assert!(!replica.has_exited());
@@ -315,15 +308,12 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
         assert!(Instant::now() < live_deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
-
     let (status, body) = http_request(primary_http, "GET", "/replication/status", None);
     assert_eq!(status, 200);
     assert!(body.contains("\"replica_count\":1"));
-
     #[cfg(feature = "grpc")]
     {
         use reddb_client::{QueryOptions, Reddb, ValueOut};
-
         fn contains_text(result: &reddb_client::QueryResult, expected: &str) -> bool {
             result
                 .rows
@@ -331,18 +321,15 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
                 .flatten()
                 .any(|(_, value)| matches!(value, ValueOut::String(value) if value == expected))
         }
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("");
         let uri = format!("grpc://127.0.0.1:{primary_grpc},127.0.0.1:{replica_grpc}");
         let client = runtime.block_on(Reddb::connect(&uri)).expect("");
-
         runtime
             .block_on(client.query("INSERT INTO repl_probe (id, name) VALUES (3, 'public-facade')"))
             .expect("");
-
         let facade_deadline = Instant::now() + REPLICATION_TIMEOUT;
         loop {
             let result = runtime.block_on(client.query_with_options(
@@ -376,7 +363,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
             ))
             .expect("");
         assert!(contains_text(&local, "public-facade"));
-
         let strong = runtime.block_on(client.query_with_options(
             "SELECT name FROM repl_probe WHERE id = 3",
             QueryOptions::strong(),
@@ -486,7 +472,6 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
     use reddb::grpc::proto::red_db_client::RedDbClient;
     use reddb::grpc::proto::Empty;
     use reddb_wire::replication::BaseBackupChunk;
-
     let temp = support::temp_data_dir("cli-native-replication-snapshot");
     let ports = free_ports(2);
     let mut primary = spawn_primary(&temp.join("primary.rdb"), ports[0], ports[1]);
@@ -573,7 +558,6 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
 fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_primary() {
     use reddb_client::{QueryOptions, Reddb, ValueOut};
     use reddb_wire::replication::{FailoverPromotionReply, FailoverPromotionRequest};
-
     fn contains_text(result: &reddb_client::QueryResult, expected: &str) -> bool {
         result
             .rows
@@ -581,7 +565,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
             .flatten()
             .any(|(_, value)| matches!(value, ValueOut::String(value) if value == expected))
     }
-
     fn wait_for_follower_row(port: u16, id: u64, expected: &str) {
         let deadline = Instant::now() + REPLICATION_TIMEOUT;
         let query = format!(r#"{{"query":"SELECT name FROM failover_probe WHERE id = {id}"}}"#);
@@ -595,7 +578,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-
     let temp = support::temp_data_dir("cli-manual-promotion");
     let backend_root = temp.join("lease-backend");
     std::fs::create_dir_all(&backend_root).expect("");
@@ -620,7 +602,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         term: 1,
         lease_required: false,
     };
-
     let mut primary = spawn_primary_with_failover(
         &primary_path,
         primary_http,
@@ -636,7 +617,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         let (status, response) = http_request(primary_http, "POST", "/query", Some(&body));
         assert_eq!(status, 200);
     }
-
     let mut replica = spawn_replica_with_failover(
         &replica_path,
         replica_http,
@@ -710,7 +690,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         std::fs::read(&legacy_payload).expect(""),
         legacy_payload_bytes
     );
-
     let _ = primary.stop_and_read_output();
     let foreign_head = backend_root.join("manual-promotion.serverless/HEAD.json");
     std::fs::create_dir_all(foreign_head.parent().expect("")).expect("");
@@ -739,7 +718,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
     assert_eq!(promotion.holder_id, "replica-b");
     assert_eq!(promotion.term, 2);
     assert!(promotion.applied_lsn > 0);
-
     let _ = replica.stop_and_read_output();
     let promoted_failover = FailoverConfig {
         backend_root: &backend_root,
@@ -774,7 +752,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         follower_http,
         "replica following the new primary",
     );
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -822,7 +799,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
     wait_for_follower_row(follower_http, 1, "before-promotion");
     wait_for_follower_row(follower_http, 2, "after-promotion");
     assert_eq!(std::fs::read(&foreign_head).expect(""), foreign_head_bytes);
-
     let _ = promoted.stop_and_read_output();
     let lease_path = backend_root.join(reddb_file::serverless_writer_lease_key(
         "leases/",
@@ -847,7 +823,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         assert!(Instant::now() < lease_expiry_deadline);
         std::thread::sleep(Duration::from_millis(25));
     }
-
     let mut stale_primary = spawn_primary_with_failover(
         &primary_path,
         stale_http,
@@ -859,7 +834,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         .to_ascii_lowercase()
         .contains("fenced lease op"));
     assert_eq!(std::fs::read(&lease_path).expect(""), expired_lease_bytes);
-
     let mut reopened = spawn_primary_with_failover(
         &replica_path,
         replica_http,

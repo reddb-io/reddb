@@ -100,7 +100,6 @@ impl<T: Send + Sync + 'static> Kept<T> {
         }
         state.answer()
     }
-
     fn run(&self, first: Make<T>) {
         struct Ended<'a, T>(&'a Kept<T>);
         impl<T> Drop for Ended<'_, T> {
@@ -163,7 +162,6 @@ impl RedDBRuntime {
     pub(crate) fn probe_status(&self) -> ProbeStatus {
         self.probe_status_within(HEALTH_WAIT)
     }
-
     pub(crate) fn probe_status_within(&self, wait: Duration) -> ProbeStatus {
         let runtime = self.clone();
         let answer = self.inner.probe_answers.status.get(wait, move || {
@@ -216,7 +214,6 @@ impl ProbeStatus {
                 .iter()
                 .any(|issue| issue.component == DISK_FULL)
     }
-
     fn add(&mut self, trouble: Trouble) {
         let health = &mut self.health;
         let was_unhealthy = health.state == HealthState::Unhealthy;
@@ -279,10 +276,8 @@ mod tests {
     use super::*;
     use crate::api::RedDBOptions;
     use std::sync::mpsc;
-
     const SOON: Duration = Duration::from_millis(100);
     const LONG: Duration = Duration::from_secs(60);
-
     #[test]
     fn an_answer_that_is_late_gives_the_last_one_and_goes_on() {
         let kept = Arc::new(Kept::default());
@@ -308,7 +303,6 @@ mod tests {
         assert_eq!(kept.get(LONG, || 99).last.as_deref(), Some(&99));
         assert!(kept.state.lock().last_attempt >= 3);
     }
-
     #[test]
     fn there_is_no_answer_before_the_first_one() {
         let kept = Arc::new(Kept::<u8>::default());
@@ -321,7 +315,6 @@ mod tests {
         open.send(()).expect("");
         assert_eq!(kept.get(LONG, || 8).last.as_deref(), Some(&8));
     }
-
     #[test]
     fn a_failed_attempt_does_not_stop_the_next_one() {
         let kept = Arc::new(Kept::default());
@@ -329,7 +322,6 @@ mod tests {
         assert_eq!(kept.get(LONG, || panic!()).last.as_deref(), Some(&1));
         assert_eq!(kept.get(LONG, || 3).last.as_deref(), Some(&3));
     }
-
     fn on_disk() -> (tempfile::TempDir, RedDBRuntime) {
         let folder = tempfile::tempdir().expect("");
         let runtime =
@@ -338,13 +330,11 @@ mod tests {
         runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
         (folder, runtime)
     }
-
     fn issue<'a>(status: &'a ProbeStatus, component: &str) -> Option<&'a str> {
         let mut issues = status.health.issues.iter();
         let found = issues.find(|issue| issue.component == component)?;
         Some(&found.message)
     }
-
     #[test]
     fn health_answers_while_the_lock_of_the_store_is_held() {
         const SHORT: Duration = Duration::from_millis(50);
@@ -386,7 +376,6 @@ mod tests {
         drop(held);
         assert!(!runtime.probe_status_within(LONG).readiness.write);
     }
-
     #[test]
     fn health_refuses_traffic_while_the_header_is_behind() {
         let (_folder, mut runtime) = on_disk();
@@ -405,7 +394,6 @@ mod tests {
         store.update_physical_file_header(current).expect("");
         assert!(runtime.probe_status_within(LONG).is_ready());
     }
-
     #[test]
     fn health_stays_good_while_tables_are_created_and_dropped() {
         const TABLES: usize = 200;
@@ -443,14 +431,12 @@ mod tests {
         assert!(answers > 0);
         assert_eq!(wrong, 0);
     }
-
     #[test]
     fn a_pause_between_two_probes_is_no_block() {
         let kept = Arc::new(Kept::default());
         assert_eq!(kept.get(LONG, || 1).waiting, Duration::ZERO);
         assert!(kept.state.lock().waiting_since.is_none());
     }
-
     #[test]
     fn only_a_failed_write_that_a_restart_can_repair_is_unhealthy() {
         let good = || ProbeStatus {
@@ -484,7 +470,6 @@ mod tests {
         assert!(!full.readiness.write && !full.readiness.write_serverless);
         assert!(issue(&full, DISK_FULL).is_some_and(|text| text.contains("no space left")));
     }
-
     #[test]
     fn a_probe_without_a_login_sees_no_names_in_a_kept_report() {
         let (_folder, runtime) = on_disk();

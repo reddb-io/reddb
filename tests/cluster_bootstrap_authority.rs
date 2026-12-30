@@ -293,7 +293,6 @@ fn concurrent_cluster_first_boot_elects_no_owner_and_writes_no_divergent_state()
     let outcomes = race(CLUSTER_MEMBERS, move |_member| {
         authorize_cluster_bootstrap(profile, false, AuthBootstrapInput::Env, false)
     });
-
     let owners = outcomes.iter().filter(|o| o.is_ok()).count();
     assert_eq!(owners, 0);
     for outcome in &outcomes {
@@ -332,7 +331,6 @@ fn concurrent_attempts_after_completion_converge_idempotently() {
             &BootstrapDisposition::AlreadyComplete
         );
     }
-
     let vault = race(CLUSTER_MEMBERS, move |_member| {
         authorize_vault_bootstrap(profile, false, AuthBootstrapInput::Manifest, true)
     });
@@ -368,13 +366,11 @@ fn restart_after_cluster_bootstrap_preserves_vault_admins_policies_and_marker() 
     );
     let reopened = Vault::with_certificate(&pager, &kp.certificate_hex()).unwrap();
     let loaded = reopened.load(&pager).unwrap().unwrap();
-
     assert!(loaded.bootstrapped);
     assert_eq!(
         loaded.master_secret.as_deref(),
         Some(kp.master_secret.as_slice())
     );
-
     let mut admins: Vec<_> = loaded
         .users
         .iter()
@@ -384,7 +380,6 @@ fn restart_after_cluster_bootstrap_preserves_vault_admins_policies_and_marker() 
     admins.sort();
     assert_eq!(admins, vec!["admin".to_string()]);
     assert_eq!(loaded.users.len(), 2);
-
     assert_eq!(
         loaded
             .kv
@@ -399,7 +394,6 @@ fn restart_after_cluster_bootstrap_preserves_vault_admins_policies_and_marker() 
             .map(String::as_str),
         Some("deny-write")
     );
-
     drop(pager);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -442,7 +436,6 @@ fn duplicate_bootstrap_after_completion_rotates_no_credential_and_overwrites_no_
     };
     assert_eq!(user_ident(&after), user_ident(&original));
     assert_eq!(after.kv, original.kv);
-
     drop(pager);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -462,7 +455,6 @@ fn cluster_no_auth_boot_creates_no_admin_vault_or_policy_state() {
                 &BootstrapDisposition::SkipDevBypass
             );
         }
-
         let vault = race(CLUSTER_MEMBERS, move |_member| {
             authorize_vault_bootstrap(profile, true, AuthBootstrapInput::None, false)
         });

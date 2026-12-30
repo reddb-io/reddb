@@ -91,7 +91,6 @@ fn a_change_by_id_sends_its_event() {
         );
         assert!(delete(&rt, row));
         assert!(!delete(&rt, row));
-
         let sent = events(&rt);
         let ops: Vec<_> = sent
             .iter()
@@ -104,7 +103,6 @@ fn a_change_by_id_sends_its_event() {
         }
         let id = field(&sent[1], "before", "id").and_then(JsonValue::as_u64);
         assert_eq!(id, Some(1));
-
         let logged: Vec<_> = rt
             .cdc_poll(since, 100)
             .into_iter()

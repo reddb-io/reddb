@@ -216,7 +216,6 @@ impl RedDBRuntime {
             .map(Path::to_path_buf)
             .ok_or_else(|| failure("store forks require a persistent database"))
     }
-
     fn fork_options(&self, path: &Path) -> RedDBOptions {
         let mut options = self.inner.db.snapshot().options().clone();
         options.data_path = Some(path.to_path_buf());
@@ -231,7 +230,6 @@ impl RedDBRuntime {
         options.durability_mode = crate::api::DurabilityMode::Strict;
         options
     }
-
     pub fn list_store_forks(&self) -> RedDBResult<Vec<reddb_file::ForkInfo>> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -251,7 +249,6 @@ impl RedDBRuntime {
         forks.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(forks)
     }
-
     pub fn fork_store_path(&self, name: &str) -> RedDBResult<Option<PathBuf>> {
         let parent = self.fork_parent_path()?;
         Ok(read_record(&self.inner.db.snapshot().store(), &key(name)?)?
@@ -263,11 +260,9 @@ impl RedDBRuntime {
             })
             .map(|record| fork_path(&parent, &record)))
     }
-
     pub fn fork_store(&self, name: &str) -> RedDBResult<reddb_file::ForkInfo> {
         self.fork_store_at_lsn(name, None)
     }
-
     pub(super) fn fork_store_at_lsn(
         &self,
         name: &str,
@@ -392,17 +387,14 @@ impl RedDBRuntime {
         crash_point("create_ready");
         Ok(record.info())
     }
-
     pub fn detach_fork_store(&self, name: &str) -> RedDBResult<bool> {
         self.release_fork(name, ForkState::Detached)
             .map(|path| path.is_some())
     }
-
     pub fn promote_fork_store(&self, name: &str) -> RedDBResult<PathBuf> {
         self.release_fork(name, ForkState::Promoted)?
             .ok_or_else(|| crate::err!(NotFound, "store fork '{name}'"))
     }
-
     fn release_fork(&self, name: &str, state: ForkState) -> RedDBResult<Option<PathBuf>> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         crate::bail_if!(
@@ -444,7 +436,6 @@ impl RedDBRuntime {
         write_record(&store, &key, Some(&record))?;
         Ok(Some(path))
     }
-
     pub fn drop_fork_store(&self, name: &str) -> RedDBResult<bool> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         crate::bail_if!(
@@ -472,7 +463,6 @@ impl RedDBRuntime {
         crash_point("drop_ready");
         Ok(true)
     }
-
     fn verify_fork_origin(&self, path: &Path, record: &ForkRecord) -> RedDBResult<()> {
         let mut options = self.fork_options(path);
         options.read_only = true;
@@ -485,7 +475,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     fn remove_owned_fork(&self, record: &ForkRecord) -> RedDBResult<()> {
         let path = fork_path(self.fork_parent_path()?, record);
         let lock = if self.inner.embedded_single_file
@@ -534,7 +523,6 @@ impl RedDBRuntime {
         drop(lock);
         Ok(())
     }
-
     pub(super) fn recover_store_forks(&self) -> RedDBResult<()> {
         if self.inner.db.snapshot().options().read_only || self.inner.db.snapshot().path().is_none()
         {
@@ -602,7 +590,6 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn fork_codec_preserves_full_width_lsns_and_rejects_path_injection() {
         let store = UnifiedStore::new();

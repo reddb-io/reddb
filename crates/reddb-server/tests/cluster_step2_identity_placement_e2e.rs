@@ -176,7 +176,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -193,19 +192,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(
         runtime.clone(),
@@ -216,12 +212,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -313,7 +307,6 @@ async fn boot_zoned_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("");
         let (listener, port) = bind_free_tcp();
@@ -325,7 +318,6 @@ async fn boot_zoned_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -348,7 +340,6 @@ async fn boot_zoned_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -384,7 +375,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
             node.coordinator.effective_entity_id_node_tag()
         );
     }
-
     let node2_tag_before = nodes[1].coordinator.effective_entity_id_node_tag();
     let node3_tag = nodes[2].coordinator.effective_entity_id_node_tag();
     assert_eq!(node2_tag_before, 2);
@@ -408,7 +398,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     })
     .await
     .expect("");
-
     let pre_n1 = keys_owned_by(&nodes[0].coordinator, "items", "node-1", 1, 6);
     let pre_n2 = keys_owned_by(&nodes[0].coordinator, "items", "node-2", 1, 6);
     let pre_n3 = keys_owned_by(&nodes[0].coordinator, "items", "node-3", 1, 6);
@@ -430,7 +419,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     })
     .await
     .expect("");
-
     let sync_pre_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < sync_pre_deadline {
         let all_synced = nodes
@@ -449,7 +437,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     let node2_port = node2.grpc_port;
     let node2_path = node2.db_path.clone();
     node2.kill_and_release().await;
-
     let (_unused_l, node0_port) = bind_free_tcp();
     drop(_unused_l);
     let mut expanded_peers =
@@ -467,7 +454,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         "node-0".to_owned(),
         FailureDomainMap::parse_member_spec("region=us-east-1,zone=z0,host=h0,disk=d0").expect(""),
     );
-
     let listener2 = bind_tcp_with_retry(node2_port).await;
     let restarted_node2 = boot_single_node(NodeBootParams {
         cluster_id: "step2-identity-cluster".to_owned(),
@@ -505,7 +491,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         topo_after["entity_id_node_tag"].as_i64(),
         Some(i64::from(node2_tag_before))
     );
-
     nodes.insert(1, restarted_node2);
     wait_for_cluster_ready(&nodes, 2).await;
     let post_n2 = keys_owned_by(&nodes[1].coordinator, "items", "node-2", 10_000, 6);
@@ -533,7 +518,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     })
     .await
     .expect("");
-
     let sync_post_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < sync_post_deadline {
         let all_synced = nodes
@@ -544,7 +528,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
     let rt_read = nodes[0].runtime.clone();
     let rows = tokio::task::spawn_blocking(move || {
         exec_sql(&rt_read, "SELECT id, label FROM items ORDER BY id")
@@ -573,7 +556,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         );
         assert_eq!(post_prefixes.get(&node3_tag).copied().unwrap_or(0), 12);
     }
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -707,15 +689,12 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
     let w_node = SupervisorNode::new_witness(&witness_dir, w_cfg.clone()).expect("");
     w_node.stop();
     drop(w_node);
-
     let w_persisted = load_cluster_identity(&witness_dir).expect("").expect("");
     assert_eq!(w_persisted.member_kind, ClusterMemberKind::Witness);
     assert!(w_persisted.entity_id_node_tag >= 1);
-
     let w_reopen = SupervisorNode::new_witness(&witness_dir, w_cfg).expect("");
     w_reopen.stop();
     drop(w_reopen);
-
     let w_wrong_cluster = SupervisorConfig::from_failover_profile(
         "witness-1",
         "http://127.0.0.1:55109",
@@ -756,7 +735,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         })
         .await;
     }
-
     let w_id_file = cluster_identity_path(&witness_dir);
     std::fs::write(&w_id_file, torn_bytes).expect("");
     let w_retry_cfg = SupervisorConfig::from_failover_profile(
@@ -871,13 +849,11 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         1_500,
     )
     .await;
-
     nodes[0]
         .coordinator
         .ensure_collection_placed("t_rf2", "id")
         .await
         .expect("");
-
     let impossible_policy = WireTieringPolicy {
         collection: "t_rf3".to_string(),
         replication_factor: Some(3),
@@ -914,7 +890,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         .expect_err("ensure_collection_placed RF=3 over 2 zones must fail closed");
     assert!(place_err.to_string().contains("insufficient distinct"));
     assert_eq!(rf3_nodes[0].coordinator.catalog_snapshot().range_count(), 0);
-
     for node in rf3_nodes {
         node.kill_and_release().await;
     }
@@ -942,7 +917,6 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
         450,
     )
     .await;
-
     let zone_of = |node_id: &str| -> String {
         domains
             .get(node_id)
@@ -1036,7 +1010,6 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
     .await
     .expect("");
     assert_eq!(total_rows, 25);
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1077,7 +1050,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         exec_sql(&rt0, "DROP INDEX idx_orders_customer ON orders").expect("");
         exec_sql(&rt0, "CREATE TABLE temp_drop (id INT PRIMARY KEY)").expect("");
         exec_sql(&rt0, "DROP TABLE temp_drop").expect("");
-
         for id in 1..=12i64 {
             exec_sql(
                 &rt0,
@@ -1132,7 +1104,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         .expect("");
     let killed_leader = nodes.remove(leader_idx);
     killed_leader.kill_and_release().await;
-
     let failover_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < failover_deadline {
         if nodes
@@ -1149,7 +1120,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     for survivor in nodes {
         survivor.kill_and_release().await;
     }
-
     let mut restarted = Vec::with_capacity(saved_nodes.len());
     for (node_id, grpc_port, db_path) in saved_nodes {
         let listener = bind_tcp_with_retry(grpc_port).await;
@@ -1188,7 +1158,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     all_four_peers.push(peer4.clone());
     let mut all_four_domains = domains.clone();
     all_four_domains.insert("node-4".to_owned(), node4_fd);
-
     let node4 = boot_single_node(NodeBootParams {
         cluster_id: "step2-ddl-cluster".to_owned(),
         node_id: "node-4".to_owned(),
@@ -1206,7 +1175,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         lease_safety_margin_ms: 2_200,
     })
     .await;
-
     let active_leader = restarted
         .iter()
         .find(|n| n.supervisor.is_control_leader())
@@ -1246,7 +1214,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
     assert!(node4
         .runtime
         .db()
@@ -1275,7 +1242,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     .expect("");
     assert_eq!(orders_count, 12);
     assert_eq!(metrics_count, 9);
-
     node4.kill_and_release().await;
     for node in restarted {
         node.kill_and_release().await;

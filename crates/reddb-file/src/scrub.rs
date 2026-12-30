@@ -68,7 +68,6 @@ pub fn scrub_embedded_store(
         next_cursor: start_cursor,
         ..StorageScrubReport::default()
     };
-
     let mut superblocks = Vec::new();
     for copy_index in 0..start_cursor.min(2) {
         if let Some(parsed) = load_superblock(&mut file, copy_index as u8)? {
@@ -87,7 +86,6 @@ pub fn scrub_embedded_store(
         }
         report.next_cursor = object_index + 1;
     }
-
     report.complete = report.next_cursor >= 5;
     report.duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     Ok(report)
@@ -172,7 +170,6 @@ fn verify_superblock(
     file.read_exact(&mut bytes)?;
     report.bytes_read += bytes.len() as u64;
     report.objects_verified += 1;
-
     let stored = checksum_trailer(&bytes)?;
     let actual = crc32(&bytes[..bytes.len() - CHECKSUM_LEN]);
     let identity = format!("superblock:{copy_index}");
@@ -187,7 +184,6 @@ fn verify_superblock(
         });
         return Ok(());
     }
-
     if let Some(parsed) = parse_superblock(copy_index, &bytes) {
         superblocks.push(parsed);
     }

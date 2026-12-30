@@ -38,7 +38,6 @@ impl RedDBRuntime {
         let partitioned = partition("by")?.zip(partition("column")?);
         let tenant_column = self.tenant_column(table).filter(|_| protections);
         let durability = setting("durability.collection")?;
-
         let hypertable = self
             .db()
             .hypertables()
@@ -128,7 +127,6 @@ impl RedDBRuntime {
                 ));
             }
         }
-
         if self.vcs_is_versioned(table)? {
             statements.push(format!("ALTER TABLE {name} SET VERSIONED = true"));
         }
@@ -142,7 +140,6 @@ impl RedDBRuntime {
                 "ALTER TABLE {name} SET RETENTION {duration_ms} ms{column}"
             ));
         }
-
         let mut indexes = self.index_store_ref().list_indices(table);
         indexes.retain(|index| {
             index.name != format!("__pk_idx_{table}")
@@ -154,7 +151,6 @@ impl RedDBRuntime {
         });
         indexes.sort_by(|left, right| left.name.cmp(&right.name));
         statements.extend(indexes.iter().map(|index| create_index(&name, index)));
-
         let left_out = &mut definition.left_out;
         if !declared
             && ((contract.default_ttl_ms.is_some() && hypertable.is_none())
@@ -189,7 +185,6 @@ impl RedDBRuntime {
                 None => left_out.push(format!("row policy {}", render_identifier(&policy.name))),
             }
         }
-
         if let Some(owner) = setting("collection_tenants")? {
             left_out.push(format!("its owner, tenant {}", quote(&owner)));
         }

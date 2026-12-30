@@ -214,13 +214,11 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut error: Option<String> = None;
-
     loop {
         let tag = s.read_u8().await.expect("");
         let body_len = (s.read_i32().await.expect("") as usize).saturating_sub(4);
         let mut body = vec![0u8; body_len];
         s.read_exact(&mut body).await.expect("");
-
         match tag {
             b'T' => {
                 let col_count = i16::from_be_bytes([body[0], body[1]]) as usize;
@@ -269,11 +267,9 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         }
     }
     let _ = s.write_all(&[b'X', 0, 0, 0, 4]).await;
-
     if let Some(error) = error {
         panic!("{} {error}", sql.trim_end_matches('\0'));
     }
-
     (columns, rows)
 }
 
@@ -345,7 +341,6 @@ fn assert_document_crud_trace_shape(trace: &DocumentCrudTrace) {
         "replacement".to_string(),
         "done".to_string(),
     ]];
-
     assert_eq!(trace[0].0, "after_insert");
     assert_eq!(trace[0].1 .0, expected_columns);
     assert_eq!(trace[0].1 .1, expected_insert);
@@ -456,7 +451,6 @@ async fn run_pgwire_document_crud(addr: SocketAddr, collection: &str) -> Documen
 #[tokio::test]
 async fn cross_transport_select_results_are_equivalent() {
     let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
-
     runtime.exec(&format!("CREATE TABLE {TABLE} (id INTEGER, label TEXT)"));
     runtime.exec(&format!(
         "INSERT INTO {TABLE} (id, label) VALUES (1, 'alpha')"
@@ -519,7 +513,6 @@ async fn cross_transport_select_results_are_equivalent() {
         ("redwire", &redwire),
         ("pgwire", &pgwire),
     ];
-
     let (base_name, (base_cols, base_rows)) = all[0];
     for (name, (cols, rows)) in &all[1..] {
         assert_eq!(base_cols, cols);
@@ -580,13 +573,11 @@ async fn cross_transport_document_crud_results_are_equivalent() {
                 .expect("");
         }
     });
-
     let embedded = run_embedded_document_crud(&runtime, "doc_crud_embedded");
     let http = run_http_document_crud(http_addr, "doc_crud_http");
     let grpc = run_grpc_document_crud(grpc_port, "doc_crud_grpc").await;
     let redwire = run_redwire_document_crud(wire_addr, "doc_crud_redwire").await;
     let pgwire = run_pgwire_document_crud(pg_addr, "doc_crud_pgwire").await;
-
     for (name, trace) in [
         ("embedded", &embedded),
         ("http", &http),
@@ -649,7 +640,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
                 .expect("");
         }
     });
-
     Servers {
         http: http_addr,
         grpc: grpc_port,
@@ -661,7 +651,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
 #[tokio::test]
 async fn cross_transport_bigint_results_are_equivalent() {
     let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
-
     runtime
         .exec(
             "CREATE TABLE xport_bigint (id BIGSERIAL PRIMARY KEY, big_num BIGINT NOT NULL, note TEXT NULL)",
@@ -672,23 +661,19 @@ async fn cross_transport_bigint_results_are_equivalent() {
              (9007199254740993, 'beyond_js_safe'), \
              (-123456789012345, NULL)",
     );
-
     let sql = "SELECT id, big_num, note FROM xport_bigint ORDER BY id";
     let sql_redwire = "SELECT id, big_num, note FROM xport_bigint WHERE id > $1 ORDER BY id";
-
     let Servers {
         http: http_addr,
         grpc: grpc_port,
         redwire: wire_addr,
         pgwire: pg_addr,
     } = start_servers(&runtime).await;
-
     let embedded = drive_embedded_sql(&runtime, sql);
     let http = drive_http_sql(http_addr, sql);
     let grpc = drive_grpc_sql(grpc_port, sql).await;
     let redwire = drive_redwire_sql(wire_addr, sql_redwire).await;
     let pgwire = drive_pgwire_sql(pg_addr, sql).await;
-
     assert_eq!(
         embedded.1,
         vec![

@@ -330,7 +330,6 @@ fn row_policies_and_tenants_hide_the_row() {
     assert_no_secret(&runtime, "clerk", &forms("notes", theirs));
     let sql = format!("SELECT * FROM notes WHERE _entity_id = {mine}");
     assert_eq!(read(&runtime, "clerk", &sql).expect(&sql).0, 1);
-
     set_current_tenant("globex".into());
     let (acme, globex) = (row_id(&runtime, "orders", 1), row_id(&runtime, "orders", 2));
     clear_current_tenant();
@@ -393,7 +392,6 @@ fn the_shortcut_serves_only_a_server_without_login_and_policies() {
     let result = runtime.execute_query(&sql).expect(&sql);
     assert_eq!(result.engine, "fast-entity-lookup");
     assert_eq!(result.result.records.len(), 1);
-
     let sql = format!("SELECT * FROM guarded WHERE _entity_id = {hidden}");
     let result = runtime.execute_query(&sql).expect(&sql);
     assert_ne!(result.engine, "fast-entity-lookup");

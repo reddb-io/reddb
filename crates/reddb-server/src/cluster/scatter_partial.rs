@@ -214,16 +214,13 @@ impl FragmentReconciliationPlan {
         }
         verify_non_overlapping_plan(updated_catalog)
             .map_err(ReconciliationError::InvalidCatalogCut)?;
-
         let original_by_id: BTreeMap<u64, &GenericRangeCut> = original_plan
             .iter()
             .map(|cut| (cut.range_id, cut))
             .collect();
-
         let mut preserved_cuts = Vec::new();
         let mut retry_cuts = Vec::new();
         let mut preserved_ids = BTreeSet::new();
-
         for updated in updated_catalog {
             match original_by_id.get(&updated.range_id).copied() {
                 Some(original) if original.unchanged_identity(updated) => {
@@ -233,17 +230,14 @@ impl FragmentReconciliationPlan {
                 _ => retry_cuts.push(updated.clone()),
             }
         }
-
         let mut discarded_range_ids: Vec<u64> = original_plan
             .iter()
             .map(|cut| cut.range_id)
             .filter(|id| !preserved_ids.contains(id))
             .collect();
         discarded_range_ids.sort_unstable();
-
         preserved_cuts.sort_by(cmp_cuts);
         retry_cuts.sort_by(cmp_cuts);
-
         Ok(Self {
             original_catalog_version,
             updated_catalog_version,
@@ -252,7 +246,6 @@ impl FragmentReconciliationPlan {
             discarded_range_ids,
         })
     }
-
     pub fn verify_reconciled_coverage(
         &self,
         expected_bounds: &RangeBounds,
@@ -286,11 +279,9 @@ impl FragmentReconciliationPlan {
                 });
             }
         }
-
         let mut combined = Vec::with_capacity(preserved_served.len() + retried_served.len());
         combined.extend(preserved_served.iter().cloned());
         combined.extend(retried_served.iter().cloned());
-
         let sorted = verify_tiling_and_metadata(expected_bounds, &combined)?;
         Ok(build_verification_outcome(
             self.updated_catalog_version,
@@ -380,11 +371,9 @@ impl PartialReadReport {
     pub fn is_complete(&self) -> bool {
         self.completeness == ReadCompleteness::Complete
     }
-
     pub fn is_partial(&self) -> bool {
         self.completeness == ReadCompleteness::Partial
     }
-
     pub fn missing_regions(&self) -> Vec<&str> {
         self.regions
             .iter()
@@ -394,7 +383,6 @@ impl PartialReadReport {
             })
             .collect()
     }
-
     pub fn to_json_value(&self) -> Value {
         let omitted: Vec<Value> = self
             .omitted_partitions
@@ -408,7 +396,6 @@ impl PartialReadReport {
                 })
             })
             .collect();
-
         let mut regions_map = Map::new();
         for (region, status) in &self.regions {
             let entry = match status {
@@ -437,7 +424,6 @@ impl PartialReadReport {
             };
             regions_map.insert(region.clone(), entry);
         }
-
         json!({
             "completeness": self.completeness.as_str(),
             "catalog_version": self.catalog_version,
@@ -465,7 +451,6 @@ pub fn build_scatter_report(
 ) -> Result<PartialReadReport, ScatterIncompleteError> {
     omitted_partitions.sort();
     omitted_partitions.dedup();
-
     for omitted in &omitted_partitions {
         regions
             .entry(omitted.region.clone())
@@ -473,7 +458,6 @@ pub fn build_scatter_report(
                 reason: omitted.reason.clone(),
             });
     }
-
     let missing_regions: Vec<String> = regions
         .iter()
         .filter_map(|(region, status)| match status {
@@ -481,7 +465,6 @@ pub fn build_scatter_report(
             RegionFreshnessStatus::Present { .. } | RegionFreshnessStatus::Stale { .. } => None,
         })
         .collect();
-
     let has_missing = !omitted_partitions.is_empty() || !missing_regions.is_empty();
     if has_missing && !allow_partial {
         return Err(ScatterIncompleteError {
@@ -490,7 +473,6 @@ pub fn build_scatter_report(
             missing_regions,
         });
     }
-
     let completeness = if has_missing {
         ReadCompleteness::Partial
     } else {
@@ -501,7 +483,6 @@ pub fn build_scatter_report(
             || (omitted_partitions.is_empty() && missing_regions.is_empty()),
         "invariant: Complete report cannot contain omitted partitions or missing regions"
     );
-
     Ok(PartialReadReport {
         completeness,
         catalog_version,
@@ -554,7 +535,6 @@ fn verify_tiling_and_metadata<'a>(
             });
         }
     }
-
     let mut sorted: Vec<&GenericRangeCut> = served_cuts.iter().collect();
     sorted.sort_by(|a, b| cmp_cuts(a, b));
     for pair in sorted.windows(2) {
@@ -595,7 +575,6 @@ fn verify_tiling_and_metadata<'a>(
                 .expect("invariant: last cut upper < expected upper");
         return Err(CutVerificationError::MissingSpan { missing });
     }
-
     Ok(sorted)
 }
 
@@ -675,11 +654,9 @@ fn build_verification_outcome(
 mod tests {
     use super::*;
     use crate::cluster::cross_range::ReadFanoutBudget;
-
     fn bounds(lower: RangeBound, upper: RangeBound) -> RangeBounds {
         RangeBounds::new(lower, upper).expect("")
     }
-
     fn cut(
         range_id: u64,
         bounds: RangeBounds,
@@ -697,7 +674,6 @@ mod tests {
             owner_id: owner_id.to_owned(),
         }
     }
-
     #[test]
     fn verifies_exact_composite_range_coverage_and_rejects_gaps_and_catalog_mismatch() {
         let ap_bounds = bounds(RangeBound::Min, RangeBound::key(b"eu:2026-01"));
@@ -749,7 +725,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn overlap_double_count_during_mid_query_move_is_rejected() {
         let ap_bounds = bounds(RangeBound::Min, RangeBound::key(b"eu:00"));
@@ -762,7 +737,6 @@ mod tests {
             cut(4, eu_split_upper.clone(), 1, 6, "eu-west", "eu-2"),
             cut(3, us_bounds, 1, 5, "us-east", "us-1"),
         ];
-
         let err = verify_exact_partition_coverage(&RangeBounds::full(), &served)
             .expect_err("overlapping mid-query move cuts must be rejected");
         assert_eq!(
@@ -774,7 +748,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn fragment_reconciliation_retries_only_moved_range_and_preserves_healthy_regions() {
         let ap_bounds = bounds(RangeBound::Min, RangeBound::key(b"eu:00"));
@@ -782,7 +755,6 @@ mod tests {
         let eu_lower = bounds(RangeBound::key(b"eu:00"), RangeBound::key(b"eu:80"));
         let eu_upper = bounds(RangeBound::key(b"eu:80"), RangeBound::key(b"us:00"));
         let us_bounds = bounds(RangeBound::key(b"us:00"), RangeBound::Max);
-
         let ap_v10 = cut(1, ap_bounds.clone(), 1, 10, "ap-south", "ap-1");
         let eu_v10 = cut(2, eu_full, 2, 10, "eu-west", "eu-1");
         let us_v10 = cut(3, us_bounds.clone(), 1, 10, "us-east", "us-1");
@@ -790,13 +762,11 @@ mod tests {
         let eu_lower_v11 = cut(2, eu_lower, 3, 11, "eu-west", "eu-1");
         let eu_upper_v11 = cut(4, eu_upper, 1, 11, "eu-west", "eu-2");
         let us_v11 = cut(3, us_bounds, 1, 11, "us-east", "us-1");
-
         let plan = FragmentReconciliationPlan::compute(
             &[ap_v10.clone(), eu_v10, us_v10.clone()],
             &[ap_v11, eu_lower_v11.clone(), eu_upper_v11.clone(), us_v11],
         )
         .expect("");
-
         assert_eq!(plan.original_catalog_version, 10);
         assert_eq!(plan.updated_catalog_version, 11);
         assert_eq!(plan.preserved_cuts, vec![ap_v10.clone(), us_v10.clone()]);
@@ -805,7 +775,6 @@ mod tests {
             vec![eu_lower_v11.clone(), eu_upper_v11.clone()]
         );
         assert_eq!(plan.discarded_range_ids, vec![2]);
-
         let verified = plan
             .verify_reconciled_coverage(
                 &RangeBounds::full(),
@@ -816,7 +785,6 @@ mod tests {
         assert_eq!(verified.catalog_version, 11);
         assert_eq!(verified.verified_range_ids, vec![1, 2, 4, 3]);
     }
-
     #[test]
     fn scatter_partial_report_marks_killed_region_missing_without_synthesizing_zero() {
         let mut regions = BTreeMap::new();
@@ -876,14 +844,12 @@ mod tests {
             omitted,
         )
         .expect("");
-
         assert!(report.is_partial());
         assert!(!report.is_complete());
         assert_eq!(report.completeness, ReadCompleteness::Partial);
         assert_eq!(report.missing_regions(), vec!["eu-west"]);
         assert_eq!(report.omitted_partitions[0].range_id, 21);
         assert_eq!(report.omitted_partitions[1].range_id, 22);
-
         let payload = report.to_json_value();
         assert_eq!(payload["completeness"], json!("partial"));
         assert_eq!(payload["catalog_version"], json!(19));
@@ -897,13 +863,11 @@ mod tests {
         assert!(!eu_obj.contains_key("lag_ms"));
         assert!(!eu_obj.contains_key("rows"));
         assert!(!eu_obj.contains_key("total"));
-
         let omitted_json = payload["omitted_partitions"].as_array().expect("");
         assert_eq!(omitted_json.len(), 2);
         assert_eq!(omitted_json[0]["range_id"], json!(21));
         assert_eq!(omitted_json[1]["range_id"], json!(22));
     }
-
     #[test]
     fn complete_scatter_report_and_unrecorded_omitted_region_promotion() {
         let mut complete_regions = BTreeMap::new();

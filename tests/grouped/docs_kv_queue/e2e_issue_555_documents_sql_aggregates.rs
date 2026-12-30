@@ -54,7 +54,6 @@ fn repeated_document_inserts_keep_single_scalar_values_inside_their_containers()
 fn sql_count_star_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_count_star");
-
     let page = rt.exec("SELECT COUNT(*) FROM issue555_count_star");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
@@ -66,7 +65,6 @@ fn sql_count_star_over_document_collection() {
 fn sql_count_star_as_count_returns_stable_count_column_name() {
     let rt = runtime();
     seed_documents(&rt, "issue555_count_alias");
-
     let page = rt.exec("SELECT COUNT(*) AS count FROM issue555_count_alias");
     assert_eq!(page.result.columns, vec!["count".to_string()]);
     assert_eq!(page.result.records.len(), 1);
@@ -79,7 +77,6 @@ fn sql_count_star_as_count_returns_stable_count_column_name() {
 fn sql_sum_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_sum");
-
     let page = rt.exec("SELECT SUM(body.score) AS total FROM issue555_sum");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
@@ -91,7 +88,6 @@ fn sql_sum_over_document_collection() {
 fn sql_avg_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_avg");
-
     let page = rt.exec("SELECT AVG(body.score) AS avg_score FROM issue555_avg");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
@@ -103,7 +99,6 @@ fn sql_avg_over_document_collection() {
 fn sql_min_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_min");
-
     let page = rt.exec("SELECT MIN(body.score) AS lowest FROM issue555_min");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
@@ -115,7 +110,6 @@ fn sql_min_over_document_collection() {
 fn sql_max_over_document_collection() {
     let rt = runtime();
     seed_documents(&rt, "issue555_max");
-
     let page = rt.exec("SELECT MAX(body.score) AS max_score FROM issue555_max");
     assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
@@ -127,7 +121,6 @@ fn sql_max_over_document_collection() {
 fn sql_group_by_body_field_with_count_alias() {
     let rt = runtime();
     seed_documents(&rt, "issue555_group_by");
-
     let page = rt.exec(
         "SELECT body.level, COUNT(*) AS count FROM issue555_group_by \
              GROUP BY body.level ORDER BY body.level",

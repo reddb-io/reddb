@@ -49,7 +49,6 @@ impl Checksums {
             hash: crc32fast::Hasher::new(),
         }
     }
-
     fn update(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let chunk = self
@@ -83,7 +82,6 @@ impl Checksums {
         }
         Ok(())
     }
-
     fn finish(&self) -> io::Result<()> {
         if self.index != self.expected.len() || self.used != 0 {
             return Err(invalid("incomplete segment chunk checksums"));
@@ -158,14 +156,12 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
             complete: false,
         })
     }
-
     pub fn verified_metadata(&self) -> Option<(AppendOnlySegmentCodec, u64)> {
         self.complete.then(|| {
             let header = self.header.as_ref().expect("completed stream has a header");
             (header.codec, header.row_count)
         })
     }
-
     fn read_chunk(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; limit.min(IO_CHUNK)];
         let read = loop {
@@ -181,7 +177,6 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
         self.whole.update(&bytes)?;
         Ok(bytes)
     }
-
     fn parse_fixed(&mut self) -> io::Result<()> {
         if &self.fixed[..8] != MAGIC {
             return Err(invalid("invalid append-only segment magic"));
@@ -202,7 +197,6 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
         self.header_decoder = Some(HeaderDecoder::new()?);
         Ok(())
     }
-
     fn parse_header(&mut self) -> io::Result<()> {
         if self.header_crc.clone().finalize() != self.expected_header_crc {
             return Err(invalid("segment header checksum mismatch"));
@@ -226,7 +220,6 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
         self.header = Some(header);
         Ok(())
     }
-
     pub fn step(
         &mut self,
         file_budget: usize,
@@ -383,7 +376,6 @@ impl<F: VfsFile> StreamingAppendOnlySegment<F> {
         }
         Ok(progress)
     }
-
     fn finish(&mut self) -> io::Result<()> {
         let header = self.header.as_ref().expect("header parsed");
         if self.file.file_len()? != self.file_len

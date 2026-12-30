@@ -79,11 +79,9 @@ impl TempDirGuard {
             format!("failed to create unique temp directory for prefix `{prefix}`"),
         ))
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn child_dir(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.path.join(name);
         fs::create_dir_all(&path)?;
@@ -93,7 +91,6 @@ impl TempDirGuard {
 
 impl Deref for TempDirGuard {
     type Target = Path;
-
     fn deref(&self) -> &Path {
         &self.path
     }
@@ -130,7 +127,6 @@ pub fn locate_red_binary() -> Result<PathBuf, String> {
             return Ok(path);
         }
     }
-
     let binary_name = format!("red{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
     if let Some(profile_dir) = std::env::current_exe()
@@ -173,13 +169,11 @@ pub fn locate_red_binary() -> Result<PathBuf, String> {
                 .join(&binary_name),
         );
     }
-
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.clone());
         }
     }
-
     let searched = candidates
         .iter()
         .map(|path| path.display().to_string())

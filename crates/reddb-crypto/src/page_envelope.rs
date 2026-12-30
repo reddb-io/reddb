@@ -34,7 +34,6 @@ pub fn encrypt_page(
     os_random::fill_bytes(&mut nonce).map_err(PageEnvelopeError::RandomFailure)?;
     let aad = page_id.to_le_bytes();
     let ciphertext = aes256_gcm_encrypt(key, &nonce, &aad, plaintext);
-
     let mut out = Vec::with_capacity(PAGE_ENVELOPE_OVERHEAD + plaintext.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
@@ -59,7 +58,6 @@ pub fn decrypt_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn key() -> [u8; 32] {
         let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
@@ -67,7 +65,6 @@ mod tests {
         }
         k
     }
-
     #[test]
     fn round_trips_plaintext() {
         let plaintext = b"page bytes that will be encrypted";
@@ -76,7 +73,6 @@ mod tests {
         let recovered = decrypt_page(&key(), 7, &frame).unwrap();
         assert_eq!(recovered, plaintext);
     }
-
     #[test]
     fn nonce_is_random_per_call() {
         let plaintext = b"same payload, different nonce";
@@ -84,7 +80,6 @@ mod tests {
         let f2 = encrypt_page(&key(), 1, plaintext).unwrap();
         assert_ne!(f1, f2);
     }
-
     #[test]
     fn page_id_binding_catches_swapped_pages() {
         let plaintext = b"page 1 contents";
@@ -92,7 +87,6 @@ mod tests {
         let err = decrypt_page(&key(), 2, &frame).unwrap_err();
         assert!(matches!(err, PageEnvelopeError::KeyMismatch(_)));
     }
-
     #[test]
     fn wrong_key_fails_closed() {
         let plaintext = b"sensitive";
@@ -102,14 +96,12 @@ mod tests {
         let err = decrypt_page(&wrong, 5, &frame).unwrap_err();
         assert!(matches!(err, PageEnvelopeError::KeyMismatch(_)));
     }
-
     #[test]
     fn truncated_frame_is_typed() {
         let frame = vec![0u8; PAGE_ENVELOPE_OVERHEAD - 1];
         let err = decrypt_page(&key(), 0, &frame).unwrap_err();
         assert!(matches!(err, PageEnvelopeError::Truncated));
     }
-
     #[test]
     fn tampered_tag_fails() {
         let frame = encrypt_page(&key(), 9, b"abc").unwrap();
@@ -118,7 +110,6 @@ mod tests {
         bad[last] ^= 1;
         assert!(decrypt_page(&key(), 9, &bad).is_err());
     }
-
     #[test]
     fn error_display_is_specific_to_failure_class() {
         assert_eq!(

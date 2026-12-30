@@ -319,10 +319,8 @@ fn embedded_red_uri_aliases_are_centralized() {
 fn connection_auth_is_derived_from_url_userinfo() {
     let anonymous = parse_with_auth("reds://host:5050").unwrap();
     assert_eq!(anonymous.auth, ConnectionAuth::Anonymous);
-
     let apikey = parse_with_auth("reds://api-key-1@host:5050").unwrap();
     assert_eq!(apikey.auth, ConnectionAuth::ApiKey("api-key-1".to_string()));
-
     let basic = parse_with_auth("reds://alice:secret@host:5050").unwrap();
     assert_eq!(
         basic.auth,
@@ -340,7 +338,6 @@ fn connection_auth_debug_and_redacted_uri_do_not_leak_secret_substrings() {
     assert!(!debug.contains("alice"));
     assert!(!debug.contains("secret-token"));
     assert!(debug.contains("<redacted>"));
-
     assert!(!parsed.redacted_uri.contains("alice"));
     assert!(!parsed.redacted_uri.contains("secret-token"));
     assert!(parsed.redacted_uri.contains("<redacted>"));

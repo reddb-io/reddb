@@ -35,7 +35,6 @@ impl CollectionContractGate {
         let Some(contract) = runtime.db().collection_contract_arc(table) else {
             return Ok(());
         };
-
         if contract.append_only {
             match kind {
                 MutationKind::Update => {
@@ -61,7 +60,6 @@ impl CollectionContractGate {
             }
         }
         let _ = kind.verb();
-
         Ok(())
     }
 }
@@ -104,7 +102,6 @@ mod tests {
     use crate::application::ports::RuntimeEntityPort;
     use crate::storage::EntityId;
     use crate::RedDBRuntime;
-
     fn rows(runtime: &RedDBRuntime, table: &str, value: &str) -> Vec<(u64, String)> {
         runtime.invalidate_result_cache();
         let answer = runtime.exec(&format!("SELECT * FROM {table}"));
@@ -123,7 +120,6 @@ mod tests {
         rows.sort();
         rows
     }
-
     fn patch(runtime: &RedDBRuntime, table: &str, id: u64, payload: &str) -> Result<(), String> {
         runtime
             .patch_entity(PatchEntityInput {
@@ -135,7 +131,6 @@ mod tests {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
-
     fn remove(runtime: &RedDBRuntime, table: &str, id: u64) -> Result<bool, String> {
         runtime
             .delete_entity(DeleteEntityInput {
@@ -145,7 +140,6 @@ mod tests {
             .map(|answer| answer.deleted)
             .map_err(|error| error.to_string())
     }
-
     #[test]
     fn calls_by_row_id_keep_append_only_rows_and_ledgers() {
         let runtime = RedDBRuntime::mem();
@@ -182,7 +176,6 @@ mod tests {
         let chain = runtime.verify_chain_for_collection("sealed").expect("");
         assert!(chain.ok && chain.checked == 4);
     }
-
     #[test]
     fn calls_by_row_id_still_change_other_tables() {
         let runtime = RedDBRuntime::mem();
@@ -198,7 +191,6 @@ mod tests {
         assert_eq!(remove(&runtime, "plain", id), Ok(true));
         assert!(rows(&runtime, "plain", "v").is_empty());
     }
-
     #[test]
     fn derived_fields_still_reach_an_append_only_table() {
         let runtime = RedDBRuntime::mem();

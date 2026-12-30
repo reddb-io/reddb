@@ -153,7 +153,6 @@ fn is_key_present(store: &UnifiedStore, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn every_matrix_entry_has_a_default_that_resolves() {
         for entry in MATRIX {
@@ -161,7 +160,6 @@ mod tests {
             assert!(!matches!(value, JsonValue::Null));
         }
     }
-
     #[test]
     fn critical_keys_cover_the_core_guarantees() {
         let required_critical = [
@@ -185,7 +183,6 @@ mod tests {
             assert_eq!(tier_for(key), Some(Tier::Critical));
         }
     }
-
     #[test]
     fn optional_keys_are_not_self_healed() {
         let must_be_optional = [
@@ -202,7 +199,6 @@ mod tests {
             assert_eq!(tier_for(key), Some(Tier::Optional));
         }
     }
-
     #[test]
     fn unknown_key_returns_none() {
         assert!(default_for("nonexistent.key").is_none());

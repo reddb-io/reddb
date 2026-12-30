@@ -239,7 +239,6 @@ impl RedWireAuthorizedMask {
             .position(|&c| c == command_id)
             .map(|idx| 1u16 << idx)
     }
-
     fn precompute<P: CommandPolicyEngine + ?Sized>(ctx: &OperationContext, policy: &P) -> Self {
         let authorizer = CommandAuthorizer::new(crate::server::discovered_route_catalog(), policy);
         let mut mask = 0u16;
@@ -250,7 +249,6 @@ impl RedWireAuthorizedMask {
         }
         Self(mask)
     }
-
     #[inline]
     fn allows(self, kind: MessageKind) -> bool {
         let Some(command_id) = redwire_command_id(kind) else {
@@ -416,7 +414,6 @@ impl RedWireExecutionError {
             Self::Task(_) => "execution_task_failed",
         }
     }
-
     pub(super) fn client_message(&self) -> String {
         match self {
             Self::QueueFull => {
@@ -730,7 +727,6 @@ fn redwire_sql_is_latency_sensitive(raw: &[u8]) -> bool {
     const OLTP: &[u8] = b"INSERT UPDATE DELETE UPSERT MERGE PUT SET BEGIN COMMIT ROLLBACK SAVEPOINT RELEASE KV QUEUE GET PING";
     const ANALYTICS_KW: &[u8] = b"JOIN GROUP ORDER HAVING UNION DISTINCT OVER FOR";
     const ANALYTICS_FN: &[u8] = b"COUNT SUM AVG MIN MAX STDDEV PERCENTILE_CONT PERCENTILE_DISC ARRAY_AGG STRING_AGG GROUP_CONCAT";
-
     let bytes = trim_ascii_ws_start(raw);
     if bytes.is_empty() {
         return false;
@@ -1094,7 +1090,6 @@ impl InputErrCtx<'_> {
         )?;
         queue_send(self.out, err).await
     }
-
     async fn drop_and_send(
         &self,
         reg: &mut super::input_stream::InputStreamRegistry,
@@ -1116,7 +1111,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> DirectWire<'_, S> {
     async fn frame(&mut self, frame: Frame) -> io::Result<()> {
         write_frame_direct(self.stream.get_mut(), &mut self.buf, self.rt, frame).await
     }
-
     async fn resp(&mut self, resp: QueryResponse) -> io::Result<()> {
         write_query_response_direct(self.stream.get_mut(), &mut self.buf, self.rt, resp).await
     }
@@ -1144,7 +1138,6 @@ impl SessionCtx<'_> {
             frame,
         )
     }
-
     async fn op(
         &self,
         ctx: OperationContext,
@@ -1182,7 +1175,6 @@ impl SessionCtx<'_> {
         }
         Ok(true)
     }
-
     async fn raw_op(
         &self,
         ctx: OperationContext,
@@ -1195,7 +1187,6 @@ impl SessionCtx<'_> {
         .await?;
         Ok(())
     }
-
     async fn bulk_step(
         &self,
         ctx: OperationContext,
@@ -1231,7 +1222,6 @@ impl SessionCtx<'_> {
         }
         Ok(true)
     }
-
     async fn open_stream(
         &self,
         frame: &Frame,
@@ -1339,7 +1329,6 @@ impl SessionCtx<'_> {
         });
         Ok(())
     }
-
     async fn queue_wait(
         &self,
         frame: &Frame,
@@ -1408,7 +1397,6 @@ impl SessionCtx<'_> {
         });
         Ok(())
     }
-
     async fn stream_chunk(
         &self,
         frame: &Frame,
@@ -1710,7 +1698,6 @@ where
         mask: authorized_mask,
         caller: &caller,
     };
-
     loop {
         while output_stream_tasks.try_join_next().is_some() {}
         while queue_wait_tasks.try_join_next().is_some() {}
@@ -1762,7 +1749,6 @@ where
             } else {
                 None
             };
-
         if matches!(
             frame.kind,
             MessageKind::Query
@@ -1921,7 +1907,6 @@ where
                 }
             }
         }
-
         match frame.kind {
             MessageKind::Topology => {
                 let protocol = std::str::from_utf8(&frame.payload).unwrap_or("");
@@ -2376,7 +2361,6 @@ where
             }
         };
     }
-
     match validate_auth_response(chosen, auth_payload, auth_store.map(AsRef::as_ref)) {
         AuthOutcome::Authenticated {
             username,
@@ -2481,7 +2465,6 @@ where
         challenge_payload,
     )
     .await?;
-
     let client_final = read_frame(stream).await?;
     let (final_cid, username, server_signature) =
         match handshake.step(ScramServerInput::ClientMessage {
@@ -2850,7 +2833,6 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         };
         return build_dispatch_reply_frame(cid, kind, outcome.body);
     }
-
     if let Some(rows) = payloads.as_ref() {
         let mut objects = Vec::with_capacity(rows.len());
         for entry in rows {
@@ -2872,7 +2854,6 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
                 Err(err) => build_error_frame_lossy(cid, &err.to_string()),
             };
         }
-
         let (mut affected, mut ids) = (0u64, Vec::with_capacity(objects.len()));
         let inserted = runtime.store_whole_list(objects.len(), || {
             for row in &objects {
@@ -2894,7 +2875,6 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         );
         return build_dispatch_reply_frame(cid, MessageKind::BulkOk, payload);
     }
-
     let Some(row) = payload.as_ref().and_then(|x| x.as_object()) else {
         return build_error_frame_lossy(
             cid,
@@ -2917,7 +2897,6 @@ fn build_topology_for_hello_ack(runtime: &RedDBRuntime) -> Option<reddb_wire::to
     use crate::auth::middleware::AuthResult;
     use crate::replication::{LagConfig, TopologyAdvertiser};
     use reddb_wire::topology::Endpoint;
-
     let primary_endpoint = Endpoint {
         addr: runtime.config_string("redwire.advertise_addr", ""),
         region: runtime.db().options().replication.region.clone(),
@@ -3015,7 +2994,6 @@ fn delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::auth::{policies::Policy, store::PrincipalRef, AuthConfig, UserAttributes, UserId};
     use reddb_types::Value;
     use reddb_wire::query_with_params::{
@@ -3036,27 +3014,22 @@ mod tests {
     };
     use std::cell::Cell;
     use std::time::Duration;
-
     fn all_message_kinds() -> Vec<MessageKind> {
         (u8::MIN..=u8::MAX)
             .filter_map(MessageKind::from_u8)
             .collect()
     }
-
     fn json_body(frame: &Frame) -> JsonValue {
         serde_json::from_slice(&frame.payload).unwrap()
     }
-
     fn body_str(frame: &Frame) -> String {
         String::from_utf8_lossy(&frame.payload).into_owned()
     }
-
     fn bulk_json(rt: &RedDBRuntime, cid: u64, body: &[u8], expected: MessageKind) -> JsonValue {
         let reply = run_insert_dispatch(rt, &bulk_insert_frame(cid, body.to_vec()));
         assert_eq!(reply.kind, expected);
         json_body(&reply)
     }
-
     fn qwp_raw(sql: &str) -> Vec<u8> {
         let mut p = Vec::with_capacity(4 + sql.len() + 4);
         p.extend_from_slice(&(sql.len() as u32).to_le_bytes());
@@ -3064,7 +3037,6 @@ mod tests {
         p.extend_from_slice(&0u32.to_le_bytes());
         p
     }
-
     fn qwp_frame(
         cid: u64,
         sql: &str,
@@ -3077,7 +3049,6 @@ mod tests {
         };
         build_query_with_params_frame(cid, payload).unwrap()
     }
-
     fn qwp_policy_reply(rt: &RedDBRuntime, cid: u64, sql: &str, policy: &str) -> Frame {
         let opts = QueryWithParamsOptions {
             commit_policy: Some(policy.into()),
@@ -3089,7 +3060,6 @@ mod tests {
             &qwp_frame(cid, sql, &[], Some(&opts)),
         )
     }
-
     fn primary_quorum_runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory().with_replication(
@@ -3099,12 +3069,10 @@ mod tests {
         )
         .unwrap()
     }
-
     struct TestClient {
         io: tokio::io::DuplexStream,
         task: tokio::task::JoinHandle<io::Result<()>>,
     }
-
     impl TestClient {
         fn spawn(
             rt: Arc<RedDBRuntime>,
@@ -3120,15 +3088,12 @@ mod tests {
             ));
             Self { io, task }
         }
-
         async fn send(&mut self, frame: &Frame) {
             self.io.write_all(&encode_frame(frame)).await.unwrap();
         }
-
         async fn recv(&mut self) -> Frame {
             read_frame_async(&mut self.io).await.unwrap()
         }
-
         async fn handshake(
             &mut self,
             method: &str,
@@ -3150,7 +3115,6 @@ mod tests {
                 .await;
             (ack, self.recv().await)
         }
-
         async fn connect_anon(
             rt: Arc<RedDBRuntime>,
             features: u32,
@@ -3164,7 +3128,6 @@ mod tests {
             assert_eq!(ok.kind, MessageKind::AuthOk);
             (c, ack, ok)
         }
-
         async fn connect_bearer(
             rt: Arc<RedDBRuntime>,
             auth: Arc<AuthStore>,
@@ -3177,27 +3140,22 @@ mod tests {
             assert_eq!(ok.kind, MessageKind::AuthOk);
             c
         }
-
         async fn rpc(&mut self, cid: u64, kind: MessageKind, payload: Vec<u8>) -> Frame {
             self.send(&build_request_frame(cid, kind, payload).unwrap())
                 .await;
             self.recv().await
         }
-
         async fn query(&mut self, cid: u64, sql: &str) -> Frame {
             self.rpc(cid, MessageKind::Query, sql.as_bytes().to_vec())
                 .await
         }
-
         async fn ok_query(&mut self, cid: u64, sql: &str) {
             assert_eq!(self.query(cid, sql).await.kind, MessageKind::Result);
         }
-
         async fn finish(self) {
             drop(self.io);
             let _ = self.task.await.unwrap();
         }
-
         async fn close(mut self, cid: u64) {
             self.send(&build_request_frame(cid, MessageKind::Bye, Vec::new()).unwrap())
                 .await;
@@ -3205,7 +3163,6 @@ mod tests {
             self.task.await.unwrap().unwrap();
         }
     }
-
     async fn assert_queue_err(max_q: usize, timeout_ms: u64, code: &str) {
         let rt = RedDBRuntime::mem();
         rt.configure_execution_admission(1, max_q, timeout_ms);
@@ -3219,17 +3176,14 @@ mod tests {
         );
         drop(active);
     }
-
     #[tokio::test]
     async fn redwire_execution_refuses_when_shared_runtime_queue_is_full() {
         assert_queue_err(0, 100, "execution_queue_full").await;
     }
-
     #[tokio::test]
     async fn redwire_execution_reports_queue_deadline_separately() {
         assert_queue_err(1, 1, "execution_queue_timeout").await;
     }
-
     #[test]
     fn every_redwire_frame_kind_resolves_to_a_catalog_command() {
         let catalog = crate::server::discovered_route_catalog();
@@ -3239,7 +3193,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn command_coverage_matrix_reports_redwire_bindings() {
         let matrix = crate::server::route_catalog::render_command_coverage_matrix(
@@ -3259,16 +3212,13 @@ mod tests {
             assert_eq!(row.rsplit('|').nth(1).map(str::trim), Some(expected));
         }
     }
-
     struct DenyAndCountPolicy(Cell<usize>);
-
     impl CommandPolicyEngine for DenyAndCountPolicy {
         fn allows(&self, _ctx: &OperationContext, _command: &CommandSpec) -> bool {
             self.0.set(self.0.get() + 1);
             false
         }
     }
-
     #[test]
     fn redwire_dispatch_consults_catalog_authorization() {
         let policy = DenyAndCountPolicy(Cell::new(0));
@@ -3282,7 +3232,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn redwire_local_admission_enforces_expiry_and_connection_limit() {
         let store = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -3316,7 +3265,6 @@ mod tests {
             .unwrap()
             .is_some());
     }
-
     #[test]
     fn redwire_query_uses_operation_context_tenant_for_rls() {
         exec_ctx::clear_current_tenant();
@@ -3332,7 +3280,6 @@ mod tests {
         );
         runtime.exec("ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
         let frame = qwp_frame(7, "SELECT id FROM docs", &[], None);
-
         let visible_rows = |tenant: &str| {
             let ctx = OperationContextFactory::build(OperationContextInput {
                 request_id: Some(format!("redwire-rls-{tenant}")),
@@ -3348,13 +3295,11 @@ mod tests {
                 .as_array()
                 .map_or(0, |a| a.len())
         };
-
         assert_eq!(visible_rows("acme"), 2);
         assert_eq!(visible_rows("globex"), 1);
         assert!(exec_ctx::current_tenant().is_none());
         assert!(exec_ctx::current_auth_identity().is_none());
     }
-
     fn temp_data_path(name: &str) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -3365,11 +3310,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         path
     }
-
     fn bulk_insert_frame(correlation_id: u64, payload: Vec<u8>) -> Frame {
         build_bulk_insert_frame(correlation_id, payload).unwrap()
     }
-
     fn typed_insert_frame(
         cid: u64,
         collection: &str,
@@ -3388,7 +3331,6 @@ mod tests {
         .unwrap();
         build_request_frame(cid, MessageKind::TypedInsert, payload).unwrap()
     }
-
     #[test]
     fn redwire_typed_insert_preserves_types_and_contract_defaults() {
         let runtime = RedDBRuntime::mem();
@@ -3413,7 +3355,6 @@ mod tests {
         assert_eq!(row.get("name"), Some(&Value::text("Ada")));
         assert_eq!(row.get("active"), Some(&Value::Boolean(true)));
     }
-
     #[test]
     fn redwire_json_v1_reaches_storage_from_queries_and_typed_inserts() {
         let runtime = RedDBRuntime::mem();
@@ -3435,7 +3376,6 @@ mod tests {
             query(br#"{ "z": [3,2,1], "a": 9007199254740993 }"#).kind,
             MessageKind::Result
         );
-
         let typed = typed_insert_frame(
             2,
             "json_v1",
@@ -3460,7 +3400,6 @@ mod tests {
             assert_eq!(row.get("body"), Some(&expected));
         }
     }
-
     #[test]
     fn redwire_typed_insert_rejects_invalid_json_before_write() {
         let runtime = RedDBRuntime::mem();
@@ -3482,7 +3421,6 @@ mod tests {
             .records
             .is_empty());
     }
-
     #[test]
     fn redwire_typed_insert_participates_in_connection_transaction() {
         let runtime = RedDBRuntime::mem();
@@ -3524,7 +3462,6 @@ mod tests {
             .records
             .is_empty());
     }
-
     fn create_graph_collection(runtime: &RedDBRuntime, name: &str) {
         let db = runtime.db();
         db.store().create_collection(name).unwrap();
@@ -3545,12 +3482,10 @@ mod tests {
         })
         .unwrap();
     }
-
     #[test]
     fn magic_byte_is_0xfe() {
         assert_eq!(REDWIRE_MAGIC, 0xFE);
     }
-
     #[test]
     fn redwire_bulk_insert_graph_rows_returns_ids() {
         let rt = RedDBRuntime::mem();
@@ -3572,7 +3507,6 @@ mod tests {
         assert_eq!(edge_body["affected"].as_u64(), Some(1));
         assert_eq!(edge_body["ids"].as_array().map(|a| a.len()), Some(1));
     }
-
     #[test]
     fn a_list_is_stored_whole_or_not_at_all() {
         let runtime = RedDBRuntime::mem();
@@ -3621,7 +3555,6 @@ mod tests {
             assert_eq!(count(), 2);
         }
     }
-
     #[test]
     fn bulk_insert_dispatch_surfaces_row_ids() {
         let rt = RedDBRuntime::mem();
@@ -3633,7 +3566,6 @@ mod tests {
         );
         assert_eq!(body["affected"].as_u64(), Some(1));
         assert!(body["id"].as_u64().is_some());
-
         let body = bulk_json(
             &rt,
             10,
@@ -3650,7 +3582,6 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
     }
-
     #[test]
     fn get_and_delete_dispatch_address_rows_by_rid() {
         let rt = RedDBRuntime::mem();
@@ -3692,7 +3623,6 @@ mod tests {
             assert_eq!(decode_delete_ok_affected(&r.payload).unwrap(), expected);
         }
     }
-
     #[test]
     fn redwire_query_with_params_preserves_json_columns() {
         let rt = RedDBRuntime::mem();
@@ -3709,7 +3639,6 @@ mod tests {
         assert_eq!(value["a"]["b"]["c"]["d"].as_f64(), Some(12.0));
         assert_eq!(value["a"]["b"]["e"].as_str(), Some("x"));
     }
-
     #[test]
     fn redwire_query_replies_summary_and_query_with_params_replies_full_envelope() {
         let rt = RedDBRuntime::mem();
@@ -3727,7 +3656,6 @@ mod tests {
         );
         assert_eq!(summary.get("affected").and_then(|v| v.as_u64()), Some(0));
         assert!(summary.get("result").is_none());
-
         let pr = run_query_with_params(
             &rt,
             &prep,
@@ -3739,7 +3667,6 @@ mod tests {
             Some(7.0)
         );
     }
-
     #[test]
     fn cancelled_redwire_query_releases_shared_query_capacity() {
         if crate::ran_with_test_env(&[("RED_MAX_CONCURRENT_QUERIES", "1")]) {
@@ -3760,7 +3687,6 @@ mod tests {
             MessageKind::Result
         );
     }
-
     #[test]
     fn redwire_prepared_requests_use_connection_registry_guards() {
         let runtime = RedDBRuntime::mem();
@@ -3768,7 +3694,6 @@ mod tests {
         runtime.exec("INSERT INTO redwire_prepared (id) VALUES (7)");
         let mut first = listener::PreparedStatements::default();
         let second = listener::PreparedStatements::default();
-
         let prepare_payload = reddb_wire::redwire::encode_prepare_payload(
             41,
             "SELECT * FROM redwire_prepared WHERE id = 7",
@@ -3783,7 +3708,6 @@ mod tests {
             u16::from_le_bytes([prepared.payload[4], prepared.payload[5]]),
             1
         );
-
         let execute_payload = reddb_wire::redwire::encode_execute_prepared_payload(
             41,
             &[reddb_wire::legacy::WireValue::I64(7)],
@@ -3796,14 +3720,11 @@ mod tests {
             )
         };
         assert_eq!(exec_on(&first, 101).kind, MessageKind::Result);
-
         let wrong = exec_on(&second, 102);
         assert_eq!(wrong.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&wrong.payload).contains("unknown prepared stmt_id"));
-
         runtime.exec("CREATE TABLE redwire_prepared_epoch (id INTEGER)");
         assert_eq!(exec_on(&first, 103).kind, MessageKind::Result);
-
         first.registry().disable();
         let disabled = exec_on(&first, 104);
         assert_eq!(disabled.kind, MessageKind::Error);
@@ -3812,7 +3733,6 @@ mod tests {
             "prepared statements disabled"
         );
     }
-
     #[test]
     fn redwire_query_with_params_request_policy_strengthens_to_ack_n() {
         if crate::ran_with_test_env(&[
@@ -3839,7 +3759,6 @@ mod tests {
         assert!(body.contains("commit_uncertain: ") && body.contains("is stored on this server"));
         let _ = std::fs::remove_file(data_path);
     }
-
     #[test]
     fn redwire_query_with_params_rejects_request_policy_below_floor() {
         if crate::ran_with_test_env(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]) {
@@ -3861,7 +3780,6 @@ mod tests {
             .records
             .is_empty());
     }
-
     #[test]
     fn redwire_query_with_params_read_ignores_request_policy_below_floor() {
         if crate::ran_with_test_env(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]) {
@@ -3875,7 +3793,6 @@ mod tests {
             MessageKind::Result
         );
     }
-
     #[test]
     fn redwire_query_with_params_rqp2_returns_zero_json_binary_result() {
         let rt = RedDBRuntime::mem();
@@ -3896,7 +3813,6 @@ mod tests {
         assert_ne!(reply.payload.first().copied(), Some(b'{'));
         assert_eq!(u16::from_le_bytes([reply.payload[0], reply.payload[1]]), 2);
     }
-
     #[test]
     fn redwire_batch_insert_happy_path_returns_bulkok_with_count() {
         let rt = RedDBRuntime::mem();
@@ -3923,7 +3839,6 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["a", "b", "c"]);
     }
-
     #[test]
     fn redwire_batch_insert_row_failure_rolls_back_with_row_index() {
         let rt = RedDBRuntime::mem();
@@ -3943,7 +3858,6 @@ mod tests {
             .records
             .is_empty());
     }
-
     #[test]
     fn redwire_batch_insert_idempotency_key_replays_committed_result() {
         let rt = RedDBRuntime::mem();
@@ -3975,7 +3889,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn redwire_batch_insert_schema_validation_rejects_unknown_field() {
         let rt = RedDBRuntime::mem();
@@ -4000,7 +3913,6 @@ mod tests {
             .records
             .is_empty());
     }
-
     #[test]
     fn redwire_batch_insert_oversize_returns_error_before_storage() {
         let rt = RedDBRuntime::mem();
@@ -4020,7 +3932,6 @@ mod tests {
             .records
             .is_empty());
     }
-
     async fn redwire_scram_login(
         runtime: Arc<RedDBRuntime>,
         store: Arc<AuthStore>,
@@ -4055,7 +3966,6 @@ mod tests {
         c.finish().await;
         Ok(outcome.kind == MessageKind::AuthOk)
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b172_redwire_policies_use_the_connection_address() {
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -4116,7 +4026,6 @@ mod tests {
             c.finish().await;
         }
     }
-
     async fn login_and_query(
         runtime: &Arc<RedDBRuntime>,
         auth: Option<&Arc<AuthStore>>,
@@ -4155,7 +4064,6 @@ mod tests {
         c.finish().await;
         replies
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_logged_in_user_named_anonymous_runs_as_that_user() {
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -4215,7 +4123,6 @@ mod tests {
             );
             reddb_wire::redwire::handshake::build_auth_response_oauth_jwt_payload(&token)
         };
-
         for (sql, allowed) in [
             ("SELECT note FROM open", true),
             ("SELECT note FROM closed", false),
@@ -4269,7 +4176,6 @@ mod tests {
             assert!(String::from_utf8_lossy(&reply.payload).contains("free"));
         }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_closes_the_connections_of_a_changed_user() {
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -4324,7 +4230,6 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[tokio::test]
     async fn redwire_scram_failures_ban_the_source_and_delay_the_account() {
         use crate::auth::login_guard::{
@@ -4374,7 +4279,6 @@ mod tests {
         assert_eq!(guard.counter(C::Failures), 3);
         assert_eq!(guard.counter(C::SourceBans), 1);
     }
-
     #[test]
     fn b29_redwire_inline_guard_allows_standalone_and_replica_but_blocks_primary() {
         assert!(can_run_redwire_inline_for_runtime(&RedDBRuntime::mem()));
@@ -4395,7 +4299,6 @@ mod tests {
         .unwrap();
         assert!(can_run_redwire_inline_for_runtime(&replica));
     }
-
     #[test]
     fn admission_keywords_and_calls_match_only_at_identifier_boundaries() {
         for padding in [0, 1, 15, 16, 31, 32, 63, 64, 255, 511] {
@@ -4428,7 +4331,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn wave5e_redwire_authorized_mask_and_fast_point_select_classification() {
         let ctx = OperationContextFactory::build(OperationContextInput {
@@ -4450,7 +4352,6 @@ mod tests {
         ] {
             assert!(mask.allows(kind));
         }
-
         let fast_q = build_request_frame(
             1,
             MessageKind::Query,
@@ -4465,7 +4366,6 @@ mod tests {
         )
         .unwrap();
         assert!(redwire_is_fast_point_select(&fast_qwp));
-
         for (cid, sql) in [
             (3, "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 1"),
             (
@@ -4478,7 +4378,6 @@ mod tests {
             assert!(!redwire_is_fast_point_select(&f));
         }
     }
-
     async fn wait_until_free(active: impl Fn() -> usize) {
         let start = std::time::Instant::now();
         while active() != 0 {
@@ -4486,7 +4385,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_wires_pre_auth_and_transaction_admission_gate_with_rollback() {
         let rt = Arc::new(RedDBRuntime::mem());
@@ -4495,7 +4393,6 @@ mod tests {
         rt.configure_pre_auth_admission(1, 0);
         let pre_auth = || rt.execution_admission().pre_auth().snapshot();
         let txns = || rt.execution_admission().transaction_gate().snapshot();
-
         let held_pre = rt.execution_admission().pre_auth().acquire().await.unwrap();
         {
             let mut storm = TestClient::spawn(Arc::clone(&rt), None, None, None, 16 * 1024);
@@ -4513,22 +4410,18 @@ mod tests {
         }
         assert_eq!(pre_auth().shed_total, 1);
         drop(held_pre);
-
         let (mut c, _, _) = TestClient::connect_anon(Arc::clone(&rt), 0, "client", false).await;
         assert_eq!(pre_auth().admitted_total, 2);
         wait_until_free(|| pre_auth().active).await;
-
         c.ok_query(10, "SELECT 1 AS ok").await;
         assert_eq!(txns().admitted_total, 1);
         wait_until_free(|| txns().active).await;
-
         c.ok_query(11, "BEGIN").await;
         assert_eq!(txns().active, 1);
         c.ok_query(12, "SELECT 2 AS in_tx").await;
         c.ok_query(13, "COMMIT").await;
         wait_until_free(|| txns().active).await;
         assert_eq!(txns().admitted_total, 2);
-
         let held_txn = rt
             .execution_admission()
             .transaction_gate()
@@ -4539,13 +4432,11 @@ mod tests {
         assert_eq!(sat.kind, MessageKind::Error);
         assert!(body_str(&sat).contains("transaction_queue_full"));
         assert_eq!(txns().rejected_total, 1);
-
         rt.set_execution_admission_gate_disabled(true);
         c.ok_query(15, "SELECT 4 AS bypassed").await;
         drop(held_txn);
         c.close(16).await;
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b84_redwire_classifies_oltp_writes_point_reads_and_protects_reserve_from_analytics() {
         for sql in [
@@ -4579,7 +4470,6 @@ mod tests {
         rt.exec("CREATE TABLE rw_b84 (id INT PRIMARY KEY, region TEXT, amount INT)");
         rt.exec("SET CONFIG runtime.execution_admission.analytics_max_concurrency = 2");
         rt.exec("SET CONFIG runtime.execution_admission.oltp_reserved_slots = 1");
-
         let (mut c, _, _) = TestClient::connect_anon(Arc::clone(&rt), 0, "b84", false).await;
         let adm = rt.execution_admission();
         let (h1, h2) = (
@@ -4587,7 +4477,6 @@ mod tests {
             adm.try_acquire_classified(false).unwrap(),
         );
         assert!(adm.try_acquire_classified(false).is_none());
-
         let before = adm.metrics_snapshot();
         for (cid, kind, payload) in [
             (
@@ -4626,7 +4515,6 @@ mod tests {
             before.analytics.admitted_total
         );
         drop((h1, h2));
-
         let before = adm.metrics_snapshot();
         for (cid, kind, payload) in [
             (
@@ -4652,14 +4540,12 @@ mod tests {
         assert_eq!(after.oltp.admitted_total, before.oltp.admitted_total);
         c.close(99).await;
     }
-
     #[tokio::test]
     async fn b118a_redwire_read_only_session_enforces_fail_closed_and_isolates_rw_sibling() {
         let rt = Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
         rt.exec("CREATE TABLE rw_b118a (id INTEGER PRIMARY KEY, note TEXT)");
         rt.exec("INSERT INTO rw_b118a (id, note) VALUES (1, 'seed')");
         rt.exec("CREATE QUEUE rw_b118a_q");
-
         let (mut ro, ack, ok) =
             TestClient::connect_anon(Arc::clone(&rt), FEATURE_PARAMS, "b118a-ro", true).await;
         assert_ne!(
@@ -4686,7 +4572,6 @@ mod tests {
             .kind,
             MessageKind::Result
         );
-
         let typed = encode_typed_insert(&TypedInsertRequest {
             collection: "rw_b118a".into(),
             fields: vec![
@@ -4714,7 +4599,6 @@ mod tests {
             auto_refill_credits: false,
         })
         .unwrap();
-
         for (cid, kind, payload) in [
             (
                 20,
@@ -4755,7 +4639,6 @@ mod tests {
             assert_eq!(reply.kind, MessageKind::Error);
             assert!(body_str(&reply).to_ascii_lowercase().contains("read-only"));
         }
-
         let (mut rw, _, _) =
             TestClient::connect_anon(Arc::clone(&rt), FEATURE_PARAMS, "b118a-rw", false).await;
         rw.ok_query(
@@ -4771,7 +4654,6 @@ mod tests {
         ro.close(99).await;
         rw.close(99).await;
     }
-
     async fn b121_assert_read_only_queue_claim_rejected(kind: MessageKind, queue: &str) {
         let rt = Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
         rt.exec(&format!("CREATE QUEUE {queue}"));
@@ -4829,12 +4711,10 @@ mod tests {
         );
         c.close(4).await;
     }
-
     #[tokio::test]
     async fn b121_read_only_queue_wait_cannot_claim_durable_lease() {
         b121_assert_read_only_queue_claim_rejected(MessageKind::QueueWaitOpen, "b121_wait").await;
     }
-
     #[tokio::test]
     async fn b121_read_only_queue_subscribe_cannot_claim_durable_lease() {
         b121_assert_read_only_queue_claim_rejected(MessageKind::QueueSubscribe, "b121_sub").await;

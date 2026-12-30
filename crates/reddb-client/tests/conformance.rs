@@ -79,7 +79,6 @@ async fn case_generic_bulk_insert_rids(db: &Reddb) {
     let empty = db.bulk_insert("generic_bulk", &[]).await.expect("");
     assert_eq!(empty.affected, 0);
     assert!(empty.rids.is_empty());
-
     bulk_insert_three_rows(db).await;
 }
 
@@ -113,7 +112,6 @@ async fn case_generic_delete(db: &Reddb) {
 
 async fn case_documents_crud_nested_patch(db: &Reddb) {
     let docs = db.documents();
-
     let inserted = docs
         .insert(
             "events",
@@ -126,17 +124,14 @@ async fn case_documents_crud_nested_patch(db: &Reddb) {
         .await
         .expect("");
     assert!(!inserted.rid.is_empty());
-
     let fetched = docs.get("events", &inserted.rid).await.expect("");
     assert_eq!(fetched.rid, inserted.rid);
     assert_eq!(
         field(&fetched.fields, "event_type"),
         &ValueOut::String("login".into())
     );
-
     let listed = docs.list("events", ListOptions::new()).await.expect("");
     assert!(!listed.items.is_empty());
-
     let patched = docs
         .patch(
             "events",
@@ -149,7 +144,6 @@ async fn case_documents_crud_nested_patch(db: &Reddb) {
         field(&patched.fields, "event_type"),
         &ValueOut::String("login".into())
     );
-
     let del = docs.delete("events", &inserted.rid).await.expect("");
     assert_eq!(del.affected, 1);
     assert!(del.deleted);
@@ -201,7 +195,6 @@ async fn case_documents_patch_empty_rejects(db: &Reddb) {
 async fn case_kv_exact_key_round_trip(db: &Reddb) {
     let kv = db.kv_collection("conf_kv");
     let key = "characters:hansel";
-
     kv.set(key, JsonValue::string("witch")).await.expect("");
     let got = kv.get(key).await.expect("").expect("");
     assert_eq!(got.key, key);
@@ -243,13 +236,10 @@ async fn case_queues_fifo_peek_pop_len(db: &Reddb) {
     )
     .await
     .expect("");
-
     assert_eq!(q.len("conf_q").await.expect(""), 2);
-
     let peeked = q.peek("conf_q", Some(1)).await.expect("");
     assert_eq!(peeked.items.len(), 1);
     assert_eq!(q.len("conf_q").await.expect(""), 2);
-
     let popped = q.pop("conf_q").await.expect("");
     assert_eq!(popped.items.len(), 1);
     assert_eq!(q.len("conf_q").await.expect(""), 1);
@@ -282,7 +272,6 @@ async fn case_queues_purge_resets_len(db: &Reddb) {
 async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
     let q = db.queue();
     q.create("conf_q_push_ids").await.expect("");
-
     q.push(
         "conf_q_push_ids",
         &JsonValue::string("keyed"),
@@ -302,7 +291,6 @@ async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
         field(&keyed.rows[0], "key"),
         &ValueOut::String("account-a".into())
     );
-
     q.create("conf_q_push_dedup").await.expect("");
     db.query("ALTER QUEUE conf_q_push_dedup SET DEDUP_WINDOW 1 min")
         .await
@@ -328,7 +316,6 @@ async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
         field(&duplicate.rows[0], "message_id")
     );
     assert_eq!(q.len("conf_q_push_dedup").await.expect(""), 1);
-
     q.push(
         "conf_q_push_ids",
         &JsonValue::string("combined"),
@@ -545,7 +532,6 @@ macro_rules! embedded_case {
 
 mod embedded {
     use super::Reddb;
-
     conformance_cases!(embedded_case);
 }
 
@@ -560,7 +546,6 @@ mod redwire {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-
     macro_rules! redwire_case {
         ($name:ident) => {
             #[tokio::test]
@@ -571,21 +556,17 @@ mod redwire {
             }
         };
     }
-
     conformance_cases!(redwire_case);
-
     #[cfg(feature = "http")]
     #[tokio::test]
     async fn insert_calls_over_http() {
         insert_calls("http", "--http-bind").await;
     }
-
     #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn insert_calls_over_grpc() {
         insert_calls("grpc", "--grpc-bind").await;
     }
-
     #[cfg(any(feature = "http", feature = "grpc"))]
     async fn insert_calls(scheme: &str, bind: &str) {
         let fixture = RedWireFixture::start_over(scheme, bind).await;
@@ -600,22 +581,18 @@ mod redwire {
         }
         fixture.close().await;
     }
-
     struct RedWireFixture {
         db: Reddb,
         server: std::process::Child,
         _data_dir: tempfile::TempDir,
     }
-
     impl RedWireFixture {
         async fn start() -> Self {
             Self::start_over("red", "--wire-bind").await
         }
-
         async fn start_over(scheme: &str, bind: &str) -> Self {
             let bin = red_bin();
             assert!(bin.is_file());
-
             let port = free_port();
             let data_dir = tempfile::Builder::new()
                 .prefix("reddb-test-rust-conformance-")
@@ -639,31 +616,26 @@ mod redwire {
                     panic!("{error}");
                 }
             };
-
             Self {
                 db,
                 server,
                 _data_dir: data_dir,
             }
         }
-
         async fn close(self) {
             let _ = self.db.close().await;
         }
     }
-
     impl Drop for RedWireFixture {
         fn drop(&mut self) {
             let _ = self.server.kill();
             let _ = self.server.wait();
         }
     }
-
     fn red_bin() -> PathBuf {
         if let Some(path) = std::env::var_os("RED_BIN") {
             return PathBuf::from(path);
         }
-
         let test_binary = std::env::current_exe().expect("");
         let profile_dir = test_binary
             .parent()
@@ -671,7 +643,6 @@ mod redwire {
             .expect("");
         profile_dir.join(format!("red{}", std::env::consts::EXE_SUFFIX))
     }
-
     async fn wait_for_connection(
         scheme: &str,
         port: u16,

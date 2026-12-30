@@ -115,7 +115,6 @@ pub fn collection_contract_from_persisted(
         }
         None => None,
     };
-
     let declared_model = collection_model_from_persisted(
         &contract.declared_model,
         contract.declared_profile.as_deref(),
@@ -128,7 +127,6 @@ pub fn collection_contract_from_persisted(
             ))
         })?,
     };
-
     let decoded = CollectionContract {
         name: contract.name,
         description: contract.description,
@@ -398,7 +396,6 @@ pub fn subscription_descriptor_from_persisted(
             ))
         })?,
     };
-
     Ok(SubscriptionDescriptor {
         name: subscription.name,
         source: subscription.source,
@@ -638,7 +635,6 @@ pub fn collection_model_from_persisted(
 ) -> io::Result<crate::catalog::CollectionModel> {
     use crate::catalog::CollectionModel;
     use reddb_types::catalog::{GraphProfile, KvProfile, TableProfile, TimeSeriesProfile};
-
     let base = collection_model_from_str(model)?;
     let Some(raw_profile) = profile.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(base);

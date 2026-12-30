@@ -20,7 +20,6 @@ impl EcOperation {
             Self::Set => "set",
         }
     }
-
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "add" => Some(Self::Add),
@@ -50,12 +49,10 @@ fn cohort_hour_from_ms(ms: u64) -> String {
     let hours = secs / 3600;
     let days = hours / 24;
     let remaining_hours = hours % 24;
-
     let epoch_days = days as i64;
     let year = 1970 + (epoch_days * 400 / 146097) as u32;
     let month = ((epoch_days % 365) / 30 + 1).min(12) as u32;
     let day = ((epoch_days % 365) % 30 + 1).min(28) as u32;
-
     format!("{:04}-{:02}-{:02}T{:02}", year, month, day, remaining_hours)
 }
 
@@ -93,7 +90,6 @@ pub(crate) fn transaction_row(
 ) -> UnifiedEntity {
     let timestamp = now_ms();
     let cohort = cohort_hour_from_ms(timestamp);
-
     let mut named = std::collections::HashMap::new();
     named.insert("target_id".to_string(), Value::UnsignedInteger(target_id));
     named.insert("field".to_string(), Value::text(field.to_string()));
@@ -108,7 +104,6 @@ pub(crate) fn transaction_row(
     if let Some(src) = source {
         named.insert("source".to_string(), Value::text(src.to_string()));
     }
-
     UnifiedEntity::new(
         store.next_entity_id(),
         EntityKind::TableRow {
@@ -132,9 +127,7 @@ pub fn query_pending_transactions(
         Some(m) => m,
         None => return Ok(Vec::new()),
     };
-
     let mut results = Vec::new();
-
     let read = manager.try_for_each_entity(usize::MAX, |entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
@@ -145,7 +138,6 @@ pub fn query_pending_transactions(
         if target_id.is_some_and(|filter_id| filter_id != tid) {
             return true;
         }
-
         let field = row
             .get_field("field")
             .and_then(|v| match v {
@@ -153,7 +145,6 @@ pub fn query_pending_transactions(
                 _ => None,
             })
             .unwrap_or_default();
-
         let value = row
             .get_field("value")
             .and_then(|v| match v {
@@ -163,7 +154,6 @@ pub fn query_pending_transactions(
                 _ => None,
             })
             .unwrap_or(0.0);
-
         let operation = row
             .get_field("operation")
             .and_then(|v| match v {
@@ -171,7 +161,6 @@ pub fn query_pending_transactions(
                 _ => None,
             })
             .unwrap_or(EcOperation::Add);
-
         let timestamp = row
             .get_field("timestamp")
             .and_then(|v| match v {
@@ -180,7 +169,6 @@ pub fn query_pending_transactions(
                 _ => None,
             })
             .unwrap_or(0);
-
         let cohort_hour = row
             .get_field("cohort_hour")
             .and_then(|v| match v {
@@ -188,12 +176,10 @@ pub fn query_pending_transactions(
                 _ => None,
             })
             .unwrap_or_default();
-
         let source = row.get_field("source").and_then(|v| match v {
             Value::Text(s) => Some(s.to_string()),
             _ => None,
         });
-
         results.push((
             entity.id,
             EcTransaction {
@@ -207,11 +193,9 @@ pub fn query_pending_transactions(
                 source,
             },
         ));
-
         true
     });
     read.map_err(|e| format!("can't read '{tx_collection}': {e}"))?;
-
     results.sort_by_key(|(id, tx)| (tx.timestamp, id.raw()));
     Ok(results)
 }

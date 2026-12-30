@@ -16,7 +16,6 @@ impl CuckooFilter {
             count: 0,
         }
     }
-
     pub fn insert(&mut self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
@@ -36,13 +35,11 @@ impl CuckooFilter {
         };
         let mut evicted_fp = fp;
         let mut moves = Vec::new();
-
         for _ in 0..MAX_KICKS {
             let slot = (evicted_fp as usize) % BUCKET_SIZE;
             std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
             moves.push((idx, slot));
             idx = self.index2(idx, evicted_fp);
-
             if self.bucket_insert(idx, evicted_fp) {
                 self.count += 1;
                 return true;
@@ -53,20 +50,16 @@ impl CuckooFilter {
         }
         false
     }
-
     pub fn contains(&self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
         let i2 = self.index2(i1, fp);
-
         self.bucket_contains(i1, fp) || self.bucket_contains(i2, fp)
     }
-
     pub fn delete(&mut self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
         let i2 = self.index2(i1, fp);
-
         if self.bucket_remove(i1, fp) {
             self.count -= 1;
             return true;
@@ -77,32 +70,25 @@ impl CuckooFilter {
         }
         false
     }
-
     pub fn count(&self) -> usize {
         self.count
     }
-
     pub fn capacity(&self) -> usize {
         self.num_buckets * BUCKET_SIZE
     }
-
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
-
     pub fn load_factor(&self) -> f64 {
         self.count as f64 / (self.num_buckets * BUCKET_SIZE) as f64
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.num_buckets * BUCKET_SIZE
     }
-
     pub fn clear(&mut self) {
         self.buckets.fill([0u8; BUCKET_SIZE]);
         self.count = 0;
     }
-
     pub fn as_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(16 + self.num_buckets * BUCKET_SIZE);
         buf.extend_from_slice(&(self.num_buckets as u64).to_le_bytes());
@@ -112,7 +98,6 @@ impl CuckooFilter {
         }
         buf
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 {
             return None;
@@ -146,7 +131,6 @@ impl CuckooFilter {
             count,
         })
     }
-
     fn fingerprint(key: &[u8]) -> u8 {
         let mut h = 0x811c9dc5u32;
         for &byte in key {
@@ -155,17 +139,14 @@ impl CuckooFilter {
         }
         (h % 255) as u8 + 1
     }
-
     fn index1(&self, key: &[u8]) -> usize {
         let h = Self::simple_hash(key) as usize;
         h & (self.num_buckets - 1)
     }
-
     fn index2(&self, i1: usize, fp: u8) -> usize {
         let fp_hash = (fp as usize).wrapping_mul(0x5bd1e995);
         (i1 ^ fp_hash) & (self.num_buckets - 1)
     }
-
     fn simple_hash(key: &[u8]) -> u64 {
         let mut h = 0xcbf29ce484222325u64;
         for &byte in key {
@@ -174,7 +155,6 @@ impl CuckooFilter {
         }
         h
     }
-
     fn bucket_insert(&mut self, idx: usize, fp: u8) -> bool {
         for slot in &mut self.buckets[idx] {
             if *slot == 0 {
@@ -184,11 +164,9 @@ impl CuckooFilter {
         }
         false
     }
-
     fn bucket_contains(&self, idx: usize, fp: u8) -> bool {
         self.buckets[idx].contains(&fp)
     }
-
     fn bucket_remove(&mut self, idx: usize, fp: u8) -> bool {
         for slot in &mut self.buckets[idx] {
             if *slot == fp {
@@ -209,43 +187,36 @@ impl Default for CuckooFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_cuckoo_basic() {
         let mut cf = CuckooFilter::new(1000);
         assert!(cf.insert(b"hello"));
         assert!(cf.insert(b"world"));
-
         assert!(cf.contains(b"hello"));
         assert!(cf.contains(b"world"));
         assert!(!cf.contains(b"missing"));
         assert_eq!(cf.count(), 2);
     }
-
     #[test]
     fn test_cuckoo_delete() {
         let mut cf = CuckooFilter::new(1000);
         cf.insert(b"key1");
         cf.insert(b"key2");
-
         assert!(cf.delete(b"key1"));
         assert!(!cf.contains(b"key1"));
         assert!(cf.contains(b"key2"));
         assert_eq!(cf.count(), 1);
     }
-
     #[test]
     fn test_cuckoo_delete_missing() {
         let mut cf = CuckooFilter::new(1000);
         assert!(!cf.delete(b"nonexistent"));
     }
-
     #[test]
     fn test_cuckoo_many_inserts() {
         let mut cf = CuckooFilter::new(10_000);
         let n = 5000;
         let mut inserted = 0;
-
         for i in 0..n {
             let key = format!("item_{}", i);
             if cf.insert(key.as_bytes()) {
@@ -262,7 +233,6 @@ mod tests {
         }
         assert!(found >= inserted);
     }
-
     #[test]
     fn a_full_filter_keeps_what_it_has() {
         let mut filter = CuckooFilter::new(64);
@@ -283,7 +253,6 @@ mod tests {
             assert!(filter.contains(element.as_bytes()));
         }
     }
-
     #[test]
     fn test_cuckoo_false_positive_rate() {
         let mut cf = CuckooFilter::new(10_000);
@@ -296,37 +265,30 @@ mod tests {
                 fps += 1;
             }
         }
-
         let fp_rate = fps as f64 / 5000.0;
         assert!(fp_rate < 0.05);
     }
-
     #[test]
     fn test_cuckoo_load_factor() {
         let mut cf = CuckooFilter::new(1000);
         assert_eq!(cf.load_factor(), 0.0);
-
         for i in 0..100 {
             cf.insert(format!("k{}", i).as_bytes());
         }
-
         let lf = cf.load_factor();
         assert!(lf > 0.0);
         assert!(lf < 1.0);
     }
-
     #[test]
     fn test_cuckoo_clear() {
         let mut cf = CuckooFilter::new(1000);
         cf.insert(b"a");
         cf.insert(b"b");
-
         cf.clear();
         assert_eq!(cf.count(), 0);
         assert!(!cf.contains(b"a"));
         assert!(!cf.contains(b"b"));
     }
-
     #[test]
     fn test_cuckoo_memory() {
         let cf = CuckooFilter::new(100_000);

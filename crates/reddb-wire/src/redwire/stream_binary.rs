@@ -349,7 +349,6 @@ pub fn encode_stream_fetch(req: &StreamFetchRequest) -> Result<Vec<u8>, StreamBi
     if req.auto_commit {
         flags |= READ_FLAG_AUTO_COMMIT;
     }
-
     let mut out = Vec::with_capacity(32 + req.stream.len());
     out.push(STREAM_BINARY_VERSION);
     out.push(flags);
@@ -549,7 +548,6 @@ pub fn encode_stream_subscribe(req: &StreamSubscribeRequest) -> Result<Vec<u8>, 
     }
     let prefetch = req.prefetch_credits.min(STREAM_SUBSCRIBE_MAX_PREFETCH);
     let max_batch = req.max_batch.clamp(1, STREAM_BINARY_MAX_BATCH as u16);
-
     let mut out = Vec::with_capacity(32 + req.stream.len());
     out.push(STREAM_BINARY_VERSION);
     out.push(flags);
@@ -947,7 +945,6 @@ fn ensure_eof(bytes: &[u8], pos: usize) -> Result<(), StreamBinaryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn round_trips_append_all_payload_kinds() {
         let req = StreamAppendRequest {
@@ -1022,7 +1019,6 @@ mod tests {
         let encoded = encode_stream_append(&req).expect("");
         let decoded = decode_stream_append(&encoded).expect("");
         assert_eq!(decoded, req);
-
         let receipts = vec![
             StreamAppendReceiptWire {
                 partition: 0,
@@ -1040,7 +1036,6 @@ mod tests {
         let enc_ok = encode_stream_append_ok(&receipts).expect("");
         assert_eq!(decode_stream_append_ok(&enc_ok).expect(""), receipts);
     }
-
     #[test]
     fn round_trips_fetch_commit_and_subscribe() {
         let fetch = StreamFetchRequest {
@@ -1056,7 +1051,6 @@ mod tests {
         };
         let enc_fetch = encode_stream_fetch(&fetch).expect("");
         assert_eq!(decode_stream_fetch(&enc_fetch).expect(""), fetch);
-
         let resp = StreamFetchResponse {
             events: vec![BinaryStreamEvent {
                 partition: 1,
@@ -1070,7 +1064,6 @@ mod tests {
         };
         let enc_resp = encode_stream_fetch_response(&resp).expect("");
         assert_eq!(decode_stream_fetch_response(&enc_resp).expect(""), resp);
-
         let commit = StreamCommitOffsetRequest {
             stream: "orders".to_string(),
             group: "billing".to_string(),
@@ -1080,7 +1073,6 @@ mod tests {
         };
         let enc_commit = encode_stream_commit_offset(&commit).expect("");
         assert_eq!(decode_stream_commit_offset(&enc_commit).expect(""), commit);
-
         let sub = StreamSubscribeRequest {
             stream: "orders".to_string(),
             partition: None,

@@ -132,17 +132,14 @@ fn install_panic_injector(point: InjectionPoint) -> Arc<PanicOnce> {
 fn crash_before_index_commit_recovers_via_wal_replay() {
     let _serial = injector_test_lock().lock();
     let path = db_path("before-index-commit");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         insert_vector(&rt, "cx", "survivor", &synth_vector(0));
-
         let _injector = install_panic_injector(InjectionPoint::BeforeIndexCommit);
         let _ = try_insert_vector(&rt, "cx", "recovered", &synth_vector(1));
         install(None);
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let hits = search_contents(&rt, "cx", &synth_vector(1), 5);
     assert!(hits.iter().any(|c| c == "recovered"));
@@ -152,7 +149,6 @@ fn crash_before_index_commit_recovers_via_wal_replay() {
 fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
     let _serial = injector_test_lock().lock();
     let path = db_path("mid-checkpoint");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
@@ -166,7 +162,6 @@ fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
         });
         install(None);
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let hits = search_contents(&rt, "cx", &synth_vector(0), 8);
     for i in 0..5 {
@@ -180,7 +175,6 @@ fn crash_in_partial_tail_recovers_to_clean_boundary() {
     let _serial = injector_test_lock().lock();
     let path = db_path("partial-tail");
     let n = 33;
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
@@ -191,7 +185,6 @@ fn crash_in_partial_tail_recovers_to_clean_boundary() {
         let _ = try_insert_vector(&rt, "cx", "tail-killed", &synth_vector(n));
         install(None);
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let hits = search_contents(&rt, "cx", &synth_vector(0), 64);
     for i in 0..n {

@@ -56,7 +56,6 @@ fn automatic_columnar_skips_tiny_chunks_until_they_cross_the_floor() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.execute_query("CREATE HYPERTABLE tiny TIME_COLUMN ts CHUNK_INTERVAL '1h'")
         .expect("");
-
     for (ts, value) in &POINTS[..3] {
         rt.execute_query(&format!(
             "INSERT INTO tiny (ts, value) VALUES ({ts}, {value})"
@@ -65,7 +64,6 @@ fn automatic_columnar_skips_tiny_chunks_until_they_cross_the_floor() {
     }
     assert_eq!(rt.seal_hypertable_chunks("tiny").expect(""), 0);
     assert_eq!(rt.columnar_chunk_count("tiny"), 0);
-
     for (ts, value) in &POINTS[3..4] {
         rt.execute_query(&format!(
             "INSERT INTO tiny (ts, value) VALUES ({ts}, {value})"
@@ -85,7 +83,6 @@ fn automatic_columnar_uses_configured_projection_size_floor() {
         "CREATE HYPERTABLE custom_floor TIME_COLUMN ts CHUNK_INTERVAL '1h'",
         "custom_floor",
     );
-
     assert_eq!(rt.seal_hypertable_chunks("custom_floor").expect(""), 1);
     assert_eq!(rt.columnar_chunk_count("custom_floor"), 1);
 }

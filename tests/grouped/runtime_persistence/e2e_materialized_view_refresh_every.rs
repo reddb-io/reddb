@@ -21,7 +21,6 @@ fn wait_for_refresh(rt: &RedDBRuntime, name: &str) {
 fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
     let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
-
     q.exec("CREATE TABLE signups (id INTEGER, name TEXT)");
     q.exec("INSERT INTO signups (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
     q.execute(ExecuteQueryInput {
@@ -30,7 +29,6 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
             .into(),
     })
     .expect("");
-
     wait_for_refresh(&rt, "daily_signups");
     let result = q
         .execute(ExecuteQueryInput {
@@ -56,12 +54,10 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
 fn refresh_failure_preserves_prior_content_and_records_error() {
     let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
-
     q.exec("CREATE TABLE t (id INTEGER)");
     q.exec("INSERT INTO t (id) VALUES (1), (2)");
     q.exec("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t");
     q.exec("REFRESH MATERIALIZED VIEW mv");
-
     let prior = rt
         .materialized_view_metadata()
         .into_iter()
@@ -72,7 +68,6 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
     q.exec("DROP TABLE t");
     let err = q.exec_err("REFRESH MATERIALIZED VIEW mv");
     let _ = err.to_string();
-
     let after = rt
         .materialized_view_metadata()
         .into_iter()
@@ -86,11 +81,9 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
 fn drop_materialized_view_cleans_up_scheduled_task() {
     let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
-
     q.exec("CREATE TABLE t (id INTEGER)");
     q.exec("INSERT INTO t (id) VALUES (1)");
     q.exec("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 100 ms");
-
     wait_for_refresh(&rt, "mv");
     q.exec("DROP MATERIALIZED VIEW mv");
     let after = rt.materialized_view_metadata();

@@ -22,11 +22,9 @@ impl AlignedBlock {
         let ptr = NonNull::new(raw).expect("aligned alloc must not return null");
         Self { ptr, layout }
     }
-
     fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
     }
-
     fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
     }
@@ -73,31 +71,24 @@ impl BlockedCodeStorage {
             scales: Vec::new(),
         }
     }
-
     pub fn n_byte_groups(&self) -> usize {
         self.n_byte_groups
     }
-
     pub fn n_blocks(&self) -> usize {
         self.blocks.len()
     }
-
     pub fn n_vectors(&self) -> usize {
         self.lanes_filled.iter().map(|&n| n as usize).sum()
     }
-
     pub fn block_lanes_filled(&self, block_idx: usize) -> usize {
         self.lanes_filled[block_idx] as usize
     }
-
     pub fn block_codes(&self, block_idx: usize) -> &[u8] {
         self.blocks[block_idx].as_slice()
     }
-
     pub fn lane_scale(&self, block_idx: usize, lane: usize) -> f32 {
         self.scales[block_idx][lane]
     }
-
     pub fn heap_bytes(&self) -> usize {
         let block_bytes: usize = self.blocks.iter().map(|b| b.layout.size()).sum();
         block_bytes
@@ -105,7 +96,6 @@ impl BlockedCodeStorage {
             + self.lanes_filled.capacity() * std::mem::size_of::<u8>()
             + self.scales.capacity() * std::mem::size_of::<[f32; BLOCK_LANES]>()
     }
-
     pub fn append(&mut self, packed: &[u8], scale: f32) -> BlockHandle {
         assert_eq!(
             packed.len(),
@@ -130,7 +120,6 @@ impl BlockedCodeStorage {
             lane: placement.lane,
         }
     }
-
     pub fn decode_lane(&self, block_idx: usize, lane: usize) -> Vec<u8> {
         let (perm_pos, half) = lane_to_perm(lane);
         let buf = self.blocks[block_idx].as_slice();
@@ -148,7 +137,6 @@ impl BlockedCodeStorage {
         }
         out
     }
-
     fn write_lane(&mut self, block_idx: usize, lane: usize, packed: &[u8]) {
         let (perm_pos, half) = lane_to_perm(lane);
         let buf = self.blocks[block_idx].as_mut_slice();
@@ -183,7 +171,6 @@ fn lane_to_perm(lane: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn synth_packed(seed: usize, n_byte_groups: usize) -> Vec<u8> {
         (0..n_byte_groups)
             .map(|g| {
@@ -193,7 +180,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn round_trip_matches_original_for_required_sizes() {
         let n_byte_groups = 7;
@@ -210,14 +196,12 @@ mod tests {
             assert_eq!(storage.n_vectors(), n);
             let expected_blocks = n.div_ceil(BLOCK_LANES);
             assert_eq!(storage.n_blocks(), expected_blocks);
-
             for i in 0..n {
                 let decoded = storage.decode_lane(i / BLOCK_LANES, i % BLOCK_LANES);
                 assert_eq!(decoded, originals[i]);
             }
         }
     }
-
     #[test]
     fn block_codes_slices_are_aligned_to_simd_alignment() {
         let n_byte_groups = 5;
@@ -232,7 +216,6 @@ mod tests {
             assert_eq!((slice.as_ptr() as usize) % SIMD_ALIGN, 0);
         }
     }
-
     #[test]
     fn unused_lanes_in_partial_block_decode_to_zero_bytes() {
         let n_byte_groups = 3;

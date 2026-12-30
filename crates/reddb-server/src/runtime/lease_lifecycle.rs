@@ -62,16 +62,13 @@ impl LeaseLifecycle {
             claim_hook: None,
         }
     }
-
     pub fn with_claim_hook(mut self, hook: ClaimHook) -> Self {
         self.claim_hook = Some(hook);
         self
     }
-
     pub fn is_held(&self) -> bool {
         self.write_gate.lease_state() == LeaseGateState::Held
     }
-
     pub fn with_snapshot_publication(
         mut self,
         publication: Arc<crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore>,
@@ -81,27 +78,21 @@ impl LeaseLifecycle {
         self.initial_snapshot_path = Some(initial_snapshot_path.into());
         self
     }
-
     pub fn holder_id(&self) -> &str {
         &self.holder_id
     }
-
     pub fn database_key(&self) -> &str {
         &self.database_key
     }
-
     pub fn ttl_ms(&self) -> u64 {
         self.ttl_ms
     }
-
     pub(crate) fn refresh_delay(&self) -> Duration {
         self.write_gate.lease_remaining() / 3
     }
-
     pub fn current_lease(&self) -> Option<WriterLease> {
         self.current.lock().expect("poisoned lease mutex").clone()
     }
-
     pub fn try_acquire(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
@@ -195,7 +186,6 @@ impl LeaseLifecycle {
             }
         }
     }
-
     pub fn publish_snapshot(
         &self,
         prepare_snapshot: impl FnOnce() -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile>,
@@ -215,7 +205,6 @@ impl LeaseLifecycle {
         }
         Ok(true)
     }
-
     pub fn held_lease_for_publication(&self) -> RedDBResult<WriterLease> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         if self.write_gate.lease_state() != LeaseGateState::Held {
@@ -232,12 +221,10 @@ impl LeaseLifecycle {
                 RedDBError::read_only("snapshot publication requires an acquired writer lease")
             })
     }
-
     pub fn mark_publication_fenced(&self, reason: &str) {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.on_refresh_lost(reason);
     }
-
     pub fn refresh(&self) -> RedDBResult<()> {
         let mut pause = FIRST_REFRESH_PAUSE;
         while !self.try_refresh(pause)? {
@@ -246,7 +233,6 @@ impl LeaseLifecycle {
         }
         Ok(())
     }
-
     fn try_refresh(&self, pause: Duration) -> RedDBResult<bool> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         let deadline = self.request_deadline()?;
@@ -287,7 +273,6 @@ impl LeaseLifecycle {
             }
         }
     }
-
     pub(crate) fn note_clean_stop(&self) {
         let Some(publication) = &self.snapshot_publication else {
             return;
@@ -300,7 +285,6 @@ impl LeaseLifecycle {
             );
         }
     }
-
     pub fn release(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
@@ -344,7 +328,6 @@ impl LeaseLifecycle {
             }
         }
     }
-
     fn request_deadline(&self) -> RedDBResult<Instant> {
         let ttl = self
             .ttl_ms
@@ -355,7 +338,6 @@ impl LeaseLifecycle {
             .checked_add(Duration::from_millis(ttl))
             .ok_or_else(|| RedDBError::invalid_op("writer lease TTL is too large"))
     }
-
     fn on_refresh_lost(&self, err: impl std::fmt::Display) {
         tracing::error!(
             target: "reddb::serverless::lease",
@@ -435,7 +417,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
     fn temp_prefix(tag: &str) -> PathBuf {
         let mut p = PathBuf::from(std::env::temp_dir());
         p.push(format!(
@@ -446,7 +427,6 @@ mod tests {
         std::fs::create_dir_all(&p).unwrap();
         p
     }
-
     fn build_lifecycle(
         tag: &str,
     ) -> (
@@ -460,7 +440,6 @@ mod tests {
             build_lifecycle_with_term(tag, 1);
         (lifecycle, write_gate, audit_log, drain_counter, prefix)
     }
-
     fn build_lifecycle_with_term(
         tag: &str,
         initial_term: u64,
@@ -508,7 +487,6 @@ mod tests {
             prefix,
         )
     }
-
     enum Write {
         Lost,
         AnswerLost,
@@ -522,11 +500,9 @@ mod tests {
         writes: Mutex<VecDeque<Write>>,
         late: Mutex<Option<(Vec<u8>, ConditionalPut)>>,
     }
-
     fn no_answer<T>() -> Result<T, BackendError> {
         Err(BackendError::Transport("no answer".into()))
     }
-
     impl RemoteBackend for BadLine {
         fn name(&self) -> &str {
             "bad-line"
@@ -547,7 +523,6 @@ mod tests {
             LocalBackend.list(prefix)
         }
     }
-
     impl AtomicRemoteBackend for BadLine {
         fn object_version(&self, key: &str) -> Result<Option<BackendObjectVersion>, BackendError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
@@ -610,7 +585,6 @@ mod tests {
             LocalBackend.delete_conditional(key, condition)
         }
     }
-
     struct OnBadLine {
         lifecycle: Arc<LeaseLifecycle>,
         line: Arc<BadLine>,
@@ -618,7 +592,6 @@ mod tests {
         drained: Arc<AtomicUsize>,
         prefix: PathBuf,
     }
-
     fn on_bad_line(tag: &str, ttl_ms: u64) -> OnBadLine {
         let (mut lifecycle, gate, _audit, drained, prefix) = build_lifecycle(tag);
         let line = Arc::new(BadLine::default());
@@ -638,7 +611,6 @@ mod tests {
             prefix,
         }
     }
-
     impl OnBadLine {
         fn assert_kept(&self) {
             assert_eq!(self.gate.lease_state(), LeaseGateState::Held);
@@ -647,20 +619,17 @@ mod tests {
             assert_eq!(published, self.lifecycle.current_lease());
             assert_eq!(published.expect("").holder_id, "writer-1");
         }
-
         fn assert_lost(&self) {
             assert_eq!(self.gate.lease_state(), LeaseGateState::NotHeld);
             assert_eq!(self.drained.load(Ordering::SeqCst), 1);
             assert!(self.lifecycle.current_lease().is_none());
         }
     }
-
     impl Drop for OnBadLine {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.prefix);
         }
     }
-
     #[test]
     fn a_failed_request_does_not_cost_the_lease() {
         let server = on_bad_line("one-failure", 60_000);
@@ -671,12 +640,10 @@ mod tests {
         server.assert_kept();
         let after = server.lifecycle.current_lease().expect("");
         assert!(after.expires_at_ms > before.expires_at_ms);
-
         server.line.writes.lock().unwrap().push_back(Write::Lost);
         server.lifecycle.refresh().expect("");
         server.assert_kept();
     }
-
     #[test]
     fn a_store_that_stays_away_costs_the_lease_at_its_deadline() {
         let server = on_bad_line("no-store", 1_500);
@@ -692,7 +659,6 @@ mod tests {
         assert!(server.line.reads.load(Ordering::SeqCst) >= 3);
         assert!(took >= left / 3);
     }
-
     #[test]
     fn a_refresh_that_arrived_without_an_answer_is_its_own() {
         let server = on_bad_line("answer-lost", 60_000);
@@ -705,7 +671,6 @@ mod tests {
         }
         assert_eq!(server.lifecycle.current_lease().unwrap().generation, 1);
     }
-
     #[test]
     fn another_holder_ends_the_tries_at_once() {
         let server = on_bad_line("second-holder", 60_000);
@@ -721,7 +686,6 @@ mod tests {
         let published = server.lifecycle.store.current("main").unwrap().unwrap();
         assert_eq!(published.holder_id, "writer-2");
     }
-
     fn http_store(silent: Arc<AtomicUsize>) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
@@ -797,7 +761,6 @@ mod tests {
         });
         url
     }
-
     #[test]
     fn a_store_that_is_silent_for_a_while_does_not_cost_the_lease() {
         use crate::storage::backend::{AtomicHttpBackend, HttpBackendConfig};
@@ -819,7 +782,6 @@ mod tests {
         );
         lifecycle.try_acquire().expect("");
         let before = lifecycle.current_lease().expect("");
-
         silent.store(1, Ordering::SeqCst);
         let started = Instant::now();
         lifecycle.refresh().expect("");
@@ -832,7 +794,6 @@ mod tests {
         assert_eq!(lifecycle.store.current("main").expect(""), Some(after));
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn a_stop_does_not_wait_for_the_tries() {
         let server = on_bad_line("stop", 60_000);
@@ -852,7 +813,6 @@ mod tests {
         assert_eq!(server.gate.lease_state(), LeaseGateState::NotHeld);
         assert_eq!(server.drained.load(Ordering::SeqCst), 0);
     }
-
     #[test]
     fn long_snapshot_upload_never_costs_the_lease() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("long-upload");
@@ -894,7 +854,6 @@ mod tests {
         assert_eq!(drain.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn acquire_flips_gate_to_held_and_records_audit() {
         let (lifecycle, gate, audit, drain, prefix) = build_lifecycle("acquire");
@@ -908,7 +867,6 @@ mod tests {
         assert!(body.contains("\"outcome\":\"success\""));
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn successor_acquire_cannot_leave_expired_predecessor_writable() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("expiry");
@@ -933,7 +891,6 @@ mod tests {
         lifecycle.store.release(&successor).expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn refresh_cannot_reopen_a_released_gate() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("release-race");
@@ -946,7 +903,6 @@ mod tests {
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn renewal_installs_a_new_local_deadline() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("renewal");
@@ -958,7 +914,6 @@ mod tests {
         lifecycle.release().expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn minimum_configured_ttl_schedules_refresh_before_expiry() {
         let (mut lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("short-ttl");
@@ -972,7 +927,6 @@ mod tests {
         lifecycle.release().expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn local_deadline_accounts_for_backend_timestamp_quantization() {
         let (mut lifecycle, _gate, _audit, _drain, prefix) = build_lifecycle("quantization");
@@ -983,7 +937,6 @@ mod tests {
         assert!(deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(999));
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn delayed_acquire_response_never_opens_admission() {
         let (mut lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("delayed-acquire");
@@ -998,7 +951,6 @@ mod tests {
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn acquire_stamps_current_replication_term() {
         let (lifecycle, _gate, _audit, _drain, _term, prefix) =
@@ -1007,7 +959,6 @@ mod tests {
         assert_eq!(lifecycle.current_lease().unwrap().term, 7);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn release_flips_gate_to_not_held_and_clears_inner_state() {
         let (lifecycle, gate, audit, _drain, prefix) = build_lifecycle("release");
@@ -1020,7 +971,6 @@ mod tests {
         assert!(body.contains("lease/release"));
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn release_is_idempotent_when_no_lease_held() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("release-idem");
@@ -1028,7 +978,6 @@ mod tests {
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn refresh_without_acquire_keeps_gate_closed() {
         let (lifecycle, gate, _audit, drain, prefix) = build_lifecycle("refresh-noop");
@@ -1041,16 +990,13 @@ mod tests {
         assert_eq!(drain.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn refresh_fences_when_current_term_advances() {
         let (lifecycle, gate, _audit, drain, current_term, prefix) =
             build_lifecycle_with_term("refresh-stale-term", 4);
         lifecycle.try_acquire().unwrap();
         current_term.store(5, Ordering::SeqCst);
-
         let err = lifecycle.refresh().unwrap_err();
-
         match err {
             RedDBError::Internal(msg) => assert_eq!(msg, "writer lease lost"),
             other => panic!("{other:?}"),
@@ -1060,7 +1006,6 @@ mod tests {
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn admin_promote_lease_audits_success() {
         let prefix = temp_prefix("admin-ok");
@@ -1076,7 +1021,6 @@ mod tests {
         assert!(body.contains("\"outcome\":\"success\""));
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn admin_promote_lease_does_not_flip_a_separate_gate() {
         let prefix = temp_prefix("admin-no-gate");

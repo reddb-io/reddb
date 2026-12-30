@@ -18,37 +18,30 @@ fn public_surface_contract_matrix_has_required_contract_shape() {
     assert!(MATRIX.contains("## Public Promise Matrix"));
     assert!(MATRIX.contains("## Feedback Scenario Coverage"));
     assert!(MATRIX.contains("## Non-Public Inputs"));
-
     let rows = parse_promise_rows();
     assert!(!rows.is_empty());
-
     let mut ids = HashSet::new();
     let mut failures = Vec::new();
-
     for row in &rows {
         if !ids.insert(row.id) {
             failures.push(format!("duplicate promise id `{}`", row.id));
         }
-
         if !matches!(
             row.status,
             "passing" | "failing" | "missing test coverage" | "intentionally unsupported"
         ) {
             failures.push(format!("{} has invalid status `{}`", row.id, row.status));
         }
-
         if !matches!(
             row.layer,
             "runtime/parser" | "HTTP" | "persistence" | "transport smoke" | "SDK"
         ) {
             failures.push(format!("{} has invalid layer `{}`", row.id, row.layer));
         }
-
         if row.evidence.trim().is_empty() {
             failures.push(format!("{} has no evidence or next action", row.id));
         }
     }
-
     for required_source in required_public_sources() {
         if !rows.iter().any(|row| row.source.contains(required_source)) {
             failures.push(format!(
@@ -56,7 +49,6 @@ fn public_surface_contract_matrix_has_required_contract_shape() {
             ));
         }
     }
-
     assert!(failures.is_empty());
 }
 
@@ -68,14 +60,12 @@ fn public_surface_contract_matrix_represents_every_feedback_scenario() {
         .filter_map(|line| line.trim_matches('|').split('|').next())
         .map(str::trim)
         .collect();
-
     let mut missing = Vec::new();
     for required in required_feedback_ids() {
         if !ids.contains(required) {
             missing.push(*required);
         }
     }
-
     assert!(missing.is_empty());
 }
 
@@ -90,7 +80,6 @@ fn parse_promise_rows() -> Vec<PromiseRow<'static>> {
 fn parse_promise_row(line: &'static str) -> PromiseRow<'static> {
     let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
     assert_eq!(cells.len(), 7);
-
     PromiseRow {
         id: cells[0],
         source: cells[1],

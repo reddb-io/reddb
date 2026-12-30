@@ -6,9 +6,7 @@ fn update_on_unindexed_table_works() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, v INT)");
     exec(&rt, "INSERT INTO t (id, v) VALUES (1, 10), (2, 20)");
-
     exec(&rt, "UPDATE t SET v = 99 WHERE id = 1");
-
     let r = rt.exec("SELECT v FROM t");
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("Integer(99)"));

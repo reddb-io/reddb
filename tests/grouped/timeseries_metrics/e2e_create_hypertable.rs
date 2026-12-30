@@ -89,7 +89,6 @@ fn drop_hypertable_removes_registry_entry() {
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
     let db = rt.db();
     assert!(db.hypertables().get("metrics").is_some());
-
     q.exec("DROP HYPERTABLE metrics");
     let db = rt.db();
     assert!(db.hypertables().get("metrics").is_none());
@@ -107,7 +106,6 @@ fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
     assert_eq!(spec.time_column, "timestamp");
     assert_eq!(spec.chunk_interval_ns, 86_400_000_000_000);
     assert_eq!(spec.default_ttl_ns, Some(30 * 86_400_000_000_000));
-
     let chunks = db.hypertables().show_chunks("legacy");
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].row_count, 1);
@@ -127,7 +125,6 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
             .into(),
     })
     .expect("");
-
     let rows = q
         .execute(ExecuteQueryInput {
             query:
@@ -137,16 +134,13 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
         })
         .expect("");
     assert_eq!(rows.result.records.len(), 2);
-
     let tag_filtered = q
         .exec("SELECT metric, value, timestamp, tags FROM cpu WHERE tags.host = 'srv1' ORDER BY timestamp ASC");
     assert_eq!(tag_filtered.result.records.len(), 2);
-
     let db = rt.db();
     let chunks = db.hypertables().show_chunks("cpu");
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].row_count, 4);
-
     assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 1);
     assert_eq!(rt.columnar_chunk_count("cpu"), 1);
     assert_eq!(

@@ -22,7 +22,6 @@ impl BinOp {
     pub fn is_distinctness_comparison(self) -> bool {
         matches!(self, Self::IsDistinctFrom | Self::IsNotDistinctFrom)
     }
-
     pub fn precedence(self) -> u8 {
         match self {
             BinOp::Or => 10,
@@ -39,7 +38,6 @@ impl BinOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn precedence_groups_match_parser_contract() {
         assert_eq!(BinOp::Or.precedence(), 10);

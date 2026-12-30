@@ -15,11 +15,9 @@ impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, false)
     }
-
     pub fn open_for_wal_recovery(path: &Path) -> Result<Self> {
         Self::open_inner(path, true)
     }
-
     fn open_inner(path: &Path, allow_unified_wal: bool) -> Result<Self> {
         let canonical_path = path.canonicalize()?;
         let path = canonical_path.as_path();
@@ -169,7 +167,6 @@ impl Source {
         }
         Ok(source)
     }
-
     pub fn install_tree_proofs(
         &self,
         proofs: Option<Arc<f::page_proof::CatalogProofs>>,
@@ -179,7 +176,6 @@ impl Source {
             "catalog tree generation changed under the source lock",
         )
     }
-
     pub fn tree(self: &Arc<Self>, root: u32) -> Result<BTree<Source>> {
         let proofs = self
             .tree_proofs
@@ -196,7 +192,6 @@ impl Source {
             _ => Ok(BTree::with_root(Arc::clone(self), root)),
         }
     }
-
     pub fn claim_published_tree(self: &Arc<Self>, root: u32) -> Result<bool> {
         let Some(pages) = self.tree(root)?.published_owned_pages()? else {
             return Ok(false);
@@ -206,7 +201,6 @@ impl Source {
         }
         Ok(true)
     }
-
     pub fn raw_page(&self, id: u32, checksum: bool) -> Result<Page> {
         ensure(
             id < self.header.page_count,
@@ -382,7 +376,6 @@ impl PageStore for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn read_locked_source_excludes_writer_until_drop() {
         let directory = tempfile::tempdir().expect("");
@@ -391,7 +384,6 @@ mod tests {
             let pager = Pager::open_default(&path).expect("");
             pager.sync().expect("");
         }
-
         let source = Source::open(&path).expect("");
         let writer = OpenOptions::new()
             .read(true)
@@ -399,7 +391,6 @@ mod tests {
             .open(&path)
             .expect("");
         assert!(writer.try_lock().is_err());
-
         drop(source);
         writer.try_lock().expect("");
         writer.unlock().expect("");

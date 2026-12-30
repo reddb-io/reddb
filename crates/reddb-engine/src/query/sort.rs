@@ -31,7 +31,6 @@ impl SortKey {
             nulls: NullsOrder::Last,
         }
     }
-
     pub fn desc(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -39,17 +38,14 @@ impl SortKey {
             nulls: NullsOrder::Last,
         }
     }
-
     pub fn nulls_first(mut self) -> Self {
         self.nulls = NullsOrder::First;
         self
     }
-
     pub fn nulls_last(mut self) -> Self {
         self.nulls = NullsOrder::Last;
         self
     }
-
     pub fn compare(&self, a: &Value, b: &Value) -> Ordering {
         match (a, b) {
             (Value::Null, Value::Null) => Ordering::Equal,
@@ -81,30 +77,24 @@ impl OrderBy {
     pub fn new() -> Self {
         Self { keys: Vec::new() }
     }
-
     pub fn asc(mut self, column: impl Into<String>) -> Self {
         self.keys.push(SortKey::asc(column));
         self
     }
-
     pub fn desc(mut self, column: impl Into<String>) -> Self {
         self.keys.push(SortKey::desc(column));
         self
     }
-
     pub fn then(mut self, key: SortKey) -> Self {
         self.keys.push(key);
         self
     }
-
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
-
     pub fn keys(&self) -> &[SortKey] {
         &self.keys
     }
-
     pub fn compare<R>(&self, a: &R, b: &R, get_value: impl Fn(&R, &str) -> Value) -> Ordering {
         for key in &self.keys {
             let val_a = get_value(a, &key.column);
@@ -116,14 +106,12 @@ impl OrderBy {
         }
         Ordering::Equal
     }
-
     pub fn sort_rows<R>(&self, rows: &mut [R], get_value: impl Fn(&R, &str) -> Value) {
         if self.is_empty() {
             return;
         }
         rows.sort_by(|a, b| self.compare(a, b, &get_value));
     }
-
     pub fn dispatch_sort<R>(
         &self,
         rows: Vec<R>,
@@ -150,7 +138,6 @@ impl OrderBy {
             (_, None) => self.incremental_sort_top_k(rows, prefix_keys, usize::MAX, get_value),
         }
     }
-
     pub fn incremental_sort_top_k<R>(
         &self,
         rows: Vec<R>,
@@ -172,7 +159,6 @@ impl OrderBy {
             out.truncate(k);
             return out;
         }
-
         let suffix_keys = &self.keys[prefix_keys..];
         let prefix_slice = &self.keys[..prefix_keys];
         let mut out: Vec<R> = Vec::with_capacity(k);
@@ -212,7 +198,6 @@ impl OrderBy {
             true
         };
         let get_value_dyn: &dyn Fn(&R, &str) -> Value = &get_value;
-
         for row in rows {
             if let Some(first) = group.first() {
                 if !prefix_eq(first, &row) && flush(&mut group, &mut out, get_value_dyn) {
@@ -224,7 +209,6 @@ impl OrderBy {
         flush(&mut group, &mut out, get_value_dyn);
         out
     }
-
     pub fn referenced_columns(&self) -> Vec<&str> {
         self.keys.iter().map(|k| k.column.as_str()).collect()
     }
@@ -243,31 +227,25 @@ impl QueryLimits {
             offset: 0,
         }
     }
-
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn offset(mut self, n: usize) -> Self {
         self.offset = n;
         self
     }
-
     pub fn apply<T>(&self, mut items: Vec<T>) -> Vec<T> {
         if self.offset >= items.len() {
             return Vec::new();
         }
-
         let start = self.offset;
         let end = match self.limit {
             Some(limit) => (start + limit).min(items.len()),
             None => items.len(),
         };
-
         items.drain(start..end).collect()
     }
-
     pub fn apply_iter<T: 'static, I: Iterator<Item = T> + 'static>(
         &self,
         iter: I,
@@ -278,7 +256,6 @@ impl QueryLimits {
             None => Box::new(iter),
         }
     }
-
     pub fn range(&self, total: usize) -> std::ops::Range<usize> {
         let start = self.offset.min(total);
         let end = match self.limit {
@@ -306,7 +283,6 @@ impl<T> TopK<T> {
             compare: Box::new(compare),
         }
     }
-
     pub fn push(&mut self, item: T) {
         self.items.push(item);
         self.items.sort_by(&self.compare);
@@ -314,19 +290,15 @@ impl<T> TopK<T> {
             self.items.pop();
         }
     }
-
     pub fn items(&self) -> &[T] {
         &self.items
     }
-
     pub fn into_items(self) -> Vec<T> {
         self.items
     }
-
     pub fn len(&self) -> usize {
         self.items.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -335,11 +307,9 @@ impl<T> TopK<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_sort_key_asc() {
         let key = SortKey::asc("age");
-
         assert_eq!(
             key.compare(&Value::Integer(25), &Value::Integer(30)),
             Ordering::Less
@@ -353,7 +323,6 @@ mod tests {
             Ordering::Equal
         );
     }
-
     #[test]
     fn test_sort_key_desc() {
         let key = SortKey::desc("age");
@@ -366,11 +335,9 @@ mod tests {
             Ordering::Less
         );
     }
-
     #[test]
     fn test_sort_key_nulls_first() {
         let key = SortKey::asc("age").nulls_first();
-
         assert_eq!(
             key.compare(&Value::Null, &Value::Integer(30)),
             Ordering::Less
@@ -380,11 +347,9 @@ mod tests {
             Ordering::Greater
         );
     }
-
     #[test]
     fn test_sort_key_nulls_last() {
         let key = SortKey::asc("age").nulls_last();
-
         assert_eq!(
             key.compare(&Value::Null, &Value::Integer(30)),
             Ordering::Greater
@@ -394,7 +359,6 @@ mod tests {
             Ordering::Less
         );
     }
-
     #[test]
     fn test_order_by_single() {
         let order = OrderBy::new().asc("age");
@@ -406,23 +370,19 @@ mod tests {
                 _ => Value::Null,
             }
         };
-
         let mut rows = vec![
             ("Charlie".to_string(), 30),
             ("Alice".to_string(), 25),
             ("Bob".to_string(), 35),
         ];
-
         order.sort_rows(&mut rows, get_value);
         assert_eq!(rows[0].0, "Alice");
         assert_eq!(rows[1].0, "Charlie");
         assert_eq!(rows[2].0, "Bob");
     }
-
     #[test]
     fn test_order_by_multiple() {
         let order = OrderBy::new().asc("department").desc("salary");
-
         type Row = (String, String, i64);
         let get_value = |row: &Row, col: &str| -> Value {
             match col {
@@ -432,21 +392,18 @@ mod tests {
                 _ => Value::Null,
             }
         };
-
         let mut rows = vec![
             ("Alice".to_string(), "Engineering".to_string(), 100000),
             ("Bob".to_string(), "Engineering".to_string(), 120000),
             ("Charlie".to_string(), "Sales".to_string(), 90000),
             ("Diana".to_string(), "Engineering".to_string(), 110000),
         ];
-
         order.sort_rows(&mut rows, get_value);
         assert_eq!(rows[0].0, "Bob");
         assert_eq!(rows[1].0, "Diana");
         assert_eq!(rows[2].0, "Alice");
         assert_eq!(rows[3].0, "Charlie");
     }
-
     #[test]
     fn test_query_limits_apply() {
         let items: Vec<i32> = (0..10).collect();
@@ -459,44 +416,35 @@ mod tests {
         let empty = QueryLimits::none().offset(20).apply(items.clone());
         assert!(empty.is_empty());
     }
-
     #[test]
     fn test_query_limits_range() {
         let limits = QueryLimits::none().offset(5).limit(10);
-
         assert_eq!(limits.range(100), 5..15);
         assert_eq!(limits.range(8), 5..8);
         assert_eq!(limits.range(3), 3..3);
     }
-
     #[test]
     fn test_top_k() {
         let mut topk = TopK::new(3, |a: &i32, b: &i32| a.cmp(b));
-
         topk.push(5);
         topk.push(2);
         topk.push(8);
         topk.push(1);
         topk.push(9);
-
         let items = topk.into_items();
         assert_eq!(items, vec![1, 2, 5]);
     }
-
     #[test]
     fn test_top_k_desc() {
         let mut topk = TopK::new(3, |a: &i32, b: &i32| b.cmp(a));
-
         topk.push(5);
         topk.push(2);
         topk.push(8);
         topk.push(1);
         topk.push(9);
-
         let items = topk.into_items();
         assert_eq!(items, vec![9, 8, 5]);
     }
-
     #[test]
     fn test_compare_cross_type() {
         assert_eq!(
@@ -508,21 +456,17 @@ mod tests {
             Ordering::Less
         );
     }
-
     #[test]
     fn test_order_by_empty() {
         let order = OrderBy::new();
         assert!(order.is_empty());
-
         let mut rows = vec![3, 1, 2];
         order.sort_rows(&mut rows, |r, _| Value::Integer(*r));
         assert_eq!(rows, vec![3, 1, 2]);
     }
-
     #[test]
     fn test_sort_key_text() {
         let key = SortKey::asc("name");
-
         assert_eq!(
             key.compare(
                 &Value::text("Alice".to_string()),
@@ -531,7 +475,6 @@ mod tests {
             Ordering::Less
         );
     }
-
     #[test]
     fn test_sort_key_timestamp() {
         let key = SortKey::desc("created_at");

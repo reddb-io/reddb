@@ -47,7 +47,6 @@ fn flag_on_stores_body_as_binary_container() {
     enable_binary_body(&rt);
     rt.exec("CREATE DOCUMENT events");
     rt.exec(r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","attempts":2})"#);
-
     let bytes = body_bytes(&rt, "events");
     assert_eq!(&bytes[..4], RDOC_MAGIC);
 }
@@ -57,7 +56,6 @@ fn default_stores_body_as_binary_container() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT events");
     rt.exec(r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","attempts":2})"#);
-
     let bytes = body_bytes(&rt, "events");
     assert_eq!(&bytes[..4], RDOC_MAGIC);
 }
@@ -103,7 +101,6 @@ fn explicit_true_observable_behaviour_matches_default() {
         ));
         observed
     }
-
     assert_eq!(observe(false), observe(true));
 }
 
@@ -115,7 +112,6 @@ fn rich_types_survive_write_then_read() {
     rt.exec(
         r##"INSERT INTO assets DOCUMENT VALUES ({"email":"user@example.com","ipv4":"127.0.0.1","subnet":"10.0.0.0/8","color":"#DEADBE"})"##,
     );
-
     let bytes = body_bytes(&rt, "assets");
     assert_eq!(&bytes[..4], RDOC_MAGIC);
     for (field, expected) in [
@@ -137,7 +133,6 @@ fn update_set_keeps_binary_body_in_sync() {
     enable_binary_body(&rt);
     rt.exec("CREATE DOCUMENT users");
     rt.exec(r#"INSERT INTO users DOCUMENT VALUES ({"name":"Alice","tier":"free"})"#);
-
     rt.exec("UPDATE users SET tier = 'pro' WHERE name = 'Alice'");
     assert_eq!(&body_bytes(&rt, "users")[..4], RDOC_MAGIC);
     let col = rt.exec("SELECT tier FROM users");

@@ -321,7 +321,6 @@ operand.\n\n\
 | family / case | typed-expr | runtime-expr | runtime-filter | legacy-filter | compiled-filter | types-compare | runtime-compare | executor-compare |\n\
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
-
     for case in cases() {
         out.push_str("| ");
         out.push_str(case.family);
@@ -334,7 +333,6 @@ operand.\n\n\
         }
         out.push_str(" |\n");
     }
-
     out.push_str(
         "\n## Regeneration\n\n\
 After reviewing an intentional semantic change, regenerate with:\n\n\

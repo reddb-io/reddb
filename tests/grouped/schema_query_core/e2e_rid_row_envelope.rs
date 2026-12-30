@@ -81,17 +81,14 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
 fn row_select_and_returning_expose_public_rid_envelope() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE row_items (id INT, name TEXT)");
-
     let inserted = exec(
         &rt,
         "INSERT INTO row_items (id, name) VALUES (1, 'alpha') RETURNING *",
     );
     let inserted_rid = assert_row_envelope(only_record(&inserted), "row_items");
-
     let selected = exec(&rt, "SELECT * FROM row_items WHERE id = 1");
     let selected_rid = assert_row_envelope(only_record(&selected), "row_items");
     assert_eq!(selected_rid, inserted_rid);
-
     let updated = exec(
         &rt,
         &format!("UPDATE row_items SET name = 'beta' WHERE rid = {inserted_rid} RETURNING *"),
@@ -110,9 +107,7 @@ fn http_query_json_uses_rid_for_row_identity() {
     exec(&rt, "CREATE TABLE http_rows (id INT, name TEXT)");
     exec(&rt, "INSERT INTO http_rows (id, name) VALUES (1, 'alpha')");
     let addr = spawn_http(rt);
-
     let (status, body) = http_post_query(&addr, "SELECT * FROM http_rows WHERE id = 1");
-
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     assert!(body["result"]["columns"]
@@ -132,31 +127,26 @@ fn http_query_json_uses_rid_for_row_identity() {
 fn document_and_kv_reads_expose_public_rid_envelope() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT doc_items");
-
     let inserted_doc = exec(
         &rt,
         r#"INSERT INTO doc_items DOCUMENT VALUES ({"name":"alpha","score":7}) RETURNING *"#,
     );
     let doc_rid = assert_public_envelope(only_record(&inserted_doc), "doc_items", "document");
-
     let selected_doc = exec(&rt, "SELECT * FROM doc_items WHERE name = 'alpha'");
     assert_eq!(
         assert_public_envelope(only_record(&selected_doc), "doc_items", "document"),
         doc_rid
     );
-
     let inserted_kv = exec(
         &rt,
         "INSERT INTO kv_items KV (key, value) VALUES ('feature', 'enabled') RETURNING *",
     );
     let kv_rid = assert_public_envelope(only_record(&inserted_kv), "kv_items", "kv");
-
     let selected_kv = exec(&rt, "SELECT * FROM kv_items WHERE key = 'feature'");
     assert_eq!(
         assert_public_envelope(only_record(&selected_kv), "kv_items", "kv"),
         kv_rid
     );
-
     let kv_get = exec(&rt, "KV GET kv_items.feature");
     assert_eq!(
         assert_public_envelope(only_record(&kv_get), "kv_items", "kv"),

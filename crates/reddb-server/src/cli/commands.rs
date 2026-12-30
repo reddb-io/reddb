@@ -19,17 +19,14 @@ impl Flag {
             arg: None,
         }
     }
-
     pub fn with_short(mut self, short: char) -> Self {
         self.short = Some(short);
         self
     }
-
     pub fn with_default(mut self, default: &str) -> Self {
         self.default = Some(default.to_string());
         self
     }
-
     pub fn with_arg(mut self, arg: &str) -> Self {
         self.arg = Some(arg.to_string());
         self
@@ -167,7 +164,6 @@ pub fn flags_for_command(command: Option<&str>) -> Vec<FlagSchema> {
     if matches!(command, Some("dump")) {
         flags.retain(|flag| flag.long != "output" && flag.short != Some('o'));
     }
-
     if command == Some("admin") {
         flags.extend(admin_flags());
         return flags;
@@ -231,14 +227,11 @@ pub fn main_help_text() -> String {
 pub fn command_help_text(name: &str) -> Option<String> {
     let cmds = all_commands();
     let cmd = cmds.iter().find(|c| c.name == name)?;
-
     let mut out = String::with_capacity(512);
-
     out.push_str(&format!("red {} -- {}\n", cmd.name, cmd.summary));
     out.push('\n');
     out.push_str(&format!("Usage: {}\n", cmd.usage));
     out.push('\n');
-
     if !cmd.flags.is_empty() {
         out.push_str("Flags:\n");
         for flag in &cmd.flags {
@@ -271,7 +264,6 @@ pub fn command_help_text(name: &str) -> Option<String> {
         }
         out.push('\n');
     }
-
     Some(out)
 }
 
@@ -932,7 +924,6 @@ pub fn completion_global_flags() -> Vec<(&'static str, Option<char>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_all_commands_defined() {
         let cmds = all_commands();
@@ -955,7 +946,6 @@ mod tests {
             assert!(names.contains(&name));
         }
     }
-
     fn cmd_flags(name: &str) -> Vec<String> {
         all_commands()
             .into_iter()
@@ -966,7 +956,6 @@ mod tests {
             .map(|f| f.long)
             .collect()
     }
-
     #[test]
     fn test_inspect_has_flags() {
         let flags = cmd_flags("inspect");
@@ -974,7 +963,6 @@ mod tests {
             assert!(flags.iter().any(|x| x == f));
         }
     }
-
     #[test]
     fn test_server_has_flags() {
         let flags = cmd_flags("server");
@@ -989,7 +977,6 @@ mod tests {
             assert!(flags.iter().any(|x| x == f));
         }
     }
-
     #[test]
     fn test_server_help_text_lists_http_limit_flags() {
         let help = command_help_text("server").unwrap();
@@ -1004,7 +991,6 @@ mod tests {
             assert!(help.contains(s));
         }
     }
-
     #[test]
     fn test_replica_has_flags() {
         let flags = cmd_flags("replica");
@@ -1022,7 +1008,6 @@ mod tests {
             assert!(flags.iter().any(|x| x == f));
         }
     }
-
     #[test]
     fn test_main_help_text() {
         let help = main_help_text();
@@ -1039,7 +1024,6 @@ mod tests {
             assert!(help.contains(s));
         }
     }
-
     #[test]
     fn test_command_help_text() {
         let help = command_help_text("server").unwrap();
@@ -1047,7 +1031,6 @@ mod tests {
             assert!(help.contains(s));
         }
     }
-
     #[test]
     fn test_replica_command_help() {
         let help = command_help_text("replica").unwrap();
@@ -1055,7 +1038,6 @@ mod tests {
             assert!(help.contains(s));
         }
     }
-
     #[test]
     fn test_migrate_from_redis_command_help() {
         let help = command_help_text("migrate-from-redis").unwrap();
@@ -1068,7 +1050,6 @@ mod tests {
             assert!(help.contains(s));
         }
     }
-
     #[test]
     fn test_migrate_pager_zone_command_help() {
         let help = command_help_text("migrate-pager-zone").unwrap();
@@ -1076,26 +1057,22 @@ mod tests {
             assert!(help.contains(s));
         }
     }
-
     #[test]
     fn test_command_help_text_unknown() {
         assert!(command_help_text("nonexistent").is_none());
     }
-
     #[test]
     fn test_flag_builder() {
         let flag = Flag::new("output", "Output format")
             .with_short('o')
             .with_default("text")
             .with_arg("FORMAT");
-
         assert_eq!(flag.long, "output");
         assert_eq!(flag.short, Some('o'));
         assert_eq!(flag.description, "Output format");
         assert_eq!(flag.default, Some("text".to_string()));
         assert_eq!(flag.arg, Some("FORMAT".to_string()));
     }
-
     #[test]
     fn test_completion_domains() {
         let domains = completion_domains();
@@ -1104,7 +1081,6 @@ mod tests {
         assert!(names.contains(&"query"));
         assert!(names.contains(&"health"));
     }
-
     #[test]
     fn test_completion_global_flags() {
         let flags = completion_global_flags();

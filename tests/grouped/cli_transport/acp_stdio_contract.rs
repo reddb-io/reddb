@@ -39,7 +39,6 @@ impl AcpProcess {
                 }
             }
         });
-
         Self {
             child,
             stdin: Some(stdin),
@@ -47,14 +46,12 @@ impl AcpProcess {
             reader: Some(reader),
         }
     }
-
     fn send(&mut self, message: Value) {
         let stdin = self.stdin.as_mut().expect("");
         serde_json::to_writer(&mut *stdin, &message).expect("");
         stdin.write_all(b"\n").expect("");
         stdin.flush().expect("");
     }
-
     fn receive(&self) -> Value {
         let line = self.output.recv_timeout(RESPONSE_TIMEOUT).expect("");
         serde_json::from_str(&line).expect("")
@@ -96,7 +93,6 @@ fn red_acp_v1_process_matches_the_official_schema() {
     acp.send(request(1, "initialize", json!({ "protocolVersion": 1 })));
     let initialized = acp.receive();
     let _: v1::InitializeResponse = result(&initialized);
-
     acp.send(request(
         2,
         "session/new",
@@ -108,7 +104,6 @@ fn red_acp_v1_process_matches_the_official_schema() {
         .as_str()
         .expect("")
         .to_string();
-
     acp.send(request(
         3,
         "session/prompt",
@@ -123,7 +118,6 @@ fn red_acp_v1_process_matches_the_official_schema() {
     assert!(prompt_error["error"]["message"]
         .as_str()
         .is_some_and(|message| message.contains("no usable tokens")));
-
     acp.send(request(
         4,
         "session/close",
@@ -144,7 +138,6 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
         }),
     ));
     let _: v2::InitializeResponse = result(&acp.receive());
-
     let working_directory = cwd();
     acp.send(request(
         2,
@@ -157,12 +150,10 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
         .as_str()
         .expect("")
         .to_string();
-
     acp.send(request(3, "session/list", json!({})));
     let listed = acp.receive();
     let _: v2::ListSessionsResponse = result(&listed);
     assert_eq!(listed["result"]["sessions"][0]["sessionId"], session_id);
-
     acp.send(request(
         4,
         "session/resume",
@@ -173,7 +164,6 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
     let _: v2::UpdateSessionNotification =
         serde_json::from_value(resumed_state["params"].clone()).expect("");
     let _: v2::ResumeSessionResponse = result(&acp.receive());
-
     acp.send(request(
         5,
         "session/prompt",
@@ -183,7 +173,6 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
         }),
     ));
     let _: v2::PromptResponse = result(&acp.receive());
-
     let mut updates = Vec::new();
     for _ in 0..8 {
         let notification = acp.receive();
@@ -201,7 +190,6 @@ fn red_acp_v2_process_matches_the_official_schema_and_lifecycle() {
         }
     }
     assert_eq!(updates, ["state_update", "user_message", "state_update"]);
-
     acp.send(request(
         6,
         "session/close",

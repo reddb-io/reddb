@@ -22,7 +22,6 @@ impl ProjectionSchema {
     pub fn new(columns: Vec<ProjectionColumn>) -> Self {
         Self { columns }
     }
-
     fn width(&self) -> usize {
         self.columns.len()
     }
@@ -113,15 +112,12 @@ impl AppendOnlyCollection {
             last_lsn: 0,
         }
     }
-
     pub fn schema(&self) -> &ProjectionSchema {
         &self.schema
     }
-
     pub fn latest_lsn(&self) -> u64 {
         self.last_lsn
     }
-
     pub fn append(&mut self, lsn: u64, row: Row) -> Result<(), ProjectionError> {
         if row.len() != self.schema.width() {
             return Err(ProjectionError::RowWidth {
@@ -142,7 +138,6 @@ impl AppendOnlyCollection {
         self.rows.push(LsnRow { lsn, row });
         Ok(())
     }
-
     pub fn row_scan(&self, pinned_lsn: u64) -> Vec<Row> {
         self.rows
             .iter()
@@ -150,13 +145,11 @@ impl AppendOnlyCollection {
             .map(|r| r.row.clone())
             .collect()
     }
-
     fn rows_between(&self, after: u64, up_to: u64) -> impl Iterator<Item = &LsnRow> {
         self.rows
             .iter()
             .filter(move |r| r.lsn > after && r.lsn <= up_to)
     }
-
     fn next_visible_lsn_after(&self, after: u64, up_to: u64) -> Option<u64> {
         self.rows_between(after, up_to).next().map(|r| r.lsn)
     }
@@ -182,15 +175,12 @@ impl ProjectionManifest {
     pub fn last_materialized_lsn(&self) -> u64 {
         self.last_materialized_lsn
     }
-
     pub fn segments(&self) -> &[ProjectionSegmentEntry] {
         &self.segments
     }
-
     pub fn all_derived(&self) -> bool {
         self.segments.iter().all(|s| s.derived)
     }
-
     pub fn durable_entries(&self) -> impl Iterator<Item = &ProjectionSegmentEntry> {
         self.segments.iter().filter(|s| !s.derived)
     }
@@ -247,16 +237,13 @@ impl ColumnarProjection {
             next_segment_id: 1,
         }
     }
-
     pub fn manifest(&self) -> &ProjectionManifest {
         &self.manifest
     }
-
     pub fn drop_projection(&mut self) {
         self.segments.clear();
         self.manifest = ProjectionManifest::default();
     }
-
     pub fn rebuild_from_truth(
         &mut self,
         collection: &AppendOnlyCollection,
@@ -266,7 +253,6 @@ impl ColumnarProjection {
         self.drop_projection();
         self.emit_at_checkpoint(collection, checkpoint_lsn, budget)
     }
-
     pub fn emit_at_checkpoint(
         &mut self,
         collection: &AppendOnlyCollection,
@@ -276,7 +262,6 @@ impl ColumnarProjection {
         let watermark = self.manifest.last_materialized_lsn;
         let pending: Vec<&LsnRow> = collection.rows_between(watermark, checkpoint_lsn).collect();
         let available = pending.len() as u64;
-
         if available < budget.size_floor_rows.max(1) {
             return Ok(EmitOutcome {
                 segments_emitted: 0,
@@ -286,18 +271,15 @@ impl ColumnarProjection {
                 floor_skipped: available > 0,
             });
         }
-
         let to_materialize = available.min(budget.max_rows) as usize;
         let segment_rows = budget.segment_rows.max(1) as usize;
         let mut segments_emitted = 0usize;
-
         for chunk in pending[..to_materialize].chunks(segment_rows) {
             let entry = self.seal_segment(chunk)?;
             self.manifest.last_materialized_lsn = entry.last_lsn;
             self.manifest.segments.push(entry);
             segments_emitted += 1;
         }
-
         let rows_deferred = available - to_materialize as u64;
         Ok(EmitOutcome {
             segments_emitted,
@@ -307,7 +289,6 @@ impl ColumnarProjection {
             floor_skipped: false,
         })
     }
-
     fn seal_segment(
         &mut self,
         rows: &[&LsnRow],
@@ -324,7 +305,6 @@ impl ColumnarProjection {
                 encode_cell(dt, value, &mut column_bytes[idx])?;
             }
         }
-
         let inputs: Vec<ColumnInput<'_>> = self
             .schema
             .columns
@@ -349,7 +329,6 @@ impl ColumnarProjection {
         let sealed = reddb_crypto::encrypt_page(&self.key, segment_id as u32, &frame)
             .map_err(|e| ProjectionError::Envelope(e.to_string()))?;
         let sealed_crc32 = crc32fast::hash(&sealed);
-
         let entry = ProjectionSegmentEntry {
             segment_id,
             first_lsn,
@@ -364,14 +343,12 @@ impl ColumnarProjection {
         });
         Ok(entry)
     }
-
     pub fn analytical_scan(
         &self,
         collection: &AppendOnlyCollection,
         pinned_lsn: u64,
     ) -> Result<Vec<Row>, ProjectionError> {
         let columnar_ceiling = self.manifest.last_materialized_lsn.min(pinned_lsn);
-
         let mut out = Vec::new();
         let mut tail_start = 0u64;
         for stored in &self.segments {
@@ -390,7 +367,6 @@ impl ColumnarProjection {
         }
         Ok(out)
     }
-
     pub fn morsel_analytical_scan(
         &self,
         collection: &AppendOnlyCollection,
@@ -401,7 +377,6 @@ impl ColumnarProjection {
         let mut eligible: Vec<&StoredSegment> = Vec::new();
         let mut tail_start = 0u64;
         let mut materialized_rows = 0usize;
-
         for stored in &self.segments {
             if stored.entry.last_lsn > columnar_ceiling {
                 continue;
@@ -414,18 +389,15 @@ impl ColumnarProjection {
             materialized_rows = materialized_rows.saturating_add(stored.entry.row_count as usize);
             tail_start = tail_start.max(stored.entry.last_lsn);
         }
-
         if cfg!(target_family = "wasm")
             || eligible.len() <= 1
             || !plan.should_parallelize(materialized_rows)
         {
             return self.analytical_scan(collection, pinned_lsn);
         }
-
         #[cfg(not(target_family = "wasm"))]
         {
             use std::sync::atomic::{AtomicUsize, Ordering};
-
             let active_workers = plan.workers.min(eligible.len()).max(1);
             let cursor = AtomicUsize::new(0);
             let worker_results: Vec<Result<Vec<(usize, Vec<Row>)>, ProjectionError>> =
@@ -457,14 +429,12 @@ impl ColumnarProjection {
                         })
                         .collect()
                 });
-
             let mut ordered: Vec<Option<Vec<Row>>> = (0..eligible.len()).map(|_| None).collect();
             for res in worker_results {
                 for (idx, chunk) in res? {
                     ordered[idx] = Some(chunk);
                 }
             }
-
             let mut out = Vec::with_capacity(materialized_rows);
             for chunk in ordered.into_iter().flatten() {
                 out.extend(chunk);
@@ -474,13 +444,11 @@ impl ColumnarProjection {
             }
             Ok(out)
         }
-
         #[cfg(target_family = "wasm")]
         {
             self.analytical_scan(collection, pinned_lsn)
         }
     }
-
     pub fn repairing_analytical_scan(
         &mut self,
         collection: &AppendOnlyCollection,
@@ -491,7 +459,6 @@ impl ColumnarProjection {
             self.rebuild_from_truth(collection, pinned_lsn, budget)?;
             return self.analytical_scan(collection, pinned_lsn);
         }
-
         match self.analytical_scan(collection, pinned_lsn) {
             Ok(rows) => Ok(rows),
             Err(err) if err.is_projection_artifact_failure() => {
@@ -501,7 +468,6 @@ impl ColumnarProjection {
             Err(err) => Err(err),
         }
     }
-
     fn projection_artifacts_missing(&self) -> bool {
         if self.manifest.segments.is_empty() {
             return false;
@@ -515,7 +481,6 @@ impl ColumnarProjection {
             .zip(self.segments.iter())
             .any(|(manifest, stored)| manifest != &stored.entry)
     }
-
     fn verify_and_decode_segment(
         &self,
         stored: &StoredSegment,
@@ -690,9 +655,7 @@ fn to_4(b: &[u8]) -> [u8; 4] {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
     const KEY: [u8; 32] = [7u8; 32];
-
     fn schema() -> ProjectionSchema {
         ProjectionSchema::new(vec![
             ProjectionColumn {
@@ -717,7 +680,6 @@ mod tests {
             },
         ])
     }
-
     fn row(i: i64) -> Row {
         vec![
             Value::Timestamp(1_700_000_000 + i),
@@ -727,7 +689,6 @@ mod tests {
             Value::Text(format!("event-{i}").into()),
         ]
     }
-
     fn full_type_schema_and_row(seed: u8) -> (ProjectionSchema, Row) {
         let types_and_values = vec![
             (DataType::Nullable, Value::Null),
@@ -866,7 +827,6 @@ mod tests {
             ),
             (DataType::BlobZstd, Value::Blob(vec![9, 8, 7, seed])),
         ];
-
         let columns = types_and_values
             .iter()
             .enumerate()
@@ -881,7 +841,6 @@ mod tests {
             .collect();
         (ProjectionSchema::new(columns), row)
     }
-
     fn filled(n: i64) -> AppendOnlyCollection {
         let mut c = AppendOnlyCollection::new(schema());
         for i in 1..=n {
@@ -889,7 +848,6 @@ mod tests {
         }
         c
     }
-
     #[test]
     fn write_path_never_dual_writes_columnar() {
         let collection = filled(10);
@@ -898,7 +856,6 @@ mod tests {
         assert_eq!(projection.manifest().last_materialized_lsn(), 0);
         assert_eq!(collection.row_scan(collection.latest_lsn()).len(), 10);
     }
-
     #[test]
     fn equivalence_oracle_scan_matches_row_scan() {
         let collection = filled(500);
@@ -906,15 +863,12 @@ mod tests {
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
             .expect("");
-
         let pinned = collection.latest_lsn();
         let via_projection = projection.analytical_scan(&collection, pinned).expect("");
         let via_row = collection.row_scan(pinned);
-
         assert_eq!(via_projection.len(), 500);
         assert_eq!(via_projection, via_row);
     }
-
     #[test]
     fn columnar_segments_are_actually_exercised() {
         let collection = filled(300);
@@ -927,7 +881,6 @@ mod tests {
         let scan = projection.analytical_scan(&collection, 300).expect("");
         assert_eq!(scan, collection.row_scan(300));
     }
-
     #[test]
     fn full_value_type_set_round_trips_through_columnar_projection() {
         let (schema, first) = full_type_schema_and_row(1);
@@ -935,19 +888,16 @@ mod tests {
         let mut collection = AppendOnlyCollection::new(schema.clone());
         collection.append(1, first).expect("");
         collection.append(2, second).expect("");
-
         let mut projection = ColumnarProjection::new(schema, KEY);
         let outcome = projection
             .emit_at_checkpoint(&collection, 2, TranscodeBudget::default())
             .expect("");
         assert_eq!(outcome.rows_materialized, 2);
         assert_eq!(outcome.rows_deferred, 0);
-
         let via_projection = projection.analytical_scan(&collection, 2).expect("");
         let via_row = collection.row_scan(2);
         assert_eq!(via_projection, via_row);
     }
-
     #[test]
     fn freshness_row_after_checkpoint_is_immediately_visible() {
         let mut collection = filled(100);
@@ -957,13 +907,11 @@ mod tests {
             .expect("");
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
         collection.append(101, row(101)).expect("");
-
         let scan = projection.analytical_scan(&collection, 101).expect("");
         assert_eq!(scan.len(), 101);
         assert_eq!(scan.last().cloned().unwrap(), row(101));
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
     }
-
     #[test]
     fn as_of_composes_by_pinning_a_historical_lsn() {
         let collection = filled(200);
@@ -971,14 +919,12 @@ mod tests {
         projection
             .emit_at_checkpoint(&collection, 200, TranscodeBudget::default())
             .expect("");
-
         for pin in [1u64, 57, 150, 200] {
             let via_projection = projection.analytical_scan(&collection, pin).expect("");
             assert_eq!(via_projection, collection.row_scan(pin));
             assert_eq!(via_projection.len(), pin as usize);
         }
     }
-
     #[test]
     fn historical_pin_before_projection_coverage_falls_back_to_row_path() {
         let collection = filled(300);
@@ -994,17 +940,13 @@ mod tests {
                 },
             )
             .expect("");
-
         projection.segments.remove(0);
         projection.manifest.segments.remove(0);
-
         let pinned = 250;
         let via_projection = projection.analytical_scan(&collection, pinned).expect("");
         let via_row = collection.row_scan(pinned);
-
         assert_eq!(via_projection, via_row);
     }
-
     #[test]
     fn manifest_entries_are_derived_and_checksummed_and_enveloped() {
         let collection = filled(50);
@@ -1012,7 +954,6 @@ mod tests {
         projection
             .emit_at_checkpoint(&collection, 50, TranscodeBudget::default())
             .expect("");
-
         let manifest = projection.manifest();
         assert!(manifest.all_derived());
         assert_eq!(manifest.durable_entries().count(), 0);
@@ -1027,7 +968,6 @@ mod tests {
             .expect_err("wrong key must fail");
         assert!(matches!(err, ProjectionError::Envelope(_)));
     }
-
     #[test]
     fn sealed_segment_tamper_is_rejected_by_checksum() {
         let collection = filled(20);
@@ -1045,12 +985,10 @@ mod tests {
             ProjectionError::CorruptSegment("sealed checksum mismatch")
         );
     }
-
     #[test]
     fn transcoding_budget_completes_and_defers() {
         let collection = filled(1000);
         let mut projection = ColumnarProjection::new(schema(), KEY);
-
         let budget = TranscodeBudget {
             max_rows: 400,
             segment_rows: 128,
@@ -1083,11 +1021,9 @@ mod tests {
         }
         assert_eq!(rounds, 3);
         assert_eq!(projection.manifest().last_materialized_lsn(), 1000);
-
         let full = projection.analytical_scan(&collection, 1000).expect("");
         assert_eq!(full, collection.row_scan(1000));
     }
-
     #[test]
     fn size_floor_skips_tiny_materialization() {
         let collection = filled(3);
@@ -1108,7 +1044,6 @@ mod tests {
             collection.row_scan(3)
         );
     }
-
     #[test]
     fn drop_and_rebuild_is_repair() {
         let collection = filled(300);
@@ -1117,7 +1052,6 @@ mod tests {
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
             .expect("");
         let before = projection.analytical_scan(&collection, 300).expect("");
-
         projection.drop_projection();
         assert_eq!(projection.manifest().segments().len(), 0);
         assert_eq!(
@@ -1130,7 +1064,6 @@ mod tests {
         let after = projection.analytical_scan(&collection, 300).expect("");
         assert_eq!(before, after);
     }
-
     #[test]
     fn repairing_scan_rebuilds_after_projection_artifacts_are_deleted() {
         let collection = filled(300);
@@ -1140,16 +1073,13 @@ mod tests {
             .expect("");
         assert!(!projection.segments.is_empty());
         projection.segments.clear();
-
         let scan = projection
             .repairing_analytical_scan(&collection, 300, TranscodeBudget::default())
             .expect("");
-
         assert_eq!(scan, collection.row_scan(300));
         assert!(!projection.manifest().segments().is_empty());
         assert!(!projection.segments.is_empty());
     }
-
     #[test]
     fn repairing_scan_rebuilds_after_projection_checksum_mismatch() {
         let collection = filled(20);
@@ -1158,20 +1088,16 @@ mod tests {
             .emit_at_checkpoint(&collection, 20, TranscodeBudget::default())
             .expect("");
         let original_segment_id = projection.manifest().segments()[0].segment_id;
-
         projection.segments[0].sealed[0] ^= 0xFF;
-
         let scan = projection
             .repairing_analytical_scan(&collection, 20, TranscodeBudget::default())
             .expect("");
-
         assert_eq!(scan, collection.row_scan(20));
         assert_ne!(
             projection.manifest().segments()[0].segment_id,
             original_segment_id
         );
     }
-
     #[test]
     fn append_rejects_non_monotonic_lsn_and_bad_arity() {
         let mut c = AppendOnlyCollection::new(schema());
@@ -1185,11 +1111,9 @@ mod tests {
             Err(ProjectionError::RowWidth { .. })
         ));
     }
-
     #[test]
     fn morsel_analytical_scan_matches_row_scan_bit_for_bit_across_segments_and_tail() {
         use crate::utils::hardware_envelope::MorselExecutionPlan;
-
         let total = 10_000u64;
         let collection = filled(total as i64);
         let mut projection = ColumnarProjection::new(schema(), KEY);
@@ -1205,7 +1129,6 @@ mod tests {
             )
             .expect("");
         assert_eq!(projection.manifest().segments().len(), 9);
-
         let oracle = collection.row_scan(total);
         let par = projection
             .morsel_analytical_scan(
@@ -1225,7 +1148,6 @@ mod tests {
             .expect("");
         assert_eq!(par_hist, collection.row_scan(as_of));
     }
-
     #[test]
     fn mismatched_types_are_rejected() {
         let s = ProjectionSchema::new(vec![ProjectionColumn {

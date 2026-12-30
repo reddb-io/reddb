@@ -69,7 +69,6 @@ impl Case {
         };
         format!("{}-{keys}", self.writers)
     }
-
     fn table_count(self) -> usize {
         if self.independent_tables {
             self.writers
@@ -77,7 +76,6 @@ impl Case {
             1
         }
     }
-
     fn table_name(self, key: usize) -> String {
         if self.independent_tables {
             format!("counters_{}", key % self.writers)

@@ -32,7 +32,6 @@ impl AuditAuthSource {
             Self::System => "system",
         }
     }
-
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "api_key" => Self::ApiKey,
@@ -62,7 +61,6 @@ impl Outcome {
             Self::Error => "error",
         }
     }
-
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "success" | "ok" => Self::Success,
@@ -106,7 +104,6 @@ impl AuditEvent {
             },
         }
     }
-
     fn with_login(self) -> Self {
         let Some(login) = crate::runtime::execution_context::current_auth_principal() else {
             return self;
@@ -117,7 +114,6 @@ impl AuditEvent {
         let login = AuditFieldEscaper::field("login", login.to_string());
         AuditEventBuilder { inner: self }.field(login).build()
     }
-
     pub fn from_legacy(
         action: &str,
         principal: &str,
@@ -177,7 +173,6 @@ impl AuditEvent {
             correlation_id: None,
         }
     }
-
     pub fn to_json_line(&self, prev_hash: Option<&str>) -> String {
         let mut object = crate::json_map!({
             "ts": self.ts as f64,
@@ -216,7 +211,6 @@ impl AuditEvent {
         }
         JsonValue::Object(object).to_string_compact()
     }
-
     pub fn parse_line(line: &str) -> Option<Self> {
         let v: JsonValue = crate::json::from_str(line).ok()?;
         let action = v.get("action")?.as_str()?.to_string();
@@ -273,37 +267,30 @@ impl AuditEventBuilder {
         self.inner.principal = Some(principal.into());
         self
     }
-
     pub fn principal_opt(mut self, principal: Option<String>) -> Self {
         self.inner.principal = principal;
         self
     }
-
     pub fn source(mut self, source: AuditAuthSource) -> Self {
         self.inner.source = source;
         self
     }
-
     pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
         self.inner.tenant = Some(tenant.into());
         self
     }
-
     pub fn resource(mut self, resource: impl Into<String>) -> Self {
         self.inner.resource = Some(resource.into());
         self
     }
-
     pub fn outcome(mut self, outcome: Outcome) -> Self {
         self.inner.outcome = outcome;
         self
     }
-
     pub fn detail(mut self, detail: JsonValue) -> Self {
         self.inner.detail = detail;
         self
     }
-
     pub fn field(mut self, field: AuditField) -> Self {
         let mut obj = match std::mem::replace(&mut self.inner.detail, JsonValue::Null) {
             JsonValue::Object(map) => map,
@@ -318,24 +305,20 @@ impl AuditEventBuilder {
         self.inner.detail = JsonValue::Object(obj);
         self
     }
-
     pub fn fields(mut self, fields: impl IntoIterator<Item = AuditField>) -> Self {
         for f in fields {
             self = self.field(f);
         }
         self
     }
-
     pub fn remote_addr(mut self, addr: impl Into<String>) -> Self {
         self.inner.remote_addr = Some(addr.into());
         self
     }
-
     pub fn correlation_id(mut self, cid: impl Into<String>) -> Self {
         self.inner.correlation_id = Some(cid.into());
         self
     }
-
     pub fn build(self) -> AuditEvent {
         self.inner
     }
@@ -470,7 +453,6 @@ fn new_event_id() -> String {
     let now_ms = crate::utils::now_unix_millis();
     let mut rand_bytes = [0u8; 10];
     let _ = os_random::fill_bytes(&mut rand_bytes);
-
     let mut out = String::with_capacity(26);
     for i in (0..10).rev() {
         let shift = (i as u32) * 5;
@@ -534,11 +516,9 @@ impl AuditLogger {
     pub(crate) fn stderr() -> Self {
         Self::with_settings(PathBuf::new(), 0, FsyncMode::Periodic, None)
     }
-
     pub fn for_data_path(data_path: &Path) -> Self {
         Self::with_path(reddb_file::layout::legacy_audit_log_path(data_path))
     }
-
     pub fn for_destination(
         dest: &crate::storage::layout::LogDestination,
         fallback_data_path: &Path,
@@ -556,7 +536,6 @@ impl AuditLogger {
             }
         }
     }
-
     pub fn with_path(path: PathBuf) -> Self {
         let max_bytes = std::env::var("RED_AUDIT_MAX_BYTES")
             .ok()
@@ -568,11 +547,9 @@ impl AuditLogger {
             .filter(|s| !s.is_empty());
         Self::with_settings(path, max_bytes, fsync_mode, stream_url)
     }
-
     pub fn with_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
         Self::with_settings(path, max_bytes, FsyncMode::Periodic, None)
     }
-
     fn with_settings(
         path: PathBuf,
         max_bytes: u64,
@@ -608,15 +585,12 @@ impl AuditLogger {
         }
         logger
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
-
     fn start_writer_thread(&self) {
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(1024);
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -645,14 +619,12 @@ impl AuditLogger {
             .expect("spawn audit writer thread");
         *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
-
     pub fn current_hash(&self) -> Option<String> {
         self.last_hash
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -667,7 +639,6 @@ impl AuditLogger {
         }
         false
     }
-
     pub fn record(
         &self,
         action: &str,
@@ -679,7 +650,6 @@ impl AuditLogger {
         let event = AuditEvent::from_legacy(action, principal, target, result, details);
         self.record_event(event);
     }
-
     pub fn record_event(&self, event: AuditEvent) {
         let event = event.with_login();
         let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,7 +683,6 @@ impl AuditLogger {
         drop(tx_guard);
         self.write_direct(recovered_event);
     }
-
     fn write_direct(&self, event: AuditEvent) {
         let _g = self.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self
@@ -786,7 +755,6 @@ fn writer_loop(
             let _ = reddb_file::host::create_private_dir(parent);
         }
     }
-
     let mut writer = match open_active(&path) {
         Ok(w) => w,
         Err(err) => {
@@ -796,11 +764,9 @@ fn writer_loop(
         }
     };
     let mut bytes_written: u64 = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-
     let periodic_interval = Duration::from_millis(250);
     let mut last_flush = Instant::now();
     let mut buffered_since_fsync: u64 = 0;
-
     loop {
         let recv_timeout = match fsync_mode {
             FsyncMode::Periodic => periodic_interval,
@@ -810,7 +776,6 @@ fn writer_loop(
             Ok(WriterMsg::Event(event)) => {
                 let prev = last_hash.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let line = event.to_json_line(prev.as_deref());
-
                 let line_bytes = line.len() as u64 + 1;
                 if let Err(err) = write_line(&mut writer, &line) {
                     tracing::warn!(
@@ -834,7 +799,6 @@ fn writer_loop(
                 tracing::info!(target: "reddb::audit", "{line}");
                 pending.fetch_sub(1, Ordering::SeqCst);
                 buffered_since_fsync += 1;
-
                 match fsync_mode {
                     FsyncMode::Every => {
                         let _ = writer.flush();
@@ -919,7 +883,6 @@ fn writer_loop(
             }
         }
     }
-
     writer_alive.store(false, Ordering::SeqCst);
 }
 
@@ -1081,7 +1044,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn temp_data_path(tag: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
@@ -1094,11 +1056,9 @@ mod tests {
         p.push("data.rdb");
         p
     }
-
     fn drain(logger: &AuditLogger) {
         assert!(logger.wait_idle(Duration::from_secs(30)));
     }
-
     #[test]
     fn record_writes_one_line_per_call() {
         let data = temp_data_path("one-line");
@@ -1117,7 +1077,6 @@ mod tests {
         assert!(lines[0].contains("\"action\":\"admin/readonly\""));
         assert!(lines[0].contains("\"outcome\":\"success\""));
     }
-
     #[test]
     fn record_appends_across_calls() {
         let data = temp_data_path("append");
@@ -1128,7 +1087,6 @@ mod tests {
         let lines = std::fs::read_to_string(logger.path()).unwrap();
         assert_eq!(lines.lines().count(), 2);
     }
-
     #[test]
     fn record_event_emits_full_schema() {
         let data = temp_data_path("schema");
@@ -1157,7 +1115,6 @@ mod tests {
         assert!(body.contains("\"event_id\":\""));
         assert!(body.contains("\"prev_hash\":") || body.lines().count() == 1);
     }
-
     #[test]
     fn hash_chain_links_every_event() {
         let data = temp_data_path("chain");
@@ -1184,7 +1141,6 @@ mod tests {
             prev = Some(crate::utils::to_hex(&sha256::sha256(line.as_bytes())));
         }
     }
-
     #[test]
     fn legacy_record_back_compat_maps_outcomes() {
         let data = temp_data_path("legacy");
@@ -1201,7 +1157,6 @@ mod tests {
         assert!(body.contains("\"outcome\":\"error\""));
         assert!(body.contains("\"result_text\":\"err: disk full\""));
     }
-
     #[test]
     fn iso8601_formats_known_epoch() {
         assert_eq!(
@@ -1209,7 +1164,6 @@ mod tests {
             "2024-02-29T12:34:56.789Z"
         );
     }
-
     #[test]
     fn rotation_at_threshold() {
         let data = temp_data_path("rotate");
@@ -1240,7 +1194,6 @@ mod tests {
             .collect();
         assert!(!rotated.is_empty());
     }
-
     #[test]
     fn retention_prunes_old_archives_and_records_the_anchor() {
         let directory = tempfile::tempdir().expect("");
@@ -1278,7 +1231,6 @@ mod tests {
             .expect("");
         assert_eq!(anchor.len(), 64);
     }
-
     #[test]
     fn parse_line_round_trips() {
         let ev = AuditEvent::builder("auth/login.ok")
@@ -1295,7 +1247,6 @@ mod tests {
         assert_eq!(parsed.outcome, Outcome::Success);
         assert_eq!(parsed.source, AuditAuthSource::Password);
     }
-
     #[test]
     fn event_id_is_lexicographically_sortable_by_time() {
         let a = new_event_id();
@@ -1303,7 +1254,6 @@ mod tests {
         let b = new_event_id();
         assert!(a < b);
     }
-
     #[test]
     fn audit_field_escaper_typed_string() {
         let f = AuditFieldEscaper::field("collection", "users");
@@ -1313,7 +1263,6 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn audit_field_escaper_bytes_emit_base64() {
         let bytes = vec![0xDEu8, 0xAD, 0xBE, 0xEF];
@@ -1322,7 +1271,6 @@ mod tests {
         let line = ev.to_json_line(None);
         assert!(line.contains("\"blob\":\"3q2+7w==\""));
     }
-
     #[test]
     fn audit_field_escaper_number_bool_null() {
         let ev = AuditEvent::builder("test/types")
@@ -1335,7 +1283,6 @@ mod tests {
         assert!(line.contains("\"ok\":true"));
         assert!(line.contains("\"missing\":null"));
     }
-
     #[test]
     fn audit_field_escaper_adversarial_corpus_preserves_structure() {
         let cases: &[(&str, &str)] = &[
@@ -1367,7 +1314,6 @@ mod tests {
         }
         assert_eq!(survivors, cases.len());
     }
-
     #[test]
     fn audit_emission_emits_one_line_per_call_through_guard() {
         let data = temp_data_path("guard-emission");
@@ -1391,7 +1337,6 @@ mod tests {
             .unwrap();
         assert_eq!(recovered, attacker);
     }
-
     #[test]
     fn audit_field_escaper_chains_via_builder_fields() {
         let ev = AuditEvent::builder("test/multi")
@@ -1408,7 +1353,6 @@ mod tests {
         assert_eq!(d.get("b").and_then(|v| v.as_i64()), Some(7));
         assert_eq!(d.get("c").and_then(|v| v.as_bool()), Some(true));
     }
-
     proptest::proptest! {
         #[test]
         fn prop_audit_field_round_trips_arbitrary_strings(
@@ -1427,7 +1371,6 @@ mod tests {
                 .unwrap();
             proptest::prop_assert_eq!(recovered, payload.as_str());
         }
-
         #[test]
         fn prop_audit_field_bytes_base64_round_trip(
             bytes in proptest::collection::vec(proptest::bits::u8::ANY, 0..64)

@@ -45,7 +45,6 @@ impl OperationId {
         op.validate()?;
         Ok(op)
     }
-
     pub fn validate(&self) -> Result<(), OpDedupError> {
         if self.client_op_id.is_empty() {
             return Err(OpDedupError::EmptyOperationId);
@@ -253,34 +252,27 @@ impl RangeOpDedupTable {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_floor(dedup_floor_ts_ms: u64) -> Self {
         Self {
             entries: BTreeMap::new(),
             dedup_floor_ts_ms,
         }
     }
-
     pub fn dedup_floor_ts_ms(&self) -> u64 {
         self.dedup_floor_ts_ms
     }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-
     pub fn get(&self, client_op_id: &str) -> Option<&OpDedupRecord> {
         self.entries.get(client_op_id)
     }
-
     pub fn entries(&self) -> &BTreeMap<String, OpDedupRecord> {
         &self.entries
     }
-
     pub fn advance_floor(&mut self, floor_ts_ms: u64) {
         let previous = self.dedup_floor_ts_ms;
         if floor_ts_ms > self.dedup_floor_ts_ms {
@@ -291,7 +283,6 @@ impl RangeOpDedupTable {
             "invariant: dedup_floor_ts_ms is strictly monotonic"
         );
     }
-
     pub fn lookup(
         &self,
         op: &OperationId,
@@ -321,7 +312,6 @@ impl RangeOpDedupTable {
         }
         Ok(OpDedupLookup::Miss)
     }
-
     pub fn record_applied(&mut self, record: OpDedupRecord) -> Result<(), OpDedupError> {
         record.validate()?;
         if let Some(existing) = self.entries.get(&record.operation_id.client_op_id) {
@@ -345,7 +335,6 @@ impl RangeOpDedupTable {
             .insert(record.operation_id.client_op_id.clone(), record);
         Ok(())
     }
-
     pub fn collect_garbage(
         &mut self,
         now_ms: u64,
@@ -353,17 +342,14 @@ impl RangeOpDedupTable {
     ) -> OpDedupGcOutcome {
         let previous_floor_ts_ms = self.dedup_floor_ts_ms;
         let cutoff_ts_ms = now_ms.saturating_sub(policy.min_retention_ms);
-
         let expired_keys: Vec<String> = self
             .entries
             .iter()
             .filter(|(_, record)| record.operation_id.created_at_ms < cutoff_ts_ms)
             .map(|(key, _)| key.clone())
             .collect();
-
         let mut evicted_count = 0usize;
         let mut max_evicted_ts: Option<u64> = None;
-
         for key in expired_keys {
             if let Some(removed) = self.entries.remove(&key) {
                 evicted_count += 1;
@@ -374,7 +360,6 @@ impl RangeOpDedupTable {
                 );
             }
         }
-
         if self.entries.len() > policy.max_entries_per_range {
             let excess = self.entries.len() - policy.max_entries_per_range;
             let mut by_age: Vec<(u64, String)> = self
@@ -383,7 +368,6 @@ impl RangeOpDedupTable {
                 .map(|(key, record)| (record.operation_id.created_at_ms, key.clone()))
                 .collect();
             by_age.sort();
-
             for (_, key) in by_age.into_iter().take(excess) {
                 if let Some(removed) = self.entries.remove(&key) {
                     evicted_count += 1;
@@ -395,12 +379,10 @@ impl RangeOpDedupTable {
                 }
             }
         }
-
         if let Some(max_evicted) = max_evicted_ts {
             let candidate_floor = max_evicted.saturating_add(1);
             self.advance_floor(candidate_floor);
         }
-
         assert!(
             self.dedup_floor_ts_ms >= previous_floor_ts_ms,
             "invariant: dedup_floor_ts_ms must never regress"
@@ -409,7 +391,6 @@ impl RangeOpDedupTable {
             self.entries.len() <= policy.max_entries_per_range,
             "invariant: remaining entries must respect max_entries_per_range"
         );
-
         OpDedupGcOutcome {
             evicted_count,
             remaining_count: self.entries.len(),
@@ -417,11 +398,9 @@ impl RangeOpDedupTable {
             new_floor_ts_ms: self.dedup_floor_ts_ms,
         }
     }
-
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, OpDedupError> {
         encode_snapshot(self)
     }
-
     pub fn decode_snapshot_with_min_floor(
         bytes: &[u8],
         min_floor_ts_ms: u64,
@@ -470,7 +449,6 @@ pub fn decode_record(bytes: &[u8]) -> Result<OpDedupRecord, OpDedupError> {
     }
     let payload_end = bytes.len() - BLAKE3_DIGEST_LEN;
     verify_trailing_blake3(&bytes[..payload_end], &bytes[payload_end..])?;
-
     let mut cursor = &bytes[5..payload_end];
     let record = decode_record_body(&mut cursor)?;
     if !cursor.is_empty() {
@@ -527,7 +505,6 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<RangeOpDedupTable, OpDedupError> 
     }
     let payload_end = bytes.len() - BLAKE3_DIGEST_LEN;
     verify_trailing_blake3(&bytes[..payload_end], &bytes[payload_end..])?;
-
     let mut cursor = &bytes[5..payload_end];
     let dedup_floor_ts_ms = read_u64_le(&mut cursor)?;
     let entry_count_u32 = read_u32_le(&mut cursor)?;
@@ -545,7 +522,6 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<RangeOpDedupTable, OpDedupError> 
             reason: "snapshot truncated before declared entry_count",
         });
     }
-
     let mut entries = BTreeMap::new();
     for _ in 0..entry_count {
         let record = decode_record_body(&mut cursor)?;
@@ -559,7 +535,6 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<RangeOpDedupTable, OpDedupError> 
             reason: "unexpected trailing bytes in snapshot",
         });
     }
-
     Ok(RangeOpDedupTable {
         entries,
         dedup_floor_ts_ms,
@@ -599,7 +574,6 @@ fn decode_record_body(cursor: &mut &[u8]) -> Result<OpDedupRecord, OpDedupError>
     let ownership_epoch = read_u64_le(cursor)?;
     let affected_rows = read_u64_le(cursor)?;
     let result_digest_blake3 = read_array_32(cursor)?;
-
     let record = OpDedupRecord {
         operation_id: OperationId {
             client_op_id,
@@ -667,7 +641,6 @@ fn read_array_32(cursor: &mut &[u8]) -> Result<[u8; 32], OpDedupError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_record(
         id: &str,
         created_at_ms: u64,
@@ -686,7 +659,6 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn lookup_distinguishes_miss_in_flight_completed_and_payload_mismatch() {
         let mut table = RangeOpDedupTable::new();
@@ -733,7 +705,6 @@ mod tests {
             Err(OpDedupError::ZeroCreatedAtTimestamp)
         );
     }
-
     #[test]
     fn gc_advances_floor_monotonically_and_fails_closed_window_expired() {
         let mut table = RangeOpDedupTable::new();
@@ -741,7 +712,6 @@ mod tests {
             min_retention_ms: 1_000,
             max_entries_per_range: 2,
         };
-
         table
             .record_applied(sample_record("op-1", 100, 1, 1, b"p1"))
             .expect("");
@@ -784,7 +754,6 @@ mod tests {
         assert_eq!(gc2.evicted_count, 0);
         assert_eq!(gc2.new_floor_ts_ms, 1_501);
     }
-
     #[test]
     fn binary_codec_roundtrips_and_rejects_corrupt_records_and_snapshots() {
         let rec = sample_record("op-sao-paulo-42", 1_700_000_042, 42, 5, b"credit:50");
@@ -813,7 +782,6 @@ mod tests {
         table
             .record_applied(sample_record("op-b", 9_200, 11, 2, b"b"))
             .expect("");
-
         let snap = table.encode_snapshot().expect("");
         let decoded = decode_snapshot(&snap).expect("");
         assert_eq!(decoded, table);
@@ -829,14 +797,12 @@ mod tests {
             Err(OpDedupError::ChecksumMismatch | OpDedupError::CorruptEncoding { .. })
         ));
     }
-
     #[test]
     fn op_dedup_survives_owner_crash_and_deduplicates_lost_reply_retry() {
         let mut owner_table = RangeOpDedupTable::with_floor(1_000);
         let op41 = sample_record("op-41", 1_100, 41, 1, b"transfer:10");
         owner_table.record_applied(op41).expect("");
         let checkpoint_bytes = owner_table.encode_snapshot().expect("");
-
         let op42 = sample_record("op-42", 1_200, 42, 1, b"transfer:25");
         let wal_op42_bytes = encode_record(&op42).expect("");
         drop(owner_table);

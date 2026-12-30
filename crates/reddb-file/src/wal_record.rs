@@ -250,22 +250,18 @@ impl PreframedCommitAction {
             crc_with_len,
         })
     }
-
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
@@ -434,7 +430,6 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
                     }
                 }
             }
-
             write_type_and_authority(out, MainWalRecordType::PageWrite, authority);
             out.extend_from_slice(&tx_id.to_le_bytes());
             out.extend_from_slice(&page_id.to_le_bytes());
@@ -499,7 +494,6 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
             out.extend_from_slice(&lsn.to_le_bytes());
         }
     }
-
     append_crc(out, start);
     Ok(())
 }
@@ -535,10 +529,8 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     if format_version == crate::wal_header::WAL_FILE_VERSION_V4 && type_buf[0] == 0 {
         return Ok(None);
     }
-
     let record_type = MainWalRecordType::from_u8(type_buf[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid record type"))?;
-
     let authority = match format_version {
         WAL_FILE_VERSION | crate::wal_header::WAL_FILE_VERSION_V4 => {
             let term = read_u64_tracked(reader, &mut checksum)?;
@@ -560,7 +552,6 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             ));
         }
     };
-
     let frame = match record_type {
         MainWalRecordType::PageOwnership => {
             crate::bail_if!(
@@ -705,13 +696,11 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             lsn: read_u64_tracked(reader, &mut checksum)?,
         },
     };
-
     let stored_crc = read_u32_untracked(reader)?;
     crate::bail_if!(
         checksum.finalize() != stored_crc,
         io::Error::new(io::ErrorKind::InvalidData, "WAL record checksum mismatch",)
     );
-
     Ok(Some((authority, frame)))
 }
 
@@ -907,7 +896,6 @@ fn read_u32_untracked<R: Read>(reader: &mut R) -> io::Result<u32> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-
     #[test]
     fn main_wal_record_types_are_stable() {
         assert_eq!(
@@ -928,7 +916,6 @@ mod tests {
         );
         assert_eq!(MainWalRecordType::from_u8(12), None);
     }
-
     #[test]
     fn main_wal_records_round_trip_current_format() {
         let frames = vec![
@@ -969,7 +956,6 @@ mod tests {
                 operands: vec![b"alice".to_vec()],
             },
         ];
-
         for frame in frames {
             let encoded = encode_main_wal_record_frame(&frame, 42).unwrap();
             let mut cursor = Cursor::new(encoded);
@@ -980,7 +966,6 @@ mod tests {
             assert_eq!(decoded, frame);
         }
     }
-
     #[test]
     fn incomplete_page_ownership_wal_record_reads_as_a_wal_tail() {
         let frame = MainWalRecordFrame::PageOwnership {
@@ -998,7 +983,6 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         }
     }
-
     #[test]
     fn main_wal_record_round_trip_current_format_authority_epoch() {
         let frame = MainWalRecordFrame::Begin { tx_id: 42 };
@@ -1007,7 +991,6 @@ mod tests {
             ownership_epoch: Some(11),
         };
         let encoded = encode_main_wal_record_frame_with_authority(&frame, authority).unwrap();
-
         let mut cursor = Cursor::new(encoded);
         let (decoded_authority, decoded) = decode_main_wal_record_frame_with_authority(
             &mut cursor,
@@ -1019,11 +1002,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-
         assert_eq!(decoded_authority, authority);
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn main_wal_record_accepts_legacy_v2_without_term() {
         let mut encoded = Vec::new();
@@ -1031,7 +1012,6 @@ mod tests {
         encoded.extend_from_slice(&42u64.to_le_bytes());
         let checksum = crc32(&encoded);
         encoded.extend_from_slice(&checksum.to_le_bytes());
-
         let mut cursor = Cursor::new(encoded);
         let (term, frame) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION_V2, 99)
             .unwrap()
@@ -1039,14 +1019,12 @@ mod tests {
         assert_eq!(term, 99);
         assert_eq!(frame, MainWalRecordFrame::Begin { tx_id: 42 });
     }
-
     #[test]
     fn main_wal_record_detects_checksum_mismatch() {
         let frame = MainWalRecordFrame::Begin { tx_id: 42 };
         let mut encoded = encode_main_wal_record_frame(&frame, 1).unwrap();
         let last = encoded.len() - 1;
         encoded[last] ^= 0xFF;
-
         let mut cursor = Cursor::new(encoded);
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
@@ -1055,7 +1033,6 @@ mod tests {
             "WAL record checksum mismatch"
         );
     }
-
     #[test]
     fn main_wal_vector_checksums_the_final_partial_chunk() {
         let frame = MainWalRecordFrame::VectorInsert {
@@ -1067,7 +1044,6 @@ mod tests {
         let decoded = decode_main_wal_record_frame(&mut Cursor::new(&encoded), WAL_FILE_VERSION, 0)
             .expect("");
         assert_eq!(decoded, Some((1, frame)));
-
         let last_value = encoded.len() - size_of::<u32>() - size_of::<f32>();
         let error = decode_main_wal_record_frame(
             &mut Cursor::new(&encoded[..last_value + 1]),
@@ -1076,13 +1052,11 @@ mod tests {
         )
         .expect_err("reject partial vector value");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-
         encoded[last_value] ^= 1;
         let error = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 0)
             .expect_err("reject a modified last value");
         assert_eq!(error.to_string(), "WAL record checksum mismatch");
     }
-
     #[test]
     fn main_wal_record_rejects_implausible_payload_before_allocating() {
         let mut encoded = Vec::new();
@@ -1097,7 +1071,6 @@ mod tests {
         encoded.extend_from_slice(&7u64.to_le_bytes());
         encoded.extend_from_slice(&3u32.to_le_bytes());
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
         let mut cursor = Cursor::new(encoded);
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
@@ -1106,14 +1079,12 @@ mod tests {
             "the log is damaged: 0 of the 4294967295 bytes of a field follow"
         );
     }
-
     fn commit(actions: &[Vec<u8>]) -> Vec<u8> {
         let mut encoded = Vec::new();
         let frame = MainWalRecordFrameRef::TxCommitBatch { tx_id: 7, actions };
         encode_main_wal_record_frame_into(frame, 1, &mut encoded).unwrap();
         encoded
     }
-
     fn read_commit(encoded: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let read = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)?;
         match read {
@@ -1123,7 +1094,6 @@ mod tests {
     }
     const COUNT_AT: usize = 1 + 8 + 8 + 8;
     const LENGTH_AT: usize = COUNT_AT + 4;
-
     fn store_actions() -> Vec<Vec<u8>> {
         use crate::StoreWalActionFrame as Action;
         let collection = String::from("t\u{e4}ble");
@@ -1169,12 +1139,10 @@ mod tests {
         let encode = |action| crate::encode_store_wal_action_frame(action).unwrap();
         actions.iter().map(encode).collect()
     }
-
     fn assert_kind(log: &[u8], kind: io::ErrorKind, what: &str) {
         let error = read_commit(log).unwrap_err();
         assert_eq!(error.kind(), kind);
     }
-
     #[test]
     fn main_wal_record_reads_a_commit_of_any_size() {
         for actions in [
@@ -1184,7 +1152,6 @@ mod tests {
             assert!(read_commit(&commit(&actions)).unwrap() == actions);
         }
     }
-
     #[test]
     fn a_commit_that_a_crash_cut_off_ends_the_log() {
         let encoded = commit(&store_actions());
@@ -1210,7 +1177,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_damaged_length_or_count_never_ends_the_log() {
         for action in store_actions() {
@@ -1233,7 +1199,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn main_wal_record_reserves_no_memory_for_a_count_without_actions() {
         let mut encoded = Vec::new();
@@ -1247,7 +1212,6 @@ mod tests {
         );
         encoded.extend_from_slice(&7u64.to_le_bytes());
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
         let mut cursor = Cursor::new(encoded);
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
@@ -1256,7 +1220,6 @@ mod tests {
             io::ErrorKind::UnexpectedEof
         );
     }
-
     #[test]
     fn main_wal_record_compresses_and_decompresses_page_writes() {
         let frame = MainWalRecordFrame::PageWrite {
@@ -1266,14 +1229,12 @@ mod tests {
         };
         let encoded = encode_main_wal_record_frame(&frame, 1).unwrap();
         assert_eq!(encoded[0], MainWalRecordType::PageWriteCompressed as u8);
-
         let mut cursor = Cursor::new(encoded);
         let (_, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
             .unwrap()
             .unwrap();
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn m15_preframed_tx_commit_batch_is_byte_for_byte_identical() {
         let primary_payloads: Vec<Vec<u8>> = vec![
@@ -1306,13 +1267,11 @@ mod tests {
                     &mut standard,
                 )
                 .unwrap();
-
                 let mut fast = prefix.to_vec();
                 let primary_offset = encode_preframed_tx_commit_batch_into(
                     tx_id, &preframed, extras, term, &mut fast,
                 )
                 .unwrap();
-
                 assert_eq!(fast, standard);
                 let frame_slice = &fast[prefix.len()..];
                 assert_eq!(

@@ -93,7 +93,6 @@ fn views_give_the_same_rows_after_a_restart() {
         }
     }
     assert_eq!(answers(&open(&killed.join("data.rdb"))), before);
-
     drop(runtime);
     assert_eq!(answers(&open(&path)), before);
 }
@@ -153,7 +152,6 @@ fn a_table_wins_over_a_saved_view_of_its_name() {
     ok(&runtime, "CREATE TABLE taken (id INT, note TEXT)");
     ok(&runtime, "INSERT INTO taken (id, note) VALUES (99, 'row')");
     drop(runtime);
-
     let runtime = open(&path);
     let table = rows(&runtime, "SELECT id, note FROM taken");
     assert_eq!(table.len(), 1);
@@ -177,14 +175,12 @@ fn a_view_that_cannot_be_used_does_not_stop_the_start() {
     ok(&runtime, "CREATE VIEW broken AS SELECT id FROM orders");
     ok(&runtime, "DROP TABLE orders");
     drop(runtime);
-
     let runtime = open(&path);
     assert_eq!(rows(&runtime, "SELECT id FROM fine").len(), 3);
     assert!(runtime.execute_query("SELECT id FROM broken").is_err());
     ok(&runtime, "CREATE TABLE orders (id INT, user_id INT)");
     ok(&runtime, "INSERT INTO orders (id, user_id) VALUES (1, 1)");
     assert_eq!(rows(&runtime, "SELECT id FROM broken").len(), 1);
-
     let store = runtime.db().store();
     let saved = store.try_get_storage_metadata("views.v1").expect("");
     let Some(Value::Text(saved)) = saved else {

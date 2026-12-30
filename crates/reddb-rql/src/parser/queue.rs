@@ -12,7 +12,6 @@ impl<'a> Parser<'a> {
     pub fn parse_create_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
         let mut mode = QueueMode::Work;
         let mut priority = false;
         let mut max_size = None;
@@ -66,7 +65,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::CreateQueue(CreateQueueQuery {
             name,
             mode,
@@ -83,19 +81,16 @@ impl<'a> Parser<'a> {
             lease_durability,
         }))
     }
-
     pub fn parse_alter_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let name = self.parse_collection_name()?;
         crate::bail_if!(
             !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")?,
             ParseError::expected(vec!["SET"], self.peek(), self.position(),)
         );
-
         let mut alter = AlterQueueQuery {
             name,
             ..Default::default()
         };
-
         if self.consume(&Token::Mode)? || self.consume_ident_ci("MODE")? {
             alter.mode = Some(self.parse_queue_mode()?);
         } else if self.consume_ident_ci("MAX_ATTEMPTS")? || self.consume_ident_ci("MAXATTEMPTS")? {
@@ -132,10 +127,8 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-
         Ok(QueryExpr::AlterQueue(alter))
     }
-
     fn parse_u64_seek_value(&mut self, label: &str) -> Result<u64, ParseError> {
         match self.peek().clone() {
             Token::Integer(n) => {
@@ -165,7 +158,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_queue_lease_durability(&mut self) -> Result<QueueLeaseDurability, ParseError> {
         if self.consume_ident_ci("VOLATILE")? {
             Ok(QueueLeaseDurability::Volatile)
@@ -179,16 +171,13 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     pub fn parse_drop_queue_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
         Ok(QueryExpr::DropQueue(DropQueueQuery { name, if_exists }))
     }
-
     pub fn parse_queue_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Queue)?;
-
         match self.peek().clone() {
             Token::Push => {
                 self.advance()?;
@@ -518,7 +507,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_ack_nack_handle(
         &mut self,
         allow_delay: bool,
@@ -572,7 +560,6 @@ impl<'a> Parser<'a> {
         }
         Ok((group, message_id, delivery_id, delay_ms))
     }
-
     fn parse_push_tail_clauses(
         &mut self,
     ) -> Result<
@@ -661,7 +648,6 @@ impl<'a> Parser<'a> {
         }
         Ok((priority, key, available, dedup_key))
     }
-
     fn parse_push_batch_command(
         &mut self,
         queue: String,
@@ -706,7 +692,6 @@ impl<'a> Parser<'a> {
             available,
         }))
     }
-
     fn parse_optional_wait_clause(&mut self) -> Result<Option<u64>, ParseError> {
         if !self.peek_ident_ci("WAIT") {
             return Ok(None);
@@ -716,7 +701,6 @@ impl<'a> Parser<'a> {
         let unit = self.parse_queue_duration_unit()?;
         Ok(Some((value * unit).max(0.0) as u64))
     }
-
     fn reject_wait_clause(&mut self, command: &'static str) -> Result<(), ParseError> {
         crate::bail_if!(
             self.peek_ident_ci("WAIT"),
@@ -727,11 +711,9 @@ impl<'a> Parser<'a> {
         );
         Ok(())
     }
-
     fn peek_ident_ci(&self, name: &str) -> bool {
         matches!(self.peek(), Token::Ident(id) if id.eq_ignore_ascii_case(name))
     }
-
     fn consume_queue_mode(&mut self) -> Result<Option<QueueMode>, ParseError> {
         match self.peek() {
             Token::Work => {
@@ -749,7 +731,6 @@ impl<'a> Parser<'a> {
             _ => Ok(None),
         }
     }
-
     fn parse_queue_mode(&mut self) -> Result<QueueMode, ParseError> {
         match self.consume_queue_mode()? {
             Some(mode) => Ok(mode),
@@ -760,7 +741,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_queue_duration_unit(&mut self) -> Result<f64, ParseError> {
         match self.peek().clone() {
             Token::Min => {

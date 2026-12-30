@@ -81,7 +81,6 @@ impl RedDBServer {
             .unwrap_or_else(|e| e)
             .with_header("cache-control", http::HeaderValue::from_static("no-store"))
     }
-
     fn manage_visitor(
         &self,
         name: &str,
@@ -134,7 +133,6 @@ impl RedDBServer {
             &id,
         )))
     }
-
     fn update_publication(&self, name: &str, replacement: Option<&Json>) -> Result<()> {
         let rt = &self.runtime;
         let db = rt.db();
@@ -201,7 +199,6 @@ impl RedDBServer {
         }
         Err(json_error(409, "Publication changed concurrently; retry"))
     }
-
     fn describe_publication(&self, name: &str, tenant: Option<&str>) -> Result<HttpResponse> {
         let rt = &self.runtime;
         let catalog = self.rest_publications.snapshot(rt)?;

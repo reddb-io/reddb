@@ -46,13 +46,11 @@ pub fn encode_graph_table_index_frame(
             len: entries.len(),
             max: u32::MAX as usize,
         })?;
-
     let mut buf = Vec::with_capacity(
         GRAPH_TABLE_INDEX_HEADER_LEN
             + entries.len() * (GRAPH_TABLE_INDEX_ENTRY_HEADER_LEN + GRAPH_TABLE_REF_SIZE),
     );
     buf.extend_from_slice(&entry_count.to_le_bytes());
-
     for entry in entries {
         let id_bytes = entry.node_id.as_bytes();
         let id_len = u16::try_from(id_bytes.len()).map_err(|_| {
@@ -61,12 +59,10 @@ pub fn encode_graph_table_index_frame(
                 max: GRAPH_TABLE_INDEX_MAX_NODE_ID_LEN,
             }
         })?;
-
         buf.extend_from_slice(&id_len.to_le_bytes());
         buf.extend_from_slice(id_bytes);
         buf.extend_from_slice(&encode_graph_table_ref(entry.table_ref));
     }
-
     Ok(buf)
 }
 
@@ -79,7 +75,6 @@ pub fn decode_graph_table_index_frame(
             reason: "header truncated",
         });
     }
-
     let count = u32::from_le_bytes(
         data[0..GRAPH_TABLE_INDEX_HEADER_LEN]
             .try_into()
@@ -87,7 +82,6 @@ pub fn decode_graph_table_index_frame(
     ) as usize;
     let mut offset = GRAPH_TABLE_INDEX_HEADER_LEN;
     let mut entries = Vec::with_capacity(count);
-
     for _ in 0..count {
         if data.len() < offset + GRAPH_TABLE_INDEX_ENTRY_HEADER_LEN {
             return Err(GraphTableIndexFrameError::Malformed {
@@ -101,7 +95,6 @@ pub fn decode_graph_table_index_frame(
                 .expect("entry header length checked"),
         ) as usize;
         offset += GRAPH_TABLE_INDEX_ENTRY_HEADER_LEN;
-
         if data.len() < offset + id_len {
             return Err(GraphTableIndexFrameError::Malformed {
                 offset,
@@ -115,7 +108,6 @@ pub fn decode_graph_table_index_frame(
             })?
             .to_string();
         offset += id_len;
-
         if data.len() < offset + GRAPH_TABLE_REF_SIZE {
             return Err(GraphTableIndexFrameError::Malformed {
                 offset,
@@ -128,17 +120,14 @@ pub fn decode_graph_table_index_frame(
                 reason: "invalid table ref",
             })?;
         offset += GRAPH_TABLE_REF_SIZE;
-
         entries.push(GraphTableIndexEntry { node_id, table_ref });
     }
-
     Ok(entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn graph_table_index_frame_round_trips() {
         let entries = vec![
@@ -157,19 +146,16 @@ mod tests {
                 },
             },
         ];
-
         let encoded = encode_graph_table_index_frame(&entries).unwrap();
         let decoded = decode_graph_table_index_frame(&encoded).unwrap();
         assert_eq!(decoded, entries);
     }
-
     #[test]
     fn graph_table_index_frame_rejects_truncated_input() {
         assert!(matches!(
             decode_graph_table_index_frame(&[1, 2, 3]),
             Err(GraphTableIndexFrameError::Malformed { .. })
         ));
-
         let encoded = encode_graph_table_index_frame(&[GraphTableIndexEntry {
             node_id: "node:a".to_string(),
             table_ref: GraphTableRef {
@@ -183,7 +169,6 @@ mod tests {
             Err(GraphTableIndexFrameError::Malformed { .. })
         ));
     }
-
     #[test]
     fn graph_table_index_frame_rejects_invalid_utf8_node_id() {
         let mut bytes = Vec::new();
@@ -194,7 +179,6 @@ mod tests {
             table_id: 1,
             row_id: 100,
         }));
-
         assert!(matches!(
             decode_graph_table_index_frame(&bytes),
             Err(GraphTableIndexFrameError::Malformed { .. })

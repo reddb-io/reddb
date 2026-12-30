@@ -13,12 +13,10 @@ impl RedDBRuntime {
             .get(table)
             .map(String::as_str)
     }
-
     pub(crate) fn check_legacy_uuid_writable(&self, table: &str) -> RedDBResult<()> {
         crate::bail_if!(self.legacy_uuid_unique_diagnostic(table).is_some(), InvalidOperation, "writes to '{table}' are blocked by legacy UUID UNIQUE repair; see the operator diagnostic");
         Ok(())
     }
-
     pub(super) fn heal_legacy_uuid_unique(&self) -> RedDBResult<()> {
         let mut conflicts = BTreeMap::new();
         let mut publish_catalog = false;
@@ -99,7 +97,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn heal_uuid_table(
         &self,
         manager: &SegmentManager,

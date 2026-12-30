@@ -19,7 +19,6 @@ impl<'a> GrowingQueryBuffer<'a> {
             limit,
         }
     }
-
     pub(crate) fn sibling(&self, limit: usize) -> Self {
         Self {
             runtime: self.runtime,
@@ -27,7 +26,6 @@ impl<'a> GrowingQueryBuffer<'a> {
             limit: limit.min(self.limit),
         }
     }
-
     pub(crate) fn reserve_workspace(
         &self,
         bytes: usize,
@@ -39,17 +37,14 @@ impl<'a> GrowingQueryBuffer<'a> {
                 QueryBufferError::MemoryBudget
             })
     }
-
     pub(crate) fn len(&self) -> usize {
         self.buffer.as_ref().map_or(0, |buffer| buffer.value.len())
     }
-
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.buffer
             .as_ref()
             .map_or(&[], |buffer| buffer.value.as_slice())
     }
-
     pub(crate) fn append(
         &mut self,
         bytes: usize,
@@ -108,13 +103,11 @@ impl<'a> GrowingQueryBuffer<'a> {
         );
         Ok(())
     }
-
     pub(crate) fn patch(&mut self, patch: impl FnOnce(&mut [u8])) {
         if let Some(buffer) = &mut self.buffer {
             patch(&mut buffer.value);
         }
     }
-
     pub(crate) fn finish(self) -> bytes::Bytes {
         self.buffer
             .map_or_else(bytes::Bytes::new, bytes::Bytes::from_owner)
@@ -126,12 +119,10 @@ mod tests {
     use super::*;
     use crate::storage::memory_pools::MemoryPool;
     use crate::RedDBOptions;
-
     fn runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
             .unwrap()
     }
-
     #[test]
     fn concurrent_callback_buffers_cannot_oversubscribe_shared_headroom() {
         let runtime = runtime();
@@ -169,7 +160,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn growth_admits_overlap_before_encoding_and_releases_last_clone() {
         let runtime = runtime();
@@ -216,7 +206,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn callback_growth_does_not_wait_for_storage_sampler_mutex() {
         let mut runtime = runtime();
@@ -243,7 +232,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn mutation_and_query_owners_compete_across_resampling() {
         let runtime = runtime();
@@ -278,7 +266,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn size_limit_is_checked_before_allocation_or_encoder() {
         let runtime = runtime();

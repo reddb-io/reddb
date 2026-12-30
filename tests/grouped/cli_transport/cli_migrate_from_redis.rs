@@ -24,7 +24,6 @@ fn migrate_from_redis_help_declares_cli_status() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("red migrate-from-redis"));
@@ -51,7 +50,6 @@ fn migrate_from_redis_dry_run_validates_connectivity_without_writes() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let body: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -82,7 +80,6 @@ fn migrate_from_redis_dual_write_mode_points_to_application_helper() {
         .stderr(Stdio::piped())
         .output()
         .expect("");
-
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let body: serde_json::Value = serde_json::from_str(&stderr).unwrap();

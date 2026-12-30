@@ -118,7 +118,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         metric_value(body, "http_handler_cap{transport=\"https\"} "),
         cap as u64
     );
-
     assert_eq!(metric_value(body, "http_execution_workers "), 1);
     assert_eq!(metric_value(body, "http_execution_active "), 1);
     assert_eq!(metric_value(body, "http_execution_queued "), 0);
@@ -179,7 +178,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         "http_handler_duration_seconds_sum{transport=\"http\"} ",
     );
     assert!(sum >= 0.0);
-
     let queue_wait_count = metric_value(
         body,
         "http_execution_queue_wait_seconds_count{transport=\"http\"} ",

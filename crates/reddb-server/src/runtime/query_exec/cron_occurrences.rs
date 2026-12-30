@@ -47,7 +47,6 @@ pub(super) fn execute(
                 .any(|p| matches!(p, Projection::Window { .. } | Projection::All)),
         RedDBError::query("use one cron_occurrences projection with explicit scalar columns")
     );
-
     let table = query.table.as_str();
     let alias = query.alias.as_deref();
     let columns = projected_columns(&[], projections);
@@ -78,7 +77,6 @@ pub(super) fn execute(
         0
     };
     let per_rule_limit = per_rule_limit(query, &columns[index]);
-
     'sources: for source in &sources.records {
         if early_limit && query.limit == Some(records.len() as u64) {
             break;

@@ -25,7 +25,6 @@ pub fn simulate_migration_delta(
             .cmp(&b.tenant_id)
             .then_with(|| a.username.cmp(&b.username))
     });
-
     for user in users {
         let uid = UserId::from_parts(user.tenant_id.as_deref(), &user.username);
         let role = user.role;
@@ -41,7 +40,6 @@ pub fn simulate_migration_delta(
         };
         let pols = store.effective_policies(&uid);
         let refs: Vec<&iam_policies::Policy> = pols.iter().map(|p| p.as_ref()).collect();
-
         for entry in ACTIONS.iter() {
             if matches!(entry.lifecycle_state, LifecycleState::Removed) {
                 continue;
@@ -65,7 +63,6 @@ pub fn simulate_migration_delta(
             }
         }
     }
-
     deltas
 }
 
@@ -82,17 +79,14 @@ mod tests {
     use crate::auth::policies::Policy;
     use crate::auth::store::PrincipalRef;
     use crate::auth::AuthConfig;
-
     fn store_with_user(role: Role) -> (AuthStore, UserId) {
         let store = AuthStore::new(AuthConfig::default());
         store.create_user("alice", "p", role).unwrap();
         (store, UserId::platform("alice"))
     }
-
     fn resources() -> Vec<ResourceRef> {
         vec![ResourceRef::new("table", "orders")]
     }
-
     #[test]
     fn write_role_without_policy_loses_writes() {
         let (store, uid) = store_with_user(Role::Write);
@@ -101,7 +95,6 @@ mod tests {
         assert!(deltas.iter().all(|d| d.principal == uid));
         assert!(deltas.iter().any(|d| d.action == "select"));
     }
-
     #[test]
     fn admin_role_with_bootstrap_allow_all_has_empty_delta() {
         let (store, uid) = store_with_user(Role::Admin);
@@ -117,7 +110,6 @@ mod tests {
         let deltas = simulate_migration_delta(&store, &resources(), 0);
         assert!(deltas.is_empty());
     }
-
     #[test]
     fn admin_role_without_any_policy_shows_up() {
         let (store, _uid) = store_with_user(Role::Admin);
@@ -125,7 +117,6 @@ mod tests {
         assert!(!deltas.is_empty());
         assert!(deltas.iter().all(|d| d.role == Role::Admin));
     }
-
     #[test]
     fn read_role_with_select_allow_loses_nothing_on_select() {
         let (store, uid) = store_with_user(Role::Read);
@@ -142,7 +133,6 @@ mod tests {
         let deltas = simulate_migration_delta(&store, &resources(), 0);
         assert!(deltas.iter().all(|d| d.action != "select"));
     }
-
     #[test]
     fn read_role_actions_outside_role_floor_never_appear() {
         let (store, _uid) = store_with_user(Role::Read);

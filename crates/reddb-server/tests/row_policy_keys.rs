@@ -139,7 +139,6 @@ fn a_hidden_key_reads_as_absent() {
         }
         let open = as_clerk(&runtime, "KV GET cache.open").expect("");
         assert_eq!(text(open.result.records[0].get("value")), "b");
-
         assert_eq!(keys(as_clerk(&runtime, "LIST KV cache")), ["open"]);
         assert_eq!(keys(as_clerk(&runtime, "LIST KV cache LIMIT 1")), ["open"]);
         assert!(keys(as_clerk(&runtime, "LIST KV cache PREFIX secret")).is_empty());
@@ -148,7 +147,6 @@ fn a_hidden_key_reads_as_absent() {
             panic!();
         };
         assert_eq!(String::from_utf8_lossy(json), r#"{"open":"b"}"#);
-
         acting(None, || {
             let entities = EntityUseCases::new(&runtime);
             assert!(entities.get_kv("cache", "secret").expect("").is_none());
@@ -208,7 +206,6 @@ fn a_hidden_key_is_never_replaced_or_duplicated() {
                 assert_eq!(row.get("ok"), Some(&Value::Boolean(false)));
                 assert_eq!(row.get("current"), Some(&Value::Null));
             }
-
             as_clerk(&runtime, "KV DELETE cache.secret").expect("");
             assert!(!acting(None, || {
                 runtime.execute_typed_kv_delete("cache", None, "secret")
@@ -384,14 +381,12 @@ fn each_tenant_keeps_its_own_row_of_a_duplicated_key() {
                 rows.sort();
                 rows
             };
-
             assert_eq!(read("KV GET cache.n", "value"), own.to_string());
             assert_eq!(read("SELECT KV('cache', 'n') AS v", "v"), own.to_string());
             assert_eq!(
                 keys(acting(Some(tenant), || runtime.execute_query("LIST KV cache"))),
                 ["n"]
             );
-
             run("KV INCR cache.n");
             assert_eq!(stored(&runtime, "cache"), both(own + 1));
             run(&format!(
@@ -409,7 +404,6 @@ fn each_tenant_keeps_its_own_row_of_a_duplicated_key() {
             run(&format!("KV DELETE cache.{tenant}"));
             assert_eq!(stored(&runtime, "cache"), both(own + 4));
             assert_eq!(read("KV GET cache.n", "value"), (own + 4).to_string());
-
             run("KV DELETE cache.n");
             assert_eq!(stored(&runtime, "cache"), pairs(&[("n", others)]));
             assert_refused(

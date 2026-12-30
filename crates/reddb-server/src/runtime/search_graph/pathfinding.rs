@@ -98,11 +98,9 @@ impl PathAccess {
             ..Self::default()
         }
     }
-
     pub(super) fn node(&self, id: EntityId) -> Option<&RuntimeGraphNode> {
         self.nodes.get(&id).and_then(Option::as_ref)
     }
-
     pub(super) fn node_allowed(
         &mut self,
         graph: &mut SearchGraphRead<'_>,
@@ -110,7 +108,6 @@ impl PathAccess {
         memory: &mut GraphMemory<'_>,
     ) -> RedDBResult<bool> {
         use std::collections::hash_map::Entry;
-
         let slot = match self.nodes.entry(id) {
             Entry::Occupied(slot) => return Ok(slot.get().is_some()),
             Entry::Vacant(slot) => slot,
@@ -154,7 +151,6 @@ impl PathAccess {
         memory.entry::<(EntityId, Option<RuntimeGraphNode>)>(0)?;
         Ok(slot.insert(node).is_some())
     }
-
     pub(super) fn visit_adjacent(
         &mut self,
         graph: &mut SearchGraphRead<'_>,
@@ -246,18 +242,15 @@ pub(super) struct NumericPathEdge {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-
     thread_local! {
         static DURING_INDEXED_SEARCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
-
     pub(in crate::runtime::search_graph) fn run_during_indexed_search() {
         if let Some(action) = DURING_INDEXED_SEARCH.take() {
             action();
         }
     }
-
     fn open_paged(path: &std::path::Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(path)
@@ -268,11 +261,9 @@ pub(super) mod tests {
         )
         .expect("")
     }
-
     fn execute(runtime: &RedDBRuntime, query: &str) {
         runtime.exec(query);
     }
-
     fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {
         for label in labels {
             execute(
@@ -283,7 +274,6 @@ pub(super) mod tests {
             );
         }
     }
-
     fn insert_edges(runtime: &RedDBRuntime, collection: &str, edges: &[(&str, &str)]) {
         for (from, to) in edges {
             let (from, to) = (node_id(runtime, from), node_id(runtime, to));
@@ -293,7 +283,6 @@ pub(super) mod tests {
             );
         }
     }
-
     fn node_id(runtime: &RedDBRuntime, label: &str) -> String {
         crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, label)
             .expect(label)
@@ -301,12 +290,10 @@ pub(super) mod tests {
             .raw()
             .to_string()
     }
-
     fn route(runtime: &RedDBRuntime) -> Option<Vec<String>> {
         let (a, b) = (node_id(runtime, "a"), node_id(runtime, "b"));
         route_between(runtime, &a, &b).expect("")
     }
-
     fn route_between(
         runtime: &RedDBRuntime,
         source: &str,
@@ -334,7 +321,6 @@ pub(super) mod tests {
         assert_eq!(route, incoming);
         Ok(route)
     }
-
     fn is_paged(runtime: &RedDBRuntime, collection: &str) -> bool {
         runtime
             .db()
@@ -343,7 +329,6 @@ pub(super) mod tests {
             .expect(collection)
             .has_backing()
     }
-
     fn bridge_through_disk(path: &std::path::Path, memory_collection: &str) -> RedDBRuntime {
         let runtime = open_paged(path);
         execute(&runtime, "CREATE GRAPH disk");
@@ -360,9 +345,7 @@ pub(super) mod tests {
         insert_edges(&runtime, memory_collection, &[("a", "n0"), ("n1", "b")]);
         runtime
     }
-
     const THROUGH_DISK: [&str; 4] = ["a", "n0", "n1", "b"];
-
     #[test]
     fn b166_path_by_id_crosses_edges_on_disk() {
         for memory_collection in ["disk", "memory"] {
@@ -378,7 +361,6 @@ pub(super) mod tests {
                 reply.result.records[0].get("path_found"),
                 Some(&Value::Boolean(true))
             );
-
             runtime.checkpoint().expect("");
             assert_eq!(route(&runtime).expect(""), THROUGH_DISK);
             drop(runtime);
@@ -386,7 +368,6 @@ pub(super) mod tests {
             assert_eq!(route(&reopened).expect(""), THROUGH_DISK);
         }
     }
-
     #[test]
     fn b166_longer_path_in_memory_does_not_hide_a_shorter_one_on_disk() {
         for memory_collection in ["disk", "memory"] {
@@ -405,13 +386,11 @@ pub(super) mod tests {
             assert_eq!(route(&reopened).expect(""), THROUGH_DISK);
         }
     }
-
     fn uses_indexes(runtime: &RedDBRuntime, expected: &[&str]) -> bool {
         DURING_INDEXED_SEARCH.set(Some(Box::new(|| {})));
         assert_eq!(route(runtime).expect(""), expected);
         DURING_INDEXED_SEARCH.take().is_none()
     }
-
     #[test]
     fn b166_only_graph_rows_on_disk_leave_the_indexes() {
         let directory = tempfile::tempdir().expect("");
@@ -427,11 +406,9 @@ pub(super) mod tests {
         insert_nodes(&runtime, "links", &["a", "b"]);
         insert_edges(&runtime, "links", &[("a", "b")]);
         assert!(uses_indexes(&runtime, &["a", "b"]));
-
         runtime.checkpoint().expect("");
         assert!(!uses_indexes(&runtime, &["a", "b"]));
     }
-
     #[test]
     fn b166_many_rows_on_disk_leave_the_indexes() {
         let directory = tempfile::tempdir().expect("");
@@ -449,7 +426,6 @@ pub(super) mod tests {
         insert_edges(&runtime, "links", &[("a", "b")]);
         assert!(!uses_indexes(&runtime, &["a", "b"]));
     }
-
     #[test]
     fn b166_checkpoint_during_the_search_does_not_lose_edges() {
         let directory = tempfile::tempdir().expect("");
@@ -461,7 +437,6 @@ pub(super) mod tests {
         insert_edges(&runtime, "links", &[("a", "n0"), ("n0", "n1"), ("n1", "b")]);
         let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
         assert!(!is_paged(&runtime, "endpoints") && !is_paged(&runtime, "links"));
-
         let checkpointing = runtime.clone();
         DURING_INDEXED_SEARCH.set(Some(Box::new(move || {
             checkpointing.checkpoint().expect("");
@@ -471,14 +446,12 @@ pub(super) mod tests {
         assert!(is_paged(&runtime, "links"));
         assert_eq!(route.expect(""), THROUGH_DISK);
     }
-
     #[test]
     fn b166_disk_fallback_keeps_collection_and_row_policies() {
         use crate::auth::policies::Policy;
         use crate::auth::store::PrincipalRef;
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
-
         let directory = tempfile::tempdir().expect("");
         let runtime = bridge_through_disk(&directory.path().join("graph.rdb"), "memory");
         insert_nodes(&runtime, "memory", &["x", "y", "z"]);
@@ -489,7 +462,6 @@ pub(super) mod tests {
         );
         let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
         let n0 = node_id(&runtime, "n0");
-
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::strict()));
         const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         for (user, statements) in [
@@ -534,13 +506,11 @@ pub(super) mod tests {
         }
         assert_eq!(as_user("full", &a).unwrap().unwrap(), memory_only);
     }
-
     #[test]
     fn indexed_paths_match_materialized_ones_with_policies_and_budgets() {
         let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         store.get_or_create_collection("links");
-
         let mut node_ids = Vec::new();
         for idx in 0..40usize {
             let id = store.next_entity_id();
@@ -576,13 +546,11 @@ pub(super) mod tests {
         add_edge(2, 3, "ROAD", 0.5);
         add_edge(3, 4, "RAIL", 3.0);
         add_edge(4, 5, "RAIL", 4.0);
-
         let all_collections_proj = RuntimeGraphProjection {
             node_labels: None,
             node_types: None,
             edge_labels: None,
         };
-
         let src = node_ids[0].raw().to_string();
         let dst = node_ids[5].raw().to_string();
         for (dir, labels) in [

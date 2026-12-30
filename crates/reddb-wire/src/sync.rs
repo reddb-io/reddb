@@ -79,7 +79,6 @@ pub fn reconcile_row(params: &Value) -> Result<RowStep<'_>, &'static str> {
 mod tests {
     use super::*;
     use reddb_types::json::from_str;
-
     #[test]
     fn validate_before_reconciling() {
         let request = |server: &str| {
@@ -106,7 +105,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn retry_requires_the_same_revision_and_contents() {
         let request = |revision: &str, text: &str| {

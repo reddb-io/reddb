@@ -23,7 +23,6 @@ fn edge_insert_accepts_property_bag() {
         &rt,
         "INSERT INTO tales NODE (label, name) VALUES ('gretel', 'Gretel')",
     );
-
     let edge = exec(
         &rt,
         "INSERT INTO tales EDGE (label, from_rid, to_rid, evidence, mood) VALUES \
@@ -52,7 +51,6 @@ fn graph_match_projects_edge_property_evidence() {
         "INSERT INTO tales EDGE (label, from_rid, to_rid, evidence) VALUES \
          ('HAS_TRAIT', 'hansel', 'gretel', 'siblings in the forest')",
     );
-
     let matched = exec(
         &rt,
         "MATCH (a)-[r:HAS_TRAIT]->(b) \
@@ -79,7 +77,6 @@ fn graph_match_missing_edge_property_projects_as_null() {
         "INSERT INTO tales EDGE (label, from_rid, to_rid) VALUES \
          ('HAS_TRAIT', 'hansel', 'gretel')",
     );
-
     let matched = exec(
         &rt,
         "MATCH (a)-[r:HAS_TRAIT]->(b) \
@@ -107,7 +104,6 @@ fn graph_edge_property_query_regression_smoke() {
         "INSERT INTO tales EDGE (label, from_rid, to_rid, evidence) VALUES \
          ('HAS_TRAIT', 'hansel', 'gretel', 'siblings in the forest')",
     );
-
     let res = exec(
         &rt,
         "MATCH (a)-[r:HAS_TRAIT]->(b) \

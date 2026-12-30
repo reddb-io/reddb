@@ -188,7 +188,6 @@ pub(super) fn visitor_conflict_columns(
                 .any(|i| !safe_unique(&i.columns)),
         config_error()
     );
-
     Ok(dedup)
 }
 

@@ -36,7 +36,6 @@ impl FailoverMode {
             FailoverMode::Force { timeout } => timeout,
         }
     }
-
     fn is_force(self) -> bool {
         matches!(self, FailoverMode::Force { .. })
     }
@@ -128,13 +127,9 @@ impl std::error::Error for FailoverError {}
 
 pub trait FailoverTransport {
     fn freeze_primary(&mut self) -> u64;
-
     fn resume_primary(&mut self);
-
     fn elapsed(&self) -> Duration;
-
     fn poll_target_frontier(&mut self) -> u64;
-
     fn commit_handover(&mut self, new_term: u64);
 }
 
@@ -198,7 +193,6 @@ impl FailoverCoordinator {
             })
         }
     }
-
     fn clean_outcome(
         req: &FailoverRequest,
         frontier: u64,
@@ -217,7 +211,6 @@ impl FailoverCoordinator {
             timeline_history,
         }
     }
-
     fn promoted_timeline_history(
         req: &FailoverRequest,
         reached_lsn: u64,
@@ -242,7 +235,6 @@ impl FailoverCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     struct FakeTransport {
         frontier: u64,
         readings: std::collections::VecDeque<u64>,
@@ -253,7 +245,6 @@ mod tests {
         resumed: bool,
         committed_term: Option<u64>,
     }
-
     impl FakeTransport {
         fn new(frontier: u64, readings: Vec<u64>, tick: Duration) -> Self {
             let stuck_at = readings.last().copied().unwrap_or(0);
@@ -269,7 +260,6 @@ mod tests {
             }
         }
     }
-
     impl FailoverTransport for FakeTransport {
         fn freeze_primary(&mut self) -> u64 {
             self.froze = true;
@@ -289,7 +279,6 @@ mod tests {
             self.committed_term = Some(new_term);
         }
     }
-
     fn request(mode: FailoverMode, hint: u64) -> FailoverRequest {
         FailoverRequest {
             old_primary: FailoverNode::new("n1", "http://n1:55055", "us-east"),
@@ -300,7 +289,6 @@ mod tests {
             mode,
         }
     }
-
     #[test]
     fn fast_path_hands_over_without_waiting_when_target_already_caught_up() {
         let mut tx = FakeTransport::new(100, vec![], Duration::from_millis(10));
@@ -310,9 +298,7 @@ mod tests {
             },
             100,
         );
-
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("");
-
         assert!(tx.froze);
         assert_eq!(tx.committed_term, Some(5));
         assert!(!tx.resumed);
@@ -330,7 +316,6 @@ mod tests {
             Some(100)
         );
     }
-
     #[test]
     fn coordinated_waits_then_hands_over_when_target_catches_up() {
         let mut tx = FakeTransport::new(100, vec![60, 80, 100], Duration::from_millis(10));
@@ -340,9 +325,7 @@ mod tests {
             },
             50,
         );
-
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("");
-
         assert_eq!(tx.committed_term, Some(5));
         assert!(!tx.resumed);
         assert_eq!(outcome.new_term, 5);
@@ -359,7 +342,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn coordinated_handover_appends_second_timeline_promotion() {
         let mut tx = FakeTransport::new(200, vec![], Duration::from_millis(10));
@@ -379,9 +361,7 @@ mod tests {
                 "promote replica-a",
             )
             .expect("");
-
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("");
-
         assert_eq!(outcome.new_term, 6);
         assert_eq!(
             outcome.timeline_history.current(),
@@ -407,7 +387,6 @@ mod tests {
         assert_eq!(chain[0].timeline, reddb_file::TimelineId(2));
         assert_eq!(chain[1].timeline, reddb_file::TimelineId(3));
     }
-
     #[test]
     fn coordinated_aborts_and_resumes_when_target_never_catches_up() {
         let mut tx = FakeTransport::new(100, vec![60, 65, 70], Duration::from_millis(10));
@@ -417,9 +396,7 @@ mod tests {
             },
             50,
         );
-
         let err = FailoverCoordinator::run(&req, &mut tx).expect_err("must abort");
-
         assert!(tx.resumed);
         assert_eq!(tx.committed_term, None);
         match err {
@@ -434,7 +411,6 @@ mod tests {
             FailoverError::TimelineHistory(err) => panic!("{err}"),
         }
     }
-
     #[test]
     fn force_completes_within_timeout_surfacing_skipped_catch_up() {
         let mut tx = FakeTransport::new(100, vec![60, 65, 70], Duration::from_millis(10));
@@ -444,9 +420,7 @@ mod tests {
             },
             50,
         );
-
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("");
-
         assert!(!tx.resumed);
         assert_eq!(tx.committed_term, Some(5));
         assert!(outcome.forced);
@@ -463,7 +437,6 @@ mod tests {
         assert!(outcome.waited <= Duration::from_millis(60));
         assert_eq!(outcome.roles.new_primary, NodeRole::Primary { term: 5 });
     }
-
     #[test]
     fn force_still_takes_fast_path_when_target_already_caught_up() {
         let mut tx = FakeTransport::new(100, vec![], Duration::from_millis(10));
@@ -473,14 +446,11 @@ mod tests {
             },
             120,
         );
-
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("");
-
         assert!(!outcome.forced);
         assert_eq!(outcome.skipped_lsn, 0);
         assert!(outcome.is_zero_rpo());
     }
-
     #[test]
     fn force_that_catches_up_in_time_skips_nothing() {
         let mut tx = FakeTransport::new(100, vec![90, 100], Duration::from_millis(10));
@@ -490,9 +460,7 @@ mod tests {
             },
             50,
         );
-
         let outcome = FailoverCoordinator::run(&req, &mut tx).expect("");
-
         assert!(!outcome.forced);
         assert_eq!(outcome.skipped_lsn, 0);
         assert!(outcome.is_zero_rpo());

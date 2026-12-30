@@ -79,13 +79,11 @@ fn claim_exact_updates_requested_cardinality_when_available() {
         "INSERT INTO exact_claim_success (id, rank, status) VALUES \
          (1, 30, 'ready'), (2, 10, 'ready'), (3, 20, 'ready')",
     );
-
     let updated = exec(
         &rt,
         "UPDATE exact_claim_success SET status = 'claimed' WHERE status = 'ready' \
          CLAIM EXACT 2 ORDER BY rank ASC",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         status_ids(&rt, "exact_claim_success", "claimed"),
@@ -110,13 +108,11 @@ fn claim_exact_miss_reports_zero_and_applies_no_partial_write() {
         "INSERT INTO exact_claim_miss (id, rank, status) VALUES \
          (1, 10, 'ready'), (2, 20, 'ready')",
     );
-
     let updated = exec(
         &rt,
         "UPDATE exact_claim_miss SET status = 'claimed' WHERE status = 'ready' \
          CLAIM EXACT 3 ORDER BY rank ASC",
     );
-
     assert_eq!(updated.affected_rows, 0);
     assert!(status_ids(&rt, "exact_claim_miss", "claimed").is_empty());
     assert_eq!(status_ids(&rt, "exact_claim_miss", "ready"), vec![1, 2]);
@@ -139,7 +135,6 @@ fn claim_inside_transaction_publishes_on_commit() {
         "INSERT INTO tx_claim_commit (id, rank, status) VALUES \
          (1, 10, 'ready'), (2, 20, 'ready')",
     );
-
     exec(&rt, "BEGIN");
     let claimed = exec(
         &rt,
@@ -147,13 +142,10 @@ fn claim_inside_transaction_publishes_on_commit() {
          CLAIM LIMIT 1 ORDER BY rank ASC",
     );
     assert_eq!(claimed.affected_rows, 1);
-
     set_current_connection_id(145202);
     assert_eq!(status_ids(&rt, "tx_claim_commit", "ready"), vec![1, 2]);
-
     set_current_connection_id(145201);
     exec(&rt, "COMMIT");
-
     set_current_connection_id(145202);
     assert_eq!(status_ids(&rt, "tx_claim_commit", "claimed"), vec![1]);
     assert_eq!(status_ids(&rt, "tx_claim_commit", "ready"), vec![2]);
@@ -177,7 +169,6 @@ fn claim_inside_transaction_releases_on_rollback() {
         "INSERT INTO tx_claim_rollback (id, rank, status) VALUES \
          (1, 10, 'ready'), (2, 20, 'ready')",
     );
-
     exec(&rt, "BEGIN");
     let claimed = exec(
         &rt,
@@ -186,7 +177,6 @@ fn claim_inside_transaction_releases_on_rollback() {
     );
     assert_eq!(claimed.affected_rows, 1);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(145204);
     assert!(status_ids(&rt, "tx_claim_rollback", "claimed").is_empty());
     assert_eq!(status_ids(&rt, "tx_claim_rollback", "ready"), vec![1, 2]);
@@ -217,7 +207,6 @@ fn competing_claim_skips_uncommitted_claim_lock() {
         "INSERT INTO tx_claim_skip (id, rank, status) VALUES \
          (1, 10, 'ready'), (2, 20, 'ready'), (3, 30, 'ready')",
     );
-
     exec(&rt, "BEGIN");
     let first = exec(
         &rt,
@@ -225,7 +214,6 @@ fn competing_claim_skips_uncommitted_claim_lock() {
          CLAIM LIMIT 1 ORDER BY rank ASC",
     );
     assert_eq!(first.affected_rows, 1);
-
     set_current_connection_id(145206);
     let second = exec(
         &rt,
@@ -234,10 +222,8 @@ fn competing_claim_skips_uncommitted_claim_lock() {
     );
     assert_eq!(second.affected_rows, 1);
     assert_eq!(status_ids(&rt, "tx_claim_skip", "claimed"), vec![2]);
-
     set_current_connection_id(145205);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(145206);
     assert_eq!(status_ids(&rt, "tx_claim_skip", "ready"), vec![1, 3]);
     clear_current_connection_id();
@@ -260,7 +246,6 @@ fn ordinary_dml_against_claimed_row_keeps_mvcc_conflict_behavior() {
         "INSERT INTO tx_claim_dml (id, rank, status, note) VALUES \
          (1, 10, 'ready', 'seed')",
     );
-
     exec(&rt, "BEGIN");
     let claimed = exec(
         &rt,
@@ -268,17 +253,14 @@ fn ordinary_dml_against_claimed_row_keeps_mvcc_conflict_behavior() {
          CLAIM LIMIT 1 ORDER BY rank ASC",
     );
     assert_eq!(claimed.affected_rows, 1);
-
     set_current_connection_id(145208);
     let ordinary = exec(
         &rt,
         "UPDATE tx_claim_dml SET note = 'ordinary' WHERE id = 1",
     );
     assert_eq!(ordinary.affected_rows, 0);
-
     set_current_connection_id(145207);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(145208);
     assert_eq!(status_ids(&rt, "tx_claim_dml", "ready"), vec![1]);
     clear_current_connection_id();
@@ -300,7 +282,6 @@ fn claim_metrics_increment_for_success_and_miss_with_bounded_labels() {
         "INSERT INTO claim_metric_jobs (id, rank, status) VALUES \
          (1, 10, 'ready'), (2, 20, 'ready')",
     );
-
     let claimed = exec(
         &rt,
         "UPDATE claim_metric_jobs SET status = 'claimed' WHERE status = 'ready' \
@@ -311,7 +292,6 @@ fn claim_metrics_increment_for_success_and_miss_with_bounded_labels() {
         "UPDATE claim_metric_jobs SET status = 'claimed' WHERE status = 'ready' \
          CLAIM LIMIT 1 ORDER BY rank ASC",
     );
-
     assert_eq!(claimed.affected_rows, 2);
     assert_eq!(missed.affected_rows, 0);
     let snapshot = rt.claim_telemetry_snapshot();
@@ -354,12 +334,10 @@ fn update_order_by_desc_limit_updates_expected_batch() {
         "INSERT INTO ordered_updates (id, rank, touched) VALUES \
          (1, 10, 0), (2, 30, 0), (3, 20, 0), (4, 40, 0)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_updates SET touched = 1 ORDER BY rank DESC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(selected_ids(&rt, "ordered_updates"), vec![2, 4]);
 }
@@ -375,19 +353,16 @@ fn update_order_by_requires_limit_and_top_level_fields() {
         &rt,
         "INSERT INTO ordered_update_rejections (id, rank, touched) VALUES (1, 10, 0)",
     );
-
     let without_limit = err_string(
         &rt,
         "UPDATE ordered_update_rejections SET touched = 1 ORDER BY rank",
     );
     assert!(without_limit.contains("ORDER BY requires LIMIT"));
-
     let expression = err_string(
         &rt,
         "UPDATE ordered_update_rejections SET touched = 1 ORDER BY rank + 1 LIMIT 1",
     );
     assert!(expression.contains("top-level fields"));
-
     let nested = err_string(
         &rt,
         "UPDATE ordered_update_rejections SET touched = 1 ORDER BY payload.rank LIMIT 1",
@@ -407,12 +382,10 @@ fn update_order_by_limit_breaks_ties_by_implicit_rid_asc() {
         "INSERT INTO ordered_update_ties (id, rank, touched) VALUES \
          (30, 7, 0), (10, 7, 0), (20, 7, 0)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_update_ties SET touched = 1 ORDER BY rank ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(selected_ids(&rt, "ordered_update_ties"), vec![10, 30]);
 }

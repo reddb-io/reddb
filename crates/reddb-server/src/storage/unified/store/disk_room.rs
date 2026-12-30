@@ -160,12 +160,10 @@ impl UnifiedStore {
         self.disk_room.reserve.store(bytes, Ordering::Release);
         self.look_at_the_disk_again();
     }
-
     pub(crate) fn has_log_for_replicas(&self, log: Arc<LogForReplicas>) {
         *self.disk_room.log_for_replicas.write() = Some(log);
         self.look_at_the_disk_again();
     }
-
     pub(crate) fn explain_no_room(&self, mut no_room: NoRoom) -> NoRoom {
         let log = self.disk_room.log_for_replicas.read().clone();
         if let Some(log) = log.filter(|_| no_room.because.is_none()) {
@@ -184,11 +182,9 @@ impl UnifiedStore {
         }
         no_room
     }
-
     pub(crate) fn look_at_the_disk_again(&self) {
         self.disk_room.next_look.store(0, Ordering::Release);
     }
-
     #[cfg(test)]
     pub(crate) fn set_free_disk_for_test(&self, bytes: Option<u64>) {
         self.disk_room
@@ -196,14 +192,12 @@ impl UnifiedStore {
             .store(bytes.unwrap_or(REAL_DISK), Ordering::Release);
         self.look_at_the_disk_again();
     }
-
     #[cfg(test)]
     pub(crate) fn refuse_rows_for_test(&self, refuse: bool) {
         self.disk_room
             .refuse_rows_for_test
             .store(refuse, Ordering::Release);
     }
-
     fn disk_room(&self) -> Option<Seen> {
         let room = &self.disk_room;
         let reserve = room.reserve.load(Ordering::Acquire);
@@ -243,7 +237,6 @@ impl UnifiedStore {
         room.next_look.store(now + wait, Ordering::Release);
         seen
     }
-
     pub(crate) fn check_disk_room(&self, room_use: RoomUse) -> Result<(), NoRoom> {
         let Some(seen) = self.disk_room() else {
             return Ok(());
@@ -255,13 +248,11 @@ impl UnifiedStore {
         };
         seen.has(needed)
     }
-
     pub(crate) fn set_refusing_for_disk_room(&self, refuse: bool) -> bool {
         let refusing = &self.disk_room.refusing;
         refusing.load(Ordering::Acquire) != refuse
             && refusing.swap(refuse, Ordering::AcqRel) != refuse
     }
-
     pub(crate) fn wants_a_save_for_room(&self, room_use: RoomUse) -> bool {
         self.check_disk_room(room_use).is_err()
             || room_use == RoomUse::Frees
@@ -269,14 +260,12 @@ impl UnifiedStore {
                     seen.free < seen.reserve / 8 * 5 && seen.log >= WORTH_A_SAVE
                 })
     }
-
     fn to_begin(&self, seen: Seen) -> u64 {
         self.limit(seen)
             .saturating_sub(seen.spare_pages())
             .max(seen.reserve / 8 * 5)
             .max(seen.save().saturating_mul(COPIES_IN_PAGES))
     }
-
     fn limit(&self, seen: Seen) -> u64 {
         if self.disk_room.refusing.load(Ordering::Acquire) {
             seen.reserve + seen.reserve / MORE_TO_START_AGAIN
@@ -284,14 +273,12 @@ impl UnifiedStore {
             seen.reserve
         }
     }
-
     pub(super) fn take_disk_room(
         &self,
         actions: &[StoreWalAction],
     ) -> Result<Option<RoomTaken>, NoRoom> {
         self.take_disk_room_for_rows(actions.iter().map(bytes_of).sum())
     }
-
     pub(crate) fn take_disk_room_for_rows(&self, bytes: u64) -> Result<Option<RoomTaken>, NoRoom> {
         let Some(seen) = self.disk_room() else {
             return Ok(None);
@@ -318,7 +305,6 @@ impl UnifiedStore {
         }
         Ok(Some(taken))
     }
-
     pub(crate) fn check_disk_room_for_save(
         &self,
         deferral: super::checkpoint_delta::ReaderDeferral,
@@ -371,7 +357,6 @@ impl UnifiedStore {
             no_room
         })
     }
-
     pub(super) fn disk_has_room_for_copy(
         &self,
         collection: &str,
@@ -386,7 +371,6 @@ impl UnifiedStore {
                     .is_ok()
         })
     }
-
     fn whole_file_fits_again(&self, seen: Seen) -> bool {
         let page_count = self.pager.as_ref().and_then(|file| file.page_count().ok());
         page_count.is_some_and(|pages| {
@@ -394,7 +378,6 @@ impl UnifiedStore {
             seen.has_for_copies(file.saturating_sub(seen.pages)).is_ok()
         })
     }
-
     pub(crate) fn why_next_save_copies(&self, collection: &str) -> Option<&'static str> {
         let manager = self.get_collection(collection)?;
         if manager.checkpoint_revisions().is_empty() {
@@ -430,7 +413,6 @@ impl UnifiedStore {
             has_deferred,
         )
     }
-
     fn bytes_of_a_copy(
         &self,
         collection: &str,
@@ -453,7 +435,6 @@ impl UnifiedStore {
         let bytes = pages as u64 * reddb_file::PAGED_PAGE_SIZE as u64;
         bytes / (rows + removed).max(1) * rows
     }
-
     pub(crate) fn a_save_makes_disk_room(&self, room_use: RoomUse) -> bool {
         self.disk_room().is_some_and(|seen| {
             if room_use == RoomUse::Frees {
@@ -474,23 +455,19 @@ impl Seen {
     fn save(self) -> u64 {
         self.log.saturating_sub(self.pages)
     }
-
     fn spare_pages(self) -> u64 {
         self.pages.saturating_sub(self.log)
     }
-
     fn on_disk(self, bytes: u64) -> u64 {
         let pages = bytes.saturating_mul(COPIES_IN_PAGES);
         pages
             .saturating_sub(self.spare_pages())
             .saturating_add(bytes.saturating_mul(self.logs))
     }
-
     fn has_for_copies(self, bytes: u64) -> Result<(), NoRoom> {
         let on_disk = self.log.saturating_add(bytes).saturating_sub(self.pages);
         self.has(on_disk.saturating_add(self.reserve / 8))
     }
-
     fn has(self, needed: u64) -> Result<(), NoRoom> {
         if self.free >= needed {
             return Ok(());

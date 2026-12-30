@@ -134,7 +134,6 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
         let (rt, mut rows) = seeded(&dir.path().join("reader.rdb"));
         let before = expected(&rows, 0, i64::MAX);
         assert_eq!(plan(&rt, ""), "columnar");
-
         const DELETE: &str = "DELETE FROM sales WHERE id < 100";
         const WRITER: u64 = 92_001;
         const READER: u64 = 92_002;
@@ -151,7 +150,6 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
         run(&rt, if delete_began_first { "COMMIT" } else { DELETE });
         rows.retain(|id, _| *id >= 100);
         let after = expected(&rows, 0, i64::MAX);
-
         for round in 0..3 {
             set_current_connection_id(OTHER);
             run(&rt, "UPDATE sales SET note = 'changed' WHERE id = 5000");

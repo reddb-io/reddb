@@ -10,7 +10,6 @@ fn sparse_blocks_reservations_wear_and_reboot_are_deterministic() {
     let mut file = FlashEmulatorFile::new(FlashGeometry::with_capacity(2 * ERASE_BLOCK_BYTES));
     file.set_len((2 * ERASE_BLOCK_BYTES) as u64).expect("");
     assert_eq!(file.stats().expect("").physical_bytes, 0);
-
     let mut block = vec![0; ERASE_BLOCK_BYTES];
     block[7] = 1;
     file.write_all(&block).expect("");
@@ -18,7 +17,6 @@ fn sparse_blocks_reservations_wear_and_reboot_are_deterministic() {
     assert_eq!(programmed.physical_bytes, ERASE_BLOCK_BYTES);
     assert_eq!(programmed.program_bytes, 256);
     assert_eq!(programmed.erase_operations, 0);
-
     file.seek(SeekFrom::Start(0)).expect("");
     file.write_all(&block).expect("");
     let identical = file.stats().expect("");
@@ -27,13 +25,11 @@ fn sparse_blocks_reservations_wear_and_reboot_are_deterministic() {
     assert_eq!(identical.program_operations, programmed.program_operations);
     assert_eq!(identical.erase_operations, programmed.erase_operations);
     assert_eq!(identical.write_bytes, programmed.write_bytes * 2);
-
     file.seek(SeekFrom::Start(0)).expect("");
     file.write_all(&vec![0; ERASE_BLOCK_BYTES]).expect("");
     let erased = file.stats().expect("");
     assert_eq!(erased.physical_bytes, 0);
     assert_eq!(erased.erase_operations, 1);
-
     file.reserve(0, (2 * ERASE_BLOCK_BYTES) as u64).expect("");
     assert_eq!(
         file.stats().expect("").physical_bytes,
@@ -60,7 +56,6 @@ fn sparse_blocks_reservations_wear_and_reboot_are_deterministic() {
 fn board_profiles_fill_recover_and_stream_every_acknowledged_row() {
     let pico = fill_board(PICO_2);
     let nano = fill_board(NANO_ESP32);
-
     assert!(pico.rows >= 5_000);
     assert!(pico.rows < 43_200);
     assert!(nano.rows >= 43_200);
@@ -84,7 +79,6 @@ fn fill_board(board: reddb_mcu::BoardProfile) -> CapacityResult {
             1_000,
         )
         .expect("");
-
     let mut rows = 0u64;
     loop {
         let values = measurement_values(rows, BATCH);
@@ -99,7 +93,6 @@ fn fill_board(board: reddb_mcu::BoardProfile) -> CapacityResult {
         }
         rows += BATCH;
     }
-
     let file = database.into_inner().power_cycle().expect("");
     let mut database = Database::open(file).expect("");
     loop {
@@ -115,7 +108,6 @@ fn fill_board(board: reddb_mcu::BoardProfile) -> CapacityResult {
         }
         rows += 1;
     }
-
     let file = database.into_inner().power_cycle().expect("");
     let database = Database::open(file).expect("");
     let mut expected = 0u64;

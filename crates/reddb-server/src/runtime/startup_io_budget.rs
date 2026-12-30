@@ -141,7 +141,6 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
         runtime
     });
     drop(small);
-
     let allocated_bytes_before = allocated_bytes(&path);
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -160,7 +159,6 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
         allocated_bytes_after.saturating_sub(allocated_bytes_before)
     );
     measure_fresh_process(path, profile, "sparse-50gib");
-
     let (large, large_read_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
         let runtime = RedDBRuntime::with_options(options.clone()).expect("");

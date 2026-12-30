@@ -168,7 +168,6 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
         .close_writer();
     std::fs::rename(&spool, directory.path().join("saved.spool")).expect("");
     std::fs::create_dir(&spool).expect("");
-
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     let delivered = executor
@@ -205,7 +204,6 @@ fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
         read_frame_async, write_frame_async, REDWIRE_MAGIC,
     };
     use tokio::io::AsyncWriteExt;
-
     let runtime = std::sync::Arc::new(runtime.clone());
     tokio::runtime::Runtime::new().expect("").block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -280,7 +278,6 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
         encode_bulk_stream_start_payload, encode_queue_push, BinaryQueuePayload, BinaryQueueSide,
         QueuePushRequest,
     };
-
     let frame = |id, kind, payload: Vec<u8>| build_request_frame(id, kind, payload).expect("");
     let insert = |json: &str| {
         let payload = json.as_bytes().to_vec();
@@ -482,7 +479,6 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
         assert_eq!(runtime.primary_logical_head_lsn(), start);
     };
     is_unchanged(&runtime, start);
-
     let folder = tempfile::tempdir().expect("");
     let runtime = primary_restarted_with(&folder, Some("ak_n=1"), |_| {});
     let start = runtime.primary_logical_head_lsn();
@@ -657,7 +653,6 @@ fn b208_quorum_needs_enough_replicas_at_the_commit() {
         Err(RedDBError::CommitUncertain { lsn: actual, .. }) => assert_eq!(actual, lsn),
         other => panic!("{case}: {other:?}"),
     };
-
     let first = insert();
     assert_uncertain(first, "no replicas");
     for id in ["replica-a", "replica-b"] {
@@ -670,7 +665,6 @@ fn b208_quorum_needs_enough_replicas_at_the_commit() {
     assert_uncertain(first, "applied but not durable");
     replicas.ack_replica_lsn("replica-b", first, first);
     commit(first).expect("");
-
     let second = insert();
     replicas.ack_replica_lsn("replica-a", second, second);
     assert_uncertain(second, "one replica stopped");
@@ -818,7 +812,6 @@ async fn insert_on_every_protocol(
         (listener, address)
     };
     let shared = Arc::new(runtime.clone());
-
     let (listener, http) = bind();
     RedDBServer::new(runtime.clone()).serve_in_background_on(listener);
     let (listener, grpc) = bind();
@@ -843,7 +836,6 @@ async fn insert_on_every_protocol(
             .await
             .expect("")
     });
-
     let mut grpc = RedDbClient::connect(format!("http://{grpc}"))
         .await
         .expect("");

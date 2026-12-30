@@ -178,12 +178,10 @@ mod tests {
     use super::*;
     use crate::application::entity::{PatchEntityOperation, PatchEntityOperationType};
     use crate::storage::EntityId;
-
     fn names(payload: &str, operations: &[(&str, &str)], document: bool) -> Vec<String> {
         let input = input(payload, operations);
         patched_columns(&input, document).into_iter().collect()
     }
-
     fn input(payload: &str, operations: &[(&str, &str)]) -> PatchEntityInput {
         let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("");
         PatchEntityInput {
@@ -200,7 +198,6 @@ mod tests {
                 .collect(),
         }
     }
-
     #[test]
     fn a_patch_with_a_lifetime_names_the_fields_that_it_replaces() {
         let replaced = |payload: &str| -> Vec<String> {
@@ -216,7 +213,6 @@ mod tests {
         assert_eq!(replaced(r#"{"a":1,"ttl":5}"#), ["a", "ttl"]);
         assert!(replaced(r#"{"body":5,"ttl":5}"#).contains(&"body".to_string()));
     }
-
     #[test]
     fn a_patch_names_every_column_it_writes() {
         assert_eq!(names(r#"{"fields":{"a":1,"b":2}}"#, &[], false), ["a", "b"]);
@@ -235,11 +231,9 @@ mod tests {
             ["a", "a.b", "a.b.d", "c"]
         );
     }
-
     #[test]
     fn every_field_that_a_patch_can_change_is_named_before_the_document_is_read() {
         use crate::application::patch_payload::{document_fields, lifetime_orders};
-
         let payloads = [
             r#"{"a":{"b":1}}"#,
             r#"{"a":1,"ttl":5}"#,
@@ -284,7 +278,6 @@ mod tests {
         }
         assert!(changes > 0);
     }
-
     #[test]
     fn a_patch_of_a_document_names_its_fields_with_and_without_body() {
         let cases: [(&str, &[(&str, &str)]); 6] = [

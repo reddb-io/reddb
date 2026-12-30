@@ -332,7 +332,6 @@ fn indexed_aggregate_rows<'a>(
     index_store: &'a IndexStore,
 ) -> RedDBResult<Option<IndexedAggregateRows<'a>>> {
     use reddb_rql::ast::TableSource;
-
     let table = query.table.as_str();
     let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
@@ -441,7 +440,6 @@ fn geo_index_rows(
     count: usize,
 ) -> Option<HashCandidates> {
     use crate::storage::geo_envelope::{geo_envelope_enabled, record_h3_reuse};
-
     if !geo_envelope_enabled() {
         return None;
     }
@@ -702,10 +700,8 @@ fn aggregate_rows(
                         .is_some_and(|v| matches!(v, Value::Secret(_)))
             })
     };
-
     let mut sensitive_query = uses_secrets(&sensitivity_source);
     let table_masked = masking::active_table_has_masking(&query.table);
-
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let runtime_plan = prepare_aggregate_runtime_plan(query)
@@ -744,15 +740,12 @@ fn aggregate_rows(
             return Ok(Some(result));
         }
     }
-
     let effective_projections = effective_table_projections(query);
     let effective_filter = super::bound_table_filter(db, query);
-
     let store = db.store();
     let manager = store
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-
     let has_group_by = !effective_group_by.is_empty();
     let inferred_schema = declared_table.then(|| manager.column_schema()).flatten();
     let compiled_filter = effective_filter.as_ref().map(|filter| {
@@ -857,7 +850,6 @@ fn aggregate_rows(
         state.count = count.unwrap_or(0);
         finish_scalar(count.map(|_| &state), sensitivity_source)
     };
-
     let count_projection_has_no_expiry = !db.collection_has_timed_visibility(table_name);
     if count_projection_has_no_expiry
         && effective_filter.is_none()
@@ -886,7 +878,6 @@ fn aggregate_rows(
             return finish_count(Some(count), None);
         }
     }
-
     if !has_group_by
         && !sensitive_query
         && !table_masked
@@ -909,7 +900,6 @@ fn aggregate_rows(
             return finish_scalar((state.count != 0).then_some(&state), None);
         }
     }
-
     if (columnar || (declared_table && declared_schema))
         && !has_group_by
         && !sensitive_query
@@ -944,7 +934,6 @@ fn aggregate_rows(
             return finish_scalar((state.count != 0).then_some(&state), None);
         }
     }
-
     if scalar_count
         && indexed.is_none()
         && manager.has_backing()
@@ -1094,7 +1083,6 @@ fn aggregate_rows(
     let mut consume = |entity: &UnifiedEntity| -> RedDBResult<bool> {
         use crate::storage::EntityData;
         use std::borrow::Cow;
-
         let hydrated = match &entity.data {
             EntityData::TimeSeries(point) => {
                 let mut row = Cow::Borrowed(entity);
@@ -1133,7 +1121,6 @@ fn aggregate_rows(
         );
         let entity = masked_entity.as_ref();
         let mut record_cache: Option<UnifiedRecord> = None;
-
         macro_rules! get_or_make_record {
             () => {{
                 if record_cache.is_none() {
@@ -1145,7 +1132,6 @@ fn aggregate_rows(
                 record_cache.as_ref()
             }};
         }
-
         if !declared_schema && entity_may_contain_secret(entity) {
             if let Some(record) = get_or_make_record!() {
                 let mut discovered = false;
@@ -1164,7 +1150,6 @@ fn aggregate_rows(
                 }
             }
         }
-
         if let Some(filter) =
             metadata_filter.filter(|_| matches!(entity.data, crate::storage::EntityData::Vector(_)))
         {
@@ -1200,12 +1185,10 @@ fn aggregate_rows(
                 return Ok(true);
             }
         }
-
         if scalar_count {
             matched_count += 1;
             return Ok(true);
         }
-
         let mut absent = Vec::new();
         if !nested_fields.is_empty() {
             let _ = get_or_make_record!();
@@ -1213,7 +1196,6 @@ fn aggregate_rows(
                 absent = set_nested_fields(record, &nested_fields);
             }
         }
-
         let group_values = if has_group_by {
             let mut values = Vec::with_capacity(effective_group_by.len());
             for (i, expr) in effective_group_by.iter().enumerate() {
@@ -1299,7 +1281,6 @@ fn aggregate_rows(
             if !is_aggregate_function(func_name) {
                 continue;
             }
-
             let Some(slot) = agg_plan.proj_slots.get(proj_idx) else {
                 continue;
             };
@@ -1354,7 +1335,6 @@ fn aggregate_rows(
             let Some(val) = val else { continue };
             state.accumulate(&NativeAggregateHost, slot, val);
         }
-
         Ok(true)
     };
     let visible =
@@ -1451,7 +1431,6 @@ fn aggregate_rows(
                 }
                 if !bitmap_handled && !doc_agg_handled {
                     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
-
                     let count_hint = if scalar_count
                         && columnar
                         && count_projection_has_no_expiry
@@ -1545,7 +1524,6 @@ fn aggregate_rows(
                                 let mut seen = 0u32;
                                 let mut res_idx = 0usize;
                                 let mut stopped_early = false;
-
                                 #[allow(clippy::too_many_arguments)]
                                 fn flush_residents<V, C>(
                                     db: &RedDB,
@@ -1616,7 +1594,6 @@ fn aggregate_rows(
                                     }
                                     Ok(true)
                                 }
-
                                 let mut seeks_used = 0usize;
                                 for (span_idx, &(first_id, last_id)) in spans.iter().enumerate() {
                                     let Some(mut cursor) =
@@ -1897,7 +1874,6 @@ fn aggregate_rows(
             }
         }
     }
-
     if let Some((doc_groups, doc_matched)) = doc_agg_result {
         if scalar_count {
             matched_count = doc_matched;
@@ -1924,7 +1900,6 @@ fn aggregate_rows(
             }
         }
     }
-
     if scalar_count {
         matched_count += counted_from_blocks;
         if let Some(mut counters) = observed.filter(|_| !sensitive_query) {
@@ -1939,7 +1914,6 @@ fn aggregate_rows(
     if let Some(e) = spill_err {
         return Err(RedDBError::Query(e));
     }
-
     let host = NativeAggregateResultHost::new(db, exists);
     let mut results = AggregateResults::new(
         &host,
@@ -2135,7 +2109,6 @@ fn nested_fields(
             }
         }
     }
-
     let contract = db.collection_contract(table);
     let in_object = |field: &FieldRef| {
         let (Some(contract), FieldRef::TableColumn { table: parent, .. }) = (&contract, field)
@@ -2239,7 +2212,6 @@ fn resolve_group_by_value(
             .unwrap_or(timestamp_ns);
         return Ok(Some(Value::UnsignedInteger(bucket_start)));
     }
-
     match group_expr {
         Expr::Column { field, .. } => match resolve_runtime_field(record, field, None, None) {
             Some(value) => try_secret_runtime_input(value),
@@ -2272,26 +2244,22 @@ fn h3_group_expr_yields_null_drop(group_expr: &Expr) -> bool {
 
 fn parse_time_bucket_group_expr(expr: &str) -> Option<(u64, Option<String>)> {
     const PREFIX: &str = "TIME_BUCKET(";
-
     if expr.len() <= PREFIX.len()
         || !expr[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
         || !expr.ends_with(')')
     {
         return None;
     }
-
     let inner = &expr[PREFIX.len()..expr.len() - 1];
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     if parts.is_empty() || parts.len() > 2 {
         return None;
     }
-
     let bucket_ns = crate::storage::timeseries::retention::parse_duration_ns(parts[0])?;
     let timestamp_column = parts
         .get(1)
         .filter(|value| !value.is_empty())
         .map(|value| (*value).to_string());
-
     Some((bucket_ns, timestamp_column))
 }
 
@@ -2332,10 +2300,7 @@ impl AggregateGroup {
 }
 
 mod agg_spill_codec {
-    use std::collections::{BTreeSet, HashSet};
-    use std::io::{self, ErrorKind, Read, Write};
-    use std::sync::Arc;
-
+    use super::{AggregateGroup, AggregateGroupKey, GroupKeyPart, SlottedAggState};
     use crate::storage::query::executors::agg_spill::{
         read_spill_header, Mergeable, SpillCodec, SpillDecodeBudget, SpillError,
         DEFAULT_SPILL_DECODE_BYTES,
@@ -2344,10 +2309,10 @@ mod agg_spill_codec {
     use reddb_engine::query::runtime::histogram::ExplicitBucketHistogram;
     use reddb_engine::query::runtime::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
     use reddb_types::{CanonicalKey, CanonicalKeyFamily, Value};
+    use std::collections::{BTreeSet, HashSet};
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::sync::Arc;
     use SpillError::Io;
-
-    use super::{AggregateGroup, AggregateGroupKey, GroupKeyPart, SlottedAggState};
-
     fn invalid(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
         io::Error::new(ErrorKind::InvalidData, msg)
     }
@@ -2484,7 +2449,6 @@ mod agg_spill_codec {
             Some(r_val(r, budget)?)
         })
     }
-
     macro_rules! family_tags {
         ($($tag:literal => $var:ident),* $(,)?) => {
             fn family_to_tag(family: CanonicalKeyFamily) -> u8 {
@@ -2512,7 +2476,6 @@ mod agg_spill_codec {
         40 => Currency, 41 => ColorAlpha, 42 => KeyRef, 43 => DocRef, 44 => TableRef,
         45 => PageRef, 46 => Password,
     );
-
     fn w_canonical_key<W: Write>(w: &mut W, key: &CanonicalKey) -> Result<usize, SpillError> {
         fn wf<W: Write>(w: &mut W, tag: u8, fam: CanonicalKeyFamily) -> io::Result<usize> {
             w_raw(w, &[tag, family_to_tag(fam)])
@@ -2537,7 +2500,6 @@ mod agg_spill_codec {
         };
         res.map_err(Io)
     }
-
     fn r_canonical_key<R: Read>(
         r: &mut R,
         budget: &mut SpillDecodeBudget,
@@ -2599,7 +2561,6 @@ mod agg_spill_codec {
             ))),
         }
     }
-
     fn w_opt_set_str<W: Write>(w: &mut W, opt: &Option<HashSet<String>>) -> io::Result<usize> {
         match opt {
             None => w_u8(w, 0),
@@ -2638,7 +2599,6 @@ mod agg_spill_codec {
         }
         Ok(Some(set))
     }
-
     fn w_sum_distinct_sets<W: Write>(
         w: &mut W,
         values: &[BTreeSet<CanonicalKey>],
@@ -2657,7 +2617,6 @@ mod agg_spill_codec {
         }
         Ok(bytes)
     }
-
     fn r_sum_distinct_sets<R: Read>(
         r: &mut R,
         budget: &mut SpillDecodeBudget,
@@ -2695,7 +2654,6 @@ mod agg_spill_codec {
         }
         Ok(sets)
     }
-
     impl SpillCodec for GroupKeyPart {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
             match self {
@@ -2728,7 +2686,6 @@ mod agg_spill_codec {
             }
         }
     }
-
     impl SpillCodec for AggregateGroupKey {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
             let mut t = w_u32(w, self.len() as u32).map_err(Io)?;
@@ -2759,7 +2716,6 @@ mod agg_spill_codec {
             Ok(Some(parts))
         }
     }
-
     fn w_vec_option_bytes<W: Write, T>(
         w: &mut W,
         v: &[Option<T>],
@@ -2770,7 +2726,6 @@ mod agg_spill_codec {
             Some(inner) => Ok(w_u8(w, 1)? + w_bytes(w, &encode(inner))?),
         })
     }
-
     fn r_vec_option_bytes<R: Read, T>(
         r: &mut R,
         budget: &mut SpillDecodeBudget,
@@ -2786,7 +2741,6 @@ mod agg_spill_codec {
             }
         })
     }
-
     fn w_vec_histogram_slots<W: Write>(
         w: &mut W,
         slots: &[HistogramSlotState],
@@ -2821,7 +2775,6 @@ mod agg_spill_codec {
         }
         Ok(total)
     }
-
     fn r_vec_histogram_slots<R: Read>(
         r: &mut R,
         budget: &mut SpillDecodeBudget,
@@ -2848,7 +2801,6 @@ mod agg_spill_codec {
             ))),
         })
     }
-
     impl SpillCodec for AggregateGroup {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
             let s = &self.state;
@@ -2880,7 +2832,6 @@ mod agg_spill_codec {
             t += w_vec_histogram_slots(w, &s.merged_histograms).map_err(Io)?;
             Ok(t)
         }
-
         fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
             Self::decode_with_budget(r, &mut SpillDecodeBudget::new(DEFAULT_SPILL_DECODE_BYTES))
         }
@@ -2936,7 +2887,6 @@ mod agg_spill_codec {
             }))
         }
     }
-
     impl Mergeable for AggregateGroup {
         fn merge(&mut self, other: Self) {
             self.state
@@ -3007,7 +2957,6 @@ impl FastEntityAccessor {
                 }
             }
         }
-
         super::filter_compiled::resolve_kind(&self.fallback, entity)
     }
 }
@@ -3281,7 +3230,6 @@ impl RadixScatterAccumulator {
             buf.push(entry);
         }
     }
-
     fn merge(&mut self, other: Self) {
         self.unsupported_value |= other.unsupported_value;
         if self.unsupported_value {
@@ -3696,7 +3644,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     if projections.len() < 2 {
         return Ok(None);
     }
-
     let group_col = match &group_exprs[0] {
         Expr::Column {
             field: FieldRef::TableColumn { column, .. },
@@ -3704,7 +3651,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         } => column.clone(),
         _ => return Ok(None),
     };
-
     let manager = db
         .store()
         .get_collection(query.table.as_str())
@@ -3713,7 +3659,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         return Ok(None);
     }
     let has_backing = manager.has_backing();
-
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let schema_cols = manager.column_schema();
@@ -3726,7 +3671,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     ) else {
         return Ok(None);
     };
-
     let mut outputs = Vec::with_capacity(projections.len());
     let mut saw_group_projection = false;
     let mut saw_aggregate_projection = false;
@@ -3739,7 +3683,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             });
             continue;
         }
-
         let Some(output) = build_fast_numeric_agg_output(
             projection,
             table_name,
@@ -3760,7 +3703,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         outputs.len() + 1,
     );
     let schema_len = output_schema.len();
-
     let Some(order_by) = fast_group_order_by(
         query,
         &group_col,
@@ -3771,7 +3713,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     ) else {
         return Ok(None);
     };
-
     let field = FieldRef::TableColumn {
         table: String::new(),
         column: group_col.clone(),
@@ -3784,7 +3725,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     ) else {
         return Ok(None);
     };
-
     let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
     let max_groups = materialization_limit::max_materialized_rows(db)?;
@@ -4072,7 +4012,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 }
             }
         }
-
         let mut table = FastSingleGroupTable::new(
             manager.count().min(max_groups).min(1024),
             numeric_slots,
@@ -4291,7 +4230,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     if max_groups < manager.count() {
         return Ok(None);
     }
-
     if use_radix && matches!(order_by, FastGroupOrderBy::None) {
         let Some(partitions) = radix_scatter_partitions(
             &manager,
@@ -4342,7 +4280,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             ..Default::default()
         }));
     }
-
     let groups: Vec<(SingleGroupKey, FastNumericGroupState)> = if use_radix {
         let Some(partitions) = radix_scatter_partitions(
             &manager,
@@ -4457,7 +4394,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         acc.groups.into_iter().collect()
     };
     materialization_limit::guard(db, "aggregation", groups.len())?;
-
     Ok(Some(finish_fast_groups(
         groups,
         &outputs,
@@ -4531,7 +4467,6 @@ fn try_execute_covering_btree_ordered_agg(
     use crate::runtime::paged_btree_index::{
         record_covering_btree_skip, CoveringBtreeAggRequest, CoveringBtreeSkipReason,
     };
-
     let (ascending, nulls_first) = match order_by {
         FastGroupOrderBy::GroupKey {
             ascending,
@@ -4539,19 +4474,15 @@ fn try_execute_covering_btree_ordered_agg(
         } => (*ascending, *nulls_first),
         _ => return Ok(None),
     };
-
     let table_name = query.table.as_str();
     let index_store = rt.index_store_ref();
-
     if !covering_btree_query_allowed(db, rt, snapshot, query, index_store) {
         record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
         return Ok(None);
     }
-
     let elastic_enabled = Arc::clone(&rt.inner.memory_accounting)
         .elastic_slab_pool()
         .is_enabled();
-
     let req = CoveringBtreeAggRequest {
         table: table_name,
         group_col,
@@ -4564,16 +4495,13 @@ fn try_execute_covering_btree_ordered_agg(
         elastic_enabled,
         budget_active,
     };
-
     let Some(groups) = index_store.try_covering_btree_ordered_agg(rt, manager, &req, cancel)?
     else {
         return Ok(None);
     };
-
     if budget_active {
         function_budget::charge(0)?;
     }
-
     let records = groups
         .into_iter()
         .map(|group| {
@@ -4592,7 +4520,6 @@ fn try_execute_covering_btree_ordered_agg(
             UnifiedRecord::with_schema(Arc::clone(output_schema), values)
         })
         .collect();
-
     Ok(Some(UnifiedResult {
         columns: outputs
             .iter()
@@ -4636,7 +4563,6 @@ fn extract_subtree_filter_shape(
     table_alias: &str,
 ) -> Option<SubtreeFilterShape> {
     use reddb_rql::ast::CompareOp;
-
     let match_table_col = |field: &FieldRef| -> Option<String> {
         match field {
             FieldRef::TableColumn { table, column }
@@ -4647,14 +4573,12 @@ fn extract_subtree_filter_shape(
             _ => None,
         }
     };
-
     struct ColBound {
         col: String,
         low: Option<Value>,
         high: Option<Value>,
         exact_eq: Option<Value>,
     }
-
     fn merge_bound(a: Option<Value>, b: Option<Value>, keep_max: bool) -> Option<Option<Value>> {
         match (a, b) {
             (None, other) | (other, None) => Some(other),
@@ -4669,7 +4593,6 @@ fn extract_subtree_filter_shape(
             }
         }
     }
-
     fn push_bound(
         cols: &mut Vec<ColBound>,
         col: String,
@@ -4696,7 +4619,6 @@ fn extract_subtree_filter_shape(
         }
         Some(())
     }
-
     fn collect_conjuncts(
         filter: &Filter,
         match_col: &impl Fn(&FieldRef) -> Option<String>,
@@ -4738,7 +4660,6 @@ fn extract_subtree_filter_shape(
             _ => None,
         }
     }
-
     let mut cols: Vec<ColBound> = Vec::with_capacity(2);
     collect_conjuncts(filter, &match_table_col, &mut cols)?;
     match cols.len() {
@@ -5002,7 +4923,6 @@ fn try_execute_btree_subtree_range_agg(
         as_slices, encode_compound_prefix_range_bounds, encode_prefix_between_bounds,
         subtree_summary::SubtreeSummaryConfig, SubtreeRangeAggRequest,
     };
-
     if !subtree_common_query_eligible(query, exists)
         || query.limit == Some(0)
         || query.offset.is_some_and(|o| o > 0)
@@ -5011,7 +4931,6 @@ fn try_execute_btree_subtree_range_agg(
     {
         return Ok(None);
     }
-
     let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
     };
@@ -5023,7 +4942,6 @@ fn try_execute_btree_subtree_range_agg(
     let Some(filter_shape) = extract_subtree_filter_shape(&filter, table_name, table_alias) else {
         return Ok(None);
     };
-
     let (prefix_col_opt, range_col, lower_owned, upper_owned) = match filter_shape {
         SubtreeFilterShape::SingleRange { col, low, high } => {
             if validate_subtree_range_bounds(&contract, &col, &low, &high).is_none() {
@@ -5061,7 +4979,6 @@ fn try_execute_btree_subtree_range_agg(
             (Some(prefix_col), range_col, lo, hi)
         }
     };
-
     let projections = effective_table_projections(query);
     let Some(parsed) =
         parse_subtree_outputs(&projections, &contract, table_name, table_alias, None)
@@ -5071,7 +4988,6 @@ fn try_execute_btree_subtree_range_agg(
     let Some(rt) = subtree_summary_allowed(db, query, index_store) else {
         return Ok(None);
     };
-
     let req = SubtreeRangeAggRequest {
         table: table_name,
         index_name: None,
@@ -5094,7 +5010,6 @@ fn try_execute_btree_subtree_range_agg(
     }
     #[cfg(test)]
     crate::runtime::paged_btree_index::record_last_subtree_agg_telemetry(res.telemetry);
-
     let (output_schema, output_slots) = build_output_schema(
         parsed.outputs.iter().map(|(n, _)| n.as_str()),
         parsed.outputs.len(),
@@ -5122,7 +5037,6 @@ fn try_execute_btree_subtree_grouped_agg(
     use crate::runtime::paged_btree_index::{
         encode_single_bound, subtree_summary::SubtreeSummaryConfig, SubtreeGroupedAggRequest,
     };
-
     if !subtree_common_query_eligible(query, exists) {
         return Ok(None);
     }
@@ -5174,7 +5088,6 @@ fn try_execute_btree_subtree_grouped_agg(
     } else {
         (None, None)
     };
-
     let projections = effective_table_projections(query);
     let Some(parsed) = parse_subtree_outputs(
         &projections,
@@ -5210,7 +5123,6 @@ fn try_execute_btree_subtree_grouped_agg(
     let Some(rt) = subtree_summary_allowed(db, query, index_store) else {
         return Ok(None);
     };
-
     let req = SubtreeGroupedAggRequest {
         table: table_name,
         group_col: group_col.as_str(),
@@ -5242,7 +5154,6 @@ fn try_execute_btree_subtree_grouped_agg(
     }
     #[cfg(test)]
     crate::runtime::paged_btree_index::record_last_subtree_agg_telemetry(res.telemetry);
-
     let (output_schema, output_slots) = build_output_schema(
         parsed.outputs.iter().map(|(n, _)| n.as_str()),
         parsed.outputs.len(),
@@ -5379,7 +5290,6 @@ fn build_fast_numeric_agg_output(
     if func_name != "SUM" && func_name != "AVG" {
         return None;
     }
-
     let (field, _col_name) = projection_simple_field_arg(args)?;
     let accessor = build_fast_entity_accessor(&field, table_name, table_alias, schema_cols)?;
     let slot = *next_numeric_slot;
@@ -5451,7 +5361,6 @@ fn columnar_range_state(
     use crate::storage::timeseries::chunk::{
         aggregate_column_block_range, record_ts_clock_count_batch,
     };
-
     let registry = db.hypertables();
     let Some(proof) = registry.sql_projection(&query.table) else {
         return Ok(None);
@@ -5685,7 +5594,6 @@ fn extract_adaptive_window_predicates(
 )> {
     use crate::storage::timeseries::adaptive_regions::SeriesFilterValue;
     use reddb_rql::ast::CompareOp;
-
     fn collect_and<'a>(f: &'a Filter, out: &mut Vec<&'a Filter>) -> bool {
         match f {
             Filter::And(l, r) => collect_and(l, out) && collect_and(r, out),
@@ -5696,7 +5604,6 @@ fn extract_adaptive_window_predicates(
             _ => false,
         }
     }
-
     let alias = query.alias.as_deref().unwrap_or(&query.table);
     let resolve_col = |field: &FieldRef| -> Option<String> {
         match field {
@@ -5715,12 +5622,10 @@ fn extract_adaptive_window_predicates(
             _ => None,
         }
     };
-
     let mut terms = Vec::new();
     if !collect_and(filter, &mut terms) {
         return None;
     }
-
     let mut ts_col: Option<String> = None;
     let mut lower_ns: Option<u64> = None;
     let mut upper_ns: Option<u64> = None;
@@ -5735,7 +5640,6 @@ fn extract_adaptive_window_predicates(
         }
         Some(())
     };
-
     for term in terms {
         match term {
             Filter::Between { field, low, high } => {
@@ -5780,7 +5684,6 @@ fn extract_adaptive_window_predicates(
             _ => return None,
         }
     }
-
     let ts_col = ts_col?;
     let start_ns = lower_ns?;
     let end_ns = upper_ns?;
@@ -5806,7 +5709,6 @@ fn adaptive_moving_window_state(
         evaluate_window, AdaptiveWindowKind, AdaptiveWindowQuery, AdaptiveWindowValue,
         NumericValueKind,
     };
-
     let Some(filter) = filter else {
         return Ok(None);
     };
@@ -5815,7 +5717,6 @@ fn adaptive_moving_window_state(
     else {
         return Ok(None);
     };
-
     let alias = query.alias.as_deref().unwrap_or(&query.table);
     let mut common_value_col: Option<String> = None;
     for projection in projections {
@@ -5850,7 +5751,6 @@ fn adaptive_moving_window_state(
     let Some(value_column) = common_value_col else {
         return Ok(None);
     };
-
     let (series_column, series_value) = match series_eq {
         Some((c, v)) => (Some(c), Some(v)),
         None => (None, None),
@@ -5872,7 +5772,6 @@ fn adaptive_moving_window_state(
     let AdaptiveWindowValue::Numeric(num) = outcome.value else {
         return Ok(None);
     };
-
     let mut state = SlottedAggState::new(plan);
     state.count = num.n;
     for slot in &plan.proj_slots {
@@ -5943,7 +5842,6 @@ fn build_fast_entity_accessor(
     ) {
         return None;
     }
-
     let schema_idx = match (&kind, field) {
         (EntityFieldKind::RowField(name), FieldRef::TableColumn { table, column })
             if column == name
@@ -5955,14 +5853,12 @@ fn build_fast_entity_accessor(
         }
         _ => None,
     };
-
     let name = match &kind {
         EntityFieldKind::RowField(name) | EntityFieldKind::RowFieldFast { name, .. } => {
             name.clone()
         }
         _ => field_ref_name(field),
     };
-
     Some(FastEntityAccessor {
         name,
         schema_idx,
@@ -6009,7 +5905,6 @@ fn resolve_fast_order_clause(
         }
         None
     };
-
     match &clause.expr {
         Some(Expr::FunctionCall { name, args, .. }) => {
             let func = base_function_name(name).to_ascii_uppercase();
@@ -6329,7 +6224,6 @@ impl FastSingleGroupTable {
         Self::accumulate_exact_values(state, agg_values, agg_slot_count);
         Ok(true)
     }
-
     fn materialize_values(
         key: SingleGroupKey,
         state: FastNumericGroupState,
@@ -6351,7 +6245,6 @@ impl FastSingleGroupTable {
         }
         values
     }
-
     fn drain_groups(self) -> Vec<(SingleGroupKey, FastNumericGroupState)> {
         let mut groups = Vec::with_capacity(self.len());
         groups.extend(
@@ -6367,7 +6260,6 @@ impl FastSingleGroupTable {
         groups.extend(self.other_groups);
         groups
     }
-
     fn into_result(
         self,
         outputs: &[FastAggOutput],
@@ -6396,7 +6288,6 @@ mod agg_test_helpers {
     use crate::storage::query::executors::agg_spill::SpilledHashAgg;
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use reddb_types::Value;
-
     pub(super) fn num_f64(v: &Value) -> f64 {
         match v {
             Value::Integer(n) | Value::BigInt(n) => *n as f64,
@@ -6405,7 +6296,6 @@ mod agg_test_helpers {
             other => panic!("{other:?}"),
         }
     }
-
     pub(super) fn num_i64(v: &Value) -> i64 {
         match v {
             Value::Integer(n) | Value::BigInt(n) => *n,
@@ -6414,13 +6304,11 @@ mod agg_test_helpers {
             other => panic!("{other:?}"),
         }
     }
-
     pub(super) fn exec_all(rt: &RedDBRuntime, stmts: &[&str]) {
         for sql in stmts {
             rt.exec(sql);
         }
     }
-
     pub(super) fn batch_insert(
         rt: &RedDBRuntime,
         prefix: &str,
@@ -6436,7 +6324,6 @@ mod agg_test_helpers {
             rt.exec(&format!("{prefix} {values}"));
         }
     }
-
     pub(super) fn extract_cols(rt: &RedDBRuntime, sql: &str, cols: &[&str]) -> Vec<Vec<Value>> {
         rt.rows(sql)
             .iter()
@@ -6447,7 +6334,6 @@ mod agg_test_helpers {
             })
             .collect()
     }
-
     pub(super) fn snapshot_rows(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
         let res = rt.exec(sql);
         let cols = res
@@ -6470,14 +6356,12 @@ mod agg_test_helpers {
             .collect();
         (cols, rows)
     }
-
     pub(super) fn bounded_opts(path: &std::path::Path) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0)
     }
-
     pub(super) fn open_paged_dev(path: &std::path::Path) -> RedDBRuntime {
         let options = RedDBOptions::persistent(path)
             .with_memory_budget(64 * 1024 * 1024)
@@ -6488,7 +6372,6 @@ mod agg_test_helpers {
         })
         .unwrap()
     }
-
     pub(super) fn spill_merge(
         dir: &std::path::Path,
         limit: usize,
@@ -6521,7 +6404,6 @@ mod parallel_group_by_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::collections::HashMap;
-
     fn seed_cities(rt: &RedDBRuntime, total: usize, cities: &[&str]) {
         rt.exec("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)");
         for i in 0..total {
@@ -6532,7 +6414,6 @@ mod parallel_group_by_tests {
             ));
         }
     }
-
     fn count_by_city(rt: &RedDBRuntime) -> Vec<(String, u64)> {
         let mut out: Vec<(String, u64)> = rt
             .rows("SELECT city, COUNT(*) FROM users GROUP BY city")
@@ -6556,7 +6437,6 @@ mod parallel_group_by_tests {
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
-
     #[test]
     fn single_col_count_returns_correct_counts() {
         let rt = RedDBRuntime::mem();
@@ -6567,7 +6447,6 @@ mod parallel_group_by_tests {
             assert_eq!(*n, 100);
         }
     }
-
     #[test]
     fn single_col_count_many_cities() {
         let rt = RedDBRuntime::mem();
@@ -6578,14 +6457,12 @@ mod parallel_group_by_tests {
             assert_eq!(*n, 200);
         }
     }
-
     #[test]
     fn single_col_count_single_group() {
         let rt = RedDBRuntime::mem();
         seed_cities(&rt, 50, &["NYC"]);
         assert_eq!(count_by_city(&rt), vec![("NYC".to_string(), 50)]);
     }
-
     #[test]
     fn single_col_count_avg_sum_ordered_by_group_col() {
         let rt = RedDBRuntime::mem();
@@ -6616,7 +6493,6 @@ mod parallel_group_by_tests {
             assert_eq!(num_f64(rec.get("sum_score").unwrap()), sum);
         }
     }
-
     #[test]
     fn single_col_count_empty_table() {
         let rt = RedDBRuntime::mem();
@@ -6627,7 +6503,6 @@ mod parallel_group_by_tests {
             0
         );
     }
-
     #[test]
     fn fallback_when_where_clause_present() {
         let rt = RedDBRuntime::mem();
@@ -6648,11 +6523,9 @@ mod parallel_group_by_tests {
         assert!(!recs.is_empty());
         assert!(total > 0);
     }
-
     #[test]
     fn morsel_radix_group_by_matches_legacy_and_honors_yielding_posture() {
         use crate::utils::hardware_governor::{HardwareGreedMode, HostPressureSample, PsiMetric};
-
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE events (id INT, region TEXT, score INT, weight FLOAT)");
         let regions = ["us", "eu", "ap", "sa", "af", "me", "oc", "ca"];
@@ -6718,7 +6591,6 @@ mod parallel_group_by_tests {
         );
         assert_eq!(extract(""), legacy);
     }
-
     #[test]
     fn b71a_limit_offset_and_order_by_fast_path_oracle_parity() {
         let rt = RedDBRuntime::mem();
@@ -6833,7 +6705,6 @@ mod parallel_group_by_tests {
             vec![vec![Value::Integer(-5), Value::Integer(-50)]]
         );
     }
-
     #[test]
     fn b71a_empty_all_null_overflow_and_materialization_budget_parity() {
         let rt_empty = RedDBRuntime::mem();
@@ -6844,7 +6715,6 @@ mod parallel_group_by_tests {
         );
         assert_eq!(super::fast_single_col_numeric_agg_hits() - b, 1);
         assert!(r.is_empty());
-
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE edge_t (id INT, tenant_id INT, amount BIGINT)");
         let h = i64::MAX / 2;
@@ -6878,7 +6748,6 @@ mod parallel_group_by_tests {
             .find(|r| r.get("tenant_id") == Some(&Value::Integer(1)))
             .unwrap();
         assert!(matches!(overflow_row.get("total"), Some(Value::Float(v)) if *v > i64::MAX as f64));
-
         let rt_budget = RedDBRuntime::mem();
         rt_budget.exec("CREATE TABLE budget_t (tenant_id INT, amount INT)");
         batch_insert(
@@ -6899,7 +6768,6 @@ mod parallel_group_by_tests {
             ));
         }
     }
-
     fn assert_filtered_group_by(rt: &RedDBRuntime, condition: &str, fast: u64) {
         let select = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean FROM sales WHERE";
         let cols = &["grp", "cnt", "total", "mean"];
@@ -6917,7 +6785,6 @@ mod parallel_group_by_tests {
         );
         assert_eq!(got, want);
     }
-
     const FILTERED_GROUP_BY_CONDITIONS: [&str; 9] = [
         "amount >= 30",
         "amount > 30 AND amount < 90",
@@ -6929,7 +6796,6 @@ mod parallel_group_by_tests {
         "grp >= 3",
         "grp >= 3 AND other >= 2",
     ];
-
     fn seed_filtered_group_by(rt: &RedDBRuntime, rows: i64) {
         exec_all(
             rt,
@@ -6956,7 +6822,6 @@ mod parallel_group_by_tests {
             },
         );
     }
-
     #[test]
     fn filtered_group_by_in_memory_matches_the_full_reader() {
         let rt = RedDBRuntime::mem();
@@ -6965,7 +6830,6 @@ mod parallel_group_by_tests {
             assert_filtered_group_by(&rt, condition, 1);
         }
     }
-
     #[test]
     fn filtered_group_by_on_saved_rows_matches_the_full_reader() {
         let dir = tempfile::tempdir().unwrap();
@@ -7006,7 +6870,6 @@ mod parallel_group_by_tests {
         rt.checkpoint().unwrap();
         run_passes();
     }
-
     #[test]
     fn filtered_group_by_shares_the_cache_of_the_plain_one() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("shared-projection.rdb");
@@ -7023,7 +6886,6 @@ mod parallel_group_by_tests {
         assert_eq!(after.cached_entries, 1);
         assert_eq!(after.hits, before.hits + 1);
     }
-
     #[test]
     fn other_conditions_keep_the_full_reader() {
         let rt = RedDBRuntime::mem();
@@ -7040,7 +6902,6 @@ mod parallel_group_by_tests {
             assert_filtered_group_by(&rt, condition, 0);
         }
     }
-
     #[test]
     fn connections_build_a_projection_once() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("one-build.rdb");
@@ -7069,7 +6930,6 @@ mod parallel_group_by_tests {
         let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
         assert_eq!((stats.cached_entries, stats.builds), (1, 1));
     }
-
     #[test]
     fn cached_numbers_keep_their_value_and_type() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("typed-projection.rdb");
@@ -7127,7 +6987,6 @@ mod parallel_group_by_tests {
                 > 0
         );
     }
-
     #[test]
     fn a_projection_that_cannot_be_built_is_not_tried_on_every_query() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("failing-projection.rdb");
@@ -7159,7 +7018,6 @@ mod parallel_group_by_tests {
         assert_eq!(stats.builds, 0);
         assert!((2..=7).contains(&stats.fallback_unsupported_value));
     }
-
     fn assert_totals_from_rows(rt: &RedDBRuntime, group_type: &str, value_type: &str, odd: usize) {
         let odd_group = "a rather long group name ".repeat(200);
         exec_all(
@@ -7219,7 +7077,6 @@ mod parallel_group_by_tests {
             }
         }
     }
-
     #[test]
     fn one_unusual_row_in_a_block_keeps_totals_exact() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("one-unusual-row.rdb");
@@ -7238,11 +7095,9 @@ mod parallel_group_by_tests {
                 > 0
         );
     }
-
     #[test]
     fn cached_totals_stay_constant_beside_writers() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
         let (_dir, rt) = RedDBRuntime::temp_persistent("beside-writers.rdb");
         seed_filtered_group_by(&rt, 12_000);
         rt.checkpoint().unwrap();
@@ -7304,14 +7159,11 @@ mod parallel_group_by_tests {
         assert!(stats.repairs > 0);
         assert!(stats.hits > stats.fallbacks);
     }
-
     const ALL_AMOUNTS: &str = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales WHERE amount >= -1000000 GROUP BY grp";
     const LARGE_AMOUNTS: &str = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales WHERE amount >= 30 GROUP BY grp";
-
     fn run_sql(rt: &RedDBRuntime, sql: &str) -> u64 {
         rt.exec(sql).affected_rows
     }
-
     fn count_and_sum(rt: &RedDBRuntime, sql: &str) -> (i64, i64) {
         rt.rows(sql).iter().fold((0, 0), |(c, s), r| {
             (
@@ -7320,7 +7172,6 @@ mod parallel_group_by_tests {
             )
         })
     }
-
     fn on_connection<T: Send + 'static>(
         connection: u64,
         work: impl FnOnce() -> T + Send + 'static,
@@ -7332,7 +7183,6 @@ mod parallel_group_by_tests {
             result
         })
     }
-
     #[test]
     fn a_new_schema_replaces_the_cached_projections() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("new-schema.rdb");
@@ -7356,7 +7206,6 @@ mod parallel_group_by_tests {
         answers.dedup();
         assert_eq!(answers.len(), 1);
     }
-
     #[test]
     fn a_change_during_a_repair_shows_in_the_next_query() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("change-during-repair.rdb");
@@ -7433,12 +7282,10 @@ mod parallel_group_by_tests {
         ignore(false);
         assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), (rows - 1, sum + 1));
     }
-
     #[test]
     fn the_cache_shows_whole_transactions_beside_writers() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::time::{Duration, Instant};
-
         let (_dir, rt) = RedDBRuntime::temp_persistent("cache-beside-writers.rdb");
         seed_filtered_group_by(&rt, 2_000);
         exec_all(
@@ -7474,7 +7321,6 @@ mod parallel_group_by_tests {
         let large = count_and_sum(&rt, LARGE_AMOUNTS);
         let before = rt.inner.memory_accounting.elastic_sql_projections().stats();
         assert!(before.hits > 0);
-
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let conflicts = std::sync::Arc::new(AtomicU64::new(0));
         let transactions =
@@ -7611,7 +7457,6 @@ mod parallel_group_by_tests {
         assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), all);
         assert_eq!(count_and_sum(&rt, LARGE_AMOUNTS), large);
     }
-
     #[test]
     fn b71a_backed_checkpoint_reopen_and_elastic_projection_limit_offset_parity() {
         let dir = tempfile::tempdir().unwrap();
@@ -7682,14 +7527,12 @@ mod aggregate_numeric_route_parity_tests {
     use crate::RedDBRuntime;
     use reddb_types::Value;
     use std::collections::HashMap;
-
     const PLANNER_SUM_QUERY: &str = "SELECT bucket, SUM(value) FROM samples GROUP BY bucket";
     const PLANNER_AVG_QUERY: &str = "SELECT bucket, AVG(value) FROM samples GROUP BY bucket";
     const LEGACY_SUM_QUERY: &str =
         "SELECT bucket, SUM(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
     const LEGACY_AVG_QUERY: &str =
         "SELECT bucket, AVG(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
-
     #[test]
     fn count_hydrates_interned_timeseries_tags() {
         let rt = RedDBRuntime::mem();
@@ -7715,7 +7558,6 @@ mod aggregate_numeric_route_parity_tests {
             );
         }
     }
-
     fn runtime_with_table(value_type: &str) -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.exec(&format!(
@@ -7723,7 +7565,6 @@ mod aggregate_numeric_route_parity_tests {
         ));
         rt
     }
-
     fn insert(runtime: &RedDBRuntime, bucket: &str, value: Value) {
         let named = HashMap::from([
             ("bucket".to_string(), Value::text(bucket)),
@@ -7742,7 +7583,6 @@ mod aggregate_numeric_route_parity_tests {
         );
         runtime.db().store().insert("samples", entity).unwrap();
     }
-
     fn aggregate_rows(runtime: &RedDBRuntime, query: &str) -> Vec<(String, f64)> {
         let result = runtime.exec(query);
         let col = result
@@ -7766,7 +7606,6 @@ mod aggregate_numeric_route_parity_tests {
         rows.sort_by(|l, r| l.0.cmp(&r.0));
         rows
     }
-
     #[test]
     fn shared_group_bindings_preserve_aliases_and_output_columns() {
         let runtime = runtime_with_table("INTEGER");
@@ -7802,7 +7641,6 @@ mod aggregate_numeric_route_parity_tests {
         let error = runtime.exec_err("SELECT bucket AS tenant, SUM(value) FROM samples AS s GROUP BY s.tenant HAVING COUNT(*) > 0");
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
-
     #[test]
     fn an_aggregate_with_the_name_of_a_column_does_not_replace_it_in_group_by() {
         let runtime = runtime_with_table("INTEGER");
@@ -7843,7 +7681,6 @@ mod aggregate_numeric_route_parity_tests {
             assert_eq!(rows, expected);
         }
     }
-
     #[test]
     fn shared_shape_validation_retains_native_h3_admission() {
         let runtime = runtime_with_table("BIGINT");
@@ -7857,7 +7694,6 @@ mod aggregate_numeric_route_parity_tests {
                 .contains("H3_PARENT H3 resolution 16 is invalid"));
         }
     }
-
     #[test]
     fn hidden_aggregate_parameters_and_visible_aliases_do_not_collide() {
         let runtime = runtime_with_table("BIGINT");
@@ -7877,7 +7713,6 @@ mod aggregate_numeric_route_parity_tests {
             assert_eq!(num_f64(res.records[0].get(col).unwrap()), 4.0);
         }
     }
-
     #[test]
     fn shared_result_phase_preserves_empty_aggregates_and_wide_pages() {
         let runtime = runtime_with_table("BIGINT");
@@ -7904,7 +7739,6 @@ mod aggregate_numeric_route_parity_tests {
             .rows("SELECT bucket, COUNT(*) AS n FROM samples WHERE value > 1000 GROUP BY bucket HAVING MAX(value) > 0")
             .is_empty());
     }
-
     #[test]
     fn shared_planning_reuses_aliases_and_hidden_aggregates() {
         let runtime = runtime_with_table("BIGINT");
@@ -7928,7 +7762,6 @@ mod aggregate_numeric_route_parity_tests {
         assert_eq!(hidden.records[0].get("bucket"), Some(&Value::text("blue")));
         assert_eq!(num_f64(hidden.records[0].get("n").unwrap()), 2.0);
     }
-
     #[test]
     fn shared_numeric_slots_accumulate_each_row_once() {
         let runtime = runtime_with_table("BIGINT");
@@ -7945,7 +7778,6 @@ mod aggregate_numeric_route_parity_tests {
             }
         }
     }
-
     #[test]
     fn sum_and_avg_bigint_agree_on_planner_and_legacy_routes() {
         let runtime = runtime_with_table("BIGINT");
@@ -7960,7 +7792,6 @@ mod aggregate_numeric_route_parity_tests {
         assert_eq!(aggregate_rows(&runtime, PLANNER_AVG_QUERY), exp_avg);
         assert_eq!(aggregate_rows(&runtime, LEGACY_AVG_QUERY), exp_avg);
     }
-
     #[test]
     fn sum_boolean_counts_true_values_on_planner_and_legacy_routes() {
         let runtime = runtime_with_table("BOOLEAN");
@@ -7970,7 +7801,6 @@ mod aggregate_numeric_route_parity_tests {
         assert_eq!(aggregate_rows(&runtime, PLANNER_SUM_QUERY)[0].1, 2.0);
         assert_eq!(aggregate_rows(&runtime, LEGACY_SUM_QUERY)[0].1, 2.0);
     }
-
     #[test]
     fn nonfinite_float_propagates_on_planner_and_legacy_routes() {
         let runtime = runtime_with_table("FLOAT");
@@ -7995,7 +7825,6 @@ mod aggregate_numeric_route_parity_tests {
 mod materialization_limit_tests {
     use crate::api::RedDBError;
     use crate::RedDBRuntime;
-
     fn seed_distinct(rt: &RedDBRuntime, distinct: usize) {
         rt.exec("CREATE TABLE big_table (id INT, name TEXT, city TEXT)");
         for i in 0..distinct {
@@ -8004,13 +7833,11 @@ mod materialization_limit_tests {
             ));
         }
     }
-
     fn set_limit(rt: &RedDBRuntime, limit: u64) {
         rt.exec(&format!(
             "SET CONFIG stream.executor.max_materialized_rows = {limit}"
         ));
     }
-
     fn assert_limit_err(sql: &str, expected_exec: &str) {
         let rt = RedDBRuntime::mem();
         seed_distinct(&rt, 25);
@@ -8027,7 +7854,6 @@ mod materialization_limit_tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn aggregation_over_limit_terminates_with_named_error() {
         assert_limit_err(
@@ -8035,12 +7861,10 @@ mod materialization_limit_tests {
             "aggregation",
         );
     }
-
     #[test]
     fn sort_over_limit_terminates_with_named_error() {
         assert_limit_err("SELECT * FROM big_table ORDER BY name", "sort");
     }
-
     #[test]
     fn aggregation_within_limit_returns_full_result() {
         let rt = RedDBRuntime::mem();
@@ -8052,7 +7876,6 @@ mod materialization_limit_tests {
             25
         );
     }
-
     #[test]
     fn sort_within_limit_returns_full_result() {
         let rt = RedDBRuntime::mem();
@@ -8060,7 +7883,6 @@ mod materialization_limit_tests {
         set_limit(&rt, 1000);
         assert_eq!(rt.rows("SELECT * FROM big_table ORDER BY name").len(), 25);
     }
-
     #[test]
     fn default_ceiling_leaves_small_queries_untouched() {
         let rt = RedDBRuntime::mem();
@@ -8072,7 +7894,6 @@ mod materialization_limit_tests {
         );
         assert_eq!(rt.rows("SELECT * FROM big_table ORDER BY name").len(), 25);
     }
-
     #[test]
     fn window_over_limit_terminates_with_named_error() {
         assert_limit_err(
@@ -8080,7 +7901,6 @@ mod materialization_limit_tests {
             "window",
         );
     }
-
     #[test]
     fn window_within_limit_returns_full_result() {
         let rt = RedDBRuntime::mem();
@@ -8092,7 +7912,6 @@ mod materialization_limit_tests {
             25
         );
     }
-
     #[test]
     fn config_hot_reload_affects_new_queries_only() {
         let rt = RedDBRuntime::mem();
@@ -8115,7 +7934,6 @@ mod materialization_limit_tests {
 mod shared_kernel_spill_tests {
     use super::*;
     use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec, SpillDecodeBudget};
-
     #[test]
     fn native_spill_prefixes_do_not_treat_truncation_as_clean_eof() {
         assert!(AggregateGroupKey::decode(&mut &[][..]).unwrap().is_none());
@@ -8125,7 +7943,6 @@ mod shared_kernel_spill_tests {
             assert!(AggregateGroup::decode(&mut &vec![0_u8; length][..]).is_err());
         }
     }
-
     #[test]
     fn shared_state_round_trips_the_native_spill_codec_and_merges() {
         let projections = [
@@ -8187,7 +8004,6 @@ mod shared_kernel_spill_tests {
             );
         }
     }
-
     #[test]
     fn sum_distinct_spill_charges_the_root_node_for_a_single_value() {
         let plan = CompiledAggPlan::compile(&[Projection::Function(
@@ -8233,7 +8049,6 @@ mod bounded_spill_decode_tests {
     use crate::storage::query::executors::agg_spill::{
         SpillCodec, SpillDecodeBudget, SpilledHashAgg,
     };
-
     fn drain_values(values: Vec<Value>, limit: usize) -> Result<Vec<Value>, String> {
         let dir = tempfile::tempdir().unwrap();
         let plan = CompiledAggPlan::compile(&[]).unwrap();
@@ -8251,7 +8066,6 @@ mod bounded_spill_decode_tests {
         assert_eq!(result.len(), 1);
         Ok(result.remove(&Vec::new()).unwrap().group_values)
     }
-
     #[test]
     fn spill_decode_respects_expanded_state_allocation_limit() {
         let values = vec![Value::Array(vec![Value::text("x".repeat(32 * 1024))])];
@@ -8260,7 +8074,6 @@ mod bounded_spill_decode_tests {
         assert!(result.unwrap_err().contains("limit"));
         assert_eq!(drain_values(values.clone(), 128 * 1024).unwrap(), values);
     }
-
     #[test]
     fn spill_decode_shares_the_allocation_allowance_across_state_values() {
         let value = Value::Array(vec![Value::Blob(vec![b'x'; 2400])]);
@@ -8272,7 +8085,6 @@ mod bounded_spill_decode_tests {
         assert!(drain_values(values.clone(), 4096).is_err());
         assert_eq!(drain_values(values.clone(), 128 * 1024).unwrap(), values);
     }
-
     #[test]
     fn spill_decode_shares_the_allowance_between_key_and_state() {
         let key = vec![GroupKeyPart::Rendered("k".repeat(1500))];
@@ -8305,7 +8117,6 @@ mod bounded_spill_decode_tests {
             }
         }
     }
-
     #[test]
     fn hostile_vector_lengths_fail_admission_before_allocation_or_body_reads() {
         let prefix = 100_000_u32.to_le_bytes();
@@ -8327,7 +8138,6 @@ mod bounded_spill_decode_tests {
         assert!(e3.to_string().contains("allocation limit"));
         assert_eq!(budget.remaining_bytes(), 4096);
     }
-
     #[test]
     fn canonical_spill_values_reject_trailing_bytes_and_unknown_tags() {
         let mut canonical = Value::Integer(7).to_bytes();
@@ -8341,7 +8151,6 @@ mod bounded_spill_decode_tests {
             .unwrap_err()
             .to_string()
             .contains("trailing bytes"));
-
         let mut unknown = Vec::from(1_u32.to_le_bytes());
         unknown.push(254);
         assert!(AggregateGroup::decode(&mut unknown.as_slice())
@@ -8350,7 +8159,6 @@ mod bounded_spill_decode_tests {
             .to_string()
             .contains("unknown spill value tag"));
     }
-
     #[test]
     fn spill_decode_shares_the_allowance_across_every_group_in_a_batch() {
         let projection =
@@ -8412,7 +8220,6 @@ mod streaming_group_memory_tests {
     use crate::storage::{EntityData, EntityId, UnifiedEntity};
     use crate::RedDBRuntime;
     use reddb_types::Value;
-
     fn grouped_runtime() -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE grouped_rows (cohort INTEGER, amount INTEGER)");
@@ -8437,7 +8244,6 @@ mod streaming_group_memory_tests {
             .unwrap();
         rt
     }
-
     #[test]
     fn grouped_sql_shares_output_schema_and_preserves_nullable_slots() {
         let rt = RedDBRuntime::mem();
@@ -8476,7 +8282,6 @@ mod streaming_group_memory_tests {
             assert_eq!(row.get("SUM(v)"), Some(&sum));
         }
     }
-
     #[test]
     fn count_star_between_column_aggregates_keeps_their_inputs_aligned() {
         let rt = RedDBRuntime::mem();
@@ -8493,7 +8298,6 @@ mod streaming_group_memory_tests {
         assert_eq!(recs[0].get("COUNT(*)"), Some(&Value::Integer(2)));
         assert_eq!(recs[0].get("COUNT(stamp)"), Some(&Value::Integer(1)));
     }
-
     #[test]
     fn aggregate_output_keeps_last_value_for_colliding_column_names() {
         let rt = RedDBRuntime::mem();
@@ -8511,7 +8315,6 @@ mod streaming_group_memory_tests {
         assert_eq!(result.records.len(), 1);
         assert_eq!(result.records[0].get("COUNT(*)"), Some(&Value::Integer(2)));
     }
-
     #[test]
     fn group_by_one_group_does_not_buffer_every_input_row() {
         let rt = grouped_runtime();
@@ -8533,7 +8336,6 @@ mod streaming_group_memory_tests {
         assert_eq!(recs[0].get("SUM(amount)"), Some(&Value::Integer(16384)));
         assert!(allocation.largest_allocation_bytes <= 64 * 1024);
     }
-
     #[test]
     fn group_by_rejects_next_group_before_scanning_remaining_rows() {
         let rt = RedDBRuntime::mem();
@@ -8553,7 +8355,6 @@ mod streaming_group_memory_tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn an_absent_integer_still_charges_the_filtered_count_scan() {
         let rt = grouped_runtime();
@@ -8563,7 +8364,6 @@ mod streaming_group_memory_tests {
         drop(budget);
         assert_eq!(rt.rows(sql)[0].get("n"), Some(&Value::Integer(0)));
     }
-
     #[test]
     fn interrupted_group_scan_does_not_return_or_cache_partial_aggregates() {
         let rt = grouped_runtime();
@@ -8591,9 +8391,7 @@ mod dense_document_count_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::sync::atomic::Ordering;
-
     const SQL: &str = "SELECT COUNT(*) AS n FROM docs WHERE score >= 10";
-
     fn with_dense_overrides(f: impl FnOnce()) {
         let _borrowed = borrowed_doc_scan_override_lock();
         let _bitmap = doc_bitmap_override_lock();
@@ -8601,7 +8399,6 @@ mod dense_document_count_tests {
         let _cache = ScopedDocBitmapCacheOverride::force(true);
         f();
     }
-
     fn fixture(rows: usize, mixed: bool) -> (tempfile::TempDir, RedDBOptions) {
         let dir = tempfile::tempdir().unwrap();
         let opts = bounded_opts(&dir.path().join("counts.rdb"));
@@ -8627,14 +8424,12 @@ mod dense_document_count_tests {
         rt.checkpoint().unwrap();
         (dir, opts)
     }
-
     fn open(opts: &RedDBOptions) -> RedDBRuntime {
         let mut rt = RedDBRuntime::with_options(opts.clone()).unwrap();
         rt.stop_background_tasks_for_test();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt
     }
-
     fn count(rt: &RedDBRuntime, sql: &str) -> i64 {
         let rows = rt.rows(sql);
         let Some(Value::Integer(n)) = rows[0].get("n") else {
@@ -8642,14 +8437,12 @@ mod dense_document_count_tests {
         };
         *n
     }
-
     fn hits(rt: &RedDBRuntime) -> u64 {
         rt.db()
             .doc_bitmap_cache()
             .exact_counts
             .load(Ordering::Relaxed)
     }
-
     fn warm(rt: &RedDBRuntime, expected: i64) {
         for _ in 0..2 {
             assert_eq!(count(rt, SQL), expected);
@@ -8657,7 +8450,6 @@ mod dense_document_count_tests {
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("docs"), Some(3));
         assert_eq!(hits(rt), 0);
     }
-
     #[test]
     fn b147g_dense_count_reopens_and_decodes_no_rows() {
         with_dense_overrides(|| {
@@ -8686,7 +8478,6 @@ mod dense_document_count_tests {
             }
         });
     }
-
     #[test]
     fn b147g_mixed_types_recheck_against_stock_scan() {
         with_dense_overrides(|| {
@@ -8707,7 +8498,6 @@ mod dense_document_count_tests {
             assert_eq!(hits(&rt), 0);
         });
     }
-
     #[test]
     fn b147g_snapshot_overlay_and_checkpoint_do_not_reuse_stale_counts() {
         with_dense_overrides(|| {
@@ -8741,7 +8531,6 @@ mod dense_document_count_tests {
             }
         });
     }
-
     #[test]
     fn b147g_count_respects_work_limits_cancellation_and_ttl() {
         use crate::runtime::{function_budget, query_budget::RequestCancellation};
@@ -8773,7 +8562,6 @@ mod dense_document_count_tests {
             assert_eq!(hits(&rt), 0);
         });
     }
-
     #[test]
     fn b147g_warm_count_respects_rls_and_masking() {
         use crate::auth::{AuthConfig, AuthStore, Role};
@@ -8802,7 +8590,6 @@ mod dense_document_count_tests {
                 Some(&Value::Integer(11))
             );
             assert_eq!(hits(&rt), 0);
-
             let (_other, opts) = fixture(128, false);
             let masked = open(&opts);
             warm(&masked, 119);
@@ -8836,7 +8623,6 @@ mod indexed_aggregate_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::collections::BTreeMap;
-
     #[derive(Clone)]
     struct Row {
         id: String,
@@ -8845,9 +8631,7 @@ mod indexed_aggregate_tests {
         item: &'static str,
         amount: i64,
     }
-
     const ITEMS: [&str; 4] = ["cpu", "ram", "disk", "net"];
-
     fn ledger() -> Vec<Row> {
         let at = |day: usize, k: usize| {
             format!(
@@ -8890,7 +8674,6 @@ mod indexed_aggregate_tests {
         }
         rows
     }
-
     fn load(runtime: &RedDBRuntime, rows: &[Row]) {
         exec_all(
             runtime,
@@ -8911,14 +8694,12 @@ mod indexed_aggregate_tests {
             },
         );
     }
-
     fn integer(record: &UnifiedRecord, alias: &str, expression: &str) -> Option<i64> {
         match record.get(alias).or_else(|| record.get(expression))? {
             Value::Null => None,
             other => Some(num_i64(other)),
         }
     }
-
     fn text(record: &UnifiedRecord, alias: &str, expression: &str) -> Option<String> {
         match record.get(alias).or_else(|| record.get(expression))? {
             Value::Text(t) => Some(t.to_string()),
@@ -8926,11 +8707,9 @@ mod indexed_aggregate_tests {
             other => panic!("{alias}: {other:?}"),
         }
     }
-
     fn period(organization: &str, from: &str, to: &str) -> String {
         format!("environment = 'stg' AND organization_id = '{organization}' AND occurred_at >= '{from}' AND occurred_at < '{to}'")
     }
-
     fn check(runtime: &RedDBRuntime, rows: &[Row], organization: &str, from: &str, to: &str) {
         let within: Vec<_> = rows
             .iter()
@@ -8962,7 +8741,6 @@ mod indexed_aggregate_tests {
             text(rec, "last_at", "MAX(occurred_at)"),
             within.iter().map(|r| r.occurred_at.clone()).max()
         );
-
         let mut expected = BTreeMap::<String, (i64, i64)>::new();
         for row in &within {
             let e = expected.entry(row.item.to_string()).or_default();
@@ -8985,16 +8763,13 @@ mod indexed_aggregate_tests {
             assert_eq!(got, expected);
         }
     }
-
     fn indexed_aggregates() -> u64 {
         INDEXED_AGGREGATES.with(|a| a.get())
     }
-
     fn count(runtime: &RedDBRuntime, filter: &str) -> i64 {
         let recs = runtime.rows(&format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}"));
         integer(&recs[0], "n", "COUNT(*)").unwrap_or(0)
     }
-
     fn b35c_options(path: &std::path::Path) -> RedDBOptions {
         let mut opts = RedDBOptions::persistent(path)
             .with_memory_budget(256 * 1024 * 1024)
@@ -9003,7 +8778,6 @@ mod indexed_aggregate_tests {
         opts.group_commit.window_us_override = Some(0);
         opts
     }
-
     #[test]
     fn a_proven_integer_match_does_not_apply_to_the_next_row() {
         let rt = RedDBRuntime::mem();
@@ -9023,7 +8797,6 @@ mod indexed_aggregate_tests {
             (2, 1, 0)
         );
     }
-
     #[test]
     fn scalar_count_preserves_empty_results_aliases_and_other_aggregate_slots() {
         let rt = RedDBRuntime::mem();
@@ -9060,7 +8833,6 @@ mod indexed_aggregate_tests {
             .rows("SELECT COUNT(*) AS n FROM ledger WHERE bucket=7 LIMIT 1 OFFSET 1")
             .is_empty());
     }
-
     #[test]
     fn filtered_count_ignores_expired_and_deleted_matching_rows() {
         let rt = RedDBRuntime::mem();
@@ -9077,7 +8849,6 @@ mod indexed_aggregate_tests {
             assert_eq!(count(&rt, &format!("bucket={bucket}")), expected);
         }
     }
-
     #[test]
     fn negative_filter_literals_retain_their_sign_on_one_connection() {
         let rt = RedDBRuntime::mem();
@@ -9099,7 +8870,6 @@ mod indexed_aggregate_tests {
             assert_eq!(count(&rt, predicate), expected);
         }
     }
-
     fn disk_resident(directory: &tempfile::TempDir) -> RedDBRuntime {
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("ledger.rdb"))
@@ -9110,7 +8880,6 @@ mod indexed_aggregate_tests {
         drop(runtime.background_tasks.take());
         runtime
     }
-
     #[test]
     fn covering_equality_counts_follow_changes_and_reopen() {
         use crate::runtime::paged_btree_index::{
@@ -9189,7 +8958,6 @@ mod indexed_aggregate_tests {
         assert_eq!(test_covering_btree_agg_trace().0, 0);
         assert_eq!(count(&rt, "state='a'"), 2);
     }
-
     #[test]
     fn covering_equality_count_obeys_an_older_autocommit_snapshot_across_checkpoint() {
         use crate::runtime::impl_core::CurrentSnapshotGuard;
@@ -9232,7 +9000,6 @@ mod indexed_aggregate_tests {
         assert_eq!(test_covering_btree_agg_trace().0, 1);
         read_older();
     }
-
     #[test]
     fn covering_equality_count_sees_direct_storage_deletion_across_checkpoint() {
         use crate::runtime::paged_btree_index::{
@@ -9262,7 +9029,6 @@ mod indexed_aggregate_tests {
         rt.checkpoint().unwrap();
         assert_eq!(count(&rt, "bucket=3"), 2);
     }
-
     #[test]
     fn covering_equality_count_keeps_sparse_reads_cheap_until_a_broad_read() {
         use crate::runtime::paged_btree_index::{
@@ -9302,7 +9068,6 @@ mod indexed_aggregate_tests {
         assert_eq!(indexed_aggregates() - before, 1);
         assert_eq!(test_covering_btree_agg_trace().0, 0);
     }
-
     #[test]
     fn covering_equality_count_respects_custom_json_after_switching_to_strict() {
         let dir = tempfile::tempdir().unwrap();
@@ -9335,7 +9100,6 @@ mod indexed_aggregate_tests {
             (1, 0)
         );
     }
-
     #[test]
     fn covering_equality_count_uses_the_checked_index_for_sparse_matches() {
         use crate::storage::unified::store::secondary_index::checkpoint_secondary_indices_without_entity;
@@ -9367,7 +9131,6 @@ mod indexed_aggregate_tests {
         }
         assert_eq!((count(&rt, "bucket=9"), count(&rt, "bucket=10")), (1, 0));
     }
-
     #[test]
     fn covering_equality_count_checks_table_columns_instead_of_json_fields() {
         use crate::runtime::paged_btree_index::{
@@ -9392,7 +9155,6 @@ mod indexed_aggregate_tests {
         );
         assert_eq!(test_covering_btree_agg_trace().0, 0);
     }
-
     #[test]
     fn covering_equality_count_falls_back_for_incomplete_postings() {
         use crate::runtime::paged_btree_index::{
@@ -9427,7 +9189,6 @@ mod indexed_aggregate_tests {
             (0, 0, Some(CoveringBtreeSkipReason::IncompleteCoverage))
         );
     }
-
     #[test]
     fn the_organizations_of_a_period_are_listed_from_the_groups_of_an_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -9570,7 +9331,6 @@ mod indexed_aggregate_tests {
             last_five
         );
     }
-
     #[test]
     fn an_aggregate_over_a_small_part_of_a_table_reads_the_rows_its_index_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -9584,7 +9344,6 @@ mod indexed_aggregate_tests {
             (1, 0)
         );
         assert_eq!(indexed_aggregates(), b + 2);
-
         for (org, from, to) in [
             ("small", "2026-11-05", "2026-11-06"),
             ("big", "2026-11-17", "2026-11-18"),
@@ -9606,7 +9365,6 @@ mod indexed_aggregate_tests {
         assert_eq!(indexed_aggregates(), b + 2);
         assert_eq!(count(&rt, "item = 'cpu'"), 1600);
     }
-
     #[test]
     fn an_indexed_aggregate_sees_what_a_walk_of_the_table_sees_as_rows_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -9695,7 +9453,6 @@ mod indexed_aggregate_tests {
         drop(runtime);
         day(&disk_resident(&dir), &rows);
     }
-
     #[test]
     fn an_indexed_aggregate_agrees_with_the_walk_for_rows_held_in_memory() {
         let rt = RedDBRuntime::mem();
@@ -9713,7 +9470,6 @@ mod indexed_aggregate_tests {
             (1, 10, 0)
         );
     }
-
     #[test]
     fn tier_b_approx_aggregates_compute_distinct_quantiles_and_top_k() {
         let rt = RedDBRuntime::mem();
@@ -9740,7 +9496,6 @@ mod indexed_aggregate_tests {
             Some(&Value::Array(vec![Value::text("BR"), Value::text("US")]))
         );
     }
-
     #[test]
     fn tier_b_mergeable_hll_and_tdigest_rollups_compose_without_rescanning_raw_rows() {
         let rt = RedDBRuntime::mem();
@@ -9772,12 +9527,10 @@ mod indexed_aggregate_tests {
         assert!((185.0..=215.0).contains(&num_f64(daily[0].get("daily_p50").unwrap())));
         assert!((385.0..=400.0).contains(&num_f64(daily[0].get("daily_p99").unwrap())));
     }
-
     #[test]
     fn spill_codec_roundtrips_and_merges_tier_b_sketch_states() {
         use super::{CompiledAggPlan, GroupKeyPart, SlottedAggState};
         use reddb_engine::query::runtime::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
-
         let dir = tempfile::tempdir().unwrap();
         let plan = CompiledAggPlan::compile(&[]).unwrap();
         let make = |range: std::ops::RangeInclusive<u64>, td_off: u64, tk_items: &[(&str, u64)]| {
@@ -9843,7 +9596,6 @@ mod indexed_aggregate_tests {
             vec![("US".to_string(), 70), ("BR".to_string(), 40)]
         );
     }
-
     #[test]
     fn sql_histogram_state_merge_quantile_mean_count_end_to_end_and_fail_closed() {
         use reddb_engine::query::runtime::histogram::ExplicitBucketHistogram;
@@ -9943,13 +9695,11 @@ mod indexed_aggregate_tests {
             assert!(rt.execute_query(bad).is_err());
         }
     }
-
     #[test]
     fn spill_codec_roundtrips_and_merges_histogram_states() {
         use super::{CompiledAggPlan, GroupKeyPart, SlottedAggState};
         use reddb_engine::query::runtime::aggregation::HistogramSlotState;
         use reddb_engine::query::runtime::histogram::ExplicitBucketHistogram;
-
         let dir = tempfile::tempdir().unwrap();
         let plan = CompiledAggPlan::compile(&[]).unwrap();
         let make_hist = |vals: &[f64]| {
@@ -9977,7 +9727,6 @@ mod indexed_aggregate_tests {
             HistogramSlotState::Configured(ExplicitBucketHistogram::new(vec![1.0, 5.0]).unwrap()),
         ];
         s2.merged_histograms = vec![HistogramSlotState::Populated(h2), HistogramSlotState::Empty];
-
         let (_, merged) = spill_merge(
             dir.path(),
             4096,
@@ -10003,7 +9752,6 @@ mod indexed_aggregate_tests {
             HistogramSlotState::Failed("bad payload".into())
         );
     }
-
     #[test]
     fn b35c_backed_groupby_and_cold_mixed_oltp_parity_and_perf() {
         use std::time::Instant;
@@ -10156,7 +9904,6 @@ mod indexed_aggregate_tests {
         assert_eq!(backed0_metrics.file_page_reads, 0);
         assert!(update_metrics.logical_page_reads <= 3_200);
     }
-
     #[test]
     fn b35c_backed_groupby_edge_cases_mvcc_nulls_types_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -10246,7 +9993,6 @@ mod indexed_aggregate_tests {
             }
         }
     }
-
     #[test]
     fn b35c_cold_fast_param_update_concurrent_mixed_oltp_and_reopen() {
         use std::sync::{
@@ -10348,7 +10094,6 @@ mod b90a_exact_sum_tests {
     use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec};
     use crate::RedDBRuntime;
     use reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host;
-
     #[test]
     fn b90a_document_and_table_exact_sum_2_53_plus_1_and_float_preservation() {
         let _lock = borrowed_doc_scan_override_lock();
@@ -10359,7 +10104,6 @@ mod b90a_exact_sum_tests {
             9_007_199_254_740_993i64,
             -9_007_199_254_740_993i64,
         );
-
         let verify_queries = |rt: &RedDBRuntime| {
             for borrowed in [true, false] {
                 let _guard = ScopedBorrowedDocScanOverride::force(borrowed);
@@ -10452,7 +10196,6 @@ mod b90a_exact_sum_tests {
             verify_queries(&rt);
         }
     }
-
     #[test]
     fn b90a_spill_codec_round_trip_preserves_exact_int_and_float_sum() {
         let projections = [
@@ -10515,7 +10258,6 @@ mod b74b_subtree_range_agg_tests {
     };
     use crate::RedDBRuntime;
     use reddb_types::Value;
-
     fn seed_sales(rt: &RedDBRuntime, table: &str, rows: usize) {
         exec_all(
             rt,
@@ -10541,7 +10283,6 @@ mod b74b_subtree_range_agg_tests {
         );
         rt.checkpoint().unwrap();
     }
-
     fn snapshot_row_values(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Value>) {
         let res = rt.exec(sql);
         assert_eq!(res.result.records.len(), 1);
@@ -10552,13 +10293,11 @@ mod b74b_subtree_range_agg_tests {
             .collect();
         (cols, vals)
     }
-
     fn rdb_file_fingerprint(db_path: &std::path::Path) -> (usize, [u8; 32]) {
         use sha2::{Digest, Sha256};
         let bytes = std::fs::read(db_path).unwrap();
         (bytes.len(), Sha256::digest(&bytes).into())
     }
-
     fn check_subtree_all_parity(
         rt: &RedDBRuntime,
         sql: &str,
@@ -10579,13 +10318,11 @@ mod b74b_subtree_range_agg_tests {
         assert_eq!(got, expected);
         got
     }
-
     fn check_subtree_row_parity(rt: &RedDBRuntime, sql: &str) -> Vec<Value> {
         let mut res = check_subtree_all_parity(rt, sql, false);
         assert_eq!(res.1.len(), 1);
         res.1.pop().unwrap()
     }
-
     #[test]
     fn b74b_opt_in_default_off_and_interior_leaf_skip_parity() {
         let _lock = subtree_summary_agg_override_lock();
@@ -10631,7 +10368,6 @@ mod b74b_subtree_range_agg_tests {
         }
         assert_eq!(disk_before, rdb_file_fingerprint(&db_path));
     }
-
     #[test]
     fn b74b_mutations_deferred_delete_exact_sum_and_cold_reopen() {
         let _lock = subtree_summary_agg_override_lock();
@@ -10703,7 +10439,6 @@ mod b74b_subtree_range_agg_tests {
         }
         assert_eq!(disk_before, rdb_file_fingerprint(&db_path));
     }
-
     #[test]
     fn b74b_fail_closed_gates_active_tx_and_unsupported_predicates() {
         let _lock = subtree_summary_agg_override_lock();
@@ -10748,7 +10483,6 @@ mod b74b_subtree_range_agg_tests {
             assert_eq!(got_on.1, got_off.1);
         }
     }
-
     #[test]
     fn b100_table_scan_columnar_serial_and_parallel_sum_exact_and_nonzero() {
         let dir = tempfile::tempdir().unwrap();
@@ -10852,7 +10586,6 @@ mod b74b_subtree_range_agg_tests {
             check_par(&rt, exp_id, exp_amt);
         }
     }
-
     #[test]
     fn b100_timeseries_columnar_range_state_sum_nonzero_and_float_parity() {
         let dir = tempfile::tempdir().unwrap();
@@ -10911,7 +10644,6 @@ mod b74b_subtree_range_agg_tests {
             (Some(&Value::Integer(0)), Some(&Value::Null))
         );
     }
-
     #[test]
     fn b100_adaptive_moving_window_sum_nonzero_integer_and_float_parity() {
         const BASE: u64 = 1_797_721_200_000_000_000;
@@ -10994,7 +10726,6 @@ mod b74b_subtree_range_agg_tests {
         assert_eq!(stats["admissions"].as_u64(), Some(2));
         assert!(stats["hits"].as_u64().unwrap_or(0) >= 6);
     }
-
     #[test]
     fn b74c_prefix_range_and_grouped_subtree_agg_parity_and_observability() {
         let _lock = subtree_summary_agg_override_lock();
@@ -11094,7 +10825,6 @@ mod b74b_subtree_range_agg_tests {
         }
         assert_eq!(disk_before, rdb_file_fingerprint(&db_path));
     }
-
     #[test]
     fn b74c_grouped_exact_i128_and_float_parity_live_mutations_and_safety_gates() {
         let _lock = subtree_summary_agg_override_lock();
@@ -11139,7 +10869,6 @@ mod b74b_subtree_range_agg_tests {
                 |j| format!("({}, 1, {}.5)", j + 1, j / 2 + (j % 2)),
             );
             rt.checkpoint().unwrap();
-
             let seq_sum: i64 = 2_200 * 2_201 / 2;
             assert_eq!(
                 check_subtree_all_parity(&rt, big_sql, true).1[0][2],
@@ -11233,13 +10962,11 @@ mod b111_single_seg_group_by_tests {
     };
     use crate::RedDBRuntime;
     use reddb_types::Value;
-
     fn mk_runtime() -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.hardware_governor().stay_balanced_for_test();
         rt
     }
-
     fn run_override(
         rt: &RedDBRuntime,
         sql: &str,
@@ -11249,7 +10976,6 @@ mod b111_single_seg_group_by_tests {
         reset_single_seg_group_by_route_counters();
         (snapshot_rows(rt, sql), single_seg_group_by_route_counters())
     }
-
     #[test]
     fn b111_kill_switch_env_parser_defaults_enabled_and_honors_disable_values() {
         for off in [None, Some(""), Some("0"), Some("false"), Some("off")] {
@@ -11262,7 +10988,6 @@ mod b111_single_seg_group_by_tests {
             assert!(single_seg_direct_group_by_enabled());
         }
     }
-
     #[test]
     fn b111_single_segment_resident_20_1k_10k_groups_routes_direct_with_radix_parity() {
         let rt = mk_runtime();
@@ -11319,7 +11044,6 @@ mod b111_single_seg_group_by_tests {
             }
         }
     }
-
     #[test]
     fn b111_single_segment_direct_edge_cases_nulls_i128_floats_order_and_mvcc() {
         let rt = mk_runtime();
@@ -11371,7 +11095,6 @@ mod b111_single_seg_group_by_tests {
         );
         let rzero = find_gk(&full.1, 0);
         assert_eq!((&rzero[2], &rzero[3]), (&Value::Null, &Value::Null));
-
         exec_all(
             &rt,
             &[
@@ -11397,7 +11120,6 @@ mod b111_single_seg_group_by_tests {
         rt.exec("ROLLBACK");
         assert_eq!(run_override(&rt, queries[0], true).0, full);
     }
-
     #[test]
     fn b111_multi_segment_resident_keeps_parallel_radix_path() {
         let rt = mk_runtime();
@@ -11427,7 +11149,6 @@ mod b111_single_seg_group_by_tests {
         assert!(manager.has_at_most_one_resident_segment());
         insert_range(35_000, 35_000);
         assert!(!manager.has_at_most_one_resident_segment());
-
         let sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS s FROM m111_multi GROUP BY grp ORDER BY grp ASC";
         let oracle = snapshot_rows(
             &rt,
@@ -11447,7 +11168,6 @@ mod b111_single_seg_group_by_tests {
             assert_eq!(got, oracle);
         }
     }
-
     #[test]
     fn b111_backed_table_keeps_paged_path_untouched_before_and_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -11508,7 +11228,6 @@ mod publication_lock_tests {
     use super::agg_test_helpers::{batch_insert, exec_all};
     use super::*;
     use crate::RedDBRuntime;
-
     fn read_beside_the_publication_lock(
         rt: &RedDBRuntime,
         sql: &str,
@@ -11529,7 +11248,6 @@ mod publication_lock_tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap()
     }
-
     #[test]
     fn b838_an_aggregate_does_not_wait_for_the_publication_lock() {
         const SQL: &str = "SELECT COUNT(*) AS c, SUM(v) AS s FROM t";
@@ -11595,7 +11313,6 @@ mod publication_lock_tests {
             check_rows();
         }
     }
-
     #[test]
     fn b838_a_hypertable_range_does_not_wait_for_the_publication_lock() {
         const SECOND: u64 = 1_000_000_000;

@@ -40,7 +40,6 @@ pub struct CallState<'a> {
 
 pub fn build(state: &CallState<'_>, settings: Settings) -> BTreeMap<&'static str, Value> {
     let mut row: BTreeMap<&'static str, Value> = BTreeMap::new();
-
     row.insert("ts", json!(state.ts_nanos));
     row.insert("tenant", json!(state.tenant));
     row.insert("user", json!(state.user));
@@ -73,7 +72,6 @@ pub fn build(state: &CallState<'_>, settings: Settings) -> BTreeMap<&'static str
         "errors",
         Value::Array(state.errors.iter().map(error_json).collect()),
     );
-
     if settings.include_answer {
         row.insert("answer", json!(state.answer));
     }
@@ -86,7 +84,6 @@ pub fn build(state: &CallState<'_>, settings: Settings) -> BTreeMap<&'static str
     if let Some(executed_query) = state.executed_query {
         row.insert("executed_query", json!(executed_query));
     }
-
     row
 }
 
@@ -125,7 +122,6 @@ fn error_json(err: &ValidationError) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn base_state<'a>(
         question: &'a str,
         urns: &'a [String],
@@ -159,7 +155,6 @@ mod tests {
             executed_query: None,
         }
     }
-
     #[test]
     fn planner_fields_present_only_when_set() {
         let urns: Vec<String> = vec![];
@@ -170,7 +165,6 @@ mod tests {
         assert!(!row.contains_key("intent"));
         assert!(!row.contains_key("plan_summary"));
         assert!(!row.contains_key("executed_query"));
-
         state.intent = Some("factual");
         state.plan_summary = Some("intent=factual; query=SELECT * FROM t WHERE a = 'x'");
         state.executed_query = Some("SELECT * FROM t WHERE a = 'x'");
@@ -182,7 +176,6 @@ mod tests {
         );
         assert!(row.contains_key("plan_summary"));
     }
-
     #[test]
     fn answer_hash_is_deterministic_sha256() {
         assert_eq!(
@@ -190,7 +183,6 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }
-
     #[test]
     fn answer_hash_known_value_for_short_string() {
         assert_eq!(
@@ -198,28 +190,23 @@ mod tests {
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
     }
-
     #[test]
     fn answer_hash_repeated_calls_byte_equal() {
         let a = answer_hash("the cat sat on the mat");
         let b = answer_hash("the cat sat on the mat");
         assert_eq!(a, b);
     }
-
     #[test]
     fn answer_hash_differs_for_differing_input() {
         assert_ne!(answer_hash("a"), answer_hash("b"));
     }
-
     #[test]
     fn build_emits_every_required_field() {
         let urns = vec!["urn:a".to_string(), "urn:b".to_string()];
         let citations = vec![1u32, 2];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("q?", &urns, "answer text", &citations, &errors);
-
         let row = build(&state, Settings::default());
-
         for key in [
             "ts",
             "tenant",
@@ -245,16 +232,13 @@ mod tests {
             assert!(row.contains_key(key));
         }
     }
-
     #[test]
     fn build_field_values_match_state() {
         let urns = vec!["urn:x".to_string()];
         let citations = vec![3u32];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("why?", &urns, "because", &citations, &errors);
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["ts"], json!(1_700_000_000_000_000_000_i64));
         assert_eq!(row["tenant"], json!("acme"));
         assert_eq!(row["user"], json!("alice"));
@@ -276,7 +260,6 @@ mod tests {
         assert_eq!(row["retry_count"], json!(0));
         assert_eq!(row["errors"], json!([]));
     }
-
     #[test]
     fn unsupported_determinism_knobs_are_recorded_as_null() {
         let urns: Vec<String> = vec![];
@@ -285,44 +268,35 @@ mod tests {
         let mut state = base_state("q", &urns, "a", &citations, &errors);
         state.temperature = None;
         state.seed = None;
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["temperature"], Value::Null);
         assert_eq!(row["seed"], Value::Null);
     }
-
     #[test]
     fn answer_field_absent_by_default() {
         let urns: Vec<String> = vec![];
         let citations: Vec<u32> = vec![];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("q", &urns, "secret answer", &citations, &errors);
-
         let row = build(&state, Settings::default());
-
         assert!(!row.contains_key("answer"));
         assert_eq!(row["answer_hash"], json!(answer_hash("secret answer")));
     }
-
     #[test]
     fn answer_field_present_when_include_answer_set() {
         let urns: Vec<String> = vec![];
         let citations: Vec<u32> = vec![];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("q", &urns, "full text", &citations, &errors);
-
         let row = build(
             &state,
             Settings {
                 include_answer: true,
             },
         );
-
         assert_eq!(row["answer"], json!("full text"));
         assert_eq!(row["answer_hash"], json!(answer_hash("full text")));
     }
-
     #[test]
     fn lenient_mode_serializes_as_lenient_string() {
         let urns: Vec<String> = vec![];
@@ -330,12 +304,9 @@ mod tests {
         let errors: Vec<ValidationError> = vec![];
         let mut state = base_state("q", &urns, "a", &citations, &errors);
         state.effective_mode = Mode::Lenient;
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["mode"], json!("lenient"));
     }
-
     #[test]
     fn errors_round_trip_with_kind_and_detail() {
         let urns: Vec<String> = vec![];
@@ -353,9 +324,7 @@ mod tests {
         let mut state = base_state("q", &urns, "a", &citations, &errors);
         state.validation_ok = false;
         state.retry_count = 1;
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["validation_ok"], json!(false));
         assert_eq!(row["retry_count"], json!(1));
         assert_eq!(
@@ -366,7 +335,6 @@ mod tests {
             ])
         );
     }
-
     #[test]
     fn cache_hit_recorded() {
         let urns: Vec<String> = vec![];
@@ -377,14 +345,11 @@ mod tests {
         state.prompt_tokens = 0;
         state.completion_tokens = 0;
         state.cost_usd = 0.0;
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["cache_hit"], json!(true));
         assert_eq!(row["cost_usd"], json!(0.0));
         assert_eq!(row["prompt_tokens"], json!(0));
     }
-
     #[test]
     fn empty_identity_fields_allowed() {
         let urns: Vec<String> = vec![];
@@ -394,28 +359,22 @@ mod tests {
         state.tenant = "";
         state.user = "";
         state.role = "";
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["tenant"], json!(""));
         assert_eq!(row["user"], json!(""));
         assert_eq!(row["role"], json!(""));
     }
-
     #[test]
     fn empty_sources_serializes_as_empty_array() {
         let urns: Vec<String> = vec![];
         let citations: Vec<u32> = vec![];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("q", &urns, "a", &citations, &errors);
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["sources_urns"], json!([]));
         assert_eq!(row["citations"], json!([]));
         assert_eq!(row["errors"], json!([]));
     }
-
     #[test]
     fn sources_order_preserved() {
         let urns = vec![
@@ -426,19 +385,15 @@ mod tests {
         let citations: Vec<u32> = vec![];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("q", &urns, "a", &citations, &errors);
-
         let row = build(&state, Settings::default());
-
         assert_eq!(row["sources_urns"], json!(["urn:c", "urn:a", "urn:b"]));
     }
-
     #[test]
     fn build_is_deterministic_across_calls() {
         let urns = vec!["urn:a".to_string()];
         let citations = vec![1u32];
         let errors: Vec<ValidationError> = vec![];
         let state = base_state("q", &urns, "a", &citations, &errors);
-
         let a = build(&state, Settings::default());
         let b = build(&state, Settings::default());
         assert_eq!(a, b);

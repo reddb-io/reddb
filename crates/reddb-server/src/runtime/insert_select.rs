@@ -57,7 +57,6 @@ impl RedDBRuntime {
             .collect();
         Ok((names.len(), rows))
     }
-
     fn refuse_undeclared_values(
         &self,
         db: &RedDB,
@@ -100,7 +99,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn gives_columns_in_order(&self, db: &RedDB, select: &QueryExpr) -> bool {
         if !is_star(select) {
             return true;
@@ -117,7 +115,6 @@ impl RedDBRuntime {
             Some(_) => true,
         }
     }
-
     fn column_names(
         &self,
         db: &RedDB,
@@ -160,7 +157,6 @@ impl RedDBRuntime {
             .collect::<Option<Vec<_>>>()
             .filter(|names| !names.is_empty())
     }
-
     fn source_names(
         &self,
         db: &RedDB,

@@ -6,11 +6,9 @@ impl RedDBRuntime {
     pub fn backup_status(&self) -> BackupStatus {
         self.inner.backup_scheduler.status()
     }
-
     pub fn result_blob_cache(&self) -> &crate::storage::cache::BlobCache {
         &self.inner.result_blob_cache
     }
-
     pub fn wal_archive_progress(&self) -> (u64, u64) {
         let current_lsn = self
             .primary_replication()
@@ -19,11 +17,9 @@ impl RedDBRuntime {
         let last_archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
         (current_lsn, last_archived_lsn)
     }
-
     pub fn trigger_backup(&self) -> RedDBResult<BackupResult> {
         self.run_backup(false)
     }
-
     pub(super) fn run_backup(&self, scheduled: bool) -> RedDBResult<BackupResult> {
         let result = (|| {
             self.check_write(crate::runtime::write_gate::WriteKind::Backup)?;
@@ -63,7 +59,6 @@ impl RedDBRuntime {
                 (snapshot, payload, current_lsn, log_hold)
             };
             let mut uploaded_to = None;
-
             if let (Some(backend), Some(path)) = (
                 &self.inner.db.snapshot().remote_backend,
                 self.inner.db.snapshot().path(),
@@ -140,7 +135,6 @@ impl RedDBRuntime {
                 } else {
                     Some(prev_segment_hash)
                 };
-
                 let archived_lsn = if let Some(primary) = self.primary_replication() {
                     let oldest = primary
                         .logical_wal_spool
@@ -192,7 +186,6 @@ impl RedDBRuntime {
                 } else {
                     last_archived_lsn
                 };
-
                 let head = reddb_file::BackupHead {
                     timeline_id,
                     snapshot_key,
@@ -286,10 +279,8 @@ impl RedDBRuntime {
                         );
                     }
                 }
-
                 uploaded_to = Some(snapshot_place);
             }
-
             Ok(BackupResult {
                 snapshot_id: snapshot.snapshot_id,
                 uploaded: uploaded_to.is_some(),
@@ -298,7 +289,6 @@ impl RedDBRuntime {
                 timestamp: snapshot.created_at_unix_ms as u64,
             })
         })();
-
         use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
         let (current_lsn, last_archived_lsn) = self.wal_archive_progress();
         let mut fields = vec![

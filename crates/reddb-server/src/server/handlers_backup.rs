@@ -12,13 +12,11 @@ impl RedDBServer {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(100)
             .min(10_000);
-
         let mut events = self.runtime.cdc_poll(since_lsn, limit);
         let next_lsn = events.last().map(|e| e.lsn).unwrap_or(since_lsn);
         if let Err(err) = self.runtime.retain_readable_changes(&mut events) {
             return json_error(500, err.to_string());
         }
-
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
         object.insert(
@@ -51,7 +49,6 @@ impl RedDBServer {
         object.insert("next_lsn".to_string(), JsonValue::Number(next_lsn as f64));
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_backup_status(&self) -> HttpResponse {
         let status = self.runtime.backup_status();
         let gate = self.runtime.write_gate();
@@ -105,7 +102,6 @@ impl RedDBServer {
         }
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_backup_trigger(&self) -> HttpResponse {
         crate::server::transport::run_use_case(
             || self.runtime.trigger_backup(),
@@ -135,32 +131,26 @@ impl RedDBServer {
             },
         )
     }
-
     pub(super) fn warn_about_misplaced_backups(&self, object: &mut Map<String, JsonValue>) {
         if let Some(warning) = self.runtime.db().options().misplaced_backups() {
             object.insert("warning".to_string(), JsonValue::String(warning));
         }
     }
-
     pub(crate) fn handle_restore_points(&self) -> HttpResponse {
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
         let db = self.runtime.db();
         let options = db.options();
-
         let Some(backend) = &options.remote_backend else {
             object.insert("restore_points".to_string(), JsonValue::Array(Vec::new()));
             return json_response(200, JsonValue::Object(object));
         };
-
         self.warn_about_misplaced_backups(&mut object);
-
         let head_key = options.default_backup_head_key();
         let backup_head = match crate::storage::wal::load_backup_head(backend.as_ref(), &head_key) {
             Ok(head) => head,
             Err(err) => return json_error(500, err.to_string()),
         };
-
         let default_snapshot_prefix = options.default_snapshot_prefix();
         let snapshot_prefix = backup_head
             .as_ref()
@@ -176,13 +166,11 @@ impl RedDBServer {
             .as_ref()
             .map(|head| head.wal_prefix.clone())
             .unwrap_or_else(|| options.default_wal_archive_prefix());
-
         let recovery = PointInTimeRecovery::new(backend.clone(), snapshot_prefix, wal_prefix);
         let restore_points = match recovery.list_restore_points() {
             Ok(points) => points,
             Err(err) => return json_error(500, err.to_string()),
         };
-
         object.insert(
             "restore_points".to_string(),
             JsonValue::Array(

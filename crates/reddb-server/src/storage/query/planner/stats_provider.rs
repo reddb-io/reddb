@@ -9,20 +9,16 @@ use crate::storage::UnifiedStore;
 
 pub trait StatsProvider: Send + Sync {
     fn table_stats(&self, table: &str) -> Option<TableStats>;
-
     fn column_stats(&self, table: &str, column: &str) -> Option<ColumnStats> {
         self.table_stats(table)?
             .columns
             .into_iter()
             .find(|c| c.name == column)
     }
-
     fn index_stats(&self, table: &str, column: &str) -> Option<IndexStats>;
-
     fn has_index(&self, table: &str, column: &str) -> bool {
         self.index_stats(table, column).is_some()
     }
-
     fn distinct_values(&self, table: &str, column: &str) -> Option<u64> {
         if let Some(cs) = self.column_stats(table, column) {
             if cs.distinct_count > 0 {
@@ -32,11 +28,9 @@ pub trait StatsProvider: Send + Sync {
         self.index_stats(table, column)
             .map(|s| s.distinct_keys as u64)
     }
-
     fn column_histogram(&self, _table: &str, _column: &str) -> Option<Histogram> {
         None
     }
-
     fn column_mcv(&self, _table: &str, _column: &str) -> Option<MostCommonValues> {
         None
     }
@@ -49,7 +43,6 @@ impl StatsProvider for NullProvider {
     fn table_stats(&self, _table: &str) -> Option<TableStats> {
         None
     }
-
     fn index_stats(&self, _table: &str, _column: &str) -> Option<IndexStats> {
         None
     }
@@ -67,12 +60,10 @@ impl StaticProvider {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_table(mut self, table: impl Into<String>, stats: TableStats) -> Self {
         self.tables.insert(table.into(), stats);
         self
     }
-
     pub fn with_index(
         mut self,
         table: impl Into<String>,
@@ -82,11 +73,9 @@ impl StaticProvider {
         self.indexes.insert((table.into(), column.into()), stats);
         self
     }
-
     pub fn insert_table(&mut self, table: impl Into<String>, stats: TableStats) {
         self.tables.insert(table.into(), stats);
     }
-
     pub fn insert_index(
         &mut self,
         table: impl Into<String>,
@@ -95,7 +84,6 @@ impl StaticProvider {
     ) {
         self.indexes.insert((table.into(), column.into()), stats);
     }
-
     pub fn with_histogram(
         mut self,
         table: impl Into<String>,
@@ -106,7 +94,6 @@ impl StaticProvider {
             .insert((table.into(), column.into()), histogram);
         self
     }
-
     pub fn with_mcv(
         mut self,
         table: impl Into<String>,
@@ -122,19 +109,16 @@ impl StatsProvider for StaticProvider {
     fn table_stats(&self, table: &str) -> Option<TableStats> {
         self.tables.get(table).cloned()
     }
-
     fn index_stats(&self, table: &str, column: &str) -> Option<IndexStats> {
         self.indexes
             .get(&(table.to_string(), column.to_string()))
             .cloned()
     }
-
     fn column_histogram(&self, table: &str, column: &str) -> Option<Histogram> {
         self.histograms
             .get(&(table.to_string(), column.to_string()))
             .cloned()
     }
-
     fn column_mcv(&self, table: &str, column: &str) -> Option<MostCommonValues> {
         self.mcvs
             .get(&(table.to_string(), column.to_string()))
@@ -156,7 +140,6 @@ impl CatalogStatsProvider {
             tables: Default::default(),
         }
     }
-
     fn table(&self, table: &str) -> Arc<PersistedTableStats> {
         if let Some(stats) = self.tables.lock().get(table) {
             return Arc::clone(stats);
@@ -171,7 +154,6 @@ impl StatsProvider for CatalogStatsProvider {
     fn table_stats(&self, table: &str) -> Option<TableStats> {
         self.table(table).table.clone()
     }
-
     fn index_stats(&self, table: &str, column: &str) -> Option<IndexStats> {
         let persisted = self.table(table);
         let table_stats = persisted.table.as_ref();
@@ -181,7 +163,6 @@ impl StatsProvider for CatalogStatsProvider {
                 .iter()
                 .find(|candidate| candidate.name == column)
         });
-
         let runtime_index = self.runtime.as_ref().and_then(|weak| {
             let runtime = weak.upgrade()?;
             let idx_store = runtime.index_store_ref();
@@ -202,7 +183,6 @@ impl StatsProvider for CatalogStatsProvider {
                 .index_stats(table, registered.hash_lookup_name().as_ref());
             Some((registered, resident_hash))
         });
-
         let kind = runtime_index
             .as_ref()
             .map_or(IndexKind::Unknown, |(idx, _)| match idx.method {
@@ -212,9 +192,7 @@ impl StatsProvider for CatalogStatsProvider {
                 | crate::runtime::IndexMethodKind::Cron => IndexKind::BTree,
                 crate::runtime::IndexMethodKind::Bitmap => IndexKind::Bitmap,
             });
-
         let row_count = table_stats.map(|stats| stats.row_count).unwrap_or(0);
-
         if let Some(col) = col_stats {
             if col.distinct_count > 0 {
                 let entries =
@@ -234,7 +212,6 @@ impl StatsProvider for CatalogStatsProvider {
                 });
             }
         }
-
         if let Some((registered, resident_hash)) = runtime_index {
             if let Some(stats) = resident_hash {
                 if stats.distinct_keys > 0 {
@@ -260,14 +237,11 @@ impl StatsProvider for CatalogStatsProvider {
                 });
             }
         }
-
         None
     }
-
     fn column_histogram(&self, table: &str, column: &str) -> Option<Histogram> {
         self.table(table).histograms.get(column).cloned()
     }
-
     fn column_mcv(&self, table: &str, column: &str) -> Option<MostCommonValues> {
         self.table(table).mcvs.get(column).cloned()
     }
@@ -285,7 +259,6 @@ impl RegistryProvider {
             table_fallback: None,
         }
     }
-
     pub fn with_table_fallback(mut self, fallback: Arc<dyn StatsProvider>) -> Self {
         self.table_fallback = Some(fallback);
         self
@@ -298,7 +271,6 @@ impl StatsProvider for RegistryProvider {
             .as_ref()
             .and_then(|f| f.table_stats(table))
     }
-
     fn index_stats(&self, table: &str, column: &str) -> Option<IndexStats> {
         self.registry
             .get(&IndexScope::table(table, column))
@@ -309,7 +281,6 @@ impl StatsProvider for RegistryProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_stats(rows: u64) -> TableStats {
         TableStats {
             row_count: rows,
@@ -325,7 +296,6 @@ mod tests {
             }],
         }
     }
-
     #[test]
     fn null_provider_returns_none() {
         let p = NullProvider;
@@ -334,7 +304,6 @@ mod tests {
         assert!(!p.has_index("t", "c"));
         assert!(p.distinct_values("t", "c").is_none());
     }
-
     #[test]
     fn static_provider_roundtrip() {
         let p = StaticProvider::new()
@@ -351,19 +320,15 @@ mod tests {
                     index_correlation: 0.0,
                 },
             );
-
         let t = p.table_stats("users").unwrap();
         assert_eq!(t.row_count, 1_000_000);
         assert_eq!(t.columns.len(), 1);
-
         assert!(p.has_index("users", "email"));
         assert!(!p.has_index("users", "display_name"));
-
         let idx = p.index_stats("users", "email").unwrap();
         assert_eq!(idx.distinct_keys, 1_000_000);
         assert!(idx.point_selectivity() < 1e-5);
     }
-
     #[test]
     fn column_stats_default_derives_from_table() {
         let p = StaticProvider::new().with_table("users", sample_stats(100));
@@ -371,14 +336,12 @@ mod tests {
         assert_eq!(cs.distinct_count, 100);
         assert!(cs.has_index);
     }
-
     #[test]
     fn null_provider_returns_no_histogram_or_mcv() {
         let p = NullProvider;
         assert!(p.column_histogram("users", "email").is_none());
         assert!(p.column_mcv("users", "email").is_none());
     }
-
     #[test]
     fn static_provider_serves_histograms() {
         use super::super::histogram::{ColumnValue, Histogram};
@@ -389,7 +352,6 @@ mod tests {
         assert_eq!(got.total_count, 100);
         assert!(p.column_histogram("orders", "missing").is_none());
     }
-
     #[test]
     fn static_provider_serves_mcv_lists() {
         use super::super::histogram::{ColumnValue, MostCommonValues};
@@ -403,7 +365,6 @@ mod tests {
         assert_eq!(got.values[0].1, 0.5);
         assert!(p.column_mcv("users", "missing").is_none());
     }
-
     #[test]
     fn registry_provider_default_no_histogram() {
         use crate::storage::index::IndexRegistry;
@@ -412,12 +373,10 @@ mod tests {
         assert!(p.column_histogram("any", "any").is_none());
         assert!(p.column_mcv("any", "any").is_none());
     }
-
     #[test]
     fn registry_provider_serves_index_stats() {
         use crate::storage::index::{IndexBase, IndexKind, IndexRegistry, IndexScope};
         use std::sync::Arc;
-
         struct StubIndex(IndexStats);
         impl IndexBase for StubIndex {
             fn name(&self) -> &str {
@@ -430,7 +389,6 @@ mod tests {
                 self.0.clone()
             }
         }
-
         let registry = Arc::new(IndexRegistry::new());
         registry.register(
             IndexScope::table("users", "email"),
@@ -443,19 +401,16 @@ mod tests {
                 index_correlation: 0.0,
             })),
         );
-
         let provider = RegistryProvider::new(Arc::clone(&registry));
         let stats = provider.index_stats("users", "email").unwrap();
         assert_eq!(stats.distinct_keys, 500_000);
         assert_eq!(stats.kind, IndexKind::Hash);
         assert!(provider.table_stats("users").is_none());
     }
-
     #[test]
     fn registry_provider_chains_fallback_for_table_stats() {
         use crate::storage::index::IndexRegistry;
         use std::sync::Arc;
-
         let fallback: Arc<dyn StatsProvider> = Arc::new(StaticProvider::new().with_table(
             "orders",
             TableStats {
@@ -465,14 +420,12 @@ mod tests {
                 columns: vec![],
             },
         ));
-
         let registry = Arc::new(IndexRegistry::new());
         let provider = RegistryProvider::new(registry).with_table_fallback(fallback);
         let t = provider.table_stats("orders").unwrap();
         assert_eq!(t.row_count, 25_000);
         assert!(provider.index_stats("orders", "id").is_none());
     }
-
     #[test]
     fn distinct_values_prefers_column_then_index() {
         let p = StaticProvider::new().with_table("t", sample_stats(500));
@@ -492,7 +445,6 @@ mod tests {
         assert_eq!(p.distinct_values("t", "name"), Some(7));
         assert_eq!(NullProvider.distinct_values("t", "name"), None);
     }
-
     #[test]
     fn catalog_stats_provider_reads_persisted_analyze_index_stats() {
         let runtime =
@@ -512,9 +464,7 @@ mod tests {
         runtime.exec(&format!(
             "INSERT INTO events (id, aggregate_kind, stream_id) VALUES {rows}"
         ));
-
         runtime.exec("ANALYZE events");
-
         let db = runtime.db();
         let provider = CatalogStatsProvider::from_db(db.as_ref());
         let kind_stats = provider.index_stats("events", "aggregate_kind").expect("");
@@ -522,13 +472,11 @@ mod tests {
         assert_eq!(kind_stats.distinct_keys, 2);
         assert_eq!(kind_stats.kind, IndexKind::BTree);
         assert!((kind_stats.point_selectivity() - 0.5).abs() < 1e-6);
-
         let stream_stats = provider.index_stats("events", "stream_id").expect("");
         assert_eq!(stream_stats.entries, 200);
         assert_eq!(stream_stats.distinct_keys, 50);
         assert_eq!(stream_stats.kind, IndexKind::Hash);
         assert!(stream_stats.point_selectivity() < kind_stats.point_selectivity());
-
         let pk_stats = provider.index_stats("events", "id").expect("");
         assert_eq!(pk_stats.distinct_keys, 200);
         assert_eq!(pk_stats.kind, IndexKind::Hash);

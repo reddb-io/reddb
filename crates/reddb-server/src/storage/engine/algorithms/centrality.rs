@@ -17,7 +17,6 @@ impl BetweennessResult {
         sorted.truncate(n);
         sorted
     }
-
     pub fn score(&self, node_id: &str) -> Option<f64> {
         self.scores.get(node_id).copied()
     }
@@ -27,14 +26,12 @@ impl BetweennessCentrality {
     pub fn compute(graph: &GraphStore, normalize: bool) -> BetweennessResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
         if n < 2 {
             return BetweennessResult {
                 scores: nodes.into_iter().map(|id| (id, 0.0)).collect(),
                 normalized: normalize,
             };
         }
-
         let mut centrality: HashMap<String, f64> =
             nodes.iter().map(|id| (id.clone(), 0.0)).collect();
         for source in &nodes {
@@ -43,16 +40,13 @@ impl BetweennessCentrality {
             let mut sigma: HashMap<String, f64> =
                 nodes.iter().map(|id| (id.clone(), 0.0)).collect();
             let mut dist: HashMap<String, i64> = nodes.iter().map(|id| (id.clone(), -1)).collect();
-
             sigma.insert(source.clone(), 1.0);
             dist.insert(source.clone(), 0);
-
             let mut queue: VecDeque<String> = VecDeque::new();
             queue.push_back(source.clone());
             while let Some(v) = queue.pop_front() {
                 stack.push(v.clone());
                 let v_dist = *dist.get(&v).unwrap_or(&0);
-
                 for (_, w, _) in graph.outgoing_edges(&v) {
                     if *dist.get(&w).unwrap_or(&-1) < 0 {
                         queue.push_back(w.clone());
@@ -68,19 +62,16 @@ impl BetweennessCentrality {
             }
             let mut delta: HashMap<String, f64> =
                 nodes.iter().map(|id| (id.clone(), 0.0)).collect();
-
             while let Some(w) = stack.pop() {
                 if let Some(preds) = predecessors.get(&w) {
                     let sigma_w = *sigma.get(&w).unwrap_or(&1.0);
                     let delta_w = *delta.get(&w).unwrap_or(&0.0);
-
                     for v in preds {
                         let sigma_v = *sigma.get(v).unwrap_or(&1.0);
                         let d = (sigma_v / sigma_w) * (1.0 + delta_w);
                         *delta.entry(v.clone()).or_insert(0.0) += d;
                     }
                 }
-
                 if w != *source {
                     let c = centrality.entry(w.clone()).or_insert(0.0);
                     *c += *delta.get(&w).unwrap_or(&0.0);
@@ -93,7 +84,6 @@ impl BetweennessCentrality {
                 *score *= norm_factor;
             }
         }
-
         BetweennessResult {
             scores: centrality,
             normalized: normalize,
@@ -121,22 +111,17 @@ impl ClosenessCentrality {
     pub fn compute(graph: &GraphStore) -> ClosenessResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
         if n <= 1 {
             return ClosenessResult {
                 scores: nodes.into_iter().map(|id| (id, 1.0)).collect(),
             };
         }
-
         let mut scores: HashMap<String, f64> = HashMap::new();
-
         for source in &nodes {
             let mut distances: HashMap<String, usize> = HashMap::new();
             let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-
             queue.push_back((source.clone(), 0));
             distances.insert(source.clone(), 0);
-
             while let Some((current, dist)) = queue.pop_front() {
                 for (_, neighbor, _) in graph.outgoing_edges(&current) {
                     if let std::collections::hash_map::Entry::Vacant(slot) =
@@ -153,11 +138,9 @@ impl ClosenessCentrality {
                 .filter(|(k, _)| *k != source)
                 .map(|(_, d)| 1.0 / (*d as f64))
                 .sum();
-
             let closeness = sum_reciprocal / (n - 1) as f64;
             scores.insert(source.clone(), closeness);
         }
-
         ClosenessResult { scores }
     }
 }
@@ -182,7 +165,6 @@ impl DegreeCentralityResult {
         sorted.truncate(n);
         sorted
     }
-
     pub fn top_by_in_degree(&self, n: usize) -> Vec<(String, usize)> {
         let mut sorted: Vec<_> = self
             .in_degree
@@ -193,7 +175,6 @@ impl DegreeCentralityResult {
         sorted.truncate(n);
         sorted
     }
-
     pub fn top_by_out_degree(&self, n: usize) -> Vec<(String, usize)> {
         let mut sorted: Vec<_> = self
             .out_degree
@@ -228,7 +209,6 @@ impl DegreeCentrality {
                 (k.clone(), total)
             })
             .collect();
-
         DegreeCentralityResult {
             in_degree,
             out_degree,
@@ -271,11 +251,9 @@ impl EigenvectorCentrality {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn compute(&self, graph: &GraphStore) -> EigenvectorResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
         if n == 0 {
             return EigenvectorResult {
                 scores: HashMap::new(),
@@ -297,10 +275,8 @@ impl EigenvectorCentrality {
         let init_score = 1.0 / (n as f64).sqrt();
         let mut scores: HashMap<String, f64> =
             nodes.iter().map(|id| (id.clone(), init_score)).collect();
-
         let mut converged = false;
         let mut iterations = 0;
-
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut new_scores: HashMap<String, f64> = HashMap::new();
@@ -329,15 +305,12 @@ impl EigenvectorCentrality {
                     (old - new).abs()
                 })
                 .sum();
-
             scores = new_scores;
-
             if diff < self.epsilon {
                 converged = true;
                 break;
             }
         }
-
         EigenvectorResult {
             scores,
             iterations,

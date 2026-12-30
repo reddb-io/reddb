@@ -285,7 +285,6 @@ impl<'a> Assets<'a> {
         )?;
         Ok(None)
     }
-
     fn relocate_metadata_document(&mut self, text: &str) -> Result<String> {
         let mut document: serde_json::Value = serde_json::from_str(text)?;
         let envelope = f::decode_physical_metadata_document_root_json(text)?;

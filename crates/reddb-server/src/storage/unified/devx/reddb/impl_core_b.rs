@@ -4,7 +4,6 @@ impl RedDB {
     pub fn health(&self) -> HealthReport {
         self.health_from_catalog(&self.catalog_model_snapshot())
     }
-
     pub(crate) fn health_from_catalog(
         &self,
         catalog_snapshot: &CatalogModelSnapshot,
@@ -413,7 +412,6 @@ impl RedDB {
         }
         report.with_diagnostic("paged_mode", self.paged_mode.to_string())
     }
-
     fn physical_health(&self) -> HealthReport {
         let mut report = HealthReport::healthy();
         if let Some(path) = self.path() {
@@ -658,7 +656,6 @@ impl RedDB {
                         "native_registry.omitted_vector_artifact_count",
                         native_registry.omitted_vector_artifact_count.to_string(),
                     );
-
                     if let Some(metadata) = metadata_for_native.as_ref() {
                         let expected_registry = self.native_registry_summary_from_metadata(
                             metadata,

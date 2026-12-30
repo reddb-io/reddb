@@ -26,7 +26,6 @@ impl KeyedVersion for KeyedRowVersion {
     fn key(&self) -> &str {
         &self.key
     }
-
     fn version(&self) -> i64 {
         self.version
     }
@@ -149,24 +148,20 @@ pub(super) fn records_with_metadata<'manager>(
 mod tests {
     use super::*;
     use std::collections::HashMap;
-
     #[derive(Debug, PartialEq, Eq)]
     struct TestVersion {
         key: &'static str,
         version: i64,
         value: &'static str,
     }
-
     impl KeyedVersion for TestVersion {
         fn key(&self) -> &str {
             self.key
         }
-
         fn version(&self) -> i64 {
             self.version
         }
     }
-
     #[test]
     fn latest_version_picks_highest_version_for_one_key() {
         let mut latest = None;
@@ -195,10 +190,8 @@ mod tests {
             select_latest_version(&mut latest, version);
         }
         let latest = latest.expect("");
-
         assert_eq!(latest.value, "last-equal");
     }
-
     #[test]
     fn retain_latest_version_groups_by_key_and_keeps_first_equal() {
         let mut latest = BTreeMap::new();
@@ -234,7 +227,6 @@ mod tests {
         let values: Vec<_> = latest.into_values().map(|version| version.value).collect();
         assert_eq!(values, vec!["new-a", "only-b"]);
     }
-
     #[test]
     fn row_version_extracts_common_keyed_fields() {
         let mut row = RowData::new(Vec::new());
@@ -246,9 +238,7 @@ mod tests {
             ("op".to_string(), Value::text("delete")),
             ("created_at_ms".to_string(), Value::Integer(42)),
         ])));
-
         let version = row_version(EntityId::new(99), &row, 0).expect("");
-
         assert_eq!(version.id.raw(), 99);
         assert_eq!(version.key, "app.secret");
         assert_eq!(version.version, 7);
@@ -257,7 +247,6 @@ mod tests {
         assert_eq!(version.op, "delete");
         assert_eq!(version.created_at_ms, 42);
     }
-
     #[test]
     fn owned_versions_move_sealed_payloads_for_named_and_compact_rows() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -315,7 +304,6 @@ mod tests {
         assert_eq!(result.version, 17);
         assert_eq!(result.value, Value::Null);
     }
-
     #[test]
     fn history_versions_sorts_by_version() {
         let versions = history_versions(vec![
@@ -335,7 +323,6 @@ mod tests {
                 value: "middle",
             },
         ]);
-
         let values: Vec<_> = versions.into_iter().map(|version| version.value).collect();
         assert_eq!(values, vec!["old", "middle", "new"]);
     }

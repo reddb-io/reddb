@@ -79,7 +79,6 @@ fn open_cursor(addr: std::net::SocketAddr) -> String {
 fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!(
@@ -91,7 +90,6 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
         None,
     );
     let (head, lines, _chunks) = stream_lines(&raw);
-
     assert!(head.starts_with("HTTP/1.1 200"));
     assert!(head
         .to_ascii_lowercase()
@@ -131,7 +129,6 @@ fn paging_streams_every_row_once_across_multiple_chunks() {
     let (head, lines, chunks) = stream_lines(&raw);
     assert!(head.starts_with("HTTP/1.1 200"));
     assert!(chunks >= 2);
-
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
     assert_eq!(rows, N);
     assert!(
@@ -181,7 +178,6 @@ fn representative_long_running_read_drains_complete_under_a_slow_reader() {
 fn read_only_gate_refuses_mutation_without_streaming() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!(
@@ -266,10 +262,8 @@ fn cursor_expiry_after_ttl_is_refused_410_to_owner() {
     seed_users(h.addr);
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
     assert_eq!(s, 200);
-
     let token = open_cursor(h.addr);
     thread::sleep(Duration::from_millis(20));
-
     let (status, body) = request_collect(
         h.addr,
         "POST",

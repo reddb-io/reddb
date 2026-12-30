@@ -10,7 +10,6 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
-
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
@@ -18,7 +17,6 @@ impl UnifiedStore {
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
-
         let checksum = reddb_file::native_store_page_checksum(data);
         let mut page = crate::storage::engine::Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
@@ -30,7 +28,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         Ok((page_id, checksum))
     }
-
     pub(super) fn read_native_meta_page(
         &self,
         page_id: u32,
@@ -45,7 +42,6 @@ impl UnifiedStore {
             page_id == 0,
             StoreError::Serialization(format!("{label} page is not set"))
         );
-
         let page = pager
             .read_page(page_id)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;

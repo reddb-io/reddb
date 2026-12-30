@@ -62,7 +62,6 @@ impl RedDBRuntime {
         }
         Ok(result)
     }
-
     pub(crate) fn store_whole_entity_list<T, E>(
         &self,
         count: usize,
@@ -91,7 +90,6 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::RedDBOptions;
-
     #[test]
     fn a_list_that_is_too_large_for_the_replicas_is_refused_before_its_first_item() {
         let directory = tempfile::tempdir().expect("");
@@ -113,7 +111,6 @@ mod tests {
         let alone = RedDBRuntime::mem();
         assert_eq!(store(&alone, MAX_PENDING_RECORDS + 1), Ok(()));
     }
-
     #[test]
     fn a_panic_takes_the_items_back() {
         let runtime = RedDBRuntime::mem();

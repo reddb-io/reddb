@@ -33,7 +33,6 @@ fn handle_log_append_with_store(
     body: Vec<u8>,
 ) -> HttpResponse {
     let body: JsonValue = json_from_slice(&body).unwrap_or(JsonValue::Null);
-
     let fields = match &body {
         JsonValue::Object(obj) => {
             let mut map = HashMap::new();
@@ -44,7 +43,6 @@ fn handle_log_append_with_store(
         }
         _ => return json_response(400, err("provide JSON object with log fields")),
     };
-
     let log = LogCollection::new(store, LogCollectionConfig::new(collection));
     let id = match log.append_checked(fields) {
         Ok(id) => id,
@@ -53,7 +51,6 @@ fn handle_log_append_with_store(
             return json_response(500, err("log append failed"));
         }
     };
-
     json_response(
         200,
         crate::json!({
@@ -82,12 +79,10 @@ pub(crate) fn handle_log_query(
     };
     let _snapshot = CurrentSnapshotGuard::install(snapshot);
     let log = get_or_create_log(runtime, collection);
-
     let limit = query
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100);
-
     let entries = if let Some(since) = query.get("since").and_then(|v| v.parse::<u64>().ok()) {
         let from = LogId(since);
         let to = LogId(u64::MAX);
@@ -128,7 +123,6 @@ fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
             JsonValue::Object(obj)
         })
         .collect();
-
     json_response(
         200,
         crate::json!({
@@ -151,7 +145,6 @@ pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> 
     }
     let log = get_or_create_log(runtime, collection);
     let deleted = log.apply_retention();
-
     json_response(
         200,
         crate::json!({ "ok": true, "deleted": deleted as f64, "remaining": log.len() as f64 }),
@@ -196,26 +189,21 @@ fn err(msg: &str) -> JsonValue {
 mod tests {
     use super::*;
     use crate::storage::unified::store::{UnifiedStore, UnifiedStoreConfig};
-
     #[test]
     fn append_reports_storage_failure() {
         let directory = tempfile::tempdir().expect("");
         let config = UnifiedStoreConfig::default().with_embedded_wal_path(directory.path());
         let store = Arc::new(UnifiedStore::with_config(config));
-
         let response =
             handle_log_append_with_store(store, "logs", br#"{"message":"hello"}"#.to_vec());
-
         assert_eq!(response.status, 500);
         assert!(String::from_utf8_lossy(&response.body).contains("\"ok\":false"));
     }
-
     #[test]
     fn append_success_recovers_after_reopen() {
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("logs.rdb");
         let store = Arc::new(UnifiedStore::open(&path).expect(""));
-
         let response = handle_log_append_with_store(
             Arc::clone(&store),
             "logs",
@@ -223,7 +211,6 @@ mod tests {
         );
         assert_eq!(response.status, 200);
         drop(store);
-
         let reopened = Arc::new(UnifiedStore::open(&path).expect(""));
         let log = LogCollection::new(reopened, LogCollectionConfig::new("logs"));
         let entries = log.recent(10);
@@ -233,7 +220,6 @@ mod tests {
             Some(&Value::text("hello"))
         );
     }
-
     #[test]
     fn objects_and_lists_come_back_as_they_were_sent() {
         let runtime = RedDBRuntime::mem();
@@ -252,7 +238,6 @@ mod tests {
             assert_eq!(entry.get(name), sent.get(name));
         }
     }
-
     #[test]
     fn b361_log_query_finds_entries_on_disk() {
         let directory = tempfile::tempdir().expect("");
@@ -281,7 +266,6 @@ mod tests {
                 .collect()
         };
         let limit = |value: usize| [("limit", value.to_string())];
-
         let runtime = open();
         let ids: Vec<u64> = (0..20).map(|number| append(&runtime, number)).collect();
         let check = |runtime: &RedDBRuntime, count: i64, stage: &str| {
@@ -313,7 +297,6 @@ mod tests {
         runtime.exec("DELETE FROM events WHERE number = 21");
         check(&runtime, 21, "deleted");
     }
-
     fn number_of(object: &JsonValue, name: &str) -> f64 {
         match object.get(name) {
             Some(JsonValue::Number(number)) => *number,

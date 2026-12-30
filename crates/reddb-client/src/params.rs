@@ -20,7 +20,6 @@ impl Value {
     pub fn Int64(value: i64) -> Self {
         Self::Int(value)
     }
-
     pub fn into_json_param(self) -> serde_json::Value {
         match self {
             Value::Null => serde_json::Value::Null,
@@ -45,7 +44,6 @@ impl Value {
             Value::Uuid(bytes) => serde_json::json!({ "$uuid": format_uuid(&bytes) }),
         }
     }
-
     #[cfg(feature = "embedded")]
     pub fn into_schema_value(self) -> reddb_types::Value {
         use reddb_types::Value as SV;
@@ -225,7 +223,6 @@ impl<V: IntoValue, const N: usize> IntoParams for [V; N] {
 macro_rules! tuple_into_params {
     ($($name:ident),+) => {
         impl<$($name: IntoValue),+> sealed::Sealed for ($($name,)+) {}
-
         impl<$($name: IntoValue),+> IntoParams for ($($name,)+) {
             #[allow(non_snake_case)]
             fn into_params(self) -> Vec<Value> {
@@ -297,7 +294,6 @@ fn format_uuid(bytes: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn into_value_primitives() {
         assert_eq!(true.into_value(), Value::Bool(true));
@@ -307,7 +303,6 @@ mod tests {
         assert_eq!("hi".into_value(), Value::Text("hi".into()));
         assert_eq!(String::from("x").into_value(), Value::Text("x".into()));
     }
-
     #[test]
     fn into_value_bytes_and_vector() {
         assert_eq!(vec![1u8, 2, 3].into_value(), Value::Bytes(vec![1, 2, 3]));
@@ -318,7 +313,6 @@ mod tests {
             Value::Vector(vec![0.1, 0.2])
         );
     }
-
     #[test]
     fn into_value_option_maps_to_null() {
         let none: Option<i64> = None;
@@ -326,20 +320,17 @@ mod tests {
         let some: Option<i64> = Some(7);
         assert_eq!(some.into_value(), Value::Int(7));
     }
-
     #[test]
     fn json_param_envelope_for_bytes() {
         let v = Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
         let j = v.into_json_param();
         assert_eq!(j["$bytes"].as_str().unwrap(), "3q2+7w==");
     }
-
     #[test]
     fn json_param_envelope_for_timestamp() {
         let j = Value::Timestamp(1_700_000_000).into_json_param();
         assert_eq!(j["$ts"].as_i64().unwrap(), 1_700_000_000);
     }
-
     #[test]
     fn json_param_envelope_for_uuid() {
         let bytes = [
@@ -352,7 +343,6 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000"
         );
     }
-
     #[test]
     fn json_param_vector_is_plain_array() {
         let j = Value::Vector(vec![0.0, 1.0, -1.5]).into_json_param();
@@ -361,7 +351,6 @@ mod tests {
         assert!((arr[0].as_f64().unwrap() - 0.0).abs() < 1e-6);
         assert!((arr[2].as_f64().unwrap() - -1.5).abs() < 1e-6);
     }
-
     #[test]
     fn base64_encode_known_vectors() {
         assert_eq!(base64_encode(b""), "");
@@ -372,7 +361,6 @@ mod tests {
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
-
     #[cfg(feature = "embedded")]
     #[test]
     fn into_schema_value_covers_all_variants() {

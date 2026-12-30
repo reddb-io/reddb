@@ -32,7 +32,6 @@ impl PageRankResult {
         sorted.truncate(n);
         sorted
     }
-
     pub fn score(&self, node_id: &str) -> Option<f64> {
         self.scores.get(node_id).copied()
     }
@@ -42,26 +41,21 @@ impl PageRank {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn alpha(mut self, alpha: f64) -> Self {
         self.alpha = alpha.clamp(0.0, 1.0);
         self
     }
-
     pub fn epsilon(mut self, epsilon: f64) -> Self {
         self.epsilon = epsilon;
         self
     }
-
     pub fn max_iterations(mut self, max: usize) -> Self {
         self.max_iterations = max;
         self
     }
-
     pub fn run(&self, graph: &GraphStore) -> PageRankResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
         if n == 0 {
             return PageRankResult {
                 scores: HashMap::new(),
@@ -78,11 +72,9 @@ impl PageRank {
         let initial_score = 1.0 / n as f64;
         let mut scores: HashMap<String, f64> =
             nodes.iter().map(|id| (id.clone(), initial_score)).collect();
-
         let teleport = (1.0 - self.alpha) / n as f64;
         let mut converged = false;
         let mut iterations = 0;
-
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut new_scores: HashMap<String, f64> = HashMap::new();
@@ -97,7 +89,6 @@ impl PageRank {
                         }
                     }
                 }
-
                 new_scores.insert(node_id.clone(), score);
             }
             let dangling_sum: f64 = nodes
@@ -105,7 +96,6 @@ impl PageRank {
                 .filter(|id| outgoing.get(*id).map(|v| v.is_empty()).unwrap_or(true))
                 .map(|id| scores.get(id).copied().unwrap_or(0.0))
                 .sum();
-
             let dangling_contrib = self.alpha * dangling_sum / n as f64;
             for score in new_scores.values_mut() {
                 *score += dangling_contrib;
@@ -118,15 +108,12 @@ impl PageRank {
                     (old - new).abs()
                 })
                 .sum();
-
             scores = new_scores;
-
             if diff < self.epsilon {
                 converged = true;
                 break;
             }
         }
-
         PageRankResult {
             scores,
             iterations,
@@ -155,7 +142,6 @@ impl PersonalizedPageRank {
             weights,
         }
     }
-
     pub fn with_weights(seeds: Vec<String>, weights: Vec<f64>) -> Self {
         let sum: f64 = weights.iter().sum();
         let normalized = if sum > 0.0 {
@@ -163,7 +149,6 @@ impl PersonalizedPageRank {
         } else {
             vec![1.0 / seeds.len().max(1) as f64; seeds.len()]
         };
-
         Self {
             alpha: 0.85,
             epsilon: 1e-6,
@@ -172,26 +157,21 @@ impl PersonalizedPageRank {
             weights: normalized,
         }
     }
-
     pub fn alpha(mut self, alpha: f64) -> Self {
         self.alpha = alpha.clamp(0.0, 1.0);
         self
     }
-
     pub fn epsilon(mut self, epsilon: f64) -> Self {
         self.epsilon = epsilon;
         self
     }
-
     pub fn max_iterations(mut self, max: usize) -> Self {
         self.max_iterations = max;
         self
     }
-
     pub fn run(&self, graph: &GraphStore) -> PageRankResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
         if n == 0 || self.seeds.is_empty() {
             return PageRankResult {
                 scores: HashMap::new(),
@@ -216,10 +196,8 @@ impl PersonalizedPageRank {
             let initial = seed_weights.get(node_id).copied().unwrap_or(0.0);
             scores.insert(node_id.clone(), initial);
         }
-
         let mut converged = false;
         let mut iterations = 0;
-
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut new_scores: HashMap<String, f64> = HashMap::new();
@@ -236,7 +214,6 @@ impl PersonalizedPageRank {
                         }
                     }
                 }
-
                 new_scores.insert(node_id.clone(), score);
             }
             let dangling_sum: f64 = nodes
@@ -244,7 +221,6 @@ impl PersonalizedPageRank {
                 .filter(|id| outgoing.get(*id).map(|v| v.is_empty()).unwrap_or(true))
                 .map(|id| scores.get(id).copied().unwrap_or(0.0))
                 .sum();
-
             for (seed, weight) in &seed_weights {
                 if let Some(score) = new_scores.get_mut(seed) {
                     *score += self.alpha * dangling_sum * weight;
@@ -258,15 +234,12 @@ impl PersonalizedPageRank {
                     (old - new).abs()
                 })
                 .sum();
-
             scores = new_scores;
-
             if diff < self.epsilon {
                 converged = true;
                 break;
             }
         }
-
         PageRankResult {
             scores,
             iterations,

@@ -171,7 +171,6 @@ impl Catalog {
             proofs,
         })
     }
-
     pub fn claim_retired(&self, source: &Arc<Source>) -> Result<()> {
         for root in &self.retired_roots {
             let tree = source.tree(*root)?;
@@ -184,7 +183,6 @@ impl Catalog {
         }
         Ok(())
     }
-
     pub(super) fn verify_alias_has_no_references(&self, legacy: &str) -> Result<()> {
         ensure(
             self.references
@@ -193,11 +191,9 @@ impl Catalog {
             "legacy runtime metadata has incoming references",
         )
     }
-
     pub fn encode(&self, roots: &BTreeMap<u32, u32>) -> Result<Vec<u8>> {
         self.encode_with_proofs(roots, self.proofs.as_deref())
     }
-
     pub fn encode_with_proofs(
         &self,
         roots: &BTreeMap<u32, u32>,
@@ -264,7 +260,6 @@ mod b99_tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
-
     #[test]
     fn b99_scrub_and_compact_accept_v14_and_preserve_timeseries_fields() {
         let dir = tempfile::tempdir().expect("");
@@ -272,16 +267,13 @@ mod b99_tests {
         let options = RedDBOptions::persistent(&src_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("");
             assert_eq!(rt.db().store().format_version(), f::STORE_VERSION_CURRENT);
-
             rt.exec("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)");
             rt.exec(
                 "INSERT INTO items (id, label, amount) VALUES (1, 'alpha', 42), (2, 'beta', 84)",
             );
-
             rt.exec("CREATE TIMESERIES ticks");
             rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
@@ -291,7 +283,6 @@ mod b99_tests {
                 "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                  VALUES ('cpu', 2.5, 1700000000000000001, 900002, 'eu-west', 41)",
             );
-
             rt.checkpoint().expect("");
             rt.graceful_shutdown(true).expect("");
         }
@@ -303,7 +294,6 @@ mod b99_tests {
         let report = compact_paged(&src_path, &compact_dir).expect("");
         assert!(report.records > 0);
         assert!(report.trees > 0);
-
         let compacted_path = compact_dir.join("b99_src.rdb");
         let scrub_out = scrub_paged(&compacted_path).expect("");
         assert!(scrub_out.trees.findings.is_empty());
@@ -317,7 +307,6 @@ mod b99_tests {
             reopened.db().store().format_version(),
             f::STORE_VERSION_CURRENT
         );
-
         let item_sum = reopened.exec("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items");
         assert_eq!(
             item_sum.result.records[0].get("c"),
@@ -327,7 +316,6 @@ mod b99_tests {
             item_sum.result.records[0].get("s"),
             Some(&Value::Integer(126))
         );
-
         let ts_rows = reopened.exec("SELECT id, region, units, value FROM ticks ORDER BY id");
         assert_eq!(ts_rows.result.records.len(), 2);
         assert_eq!(
@@ -356,7 +344,6 @@ mod b99_tests {
         );
         reopened.graceful_shutdown(true).expect("");
     }
-
     #[test]
     fn b99_catalog_rejects_unsupported_future_and_legacy_format_versions() {
         for bad_version in [f::STORE_VERSION_V11 - 1, f::STORE_VERSION_CURRENT + 1] {
@@ -411,7 +398,6 @@ mod b99_tests {
                 write_catalog(&pager, &patched).expect("");
                 pager.sync().expect("");
             }
-
             let err = scrub_paged(&path)
                 .expect_err("scrub_paged must reject unsupported format_version")
                 .to_string();

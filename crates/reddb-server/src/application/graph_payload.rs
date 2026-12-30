@@ -207,7 +207,6 @@ pub(crate) fn parse_graph_personalized_pagerank_input(
             "field 'seeds' must be a non-empty array of strings",
         ));
     };
-
     Ok(GraphPersonalizedPageRankInput {
         seeds,
         top_k: json_usize_field(payload, "top_k").unwrap_or(25).max(1),

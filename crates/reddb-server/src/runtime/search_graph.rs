@@ -49,7 +49,6 @@ impl<'a> SearchGraphSelection<'a> {
             _slots_memory: memory.scratch(),
         }
     }
-
     fn admit_slot(&mut self) -> RedDBResult<()> {
         if self.candidates.len() < self.slots {
             return Ok(());
@@ -61,7 +60,6 @@ impl<'a> SearchGraphSelection<'a> {
         self.slots += 1;
         Ok(())
     }
-
     fn accepts(&self, logical: &str, edge: u64, physical: EntityId) -> bool {
         if self.max_edges == 0 {
             return false;
@@ -75,7 +73,6 @@ impl<'a> SearchGraphSelection<'a> {
             .expect("full nonempty selection");
         (logical, edge, physical) < (last.0.as_str(), last.1, last.2)
     }
-
     fn consider(
         &mut self,
         graph: &SearchGraphRead<'_>,
@@ -141,7 +138,6 @@ impl<'a> SearchGraphSelection<'a> {
         }
         Ok(())
     }
-
     fn finish(
         self,
         graph: &SearchGraphRead<'_>,
@@ -221,7 +217,6 @@ impl GraphEdgeList {
         self.0.push((node, (edge, collection)));
         Ok(())
     }
-
     fn resolve_nodes(
         &mut self,
         mut resolve: impl FnMut(EntityId) -> RedDBResult<Option<EntityId>>,
@@ -252,7 +247,6 @@ impl GraphEdgeList {
         self.0.sort_unstable();
         failure.map_or(Ok(()), Err)
     }
-
     fn of(&self, node: EntityId) -> impl Iterator<Item = (EntityId, usize)> + '_ {
         let start = self.0.partition_point(|(other, _)| *other < node);
         self.0[start..]
@@ -266,7 +260,6 @@ impl SearchGraphRead<'_> {
     fn visible(&self, entity: &UnifiedEntity) -> bool {
         super::impl_core::entity_visible_with_context(Some(&self.snapshot), entity)
     }
-
     fn entity(
         &self,
         collection: &str,
@@ -292,7 +285,6 @@ impl SearchGraphRead<'_> {
         }
         Ok(entity)
     }
-
     fn has_rows_on_disk(&self) -> RedDBResult<bool> {
         for collection in &self.collections {
             let rows = self
@@ -307,7 +299,6 @@ impl SearchGraphRead<'_> {
         }
         Ok(false)
     }
-
     fn read_all_edges(&mut self, memory: &mut GraphMemory<'_>) -> RedDBResult<GraphEdgeList> {
         self.nodes.clear();
         self.endpoints.clear();
@@ -354,7 +345,6 @@ impl SearchGraphRead<'_> {
         edges.resolve_nodes(|endpoint| self.endpoint(&endpoint.raw().to_string(), memory))?;
         Ok(edges)
     }
-
     fn read_resident_rows(
         &mut self,
         manager: &SegmentManager,
@@ -382,7 +372,6 @@ impl SearchGraphRead<'_> {
         }
         function_budget::charge(0)
     }
-
     fn read_row(
         &mut self,
         entity: &UnifiedEntity,
@@ -417,7 +406,6 @@ impl SearchGraphRead<'_> {
         }
         Ok(())
     }
-
     fn node(
         &mut self,
         logical: EntityId,
@@ -477,7 +465,6 @@ impl SearchGraphRead<'_> {
         }
         Ok(self.nodes.get(&logical).and_then(Option::as_ref))
     }
-
     fn endpoint(
         &mut self,
         endpoint: &str,
@@ -516,7 +503,6 @@ impl SearchGraphRead<'_> {
         self.endpoints.insert(endpoint.to_string(), resolved);
         Ok(resolved)
     }
-
     fn neighbors<'a>(
         &mut self,
         current: &str,
@@ -572,7 +558,6 @@ impl SearchGraphRead<'_> {
         function_budget::charge(0)?;
         Ok(self.adjacency.get(current).expect("adjacency resolved"))
     }
-
     fn visit_incident_edge_candidates<'a>(
         &mut self,
         logical: EntityId,
@@ -608,7 +593,6 @@ impl SearchGraphRead<'_> {
         )?;
         function_budget::charge(0)
     }
-
     fn neighbors_batch<'a>(
         &mut self,
         logical: EntityId,
@@ -830,7 +814,6 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::application::SearchContextInput;
-
     fn memory_fixture(
         degree: usize,
         payload_bytes: usize,
@@ -881,7 +864,6 @@ mod tests {
         }
         (runtime, seed)
     }
-
     #[test]
     fn graph_memory_denies_high_degree_and_large_payload_then_releases_credits() {
         use crate::storage::memory_pools::MemoryPool;
@@ -962,7 +944,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn graph_batches_reuse_payload_headroom_across_high_degree() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1043,7 +1024,6 @@ mod tests {
                 .expect("");
         }
     }
-
     #[test]
     fn graph_ordered_dedup_preserves_visible_collection_precedence_across_batches() {
         for mode in ["hidden", "denied", "visible"] {
@@ -1146,7 +1126,6 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
-
     #[test]
     fn graph_ordered_dedup_counts_alias_edges_once_and_parallel_edges_separately() {
         for sealed in [false, true] {
@@ -1226,7 +1205,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn graph_ordered_dedup_fits_high_degree_without_an_id_set() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1308,7 +1286,6 @@ mod tests {
                 .expect("");
         }
     }
-
     #[test]
     fn graph_candidate_selection_fits_high_degree_and_skips_unselected_payloads() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1393,7 +1370,6 @@ mod tests {
                 .expect("");
         }
     }
-
     #[test]
     fn graph_candidate_eviction_reuses_authorized_payload_credits() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1490,7 +1466,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn graph_candidate_policy_change_cannot_return_a_truncated_success() {
         let (runtime, _) = memory_fixture(0, 0, false);
@@ -1548,7 +1523,6 @@ mod tests {
         assert!(error.to_string().contains("graph candidate changed"));
         assert!(hydrated.is_empty());
     }
-
     #[test]
     fn graph_cached_adjacency_preserves_authorized_edge_allowance() {
         for sealed in [false, true] {
@@ -1639,7 +1613,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn graph_adjacency_reuses_headroom_across_high_degree_seeds() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1726,7 +1699,6 @@ mod tests {
                 .expect("");
         }
     }
-
     #[test]
     fn graph_batch_scopes_share_small_query_headroom() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1763,7 +1735,6 @@ mod tests {
             drop((scored, held));
         }
     }
-
     #[test]
     fn graph_scratch_unwind_refunds_query_credits_without_releasing_active_scopes() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1798,7 +1769,6 @@ mod tests {
             .admit_non_evictable_growth(MemoryPool::IndexMemory, "finished query", headroom)
             .expect("");
     }
-
     #[test]
     fn graph_memory_error_reaches_public_context_search() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1834,7 +1804,6 @@ mod tests {
         assert_eq!(result.graph.nodes.len(), 2);
         assert_eq!(result.summary.expanded_via_graph, 1);
     }
-
     #[test]
     fn graph_memory_admits_variable_identity_and_reference_payloads_before_clone() {
         use crate::storage::memory_pools::MemoryPool;
@@ -1882,7 +1851,6 @@ mod tests {
                 .is_some());
         }
     }
-
     #[test]
     fn concurrent_graph_queries_share_headroom_and_unwind_returns_it() {
         let (runtime, _) = memory_fixture(0, 0, false);
@@ -1919,7 +1887,6 @@ mod tests {
             .admit(usize::try_from(headroom).expect(""))
             .expect("");
     }
-
     #[test]
     fn expansion_propagates_budget_failure_and_scope_recovers() {
         let runtime = RedDBRuntime::mem();
@@ -1963,7 +1930,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn indexed_expansion_budget_ignores_unreachable_graph() {
         for sealed in [false, true] {
@@ -2042,18 +2008,15 @@ mod tests {
             assert!(scored.contains_key(&neighbor_id.raw()));
         }
     }
-
     thread_local! {
         static BEFORE_INDEX_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
-
     pub(super) fn run_before_index_read() {
         if let Some(action) = BEFORE_INDEX_READ.take() {
             action();
         }
     }
-
     fn open_paged(path: &std::path::Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -2064,11 +2027,9 @@ mod tests {
         )
         .expect("")
     }
-
     fn execute(runtime: &RedDBRuntime, query: &str) {
         runtime.exec(query);
     }
-
     fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {
         for label in labels {
             execute(
@@ -2079,14 +2040,12 @@ mod tests {
             );
         }
     }
-
     fn node_id(runtime: &RedDBRuntime, label: &str) -> u64 {
         crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, label)
             .expect(label)
             .logical_id()
             .raw()
     }
-
     fn insert_edges(runtime: &RedDBRuntime, collection: &str, edges: &[(&str, &str)]) {
         for (from, to) in edges {
             let (from, to) = (node_id(runtime, from), node_id(runtime, to));
@@ -2096,7 +2055,6 @@ mod tests {
             );
         }
     }
-
     fn reached(
         runtime: &RedDBRuntime,
         collections: Option<&[&str]>,
@@ -2126,7 +2084,6 @@ mod tests {
         assert_eq!(direct.len(), 1);
         labels(reached.into_iter().map(|node| &node.entity))
     }
-
     fn labels<'a>(nodes: impl Iterator<Item = &'a UnifiedEntity>) -> Vec<String> {
         let mut labels: Vec<_> = nodes
             .map(|node| match &node.kind {
@@ -2137,7 +2094,6 @@ mod tests {
         labels.sort();
         labels
     }
-
     fn expanded(runtime: &RedDBRuntime, max_edges: usize) -> Vec<String> {
         let seed =
             crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "seed").expect("");
@@ -2160,7 +2116,6 @@ mod tests {
         scored.remove(&id);
         labels(scored.values().map(|(entity, ..)| entity))
     }
-
     fn is_on_disk(runtime: &RedDBRuntime, collection: &str) -> bool {
         runtime
             .db()
@@ -2171,7 +2126,6 @@ mod tests {
             .expect("")
             .unwrap_or(false)
     }
-
     fn paged_fixture(path: &std::path::Path, memory_collection: &str) -> RedDBRuntime {
         let runtime = open_paged(path);
         execute(&runtime, "CREATE GRAPH disk");
@@ -2188,9 +2142,7 @@ mod tests {
         insert_edges(&runtime, memory_collection, &[("far", "fresh")]);
         runtime
     }
-
     const EVERYTHING: [&str; 3] = ["far", "fresh", "near"];
-
     #[test]
     fn b182_context_search_expands_over_edges_on_disk() {
         for memory_collection in ["disk", "memory"] {
@@ -2205,7 +2157,6 @@ mod tests {
             assert_eq!(expanded(&runtime, 20), EVERYTHING);
         }
     }
-
     #[test]
     fn b182_edge_limit_picks_the_same_nodes_on_disk_and_in_memory() {
         let directory = tempfile::tempdir().expect("");
@@ -2227,7 +2178,6 @@ mod tests {
         assert!(is_on_disk(&runtime, "disk"));
         assert_eq!(limits.map(|limit| expanded(&runtime, limit)), in_memory);
     }
-
     #[test]
     fn b182_edges_to_old_node_versions_on_disk_still_lead_to_the_node() {
         let directory = tempfile::tempdir().expect("");
@@ -2269,14 +2219,12 @@ mod tests {
         execute(&runtime, "DELETE FROM disk WHERE label = 'near'");
         assert!(expanded(&runtime, 20).is_empty());
     }
-
     fn remove_old_versions(runtime: &RedDBRuntime) {
         let collections = runtime.db().store().list_collections().len();
         for _ in 0..4 * collections {
             assert!(runtime.try_reclaim_history_tick());
         }
     }
-
     #[test]
     fn the_cleanup_keeps_the_node_versions_that_edges_name() {
         let directory = tempfile::tempdir().expect("");
@@ -2307,7 +2255,6 @@ mod tests {
         remove_old_versions(&runtime);
         assert_eq!(expanded(&runtime, 20), ["near"]);
     }
-
     #[test]
     fn the_cleanup_keeps_the_node_versions_that_labels_name() {
         let directory = tempfile::tempdir().expect("");
@@ -2327,12 +2274,10 @@ mod tests {
         );
         assert_eq!(expanded(&runtime, 20), ["near"]);
     }
-
     #[test]
     fn what_a_transaction_deleted_or_undid_in_a_graph_is_never_seen() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-
         let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let mut runtime = open_paged(&path);
@@ -2401,7 +2346,6 @@ mod tests {
         check_hidden(&runtime, &["again"], "after the transactions");
         insert_nodes(&runtime, "g", &["again"]);
         execute(&runtime, &edge("step", "again"));
-
         let check = |runtime: &RedDBRuntime, when: &str| {
             check_hidden(runtime, &ended, when);
             for seen in ["seed", "near", "again"] {
@@ -2433,7 +2377,6 @@ mod tests {
         drop(runtime);
         check(&open_paged(&path), "after a checkpoint and a restart");
     }
-
     #[test]
     fn b182_checkpoint_during_the_search_does_not_lose_edges() {
         let directory = tempfile::tempdir().expect("");
@@ -2450,20 +2393,17 @@ mod tests {
         assert!(BEFORE_INDEX_READ.take().is_none());
         assert!(is_on_disk(&runtime, "disk"));
     }
-
     #[test]
     fn b182_disk_expansion_keeps_scope_and_policies() {
         use crate::auth::policies::Policy;
         use crate::auth::store::PrincipalRef;
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
-
         let directory = tempfile::tempdir().expect("");
         let runtime = paged_fixture(&directory.path().join("graph.rdb"), "memory");
         runtime.checkpoint().expect("");
         assert!(is_on_disk(&runtime, "memory"));
         assert_eq!(reached(&runtime, Some(&["disk"]), 20), ["far", "near"]);
-
         let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::strict()));
         const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         const DENY: &str =
@@ -2491,7 +2431,6 @@ mod tests {
         };
         assert_eq!(as_user("full"), EVERYTHING);
         assert_eq!(as_user("limited"), ["far", "near"]);
-
         for query in [
             "CREATE POLICY nodes ON NODES OF disk USING (label != 'far')",
             "CREATE POLICY edges ON EDGES OF disk USING (true)",

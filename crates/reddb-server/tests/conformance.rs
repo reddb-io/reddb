@@ -40,7 +40,6 @@ impl ConformanceCase {
         }
         input
     }
-
     fn parser_limits(&self) -> ParserLimits {
         let mut limits = ParserLimits::default();
         if let Some(max_depth) = self.max_depth {
@@ -54,7 +53,6 @@ impl ConformanceCase {
         }
         limits
     }
-
     fn parse(&self, input: &str) -> Result<QueryWithCte, ParseError> {
         if self.max_depth.is_some()
             || self.max_input_bytes.is_some()
@@ -180,9 +178,7 @@ fn conformance_cases() -> Vec<(PathBuf, ConformanceCase)> {
     let mut entries = Vec::new();
     collect_toml_cases(&dir, &mut entries);
     entries.sort();
-
     assert!(!entries.is_empty());
-
     entries
         .into_iter()
         .map(|path| {
@@ -227,7 +223,6 @@ fn validate_source_reference(root: &std::path::Path, source: &str) -> Result<(),
     if source.starts_with("proptest-regression:") {
         return Ok(());
     }
-
     let Some((file, line)) = source.rsplit_once(':') else {
         return Err("expected source in file:line form".to_string());
     };
@@ -237,7 +232,6 @@ fn validate_source_reference(root: &std::path::Path, source: &str) -> Result<(),
     if line == 0 {
         return Err("source line must be 1-based".to_string());
     }
-
     let path = root.join(file);
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -248,7 +242,6 @@ fn validate_source_reference(root: &std::path::Path, source: &str) -> Result<(),
             path.display()
         ));
     }
-
     Ok(())
 }
 
@@ -268,11 +261,9 @@ fn parse_error_kind_name(kind: &ParseErrorKind) -> &'static str {
 #[test]
 fn conformance_corpus() {
     let mut failures = Vec::new();
-
     for (path, case) in conformance_cases() {
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
         let input = case.expanded_input();
-
         match case.kind.as_str() {
             "positive" => match case.parse(&input) {
                 Ok(qwc) => {
@@ -334,7 +325,6 @@ fn conformance_corpus() {
             }
         }
     }
-
     if !failures.is_empty() {
         panic!("{}", failures.join("\n\n"));
     }
@@ -344,14 +334,12 @@ fn conformance_corpus() {
 fn conformance_sources_exist() {
     let root = repo_root();
     let mut failures = Vec::new();
-
     for (path, case) in conformance_cases() {
         if let Err(e) = validate_source_reference(&root, &case.source) {
             let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
             failures.push(format!("[{}] source {:?}: {}", file_name, case.source, e));
         }
     }
-
     if !failures.is_empty() {
         panic!("{}", failures.join("\n\n"));
     }
@@ -364,9 +352,7 @@ fn positive_conformance_corpus_covers_documented_parser_surface() {
         .iter()
         .filter(|(_, case)| case.kind == "positive")
         .count();
-
     assert!(positive_count >= 40);
-
     let required: &[(&str, fn(&str, &str) -> bool)] = &[
         ("SELECT", |_: &str, upper: &str| {
             upper.starts_with("SELECT ")
@@ -409,12 +395,10 @@ fn positive_conformance_corpus_covers_documented_parser_surface() {
             upper.starts_with("FROM ANY ")
         }),
     ];
-
     let missing: Vec<&str> = required
         .iter()
         .filter_map(|(label, predicate)| (!has_case(&cases, *predicate)).then_some(*label))
         .collect();
-
     assert!(missing.is_empty());
 }
 
@@ -422,19 +406,16 @@ fn positive_conformance_corpus_covers_documented_parser_surface() {
 fn conformance_corpus_contains_no_unmasked_secret_shapes() {
     let cases = conformance_cases();
     let mut violations = Vec::new();
-
     for (path, case) in cases {
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
         for hit in find_unmasked_secrets(&raw) {
             violations.push(format_secret_violation(&path, &raw, &hit));
         }
-
         let input = case.expanded_input();
         for hit in find_unmasked_secrets(&input) {
             violations.push(format_secret_violation(&path, &input, &hit));
         }
     }
-
     assert!(violations.is_empty());
 }

@@ -12,11 +12,9 @@ pub struct ConnStringParser;
 
 impl HardenedParser for ConnStringParser {
     type Error = ParseError;
-
     fn parse(input: &str) -> Result<(), Self::Error> {
         parse(input).map(|_| ())
     }
-
     fn parse_with_limits(input: &str, limits: ConnStringLimits) -> Result<(), Self::Error> {
         parse_with_limits(input, limits).map(|_| ())
     }
@@ -40,59 +38,50 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_red_roundtrips((uri, target) in conn_grammar::red_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
         let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "red:// did not round-trip: {}", uri);
     }
-
     #[test]
     fn proptest_grpc_roundtrips((uri, target) in conn_grammar::grpc_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
         let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "grpc:// did not round-trip: {}", uri);
     }
-
     #[test]
     fn proptest_http_roundtrips((uri, target) in conn_grammar::http_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
         let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "http:// did not round-trip: {}", uri);
     }
-
     #[test]
     fn proptest_memory_roundtrips((uri, target) in conn_grammar::memory_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
         let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "memory:// did not round-trip: {}", uri);
     }
-
     #[test]
     fn proptest_file_roundtrips((uri, target) in conn_grammar::file_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
         let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "file:// did not round-trip: {}", uri);
     }
-
     #[test]
     fn proptest_grpc_cluster_roundtrips((uri, target) in conn_grammar::grpc_cluster_uri()) {
         harness::roundtrip_property::<ConnStringParser>(&uri);
         let got = parse(&uri).expect("");
         prop_assert_eq!(got, target, "cluster did not round-trip: {}", uri);
     }
-
     #[test]
     fn proptest_arbitrary_bytes_no_panic(s in ".{0,2048}") {
         harness::roundtrip_property::<ConnStringParser>(&s);
     }
-
     #[test]
     fn proptest_arbitrary_unicode_no_panic(s in "\\PC{0,512}") {
         harness::roundtrip_property::<ConnStringParser>(&s);
     }
-
     #[test]
     fn proptest_uri_size_limit_enforced(len in 100usize..1000) {
         let limits = ConnStringLimits {
@@ -106,7 +95,6 @@ proptest! {
             Err(ParseError { kind: ParseErrorKind::LimitExceeded, .. }),
         ), "oversized input must hit LimitExceeded, got {:?}", r);
     }
-
     #[test]
     fn proptest_query_param_limit_enforced(n in 5usize..32) {
         let limits = ConnStringLimits {
@@ -121,7 +109,6 @@ proptest! {
             Err(ParseError { kind: ParseErrorKind::LimitExceeded, .. }),
         ), "too many query params must hit LimitExceeded, got {:?}", r);
     }
-
     #[test]
     fn proptest_cluster_host_limit_enforced(n in 6usize..50) {
         let limits = ConnStringLimits {

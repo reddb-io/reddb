@@ -28,7 +28,6 @@ fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
 fn savepoint_release_keeps_inner_writes() {
     let rt = rt();
     set_current_connection_id(1001);
-
     exec(&rt, "CREATE TABLE sp_release (id INT, label TEXT)");
     exec(&rt, "BEGIN");
     exec(
@@ -42,10 +41,8 @@ fn savepoint_release_keeps_inner_writes() {
     );
     exec(&rt, "RELEASE SAVEPOINT sp1");
     exec(&rt, "COMMIT");
-
     let result = rt.exec("SELECT id FROM sp_release");
     assert_eq!(result.result.records.len(), 2);
-
     clear_current_connection_id();
 }
 
@@ -53,7 +50,6 @@ fn savepoint_release_keeps_inner_writes() {
 fn rollback_to_savepoint_discards_inner_writes() {
     let rt = rt();
     set_current_connection_id(1002);
-
     exec(&rt, "CREATE TABLE sp_rollback (id INT, label TEXT)");
     exec(&rt, "BEGIN");
     exec(
@@ -67,10 +63,8 @@ fn rollback_to_savepoint_discards_inner_writes() {
     );
     exec(&rt, "ROLLBACK TO SAVEPOINT sp1");
     exec(&rt, "COMMIT");
-
     let result = rt.exec("SELECT id FROM sp_rollback");
     assert_eq!(result.result.records.len(), 1);
-
     clear_current_connection_id();
 }
 
@@ -78,25 +72,21 @@ fn rollback_to_savepoint_discards_inner_writes() {
 fn read_committed_resnapshot_preserves_savepoint_visibility() {
     let rt = rt();
     set_current_connection_id(1007);
-
     exec(&rt, "CREATE TABLE sp_rc (id INT, label TEXT)");
     exec(&rt, "INSERT INTO sp_rc (id, label) VALUES (1, 'base')");
     exec(&rt, "BEGIN ISOLATION LEVEL READ COMMITTED");
     exec(&rt, "SAVEPOINT sp1");
     exec(&rt, "INSERT INTO sp_rc (id, label) VALUES (2, 'inner')");
     assert_eq!(ids(&rt, "SELECT id FROM sp_rc"), vec![1, 2]);
-
     set_current_connection_id(1008);
     exec(&rt, "BEGIN");
     exec(&rt, "INSERT INTO sp_rc (id, label) VALUES (3, 'other')");
     exec(&rt, "COMMIT");
-
     set_current_connection_id(1007);
     assert_eq!(ids(&rt, "SELECT id FROM sp_rc"), vec![1, 2, 3]);
     exec(&rt, "ROLLBACK TO SAVEPOINT sp1");
     assert_eq!(ids(&rt, "SELECT id FROM sp_rc"), vec![1, 3]);
     exec(&rt, "COMMIT");
-
     clear_current_connection_id();
 }
 
@@ -104,7 +94,6 @@ fn read_committed_resnapshot_preserves_savepoint_visibility() {
 fn nested_savepoints_release_pops_inner() {
     let rt = rt();
     set_current_connection_id(1003);
-
     exec(&rt, "CREATE TABLE sp_nested (id INT)");
     exec(&rt, "BEGIN");
     exec(&rt, "SAVEPOINT a");
@@ -116,10 +105,8 @@ fn nested_savepoints_release_pops_inner() {
         try_exec(&rt, "ROLLBACK TO SAVEPOINT b").expect_err("b should be gone after release a");
     assert!(err.contains("savepoint b"));
     exec(&rt, "COMMIT");
-
     let result = rt.exec("SELECT id FROM sp_nested");
     assert_eq!(result.result.records.len(), 2);
-
     clear_current_connection_id();
 }
 
@@ -127,7 +114,6 @@ fn nested_savepoints_release_pops_inner() {
 fn rollback_to_outer_savepoint_drops_inner_nested() {
     let rt = rt();
     set_current_connection_id(1004);
-
     exec(&rt, "CREATE TABLE sp_cascade (id INT)");
     exec(&rt, "BEGIN");
     exec(&rt, "INSERT INTO sp_cascade (id) VALUES (1)");
@@ -137,10 +123,8 @@ fn rollback_to_outer_savepoint_drops_inner_nested() {
     exec(&rt, "INSERT INTO sp_cascade (id) VALUES (3)");
     exec(&rt, "ROLLBACK TO SAVEPOINT outer_sp");
     exec(&rt, "COMMIT");
-
     let result = rt.exec("SELECT id FROM sp_cascade");
     assert_eq!(result.result.records.len(), 1);
-
     clear_current_connection_id();
 }
 

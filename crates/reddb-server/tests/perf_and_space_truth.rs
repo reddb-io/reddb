@@ -36,11 +36,9 @@ fn truth_01_memory_layout_and_cell_footprint() {
     let row_sz = std::mem::size_of::<RowData>();
     let entity_sz = std::mem::size_of::<UnifiedEntity>();
     let canonical_sz = std::mem::size_of::<reddb_types::CanonicalKey>();
-
     println!(
         "[truth_01] Value={value_sz}B CanonicalKey={canonical_sz}B EntityKind={kind_sz}B EntityData={data_sz}B RowData={row_sz}B UnifiedEntity={entity_sz}B"
     );
-
     assert!(value_sz <= 32);
     assert!(canonical_sz <= 24);
     assert!(row_sz <= 40);
@@ -105,7 +103,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
     const N: usize = 10_000;
     const DIM: usize = 128;
     const K: usize = 10;
-
     let mut raw_vectors = Vec::with_capacity(N);
     let mut index = TurboQuantIndex::new(DIM, 42);
     for i in 0..N {
@@ -130,21 +127,18 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         let query = synth_clustered_vector(q_idx * 97 + 3, DIM);
         let approx = index.search(&query, K, DistanceMetric::Cosine);
         assert_eq!(approx.len(), K);
-
         let mut exact: Vec<(u64, f32)> = raw_vectors
             .iter()
             .enumerate()
             .map(|(i, v)| (i as u64 + 1, cosine_exact(&query, v)))
             .collect();
         exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
         let oracle_top20: HashSet<u64> = exact.iter().take(20).map(|(id, _)| *id).collect();
         let hits_in_top20 = approx
             .iter()
             .filter(|r| oracle_top20.contains(&r.entity_id.raw()))
             .count();
         total_recall += hits_in_top20 as f64 / K as f64;
-
         let oracle_mean_cos: f64 = exact
             .iter()
             .take(K)
@@ -178,7 +172,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         .map(|r| r.entity_id.raw())
         .collect();
     let expected_ids = Arc::new(expected_ids);
-
     const Q_PER_THREAD: usize = 60;
     let rw = Arc::new(parking_lot::RwLock::new(index));
     let t_rw = Instant::now();
@@ -201,7 +194,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         h.join().expect("");
     }
     let rw_ms = t_rw.elapsed().as_secs_f64() * 1e3;
-
     let inner = Arc::try_unwrap(rw).ok().expect("").into_inner();
     let mtx = Arc::new(std::sync::Mutex::new(inner));
     let t_mtx = Instant::now();
@@ -239,7 +231,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let plans = ["free", "pro", "team", "enterprise"];
     let statuses = ["paid", "pending", "refunded"];
     const EMBEDDED_LOG_CAP: u64 = 8 * 1024 * 1024;
-
     let seed_and_verify = |label: &str, paged: bool| -> (u64, f64, usize, usize) {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("orders.rdb");
@@ -252,7 +243,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                 base.with_bounded_disk_residency(false)
             }
         };
-
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("");
             rt.exec(
@@ -260,7 +250,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                  status TEXT, region TEXT, plan TEXT, amount_cents BIGINT, currency TEXT, \
                  email TEXT, created_at BIGINT)",
             );
-
             for batch in (0..N).step_by(BATCH) {
                 let end = (batch + BATCH).min(N);
                 let tuples = (batch..end)
@@ -285,7 +274,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             }
             rt.checkpoint().expect("");
         }
-
         let mut file_bytes = fs::metadata(&path).expect("").len();
         let mut log_bytes = 0;
         if !paged {
@@ -297,7 +285,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             file_bytes -= log_bytes;
         }
         let bytes_per_row = file_bytes as f64 / N as f64;
-
         let (dict_pages, snap_bytes, page_summary) = if paged {
             let image = fs::read(&path).expect("");
             let mut by_type = std::collections::BTreeMap::<u8, usize>::new();
@@ -351,7 +338,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                 ),
             )
         };
-
         println!(
             "[truth_03:{label}] file={}KiB log={}KiB bytes_per_row={:.1}B shared_vocab_hits={} ({page_summary})",
             (file_bytes + log_bytes) / 1024,
@@ -365,7 +351,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             count_res.result.records[0].get("n"),
             Some(&Value::Integer(N as i64))
         );
-
         for i in (0..N).step_by(200) {
             let res = rt.exec(&format!(
                 "SELECT id, customer_id, tenant_id, status, region, plan, \
@@ -405,7 +390,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                 Some(&Value::BigInt((1_700_000_000 + i) as i64))
             );
         }
-
         if !paged {
             rt.exec("VACUUM FULL");
             drop(rt);
@@ -415,10 +399,8 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             let rows = rt.exec("SELECT id FROM orders");
             assert_eq!(rows.result.records.len(), N);
         }
-
         (file_bytes, bytes_per_row, dict_pages, snap_bytes)
     };
-
     let (_paged_bytes, paged_bpr, paged_dict_pages, _) = seed_and_verify("paged", true);
     let (_emb_bytes, emb_bpr, emb_rer3_hits, emb_snap_bytes) = seed_and_verify("embedded", false);
     let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
@@ -535,7 +517,6 @@ fn http_post_raw(
     );
     stream.write_all(req.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut status_line = String::new();
     reader.read_line(&mut status_line).expect("");
     let status: u16 = status_line
@@ -543,7 +524,6 @@ fn http_post_raw(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| panic!("{status_line:?}"));
-
     let mut content_len = 0usize;
     loop {
         let mut line = String::new();
@@ -582,17 +562,14 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
             "INSERT INTO catalog (id, title, price, active) VALUES {tuples}"
         ));
     }
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     let server = RedDBServer::with_options(rt, ServerOptions::default());
     let _handle = server.serve_in_background_on(listener);
     std::thread::sleep(Duration::from_millis(60));
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream.set_nodelay(true).expect("");
     let mut reader = BufReader::new(stream.try_clone().expect(""));
-
     let (status, body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -629,7 +606,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
         );
         cache.insert(i, ("users".to_string(), ent));
     }
-
     let t1 = Instant::now();
     let mut st_hits = 0usize;
     for i in 0..80_000u64 {
@@ -639,7 +615,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     }
     let single_elapsed = t1.elapsed();
     assert_eq!(st_hits, 80_000);
-
     let t6 = Instant::now();
     let handles: Vec<_> = (0..6u64)
         .map(|tid| {
@@ -694,17 +669,14 @@ impl VfsFile for CountingMemoryFile {
     fn try_clone(&self) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
-
     fn file_len(&self) -> io::Result<u64> {
         Ok(self.bytes.borrow().len() as u64)
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         let len = usize::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
         self.bytes.borrow_mut().resize(len, 0);
         Ok(())
     }
-
     fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
         let start = usize::try_from(self.position).map_err(|_| io::ErrorKind::InvalidInput)?;
         let mut bytes = self.bytes.borrow_mut();
@@ -715,7 +687,6 @@ impl VfsFile for CountingMemoryFile {
         self.position += buffer.len() as u64;
         Ok(())
     }
-
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let start = usize::try_from(self.position).map_err(|_| io::ErrorKind::InvalidInput)?;
         let bytes = self.bytes.borrow();
@@ -726,7 +697,6 @@ impl VfsFile for CountingMemoryFile {
         self.position += avail as u64;
         Ok(avail)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.position = match position {
             SeekFrom::Start(offset) => Some(offset),
@@ -736,7 +706,6 @@ impl VfsFile for CountingMemoryFile {
         .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         let mut count = self.sync_count.borrow_mut();
         *count += 1;
@@ -790,7 +759,6 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
     let newest = reddb_file::select_paged_superblock(&durable).expect("");
     let start = newest.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
     durable[start..start + PAGED_SUPERBLOCK_SLOT_SIZE].fill(0);
-
     let mut reopened = CountingMemoryFile::from_bytes(durable);
     pager_io::recover_from_dwb(&mut reopened).expect("");
     let recovered = pager_io::read_page(&mut reopened, home, true)
@@ -809,13 +777,11 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     rt.exec("CREATE TABLE items (id BIGINT, title TEXT)");
     rt.exec("INSERT INTO items (id, title) VALUES (1, 'seed')");
-
     let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     let server =
         RedDBServer::with_options(rt, ServerOptions::default()).with_auth(Arc::clone(&auth));
-
     auth.create_user("agent_reader", "reader-pw-123", Role::Read)
         .expect("");
     auth.create_user("agent_writer", "writer-pw-123", Role::Write)
@@ -834,14 +800,11 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         .authenticate("agent_writer", "writer-pw-123")
         .expect("")
         .token;
-
     let _handle = server.serve_in_background_on(listener);
     std::thread::sleep(Duration::from_millis(80));
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream.set_nodelay(true).expect("");
     let mut reader = BufReader::new(stream.try_clone().expect(""));
-
     let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"truth-agent","version":"1.0"}}}"#;
     for path in ["/mcp", "/v1/mcp"] {
         let (status, _) = http_post_raw(&mut stream, &mut reader, path, init_req, None);
@@ -857,7 +820,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     assert_eq!(status, 200);
     let init_json: serde_json::Value = serde_json::from_slice(&body).expect("");
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
-
     let (notif_status, _) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -866,7 +828,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         Some(&read_tok),
     );
     assert_eq!(notif_status, 202);
-
     let (list_status, list_body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -994,7 +955,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         Some(&read_tok),
     );
     assert_eq!(pre_status, 200);
-
     auth.revoke_session(&read_tok).expect("");
     let (post_status, _) = http_post_raw(
         &mut stream,
@@ -1010,7 +970,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
 #[test]
 fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     use std::collections::BTreeMap;
-
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("SET CONFIG runtime.result_cache.enabled = false");
     let bad_tbl = rt.execute_query("CREATE TABLE bad_r (rkind TEXT)");
@@ -1032,7 +991,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         .expect("");
     assert!(pk_idx.unique);
     assert_eq!(pk_idx.columns, vec!["id".to_string()]);
-
     let u1 = "11111111-1111-4111-8111-111111111111";
     let u2 = "22222222-2222-4222-8222-222222222222";
     rt.exec(&format!(
@@ -1129,7 +1087,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         }
         rt.exec(&sql);
     }
-
     let grouped = rt.exec(
         "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt \
              FROM events_p6 GROUP BY user_id",
@@ -1194,7 +1151,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         rt.exec(&usql);
         rt.exec(&osql);
     }
-
     let inner = rt.exec(
         "SELECT o.order_id, o.user_id, u.tier, o.amount \
              FROM orders_p6 o INNER JOIN users_p6 u ON o.user_id = u.id",
@@ -1234,7 +1190,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         assert_eq!(tier, exp_tier);
     }
     assert!(seen_orders.iter().all(|&s| s));
-
     let left = rt.exec(
         "SELECT o.order_id, u.tier \
              FROM orders_p6 o LEFT JOIN users_p6 u ON o.user_id = u.id",
@@ -1252,7 +1207,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         })
         .count();
     assert_eq!(null_tiers, N_JOIN - MATCHED);
-
     println!(
         "[truth_08] r* envelope + auto-PK UUID index + radix GROUP BY (24k/8k) + radix INNER/LEFT JOIN (10k x 10k) PASSED"
     );
@@ -1266,7 +1220,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("")
         .with_auto_checkpoint(0);
-
     let size_before: u64;
     let size_after: u64;
     {
@@ -1310,12 +1263,10 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         }
         rt.exec(&ksql);
         rt.checkpoint().expect("");
-
         size_before = std::fs::metadata(&db_path).expect("").len();
         rt.exec("DELETE FROM orders_vac WHERE id >= 900");
         let vac = rt.exec("VACUUM FULL");
         assert_eq!(vac.statement_type, "vacuum");
-
         size_after = std::fs::metadata(&db_path).expect("").len();
         let saved_pct = (1.0 - (size_after as f64 / size_before as f64)) * 100.0;
         println!(
@@ -1342,7 +1293,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
                 "payload-data-block-for-row-000042-padding-abcdef0123456789"
             ))
         );
-
         let cnt_keep = rt.exec("SELECT COUNT(*) AS n FROM keep_tbl");
         assert_eq!(
             cnt_keep.result.records[0].get("n"),
@@ -1367,7 +1317,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         );
         rt.checkpoint().expect("");
     }
-
     let rt = RedDBRuntime::with_options(opts).expect("");
     let final_cnt = rt.exec("SELECT COUNT(*) AS n FROM orders_vac");
     assert_eq!(
@@ -1380,7 +1329,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
     mem_rt.exec("INSERT INTO mem_vac (id, body) VALUES (1, 'a'), (2, 'b')");
     mem_rt.exec("DELETE FROM mem_vac WHERE id = 2");
     mem_rt.exec("VACUUM FULL");
-
     let emb_dir = tempfile::tempdir().expect("");
     let emb_path = emb_dir.path().join("embedded_vac.rdb");
     let emb_opts = RedDBOptions::persistent(&emb_path).with_bounded_disk_residency(false);

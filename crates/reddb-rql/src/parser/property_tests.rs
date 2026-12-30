@@ -112,7 +112,6 @@ proptest! {
         cases: 256,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn property_round_trip_select_no_filter(ast in arb_table_query_no_filter()) {
         let sql1 = render(&ast);
@@ -121,7 +120,6 @@ proptest! {
         let sql2 = render(&ast2);
         prop_assert_eq!(sql1, sql2, "render(parse(render(ast))) != render(ast)");
     }
-
     #[test]
     fn property_round_trip_select_with_filter(ast in arb_table_query_with_filter()) {
         let sql1 = render(&ast);
@@ -130,7 +128,6 @@ proptest! {
         let sql2 = render(&ast2);
         prop_assert_eq!(sql1, sql2, "render(parse(render(ast))) != render(ast)");
     }
-
     #[test]
     fn property_round_trip_insert(ast in arb_insert_query()) {
         let sql1 = render(&ast);
@@ -139,7 +136,6 @@ proptest! {
         let sql2 = render(&ast2);
         prop_assert_eq!(sql1, sql2, "render(parse(render(ast))) != render(ast)");
     }
-
     #[test]
     fn property_round_trip_queue_push_json(ast in arb_queue_push()) {
         let sql1 = render(&ast);

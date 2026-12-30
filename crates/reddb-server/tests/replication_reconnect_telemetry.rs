@@ -56,7 +56,6 @@ fn reconnect_counter_increments_once_per_link_drop_and_restore() {
     let runtime = RedDBRuntime::in_memory().expect("");
     let handle = runtime.clone();
     let server = RedDBServer::new(runtime);
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     let _join = server.serve_in_background_on(listener);

@@ -14,7 +14,6 @@ impl RedDBRuntime {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
         use crate::auth::UserId;
         use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef};
-
         let auth_store = self
             .inner
             .auth_store
@@ -96,7 +95,6 @@ impl RedDBRuntime {
                 Ok(applied)
             })
             .map_err(RedDBError::query);
-
         let applied = applied?;
         tracing::info!(
             target: "audit",
@@ -111,7 +109,6 @@ impl RedDBRuntime {
             "grant",
         ))
     }
-
     pub(crate) fn execute_revoke_statement(
         &self,
         query: &str,
@@ -120,7 +117,6 @@ impl RedDBRuntime {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
         use crate::auth::UserId;
         use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef};
-
         let auth_store = self
             .inner
             .auth_store
@@ -133,7 +129,6 @@ impl RedDBRuntime {
         let granter_role = grole;
         let tenant = current_tenant();
         let scope = granter.tenant.as_deref().or(tenant.as_deref());
-
         let actions: Vec<Action> = if stmt.all {
             vec![Action::All]
         } else {
@@ -145,7 +140,6 @@ impl RedDBRuntime {
             }
             parsed
         };
-
         let _answers = self.forget_answers_after();
         let total_removed = auth_store
             .as_one_change(|| {
@@ -201,7 +195,6 @@ impl RedDBRuntime {
                 Ok(total_removed)
             })
             .map_err(RedDBError::query);
-
         let total_removed = total_removed?;
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
@@ -209,7 +202,6 @@ impl RedDBRuntime {
             "revoke",
         ))
     }
-
     pub(crate) fn execute_create_user_statement(
         &self,
         query: &str,
@@ -221,14 +213,12 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::query("auth store not configured"))?;
-
         let (_, grole) = current_auth_identity()
             .ok_or_else(|| RedDBError::query("CREATE USER requires an authenticated principal"))?;
         crate::bail_if!(
             grole != crate::auth::Role::Admin,
             RedDBError::query("CREATE USER requires Admin role")
         );
-
         let role = crate::auth::Role::from_str(&stmt.role)
             .ok_or_else(|| crate::err!(Query, "invalid role `{}`", stmt.role))?;
         let actor = current_auth_principal()
@@ -241,7 +231,6 @@ impl RedDBRuntime {
         let user = auth_store
             .create_user_in_tenant(stmt.tenant.as_deref(), &stmt.username, &stmt.password, role)
             .map_err(RedDBError::query)?;
-
         let target = crate::auth::UserId::from_parts(user.tenant_id.as_deref(), &user.username);
         tracing::info!(
             target: "audit",
@@ -250,14 +239,12 @@ impl RedDBRuntime {
             action = "create_user",
             "CREATE USER applied"
         );
-
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("CREATE USER {} applied", target),
             "create_user",
         ))
     }
-
     pub(crate) fn execute_alter_user_statement(
         &self,
         query: &str,
@@ -265,21 +252,18 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::auth::UserId;
         use reddb_rql::ast::AlterUserAttribute;
-
         let auth_store = self
             .inner
             .auth_store
             .read()
             .clone()
             .ok_or_else(|| RedDBError::query("auth store not configured"))?;
-
         let (_, grole) = current_auth_identity()
             .ok_or_else(|| RedDBError::query("ALTER USER requires an authenticated principal"))?;
         crate::bail_if!(
             grole != crate::auth::Role::Admin,
             RedDBError::query("ALTER USER requires Admin role")
         );
-
         let target = UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
         let actor = current_auth_principal()
             .ok_or_else(|| RedDBError::query("ALTER USER requires a credential principal"))?;
@@ -308,10 +292,8 @@ impl RedDBRuntime {
                     crate::err!(Query, "ALTER USER denied by IAM policy: {message}")
                 })?;
         }
-
         let mut enable_change: Option<bool> = None;
         let mut new_password_change: Option<String> = None;
-
         for a in &stmt.attributes {
             match a {
                 AlterUserAttribute::ValidUntil(ts) => {
@@ -376,7 +358,6 @@ impl RedDBRuntime {
             action = "alter_user",
             "ALTER USER applied"
         );
-
         let echoed_query = if new_password_change.is_some() {
             format!("ALTER USER {} PASSWORD '***'", target)
         } else {
@@ -388,7 +369,6 @@ impl RedDBRuntime {
             "alter_user",
         ))
     }
-
     pub(crate) fn execute_create_iam_policy(
         &self,
         query: &str,
@@ -396,7 +376,6 @@ impl RedDBRuntime {
         json: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::auth::policies::Policy;
-
         let auth_store = self
             .inner
             .auth_store
@@ -439,7 +418,6 @@ impl RedDBRuntime {
         auth_store
             .put_policy_with_control_events(policy, &control)
             .map_err(RedDBError::query)?;
-
         let principal = actor_name;
         tracing::info!(
             target: "audit",
@@ -455,14 +433,12 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{pid}` stored"),
             "create_iam_policy",
         ))
     }
-
     pub(crate) fn execute_drop_iam_policy(
         &self,
         query: &str,
@@ -501,7 +477,6 @@ impl RedDBRuntime {
         auth_store
             .delete_policy_with_control_events(id, &control)
             .map_err(RedDBError::query)?;
-
         let principal = actor_name;
         tracing::info!(
             target: "audit",
@@ -517,14 +492,12 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{id}` dropped"),
             "drop_iam_policy",
         ))
     }
-
     pub(crate) fn execute_attach_policy(
         &self,
         query: &str,
@@ -534,7 +507,6 @@ impl RedDBRuntime {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
         use reddb_rql::ast::PolicyPrincipalRef;
-
         let auth_store = self
             .inner
             .auth_store
@@ -586,7 +558,6 @@ impl RedDBRuntime {
         auth_store
             .attach_policy_with_control_events(p, policy_id, &control)
             .map_err(RedDBError::query)?;
-
         let principal_str = actor_name;
         tracing::info!(
             target: "audit",
@@ -603,14 +574,12 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{policy_id}` attached to {pretty_target}"),
             "attach_policy",
         ))
     }
-
     pub(crate) fn execute_detach_policy(
         &self,
         query: &str,
@@ -620,7 +589,6 @@ impl RedDBRuntime {
         use crate::auth::store::PrincipalRef;
         use crate::auth::UserId;
         use reddb_rql::ast::PolicyPrincipalRef;
-
         let auth_store = self
             .inner
             .auth_store
@@ -672,7 +640,6 @@ impl RedDBRuntime {
         auth_store
             .detach_policy_with_control_events(p, policy_id, &control)
             .map_err(RedDBError::query)?;
-
         let principal_str = actor_name;
         tracing::info!(
             target: "audit",
@@ -689,14 +656,12 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{policy_id}` detached from {pretty_target}"),
             "detach_policy",
         ))
     }
-
     pub(crate) fn execute_show_policies(
         &self,
         query: &str,
@@ -707,14 +672,12 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyPrincipalRef;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
         let auth_store = self
             .inner
             .auth_store
             .read()
             .clone()
             .ok_or_else(|| RedDBError::query("auth store not configured"))?;
-
         let pols: Arc<[Arc<crate::auth::policies::Policy>]> = match filter {
             None => auth_store.list_policies().into(),
             Some(PolicyPrincipalRef::User(u)) => {
@@ -726,7 +689,6 @@ impl RedDBRuntime {
             }
             Some(PolicyPrincipalRef::Group(g)) => auth_store.group_policies(g).into(),
         };
-
         let mut records = Vec::with_capacity(pols.len() + 1);
         let mode = auth_store.enforcement_mode();
         let mut header = UnifiedRecord::default();
@@ -743,7 +705,6 @@ impl RedDBRuntime {
         );
         header.set_arc(Arc::from("json"), SchemaValue::text(header_json));
         records.push(header);
-
         for p in pols.iter() {
             let mut rec = UnifiedRecord::default();
             rec.set_arc(Arc::from("id"), SchemaValue::text(p.id.clone()));
@@ -771,7 +732,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     pub(crate) fn execute_show_effective_permissions(
         &self,
         query: &str,
@@ -782,7 +742,6 @@ impl RedDBRuntime {
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
         let auth_store = self
             .inner
             .auth_store
@@ -839,7 +798,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     pub(crate) fn execute_lint_policy(
         &self,
         query: &str,
@@ -866,7 +824,6 @@ impl RedDBRuntime {
             }
         };
         let diagnostics = lint(&policy_text);
-
         let principal_str = current_auth_identity()
             .map(|(u, _)| u)
             .unwrap_or_else(|| "anonymous".into());
@@ -927,7 +884,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     pub(crate) fn execute_migrate_policy_mode(
         &self,
         query: &str,
@@ -949,7 +905,6 @@ impl RedDBRuntime {
             )
         })?;
         crate::bail_if!(parsed != PolicyEnforcementMode::PolicyOnly, Query, "MIGRATE POLICY MODE: target `{target}` is not supported — only `policy_only` may be migrated to via this command");
-
         let auth_store = self
             .inner
             .auth_store
@@ -962,11 +917,9 @@ impl RedDBRuntime {
             .iter()
             .map(|c| ResourceRef::new("table", c.name.clone()))
             .collect();
-
         let now_ms = crate::utils::now_unix_millis() as u128;
         let deltas: Vec<MigratePolicyDelta> =
             simulate_migration_delta(auth_store.as_ref(), &resources, now_ms);
-
         let principal_str = current_auth_identity()
             .map(|(u, _)| u)
             .unwrap_or_else(|| "anonymous".into());
@@ -1023,7 +976,6 @@ impl RedDBRuntime {
                 .try_set_enforcement_mode(parsed)
                 .map_err(RedDBError::query)?;
         }
-
         const COLUMNS: [&str; 5] = [
             "principal",
             "role",
@@ -1064,7 +1016,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     pub(crate) fn execute_simulate_policy(
         &self,
         query: &str,
@@ -1078,7 +1029,6 @@ impl RedDBRuntime {
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
         let auth_store = self
             .inner
             .auth_store
@@ -1091,7 +1041,6 @@ impl RedDBRuntime {
         );
         let r = ResourceRef::new(resource.kind.clone(), resource.name.clone());
         let outcome = auth_store.simulate(&id, action, &r, SimCtx::default());
-
         let principal_str = current_auth_identity()
             .map(|(u, _)| u)
             .unwrap_or_else(|| "anonymous".into());
@@ -1112,7 +1061,6 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
         let mut rec = UnifiedRecord::default();
         rec.set_arc(Arc::from("decision"), SchemaValue::text(decision_str));
         rec.set_arc(
@@ -1179,18 +1127,15 @@ mod b178_tests {
     use crate::auth::store::{AuthStore, PrincipalRef};
     use crate::auth::{AuthConfig, Role, UserId};
     type Caller = (UserId, Option<&'static str>);
-
     fn user(raw: &str) -> UserId {
         match raw.split_once('.') {
             Some((tenant, name)) => UserId::scoped(tenant, name),
             None => UserId::platform(raw),
         }
     }
-
     fn tenant_admin() -> Caller {
         (user("acme.boss"), Some("acme"))
     }
-
     fn run(
         rt: &RedDBRuntime,
         (id, tenant): Caller,
@@ -1208,21 +1153,18 @@ mod b178_tests {
             .map(|result| result.result.records.len())
             .map_err(|error| error.to_string())
     }
-
     fn put(store: &AuthStore, id: &str, statements: &str) {
         let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statements}]}}"#);
         store
             .put_policy(Policy::from_json_str(&policy).expect(""))
             .expect("");
     }
-
     fn attach(store: &AuthStore, id: &str, to: &str, statements: &str) {
         put(store, id, statements);
         store
             .attach_policy(PrincipalRef::User(user(to)), id)
             .expect("");
     }
-
     fn setup(boss_policy: &str) -> (RedDBRuntime, Arc<AuthStore>) {
         let rt = RedDBRuntime::mem();
         for sql in [
@@ -1259,7 +1201,6 @@ mod b178_tests {
         rt.set_auth_store(Arc::clone(&store));
         (rt, store)
     }
-
     fn reads(rt: &RedDBRuntime, raw: &'static str, table: &str) -> bool {
         let tenant = raw.split_once('.').map(|(tenant, _)| tenant);
         let role = if raw.ends_with("boss") {
@@ -1275,7 +1216,6 @@ mod b178_tests {
         )
         .is_ok()
     }
-
     #[test]
     fn b1034_a_failed_change_of_a_user_leaves_no_old_answers() {
         let (rt, store) = setup("");
@@ -1305,17 +1245,14 @@ mod b178_tests {
         assert!(store.user_attributes(&user("plat")).groups.is_empty());
         assert!(!reads(&rt, "plat", "b178_own"));
     }
-
     #[test]
     fn b393_a_first_unmask_grant_changes_nobody_elses_rights() {
         use crate::storage::engine::pager::{Pager, PagerConfig};
-
         const USERS: [(&str, Role); 3] = [
             ("ann", Role::Write),
             ("ben", Role::Write),
             ("cat", Role::Read),
         ];
-
         let directory = tempfile::tempdir().expect("");
         let pager = Arc::new(
             Pager::open(directory.path().join("users.rdb"), PagerConfig::default()).expect(""),
@@ -1324,7 +1261,6 @@ mod b178_tests {
             let config = AuthConfig::strict();
             AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("")
         };
-
         let rt = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE b393_people (id INTEGER, email TEXT MASKED WITH EMAIL)",
@@ -1337,7 +1273,6 @@ mod b178_tests {
             store.create_user(name, "pw", role).expect("");
         }
         rt.set_auth_store(Arc::clone(&store));
-
         let check = |when: &str| {
             for (name, role) in USERS {
                 let run = |sql: &str| run(&rt, (user(name), None), role, sql);
@@ -1361,7 +1296,6 @@ mod b178_tests {
             run(&rt, (user("root"), None), Role::Admin, sql).expect(sql);
             check(sql);
         }
-
         let reopened = Arc::new(open());
         rt.set_auth_store(Arc::clone(&reopened));
         check("after a restart");
@@ -1371,7 +1305,6 @@ mod b178_tests {
         assert!(unmasks("ann", Role::Write));
         assert!(!unmasks("ben", Role::Write) && !unmasks("cat", Role::Read));
     }
-
     #[test]
     fn b180_a_grant_with_a_column_list_never_opens_the_whole_table() {
         let (rt, store) = setup("");
@@ -1399,7 +1332,6 @@ mod b178_tests {
         assert!(!store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "note"));
         assert!(!reads(&rt, "plat", "b178_other"));
     }
-
     #[test]
     fn b178_tenant_admin_cannot_grant_what_it_does_not_hold() {
         let (rt, _) = setup("");
@@ -1418,7 +1350,6 @@ mod b178_tests {
         assert!(!reads(&rt, "acme.boss", "b178_other"));
         assert!(!reads(&rt, "acme.ann", "b178_other"));
     }
-
     #[test]
     fn b178_tenant_admin_passes_on_what_it_holds_inside_its_tenant() {
         let own = r#"{"effect":"allow","actions":["select","insert"],"resources":["table:b178_own"],"condition":{"tenant_match":true}}"#;
@@ -1448,7 +1379,6 @@ mod b178_tests {
             assert!(!reads(&rt, other, "b178_own"));
         }
     }
-
     #[test]
     fn b178_grants_do_not_outlive_or_bypass_the_granters_policies() {
         let all = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
@@ -1517,7 +1447,6 @@ mod b178_tests {
             assert_eq!(grant(&rt, "SELECT ON DATABASE main"), database);
         }
     }
-
     #[test]
     fn a_grant_on_a_view_follows_a_denial_under_either_name() {
         let all = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
@@ -1558,7 +1487,6 @@ mod b178_tests {
             assert!(!grant("SCHEMA red"));
         }
     }
-
     #[test]
     fn b178_public_grants_are_revoked_by_their_own_tenant() {
         let (rt, _) = setup(r#"{"effect":"allow","actions":["select"],"resources":["table:*"]}"#);
@@ -1579,7 +1507,6 @@ mod b178_tests {
         )
         .expect("");
         assert!(reads(&rt, "plat", "b178_own"));
-
         run(
             &rt,
             tenant_admin(),
@@ -1599,7 +1526,6 @@ mod b178_tests {
         )
         .expect("");
         assert!(!reads(&rt, "acme.ann", "b178_other"));
-
         run(
             &rt,
             root(),
@@ -1609,7 +1535,6 @@ mod b178_tests {
         .expect("");
         assert!(!reads(&rt, "plat", "b178_own"));
     }
-
     #[test]
     fn b178_platform_admins_keep_granting_anywhere() {
         let (rt, _) = setup("");

@@ -105,7 +105,6 @@ fn prometheus_aggregation_grouping_and_arithmetic_work_for_instant_queries() {
     let rt = RedDBRuntime::in_memory().expect("");
     let start = ingest_fixture(&rt);
     let instant = (start + 10).to_string();
-
     let (status, response) = prom_query(
         &rt,
         "sum by (service) (rate(http_requests_total[10s]))",
@@ -116,7 +115,6 @@ fn prometheus_aggregation_grouping_and_arithmetic_work_for_instant_queries() {
     assert_eq!(results.len(), 2);
     assert_eq!(result_for_service(results, "checkout")["value"][1], "4");
     assert_eq!(result_for_service(results, "billing")["value"][1], "2");
-
     let (status, response) = prom_query(
         &rt,
         "avg without (instance) (rate(http_requests_total[10s]))",
@@ -125,7 +123,6 @@ fn prometheus_aggregation_grouping_and_arithmetic_work_for_instant_queries() {
     assert_eq!(status, 200);
     let results = response["data"]["result"].as_array().expect("");
     assert_eq!(result_for_service(results, "checkout")["value"][1], "2");
-
     let (status, response) = prom_query(
         &rt,
         "sum by (service) (rate(http_requests_total[10s])) * 60",
@@ -134,7 +131,6 @@ fn prometheus_aggregation_grouping_and_arithmetic_work_for_instant_queries() {
     assert_eq!(status, 200);
     let results = response["data"]["result"].as_array().expect("");
     assert_eq!(result_for_service(results, "checkout")["value"][1], "240");
-
     let (status, response) = prom_query(&rt, "count(rate(http_requests_total[10s]))", &instant);
     assert_eq!(status, 200);
     assert_eq!(response["data"]["result"][0]["value"][1], "3");
@@ -145,7 +141,6 @@ fn prometheus_aggregation_range_and_unsupported_vector_matching_are_clear() {
     let rt = RedDBRuntime::in_memory().expect("");
     let start = ingest_fixture(&rt);
     let instant = (start + 10).to_string();
-
     let (status, response) = query_range(
         &rt,
         "sum by (service) (rate(http_requests_total[10s]))",
@@ -160,7 +155,6 @@ fn prometheus_aggregation_range_and_unsupported_vector_matching_are_clear() {
         result_for_service(results, "checkout")["values"],
         serde_json::json!([[start + 10, "4"], [start + 20, "3"]])
     );
-
     let (status, response) = prom_query(
         &rt,
         "rate(http_requests_total[10s]) / rate(http_requests_total[10s])",
@@ -212,7 +206,6 @@ fn prometheus_over_time_windows_use_raw_samples_per_series() {
         );
         assert_eq!(status, 204);
     }
-
     for (function, first, second, last, worker) in [
         ("avg_over_time", "2", "5", "-5", "7"),
         ("min_over_time", "-4", "1", "-5", "7"),
@@ -231,7 +224,6 @@ fn prometheus_over_time_windows_use_raw_samples_per_series() {
             assert_eq!(result["metric"], serde_json::json!({"service": service}));
             assert_eq!(result["value"], serde_json::json!([20, expected]));
         }
-
         let (status, response) = query_range(&rt, &query, "20", "35", "5s");
         assert_eq!(status, 200);
         assert_eq!(response["data"]["resultType"], "matrix");
@@ -248,7 +240,6 @@ fn prometheus_over_time_windows_use_raw_samples_per_series() {
             serde_json::json!([[20, worker]])
         );
     }
-
     let (status, response) = prom_query(&rt, "count_over_time(load[10s])", "30");
     assert_eq!(status, 200);
     assert_eq!(response["data"]["result"], serde_json::json!([]));
@@ -286,14 +277,12 @@ fn prometheus_over_time_respects_epoch_millisecond_boundaries() {
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
     assert_eq!(status, 204);
-
     let query = "sum_over_time(load[1ms])";
     for (time, expected) in [("1704067200.000999999", "3"), ("1704067200.001", "7")] {
         let (status, response) = prom_query(&rt, query, time);
         assert_eq!(status, 200);
         assert_eq!(response["data"]["result"][0]["value"][1], expected);
     }
-
     let (status, response) = query_range(&rt, query, "1704067200.001", "1704067200.002", "1ms");
     assert_eq!(status, 200);
     let points = response["data"]["result"][0]["values"]

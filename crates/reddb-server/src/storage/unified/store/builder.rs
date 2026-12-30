@@ -12,34 +12,27 @@ mod tests {
     use reddb_types::Value;
     use std::collections::HashMap;
     use std::path::PathBuf;
-
     #[test]
     fn test_store_basic() {
         let store = UnifiedStore::new();
         store.create_collection("hosts").unwrap();
-
         let entity = UnifiedEntity::table_row(
             store.next_entity_id(),
             "hosts",
             1,
             vec![Value::text("192.168.1.1".to_string())],
         );
-
         let id = store.insert("hosts", entity).unwrap();
         assert!(store.get("hosts", id).is_some());
     }
-
     #[test]
     fn test_store_auto_create() {
         let store = UnifiedStore::new();
-
         let entity =
             UnifiedEntity::vector(store.next_entity_id(), "embeddings", vec![0.1, 0.2, 0.3]);
-
         let id = store.insert_auto("new_collection", entity).unwrap();
         assert!(store.get("new_collection", id).is_some());
     }
-
     #[test]
     fn test_cross_references() {
         let store = UnifiedStore::new();
@@ -67,7 +60,6 @@ mod tests {
         assert_eq!(back_refs.len(), 1);
         assert_eq!(back_refs[0].0, host_id);
     }
-
     #[test]
     fn unindex_cross_refs_batch_takes_fast_path_when_no_inbound_refs() {
         let store = UnifiedStore::new();
@@ -81,7 +73,6 @@ mod tests {
             );
             ids.push(store.insert_auto("rows", row).unwrap());
         }
-
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("rows", &ids).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
@@ -90,11 +81,9 @@ mod tests {
             assert!(store.get("rows", *id).is_none());
         }
     }
-
     #[test]
     fn unindex_cross_refs_batch_uses_slow_path_when_inbound_refs_exist() {
         let store = UnifiedStore::new();
-
         let host = UnifiedEntity::table_row(
             store.next_entity_id(),
             "hosts",
@@ -102,7 +91,6 @@ mod tests {
             vec![Value::text("h".to_string())],
         );
         let host_id = store.insert_auto("hosts", host).unwrap();
-
         let vuln = UnifiedEntity::table_row(
             store.next_entity_id(),
             "vulns",
@@ -110,32 +98,25 @@ mod tests {
             vec![Value::text("v".to_string())],
         );
         let vuln_id = store.insert_auto("vulns", vuln).unwrap();
-
         store
             .add_cross_ref("hosts", host_id, "vulns", vuln_id, RefType::RelatedTo, 1.0)
             .unwrap();
-
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("vulns", &[vuln_id]).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
         assert_eq!(after, before);
         assert!(store.get_refs_to(vuln_id).is_empty());
     }
-
     #[test]
     fn test_expand_refs() {
         let store = UnifiedStore::new();
         let _ = store.get_or_create_collection("test");
-
         let a = UnifiedEntity::vector(store.next_entity_id(), "v", vec![0.1]);
         let a_id = store.insert_auto("test", a).unwrap();
-
         let b = UnifiedEntity::vector(store.next_entity_id(), "v", vec![0.2]);
         let b_id = store.insert_auto("test", b).unwrap();
-
         let c = UnifiedEntity::vector(store.next_entity_id(), "v", vec![0.3]);
         let c_id = store.insert_auto("test", c).unwrap();
-
         store
             .add_cross_ref("test", a_id, "test", b_id, RefType::SimilarTo, 0.9)
             .unwrap();
@@ -145,7 +126,6 @@ mod tests {
         let expanded = store.expand_refs(a_id, 2, None);
         assert_eq!(expanded.len(), 2);
     }
-
     #[test]
     fn test_query_all_collections() {
         let store = UnifiedStore::new();
@@ -155,7 +135,6 @@ mod tests {
                 UnifiedEntity::table_row(store.next_entity_id(), "hosts", 1, vec![]),
             )
             .unwrap();
-
         store
             .insert_auto(
                 "vulns",
@@ -165,7 +144,6 @@ mod tests {
         let results = store.query_all(|_| true);
         assert_eq!(results.len(), 2);
     }
-
     #[test]
     fn test_stats() {
         let store = UnifiedStore::new();
@@ -178,22 +156,18 @@ mod tests {
                 )
                 .unwrap();
         }
-
         let stats = store.stats();
         assert_eq!(stats.collection_count, 1);
         assert_eq!(stats.total_entities, 5);
     }
-
     struct FileGuard {
         path: PathBuf,
     }
-
     impl Drop for FileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
-
     fn temp_path(name: &str) -> (FileGuard, PathBuf) {
         let path =
             std::env::temp_dir().join(format!("rb_store_{}_{}.rdb", name, std::process::id()));
@@ -201,12 +175,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         (guard, path)
     }
-
     #[test]
     fn test_cross_refs_persist_file_mode() {
         let (_guard, path) = temp_path("file");
         let store = UnifiedStore::new();
-
         let row = UnifiedEntity::table_row(
             store.next_entity_id(),
             "hosts",
@@ -214,15 +186,12 @@ mod tests {
             vec![Value::text("10.0.0.1".to_string())],
         );
         let row_id = store.insert_auto("hosts", row).unwrap();
-
         let node =
             UnifiedEntity::graph_node(store.next_entity_id(), "host", "asset", HashMap::new());
         let node_id = store.insert_auto("graph", node).unwrap();
-
         let vector =
             UnifiedEntity::vector(store.next_entity_id(), "embeddings", vec![0.1, 0.2, 0.3]);
         let vector_id = store.insert_auto("embeddings", vector).unwrap();
-
         store
             .add_cross_ref("hosts", row_id, "graph", node_id, RefType::RowToNode, 1.0)
             .unwrap();
@@ -236,20 +205,16 @@ mod tests {
                 1.0,
             )
             .unwrap();
-
         store.save_to_file(&path).unwrap();
-
         let loaded = UnifiedStore::load_from_file(&path).unwrap();
         let refs = loaded.get_refs_from(row_id);
         assert!(refs.iter().any(|(id, kind, coll)| {
             *id == node_id && *kind == RefType::RowToNode && coll == "graph"
         }));
-
         let graph_refs = loaded.get_refs_from(node_id);
         assert!(graph_refs.iter().any(|(id, kind, coll)| {
             *id == vector_id && *kind == RefType::NodeToVector && coll == "embeddings"
         }));
-
         let expanded = loaded.expand_refs(row_id, 2, None);
         assert!(expanded
             .iter()
@@ -258,44 +223,34 @@ mod tests {
             .iter()
             .any(|(entity, depth, _)| { entity.id == vector_id && *depth == 2 }));
     }
-
     #[test]
     fn test_cross_refs_persist_paged_mode() {
         let (_guard, path) = temp_path("paged");
         let store = UnifiedStore::open(&path).unwrap();
-
         let row = UnifiedEntity::table_row(store.next_entity_id(), "hosts", 1, vec![]);
         let row_id = store.insert_auto("hosts", row).unwrap();
-
         let node =
             UnifiedEntity::graph_node(store.next_entity_id(), "host", "asset", HashMap::new());
         let node_id = store.insert_auto("graph", node).unwrap();
-
         store
             .add_cross_ref("hosts", row_id, "graph", node_id, RefType::RowToNode, 1.0)
             .unwrap();
-
         store.persist().unwrap();
-
         drop(store);
-
         let loaded = UnifiedStore::open(&path).unwrap();
         let refs = loaded.get_refs_from(row_id);
         assert!(refs.iter().any(|(id, kind, coll)| {
             *id == node_id && *kind == RefType::RowToNode && coll == "graph"
         }));
     }
-
     #[test]
     fn concurrent_insert_auto_and_persist_keep_paged_btree_consistent() {
         const WRITER_COUNT: usize = 4;
         const ROW_COUNT_PER_WRITER: usize = 150;
         const COLLECTION: &str = "red.control_events";
-
         let (_guard, path) = temp_path("concurrent_persist_2376");
         let store = Arc::new(UnifiedStore::open(&path).unwrap());
         let writers_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
         let persister = {
             let store = Arc::clone(&store);
             let writers_done = Arc::clone(&writers_done);
@@ -337,7 +292,6 @@ mod tests {
             .collect();
         errors.extend(persister.join().expect(""));
         assert!(errors.is_empty());
-
         store.persist().expect("");
         let row_count = WRITER_COUNT * ROW_COUNT_PER_WRITER;
         let btree = store
@@ -349,7 +303,6 @@ mod tests {
         assert_eq!(btree.count().expect(""), row_count);
         drop(btree);
         drop(Arc::try_unwrap(store).ok().expect(""));
-
         let reopened = UnifiedStore::open(&path).expect("");
         let reopened_count = reopened
             .get_collection(COLLECTION)
@@ -357,11 +310,9 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(reopened_count, row_count);
     }
-
     #[test]
     fn test_paged_mode_survives_multiple_reopens() {
         let (_guard, path) = temp_path("paged_multi_reopen");
-
         let store = UnifiedStore::open(&path).unwrap();
         store.set_config_tree(
             "system",
@@ -377,7 +328,6 @@ mod tests {
             .unwrap_or(0);
         assert!(initial >= 3);
         drop(store);
-
         let reopened = UnifiedStore::open(&path).unwrap();
         let first_reopen = reopened
             .get_collection("red.config")
@@ -385,7 +335,6 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(first_reopen, initial);
         drop(reopened);
-
         let reopened_again = UnifiedStore::open(&path).unwrap();
         let second_reopen = reopened_again
             .get_collection("red.config")
@@ -393,7 +342,6 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(second_reopen, initial);
     }
-
     #[test]
     fn set_config_tree_replaces_earlier_rows_for_the_same_key() {
         let store = UnifiedStore::new();
@@ -403,20 +351,17 @@ mod tests {
                 .map(|m| m.query_all(|_| true).len())
                 .unwrap_or(0)
         };
-
         store.set_config_tree("system", &crate::json!({ "pid": 1_u64, "os": "linux" }));
         let after_first = config_rows(&store);
         for pid in 2..=5_u64 {
             store.set_config_tree("system", &crate::json!({ "pid": pid, "os": "linux" }));
         }
-
         assert_eq!(config_rows(&store), after_first);
         assert_eq!(
             store.get_config("system.pid"),
             Some(reddb_types::Value::UnsignedInteger(5))
         );
     }
-
     #[test]
     fn set_config_tree_skips_keys_that_already_hold_the_value() {
         let store = UnifiedStore::new();
@@ -430,10 +375,8 @@ mod tests {
             ids
         };
         let before = ids_of(&store);
-
         store.set_config_tree("system", &crate::json!({ "os": "linux", "pid": 1_u64 }));
         assert_eq!(ids_of(&store), before);
-
         store.set_config_tree("system", &crate::json!({ "os": "linux", "pid": 2_u64 }));
         let after = ids_of(&store);
         assert_eq!(after.len(), before.len());
@@ -447,7 +390,6 @@ mod tests {
             Some(reddb_types::Value::text("linux"))
         );
     }
-
     fn add_duplicate_system_value(store: &UnifiedStore) {
         let mut row = UnifiedEntity::table_row(EntityId::new(0), "red.config", 0, vec![]);
         row.data = EntityData::Row(RowData::with_names(
@@ -456,7 +398,6 @@ mod tests {
         ));
         store.insert_auto("red.config", row).unwrap();
     }
-
     #[test]
     fn embedded_config_replacement_is_one_wal_publication_and_replays() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -504,7 +445,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn embedded_config_replacement_restores_old_value_when_wal_fails() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -538,7 +478,6 @@ mod tests {
             assert!(!UnifiedStore::deferred_store_wal_capture_active());
         }
     }
-
     #[test]
     fn embedded_system_config_batch_survives_interrupted_wal_publication() {
         const CHILD: &str = "REDDB_TEST_SYSTEM_CONFIG_CRASH_PATH";
@@ -614,23 +553,17 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_global_ids_unique_across_collections() {
         let store = UnifiedStore::new();
-
         let entity_a = UnifiedEntity::table_row(EntityId::new(0), "alpha", 1, vec![]);
         let entity_b = UnifiedEntity::table_row(EntityId::new(0), "beta", 1, vec![]);
-
         let id_a = store.insert_auto("alpha", entity_a).unwrap();
         let id_b = store.insert_auto("beta", entity_b).unwrap();
-
         assert_ne!(id_a, id_b);
-
         store
             .add_cross_ref("alpha", id_a, "beta", id_b, RefType::RelatedTo, 1.0)
             .unwrap();
-
         let expanded = store.expand_refs(id_a, 1, None);
         assert!(expanded.iter().any(|(entity, _, _)| entity.id == id_b));
     }

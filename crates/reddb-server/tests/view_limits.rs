@@ -46,7 +46,6 @@ fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
         count(&runtime, "SELECT MAX(n) AS c FROM v_twice"),
         Ok("12".into())
     );
-
     run(
         &runtime,
         "SET CONFIG stream.executor.max_materialized_rows = 1000",
@@ -69,7 +68,6 @@ fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
         count(&runtime, "SELECT n AS c FROM v_twice ORDER BY n").expect_err("too many rows");
     assert!(error.contains("1000"));
     drop(runtime);
-
     std::env::set_var("RED_MAX_QUERY_DURATION_MS", "1");
     let runtime = runtime_with_rows();
     let error = count(&runtime, "SELECT MAX(n) AS c FROM v_twice").expect_err("too slow");

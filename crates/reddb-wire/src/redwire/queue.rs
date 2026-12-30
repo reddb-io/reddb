@@ -27,7 +27,6 @@ impl QueueWaitParseError {
             Self::MissingConsumer => "queue_wait_missing_consumer",
         }
     }
-
     pub fn message(&self) -> &'static str {
         match self {
             Self::NotJson => "QueueWaitOpen payload must be JSON",
@@ -181,7 +180,6 @@ pub const WAIT_FAILED_CODE: &str = "queue_wait_failed";
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn queue_wait_open_applies_defaults() {
         let req = parse_queue_wait_open(br#"{"queue":"jobs","consumer":"w1"}"#).unwrap();
@@ -191,7 +189,6 @@ mod tests {
         assert_eq!(req.count, 1);
         assert_eq!(req.wait_ms, 0);
     }
-
     #[test]
     fn queue_wait_open_rejects_missing_required_fields() {
         assert_eq!(
@@ -203,7 +200,6 @@ mod tests {
             Err(QueueWaitParseError::MissingConsumer)
         );
     }
-
     #[test]
     fn queue_wait_open_builder_round_trips_request() {
         let request = QueueWaitOpenRequest {
@@ -219,7 +215,6 @@ mod tests {
         assert_eq!(frame.stream_id, 3);
         assert_eq!(parse_queue_wait_open(&frame.payload).unwrap(), request);
     }
-
     #[test]
     fn timeout_payload_has_distinct_outcome() {
         let bytes = build_queue_wait_timeout_payload("jobs", 5000);
@@ -228,7 +223,6 @@ mod tests {
         assert_eq!(value["queue"], "jobs");
         assert_eq!(value["wait_ms"], 5000);
     }
-
     #[test]
     fn queue_wait_frames_echo_open_stream() {
         let event =
@@ -236,12 +230,10 @@ mod tests {
         assert_eq!(event.kind, MessageKind::QueueEventPush);
         assert_eq!(event.correlation_id, 99);
         assert_eq!(event.stream_id, 7);
-
         let timeout = build_queue_wait_timeout_frame(99, 7, "jobs", 5000).unwrap();
         assert_eq!(timeout.kind, MessageKind::QueueWaitTimeout);
         assert_eq!(timeout.correlation_id, 99);
         assert_eq!(timeout.stream_id, 7);
-
         let error = build_queue_wait_error_frame(99, 7, WAIT_CANCELLED_CODE, "cancelled").unwrap();
         assert_eq!(error.kind, MessageKind::StreamError);
         assert_eq!(error.correlation_id, 99);

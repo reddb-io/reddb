@@ -77,11 +77,9 @@ impl<T> Tainted<T> {
     pub fn new(value: T) -> Self {
         Self(value)
     }
-
     pub fn expose_secret(&self) -> &T {
         &self.0
     }
-
     pub fn into_inner(self) -> T {
         self.0
     }
@@ -95,7 +93,6 @@ impl<T: fmt::Debug> fmt::Debug for Tainted<T> {
 
 impl Tainted<String> {
     pub const MAX_ESCAPED_LEN: usize = 8 * 1024;
-
     pub fn escape_for(&self, boundary: Boundary) -> Result<EscapedFor, EscapeError> {
         let escaped = match boundary {
             Boundary::HttpHeader | Boundary::GrpcMetadata => escape_http_header(&self.0),
@@ -226,11 +223,9 @@ impl ParsedConnString {
             },
         }
     }
-
     pub fn into_connection_target(self) -> ConnectionTarget {
         self.target
     }
-
     pub fn as_connection_target(&self) -> &ConnectionTarget {
         &self.target
     }
@@ -284,7 +279,6 @@ pub enum TaintedTarget<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn header_strip_crlf_nul_tab() {
         let t = Tainted::<String>::from("v1\r\nX-Forged: yes\0\there");
@@ -296,7 +290,6 @@ mod tests {
         assert!(!e.as_str().contains('\t'));
         assert_eq!(e.as_str(), "v1X-Forged: yeshere");
     }
-
     #[test]
     fn grpc_metadata_matches_http_header_contract() {
         let payload = "alice\r\nx-trace-id: forged";
@@ -308,7 +301,6 @@ mod tests {
             .unwrap();
         assert_eq!(h.as_str(), g.as_str());
     }
-
     #[test]
     fn log_field_percent_encodes_control_bytes() {
         let t = Tainted::<String>::from(
@@ -331,7 +323,6 @@ mod tests {
         assert!(s.contains("%1B"));
         assert!(s.contains("%7F"));
     }
-
     #[test]
     fn audit_and_json_pass_through() {
         let raw = "alice\nbob";
@@ -342,7 +333,6 @@ mod tests {
         assert_eq!(a.boundary(), Boundary::AuditField);
         assert_eq!(j.boundary(), Boundary::JsonValue);
     }
-
     #[test]
     fn audit_safe_log_field_strips_crlf() {
         let evil = "alice\nlevel=ERROR cluster_breach=true";
@@ -351,7 +341,6 @@ mod tests {
         assert!(!rendered.contains('\r'));
         assert!(rendered.contains("%0A"));
     }
-
     #[test]
     fn audit_safe_log_field_matches_log_field_boundary() {
         let evil = "user\rname\nrow=1\0nul\x1Besc\x7Fdel";
@@ -362,14 +351,12 @@ mod tests {
             .into_string();
         assert_eq!(helper, typed);
     }
-
     #[test]
     fn tainted_is_not_display() {
         let t = Tainted::from("alice\nbob");
         let dbg = format!("{:?}", t);
         assert!(dbg.contains("\\n"));
     }
-
     #[test]
     fn parser_round_trip_grpc() {
         let parsed = ConnStringSanitizer::parse("grpc://node-1:55055").unwrap();
@@ -382,7 +369,6 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn parser_round_trip_redwire() {
         let parsed = ConnStringSanitizer::parse("reds://example.com:9999").unwrap();
@@ -395,13 +381,11 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn parser_into_connection_target_compat() {
         let parsed = ConnStringSanitizer::parse("memory://").unwrap();
         assert_eq!(parsed.into_connection_target(), ConnectionTarget::Memory);
     }
-
     #[test]
     fn escape_too_long_surfaces_typed_error() {
         let big = "a".repeat(Tainted::<String>::MAX_ESCAPED_LEN + 1);

@@ -267,7 +267,6 @@ fn every_group_gets_a_message_that_was_pushed_to_the_front() {
         run(&rt, 2, "QUEUE LPUSH q 'alone'");
         assert_eq!(take(&rt, "q", "g"), ["alone"]);
         assert_eq!(take(&rt, "q", "h"), ["alone"]);
-
         run(&rt, 2, &format!("CREATE QUEUE w LEASE_DURABILITY {lease}"));
         run(&rt, 2, "QUEUE GROUP CREATE w g");
         push(&rt, 2, "w", &["1"]);

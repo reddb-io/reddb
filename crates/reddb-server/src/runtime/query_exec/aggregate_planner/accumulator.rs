@@ -76,7 +76,6 @@ impl GroupAccumulator {
             slots: aggregates.iter().map(|a| Slot::for_op(a.op)).collect(),
         }
     }
-
     pub(super) fn accumulate(&mut self, aggregates: &[AggregateExpr], inputs: &[Value]) {
         for (slot, expr) in self.slots.iter_mut().zip(aggregates.iter()) {
             match slot {
@@ -135,7 +134,6 @@ impl GroupAccumulator {
             }
         }
     }
-
     pub(super) fn finalize(self) -> impl ExactSizeIterator<Item = Value> {
         note_materialized();
         self.slots.into_iter().map(|slot| match slot {
@@ -202,7 +200,6 @@ fn update_extreme(current: &mut Option<Value>, candidate: &Value, target: std::c
 mod tests {
     use super::super::super::aggregate_value_to_f64;
     use reddb_types::Value;
-
     #[test]
     fn decimal_sum_agrees_with_the_legacy_aggregate_path() {
         let cases = [
@@ -227,12 +224,10 @@ mod tests {
             assert_eq!(aggregate_value_to_f64(&value), expected);
         }
     }
-
     enum Expected {
         Number(Option<f64>),
         Nan,
     }
-
     #[test]
     fn planner_and_legacy_agree_on_the_complete_value_matrix() {
         let cases = [
@@ -255,7 +250,6 @@ mod tests {
             (Value::Text("not numeric".into()), Expected::Number(None)),
             (Value::Null, Expected::Number(None)),
         ];
-
         for (value, expected) in cases {
             let converted = aggregate_value_to_f64(&value);
             match expected {
@@ -266,7 +260,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn decimal_aggregation_matches_the_rendered_value() {
         assert_eq!(

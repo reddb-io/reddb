@@ -19,7 +19,6 @@ impl SnapshotCache {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn try_reuse(&self) -> Option<SnapshotId> {
         let global = GLOBAL_COMPLETION_COUNTER.load(Ordering::Acquire);
         if global == self.last_seen_counter {
@@ -28,17 +27,14 @@ impl SnapshotCache {
             None
         }
     }
-
     pub fn cache(&mut self, snapshot: SnapshotId) {
         self.cached = Some(snapshot);
         self.last_seen_counter = GLOBAL_COMPLETION_COUNTER.load(Ordering::Acquire);
     }
-
     pub fn invalidate(&mut self) {
         self.cached = None;
         self.last_seen_counter = 0;
     }
-
     pub fn staleness(&self) -> u64 {
         let global = GLOBAL_COMPLETION_COUNTER.load(Ordering::Acquire);
         global.saturating_sub(self.last_seen_counter)

@@ -81,7 +81,6 @@ pub fn resolved_contract_columns(
             })
             .collect());
     }
-
     contract
         .declared_columns
         .iter()

@@ -157,14 +157,12 @@ impl<'a> Parser<'a> {
     pub fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         self.parse_expr_prec(0)
     }
-
     pub(crate) fn parse_expr_with_min_precedence(
         &mut self,
         min_prec: u8,
     ) -> Result<Expr, ParseError> {
         self.parse_expr_prec(min_prec)
     }
-
     pub(super) fn parse_comparison_rhs(
         &mut self,
         min_prec: u8,
@@ -192,7 +190,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_expr_suffix(left, min_prec)
     }
-
     fn parse_expr_prec(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
         self.enter_depth()?;
         let result = (|| {
@@ -202,7 +199,6 @@ impl<'a> Parser<'a> {
         self.exit_depth();
         result
     }
-
     fn parse_expr_suffix(&mut self, mut left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
         let max_infix_chain = self.depth.max_depth.saturating_mul(8).max(1);
         let mut infix_chain = 0usize;
@@ -376,7 +372,6 @@ impl<'a> Parser<'a> {
         }
         Ok(left)
     }
-
     fn parse_expr_unary(&mut self) -> Result<Expr, ParseError> {
         match self.peek() {
             Token::Not => {
@@ -408,10 +403,8 @@ impl<'a> Parser<'a> {
             _ => self.parse_expr_factor(),
         }
     }
-
     fn parse_expr_factor(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
-
         if self.allow_exists && self.consume(&Token::Exists)? {
             self.expect(Token::LParen)?;
             self.allow_exists = false;
@@ -496,7 +489,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ARRAY"))
             && matches!(self.peek_next()?, Token::LBracket)
         {
@@ -532,7 +524,6 @@ impl<'a> Parser<'a> {
             let (index, span) = self.parse_question_param_index()?;
             return Ok(Expr::Parameter { index, span });
         }
-
         if self.consume(&Token::Dollar)? {
             if let Token::Integer(n) = *self.peek() {
                 crate::bail_if!(
@@ -607,7 +598,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if let Some(name) = keyword_function_name(self.peek()) {
             if matches!(self.peek_next()?, Token::LParen) {
                 self.advance()?;
@@ -621,9 +611,7 @@ impl<'a> Parser<'a> {
             if !quoted && keyword.eq_ignore_ascii_case("CASE") {
                 return self.parse_case_expr(start);
             }
-
             let saved_name = self.expect_ident()?;
-
             if let Token::String(text) = self.peek() {
                 let keyword = folded.as_deref().unwrap_or(&saved_name);
                 if !quoted
@@ -651,7 +639,6 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Token::LParen) {
                 return self.parse_function_call_expr_with_name(start, saved_name);
             }
-
             if let Some(function_name) = (!quoted)
                 .then(|| bare_zero_arg_function_name(&saved_name))
                 .flatten()
@@ -698,7 +685,6 @@ impl<'a> Parser<'a> {
             span: Span::new(start, end),
         })
     }
-
     fn parse_dollar_ref_path(&mut self) -> Result<String, ParseError> {
         let mut path = self.expect_ident_or_keyword()?;
         while self.consume(&Token::Dot)? {
@@ -707,7 +693,6 @@ impl<'a> Parser<'a> {
         }
         Ok(path)
     }
-
     fn parse_function_call_expr_with_name(
         &mut self,
         start: crate::lexer::Position,
@@ -781,14 +766,12 @@ impl<'a> Parser<'a> {
         }
         Ok(call)
     }
-
     fn parse_function_call_expr_with_name_inner(
         &mut self,
         start: crate::lexer::Position,
         function_name: String,
     ) -> Result<Expr, ParseError> {
         self.expect(Token::LParen)?;
-
         if function_name.eq_ignore_ascii_case("ARRAY") && self.check(&Token::Select) {
             let query = self.parse_select_query()?;
             self.expect(Token::RParen)?;
@@ -934,7 +917,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if matches!(function_name.to_ascii_uppercase().as_str(), "COUNT" | "SUM")
             && self.consume(&Token::Distinct)?
         {
@@ -946,7 +928,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if function_name.eq_ignore_ascii_case("COUNT") && self.consume(&Token::Star)? {
             self.expect(Token::RParen)?;
             let end = self.position();
@@ -981,7 +962,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         let mut args = Vec::new();
         if !self.check(&Token::RParen) {
             loop {
@@ -1007,7 +987,6 @@ impl<'a> Parser<'a> {
             span: Span::new(start, end),
         })
     }
-
     fn cast_expr(&self, start: crate::lexer::Position, inner: Expr, target: DataType) -> Expr {
         let span = Span::new(start, self.position());
         if target == DataType::Text && sql_local_timestamp_result(&inner) {
@@ -1033,14 +1012,12 @@ impl<'a> Parser<'a> {
             span,
         }
     }
-
     fn parse_cast_expression(
         &mut self,
         mut inner: Expr,
         start: crate::lexer::Position,
     ) -> Result<Expr, ParseError> {
         use reddb_types::sql_array::{ARRAY_CAST, ARRAY_CONSTRUCTOR};
-
         let sql_type = self.parse_sql_base_type_name()?;
         let target = DataType::from_sql_type_name(&sql_type).ok_or_else(|| {
             let type_name = sql_type.to_string();
@@ -1081,7 +1058,6 @@ impl<'a> Parser<'a> {
         }
         Ok(self.cast_expr(start, inner, target))
     }
-
     fn parse_collation_name(&mut self) -> Result<String, ParseError> {
         let quoted = matches!(self.peek(), Token::QuotedIdent(_));
         let mut name = self.expect_ident()?;
@@ -1097,7 +1073,6 @@ impl<'a> Parser<'a> {
         }
         Ok(name)
     }
-
     fn parse_geo_column_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
         let mut segments = vec![self.expect_spatial_column_segment()?];
@@ -1117,7 +1092,6 @@ impl<'a> Parser<'a> {
             span: Span::new(start, self.position()),
         })
     }
-
     fn parse_polygon_vertex_args(&mut self) -> Result<Vec<Expr>, ParseError> {
         let pos = self.position();
         let mut args = Vec::new();
@@ -1140,7 +1114,6 @@ impl<'a> Parser<'a> {
         }
         Ok(args)
     }
-
     fn parse_polygon_coordinate(&mut self) -> Result<Expr, ParseError> {
         const ABOVE_ADDITIVE: u8 = 70;
         let start = self.position();
@@ -1153,7 +1126,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_expr_prec(ABOVE_ADDITIVE)
     }
-
     fn polygon_coordinate_is_numeric(&mut self) -> Result<bool, ParseError> {
         if matches!(self.peek(), Token::Float(_) | Token::Integer(_)) {
             return Ok(true);
@@ -1166,7 +1138,6 @@ impl<'a> Parser<'a> {
         }
         Ok(false)
     }
-
     fn parse_config_kv_arg(&mut self, start: crate::lexer::Position) -> Result<Expr, ParseError> {
         let mut is_expression_start = matches!(
             self.peek(),
@@ -1194,7 +1165,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_expr_prec(0)
     }
-
     fn lift_to_window_call(
         &mut self,
         start: crate::lexer::Position,
@@ -1233,13 +1203,10 @@ impl<'a> Parser<'a> {
             span: Span::new(start, end),
         })
     }
-
     fn parse_over_clause(&mut self) -> Result<crate::ast::WindowSpec, ParseError> {
         self.expect(Token::Over)?;
         self.expect(Token::LParen)?;
-
         let mut spec = crate::ast::WindowSpec::default();
-
         if self.consume(&Token::Partition)? {
             self.expect(Token::By)?;
             loop {
@@ -1249,7 +1216,6 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
             loop {
@@ -1283,15 +1249,12 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-
         if matches!(self.peek(), Token::Rows | Token::Range) {
             spec.frame = Some(self.parse_window_frame()?);
         }
-
         self.expect(Token::RParen)?;
         Ok(spec)
     }
-
     fn parse_window_frame(&mut self) -> Result<crate::ast::WindowFrame, ParseError> {
         let unit = if self.consume(&Token::Rows)? {
             crate::ast::WindowFrameUnit::Rows
@@ -1303,7 +1266,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         };
-
         if self.consume(&Token::Between)? {
             let start = self.parse_window_frame_bound()?;
             self.expect(Token::And)?;
@@ -1322,7 +1284,6 @@ impl<'a> Parser<'a> {
             })
         }
     }
-
     fn parse_window_frame_bound(&mut self) -> Result<crate::ast::WindowFrameBound, ParseError> {
         use crate::ast::WindowFrameBound;
         if self.consume(&Token::Unbounded)? {
@@ -1353,7 +1314,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_case_expr(&mut self, start: crate::lexer::Position) -> Result<Expr, ParseError> {
         self.advance()?;
         let selector = if matches!(self.peek(), Token::Ident(id) if id.eq_ignore_ascii_case("WHEN"))
@@ -1416,10 +1376,8 @@ impl<'a> Parser<'a> {
             span: Span::new(start, end),
         })
     }
-
     fn parse_trim_expr_args(&mut self) -> Result<(String, Vec<Expr>), ParseError> {
         let mut function_name = "TRIM".to_string();
-
         if self.consume_ident_ci("LEADING")? {
             function_name = "LTRIM".to_string();
         } else if self.consume_ident_ci("TRAILING")? {
@@ -1427,27 +1385,21 @@ impl<'a> Parser<'a> {
         } else if self.consume_ident_ci("BOTH")? {
             function_name = "TRIM".to_string();
         }
-
         if self.consume(&Token::From)? {
             let source = self.parse_expr_prec(0)?;
             return Ok((function_name, vec![source]));
         }
-
         let first = self.parse_expr_prec(0)?;
-
         if self.consume(&Token::Comma)? {
             let second = self.parse_expr_prec(0)?;
             return Ok((function_name, vec![first, second]));
         }
-
         if self.consume(&Token::From)? {
             let source = self.parse_expr_prec(0)?;
             return Ok((function_name, vec![source, first]));
         }
-
         Ok((function_name, vec![first]))
     }
-
     fn parse_position_expr_args(&mut self) -> Result<Vec<Expr>, ParseError> {
         let needle = self.parse_expr_prec(35)?;
         if !self.consume(&Token::Comma)? {
@@ -1456,10 +1408,8 @@ impl<'a> Parser<'a> {
         let haystack = self.parse_expr_prec(0)?;
         Ok(vec![needle, haystack])
     }
-
     fn parse_substring_expr_args(&mut self) -> Result<Vec<Expr>, ParseError> {
         let source = self.parse_expr_prec(0)?;
-
         if self.consume(&Token::Comma)? {
             let mut args = vec![source];
             loop {
@@ -1470,7 +1420,6 @@ impl<'a> Parser<'a> {
             }
             return Ok(args);
         }
-
         if self.consume(&Token::From)? {
             let start = self.parse_expr_prec(0)?;
             if self.consume(&Token::For)? {
@@ -1479,7 +1428,6 @@ impl<'a> Parser<'a> {
             }
             return Ok(vec![source, start]);
         }
-
         if self.consume(&Token::For)? {
             let count = self.parse_expr_prec(0)?;
             if self.consume(&Token::From)? {
@@ -1488,17 +1436,13 @@ impl<'a> Parser<'a> {
             }
             return Ok(vec![source, Expr::lit(Value::Integer(1)), count]);
         }
-
         Ok(vec![source])
     }
-
     fn try_parse_postfix(&mut self, left: Expr) -> Result<(Expr, bool), ParseError> {
         let start = self.span_start_of(&left);
-
         if self.check(&Token::Is) {
             return self.parse_is_predicate(left).map(|expr| (expr, true));
         }
-
         let not_like = self.check(&Token::Not)
             && match self.peek_next()? {
                 Token::Like => true,
@@ -1518,7 +1462,6 @@ impl<'a> Parser<'a> {
                 .parse_like_predicate("ILIKE", left, not_like)
                 .map(|expr| (expr, true));
         }
-
         if matches!(self.peek(), Token::Not) {
             self.advance()?;
             crate::bail_if!(
@@ -1530,10 +1473,8 @@ impl<'a> Parser<'a> {
             );
             return self.parse_between_or_in_postfix(left, start, true);
         }
-
         self.parse_between_or_in_postfix(left, start, false)
     }
-
     pub(super) fn parse_like_predicate(
         &mut self,
         name: &str,
@@ -1557,7 +1498,6 @@ impl<'a> Parser<'a> {
             predicate
         })
     }
-
     pub(super) fn peek_distinctness_comparison(&mut self) -> Result<Option<BinOp>, ParseError> {
         if !self.check(&Token::Is) {
             return Ok(None);
@@ -1573,7 +1513,6 @@ impl<'a> Parser<'a> {
             _ => Ok(None),
         }
     }
-
     pub(super) fn parse_is_predicate(&mut self, left: Expr) -> Result<Expr, ParseError> {
         let start = self.span_start_of(&left);
         self.expect(Token::Is)?;
@@ -1631,7 +1570,6 @@ impl<'a> Parser<'a> {
             span: Span::new(start, self.position()),
         })
     }
-
     fn parse_between_or_in_postfix(
         &mut self,
         left: Expr,
@@ -1684,7 +1622,6 @@ impl<'a> Parser<'a> {
                 true,
             ));
         }
-
         crate::bail_if!(
             negated,
             ParseError::new(
@@ -1694,7 +1631,6 @@ impl<'a> Parser<'a> {
         );
         Ok((left, false))
     }
-
     fn peek_binop(&self) -> Option<(BinOp, u8)> {
         let op = match self.peek() {
             Token::Or => BinOp::Or,
@@ -1715,7 +1651,6 @@ impl<'a> Parser<'a> {
         };
         Some((op, op.precedence()))
     }
-
     fn span_start_of(&self, expr: &Expr) -> crate::lexer::Position {
         let s = expr.span();
         if s.is_synthetic() {
@@ -1724,7 +1659,6 @@ impl<'a> Parser<'a> {
             s.start
         }
     }
-
     fn span_end_of(&self, expr: &Expr) -> crate::lexer::Position {
         let s = expr.span();
         if s.is_synthetic() {
@@ -1739,13 +1673,11 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
     use crate::ast::FieldRef;
-
     fn parse(input: &str) -> Expr {
         let mut parser = Parser::new(input).expect("");
         let expr = parser.parse_expr().expect("");
         expr
     }
-
     #[test]
     fn literal_integer() {
         let e = parse("42");
@@ -1757,7 +1689,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn literal_float() {
         let e = parse("3.14");
@@ -1769,7 +1700,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn literal_string() {
         let e = parse("'hello'");
@@ -1781,7 +1711,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn literal_booleans_and_null() {
         assert!(matches!(
@@ -1806,7 +1735,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn bare_column() {
         let e = parse("user_id");
@@ -1820,7 +1748,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn arithmetic_precedence_mul_over_add() {
         let e = parse("a + b * c");
@@ -1836,7 +1763,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn arithmetic_left_associativity() {
         let e = parse("a - b - c");
@@ -1852,7 +1778,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn parenthesised_override() {
         let e = parse("(a + b) * c");
@@ -1868,7 +1793,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn comparison_binds_weaker_than_arith() {
         let e = parse("a + 1 = b - 2");
@@ -1884,7 +1808,6 @@ mod tests {
         assert!(matches!(*lhs, Expr::BinaryOp { op: BinOp::Add, .. }));
         assert!(matches!(*rhs, Expr::BinaryOp { op: BinOp::Sub, .. }));
     }
-
     #[test]
     fn and_binds_tighter_than_or() {
         let e = parse("a OR b AND c");
@@ -1896,7 +1819,6 @@ mod tests {
         };
         assert!(matches!(*rhs, Expr::BinaryOp { op: BinOp::And, .. }));
     }
-
     #[test]
     fn unary_negation() {
         let e = parse("-a");
@@ -1907,7 +1829,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn unary_not() {
         let e = parse("NOT a");
@@ -1918,7 +1839,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn concat_operator() {
         let e = parse("'hello' || name");
@@ -1929,7 +1849,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn cast_expr() {
         let e = parse("CAST(age AS TEXT)");
@@ -1938,7 +1857,6 @@ mod tests {
         };
         assert_eq!(target, DataType::Text);
     }
-
     #[test]
     fn case_expr() {
         let e = parse("CASE WHEN a = 1 THEN 'one' WHEN a = 2 THEN 'two' ELSE 'other' END");
@@ -1951,7 +1869,6 @@ mod tests {
         assert_eq!(branches.len(), 2);
         assert!(else_.is_some());
     }
-
     #[test]
     fn simple_case_desugars_to_equality() {
         let e = parse("CASE id WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'many' END");
@@ -1971,19 +1888,16 @@ mod tests {
             assert!(matches!(**lhs, Expr::Column { .. }));
         }
     }
-
     #[test]
     fn is_null_postfix() {
         let e = parse("name IS NULL");
         assert!(matches!(e, Expr::IsNull { negated: false, .. }));
     }
-
     #[test]
     fn is_not_null_postfix() {
         let e = parse("name IS NOT NULL");
         assert!(matches!(e, Expr::IsNull { negated: true, .. }));
     }
-
     #[test]
     fn between_with_columns() {
         let e = parse("temp BETWEEN min_t AND max_t");
@@ -2002,7 +1916,6 @@ mod tests {
         assert!(matches!(*low, Expr::Column { .. }));
         assert!(matches!(*high, Expr::Column { .. }));
     }
-
     #[test]
     fn not_between_negates() {
         let e = parse("temp NOT BETWEEN 0 AND 100");
@@ -2010,7 +1923,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn in_list_literal() {
         let e = parse("status IN (1, 2, 3)");
@@ -2023,7 +1935,6 @@ mod tests {
         assert!(!negated);
         assert_eq!(values.len(), 3);
     }
-
     #[test]
     fn not_in_list() {
         let e = parse("status NOT IN (1, 2)");
@@ -2031,7 +1942,6 @@ mod tests {
             panic!();
         };
     }
-
     #[test]
     fn function_call_with_args() {
         let e = parse("UPPER(name)");
@@ -2041,7 +1951,6 @@ mod tests {
         assert_eq!(name, "UPPER");
         assert_eq!(args.len(), 1);
     }
-
     #[test]
     fn nested_function_call() {
         let e = parse("COALESCE(a, UPPER(b))");
@@ -2052,7 +1961,6 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert!(matches!(&args[1], Expr::FunctionCall { .. }));
     }
-
     #[test]
     fn duration_literal_parses_as_text() {
         let e = parse("time_bucket(5m)");
@@ -2065,7 +1973,6 @@ mod tests {
             matches!(&args[0], Expr::Literal { value: Value::Text(s), .. } if s.as_ref() == "5m")
         );
     }
-
     #[test]
     fn placeholder_dollar_one() {
         let e = parse("$1");
@@ -2074,7 +1981,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn placeholder_dollar_n() {
         let e = parse("$7");
@@ -2083,7 +1989,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn placeholder_in_string_literal_is_text() {
         let e = parse("'$1'");
@@ -2095,7 +2000,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn placeholder_in_comparison() {
         let e = parse("id = $1");
@@ -2107,7 +2011,6 @@ mod tests {
         };
         assert!(matches!(*rhs, Expr::Parameter { index: 0, .. }));
     }
-
     #[test]
     fn some_quantifier_keeps_quoted_function_calls() {
         for (sql, quantified) in [("id = SOME($1)", true), (r#"id = "SOME"($1)"#, false)] {
@@ -2115,7 +2018,6 @@ mod tests {
                 panic!();
             };
             assert_eq!(rhs.any_array_operand().is_some(), quantified);
-
             let mut parser = Parser::new(sql).expect("");
             let crate::ast::Filter::CompareExpr { rhs, .. } = parser.parse_filter().expect("")
             else {
@@ -2124,14 +2026,12 @@ mod tests {
             assert_eq!(rhs.any_array_operand().is_some(), quantified);
         }
     }
-
     #[test]
     fn placeholder_zero_rejected() {
         let mut parser = Parser::new("$0").expect("");
         let err = parser.parse_expr().unwrap_err();
         assert!(err.to_string().contains("placeholder"));
     }
-
     #[test]
     fn placeholder_question_single() {
         let e = parse("?");
@@ -2140,7 +2040,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn placeholder_question_numbered() {
         let e = parse("?7");
@@ -2149,14 +2048,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn placeholder_question_numbered_zero_rejected() {
         let mut parser = Parser::new("?0").expect("");
         let err = parser.parse_expr().unwrap_err();
         assert!(err.to_string().contains("placeholder"));
     }
-
     #[test]
     fn placeholder_question_left_to_right() {
         let e = parse("id = ? AND name = ?");
@@ -2188,7 +2085,6 @@ mod tests {
         };
         assert!(matches!(*r2, Expr::Parameter { index: 1, .. }));
     }
-
     #[test]
     fn placeholder_question_in_string_literal_is_text() {
         let e = parse("'?'");
@@ -2200,21 +2096,18 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn placeholder_mixing_question_then_dollar_rejected() {
         let mut parser = Parser::new("id = ? AND x = $2").expect("");
         let err = parser.parse_expr().err().expect("");
         assert!(err.to_string().contains("mix"));
     }
-
     #[test]
     fn placeholder_mixing_dollar_then_question_rejected() {
         let mut parser = Parser::new("id = $1 AND x = ?").expect("");
         let err = parser.parse_expr().err().expect("");
         assert!(err.to_string().contains("mix"));
     }
-
     #[test]
     fn placeholder_question_in_comment_ignored() {
         let mut parser = Parser::new("-- ? ignored\n  ?").expect("");
@@ -2224,7 +2117,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn unary_plus_is_noop() {
         let e = parse("+42");
@@ -2236,13 +2128,11 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn parenthesised_select_becomes_subquery_expr() {
         let e = parse("(SELECT 1)");
         assert!(matches!(e, Expr::Subquery { .. }));
     }
-
     #[test]
     fn qualified_columns_keep_the_first_segment_and_preserve_case() {
         for (input, table, column) in [
@@ -2274,7 +2164,6 @@ mod tests {
             assert!(crate::parse(&format!("SELECT {invalid}")).is_err());
         }
     }
-
     #[test]
     fn indexed_document_paths_keep_qualifiers_and_sql_subscripts() {
         for (input, table, column) in [
@@ -2318,7 +2207,6 @@ mod tests {
             assert!(crate::parse(&format!("SELECT {input}")).is_err());
         }
     }
-
     #[test]
     fn indexed_document_paths_in_queries() {
         for prefix in ["", "body."] {
@@ -2330,7 +2218,6 @@ mod tests {
             crate::parse(&sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
         }
     }
-
     #[test]
     fn unquoted_keywords_keep_unicode_uppercase_mappings() {
         assert!(matches!(
@@ -2340,7 +2227,6 @@ mod tests {
         assert!(matches!(parse("timeſtamp '2026-01-01'"),
             Expr::FunctionCall { name, .. } if name == "__SQL_LOCAL_TIMESTAMP"));
     }
-
     #[test]
     fn bare_zero_arg_current_functions_parse_as_calls() {
         for (input, expected) in [
@@ -2357,7 +2243,6 @@ mod tests {
             assert!(args.is_empty());
         }
     }
-
     #[test]
     fn keyword_function_names_parse_as_calls() {
         for (input, expected_len) in [
@@ -2375,7 +2260,6 @@ mod tests {
             assert_eq!(args.len(), expected_len);
         }
     }
-
     #[test]
     fn count_distinct_lowers_to_count_distinct_function() {
         let e = parse("COUNT(DISTINCT user_id)");
@@ -2385,7 +2269,6 @@ mod tests {
         assert_eq!(name, "COUNT_DISTINCT");
         assert_eq!(args.len(), 1);
     }
-
     #[test]
     fn dollar_secret_and_config_refs_become_function_calls() {
         for (input, expected_name, expected_key) in [
@@ -2410,7 +2293,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn dollar_ref_rejects_unknown_namespace() {
         let mut parser = Parser::new("$tenant.id").expect("");
@@ -2419,7 +2301,6 @@ mod tests {
             .expect_err("unknown namespace should fail");
         assert!(err.to_string().contains("unknown $ reference"));
     }
-
     #[test]
     fn config_and_kv_bare_path_args_lowercase_to_text() {
         let e = parse("CONFIG(AI.Default.Provider, 'openai')");
@@ -2437,7 +2318,6 @@ mod tests {
             &args[1],
             Expr::Literal { value: Value::Text(provider), .. } if provider.as_ref() == "openai"
         ));
-
         let e = parse("KV(cfg, default.role, LOWER(name))");
         let Expr::FunctionCall { name, args, .. } = e else {
             panic!();
@@ -2453,7 +2333,6 @@ mod tests {
         ));
         assert!(matches!(&args[2], Expr::FunctionCall { name, .. } if name == "LOWER"));
     }
-
     #[test]
     fn cast_rejects_unknown_type_name() {
         let mut parser = Parser::new("CAST(age AS BOGUS_TYPE)").expect("");
@@ -2462,7 +2341,6 @@ mod tests {
             .expect_err("unknown cast target should fail");
         assert!(err.to_string().contains("unknown type name"));
     }
-
     #[test]
     fn trim_position_and_substring_sql_forms_lower_to_function_args() {
         let e = parse("TRIM(LEADING 'x' FROM name)");
@@ -2471,34 +2349,29 @@ mod tests {
         };
         assert_eq!(name, "LTRIM");
         assert_eq!(args.len(), 2);
-
         let e = parse("TRIM(TRAILING FROM name)");
         let Expr::FunctionCall { name, args, .. } = e else {
             panic!();
         };
         assert_eq!(name, "RTRIM");
         assert_eq!(args.len(), 1);
-
         let e = parse("POSITION('x' IN name)");
         let Expr::FunctionCall { name, args, .. } = e else {
             panic!();
         };
         assert_eq!(name, "POSITION");
         assert_eq!(args.len(), 2);
-
         let e = parse("POSITION('x', name)");
         let Expr::FunctionCall { args, .. } = e else {
             panic!();
         };
         assert_eq!(args.len(), 2);
-
         let e = parse("SUBSTRING(name FROM 2 FOR 3)");
         let Expr::FunctionCall { name, args, .. } = e else {
             panic!();
         };
         assert_eq!(name, "SUBSTRING");
         assert_eq!(args.len(), 3);
-
         let e = parse("SUBSTRING(name FOR 3)");
         let Expr::FunctionCall { args, .. } = e else {
             panic!();
@@ -2512,7 +2385,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn postfix_in_accepts_subquery_and_empty_list() {
         let e = parse("id IN (SELECT user_id FROM users)");
@@ -2520,21 +2392,18 @@ mod tests {
             panic!();
         };
         assert!(matches!(&values[..], [Expr::Subquery { .. }]));
-
         let e = parse("id IN ()");
         let Expr::InList { values, .. } = e else {
             panic!();
         };
         assert!(values.is_empty());
     }
-
     #[test]
     fn postfix_not_requires_between_or_in() {
         let mut parser = Parser::new("status NOT NULL").expect("");
         let err = parser.parse_expr().expect_err("postfix NOT should fail");
         assert!(err.to_string().contains("BETWEEN or IN"));
     }
-
     #[test]
     fn case_reports_missing_then_end_and_empty_branch() {
         for input in [
@@ -2546,7 +2415,6 @@ mod tests {
             assert!(parser.parse_expr().is_err());
         }
     }
-
     #[test]
     fn span_tracks_token_range() {
         let mut parser = Parser::new("123 + 456").expect("");
@@ -2555,12 +2423,10 @@ mod tests {
         assert!(!span.is_synthetic());
         assert!(span.start.offset < span.end.offset);
     }
-
     fn try_parse(input: &str) -> Result<Expr, ParseError> {
         let mut parser = Parser::new(input).expect("");
         parser.parse_expr()
     }
-
     #[test]
     fn window_lag_partition_and_order() {
         let e = parse("LAG(ts) OVER (PARTITION BY user_id ORDER BY ts)");
@@ -2577,7 +2443,6 @@ mod tests {
         assert!(window.order_by[0].ascending);
         assert!(window.frame.is_none());
     }
-
     #[test]
     fn window_row_number_empty_over() {
         let e = parse("ROW_NUMBER() OVER ()");
@@ -2593,7 +2458,6 @@ mod tests {
         assert!(window.order_by.is_empty());
         assert!(window.frame.is_none());
     }
-
     #[test]
     fn window_sum_with_frame_rows_between() {
         let e = parse(
@@ -2615,7 +2479,6 @@ mod tests {
             Some(crate::ast::WindowFrameBound::CurrentRow)
         ));
     }
-
     #[test]
     fn window_rank_order_desc_multiple_keys() {
         let e = parse("RANK() OVER (ORDER BY score DESC, ts)");
@@ -2626,7 +2489,6 @@ mod tests {
         assert!(!window.order_by[0].ascending);
         assert!(window.order_by[1].ascending);
     }
-
     #[test]
     fn window_unbounded_preceding_following_frame() {
         let e = parse(
@@ -2647,7 +2509,6 @@ mod tests {
             Some(crate::ast::WindowFrameBound::UnboundedFollowing)
         ));
     }
-
     #[test]
     fn window_rejects_non_window_function() {
         let err = try_parse("UPPER(name) OVER (PARTITION BY id)")
@@ -2657,7 +2518,6 @@ mod tests {
         assert!(msg.contains("UPPER") || msg.contains("upper"));
         assert!(msg.to_ascii_uppercase().contains("OVER") || msg.contains("window"));
     }
-
     #[test]
     fn window_rejects_missing_open_paren() {
         let err = try_parse("LAG(ts) OVER PARTITION BY user_id")
@@ -2666,7 +2526,6 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("(") || msg.to_ascii_uppercase().contains("EXPECTED"));
     }
-
     #[test]
     fn window_rejects_invalid_frame_syntax() {
         let err = try_parse("LAG(ts) OVER (ORDER BY ts ROWS CURRENT)")
@@ -2675,7 +2534,6 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.is_empty());
     }
-
     #[test]
     fn window_first_value_with_partition_only() {
         let e = parse("FIRST_VALUE(price) OVER (PARTITION BY symbol)");
@@ -2690,7 +2548,6 @@ mod tests {
         assert_eq!(window.partition_by.len(), 1);
         assert!(window.order_by.is_empty());
     }
-
     #[test]
     fn window_order_nulls_first_and_last() {
         let e = parse("SUM(x) OVER (ORDER BY score ASC NULLS FIRST, ts DESC NULLS LAST)");
@@ -2703,7 +2560,6 @@ mod tests {
         assert!(!window.order_by[1].ascending);
         assert!(!window.order_by[1].nulls_first);
     }
-
     #[test]
     fn window_single_bound_frames() {
         let e = parse("SUM(x) OVER (ORDER BY ts ROWS 3 PRECEDING)");
@@ -2716,7 +2572,6 @@ mod tests {
             crate::ast::WindowFrameBound::Preceding(_)
         ));
         assert!(frame.end.is_none());
-
         let e = parse("SUM(x) OVER (ORDER BY ts RANGE 1 FOLLOWING)");
         let Expr::WindowFunctionCall { window, .. } = e else {
             panic!();
@@ -2728,7 +2583,6 @@ mod tests {
         ));
         assert!(frame.end.is_none());
     }
-
     #[test]
     fn window_reports_nulls_and_frame_bound_errors() {
         for input in [
@@ -2740,7 +2594,6 @@ mod tests {
             assert!(!err.to_string().is_empty());
         }
     }
-
     #[test]
     fn order_by_is_null_and_boolean_predicates_parse() {
         for sql in [
@@ -2754,7 +2607,6 @@ mod tests {
             let parsed = crate::parser::parse(sql).unwrap_or_else(|err| panic!("{sql:?} {err}"));
             assert!(matches!(parsed.query, crate::ast::QueryExpr::Table(_)));
         }
-
         let parsed =
             crate::parser::parse("SELECT id, col FROM t ORDER BY (col IS NULL) DESC, col ASC")
                 .expect("");

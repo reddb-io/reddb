@@ -34,7 +34,6 @@ impl HttpTlsProfile {
             }
         }
     }
-
     fn parse(value: &str) -> Result<Self, String> {
         let profile = match value {
             "default" => Self::Default,
@@ -87,12 +86,10 @@ pub(crate) fn build_server_config_with_profile(
             return Err(PQ_BUILD_REQUIRED.into());
         }
     };
-
     let cert_pem = std::fs::read(&config.cert_path)
         .map_err(|err| format!("read TLS cert {}: {err}", config.cert_path.display()))?;
     let key_pem = std::fs::read(&config.key_path)
         .map_err(|err| format!("read TLS key {}: {err}", config.key_path.display()))?;
-
     let certs = rustls_pemfile::certs(&mut BufReader::new(&cert_pem[..]))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("decode cert PEM: {err}"))?;
@@ -111,7 +108,6 @@ pub(crate) fn build_server_config_with_profile(
         profile = ?profile,
         "HTTP TLS certificate loaded"
     );
-
     let mut server_config = if let Some(ca_path) = &config.client_ca_path {
         let ca_pem = std::fs::read(ca_path)
             .map_err(|err| format!("read mTLS client CA {}: {err}", ca_path.display()))?;
@@ -149,7 +145,6 @@ pub(crate) fn build_server_config_with_profile(
             .map_err(|err| format!("install TLS cert/key: {err}"))?
     };
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
     Ok(Arc::new(server_config))
 }
 
@@ -157,10 +152,8 @@ pub fn auto_generate_dev_cert(dir: &Path) -> Result<HttpTlsConfig, Box<dyn std::
     let dev_flag = std::env::var("RED_HTTP_TLS_DEV").unwrap_or_default();
     crate::bail_if!(!matches!(dev_flag.as_str(), "1" | "true" | "yes" | "on"), "refusing to auto-generate HTTP TLS cert: set RED_HTTP_TLS_DEV=1 to opt into self-signed dev certs"
                 .into());
-
     let cert_path = dir.join("http-tls-cert.pem");
     let key_path = dir.join("http-tls-key.pem");
-
     if crate::wire::tls::ensure_dev_tls_cert_pair(&cert_path, &key_path, "RedDB HTTP", None)? {
         tracing::warn!(
             target: "reddb::http_tls",
@@ -207,12 +200,10 @@ pub fn accept_tls(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn env_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
-
     #[test]
     fn http_tls_profile_requires_a_known_value_and_a_capable_build() {
         assert_eq!(
@@ -231,7 +222,6 @@ mod tests {
             assert_eq!(strict, Err(PQ_BUILD_REQUIRED.to_string()));
         }
     }
-
     fn tls_fixture() -> (tempfile::TempDir, HttpTlsConfig, CertificateDer<'static>) {
         let directory = tempfile::tempdir().expect("");
         let rcgen::CertifiedKey { cert, signing_key } =
@@ -245,7 +235,6 @@ mod tests {
         std::fs::write(&config.key_path, signing_key.serialize_pem()).expect("");
         (directory, config, cert.der().clone())
     }
-
     #[tokio::test]
     async fn wss_upgrade_keeps_the_redwire_session_and_https_connection_alive() {
         use crate::server::{HttpTransport, RedDBServer};
@@ -257,7 +246,6 @@ mod tests {
         };
         use tokio::net::{TcpListener, TcpStream};
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-
         const ORIGIN: &str = "https://app.example.com";
         let (_directory, config, certificate) = tls_fixture();
         let acceptor = tokio_rustls::TlsAcceptor::from(build_server_config(&config).expect(""));
@@ -273,7 +261,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
         let addr = listener.local_addr().expect("");
         let edge = tokio::spawn(server.serve_edge_tls(listener, acceptor, HttpTransport::Https));
-
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             let tcp = TcpStream::connect(addr).await.expect("");
             let name = "localhost".try_into().expect("");
@@ -327,7 +314,6 @@ mod tests {
         .expect("");
         edge.abort();
     }
-
     fn fixture_client(
         provider: rustls::crypto::CryptoProvider,
         version: &'static rustls::SupportedProtocolVersion,
@@ -356,7 +342,6 @@ mod tests {
         )
         .expect("")
     }
-
     fn transfer_tls(
         from: &mut rustls::Connection,
         to: &mut rustls::Connection,
@@ -370,7 +355,6 @@ mod tests {
         }
         Ok(())
     }
-
     fn handshake(
         server_config: Arc<ServerConfig>,
         client: rustls::ClientConnection,
@@ -396,12 +380,10 @@ mod tests {
         }
         panic!();
     }
-
     #[test]
     fn http_tls_default_keeps_tls12_and_classical_tls13() {
         let (_directory, config, certificate) = tls_fixture();
         let server = build_server_config(&config).expect("");
-
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             let client = fixture_client(
                 rustls::crypto::ring::default_provider(),
@@ -414,12 +396,10 @@ mod tests {
             assert_eq!(group, rustls::NamedGroup::X25519);
         }
     }
-
     #[cfg(feature = "http-tls-pq")]
     #[test]
     fn http_tls_hybrid_profiles_negotiate_or_refuse_classical_clients() {
         use rustls::{crypto::aws_lc_rs::kx_group::X25519MLKEM768, NamedGroup, ProtocolVersion};
-
         let (_directory, config, certificate) = tls_fixture();
         for profile in [HttpTlsProfile::Hybrid, HttpTlsProfile::HybridRequired] {
             let server = build_server_config_with_profile(&config, profile).expect("");
@@ -431,7 +411,6 @@ mod tests {
                 handshake(server.clone(), client).expect(""),
                 (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
             );
-
             let client = fixture_client(
                 rustls::crypto::ring::default_provider(),
                 &rustls::version::TLS13,
@@ -452,7 +431,6 @@ mod tests {
                     (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
                 );
             }
-
             let client = fixture_client(
                 rustls::crypto::ring::default_provider(),
                 &rustls::version::TLS12,
@@ -462,7 +440,6 @@ mod tests {
             assert!(handshake(server, client).is_err());
         }
     }
-
     #[cfg(feature = "http-tls-pq")]
     #[test]
     fn http_tls_hybrid_required_preserves_mtls() {
@@ -478,7 +455,6 @@ mod tests {
             .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
         let client_key = rcgen::KeyPair::generate().expect("");
         let client_cert = client_params.signed_by(&client_key, &issuer).expect("");
-
         let ca_path = directory.path().join("clients-ca.crt");
         std::fs::write(&ca_path, ca.pem()).expect("");
         config.client_ca_path = Some(ca_path);
@@ -486,7 +462,6 @@ mod tests {
             build_server_config_with_profile(&config, HttpTlsProfile::HybridRequired).expect("");
         let mut provider = rustls::crypto::ring::default_provider();
         provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-
         let client = fixture_client(
             provider.clone(),
             &rustls::version::TLS13,
@@ -500,14 +475,12 @@ mod tests {
                 rustls::NamedGroup::X25519MLKEM768
             )
         );
-
         let client = fixture_client(provider, &rustls::version::TLS13, certificate, None);
         assert_eq!(
             handshake(server, client),
             Err(rustls::Error::NoCertificatesPresented)
         );
     }
-
     #[test]
     fn fingerprint_format() {
         let cert = CertificateDer::from(vec![0u8; 8]);
@@ -515,7 +488,6 @@ mod tests {
         assert_eq!(fp.len(), 64 + 31);
         assert!(fp.chars().all(|c| c == ':' || c.is_ascii_hexdigit()));
     }
-
     #[test]
     fn auto_generate_refuses_without_dev_flag() {
         let _g = env_lock().lock();
@@ -533,7 +505,6 @@ mod tests {
         let err = auto_generate_dev_cert(&dir).unwrap_err();
         assert!(err.to_string().contains("RED_HTTP_TLS_DEV"));
     }
-
     #[test]
     fn auto_generate_with_dev_flag_writes_cert() {
         let _g = env_lock().lock();

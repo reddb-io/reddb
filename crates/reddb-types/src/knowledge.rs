@@ -193,7 +193,6 @@ pub fn type_reference_markdown() -> String {
     let types = catalogued_value_types();
     let operators = operator_symbols();
     let casts = implicit_casts();
-
     let mut out = String::new();
     out.push_str("# RedDB Type & Multi-Model Reference\n\n");
     out.push_str(
@@ -341,7 +340,6 @@ pub fn type_facts_json(ty: DataType) -> JsonValue {
             JsonValue::Object(obj)
         })
         .collect();
-
     let operators: Vec<JsonValue> = operators_for(ty)
         .into_iter()
         .map(|entry| {
@@ -371,7 +369,6 @@ pub fn type_facts_json(ty: DataType) -> JsonValue {
             JsonValue::Object(obj)
         })
         .collect();
-
     let mut obj = Map::new();
     obj.insert(
         "canonical_type".to_string(),
@@ -402,7 +399,6 @@ pub fn type_of_json(type_name: Option<&str>, value: Option<&JsonValue>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn catalog_matches_authorities() {
         let mut expected: Vec<DataType> = Vec::new();
@@ -430,10 +426,8 @@ mod tests {
             record(entry.target);
         }
         expected.sort_by_key(|ty| *ty as u8);
-
         assert_eq!(catalogued_value_types(), expected);
     }
-
     #[test]
     fn catalog_excludes_sentinels() {
         let types = catalogued_value_types();
@@ -441,7 +435,6 @@ mod tests {
         assert!(!types.contains(&DataType::Unknown));
         assert!(!types.contains(&DataType::Nullable));
     }
-
     #[test]
     fn catalog_is_sorted_and_unique() {
         let types = catalogued_value_types();
@@ -452,7 +445,6 @@ mod tests {
         deduped.dedup();
         assert_eq!(deduped.len(), types.len());
     }
-
     #[test]
     fn reference_lists_every_value_type() {
         let reference = type_reference_markdown();
@@ -460,7 +452,6 @@ mod tests {
             assert!(reference.contains(&format!("`{ty}`")));
         }
     }
-
     #[test]
     fn reference_lists_every_operator() {
         let reference = type_reference_markdown();
@@ -468,7 +459,6 @@ mod tests {
             assert!(reference.contains(&format!("`{symbol}`")));
         }
     }
-
     #[test]
     fn multi_model_map_covers_every_paradigm() {
         let names: Vec<&str> = MULTI_MODEL_MAP.iter().map(|m| m.name).collect();
@@ -487,7 +477,6 @@ mod tests {
             assert!(!paradigm.categories.is_empty());
         }
     }
-
     #[test]
     fn reference_includes_multi_model_map() {
         let reference = type_reference_markdown();
@@ -503,12 +492,10 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn reference_is_deterministic() {
         assert_eq!(type_reference_markdown(), type_reference_markdown());
     }
-
     #[test]
     fn llms_section_wraps_reference() {
         let section = type_llms_section();
@@ -516,7 +503,6 @@ mod tests {
         assert!(section.ends_with(LLMS_END_MARKER));
         assert!(section.contains(&type_reference_markdown()));
     }
-
     #[test]
     fn resolve_type_name_accepts_canonical_and_aliases() {
         assert_eq!(resolve_type_name("INTEGER"), Some(DataType::Integer));
@@ -525,7 +511,6 @@ mod tests {
         assert_eq!(resolve_type_name("TEXT"), Some(DataType::Text));
         assert_eq!(resolve_type_name("not-a-type"), None);
     }
-
     #[test]
     fn infer_literal_type_maps_json_shapes() {
         assert_eq!(infer_literal_type(&JsonValue::Null), DataType::Nullable);
@@ -551,7 +536,6 @@ mod tests {
             DataType::Json
         );
     }
-
     #[test]
     fn casts_from_reads_catalog_rows() {
         let casts = casts_from(DataType::Integer);
@@ -567,7 +551,6 @@ mod tests {
                 .any(|c| c.src == DataType::Integer && c.target == *target));
         }
     }
-
     #[test]
     fn operators_for_matches_either_operand() {
         let ops = operators_for(DataType::Integer);
@@ -581,7 +564,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn type_facts_json_reports_canonical_casts_and_operators() {
         let facts = type_facts_json(DataType::Integer);
@@ -605,7 +587,6 @@ mod tests {
             .iter()
             .any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")));
     }
-
     #[test]
     fn type_of_json_resolves_name_and_value() {
         let by_name = type_of_json(Some("int"), None).expect("");

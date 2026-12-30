@@ -99,17 +99,14 @@ impl UiBridge {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
-
     pub fn ui_url(&self) -> String {
         format!("http://{}/", self.local_addr)
     }
-
     pub fn ws_url(&self) -> String {
         self.direct_ws_url
             .clone()
             .unwrap_or_else(|| format!("ws://{}{}", self.local_addr, REDWIRE_WS_PATH))
     }
-
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -152,7 +149,6 @@ async fn spawn_ui_bridge_backend(
 ) -> std::io::Result<UiBridge> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await?;
     let local_addr = listener.local_addr()?;
-
     let state = BridgeState {
         backend: Arc::new(backend),
         allowed_origins: Arc::new(seed_loopback_origins(local_addr.port())),
@@ -161,12 +157,10 @@ async fn spawn_ui_bridge_backend(
         auth_mode: config.auth_mode,
         direct_ws_url: None,
     };
-
     let router = axum::Router::new()
         .route(REDWIRE_WS_PATH, get(loopback_redwire_upgrade))
         .fallback(serve_ui)
         .with_state(state);
-
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(
@@ -178,7 +172,6 @@ async fn spawn_ui_bridge_backend(
         })
         .await;
     });
-
     Ok(UiBridge {
         local_addr,
         shutdown_tx: Some(shutdown_tx),
@@ -193,7 +186,6 @@ pub async fn spawn_direct_ui_server(
 ) -> std::io::Result<UiBridge> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await?;
     let local_addr = listener.local_addr()?;
-
     let state = BridgeState {
         backend: Arc::new(BridgeBackend::Direct),
         allowed_origins: Arc::new(vec![]),
@@ -203,7 +195,6 @@ pub async fn spawn_direct_ui_server(
         direct_ws_url: Some(Arc::new(ws_url.clone())),
     };
     let router = axum::Router::new().fallback(serve_ui).with_state(state);
-
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(
@@ -215,7 +206,6 @@ pub async fn spawn_direct_ui_server(
         })
         .await;
     });
-
     Ok(UiBridge {
         local_addr,
         shutdown_tx: Some(shutdown_tx),
@@ -237,11 +227,9 @@ async fn loopback_redwire_upgrade(
         )
             .into_response();
     }
-
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
-
     if !loopback_ws_origin_allowed(origin, &state.allowed_origins) {
         return (
             StatusCode::FORBIDDEN,
@@ -249,7 +237,6 @@ async fn loopback_redwire_upgrade(
         )
             .into_response();
     }
-
     let backend = Arc::clone(&state.backend);
     let injected_token = state.injected_token.clone();
     ws.protocols([REDWIRE_WS_SUBPROTOCOL])
@@ -297,7 +284,6 @@ async fn run_remote_ws_session(
             return;
         }
     };
-
     if !target.tls {
         if let Some(token) = injected_token {
             inject_bearer_handshake(socket, tcp, token).await;
@@ -306,7 +292,6 @@ async fn run_remote_ws_session(
         }
         return;
     }
-
     match wrap_remote_tls(tcp, target).await {
         Ok(tls) => {
             if let Some(token) = injected_token {
@@ -337,9 +322,7 @@ async fn wrap_remote_tls(
 ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, RootCertStore};
-
     let _ = rustls::crypto::ring::default_provider().install_default();
-
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = &target.ca_pem {
@@ -351,11 +334,9 @@ async fn wrap_remote_tls(
                 .map_err(|e| std::io::Error::other(format!("add CA cert: {e}")))?;
         }
     }
-
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let server_name = ServerName::try_from(target.host.clone())
         .map_err(|e| std::io::Error::other(format!("invalid TLS server name: {e}")))?;
@@ -366,7 +347,6 @@ async fn serve_ui(State(state): State<BridgeState>, uri: Uri) -> Response {
     let raw = uri.path();
     let rel = raw.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-
     let (content_type, mut body) = match &state.ui_dir {
         None => {
             if rel == "index.html" {
@@ -398,7 +378,6 @@ async fn serve_ui(State(state): State<BridgeState>, uri: Uri) -> Response {
         }
         body = super::ui_auth::inject_auth_mode_config(body, state.auth_mode);
     }
-
     (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
@@ -443,11 +422,9 @@ fn not_found() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn origins() -> Vec<String> {
         seed_loopback_origins(7777)
     }
-
     #[test]
     fn served_origin_is_allowed() {
         assert!(loopback_ws_origin_allowed(
@@ -459,12 +436,10 @@ mod tests {
             &origins()
         ));
     }
-
     #[test]
     fn missing_origin_is_rejected() {
         assert!(!loopback_ws_origin_allowed(None, &origins()));
     }
-
     #[test]
     fn cross_site_origin_is_rejected() {
         assert!(!loopback_ws_origin_allowed(
@@ -476,7 +451,6 @@ mod tests {
             &origins()
         ));
     }
-
     #[test]
     fn empty_allowlist_denies_every_origin() {
         assert!(!loopback_ws_origin_allowed(
@@ -484,7 +458,6 @@ mod tests {
             &[]
         ));
     }
-
     #[test]
     fn red_scheme_classifies_as_remote_plaintext_default_port() {
         assert_eq!(
@@ -497,7 +470,6 @@ mod tests {
         );
         assert_eq!(reddb_wire::DEFAULT_PORT_RED, 5050);
     }
-
     #[test]
     fn reds_scheme_classifies_as_remote_tls_default_port() {
         assert_eq!(
@@ -509,7 +481,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn red_scheme_honours_explicit_port() {
         assert_eq!(
@@ -529,7 +500,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn file_and_bare_path_classify_as_local() {
         assert_eq!(
@@ -539,14 +509,12 @@ mod tests {
         assert_eq!(classify_ui_target("./data.rdb").unwrap(), UiTarget::File);
         assert_eq!(classify_ui_target("data.rdb").unwrap(), UiTarget::File);
     }
-
     #[test]
     fn unsupported_scheme_is_rejected() {
         assert!(classify_ui_target("grpc://host:55055").is_err());
         assert!(classify_ui_target("http://host").is_err());
         assert!(classify_ui_target("red://a,b").is_err());
     }
-
     #[test]
     fn red_plus_wss_classifies_as_direct_default_port() {
         assert_eq!(
@@ -556,7 +524,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn red_plus_wss_with_explicit_port_classifies_as_direct() {
         assert_eq!(
@@ -566,7 +533,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn red_plus_ws_classifies_as_direct_plaintext() {
         assert_eq!(
@@ -576,7 +542,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn unsupported_scheme_error_names_supported_set() {
         let err = classify_ui_target("mongodb://host").unwrap_err();
@@ -584,7 +549,6 @@ mod tests {
             assert!(err.contains(scheme));
         }
     }
-
     #[test]
     fn inject_ws_url_inserts_before_head_close() {
         let html = b"<html><head></head><body></body></html>".to_vec();
@@ -594,7 +558,6 @@ mod tests {
             s.contains("<script>window.REDDB_WS_URL=\"wss://host:443/redwire\";</script></head>")
         );
     }
-
     #[test]
     fn inject_ws_url_noop_when_no_head_close() {
         let html = b"<html><body>no head close</body></html>".to_vec();
@@ -602,7 +565,6 @@ mod tests {
         let out = inject_ws_url_config(html, "wss://host/redwire");
         assert_eq!(out, orig);
     }
-
     #[test]
     fn content_types_cover_bundle_assets() {
         assert_eq!(content_type_for("index.html"), "text/html; charset=utf-8");

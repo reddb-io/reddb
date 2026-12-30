@@ -23,7 +23,6 @@ impl FlashGeometry {
             program_unit_bytes: PROGRAM_UNIT_BYTES,
         }
     }
-
     pub const fn with_capacity(capacity_bytes: usize) -> Self {
         Self {
             capacity_bytes,
@@ -82,7 +81,6 @@ impl FlashEmulatorFile {
     pub fn for_board(board: BoardProfile) -> Self {
         Self::new(FlashGeometry::for_board(board))
     }
-
     pub fn new(geometry: FlashGeometry) -> Self {
         assert!(geometry.erase_block_bytes > 0);
         assert!(geometry.program_unit_bytes > 0);
@@ -102,12 +100,10 @@ impl FlashEmulatorFile {
             position: 0,
         }
     }
-
     pub fn stats(&self) -> io::Result<FlashStats> {
         let state = self.lock()?;
         Ok(state.stats())
     }
-
     pub fn power_cycle(mut self) -> io::Result<Self> {
         {
             let mut state = self.lock()?;
@@ -118,7 +114,6 @@ impl FlashEmulatorFile {
         self.position = 0;
         Ok(self)
     }
-
     fn lock(&self) -> io::Result<MutexGuard<'_, State>> {
         self.state
             .lock()
@@ -130,15 +125,12 @@ impl State {
     fn block_bytes(&self) -> usize {
         self.geometry.erase_block_bytes
     }
-
     fn max_blocks(&self) -> usize {
         self.geometry.capacity_bytes / self.block_bytes()
     }
-
     fn physical_blocks(&self) -> usize {
         self.live.physical_blocks
     }
-
     fn stats(&self) -> FlashStats {
         FlashStats {
             logical_bytes: self.live.len,
@@ -153,14 +145,12 @@ impl State {
             sync_operations: self.counters.sync_operations,
         }
     }
-
     fn programmed_units(&self, bytes: &[u8]) -> usize {
         bytes
             .chunks(self.geometry.program_unit_bytes)
             .filter(|unit| unit.iter().any(|byte| *byte != 0))
             .count()
     }
-
     fn apply_block(&mut self, index: u64, next: Option<Box<[u8]>>) {
         let occupied_before =
             self.live.blocks.contains_key(&index) || self.live.reservations.contains(&index);
@@ -204,22 +194,18 @@ impl VfsFile for FlashEmulatorFile {
     fn max_read_buffer_bytes(&self) -> usize {
         crate::engine::storage::page::PAGE_SIZE
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             state: Arc::clone(&self.state),
             position: self.position,
         })
     }
-
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         Ok(Arc::ptr_eq(&self.state, &other.state))
     }
-
     fn file_len(&self) -> io::Result<u64> {
         Ok(self.lock()?.live.len)
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut state = self.lock()?;
         if len < state.live.len {
@@ -259,7 +245,6 @@ impl VfsFile for FlashEmulatorFile {
         state.live.len = len;
         Ok(())
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         if len == 0 {
             return Ok(());
@@ -285,7 +270,6 @@ impl VfsFile for FlashEmulatorFile {
         }
         Ok(())
     }
-
     fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
         if buffer.is_empty() {
             return Ok(());
@@ -342,7 +326,6 @@ impl VfsFile for FlashEmulatorFile {
         self.position = end;
         Ok(())
     }
-
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let state = self.lock()?;
         let count = usize::try_from(state.live.len.saturating_sub(self.position))
@@ -370,7 +353,6 @@ impl VfsFile for FlashEmulatorFile {
         self.position += count as u64;
         Ok(count)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         let next = match position {
             SeekFrom::Start(offset) => Some(offset),
@@ -381,7 +363,6 @@ impl VfsFile for FlashEmulatorFile {
         self.position = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         let mut state = self.lock()?;
         let dirty_blocks = std::mem::take(&mut state.dirty_blocks);

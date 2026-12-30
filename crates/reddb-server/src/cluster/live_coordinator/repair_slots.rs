@@ -23,7 +23,6 @@ impl RepairSlots {
         }
         true
     }
-
     pub(super) async fn run<T: Clone, F: Future<Output = ()>>(
         &self,
         repairs: Vec<T>,
@@ -97,7 +96,6 @@ impl RepairSlots {
         };
         tokio::join!(biased; priority, background);
     }
-
     pub(super) async fn yield_block(&self) {
         let Some(offer) = self.handoff.lock().take() else {
             return;
@@ -114,7 +112,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Barrier;
-
     #[test]
     fn new_data_member_wakes_repair_without_bypassing_the_next_interval() {
         let slots = RepairSlots::default();
@@ -129,7 +126,6 @@ mod tests {
         live.insert("d".to_owned());
         assert!(slots.start_pass(1621, &live));
     }
-
     #[tokio::test]
     async fn degraded_cluster_uses_spare_slots_only_for_blocked_writes() {
         for (urgent, expected) in [(0, 2), (4, 4)] {
@@ -155,7 +151,6 @@ mod tests {
             assert!(ids.iter().all(|&id| urgent == 0 || id >= 6 - urgent));
         }
     }
-
     #[tokio::test]
     async fn degraded_cluster_drains_blocking_repairs_before_background_copies() {
         let slots = RepairSlots::default();
@@ -187,7 +182,6 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(*ids, [2, 5, 6, 9, 11]);
     }
-
     #[tokio::test]
     async fn degraded_cluster_gives_the_unblocked_batch_time_to_ack() {
         let slots = RepairSlots::default();
@@ -213,7 +207,6 @@ mod tests {
         run.await;
         assert_eq!(*started.lock(), [5, 2]);
     }
-
     #[tokio::test]
     async fn blocked_wal_gets_a_turn_before_both_transfers_finish() {
         let slots = RepairSlots::default();
@@ -247,7 +240,6 @@ mod tests {
         order.sort_unstable();
         assert_eq!(*order, [1, 2, 3, 4]);
     }
-
     #[tokio::test]
     async fn a_slow_urgent_transfer_does_not_starve_or_get_cancelled() {
         let slots = &RepairSlots::default();

@@ -105,7 +105,6 @@ impl<'a> UpdatePreImages<'a> {
             shared: Self::latest_committed(runtime)?,
         })
     }
-
     fn latest_committed(runtime: &RedDBRuntime) -> RedDBResult<Option<TableRowMvccReadResolver>> {
         let Some(base) = crate::runtime::impl_core::capture_current_snapshot() else {
             return Ok(None);
@@ -124,7 +123,6 @@ impl<'a> UpdatePreImages<'a> {
         };
         Ok(Some(TableRowMvccReadResolver::captured(Some(ctx))))
     }
-
     pub(super) fn read(
         &self,
         logical_id: EntityId,
@@ -177,7 +175,6 @@ impl<'a> RowsOfTransaction<'a> {
             ),
         })
     }
-
     pub(super) fn came_later(&self, version: &UnifiedEntity) -> RedDBResult<bool> {
         if self.seen.resolve_candidate(version).is_some() {
             return Ok(false);
@@ -207,7 +204,6 @@ pub(super) fn update_cdc_item_kind(
         EntityData::Edge(_) => return "edge",
         _ => {}
     }
-
     match runtime
         .db()
         .collection_contract_arc(collection)
@@ -378,7 +374,6 @@ pub(super) fn update_order_value(entity: &UnifiedEntity, field: &FieldRef) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn counters(rows: usize) -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
@@ -392,7 +387,6 @@ mod tests {
         ));
         runtime
     }
-
     fn values(runtime: &RedDBRuntime) -> Vec<i64> {
         runtime
             .rows("SELECT n FROM counters ORDER BY id")
@@ -403,7 +397,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn an_update_of_many_rows_takes_one_snapshot_to_read_them() {
         let runtime = counters(400);
@@ -415,7 +408,6 @@ mod tests {
             assert_eq!(values(&runtime), vec![round; 400]);
         }
     }
-
     #[test]
     fn an_update_in_a_transaction_reads_its_own_rows_after_a_savepoint() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -443,7 +435,6 @@ mod tests {
         clear_current_connection_id();
         assert_eq!(values(&runtime), expected);
     }
-
     #[test]
     fn writers_of_the_same_rows_lose_no_update() {
         const ROWS: usize = 60;
@@ -496,13 +487,11 @@ mod tests {
             assert_eq!(actual, vec![done; ROWS]);
         }
     }
-
     #[test]
     fn an_update_reads_what_a_transaction_committed_after_its_first_snapshot() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
         use std::time::Duration;
-
         let runtime = counters(20);
         let (written, wait_written) = mpsc::channel();
         let (commit, wait_commit) = mpsc::channel::<()>();
@@ -543,7 +532,6 @@ mod tests {
         expected[11] = 8;
         assert_eq!(values(&runtime), expected);
     }
-
     #[test]
     fn an_update_of_replaced_rows_needs_no_hints() {
         let walks = || crate::storage::unified::store::ROW_VERSION_WALKS.get();
@@ -581,7 +569,6 @@ mod tests {
             assert_eq!(run(&sql).result.records.len(), 197);
         }
     }
-
     #[test]
     fn ordered_targets_restore_missing_positional_names_before_extracting_keys() {
         let manager = Arc::new(crate::storage::SegmentManager::new("ordered_rows"));
@@ -635,7 +622,6 @@ pub(super) fn dedupe_update_columns(mut columns: Vec<String>) -> Vec<String> {
     if columns.is_empty() {
         return columns;
     }
-
     let mut unique = Vec::with_capacity(columns.len());
     for column in columns.drain(..) {
         if !unique

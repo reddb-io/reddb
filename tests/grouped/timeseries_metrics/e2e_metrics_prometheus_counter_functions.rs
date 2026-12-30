@@ -71,29 +71,24 @@ fn vector_value(response: &JsonValue) -> Option<&str> {
 fn prometheus_counter_functions_handle_resets_and_staleness_instant_query() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_counter_reset_fixture(&rt);
-
     let (status, response) = prom_query(&rt, "increase(http_requests_total[30s])", "1704067230");
     assert_eq!(status, 200);
     assert_eq!(vector_value(&response), Some("18"));
-
     let (status, response) = prom_query(&rt, "rate(http_requests_total[30s])", "1704067230");
     assert_eq!(status, 200);
     let rate = vector_value(&response)
         .and_then(|value| value.parse::<f64>().ok())
         .expect("");
     assert!((rate - 0.6).abs() < 0.000_001);
-
     let (status, response) = prom_query(&rt, "irate(http_requests_total[30s])", "1704067230");
     assert_eq!(status, 200);
     let irate = vector_value(&response)
         .and_then(|value| value.parse::<f64>().ok())
         .expect("");
     assert!((irate - 0.6).abs() < 0.000_001);
-
     let (status, response) = prom_query(&rt, "rate(http_requests_total[5s])", "1704067230");
     assert_eq!(status, 200);
     assert_eq!(response["data"]["result"].as_array().expect("").len(), 0);
-
     let (status, response) = prom_query(&rt, "rate(http_requests_total)", "1704067230");
     assert_eq!(status, 422);
     assert_eq!(response["status"], "error");
@@ -104,7 +99,6 @@ fn prometheus_counter_functions_handle_resets_and_staleness_instant_query() {
 fn prometheus_counter_functions_return_stable_grafana_range_matrix() {
     let rt = RedDBRuntime::in_memory().expect("");
     ingest_counter_reset_fixture(&rt);
-
     let (status, response) = query_range(
         &rt,
         "rate(http_requests_total[20s])",

@@ -61,7 +61,6 @@ fn wal_crash_strict_commits_survive_drop() {
                 .unwrap();
         }
     }
-
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
     let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
@@ -96,7 +95,6 @@ fn wal_crash_fdatasync_eligible_commit_survives_drop() {
             .insert_auto("t", row_entity(1, "fdatasync-row"))
             .unwrap();
     }
-
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
     let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true);
@@ -110,7 +108,6 @@ fn wal_crash_concurrent_writers_consistent_recovery() {
     {
         let store = Arc::new(UnifiedStore::open_with_config(&path, grouped_config()).unwrap());
         store.create_collection("t").unwrap();
-
         let mut handles = Vec::new();
         for worker in 0..4u64 {
             let s = Arc::clone(&store);
@@ -126,7 +123,6 @@ fn wal_crash_concurrent_writers_consistent_recovery() {
             h.join().unwrap();
         }
     }
-
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
     let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
@@ -150,7 +146,6 @@ fn wal_crash_append_is_monotonic_under_contention() {
     {
         let store = Arc::new(UnifiedStore::open_with_config(&path, grouped_config()).unwrap());
         store.create_collection("t").unwrap();
-
         let mut handles = Vec::new();
         for worker in 0..16u64 {
             let s = Arc::clone(&store);
@@ -166,12 +161,10 @@ fn wal_crash_append_is_monotonic_under_contention() {
             h.join().unwrap();
         }
     }
-
     let reopened = UnifiedStore::open_with_config(&path, grouped_config()).unwrap();
     let mgr = reopened.get_collection("t").expect("");
     let recovered = mgr.query_all(|_| true).len();
     assert_eq!(recovered, 16 * 100);
-
     let mut seen = std::collections::HashSet::new();
     mgr.for_each_entity(|e| {
         assert!(seen.insert(e.id.raw()));

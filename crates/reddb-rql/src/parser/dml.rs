@@ -105,7 +105,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
             columns
         };
-
         let source = if entity_type == InsertEntityType::Row && self.check(&Token::Select) {
             Some(Box::new(self.parse_select_query()?))
         } else {
@@ -157,7 +156,6 @@ impl<'a> Parser<'a> {
             self.reject_document_string_body(&all_value_exprs)?;
         }
         let (ttl_ms, expires_at_ms, with_metadata, auto_embed) = self.parse_with_clauses()?;
-
         let mut later_names = Vec::new();
         let on_conflict = self.parse_on_conflict_clause(&mut later_names)?;
         let returning = self.parse_returning_clause_for(None, &mut later_names)?;
@@ -179,14 +177,12 @@ impl<'a> Parser<'a> {
                 )
             );
         }
-
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
             true
         } else {
             false
         };
-
         Ok(QueryExpr::Insert(InsertQuery {
             table,
             entity_type,
@@ -204,7 +200,6 @@ impl<'a> Parser<'a> {
             suppress_events,
         }))
     }
-
     fn parse_on_conflict_clause(
         &mut self,
         keyword_names: &mut Vec<String>,
@@ -263,7 +258,6 @@ impl<'a> Parser<'a> {
         };
         Ok(Some(OnConflictClause { target, action }))
     }
-
     fn parse_document_insert_columns(&mut self) -> Result<Vec<String>, ParseError> {
         if !self.check(&Token::LParen) {
             return Ok(vec!["body".to_string()]);
@@ -277,7 +271,6 @@ impl<'a> Parser<'a> {
         );
         Err(ParseError::document_insert_column_list(self.position()))
     }
-
     fn reject_document_string_body(&self, value_exprs: &[Vec<Expr>]) -> Result<(), ParseError> {
         for row in value_exprs {
             for expr in row {
@@ -292,7 +285,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn parse_ttl_duration(&mut self) -> Result<u64, ParseError> {
         let ttl_value = self.parse_float()?;
         let ttl_unit = match self.peek() {
@@ -303,7 +295,6 @@ impl<'a> Parser<'a> {
             }
             _ => "s".to_string(),
         };
-
         let multiplier_ms = match ttl_unit.to_ascii_lowercase().as_str() {
             "ms" | "msec" | "millisecond" | "milliseconds" => 1.0,
             "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
@@ -319,10 +310,8 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-
         Ok((ttl_value * multiplier_ms) as u64)
     }
-
     pub fn parse_with_clauses(
         &mut self,
     ) -> Result<
@@ -338,7 +327,6 @@ impl<'a> Parser<'a> {
         let mut expires_at_ms = None;
         let mut with_metadata = Vec::new();
         let mut auto_embed = None;
-
         while self.consume(&Token::With)? {
             if self.consume_ident_ci("TTL")? {
                 ttl_ms = Some(self.parse_ttl_duration()?);
@@ -385,10 +373,8 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
-
         Ok((ttl_ms, expires_at_ms, with_metadata, auto_embed))
     }
-
     pub(super) fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             Ok(())
@@ -400,7 +386,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn parse_expires_at_value(&mut self) -> Result<u64, ParseError> {
         if let Ok(value) = self.parse_integer() {
             return Ok(value as u64);
@@ -421,7 +406,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_with_metadata_pairs(&mut self) -> Result<Vec<(String, Value)>, ParseError> {
         self.expect(Token::LParen)?;
         let mut pairs = Vec::new();
@@ -439,14 +423,12 @@ impl<'a> Parser<'a> {
         self.expect(Token::RParen)?;
         Ok(pairs)
     }
-
     pub fn parse_update_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Update)?;
         let table = self.parse_collection_name()?;
         let target = self.parse_update_target()?;
         let target_alias = self.parse_dml_relation_alias()?;
         self.expect(Token::Set)?;
-
         let mut assignments = Vec::new();
         let mut assignment_exprs = Vec::new();
         let mut compound_assignment_ops = Vec::new();
@@ -486,7 +468,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let source = self.parse_dml_source(Token::From, target_alias)?;
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_filter()?)
@@ -494,9 +475,7 @@ impl<'a> Parser<'a> {
             None
         };
         let where_expr = filter.as_ref().map(filter_to_expr);
-
         let (ttl_ms, expires_at_ms, with_metadata, _auto_embed) = self.parse_with_clauses()?;
-
         let (claim_limit, claim_exact) = if self.consume_ident_ci("CLAIM")? {
             if self.consume_ident_ci("EXACT")? {
                 (Some(self.parse_integer()? as u64), true)
@@ -507,7 +486,6 @@ impl<'a> Parser<'a> {
         } else {
             (None, false)
         };
-
         let mut order_by = if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
             let clauses = self.parse_order_by_list()?;
@@ -541,7 +519,6 @@ impl<'a> Parser<'a> {
                 nulls_first: false,
             });
         }
-
         let mut keyword_names = Vec::new();
         let returning = self.parse_returning_clause_for(
             source
@@ -549,14 +526,12 @@ impl<'a> Parser<'a> {
                 .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
             &mut keyword_names,
         )?;
-
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
             true
         } else {
             false
         };
-
         Ok(QueryExpr::Update(UpdateQuery {
             table,
             source,
@@ -578,7 +553,6 @@ impl<'a> Parser<'a> {
             suppress_events,
         }))
     }
-
     fn parse_update_assignment_target(&mut self) -> Result<String, ParseError> {
         let mut segments = vec![self.expect_column_ident()?];
         while self.consume(&Token::Dot)? {
@@ -586,7 +560,6 @@ impl<'a> Parser<'a> {
         }
         Ok(segments.join("."))
     }
-
     fn parse_update_target(&mut self) -> Result<UpdateTarget, ParseError> {
         crate::bail_if!(
             self.check(&Token::Kv),
@@ -608,7 +581,6 @@ impl<'a> Parser<'a> {
         }
         Ok(UpdateTarget::Rows)
     }
-
     fn removed_update_marker_error(&self, marker: &str) -> ParseError {
         ParseError::new(
             format!(
@@ -620,14 +592,12 @@ impl<'a> Parser<'a> {
             self.position(),
         )
     }
-
     pub fn parse_delete_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Delete)?;
         self.expect(Token::From)?;
         let table = self.parse_collection_name()?;
         let target_alias = self.parse_dml_relation_alias()?;
         let source = self.parse_dml_source(Token::Using, target_alias)?;
-
         let filter = if self.consume(&Token::Where)? {
             let previous = std::mem::replace(&mut self.allow_exists, true);
             let parsed = self.parse_filter();
@@ -636,9 +606,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let where_expr = filter.as_ref().map(filter_to_expr);
-
         let mut keyword_names = Vec::new();
         let returning = self.parse_returning_clause_for(
             source
@@ -646,14 +614,12 @@ impl<'a> Parser<'a> {
                 .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
             &mut keyword_names,
         )?;
-
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
             self.expect_ident_ci("EVENTS")?;
             true
         } else {
             false
         };
-
         Ok(QueryExpr::Delete(DeleteQuery {
             table,
             source,
@@ -664,7 +630,6 @@ impl<'a> Parser<'a> {
             suppress_events,
         }))
     }
-
     fn parse_dml_relation_alias(&mut self) -> Result<Option<String>, ParseError> {
         if self.consume(&Token::As)?
             || matches!(self.peek(), Token::Ident(name) if !name.eq_ignore_ascii_case("SUPPRESS"))
@@ -674,7 +639,6 @@ impl<'a> Parser<'a> {
         }
         Ok(None)
     }
-
     fn parse_dml_source(
         &mut self,
         keyword: Token,
@@ -697,7 +661,6 @@ impl<'a> Parser<'a> {
             merge_insert: None,
         }))
     }
-
     pub(crate) fn parse_merge_into(&mut self) -> Result<UpdateQuery, ParseError> {
         self.expect_ident_ci("MERGE")?;
         self.expect(Token::Into)?;
@@ -709,7 +672,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::On)?;
         let filter = self.parse_filter()?;
         let where_expr = Some(filter_to_expr(&filter));
-
         self.expect_ident_ci("WHEN")?;
         self.expect_ident_ci("MATCHED")?;
         self.expect_ident_ci("THEN")?;
@@ -724,7 +686,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         self.expect_ident_ci("WHEN")?;
         self.expect(Token::Not)?;
         self.expect_ident_ci("MATCHED")?;
@@ -745,7 +706,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         );
-
         Ok(UpdateQuery {
             table,
             source: Some(SqlDmlSource {
@@ -763,7 +723,6 @@ impl<'a> Parser<'a> {
             ..Default::default()
         })
     }
-
     fn parse_returning_clause_for(
         &mut self,
         qualifier: Option<&str>,
@@ -811,7 +770,6 @@ impl<'a> Parser<'a> {
         );
         Ok(Some(items))
     }
-
     fn expect_update_returning_column(
         &mut self,
         keyword_names: &mut Vec<String>,
@@ -822,7 +780,6 @@ impl<'a> Parser<'a> {
         }
         self.expect_name_noting_keyword(keyword_names)
     }
-
     fn expect_name_noting_keyword(
         &mut self,
         keyword_names: &mut Vec<String>,
@@ -834,11 +791,9 @@ impl<'a> Parser<'a> {
         }
         Ok(name)
     }
-
     pub fn parse_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.parse_ask_query_with_explain(false)
     }
-
     pub fn parse_explain_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         crate::bail_if!(
@@ -847,10 +802,8 @@ impl<'a> Parser<'a> {
         );
         self.parse_ask_query_with_explain(true)
     }
-
     fn parse_ask_query_with_explain(&mut self, explain: bool) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let (question, question_param) = match self.peek() {
             Token::String(_) => (self.parse_string()?, None),
             Token::Dollar | Token::Question => {
@@ -865,7 +818,6 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-
         let mut provider = None;
         let mut model = None;
         let mut depth = None;
@@ -1011,7 +963,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         crate::bail_if!(
             steps.is_some() && effort.is_some(),
             ParseError::new(
@@ -1040,7 +991,6 @@ impl<'a> Parser<'a> {
             budget_microusd,
         }))
     }
-
     fn advance_to_name(&mut self, spare: Option<&mut String>) -> Result<(), ParseError> {
         let Some(buffer) = spare.filter(|s| s.capacity() != 0) else {
             self.advance()?;
@@ -1061,11 +1011,9 @@ impl<'a> Parser<'a> {
         self.current = Spanned::new(token, next.start, next.end);
         Ok(())
     }
-
     pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.parse_ident_list_into(Vec::new(), &mut Vec::new())
     }
-
     fn parse_ident_list_into(
         &mut self,
         mut idents: Vec<String>,
@@ -1088,7 +1036,6 @@ impl<'a> Parser<'a> {
         idents.truncate(count);
         Ok(idents)
     }
-
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut values = Vec::new();
         loop {
@@ -1099,7 +1046,6 @@ impl<'a> Parser<'a> {
         }
         Ok(values)
     }
-
     fn parse_insert_value(&mut self, values: &mut Vec<Expr>) -> Result<(), ParseError> {
         self.count_token()?;
         let next = self.lexer.next_token_ref()?;
@@ -1131,14 +1077,12 @@ impl<'a> Parser<'a> {
         values.push(result?);
         Ok(())
     }
-
     pub(crate) fn parse_literal_value(&mut self) -> Result<Value, ParseError> {
         self.enter_depth()?;
         let result = self.parse_literal_value_inner();
         self.exit_depth();
         result
     }
-
     fn parse_nested_json_value(&mut self) -> Result<Value, ParseError> {
         if let Token::QuotedIdent(value) = self.peek() {
             let text = Value::text_str(value);
@@ -1147,7 +1091,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_literal_value()
     }
-
     fn parse_literal_value_inner(&mut self) -> Result<Value, ParseError> {
         if let Token::String(text) = self.peek() {
             let value = Value::text_str(text);
@@ -1203,7 +1146,6 @@ impl<'a> Parser<'a> {
                 return Ok(secret_ref_value(&store, &collection, &key));
             }
         }
-
         match self.peek().clone() {
             Token::Minus | Token::Dash | Token::Plus => {
                 let negative = !matches!(self.peek(), Token::Plus);
@@ -1434,11 +1376,9 @@ fn secret_ref_value(store: &str, collection: &str, key: &str) -> Value {
 mod tests {
     use super::*;
     use crate::ast::{InsertEntityType, ReturningItem, UpdateTarget};
-
     fn make_parser(input: &str) -> Parser<'_> {
         Parser::new(input).expect("")
     }
-
     fn insert(input: &str) -> InsertQuery {
         let mut parser = make_parser(input);
         let QueryExpr::Insert(query) = parser.parse_insert_query().expect("") else {
@@ -1446,7 +1386,6 @@ mod tests {
         };
         query
     }
-
     fn update(input: &str) -> UpdateQuery {
         let mut parser = make_parser(input);
         let QueryExpr::Update(query) = parser.parse_update_query().expect("") else {
@@ -1454,7 +1393,6 @@ mod tests {
         };
         query
     }
-
     fn delete(input: &str) -> DeleteQuery {
         let mut parser = make_parser(input);
         let QueryExpr::Delete(query) = parser.parse_delete_query().expect("") else {
@@ -1462,7 +1400,6 @@ mod tests {
         };
         query
     }
-
     fn ask(input: &str) -> AskQuery {
         let mut parser = make_parser(input);
         let QueryExpr::Ask(query) = parser.parse_ask_query().expect("") else {
@@ -1470,7 +1407,6 @@ mod tests {
         };
         query
     }
-
     #[test]
     fn borrowed_text_preserves_owned_peek_and_advance() {
         let mut parser = make_parser("alpha 'one' 'two' 'it''s' \"beta\"");
@@ -1488,7 +1424,6 @@ mod tests {
         }
         assert_eq!(parser.peek(), &Token::Eof);
     }
-
     #[test]
     fn insert_value_matches_regular_expression_including_limits_and_cursor_on_error() {
         for sql in [
@@ -1523,7 +1458,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn recycled_rows_match_owned_inserts_across_batch_shapes_and_errors() {
         let mut buffers = crate::InsertRowBuffers::default();
@@ -1560,7 +1494,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn recycling_clears_names_and_counts_their_spare_capacity() {
         let mut buffers = crate::InsertRowBuffers::default();
@@ -1569,7 +1502,6 @@ mod tests {
         assert!(buffers.table.is_empty());
         assert_eq!(buffers.columns.len(), 2);
         assert!(buffers.columns.iter().all(String::is_empty));
-
         let QueryExpr::Insert(mut query) = buffers.parse(sql).unwrap().query else {
             panic!();
         };
@@ -1578,11 +1510,9 @@ mod tests {
         assert!(buffers.columns.is_empty() && buffers.exprs.is_empty());
         assert_eq!(buffers.table.capacity(), 0);
     }
-
     #[test]
     fn recycling_drops_payloads_and_limits_spare_capacity() {
         use std::sync::Arc;
-
         let mut buffers = crate::InsertRowBuffers::default();
         let query = insert("INSERT INTO t VALUES ('a long value outside the short text cache')");
         let Value::Text(text) = &query.values[0][0] else {
@@ -1594,7 +1524,6 @@ mod tests {
         buffers.parse_frontend("SELECT 1").unwrap();
         assert_eq!(buffers.exprs.len(), 1);
         assert!(buffers.exprs[0].is_empty() && buffers.values[0].is_empty());
-
         let QueryExpr::Insert(mut query) = buffers.parse("INSERT INTO t VALUES (1)").unwrap().query
         else {
             panic!();
@@ -1603,7 +1532,6 @@ mod tests {
         buffers.recycle(query);
         assert!(buffers.exprs.is_empty() && buffers.values.is_empty());
     }
-
     #[test]
     fn insert_preserves_expressions_and_folded_values_across_rows() {
         let query = insert(
@@ -1638,7 +1566,6 @@ mod tests {
             assert!(matches!(&exprs[1], Expr::Literal { value, .. } if value == &values[1]));
         }
     }
-
     #[test]
     fn insert_entity_types_with_options_returning_and_suppress_events() {
         let cases = [
@@ -1663,7 +1590,6 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(insert(input).entity_type, expected);
         }
-
         let query = insert(
             "INSERT INTO docs (id, body) VALUES (1, 'red'), (2, ?) \
              WITH TTL 2 h WITH EXPIRES AT 999 \
@@ -1689,7 +1615,6 @@ mod tests {
         assert_eq!(auto_embed.model.as_deref(), Some("text-embedding-3-small"));
         assert!(query.suppress_events);
     }
-
     #[test]
     fn insert_rejects_metric_and_bad_with_clause() {
         let mut parser = make_parser("INSERT INTO METRIC cpu.usage (value) VALUES (1)");
@@ -1697,20 +1622,17 @@ mod tests {
             .parse_insert_query()
             .expect_err("metric insert should fail");
         assert!(err.to_string().contains("INSERT INTO METRIC"));
-
         let mut parser = make_parser("INSERT INTO docs (id) VALUES (1) WITH TTL 1 fortnight");
         let err = parser
             .parse_insert_query()
             .expect_err("bad ttl unit should fail");
         assert!(err.to_string().contains("unsupported TTL unit"));
-
         let mut parser = make_parser("INSERT INTO docs (id) VALUES (1) WITH UNKNOWN");
         let err = parser
             .parse_insert_query()
             .expect_err("bad WITH should fail");
         assert!(err.to_string().contains("expected"));
     }
-
     #[test]
     fn document_insert_canonical_bare_values_form() {
         let query = insert("INSERT INTO events DOCUMENT VALUES ({\"level\": \"info\"})");
@@ -1732,7 +1654,6 @@ mod tests {
             Some([ReturningItem::All].as_slice())
         );
     }
-
     #[test]
     fn unmarked_bare_values_insert_parses_with_empty_columns() {
         let query = insert("INSERT INTO events VALUES ({\"level\": \"info\"})");
@@ -1748,7 +1669,6 @@ mod tests {
         let query = insert("INSERT INTO t (id) VALUES (1)");
         assert_eq!(query.columns, vec!["id"]);
     }
-
     #[test]
     fn document_insert_rejects_removed_forms() {
         let mut parser =
@@ -1772,7 +1692,6 @@ mod tests {
         assert!(msg.contains("inline JSON literal"));
         assert!(msg.contains("JSON_PARSE"));
     }
-
     #[test]
     fn update_targets_compound_assignments_order_limit_returning() {
         let cases = [
@@ -1794,7 +1713,6 @@ mod tests {
             assert!(msg.contains("has been removed"));
             assert!(msg.contains("with no marker"));
         }
-
         let query = update(
             "UPDATE docs SET count += 2, title = UPPER(title) \
              WHERE id = 1 WITH TTL 30 s WITH METADATA (source = 'update') \
@@ -1829,19 +1747,16 @@ mod tests {
         );
         assert!(query.suppress_events);
     }
-
     #[test]
     fn update_dotted_targets_parse_unmarked_for_every_target() {
         let unmarked = update("UPDATE docs SET profile.address.city = 'Lisbon' WHERE name = 'ada'");
         assert_eq!(unmarked.target, UpdateTarget::Rows);
         assert_eq!(unmarked.assignment_exprs[0].0, "profile.address.city");
         assert_eq!(unmarked.assignments[0].0, "profile.address.city");
-
         let graph = update("UPDATE social NODES SET meta.seen_at = 1");
         assert_eq!(graph.target, UpdateTarget::Nodes);
         assert_eq!(graph.assignment_exprs[0].0, "meta.seen_at");
     }
-
     #[test]
     fn update_claim_limit_requires_order_by() {
         let query = update(
@@ -1856,7 +1771,6 @@ mod tests {
             &query.order_by[1].field,
             FieldRef::TableColumn { column, .. } if column == "rid"
         ));
-
         let query = update(
             "UPDATE docs SET status = 'reserved' WHERE status = 'available' \
              CLAIM EXACT 2 ORDER BY priority ASC RETURNING id",
@@ -1875,7 +1789,6 @@ mod tests {
             .expect_err("claim without order should fail");
         assert!(err.to_string().contains("CLAIM requires ORDER BY"));
     }
-
     #[test]
     fn update_rejects_invalid_assignment_and_order_by_forms() {
         let mut parser = make_parser("UPDATE docs SET count ^= 1");
@@ -1883,20 +1796,17 @@ mod tests {
             .parse_update_query()
             .expect_err("unknown compound assignment should fail");
         assert!(err.to_string().contains("expected"));
-
         let mut parser = make_parser("UPDATE docs SET count = 1 ORDER BY updated_at");
         let err = parser
             .parse_update_query()
             .expect_err("ORDER BY without LIMIT should fail");
         assert!(err.to_string().contains("requires LIMIT"));
-
         let mut parser = make_parser("UPDATE docs SET count = 1 ORDER BY updated_at + 1 LIMIT 1");
         let err = parser
             .parse_update_query()
             .expect_err("ORDER BY expression should fail");
         assert!(err.to_string().contains("top-level fields"));
     }
-
     #[test]
     fn keyword_names_without_quotes_are_noted() {
         let query = insert(
@@ -1916,7 +1826,6 @@ mod tests {
             ["LEVEL"]
         );
     }
-
     #[test]
     fn delete_returning_and_suppress_events() {
         let query = delete("DELETE FROM docs WHERE id = 1 RETURNING id, title SUPPRESS EVENTS");
@@ -1934,14 +1843,12 @@ mod tests {
             )
         );
         assert!(query.suppress_events);
-
         let query = delete("DELETE FROM docs RETURNING *");
         assert_eq!(
             query.returning.as_deref(),
             Some([ReturningItem::All].as_slice())
         );
     }
-
     #[test]
     fn returning_rejects_expression_forms() {
         for input in [
@@ -1956,7 +1863,6 @@ mod tests {
             assert!(err.to_string().contains("RETURNING expressions"));
         }
     }
-
     #[test]
     fn ask_parses_all_optional_clauses_and_cache_modes() {
         let query = ask(
@@ -1976,13 +1882,11 @@ mod tests {
         assert!(!query.strict);
         assert!(query.stream);
         assert_eq!(query.cache, AskCacheClause::CacheTtl("10m".to_string()));
-
         let query = ask("ASK ? NOCACHE");
         assert_eq!(query.question, "");
         assert_eq!(query.question_param, Some(0));
         assert_eq!(query.cache, AskCacheClause::NoCache);
     }
-
     #[test]
     fn ask_parses_steps_budget_clause() {
         assert_eq!(ask("ASK 'q'").steps, None);
@@ -1993,7 +1897,6 @@ mod tests {
         assert_eq!(query.depth, Some(3));
         assert_eq!(query.limit, Some(4));
     }
-
     #[test]
     fn ask_budget_is_exact_and_independent_of_steps() {
         assert_eq!(ask("ASK 'q'").budget_microusd, None);
@@ -2021,7 +1924,6 @@ mod tests {
             assert!(make_parser(&sql).parse_ask_query().is_err());
         }
     }
-
     #[test]
     fn ask_effort_requests_a_named_step_budget() {
         for (level, steps) in [
@@ -2037,7 +1939,6 @@ mod tests {
             assert!(query.plan_only && !query.strict);
         }
     }
-
     #[test]
     fn ask_rejects_unknown_or_conflicting_effort() {
         for sql in [
@@ -2051,7 +1952,6 @@ mod tests {
             assert!(make_parser(sql).parse_ask_query().is_err());
         }
     }
-
     #[test]
     fn ask_steps_clause_error_paths() {
         let mut parser = make_parser("ASK 'q' STEPS 0");
@@ -2059,7 +1959,6 @@ mod tests {
         assert!(err
             .to_string()
             .contains("ASK STEPS must be a positive integer"));
-
         let mut parser = make_parser("ASK 'q' STEPS 2 STEPS 3");
         let err = parser
             .parse_ask_query()
@@ -2067,14 +1966,12 @@ mod tests {
         assert!(err
             .to_string()
             .contains("ASK STEPS specified more than once"));
-
         let mut parser = make_parser("ASK 'q' STEPS abc");
         let err = parser
             .parse_ask_query()
             .expect_err("non-integer STEPS should fail");
         assert!(err.to_string().to_ascii_lowercase().contains("integer"));
     }
-
     #[test]
     fn explain_ask_and_ask_error_paths() {
         let mut parser = make_parser("EXPLAIN ASK $2 STRICT ON");
@@ -2084,32 +1981,27 @@ mod tests {
         assert!(query.explain);
         assert_eq!(query.question_param, Some(1));
         assert!(query.strict);
-
         let mut parser = make_parser("EXPLAIN SELECT 1");
         let err = parser
             .parse_explain_ask_query()
             .expect_err("missing ASK should fail");
         assert!(err.to_string().contains("expected"));
-
         let mut parser = make_parser("ASK 'q' STRICT MAYBE");
         let err = parser
             .parse_ask_query()
             .expect_err("bad strict should fail");
         assert!(err.to_string().contains("Expected ON or OFF"));
-
         let mut parser = make_parser("ASK 'q' CACHE TTL '10m' NOCACHE");
         let err = parser
             .parse_ask_query()
             .expect_err("duplicate cache should fail");
         assert!(err.to_string().contains("cache clause"));
-
         let mut parser = make_parser("ASK 'q' CACHE FOREVER '10m'");
         let err = parser
             .parse_ask_query()
             .expect_err("bad cache ttl keyword should fail");
         assert!(err.to_string().contains("Expected TTL"));
     }
-
     #[test]
     fn literal_value_special_constructors_arrays_and_objects() {
         let mut parser = make_parser("PASSWORD('pw')");
@@ -2154,7 +2046,6 @@ mod tests {
             Value::Json(_)
         ));
     }
-
     #[test]
     fn signed_array_literals_preserve_numeric_types() {
         let mut parser = make_parser("[-9007199254740993, -0.25, +2, [-2.5e-3]]");
@@ -2171,7 +2062,6 @@ mod tests {
             assert!(make_parser(input).parse_literal_value().is_err());
         }
     }
-
     #[test]
     fn literal_value_rejects_invalid_secret_ref_and_scalar_start() {
         let mut parser = make_parser("SECRET_REF(config, red.vault.api_key)");
@@ -2179,14 +2069,12 @@ mod tests {
             .parse_literal_value()
             .expect_err("non-vault secret ref should fail");
         assert!(err.to_string().contains("expected"));
-
         let mut parser = make_parser("ORDER");
         let err = parser
             .parse_literal_value()
             .expect_err("non literal should fail");
         assert!(err.to_string().contains("expected"));
     }
-
     #[test]
     fn b147h_json_literals_preserve_values_expressions_and_offsets() {
         let inputs = [
@@ -2216,7 +2104,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b147h_json_errors_keep_next_token_position_and_message() {
         let nested = format!(r#"{{"x":{}0{}}}"#, "[".repeat(128), "]".repeat(128));
@@ -2236,7 +2123,6 @@ mod tests {
             assert_eq!(parser.peek(), &Token::RParen);
         }
     }
-
     #[test]
     fn b147h_nested_object_and_failed_lookahead_preserve_the_cursor() {
         let mut parser = make_parser(r#"["label", {"id": 1}], 2"#);
@@ -2256,7 +2142,6 @@ mod tests {
         assert_eq!(err.position, expected.position);
         assert_eq!(parser.peek(), &Token::JsonLiteral(r#"{"id":?}"#.into()));
     }
-
     #[test]
     fn b147h_json_limit_errors_leave_literal_at_cursor() {
         let raw = r#"{"id":1}"#;
@@ -2278,7 +2163,6 @@ mod tests {
             assert_eq!(parser.peek(), &Token::JsonLiteral(raw.into()));
         }
     }
-
     #[test]
     fn json_depth_check_rejects_deep_literals() {
         let mut deep = reddb_types::utils::json::JsonValue::Array(vec![]);

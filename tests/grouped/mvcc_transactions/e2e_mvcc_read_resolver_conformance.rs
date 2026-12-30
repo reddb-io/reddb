@@ -91,7 +91,6 @@ fn snapshot_table_scan_indexed_read_and_logical_lookup_agree() {
         "SELECT rid FROM mvcc_resolver_read WHERE marker = 'stable'",
         "rid",
     );
-
     set_current_connection_id(51402);
     exec(&rt, "BEGIN");
     assert_eq!(
@@ -101,13 +100,11 @@ fn snapshot_table_scan_indexed_read_and_logical_lookup_agree() {
         ),
         vec![1]
     );
-
     set_current_connection_id(51403);
     exec(
         &rt,
         "UPDATE mvcc_resolver_read SET status = 'new' WHERE id = 1",
     );
-
     set_current_connection_id(51402);
     let indexed_old = ids(
         &rt,
@@ -122,7 +119,6 @@ fn snapshot_table_scan_indexed_read_and_logical_lookup_agree() {
         &format!("SELECT status FROM mvcc_resolver_read WHERE rid = {rid} OFFSET 0"),
         "status",
     );
-
     assert_eq!(indexed_old, scanned_old);
     assert_eq!(indexed_old, vec![1]);
     assert_eq!(logical_status, "old");
@@ -153,7 +149,6 @@ fn prepared_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
 fn prepared_runtime_seam_matches_text_snapshot_during_concurrent_write() {
     let rt = rt();
     let sql = "SELECT status FROM mvcc_prepared_snapshot WHERE id = 1";
-
     set_current_connection_id(51404);
     exec(
         &rt,
@@ -163,21 +158,17 @@ fn prepared_runtime_seam_matches_text_snapshot_during_concurrent_write() {
         &rt,
         "INSERT INTO mvcc_prepared_snapshot (id, status) VALUES (1, 'old')",
     );
-
     set_current_connection_id(51405);
     exec(&rt, "BEGIN");
     assert_eq!(single_text(&rt, sql, "status"), "old");
-
     set_current_connection_id(51406);
     exec(
         &rt,
         "UPDATE mvcc_prepared_snapshot SET status = 'new' WHERE id = 1",
     );
-
     set_current_connection_id(51405);
     let text_status = single_text(&rt, sql, "status");
     let prepared_status = prepared_text(&rt, sql, "status");
-
     assert_eq!(text_status, "old");
     assert_eq!(prepared_status, text_status);
     exec(&rt, "ROLLBACK");
@@ -188,7 +179,6 @@ fn prepared_runtime_seam_matches_text_snapshot_during_concurrent_write() {
 fn prepared_autocommit_read_matches_text_after_concurrent_commit() {
     let rt = rt();
     let sql = "SELECT status FROM mvcc_prepared_autocommit WHERE id = 1";
-
     set_current_connection_id(51407);
     exec(
         &rt,
@@ -200,13 +190,11 @@ fn prepared_autocommit_read_matches_text_after_concurrent_commit() {
     );
     assert_eq!(prepared_text(&rt, sql, "status"), "old");
     assert_eq!(single_text(&rt, sql, "status"), "old");
-
     set_current_connection_id(51408);
     exec(
         &rt,
         "UPDATE mvcc_prepared_autocommit SET status = 'new' WHERE id = 1",
     );
-
     set_current_connection_id(51407);
     assert_eq!(prepared_text(&rt, sql, "status"), "new");
     assert_eq!(
@@ -233,13 +221,11 @@ fn prepared_as_of_read_returns_historical_rows() {
         &rt,
         "UPDATE mvcc_prepared_asof SET status = 'new' WHERE id = 1",
     );
-
     let live_sql = "SELECT status FROM mvcc_prepared_asof WHERE marker = 'stable'";
     let as_of_sql = format!(
         "SELECT status FROM mvcc_prepared_asof AS OF COMMIT '{before_update}' \
          WHERE marker = 'stable'"
     );
-
     assert_eq!(prepared_text(&rt, live_sql, "status"), "new");
     assert_eq!(prepared_text(&rt, &as_of_sql, "status"), "old");
     assert_eq!(
@@ -262,7 +248,6 @@ fn expression_only_entry_refuses_as_of_instead_of_answering_live() {
     );
     let before_update = commit(&rt, 51433, "before update");
     exec(&rt, "UPDATE mvcc_expr_asof SET status = 'new' WHERE id = 1");
-
     let as_of_sql = format!(
         "SELECT status FROM mvcc_expr_asof AS OF COMMIT '{before_update}' \
          WHERE marker = 'stable'"
@@ -292,17 +277,14 @@ fn snapshot_select_update_and_delete_visibility_agree() {
         &rt,
         "CREATE INDEX idx_mvcc_resolver_update_id ON mvcc_resolver_update (id) USING HASH",
     );
-
     set_current_connection_id(51412);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_resolver_update WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(51413);
     exec(&rt, "UPDATE mvcc_resolver_update SET v = 99 WHERE id = 1");
-
     set_current_connection_id(51412);
     let updated = rt.exec("UPDATE mvcc_resolver_update SET touched = 1 WHERE id = 1");
     assert_eq!(updated.affected_rows, 1);
@@ -311,7 +293,6 @@ fn snapshot_select_update_and_delete_visibility_agree() {
         10
     );
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(51421);
     exec(&rt, "CREATE TABLE mvcc_resolver_delete (id INT, v INT)");
     exec(
@@ -322,17 +303,14 @@ fn snapshot_select_update_and_delete_visibility_agree() {
         &rt,
         "CREATE INDEX idx_mvcc_resolver_delete_id ON mvcc_resolver_delete (id) USING HASH",
     );
-
     set_current_connection_id(51422);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_resolver_delete WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(51423);
     exec(&rt, "UPDATE mvcc_resolver_delete SET v = 99 WHERE id = 1");
-
     set_current_connection_id(51422);
     let deleted = rt.exec("DELETE FROM mvcc_resolver_delete WHERE id = 1");
     assert_eq!(deleted.affected_rows, 1);
@@ -357,12 +335,10 @@ fn as_of_table_read_uses_the_same_snapshot_visibility_contract() {
         "INSERT INTO mvcc_resolver_asof (id, status, marker) VALUES (1, 'old', 'stable')",
     );
     let before_update = commit(&rt, 51431, "before update");
-
     exec(
         &rt,
         "UPDATE mvcc_resolver_asof SET status = 'new' WHERE id = 1",
     );
-
     assert_eq!(
         single_text(
             &rt,

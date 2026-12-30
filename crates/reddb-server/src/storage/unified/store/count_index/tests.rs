@@ -37,14 +37,12 @@ fn legacy_identity_scan_seeds_count_projection_for_its_resume_checkpoint() {
         }
         store.persist().expect("");
     }
-
     let store = UnifiedStore::open_with_config(&path, config()).expect("");
     store.register_count_index_deferred("rows").expect("");
     assert_eq!(store.try_count_from_index("rows", None).unwrap(), Some(1));
     assert!(store.start_count_build("rows").unwrap().is_none());
     assert!(store.count_projection_seeds.lock().is_empty());
     drop(store);
-
     let reopened = UnifiedStore::open_with_config(&path, config()).expect("");
     reopened.register_count_index_deferred("rows").expect("");
     assert_eq!(
@@ -543,7 +541,6 @@ fn count_build_does_not_create_another_database_file() {
             .map(|entry| entry.unwrap().file_name())
             .collect()
     }
-
     let (directory, store) = fixture();
     store
         .get_collection("rows")
@@ -559,7 +556,6 @@ fn count_build_does_not_create_another_database_file() {
     store.register_count_index_deferred("rows").unwrap();
     let mut build = store.start_count_build("rows").unwrap().unwrap();
     while !build.step(&store).unwrap() {}
-
     assert_eq!(names(directory.path()), before);
     compare(&store, None, UNIFORM_BATCH_ROWS as u64 + 1);
 }
@@ -568,7 +564,6 @@ fn count_build_does_not_create_another_database_file() {
 fn count_probe_does_not_wait_for_its_build_publication() {
     use std::sync::mpsc;
     use std::time::Duration;
-
     let (_directory, store) = fixture();
     store
         .insert(
@@ -596,7 +591,6 @@ fn count_probe_does_not_wait_for_its_build_publication() {
             .send(probe_store.try_count_from_index("rows", None))
             .unwrap();
     });
-
     assert_eq!(
         observed_rx
             .recv_timeout(Duration::from_secs(1))

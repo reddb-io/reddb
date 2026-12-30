@@ -35,7 +35,6 @@ fn late_ack_does_not_retroactively_unblock_prior_waiter() {
     ));
     let outcome2 = w.await_acks(50, 1, Duration::from_millis(20));
     assert_eq!(outcome2, AwaitOutcome::Reached(1));
-
     let (reached, timed_out, _, _) = w.metrics_snapshot();
     assert_eq!(reached, 1);
     assert_eq!(timed_out, 1);

@@ -45,7 +45,6 @@ impl RedDBServer {
             }
             return json_error(412, reason);
         };
-
         let applied_lsn = self.runtime.config_u64("replication.last_applied_lsn", 0);
         let last_seen_primary_lsn = self
             .runtime
@@ -68,7 +67,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
         if applied_lsn < last_seen_primary_lsn {
             let reason = format!(
                 "promotion refused — replica applied LSN {applied_lsn} is behind last seen primary LSN {last_seen_primary_lsn}"
@@ -118,7 +116,6 @@ impl RedDBServer {
                 }
             }
         };
-
         let database_key = self
             .runtime
             .db()
@@ -131,7 +128,6 @@ impl RedDBServer {
         let Some(promotion_term) = current_term.checked_add(1) else {
             return json_error(409, "promotion refused — replication term exhausted");
         };
-
         let replica_id = self.runtime.resolve_replica_id();
         if let Err(err) = self.runtime.validate_replica_relay_history(&replica_id) {
             let reason = format!("promotion refused — {err}");
@@ -147,7 +143,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
         match crate::runtime::lease_lifecycle::admin_promote_lease(
             &store,
             self.runtime.audit_log(),
@@ -282,7 +277,6 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
     fn promote_request() -> Vec<u8> {
         reddb_wire::replication::FailoverPromotionRequest {
             holder_id: Some("replica-a".to_string()),
@@ -290,12 +284,10 @@ mod tests {
         }
         .encode_json()
     }
-
     const CHILD_ENV: &str = "REDDB_FAILOVER_PROMOTE_CRASH_CHILD";
     const DATA_PATH_ENV: &str = "REDDB_FAILOVER_PROMOTE_CRASH_DATA_PATH";
     const DATABASE_KEY_ENV: &str = "REDDB_FAILOVER_PROMOTE_CRASH_DATABASE_KEY";
     const CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
-
     fn temp_data_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -308,7 +300,6 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         dir.join("main.rdb")
     }
-
     fn cleanup(data_path: &Path, database_key: &str) {
         let _ = std::fs::remove_file(data_path);
         let _ = std::fs::remove_dir_all(
@@ -329,7 +320,6 @@ mod tests {
             Path::new(&lease_key),
         ));
     }
-
     fn replica_runtime_for_promote(data_path: &Path, database_key: &str) -> RedDBRuntime {
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(data_path)
@@ -348,24 +338,19 @@ mod tests {
         );
         runtime
     }
-
     #[test]
     fn admin_failover_promote_records_timeline_history_before_success() {
         let data_path = temp_data_path("timeline_history");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         let server = RedDBServer::new(runtime.clone());
-
         let response = server.handle_admin_failover_promote(promote_request());
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 200);
         assert!(body.contains(r#""term":2"#));
         assert!(body.contains(r#""timeline":2"#));
         assert!(body.contains(r#""applied_lsn":42"#));
-
         let path = runtime.primary_replica_timeline_history_path().expect("");
         assert!(!path.exists());
         let timeline = runtime
@@ -379,10 +364,8 @@ mod tests {
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
         runtime.exec("CREATE TABLE post_promote_live (id INT)");
-
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn a_promoted_server_keeps_its_lease_in_the_configured_place() {
         let root = tempfile::tempdir().expect("");
@@ -403,12 +386,10 @@ mod tests {
                 .expect("")
                 .is_none()
         );
-
         let response =
             RedDBServer::new(runtime.clone()).handle_admin_failover_promote(promote_request());
         let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200, "{body}");
-
         let lifecycle = runtime.lease_lifecycle().expect("");
         assert!(lifecycle.is_held());
         lifecycle.refresh().expect("");
@@ -422,34 +403,28 @@ mod tests {
         runtime.exec("CREATE TABLE kept_lease (id INT)");
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promote_refuses_connecting_replica_without_observed_frontier() {
         let data_path = temp_data_path("connecting");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         runtime
             .db()
             .store()
             .set_config_tree("replication", &crate::json!({ "state": "connecting" }));
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_failover_promote(promote_request());
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 409);
         assert!(body.contains("not promotion-ready"));
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promote_refuses_replica_behind_seen_primary() {
         let data_path = temp_data_path("behind_primary");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         runtime.db().store().set_config_tree(
             "replication",
@@ -460,22 +435,18 @@ mod tests {
             }),
         );
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_failover_promote(promote_request());
         let body = String::from_utf8(response.body.to_vec()).expect("");
-
         assert_eq!(response.status, 409);
         assert!(body.contains("applied LSN 41"));
         assert!(body.contains("primary LSN 42"));
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promotion_waits_for_an_in_flight_checkpoint() {
         let data_path = temp_data_path("checkpoint_race");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&data_path)
@@ -496,7 +467,6 @@ mod tests {
             }
             seed.checkpoint().expect("");
         }
-
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(&data_path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
@@ -525,7 +495,6 @@ mod tests {
                 manager.update(entity).expect("");
             }
         }
-
         let pager = Arc::clone(runtime.db().store().pager().expect(""));
         let pages_before = pager.page_count().expect("");
         let free_before = pager.free_page_count().expect("");
@@ -543,7 +512,6 @@ mod tests {
                 runtime.checkpoint().expect("");
             })
         };
-
         publishing_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("");
@@ -582,7 +550,6 @@ mod tests {
         let body = String::from_utf8(body).expect("");
         assert_eq!(status, 200);
         assert!(!runtime.is_replica());
-
         let history = runtime
             .primary_replica_timeline_history()
             .expect("")
@@ -591,7 +558,6 @@ mod tests {
         assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         drop(pager);
         drop(runtime);
-
         let reopened = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
@@ -613,13 +579,11 @@ mod tests {
         drop(reopened);
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promote_timeline_write_survives_atomic_crash_points() {
         if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
             return;
         }
-
         for point in [
             "timeline_before_wal",
             "timeline_after_wal",
@@ -628,7 +592,6 @@ mod tests {
             let data_path = temp_data_path(&format!("timeline_crash_{point}"));
             let database_key = format!("admin-promote-crash-{}", crate::utils::now_unix_nanos());
             cleanup(&data_path, &database_key);
-
             let root = crate::replication::primary::PrimaryReplication::primary_replica_root_for(
                 &data_path,
             );
@@ -637,7 +600,6 @@ mod tests {
             reddb_file::TimelineHistory::new(1)
                 .write_to_path(plan.timeline_history_path())
                 .expect("");
-
             let child = Command::new(std::env::current_exe().expect(""))
                 .arg("admin_failover_promote_timeline_crash_child")
                 .arg("--nocapture")
@@ -648,7 +610,6 @@ mod tests {
                 .status()
                 .expect("");
             assert_eq!(child.code(), Some(173));
-
             let recovered = replica_runtime_for_promote(&data_path, &database_key);
             let history = recovered
                 .primary_replica_timeline_history()
@@ -667,12 +628,10 @@ mod tests {
                 assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
                 assert_eq!(history.entries[1].reason, "promote replica-a");
             }
-
             drop(recovered);
             cleanup(&data_path, &database_key);
         }
     }
-
     #[test]
     fn admin_failover_promote_timeline_crash_child() -> ExitCode {
         if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {

@@ -34,7 +34,6 @@ fn publish_and_restore(root: &Path) {
     let (writer, plan) = boot(&root.join("a"), &remote_key);
     start_prepared_lease_loop(&writer, plan).expect("");
     writer.exec("CREATE TABLE generation_rows (id INT, note TEXT)");
-
     let archive = writer.serverless_wal_archive().expect("").clone();
     let published = || {
         archive
@@ -57,7 +56,6 @@ fn publish_and_restore(root: &Path) {
     writer.graceful_shutdown(false).expect("");
     drop(archive);
     drop(writer);
-
     let (restored, plan) = boot(&root.join("b"), &remote_key);
     start_prepared_lease_loop(&restored, plan).expect("");
     let rows = restored.exec("SELECT id FROM generation_rows").result.len();

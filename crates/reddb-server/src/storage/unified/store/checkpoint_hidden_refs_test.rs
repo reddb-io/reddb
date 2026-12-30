@@ -71,7 +71,6 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
         run(&db, WRITER, "INSERT INTO links (v) VALUES (7)");
         checkpoint(&db);
         checkpoint(&db);
-
         let store = db.db().store();
         run(&db, WRITER, "INSERT INTO links (v) VALUES (8)");
         let row = *ids(&store, "links").iter().max().expect("");
@@ -85,18 +84,15 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
         store
             .add_cross_ref("links", row, "g", node, RefType::RelatedTo, 1.0)
             .expect("");
-
         let copied = checkpoint(&db);
         assert!(copied.contains(&"links".to_owned()));
         assert!(!copied.contains(&"quiet".to_owned()));
         assert_eq!(published_targets(&store, row), Vec::<EntityId>::new());
-
         run(&db, OTHER, if commits { "COMMIT" } else { "ROLLBACK" });
         let copied = checkpoint(&db);
         assert!(!copied.contains(&"quiet".to_owned()));
         let visible = if commits { vec![node] } else { Vec::new() };
         assert_eq!(published_targets(&store, row), visible);
-
         drop(store);
         drop(db);
         let db = open(&path);

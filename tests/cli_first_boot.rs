@@ -291,13 +291,11 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     let http_addr = format!("127.0.0.1:{port}");
     let stderr_path = dir.join("server.stderr");
     assert!(!db_path.exists());
-
     let mut server = spawn_server_with_envs(
         &cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s),
         &stderr_path,
         &[("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE)],
     );
-
     let serving = wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(serving);
@@ -317,7 +315,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
         &stderr_path2,
         &[("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE)],
     );
-
     let serving2 = wait_until_http_ready(&mut server2, &http_addr, Duration::from_secs(30));
     let stderr2 = server2.stderr();
     assert!(serving2);
@@ -332,7 +329,6 @@ fn no_intent_fresh_path_keeps_vault_gate_error() {
     let port = free_port();
     let http_addr = format!("127.0.0.1:{port}");
     let stderr_path = dir.join("server.stderr");
-
     let mut server = spawn_server(
         &[
             "server",
@@ -367,10 +363,8 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
     let cert_out_s = cert_out.to_str().unwrap();
     let port = free_port();
     let http_addr = format!("127.0.0.1:{port}");
-
     assert!(!db_path.exists());
     assert!(!cert_out.exists());
-
     let mut cloud_with_cert_out =
         cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     cloud_with_cert_out.push("--bootstrap-cert-out");
@@ -400,7 +394,6 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
     let stderr2 = server2.stderr();
     assert!(serving2, "{stderr2}");
     drop(server2);
-
     let cert_second = std::fs::read_to_string(&cert_out).expect("");
     assert_eq!(cert_first, cert_second);
     let mtime_second = std::fs::metadata(&cert_out)
@@ -485,7 +478,6 @@ async fn bounded_disk_residency_server_authenticates_and_recovers_after_restart(
 async fn password_bootstrap_restart_contract(bounded_disk_residency: bool) {
     use reddb_client::redwire::{Auth, ConnectOptions, RedWireClient};
     use reddb_client::ValueOut;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("password.rdb");
     let path = path.to_str().expect("");
@@ -620,10 +612,8 @@ fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
     let cert_out_s = cert_out.to_str().unwrap();
     let port = free_port();
     let http_addr = format!("127.0.0.1:{port}");
-
     assert!(!db_path.exists());
     assert!(!cert_out.exists());
-
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     args.push("--bootstrap-cert-out");
     args.push(cert_out_s);
@@ -663,10 +653,8 @@ fn wire_tls_flag_owns_port_over_env_plaintext_default() {
     let wire_port = free_port();
     let wire_tls_addr = format!("127.0.0.1:{wire_port}");
     let env_wire_addr = format!("0.0.0.0:{wire_port}");
-
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     args.extend_from_slice(&["--wire-tls-bind", &wire_tls_addr]);
-
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server_with_envs(
         &args,
@@ -701,7 +689,6 @@ fn explicit_wire_tls_bind_failure_is_fatal() {
     let wire_tls_addr = blocker.local_addr().expect("").to_string();
     let grpc_port = free_port();
     let grpc_addr = format!("127.0.0.1:{grpc_port}");
-
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     args.extend_from_slice(&[
         "--grpc",
@@ -710,7 +697,6 @@ fn explicit_wire_tls_bind_failure_is_fatal() {
         "--wire-tls-bind",
         &wire_tls_addr,
     ]);
-
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server_with_envs(
         &args,
@@ -752,7 +738,6 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
             ("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE),
         ],
     );
-
     let serving = wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(serving);
@@ -784,7 +769,6 @@ fn server_accepts_a_database_file_name_without_a_folder() {
             server.stderr()
         );
         assert!(dir.join("data.rdb").is_file());
-
         let run = |sql: &str| {
             let body = serde_json::json!({ "query": sql }).to_string();
             let (status, text) = http_post(&http_addr, "/query", None, &body);
@@ -826,7 +810,6 @@ fn http_only_reports_wire_transport_ready_on_health() {
         &stderr_path,
         &[("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE)],
     );
-
     let serving = wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(30));
     let stderr = server.stderr();
     assert!(serving, "{stderr}");
@@ -874,7 +857,6 @@ impl CloudBoot {
             customer_pw,
         }
     }
-
     fn spawn(
         &self,
         data_dir: &Path,
@@ -972,7 +954,6 @@ fn no_create_if_missing_refuses_empty_data_dir_and_creates_nothing() {
     let data_dir = boot.root.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let http_addr = format!("127.0.0.1:{}", free_port());
-
     let mut server = boot.spawn(
         &data_dir,
         &http_addr,
@@ -987,7 +968,6 @@ fn no_create_if_missing_refuses_empty_data_dir_and_creates_nothing() {
         server.stderr()
     );
     assert_eq!(tree(&data_dir), Vec::<String>::new());
-
     let mut server = boot.spawn(
         &data_dir,
         &http_addr,
@@ -1004,7 +984,6 @@ fn no_create_if_missing_refuses_missing_data_dir() {
     let boot = CloudBoot::new("must-exist-missing");
     let data_dir = boot.root.join("absent").join("data");
     let http_addr = format!("127.0.0.1:{}", free_port());
-
     let mut server = boot.spawn(
         &data_dir,
         &http_addr,
@@ -1025,7 +1004,6 @@ fn no_create_if_missing_refuses_leftover_only_data_dir() {
     std::fs::write(data_dir.join("data.rdb-uwal"), b"").unwrap();
     std::fs::write(data_dir.join(".audit.log"), b"").unwrap();
     let http_addr = format!("127.0.0.1:{}", free_port());
-
     let before = tree(&data_dir);
     let mut server = boot.spawn(
         &data_dir,
@@ -1036,7 +1014,6 @@ fn no_create_if_missing_refuses_leftover_only_data_dir() {
     );
     assert_refused(&mut server, "leftovers without data file");
     assert_eq!(tree(&data_dir), before);
-
     std::fs::write(data_dir.join("data.rdb"), b"").unwrap();
     let before = tree(&data_dir);
     let mut server = boot.spawn(
@@ -1105,7 +1082,6 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
 #[test]
 fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
     const PASSWORD: &str = "first-admin-secret";
-
     for way in ["http", "env", "production"] {
         let dir = support::temp_data_dir(&format!("first-admin-{way}"));
         let db_path = dir.join("data.rdb");
@@ -1161,7 +1137,6 @@ fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
             let token = login(&http_addr, "writer", PASSWORD);
             run(&token, "INSERT INTO items (id) VALUES (2)").0 == 200
         };
-
         let server = boot("first.stderr");
         if way == "http" {
             let body = serde_json::json!({ "username": "root", "password": PASSWORD }).to_string();
@@ -1178,7 +1153,6 @@ fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
         let role_decides = way != "production";
         assert_eq!(writer_may_insert(), role_decides);
         drop(server);
-
         let server = boot("second.stderr");
         check_admin("restarted");
         assert_eq!(writer_may_insert(), role_decides);
@@ -1193,7 +1167,6 @@ fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
         );
         check_admin("revoked");
         drop(server);
-
         let _server = boot("third.stderr");
         check_admin("restarted_again");
     }
@@ -1222,7 +1195,6 @@ fn server_with_login_off_warns_when_an_account_is_created() {
         server.stderr()
     );
     assert!(!server.stderr().contains(WARNING), "{}", server.stderr());
-
     let ann = r#"{"username":"ann","password":"ann-secret","role":"write"}"#;
     let (status, text) = http_post(&http_addr, "/auth/users", None, ann);
     assert_eq!(status, 201);
@@ -1242,7 +1214,6 @@ fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
     const ANN: &str = r#"{"username":"ann","password":"ann-secret","role":"write"}"#;
     let dir = support::temp_data_dir("unsaved-accounts");
     let db_path = dir.join("data.rdb").display().to_string();
-
     for (boot, vault) in [false, true, true].into_iter().enumerate() {
         let http_addr = format!("127.0.0.1:{}", free_port());
         let mut args = vec!["server", "--path", &db_path, "--no-log-file"];
@@ -1273,7 +1244,6 @@ fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
         }
         let (status, text) = http_post(&http_addr, "/auth/login", None, ANN);
         assert_eq!(status == 200, boot == 2);
-
         if boot < 2 {
             let admin = customer_login(&http_addr);
             let (status, text) = http_post(&http_addr, "/auth/users", Some(&admin), ANN);

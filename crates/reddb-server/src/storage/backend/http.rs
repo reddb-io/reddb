@@ -24,7 +24,6 @@ impl HttpBackendConfig {
             conditional_writes: false,
         }
     }
-
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         let mut p = prefix.into();
         if !p.is_empty() && !p.ends_with('/') {
@@ -33,12 +32,10 @@ impl HttpBackendConfig {
         self.prefix = p;
         self
     }
-
     pub fn with_auth_header(mut self, value: impl Into<String>) -> Self {
         self.auth_header = Some(value.into());
         self
     }
-
     pub fn with_conditional_writes(mut self, enabled: bool) -> Self {
         self.conditional_writes = enabled;
         self
@@ -57,7 +54,6 @@ impl HttpBackend {
             request_limit: None,
         }
     }
-
     fn url_for(&self, key: &str) -> String {
         format!(
             "{}/{}{}",
@@ -66,20 +62,16 @@ impl HttpBackend {
             key.trim_start_matches('/')
         )
     }
-
     fn place(&self, key: &str) -> String {
         let server = crate::utils::server_of_address(&self.config.base_url);
         format!("'{}{key}' on {server}", self.config.prefix)
     }
-
     fn answer(&self, text: &[u8]) -> String {
         String::from_utf8_lossy(text).replace(&self.config.base_url, "the address")
     }
-
     fn curl(&self, args: &[&str], url: &str) -> Result<std::process::Output, BackendError> {
         self.curl_with_headers(args, url, &[])
     }
-
     fn curl_with_headers(
         &self,
         args: &[&str],
@@ -102,7 +94,6 @@ impl HttpBackend {
             .collect();
         curl::run(&all, url, &headers, None)
     }
-
     fn split_status(stdout: &[u8]) -> (u16, Vec<u8>) {
         let s = String::from_utf8_lossy(stdout);
         if let Some(idx) = s.rfind("HTTPSTATUS:") {
@@ -113,7 +104,6 @@ impl HttpBackend {
             (0, stdout.to_vec())
         }
     }
-
     fn header_value(headers: &[u8], name: &str) -> Option<String> {
         let needle = format!("{}:", name.to_ascii_lowercase());
         String::from_utf8_lossy(headers)
@@ -128,7 +118,6 @@ impl HttpBackend {
             .next_back()
             .filter(|value| !value.is_empty())
     }
-
     #[inline]
     fn null_device() -> &'static str {
         #[cfg(windows)]
@@ -146,7 +135,6 @@ impl RemoteBackend for HttpBackend {
     fn name(&self) -> &str {
         "http"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         let url = self.url_for(remote_key);
         let place = self.place(remote_key);
@@ -170,7 +158,6 @@ impl RemoteBackend for HttpBackend {
             ))),
         }
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let url = self.url_for(remote_key);
         let place = self.place(remote_key);
@@ -192,7 +179,6 @@ impl RemoteBackend for HttpBackend {
         }
         Ok(())
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         let url = self.url_for(remote_key);
         let place = self.place(remote_key);
@@ -212,7 +198,6 @@ impl RemoteBackend for HttpBackend {
             ))),
         }
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         let url = self.url_for(remote_key);
         let place = self.place(remote_key);
@@ -231,7 +216,6 @@ impl RemoteBackend for HttpBackend {
             ))),
         }
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         let url = format!(
             "{}/{}?list={}",
@@ -274,7 +258,6 @@ impl AtomicHttpBackend {
             inner: HttpBackend::new(config),
         })
     }
-
     pub fn inner(&self) -> &HttpBackend {
         &self.inner
     }
@@ -310,7 +293,6 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
             },
         }))
     }
-
     fn object_version(
         &self,
         remote_key: &str,
@@ -340,7 +322,6 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
             ))),
         }
     }
-
     fn upload_conditional(
         &self,
         local_path: &Path,
@@ -384,7 +365,6 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
             ))),
         }
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,
@@ -439,7 +419,6 @@ fn urlencode_simple(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("");
@@ -455,7 +434,6 @@ mod tests {
         assert!(matches!(error, BackendError::Transport(_)));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
-
     #[test]
     fn url_for_strips_leading_slash() {
         let backend = HttpBackend::new(
@@ -466,13 +444,11 @@ mod tests {
             "https://store.example/dbs/prod/snapshots/1.snap"
         );
     }
-
     #[test]
     fn url_for_with_no_prefix() {
         let backend = HttpBackend::new(HttpBackendConfig::new("https://store.example"));
         assert_eq!(backend.url_for("a/b"), "https://store.example/a/b");
     }
-
     #[test]
     fn error_texts_name_the_key_and_the_server_only() {
         let base = "https://user:made-up@store.example:8443/files?signature=made-up";
@@ -484,7 +460,6 @@ mod tests {
         assert_eq!(texts[0], "'prod/a/b' on store.example:8443");
         assert_eq!(texts[1], "no answer from the address");
     }
-
     #[cfg(unix)]
     #[test]
     fn no_argument_of_curl_holds_a_secret() {
@@ -507,13 +482,11 @@ header = "Authorization: Bearer made-up"
 header = "If-Match: \"v1\""
 "#
         );
-
         config.auth_header = Some("made-up\n".to_string());
         let backend = HttpBackend::new(config);
         let refused = backend.exists("a/b").expect_err("line break").to_string();
         assert!(!refused.contains("made-up"));
     }
-
     #[test]
     fn split_status_parses_curl_output() {
         let stdout = b"hello world\nHTTPSTATUS:200";
@@ -521,7 +494,6 @@ header = "If-Match: \"v1\""
         assert_eq!(code, 200);
         assert_eq!(body, b"hello world\n");
     }
-
     #[test]
     fn split_status_handles_404() {
         let stdout = b"HTTPSTATUS:404";
@@ -529,12 +501,10 @@ header = "If-Match: \"v1\""
         assert_eq!(code, 404);
         assert!(body.is_empty());
     }
-
     #[test]
     fn urlencode_keeps_path_separators() {
         assert_eq!(urlencode_simple("snapshots/2026"), "snapshots/2026");
     }
-
     #[test]
     fn urlencode_escapes_spaces() {
         assert_eq!(urlencode_simple("hello world"), "hello%20world");

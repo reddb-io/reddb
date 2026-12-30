@@ -33,7 +33,6 @@ fn graph_node_hidden_until_commit_across_connections() {
         &rt,
         "INSERT INTO social NODE (label, name) VALUES ('User', 'alice')",
     );
-
     let own_count = visible_entities(&rt, "social");
     assert!(own_count >= 1);
     set_current_connection_id(202);
@@ -41,11 +40,9 @@ fn graph_node_hidden_until_commit_across_connections() {
     assert_eq!(other_count, 0);
     set_current_connection_id(101);
     exec(&rt, "COMMIT");
-
     set_current_connection_id(202);
     let after_count = visible_entities(&rt, "social");
     assert_eq!(after_count, 1);
-
     clear_current_connection_id();
 }
 
@@ -55,7 +52,6 @@ fn queue_ack_inside_tx_is_tombstone_not_physical_delete() {
     exec(&rt, "CREATE QUEUE jobs");
     set_current_connection_id(0);
     exec(&rt, "QUEUE PUSH jobs {payload: 'ship-order-1'}");
-
     let base = visible_entities(&rt, "jobs");
     assert!(base >= 1);
     set_current_connection_id(505);
@@ -66,11 +62,9 @@ fn queue_ack_inside_tx_is_tombstone_not_physical_delete() {
     assert!(other_count >= 1);
     set_current_connection_id(505);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(707);
     let revived = visible_entities(&rt, "jobs");
     assert!(revived >= 1);
-
     clear_current_connection_id();
 }
 
@@ -118,10 +112,8 @@ fn cross_model_atomic_rollback() {
             .len()
         })
         .unwrap_or(0);
-
     assert_eq!(users_visible, 0);
     assert_eq!(queue_visible, 0);
     assert_eq!(nodes_visible, 0);
-
     clear_current_connection_id();
 }

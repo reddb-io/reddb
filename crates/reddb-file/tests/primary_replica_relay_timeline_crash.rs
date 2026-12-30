@@ -16,16 +16,13 @@ fn relay_manifest_write_survives_atomic_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in crash_points() {
         let root = temp_root("relay", point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         initial_relay()
             .write_to_path(plan.relay_manifest_path("replica-a"))
             .expect("");
-
         run_child(root.path(), "relay", point);
-
         let manifest =
             ReplicaRelayLogManifest::read_from_path(plan.relay_manifest_path("replica-a"))
                 .expect("");
@@ -39,7 +36,6 @@ fn relay_segment_write_survives_atomic_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in crash_points() {
         let root = temp_root("relay-segment", point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
@@ -49,9 +45,7 @@ fn relay_segment_write_survives_atomic_crash_points() {
         initial_relay_segment()
             .write_to_path(&segment_path)
             .expect("");
-
         run_child(root.path(), "relay-segment", point);
-
         let segment = ReplicaRelayLogSegment::read_from_path(&segment_path).expect("");
         assert!(segment.end_lsn == 10 || segment.end_lsn == 80);
         if segment.end_lsn == 10 {
@@ -69,16 +63,13 @@ fn timeline_history_write_survives_atomic_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in crash_points() {
         let root = temp_root("timeline", point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         TimelineHistory::new(1)
             .write_to_path(plan.timeline_history_path())
             .expect("");
-
         run_child(root.path(), "timeline", point);
-
         let history = TimelineHistory::read_from_path(plan.timeline_history_path()).expect("");
         assert!(
             history.current() == Some(TimelineId(1)) || history.current() == Some(TimelineId(2)),

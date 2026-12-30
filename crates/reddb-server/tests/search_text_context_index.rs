@@ -74,7 +74,6 @@ fn entity_ids_from_result(result: &reddb_server::runtime::RuntimeQueryResult) ->
 fn seed_corpus(runtime: &RedDBRuntime, table: &str, total_rows: usize) {
     const BATCH_SIZE: usize = 500;
     assert_eq!(total_rows % BATCH_SIZE, 0);
-
     for batch_start in (0..total_rows).step_by(BATCH_SIZE) {
         let mut sql = format!("INSERT INTO {table} (id, body) VALUES ");
         for offset in 0..BATCH_SIZE {
@@ -106,10 +105,8 @@ fn seed_corpus(runtime: &RedDBRuntime, table: &str, total_rows: usize) {
 fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
     const TOTAL_ROWS: usize = 20_000;
     const LIMIT: usize = 50;
-
     let directory = tempfile::tempdir().expect("");
     let db_path = directory.path().join("search_text_20k.rdb");
-
     let expected_ids_before_reopen: Vec<u64>;
     {
         let runtime = open_paged(&db_path);
@@ -122,7 +119,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             &runtime,
             "CREATE TABLE articles_scan (id INT PRIMARY KEY, body TEXT)",
         );
-
         seed_corpus(&runtime, "articles", TOTAL_ROWS);
         seed_corpus(&runtime, "articles_scan", TOTAL_ROWS);
         let idx_start = Instant::now();
@@ -151,12 +147,10 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             )
             .expect("");
         let scan_ms = scan_start.elapsed().as_secs_f64() * 1000.0;
-
         eprintln!(
             "SEARCH TEXT 20k docs: context_index={idx_ms:.2} ms (scanned={}), full_scan={scan_ms:.2} ms (scanned={})",
             idx_result.scanned, scan_result.scanned
         );
-
         assert_eq!(idx_result.matches.len(), LIMIT);
         assert_eq!(scan_result.matches.len(), LIMIT);
         assert!(idx_result.scanned <= LIMIT * 4);
@@ -176,16 +170,13 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
                 &[Value::text("reddb"), Value::Integer(25)],
             )
             .expect("");
-
         let literal_ids = entity_ids_from_result(&literal_res);
         let param_ids = entity_ids_from_result(&param_res);
         let both_params_ids = entity_ids_from_result(&both_params_res);
-
         assert_eq!(literal_ids.len(), LIMIT);
         assert_eq!(param_ids, literal_ids);
         assert_eq!(both_params_ids.as_slice(), &literal_ids[..25]);
         expected_ids_before_reopen = literal_ids;
-
         runtime.checkpoint().expect("");
     }
     let reopened = open_paged(&db_path);
@@ -221,7 +212,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
     );
     assert_eq!(warm_result.matches.len(), LIMIT);
     assert!(warm_result.scanned <= LIMIT * 4);
-
     let param_after_reopen = reopened
         .execute_query_with_params(
             "SEARCH TEXT $1 COLLECTION articles LIMIT 50",
@@ -248,7 +238,6 @@ fn search_text_parameter_binding_variants_and_validation() {
          (2, 'reddb internals handbook'), \
          (3, 'unrelated note')",
     );
-
     let literal = runtime
         .execute_query("SEARCH TEXT 'reddb' COLLECTION notes LIMIT 10")
         .expect("");
@@ -264,7 +253,6 @@ fn search_text_parameter_binding_variants_and_validation() {
             &[Value::text("reddb"), Value::Integer(10)],
         )
         .expect("");
-
     let expected_ids = entity_ids_from_result(&literal);
     assert_eq!(expected_ids.len(), 2);
     assert_eq!(entity_ids_from_result(&dollar_query), expected_ids);
@@ -416,7 +404,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
             values.join(",")
         ),
     );
-
     run(
         &runtime,
         "CREATE POLICY own ON secret_docs FOR SELECT TO read USING (owner = CURRENT_USER())",
@@ -425,7 +412,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
         &runtime,
         "ALTER TABLE secret_docs ENABLE ROW LEVEL SECURITY",
     );
-
     let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     auth.create_user("alice", "password", Role::Read).expect("");
     auth.create_user("denied_user", "password", Role::Read)
@@ -478,7 +464,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
             };
             assert_eq!(row.get_field("owner"), Some(&Value::text("alice")));
         }
-
         let sql_res = runtime
             .execute_query_with_params(
                 "SEARCH TEXT $1 COLLECTION secret_docs LIMIT 10",
@@ -501,7 +486,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
             )
             .expect("");
         assert!(dsl_res.matches.is_empty());
-
         if let Ok(res) =
             runtime.execute_query("SEARCH TEXT 'reddb' COLLECTION secret_docs LIMIT 10")
         {

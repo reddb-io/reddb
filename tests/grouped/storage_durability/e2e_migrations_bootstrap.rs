@@ -60,12 +60,10 @@ fn migration_registration_is_global_across_vcs_branches() {
             force: false,
         })
         .expect("");
-
     rt.exec(
         "CREATE MIGRATION branch_visible AS \
          CREATE TABLE branch_visible_accounts (id BIGINT)",
     );
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -73,7 +71,6 @@ fn migration_registration_is_global_across_vcs_branches() {
             force: false,
         })
         .expect("");
-
     let migrations = rt.exec("SELECT name FROM red.migration.definitions");
     let names: Vec<&str> = migrations
         .result
@@ -87,7 +84,6 @@ fn migration_registration_is_global_across_vcs_branches() {
 #[test]
 fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
     let rt = rt();
-
     rt.exec(
         "CREATE MIGRATION create_accounts AS \
          CREATE TABLE mig_accounts (id BIGINT, name TEXT)",
@@ -111,21 +107,17 @@ fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
          DEPENDS ON seed_accounts AS \
          INSERT INTO mig_accounts (id, name) VALUES (2, 'Grace')",
     );
-
     let applied = rt.exec("APPLY MIGRATION *");
     let message = text(applied.result.records[0].get("message"));
     assert!(message.contains("applied 5 migration(s)"));
-
     let migrations = rt.exec("SELECT name, status, vcs_commit_hash FROM red.migration.definitions");
     assert_eq!(migrations.result.records.len(), 5);
     for record in &migrations.result.records {
         assert_eq!(text(record.get("status")), "applied");
         assert!(!text(record.get("vcs_commit_hash")).is_empty());
     }
-
     let accounts = rt.exec("SELECT * FROM mig_accounts");
     assert_eq!(accounts.result.records.len(), 2);
-
     let audit = rt.exec("SELECT * FROM mig_audit");
     assert_eq!(audit.result.records.len(), 1);
 }
@@ -133,7 +125,6 @@ fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
 #[test]
 fn explain_migration_all_lists_pending_migrations_in_dependency_order() {
     let rt = rt();
-
     rt.exec(
         "CREATE MIGRATION a_root AS \
          CREATE TABLE explain_root (id BIGINT)",
@@ -147,7 +138,6 @@ fn explain_migration_all_lists_pending_migrations_in_dependency_order() {
         "CREATE MIGRATION c_independent AS \
          CREATE TABLE explain_independent (id BIGINT)",
     );
-
     let explained = rt.exec("EXPLAIN MIGRATION *");
     let names: Vec<&str> = explained
         .result
@@ -155,14 +145,12 @@ fn explain_migration_all_lists_pending_migrations_in_dependency_order() {
         .iter()
         .map(|record| text(record.get("migration")))
         .collect();
-
     assert_eq!(names, vec!["a_root", "c_independent", "b_child"]);
 }
 
 #[test]
 fn rollback_migration_refuses_when_applied_dependents_exist() {
     let rt = rt();
-
     rt.exec(
         "CREATE MIGRATION create_parent AS \
          CREATE TABLE rollback_parent (id BIGINT)",
@@ -173,11 +161,9 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
          INSERT INTO rollback_parent (id) VALUES (1)",
     );
     rt.exec("APPLY MIGRATION *");
-
     let err = rt.exec_err("ROLLBACK MIGRATION create_parent");
     let msg = err.to_string();
     assert!(msg.contains("'create_parent' was not rolled back and nothing changed"));
-
     let migrations = rt.exec("SELECT name, status FROM red.migration.definitions");
     for record in &migrations.result.records {
         assert_eq!(text(record.get("status")), "applied");
@@ -187,7 +173,6 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
 #[test]
 fn rollback_migration_keeps_status_when_vcs_revert_fails() {
     let rt = rt();
-
     rt.exec(
         "CREATE MIGRATION revert_target AS \
          CREATE TABLE rollback_vcs_failure (id BIGINT)",
@@ -217,11 +202,9 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
         Value::text("not-a-real-commit"),
     );
     manager.update(migration).expect("");
-
     let err = rt.exec_err("ROLLBACK MIGRATION revert_target");
     let msg = err.to_string();
     assert!(msg.contains("'revert_target' was not rolled back and nothing changed"));
-
     let migrations =
         rt.exec("SELECT name, status FROM red.migration.definitions WHERE name = 'revert_target'");
     assert_eq!(migrations.result.records.len(), 1);

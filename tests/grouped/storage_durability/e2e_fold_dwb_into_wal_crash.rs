@@ -27,7 +27,6 @@ fn operational_options(path: &Path) -> RedDBOptions {
 fn populate(prefix: &str) -> support::TempDbFile {
     let db = support::temp_db_file(prefix);
     let path = db.path();
-
     let rt = RedDBRuntime::with_options(operational_options(path)).expect("");
     rt.exec("CREATE TABLE crash_rows (n INTEGER, label TEXT)");
     for i in 0..ROWS {
@@ -151,7 +150,6 @@ fn crash_during_page_write_recovers_with_fold_off() {
     let _g = POLICY_GUARD.lock().unwrap_or_else(|err| err.into_inner());
     set_fold_dwb_into_wal_enabled(false);
     std::env::remove_var("REDDB_FOLD_DWB_INTO_WAL");
-
     let db = populate("crash_fold_off");
     let path = db.path();
     corrupt_live_page(path, true);
@@ -163,7 +161,6 @@ fn crash_during_page_write_recovers_with_fold_on() {
     let _g = POLICY_GUARD.lock().unwrap_or_else(|err| err.into_inner());
     set_fold_dwb_into_wal_enabled(true);
     std::env::remove_var("REDDB_FOLD_DWB_INTO_WAL");
-
     let db = populate("crash_fold_on");
     let path = db.path();
     corrupt_live_page(path, true);

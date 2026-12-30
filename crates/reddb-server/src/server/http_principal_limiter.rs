@@ -51,29 +51,23 @@ impl PrincipalConnectionLimiter {
             }),
         }
     }
-
     pub fn cap(&self) -> usize {
         self.inner.cap
     }
-
     pub fn is_enforced(&self) -> bool {
         self.inner.cap > 0
     }
-
     pub fn current_for(&self, principal: &str) -> usize {
         let map = self.inner.in_use.lock().expect("principal limiter mutex");
         map.get(principal).copied().unwrap_or(0)
     }
-
     pub fn tracked_principals(&self) -> usize {
         let map = self.inner.in_use.lock().expect("principal limiter mutex");
         map.len()
     }
-
     pub fn rejected_total(&self) -> u64 {
         self.inner.rejected.load(Ordering::Relaxed)
     }
-
     pub fn try_acquire(
         &self,
         principal: &str,
@@ -109,7 +103,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::thread;
-
     #[test]
     fn disabled_cap_admits_everything_without_tracking() {
         let limiter = PrincipalConnectionLimiter::new(0);
@@ -121,7 +114,6 @@ mod tests {
         assert_eq!(limiter.tracked_principals(), 0);
         assert_eq!(limiter.rejected_total(), 0);
     }
-
     #[test]
     fn admits_up_to_cap_then_refuses_with_structured_detail() {
         let limiter = PrincipalConnectionLimiter::new(3);
@@ -129,7 +121,6 @@ mod tests {
         let p2 = limiter.try_acquire("alice").expect("");
         let p3 = limiter.try_acquire("alice").expect("");
         assert_eq!(limiter.current_for("alice"), 3);
-
         let err = limiter.try_acquire("alice").expect_err("over cap");
         assert_eq!(
             err,
@@ -142,7 +133,6 @@ mod tests {
         assert_eq!(limiter.rejected_total(), 1);
         drop((p1, p2, p3));
     }
-
     #[test]
     fn dropping_a_permit_frees_a_slot() {
         let limiter = PrincipalConnectionLimiter::new(1);
@@ -154,7 +144,6 @@ mod tests {
         let _p = limiter.try_acquire("bob").expect("");
         assert_eq!(limiter.current_for("bob"), 1);
     }
-
     #[test]
     fn principals_are_isolated() {
         let limiter = PrincipalConnectionLimiter::new(1);
@@ -163,7 +152,6 @@ mod tests {
         let _bob = limiter.try_acquire("bob").expect("");
         assert_eq!(limiter.tracked_principals(), 2);
     }
-
     #[test]
     fn entry_evicted_when_last_permit_drops() {
         let limiter = PrincipalConnectionLimiter::new(4);
@@ -176,7 +164,6 @@ mod tests {
         drop(b);
         assert_eq!(limiter.tracked_principals(), 0);
     }
-
     #[test]
     fn concurrent_acquire_never_over_issues_per_principal() {
         let cap = 8;
@@ -184,7 +171,6 @@ mod tests {
         let success = Arc::new(AtomicUsize::new(0));
         let denied = Arc::new(AtomicUsize::new(0));
         let held: Arc<Mutex<Vec<PrincipalInflightPermit>>> = Arc::new(Mutex::new(Vec::new()));
-
         let mut handles = Vec::new();
         for _ in 0..64 {
             let l = limiter.clone();
@@ -208,11 +194,9 @@ mod tests {
         assert_eq!(denied.load(Ordering::Relaxed), 64 - cap);
         assert_eq!(limiter.current_for("storm"), cap);
         assert_eq!(limiter.rejected_total() as usize, 64 - cap);
-
         held.lock().unwrap().clear();
         assert_eq!(limiter.current_for("storm"), 0);
     }
-
     #[test]
     fn clone_shares_state() {
         let a = PrincipalConnectionLimiter::new(2);

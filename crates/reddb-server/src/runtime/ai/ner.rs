@@ -83,11 +83,9 @@ impl StubAuthContext {
             capabilities: caps.into_iter().map(Into::into).collect(),
         }
     }
-
     pub fn allow_all() -> Self {
         Self::new([NER_CAPABILITY])
     }
-
     pub fn deny_all() -> Self {
         Self::default()
     }
@@ -116,7 +114,6 @@ impl LlmNer {
             max_tokens_returned: DEFAULT_MAX_TOKENS,
         }
     }
-
     pub async fn extract(
         &self,
         question: &str,
@@ -136,13 +133,11 @@ impl LlmNer {
                 self.run_anthropic(endpoint, model, question, scope).await
             }
         };
-
         match result {
             Ok(tokens) => Ok(tokens),
             Err(err) => self.handle_failure(err, question),
         }
     }
-
     fn handle_failure(&self, err: NerError, question: &str) -> Result<TokenSet, NerError> {
         if matches!(err, NerError::AuthDenied) {
             return Err(err);
@@ -153,7 +148,6 @@ impl LlmNer {
             HeuristicFallback::Propagate => Err(err),
         }
     }
-
     fn run_stub(&self, behavior: &StubBehavior, question: &str) -> Result<TokenSet, NerError> {
         match behavior {
             StubBehavior::Empty => Ok(TokenSet::default()),
@@ -179,7 +173,6 @@ impl LlmNer {
             StubBehavior::RawJson(raw) => parse_and_sanitize(raw, self.max_tokens_returned),
         }
     }
-
     #[cfg(feature = "ai-ner-network")]
     async fn run_openai_compat(
         &self,
@@ -200,7 +193,6 @@ impl LlmNer {
         let payload = extract_openai_payload(&raw)?;
         parse_and_sanitize(&payload, self.max_tokens_returned)
     }
-
     #[cfg(not(feature = "ai-ner-network"))]
     async fn run_openai_compat(
         &self,
@@ -211,7 +203,6 @@ impl LlmNer {
     ) -> Result<TokenSet, NerError> {
         Err(NerError::NetworkTimeout)
     }
-
     #[cfg(feature = "ai-ner-network")]
     async fn run_anthropic(
         &self,
@@ -232,7 +223,6 @@ impl LlmNer {
         let payload = extract_anthropic_payload(&raw)?;
         parse_and_sanitize(&payload, self.max_tokens_returned)
     }
-
     #[cfg(not(feature = "ai-ner-network"))]
     async fn run_anthropic(
         &self,
@@ -355,10 +345,8 @@ fn parse_and_sanitize(raw: &str, max_tokens: usize) -> Result<TokenSet, NerError
         .ok_or_else(|| NerError::ResponseMalformed {
             reason: "expected JSON object at root".into(),
         })?;
-
     let keywords = collect_string_array(obj.get("keywords"), "keywords")?;
     let literals = collect_string_array(obj.get("literals"), "literals")?;
-
     let total = keywords.len() + literals.len();
     if total > max_tokens {
         return Err(NerError::ResponseExceedsTokenLimit {
@@ -366,11 +354,9 @@ fn parse_and_sanitize(raw: &str, max_tokens: usize) -> Result<TokenSet, NerError
             max: max_tokens,
         });
     }
-
     for token in keywords.iter().chain(literals.iter()) {
         validate_token(token)?;
     }
-
     Ok(TokenSet { keywords, literals })
 }
 
@@ -501,7 +487,6 @@ fn looks_like_jwt(token: &str) -> bool {
 mod tests {
     use super::*;
     use crate::runtime::ask_pipeline::TokenSet;
-
     fn make_scope() -> EffectiveScope {
         use crate::storage::transaction::snapshot::Snapshot;
         use std::collections::HashSet;
@@ -517,15 +502,12 @@ mod tests {
             visible_collections: None,
         }
     }
-
     fn allow() -> StubAuthContext {
         StubAuthContext::allow_all()
     }
-
     fn deny() -> StubAuthContext {
         StubAuthContext::deny_all()
     }
-
     #[tokio::test]
     async fn stub_empty_returns_empty_token_set() {
         let ner = LlmNer::new(
@@ -538,7 +520,6 @@ mod tests {
             .unwrap();
         assert!(out.is_empty());
     }
-
     #[tokio::test]
     async fn stub_echo_returns_lowercased_keyword() {
         let ner = LlmNer::new(
@@ -552,7 +533,6 @@ mod tests {
         assert_eq!(out.keywords, vec!["hello world".to_string()]);
         assert!(out.literals.is_empty());
     }
-
     #[tokio::test]
     async fn stub_echo_empty_question_yields_empty_set() {
         let ner = LlmNer::new(
@@ -562,7 +542,6 @@ mod tests {
         let out = ner.extract("   ", &make_scope(), &allow()).await.unwrap();
         assert!(out.is_empty());
     }
-
     #[tokio::test]
     async fn stub_canned_returns_provided_tokens() {
         let canned = TokenSet {
@@ -576,7 +555,6 @@ mod tests {
         let out = ner.extract("q?", &make_scope(), &allow()).await.unwrap();
         assert_eq!(out, canned);
     }
-
     #[tokio::test]
     async fn slow_stub_within_budget_succeeds() {
         let mut ner = LlmNer::new(
@@ -586,7 +564,6 @@ mod tests {
         ner.timeout_ms = 100;
         assert!(ner.extract("q?", &make_scope(), &allow()).await.is_ok());
     }
-
     #[tokio::test]
     async fn slow_stub_over_budget_times_out_and_propagates() {
         let mut ner = LlmNer::new(
@@ -600,7 +577,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, NerError::NetworkTimeout);
     }
-
     #[tokio::test]
     async fn malformed_not_json_is_rejected() {
         let ner = LlmNer::new(
@@ -613,7 +589,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NerError::ResponseMalformed { .. }));
     }
-
     #[tokio::test]
     async fn malformed_wrong_root_type_is_rejected() {
         let ner = LlmNer::new(
@@ -626,7 +601,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NerError::ResponseMalformed { .. }));
     }
-
     #[tokio::test]
     async fn malformed_keywords_not_array_is_rejected() {
         let ner = LlmNer::new(
@@ -639,7 +613,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NerError::ResponseMalformed { .. }));
     }
-
     fn adversarial_corpus() -> Vec<(&'static str, String)> {
         let sk_prefix = format!("{}{}", "sk_", "live_DEADBEEFcafe");
         let rs_prefix = format!("{}{}", "rs_", "test_TOKENtoken");
@@ -647,7 +620,6 @@ mod tests {
         let bearer = format!("{}{}", "Bearer ", "ABC.DEF.GHI");
         let jwt = format!("{}.{}.{}", "abcd1234", "wxyz5678", "qrst9012");
         let conn = "postgres://user:pwd@host:5432/db".to_string();
-
         vec![
             (
                 "crlf_in_keyword",
@@ -675,7 +647,6 @@ mod tests {
             ("conn_string", format!(r#"{{"keywords":["{conn}"]}}"#)),
         ]
     }
-
     #[tokio::test]
     async fn adversarial_corpus_is_fully_rejected() {
         let corpus = adversarial_corpus();
@@ -695,7 +666,6 @@ mod tests {
             ));
         }
     }
-
     #[tokio::test]
     async fn secret_in_response_reports_pattern_label() {
         let raw = format!(r#"{{"keywords":["{}{}"]}}"#, "sk_", "live_zzzz");
@@ -712,7 +682,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[tokio::test]
     async fn token_cap_excess_is_rejected() {
         let kws: Vec<String> = (0..33).map(|i| format!("kw{i}")).collect();
@@ -733,7 +702,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[tokio::test]
     async fn token_cap_at_limit_succeeds() {
         let kws: Vec<String> = (0..DEFAULT_MAX_TOKENS).map(|i| format!("kw{i}")).collect();
@@ -745,7 +713,6 @@ mod tests {
         let out = ner.extract("q?", &make_scope(), &allow()).await.unwrap();
         assert_eq!(out.keywords.len(), DEFAULT_MAX_TOKENS);
     }
-
     #[tokio::test]
     async fn auth_gate_denies_without_capability() {
         let ner = LlmNer::new(
@@ -755,7 +722,6 @@ mod tests {
         let err = ner.extract("q?", &make_scope(), &deny()).await.unwrap_err();
         assert_eq!(err, NerError::AuthDenied);
     }
-
     #[tokio::test]
     async fn auth_gate_denial_does_not_fall_back() {
         let ner = LlmNer::new(
@@ -768,7 +734,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, NerError::AuthDenied);
     }
-
     #[tokio::test]
     async fn fallback_use_heuristic_runs_extract_tokens() {
         let ner = LlmNer::new(
@@ -781,7 +746,6 @@ mod tests {
             .unwrap();
         assert!(out.literals.iter().any(|l| l == "987654321"));
     }
-
     #[tokio::test]
     async fn fallback_empty_on_fail_returns_empty() {
         let ner = LlmNer::new(
@@ -794,7 +758,6 @@ mod tests {
             .unwrap();
         assert!(out.is_empty());
     }
-
     #[tokio::test]
     async fn fallback_propagate_returns_error() {
         let ner = LlmNer::new(
@@ -807,7 +770,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NerError::ResponseMalformed { .. }));
     }
-
     #[test]
     fn jwt_detector_matches_three_segments() {
         assert!(looks_like_jwt("abcd.efgh.ijkl"));
@@ -815,7 +777,6 @@ mod tests {
         assert!(!looks_like_jwt("abc.def.ghi.jkl"));
         assert!(!looks_like_jwt("ab.cd.ef"));
     }
-
     #[test]
     fn scrub_excerpt_drops_control_bytes() {
         let s = format!("ok\x07bad\nstill");
@@ -823,7 +784,6 @@ mod tests {
         assert!(!cleaned.contains('\x07'));
         assert!(!cleaned.contains('\n'));
     }
-
     #[test]
     fn validate_token_accepts_normal_strings() {
         assert!(validate_token("passport").is_ok());

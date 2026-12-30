@@ -94,7 +94,6 @@ fn every_other_lock_of_a_table_has_its_reason() {
     let sql = "INSERT INTO plain (id, v) VALUES (2, 'x')";
     assert_eq!(table_lock(&runtime, sql), Some(Transaction));
     run(&runtime, "COMMIT");
-
     let mut page = String::new();
     render(&mut page);
     for (at, (reason, name)) in NAMES.iter().enumerate() {
@@ -381,7 +380,6 @@ fn returning_answers_with_the_rows_as_they_were_stored() {
                 let changed = changed.unwrap_or_else(|_| panic!("{what}"));
                 let changed = changed.unwrap_or_else(|_| panic!("{what}"));
                 assert_eq!(changed.expect(""), 1);
-
                 assert_eq!(answer.result.records.len(), ids.len());
                 for (id, row) in ids.iter().zip(&answer.result.records) {
                     let value = |column| row.get(column).map(|value| value.plain_text());

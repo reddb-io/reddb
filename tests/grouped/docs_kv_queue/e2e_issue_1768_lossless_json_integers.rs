@@ -42,13 +42,11 @@ fn explain_ops(rt: &RedDBRuntime, sql: &str) -> String {
 fn large_integer_round_trips_exactly_through_document_body() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT issue1768_big");
-
     let big = 9_007_199_254_740_993_i64;
     let max = i64::MAX;
     rt.exec(&format!(
         "INSERT INTO issue1768_big DOCUMENT VALUES ({{\"big\":{big},\"edge\":{max}}})"
     ));
-
     assert_eq!(
         select_one(
             &rt,
@@ -72,7 +70,6 @@ fn genuine_float_keeps_float_behaviour() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT issue1768_float");
     rt.exec("INSERT INTO issue1768_float DOCUMENT VALUES ({\"ratio\":3.5,\"exp\":5e-1})");
-
     assert_eq!(
         select_one(
             &rt,
@@ -97,19 +94,16 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
     rt.exec("CREATE TABLE issue1782_rows (name TEXT, n INT)");
     rt.exec("CREATE INDEX idx_issue1782_rows_n ON issue1782_rows (n)");
     rt.exec("INSERT INTO issue1782_rows (name, n) VALUES ('low', 9), ('same', 10), ('high', 11)");
-
     rt.exec("CREATE KV issue1782_kv");
     rt.exec("CREATE INDEX idx_issue1782_kv_value ON issue1782_kv (value)");
     rt.exec("INSERT INTO issue1782_kv KV (key, value) VALUES ('low', 9)");
     rt.exec("INSERT INTO issue1782_kv KV (key, value) VALUES ('same', 10)");
     rt.exec("INSERT INTO issue1782_kv KV (key, value) VALUES ('high', 11)");
-
     rt.exec("CREATE DOCUMENT issue1782_docs");
     rt.exec("CREATE INDEX idx_issue1782_docs_n ON issue1782_docs (body.n)");
     rt.exec(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"low","n":9})"#);
     rt.exec(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"same","n":10})"#);
     rt.exec(r#"INSERT INTO issue1782_docs DOCUMENT VALUES ({"name":"high","n":11})"#);
-
     assert_eq!(
         select_texts(
             &rt,
@@ -140,7 +134,6 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         ),
         vec!["same"],
     );
-
     assert_eq!(
         select_texts(
             &rt,
@@ -173,7 +166,6 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         ),
         vec!["same", "high"],
     );
-
     for sql in [
         "SELECT name FROM issue1782_rows WHERE n = 10",
         "SELECT name FROM issue1782_rows WHERE n = 10.0",
@@ -186,7 +178,6 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         let ops = explain_ops(&rt, sql);
         assert!(ops.contains("index_seek"));
     }
-
     for sql in [
         "SELECT name FROM issue1782_rows WHERE n = 10.5",
         "SELECT key FROM issue1782_kv WHERE value = 10.0",
@@ -206,7 +197,6 @@ fn document_index_keeps_mixed_numeric_matches() {
         ({"name":"integer","n":10}),
         ({"name":"text","n":"10"}), ({"name":"other","n":11})"#,
     );
-
     let mut before = select_texts(
         &rt,
         "SELECT body.name AS label FROM mixed_numbers WHERE body.n = 10",
@@ -236,7 +226,6 @@ proptest! {
         cases: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn integer_extremes_round_trip_through_rql_surface(n in prop_oneof![
         Just(i64::MIN),
@@ -252,7 +241,6 @@ proptest! {
         rt.exec(&format!(
             "INSERT INTO issue1768_prop DOCUMENT VALUES ({{\"n\":{n}}})"
         ));
-
         let got = select_one(
             &rt,
             "SELECT body.n AS n_val FROM issue1768_prop",

@@ -43,15 +43,12 @@ impl<'a> Relation<'a> {
             select,
         })
     }
-
     pub(super) fn is_select(&self) -> bool {
         self.select.is_some()
     }
-
     pub(super) fn has_known_columns(&self) -> bool {
         self.is_select() || has_known_columns(&self.runtime.inner.db.snapshot(), &self.table)
     }
-
     pub(super) fn has(&self, name: &str) -> Has {
         let db = self.runtime.inner.db.snapshot();
         match &self.select {
@@ -60,7 +57,6 @@ impl<'a> Relation<'a> {
             None => Has::No,
         }
     }
-
     pub(super) fn leaves_to(&self, outer: &Relation, field: &FieldRef) -> RedDBResult<bool> {
         let FieldRef::TableColumn { table, column } = field else {
             return Err(query_error("EXISTS requires relational columns"));
@@ -88,7 +84,6 @@ impl<'a> Relation<'a> {
             )))
         }
     }
-
     fn columns_read(&self, query: &TableQuery) -> RedDBResult<BTreeSet<String>> {
         let reads = SelectReads::of(&QueryExpr::Table(query.clone()));
         crate::bail_if!(
@@ -260,7 +255,6 @@ impl RedDBRuntime {
             && !self.runs_as_statement(&QueryExpr::Table(behind.clone()));
         Ok(plain.then_some(behind))
     }
-
     pub(super) fn rows_for_subquery(
         &self,
         relation: &Relation,

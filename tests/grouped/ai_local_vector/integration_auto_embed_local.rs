@@ -80,10 +80,8 @@ fn auto_embed_insert_with_local_provider_persists_backend_vectors() {
         vector: vec![1.0, 0.0],
         calls: Arc::clone(&calls),
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
-
     exec(
         &rt,
         "INSERT INTO docs (id, body) VALUES (1, 'alpha') \
@@ -94,7 +92,6 @@ fn auto_embed_insert_with_local_provider_persists_backend_vectors() {
     assert_eq!(observed[0], vec!["alpha".to_string()]);
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5");
     assert_eq!(result.result.records.len(), 1);
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -105,9 +102,7 @@ fn auto_embed_insert_with_local_provider_fails_before_writing_when_model_missing
         vector: vec![1.0, 0.0],
         calls: Arc::new(Mutex::new(Vec::new())),
     }));
-
     let rt = rt();
-
     let err = exec_err(
         &rt,
         "INSERT INTO docs (id, body) VALUES (1, 'x') \
@@ -118,7 +113,6 @@ fn auto_embed_insert_with_local_provider_fails_before_writing_when_model_missing
     assert!(message.contains("nope") && message.contains("not registered"));
     let select_err = exec_err(&rt, "SELECT * FROM docs");
     assert!(matches!(select_err, RedDBError::NotFound(_)));
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -129,10 +123,8 @@ fn auto_embed_insert_with_local_provider_fails_on_backend_dimension_mismatch() {
         vector: vec![1.0, 0.0, 0.0, 0.0],
         calls: Arc::new(Mutex::new(Vec::new())),
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "narrow", 2);
-
     let err = exec_err(
         &rt,
         "INSERT INTO docs (id, body) VALUES (1, 'x') \
@@ -141,7 +133,6 @@ fn auto_embed_insert_with_local_provider_fails_on_backend_dimension_mismatch() {
     let message = format!("{err:?}");
     assert!(matches!(err, RedDBError::Query(_)));
     assert!(message.contains("registered with dimensions=2"));
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -152,7 +143,6 @@ fn auto_embed_insert_with_local_provider_requires_model_clause() {
         vector: vec![1.0, 0.0],
         calls: Arc::new(Mutex::new(Vec::new())),
     }));
-
     let rt = rt();
     let err = exec_err(
         &rt,
@@ -164,7 +154,6 @@ fn auto_embed_insert_with_local_provider_requires_model_clause() {
     assert!(message.contains("MODEL") && message.contains("local"));
     let select_err = exec_err(&rt, "SELECT * FROM docs");
     assert!(matches!(select_err, RedDBError::NotFound(_)));
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -175,7 +164,6 @@ fn auto_embed_over_cdc_attaches_after_commit_and_excludes_pending() {
         vector: vec![1.0, 0.0],
         calls: Arc::new(Mutex::new(Vec::new())),
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     create_docs_with_embed_policy(&rt);
@@ -184,14 +172,12 @@ fn auto_embed_over_cdc_attaches_after_commit_and_excludes_pending() {
         search_hits(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5"),
         0
     );
-
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
     let stats = consumer.tick(&rt, 0).expect("");
     assert!(stats.ingested >= 1);
     assert_eq!(stats.attached, 1);
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5");
     assert_eq!(result.result.records.len(), 1);
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -203,7 +189,6 @@ fn auto_embed_over_cdc_revectorizes_on_update() {
         vector: vec![1.0, 0.0],
         calls: Arc::clone(&calls),
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     create_docs_with_embed_policy(&rt);
@@ -219,7 +204,6 @@ fn auto_embed_over_cdc_revectorizes_on_update() {
     assert!(observed
         .iter()
         .any(|inputs| inputs == &vec!["beta".to_string()]));
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -230,12 +214,10 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
         fail_remaining: Arc::new(Mutex::new(1_000)),
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     create_docs_with_embed_policy(&rt);
     exec(&rt, "INSERT INTO docs (id, body) VALUES (1, 'alpha')");
-
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 3,
         base_backoff_ms: 10,
@@ -268,14 +250,12 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
     assert_eq!(redriven, 1);
     assert!(consumer.dead_letters().is_empty());
     assert_eq!(consumer.pending_len(), 1);
-
     let s4 = consumer.tick(&rt, 40).expect("");
     assert_eq!(s4.attached, 1);
     assert_eq!(
         search_hits(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5"),
         1
     );
-
     clear_local_embedding_backend_for_tests();
 }
 

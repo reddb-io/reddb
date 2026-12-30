@@ -481,7 +481,6 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn ordinary_startup_and_replication_modes_are_distinct() {
         let runtime = RedDBRuntime::mem();

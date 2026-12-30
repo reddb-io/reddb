@@ -113,7 +113,6 @@ mod b164_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use std::collections::BTreeMap;
     use std::sync::Arc;
-
     fn call(server: &RedDBServer, token: Option<&str>, method: &str, path: &str) -> (u16, String) {
         let body = if path == "/mcp" {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reddb_collections","arguments":{}}}"#
@@ -122,7 +121,6 @@ mod b164_tests {
         };
         send(server, token, method, path, body)
     }
-
     fn send(
         server: &RedDBServer,
         token: Option<&str>,
@@ -147,7 +145,6 @@ mod b164_tests {
             String::from_utf8_lossy(&response.body).into_owned(),
         )
     }
-
     fn scenario() {
         let dir = tempfile::tempdir().expect("");
         let runtime =
@@ -166,7 +163,6 @@ mod b164_tests {
             runtime.exec(statement);
         }
         runtime.checkpoint().expect("");
-
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         auth.create_user("root", "pw", Role::Admin).expect("");
         auth.create_user("limited", "pw", Role::Write).expect("");
@@ -245,7 +241,6 @@ mod b164_tests {
         }
         assert_eq!(healthy, 200);
     }
-
     fn tenant_view_scenario() {
         let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)");
@@ -285,7 +280,6 @@ mod b164_tests {
             assert_eq!(status, 200);
         }
         auth.invalidate_visible_collections_cache();
-
         for (method, path, body) in [
             ("POST", "/search", r#"{"query":"zebra"}"#),
             ("POST", "/text/search", r#"{"query":"zebra"}"#),
@@ -318,7 +312,6 @@ mod b164_tests {
             assert!(!text.contains("b196_http_view"));
         }
     }
-
     fn on_a_large_stack(scenario: fn()) {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
@@ -327,12 +320,10 @@ mod b164_tests {
             .join()
             .expect("");
     }
-
     #[test]
     fn b164_metadata_names_only_the_collections_a_caller_may_read() {
         on_a_large_stack(scenario);
     }
-
     #[test]
     fn b196_search_and_listing_routes_hide_the_view_of_another_tenant() {
         on_a_large_stack(tenant_view_scenario);

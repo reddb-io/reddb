@@ -48,7 +48,6 @@ impl LeafCellFlags {
         is_pointer: false,
         is_compressed: false,
     };
-
     pub fn to_byte(self) -> u8 {
         let mut b = 0u8;
         if self.is_pointer {
@@ -59,7 +58,6 @@ impl LeafCellFlags {
         }
         b
     }
-
     pub fn from_byte(b: u8) -> Result<Self, PageFormatError> {
         if b & FLAG_RESERVED_MASK != 0 {
             return Err(PageFormatError::UnknownCellFlags(b));
@@ -86,7 +84,6 @@ impl PageHeader {
             cell_count,
         }
     }
-
     pub fn encode(&self, out: &mut [u8]) -> Result<(), PageFormatError> {
         if out.len() < PAGE_HEADER_SIZE {
             return Err(PageFormatError::ShortBuffer {
@@ -99,7 +96,6 @@ impl PageHeader {
         out[3..5].copy_from_slice(&self.cell_count.to_le_bytes());
         Ok(())
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self, PageFormatError> {
         if bytes.len() < PAGE_HEADER_SIZE {
             return Err(PageFormatError::ShortBuffer {
@@ -272,14 +268,12 @@ impl std::error::Error for PageFormatError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn format_version_constant_is_v2() {
         assert_eq!(FORMAT_VERSION, 2);
         assert_eq!(FORMAT_VERSION_V1, 1);
         assert_eq!(FORMAT_VERSION_V2, 2);
     }
-
     #[test]
     fn page_header_round_trips_overflow_type() {
         let header = PageHeader::new(PageType::Overflow, 0);
@@ -290,7 +284,6 @@ mod tests {
         assert_eq!(decoded.page_type, PageType::Overflow);
         assert_eq!(decoded.version, FORMAT_VERSION_V2);
     }
-
     #[test]
     fn page_header_round_trips_every_type() {
         for pt in [
@@ -307,7 +300,6 @@ mod tests {
             assert_eq!(decoded.cell_count, 42);
         }
     }
-
     #[test]
     fn page_header_rejects_unknown_type_byte() {
         let mut buf = [0u8; PAGE_HEADER_SIZE];
@@ -318,7 +310,6 @@ mod tests {
             PageFormatError::UnknownPageType(99)
         );
     }
-
     #[test]
     fn page_header_rejects_version_newer_than_known() {
         let mut buf = [0u8; PAGE_HEADER_SIZE];
@@ -329,7 +320,6 @@ mod tests {
             PageFormatError::UnsupportedVersion(7)
         );
     }
-
     #[test]
     fn page_header_rejects_version_zero() {
         let mut buf = [0u8; PAGE_HEADER_SIZE];
@@ -339,7 +329,6 @@ mod tests {
             PageFormatError::UnsupportedVersion(0)
         );
     }
-
     #[test]
     fn page_header_decode_rejects_short_buffer() {
         let buf = [0u8; PAGE_HEADER_SIZE - 1];
@@ -348,7 +337,6 @@ mod tests {
             Err(PageFormatError::ShortBuffer { .. })
         ));
     }
-
     #[test]
     fn leaf_cell_flags_byte_round_trip() {
         for is_pointer in [false, true] {
@@ -362,7 +350,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn leaf_cell_flags_reject_reserved_bits() {
         for reserved in [0b0000_0100u8, 0b1000_0000, 0xFF] {
@@ -372,7 +359,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn all_four_leaf_cell_shapes_round_trip() {
         let key = b"vec:42".as_slice();
@@ -404,7 +390,6 @@ mod tests {
             assert_eq!(cell.payload, payload);
         }
     }
-
     #[test]
     fn v1_cell_reads_as_inline_raw() {
         let key = b"legacy-key".as_slice();
@@ -419,7 +404,6 @@ mod tests {
         assert_eq!(cell.key, key);
         assert_eq!(cell.payload, payload);
     }
-
     #[test]
     fn v1_stream_of_cells_decodes_byte_identically() {
         let cells: Vec<(&[u8], &[u8])> = vec![
@@ -442,7 +426,6 @@ mod tests {
         }
         assert_eq!(cursor, buf.len());
     }
-
     #[test]
     fn freshly_created_page_writes_v2_header() {
         let header = PageHeader::new(PageType::Leaf, 0);
@@ -451,7 +434,6 @@ mod tests {
         header.encode(&mut buf).unwrap();
         assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), FORMAT_VERSION_V2);
     }
-
     #[test]
     fn v1_page_still_reads_after_partial_rewrites_in_place() {
         let originals: Vec<(Vec<u8>, Vec<u8>)> = vec![
@@ -494,7 +476,6 @@ mod tests {
         }
         assert_eq!(cursor, page_bytes.len());
     }
-
     #[test]
     fn page_type_byte_values_are_stable() {
         assert_eq!(PageType::Free.to_byte(), 0);
@@ -502,7 +483,6 @@ mod tests {
         assert_eq!(PageType::Internal.to_byte(), 2);
         assert_eq!(PageType::Overflow.to_byte(), 3);
     }
-
     #[test]
     fn decode_leaf_cell_rejects_truncation() {
         let mut buf = Vec::new();
@@ -514,7 +494,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn decode_leaf_cell_unknown_version_rejected() {
         let buf = [0u8; 16];
@@ -523,7 +502,6 @@ mod tests {
             PageFormatError::UnsupportedVersion(99)
         );
     }
-
     #[test]
     fn encoded_v2_cell_has_flag_byte_then_v1_layout() {
         let mut v2 = Vec::new();

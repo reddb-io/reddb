@@ -23,7 +23,6 @@ impl ChildGuard {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-
     fn read_log(&self) -> String {
         std::fs::read_to_string(&self.log_path).unwrap_or_default()
     }
@@ -77,14 +76,12 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     let ports = free_ports(6);
     let grpc_ports = [ports[0], ports[1], ports[2]];
     let http_ports = [ports[3], ports[4], ports[5]];
-
     let cluster_peers = format!(
         "node-1=grpc=http://127.0.0.1:{};http=http://127.0.0.1:{},node-2=grpc=http://127.0.0.1:{};http=http://127.0.0.1:{},node-3=grpc=http://127.0.0.1:{};http=http://127.0.0.1:{}",
         grpc_ports[0], http_ports[0],
         grpc_ports[1], http_ports[1],
         grpc_ports[2], http_ports[2],
     );
-
     let mut procs = Vec::new();
     for idx in 0..3 {
         let node_id = format!("node-{}", idx + 1);
@@ -94,7 +91,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         let log_path = node_dir.join("server.log");
         let stdout_f = File::create(&log_path).expect("");
         let stderr_f = stdout_f.try_clone().expect("");
-
         let child = Command::new(red_binary())
             .args([
                 "server",
@@ -129,7 +125,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             .expect("");
         procs.push(ChildGuard { child, log_path });
     }
-
     let seeds: Vec<String> = http_ports
         .iter()
         .map(|p| format!("http://127.0.0.1:{p}"))
@@ -164,7 +159,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             None,
         )
         .expect("");
-
     let range_count = client.refresh_topology().expect("");
     assert_eq!(range_count, 6);
     let mut owned_by_node2 = Vec::new();
@@ -188,7 +182,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             .expect("");
     }
     assert!(!owned_by_node2.is_empty());
-
     let pre_count = client
         .query_any("SELECT COUNT(*) FROM items", None)
         .expect("");
@@ -241,7 +234,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         .query_any("SELECT COUNT(*) FROM items", None)
         .expect("");
     assert_eq!(extract_count(&post_count), Some(60));
-
     let sample_id = owned_by_node2[0];
     surviving_client
         .query_for_key(

@@ -377,7 +377,6 @@ fn expand_relations<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn hybrid_top_k_keeps_the_full_ranking_prefix_and_applies_filters_first() {
         let directory = tempfile::tempdir().expect("");
@@ -443,7 +442,6 @@ mod tests {
             runtime.checkpoint().expect("");
         }
     }
-
     fn found(
         runtime: &RedDBRuntime,
         collection: &str,
@@ -475,7 +473,6 @@ mod tests {
             .matches
             .len()
     }
-
     #[test]
     fn hybrid_search_filters_rows_and_documents() {
         use RuntimeFilterValue::{Bool, Float, Int, List, Range, String as Text};

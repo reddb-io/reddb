@@ -22,14 +22,12 @@ fn pager_meta_options(path: &Path) -> RedDBOptions {
 fn folded_meta_skips_meta_shadow_and_data_round_trips() {
     let db = support::temp_db_file("fold_on");
     let path = db.path();
-
     {
         let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         rt.exec("CREATE TABLE fold_on_a (name TEXT)");
         rt.exec("INSERT INTO fold_on_a (name) VALUES ('alpha')");
         rt.checkpoint().expect("");
     }
-
     let shadow = meta_shadow_path(path);
     assert!(!shadow.exists());
     {
@@ -46,7 +44,6 @@ fn massive_catalog_forces_meta_overflow_chain() {
     let names: Vec<String> = (0..COLLECTIONS)
         .map(|i| format!("collection_with_a_padded_name_{i:05}"))
         .collect();
-
     {
         let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         for name in &names {
@@ -54,7 +51,6 @@ fn massive_catalog_forces_meta_overflow_chain() {
         }
         rt.checkpoint().expect("");
     }
-
     {
         let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         for name in &names {
@@ -68,13 +64,11 @@ fn freelist_trunk_chain_handles_many_pages() {
     use reddb::storage::engine::freelist::{FreeList, FREE_IDS_PER_TRUNK};
     use reddb::storage::engine::page::PageType;
     let total = FREE_IDS_PER_TRUNK * 3 + 7;
-
     let mut fl = FreeList::new();
     for i in 0..total {
         fl.free(i as u32);
     }
     assert_eq!(fl.total_free() as usize, total);
-
     let mut next_trunk_id = 1_000_000u32;
     let trunks = fl.flush_to_trunks(0, || {
         let id = next_trunk_id;

@@ -207,7 +207,6 @@ fn an_old_index_is_repaired_once_its_duplicates_are_gone() {
             let path = dir.path().join("data.rdb");
             let index = "UNIQUE INDEX i ON t (\"LEVEL\")";
             old_folder(&path, on_disk, index, method, &["a", "b", "a"]);
-
             let runtime = open(&path, on_disk);
             assert_eq!(columns(&runtime), ["LEVEL"]);
             assert!(requires_rebuild(&runtime));
@@ -215,7 +214,6 @@ fn an_old_index_is_repaired_once_its_duplicates_are_gone() {
             run(&runtime, &document(3, "c"));
             run(&runtime, "DELETE FROM t WHERE no = 2");
             drop(runtime);
-
             let runtime = open(&path, on_disk);
             assert_eq!(columns(&runtime), ["level"]);
             assert!(!requires_rebuild(&runtime));
@@ -292,7 +290,6 @@ fn a_kill_during_the_repair_loses_no_index() {
         runtime.repair_keyword_indexes();
         *runtime.index_store_ref().before_build.lock() = None;
         assert!(copied.load(Ordering::SeqCst));
-
         let after_kill = open(&killed.join("data.rdb"), true);
         for (what, runtime) in [("live", &runtime), ("killed", &after_kill)] {
             assert_eq!(columns(runtime), ["level"]);
@@ -411,13 +408,11 @@ fn an_old_index_of_a_table_is_repaired() {
             }
             runtime.checkpoint().expect("");
             drop(runtime);
-
             let runtime = open(&path, on_disk);
             assert_eq!(columns(&runtime), ["LEVEL"]);
             assert_eq!(found(&runtime, "level = 'a'"), [1, 3]);
             run(&runtime, "DELETE FROM t WHERE no = 3");
             drop(runtime);
-
             let runtime = open(&path, on_disk);
             assert_eq!(columns(&runtime), ["level"]);
             assert!(runtime.execute_query(&row(4, "a")).is_err());

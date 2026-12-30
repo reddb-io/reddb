@@ -72,14 +72,12 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
         ));
         listeners.push((node_id, grpc_l, grpc_port, http_l, http_port, grpc_addr));
     }
-
     let sup_peers: Vec<_> = peers
         .iter()
         .map(ClusterPeerInfo::to_supervisor_peer)
         .collect();
     let handle = tokio::runtime::Handle::current();
     let mut nodes = Vec::with_capacity(3);
-
     for (node_id, grpc_l, grpc_port, http_l, http_port, grpc_addr) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
         std::fs::create_dir_all(db_path.parent().unwrap()).expect("");
@@ -88,7 +86,6 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
             .await
             .expect("")
             .expect("");
-
         let sup_cfg = SupervisorConfig::from_failover_profile(
             node_id.clone(),
             grpc_addr.clone(),
@@ -98,7 +95,6 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
         .with_mode(SupervisorMode::ShardedCluster)
         .with_timings(40, 360, 80, 2500, 2200);
         let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
         let cluster_cfg = ClusterConfig::new(
             "e2e-qsub-cluster",
             node_id.clone(),
@@ -111,12 +107,10 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
         .with_ranges_per_collection(6)
         .with_default_commit_policy(CommitPolicy::Quorum)
         .with_failover_unreachable_ms(650);
-
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
         coordinator
             .attach_runtime(runtime.clone(), handle.clone())
             .unwrap();
-
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
             require_auth: false,
             ..AuthConfig::default()
@@ -130,11 +124,9 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
             auth_store,
         )
         .with_supervisor(Arc::clone(&supervisor));
-
         let grpc_task = tokio::spawn(async move {
             let _ = grpc_server.serve_on(grpc_l).await;
         });
-
         let http_server = RedDBServer::with_options(
             runtime.clone(),
             ServerOptions {
@@ -143,7 +135,6 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
             },
         );
         let http_thread = http_server.serve_in_background_on(http_l);
-
         nodes.push(LiveClusterNode {
             node_id,
             runtime,
@@ -208,7 +199,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         })
         .await
         .expect("");
-
         let catalog = nodes[0].coordinator.catalog_snapshot();
         let coll_id = CollectionId::new(&qname).expect("");
         if let Some(range) = catalog.route_shard_key(&coll_id, qname.as_bytes()) {
@@ -233,14 +223,12 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     let sub_srv = tokio::spawn(async move {
         let _ = start_redwire_listener_on(sub_listener, sub_rt).await;
     });
-
     let pub_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
     let pub_addr = pub_listener.local_addr().expect("");
     let pub_rt = Arc::new(nodes[push_node_idx].runtime.clone());
     let pub_srv = tokio::spawn(async move {
         let _ = start_redwire_listener_on(pub_listener, pub_rt).await;
     });
-
     let mut sub_client = connect_anonymous(sub_addr).await;
     let mut pub_client = connect_anonymous(pub_addr).await;
     let bad_sub = build_stream_frame(
@@ -336,7 +324,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     )
     .expect("");
     write_frame_async(&mut sub_client, &ack1).await.expect("");
-
     let mut got_ack1 = false;
     let mut msgs2 = Vec::new();
     for _ in 0..2 {
@@ -376,7 +363,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("")
         .expect("");
     assert_eq!(ack2_ok.kind, MessageKind::BulkOk);
-
     let cancel = build_stream_frame(14, 7, MessageKind::StreamCancel, Vec::new()).expect("");
     write_frame_async(&mut sub_client, &cancel).await.expect("");
     let end = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sub_client))
@@ -401,7 +387,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
             "cluster-job-3"
         ]
     );
-
     let len_q = build_query_frame(21, &format!("QUEUE LEN {queue_name}")).expect("");
     write_frame_async(&mut pub_client, &len_q).await.expect("");
     let len_reply = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut pub_client))
@@ -409,7 +394,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("")
         .expect("");
     assert_eq!(len_reply.kind, MessageKind::Result);
-
     let check_rt = nodes[non_owner_idx].runtime.clone();
     let len_sql = format!("QUEUE LEN {queue_name}");
     let len_res = tokio::task::spawn_blocking(move || exec_sql(&check_rt, &len_sql))
@@ -420,7 +404,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         len_res.result.records[0].get("len"),
         Some(&Value::UnsignedInteger(0))
     );
-
     sub_srv.abort();
     pub_srv.abort();
     for node in nodes {
@@ -444,7 +427,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
         })
         .await
         .expect("");
-
         let catalog = nodes[0].coordinator.catalog_snapshot();
         let coll_id = CollectionId::new(&qname).expect("");
         if let Some(range) = catalog.route_shard_key(&coll_id, qname.as_bytes()) {
@@ -492,7 +474,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
         for id in &ids_a {
             exec_sql(&push_rt, &format!("QUEUE ACK {q2} {id} GROUP grp_a")).expect("");
         }
-
         let read_b = exec_sql(
             &push_rt,
             &format!("QUEUE READ {q2} GROUP grp_b CONSUMER c0 COUNT 10"),
@@ -547,7 +528,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
             seek_off.result.records[0].get("lag"),
             Some(&Value::UnsignedInteger(4))
         );
-
         let partial = exec_sql(
             &non_owner_rt3,
             &format!("QUEUE READ {q4} GROUP grp_a CONSUMER c1 COUNT 10"),
@@ -563,14 +543,12 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
             })
             .collect();
         assert_eq!(partial_payloads, vec!["evt-2", "evt-3", "evt-4", "evt-5"]);
-
         let seek_latest =
             exec_sql(&owner_rt, &format!("QUEUE GROUP SEEK {q4} grp_a TO LATEST")).expect("");
         assert_eq!(
             seek_latest.result.records[0].get("lag"),
             Some(&Value::UnsignedInteger(0))
         );
-
         let seek_again = exec_sql(
             &non_owner_rt3,
             &format!("QUEUE GROUP SEEK {q4} grp_a TO EARLIEST"),
@@ -586,7 +564,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
         )
         .expect("");
         assert_eq!(full_replay.result.records.len(), 6);
-
         let grp_b_check = exec_sql(
             &non_owner_rt3,
             &format!("QUEUE READ {q4} GROUP grp_b CONSUMER c2 COUNT 10"),
@@ -596,7 +573,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     })
     .await
     .expect("");
-
     for node in nodes {
         node.kill();
     }
@@ -620,7 +596,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
         })
         .await
         .expect("");
-
         let catalog = nodes[0].coordinator.catalog_snapshot();
         let coll_id = CollectionId::new(&qname).expect("");
         if let Some(range) = catalog.route_shard_key(&coll_id, qname.as_bytes()) {
@@ -638,7 +613,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
     }
     let queue_name = target_queue.expect("");
     assert_ne!(non_owner_idx, owner_idx);
-
     let mirror_registry = nodes[non_owner_idx].runtime.queue_wait_registry();
     let push_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt = nodes[owner_idx].runtime.clone();
@@ -648,7 +622,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
     })
     .await
     .expect("");
-
     let push_outcome = mirror_registry
         .wait_until_async(&push_waiter, Instant::now() + Duration::from_secs(2))
         .await;
@@ -680,7 +653,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
     })
     .await
     .expect("");
-
     let ack_outcome = mirror_registry
         .wait_until_async(&ack_waiter, Instant::now() + Duration::from_millis(80))
         .await;
@@ -693,12 +665,10 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
     })
     .await
     .expect("");
-
     let seek_outcome = mirror_registry
         .wait_until_async(&seek_waiter, Instant::now() + Duration::from_secs(2))
         .await;
     assert_eq!(format!("{seek_outcome:?}"), "Woken");
-
     for node in nodes {
         node.kill();
     }

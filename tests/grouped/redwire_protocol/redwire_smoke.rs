@@ -16,7 +16,6 @@ use free_port::free_port;
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let handle = tokio::spawn(async move {
         start_redwire_listener_on(listener, runtime)
@@ -69,7 +68,6 @@ async fn insert_dispatch_round_trip() {
     }
     let result = client.bulk_insert("smoke_users", rows).await.expect("");
     assert!(result.affected >= 3);
-
     client.close().await.expect("");
 }
 
@@ -93,7 +91,6 @@ async fn query_with_params_round_trip() {
         .await
         .expect("");
     assert_eq!(insert.affected, 1);
-
     let result = client
         .query_with(
             "SELECT id, name FROM qwp_users WHERE id = $1",
@@ -118,7 +115,6 @@ async fn query_with_params_round_trip() {
             .map(|(_, v)| v),
         Some(&ValueOut::String("ana".to_string()))
     );
-
     client.close().await.expect("");
 }
 
@@ -145,7 +141,6 @@ async fn binary_bulk_insert_fast_path() {
         .await
         .expect("");
     assert_eq!(affected, 3);
-
     client.close().await.expect("");
 }
 
@@ -164,7 +159,6 @@ async fn frame_round_trip_with_zstd_compression() {
 #[tokio::test]
 async fn scram_sha_256_end_to_end() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
@@ -181,7 +175,6 @@ async fn scram_sha_256_end_to_end() {
         start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     let mut client = RedWireClient::connect(
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Basic {
             user: "alice".to_string(),
@@ -198,7 +191,6 @@ async fn scram_sha_256_end_to_end() {
 #[tokio::test]
 async fn bearer_required_when_anonymous_unsupported() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
@@ -212,7 +204,6 @@ async fn bearer_required_when_anonymous_unsupported() {
         start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     let err = RedWireClient::connect(
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
@@ -224,7 +215,6 @@ async fn bearer_required_when_anonymous_unsupported() {
 #[tokio::test]
 async fn configured_listener_cannot_bypass_runtime_authentication() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
@@ -251,7 +241,6 @@ async fn configured_listener_cannot_bypass_runtime_authentication() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(ready);
-
     let options = || ConnectOptions::new(addr.ip().to_string(), addr.port());
     let anonymous = RedWireClient::connect(options().with_auth(Auth::Anonymous)).await;
     assert!(anonymous.is_err());
@@ -264,7 +253,6 @@ async fn configured_listener_cannot_bypass_runtime_authentication() {
     client.query("SELECT 1").await.expect("");
     client.close().await.expect("");
     handle.abort();
-
     for enabled in [false, true] {
         let mut alternate = reddb::auth::AuthConfig::default();
         alternate.enabled = enabled;

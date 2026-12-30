@@ -34,14 +34,12 @@ fn send(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
         body.len(),
         body,
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     let status = response
@@ -67,7 +65,6 @@ const MINIMAL_VALID: &str = r#"{
 #[test]
 fn register_persists_a_valid_local_embedding_model() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-register");
-
     let (status, body) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
     assert!(body.contains("\"provider\":\"local\""));
@@ -77,12 +74,10 @@ fn register_persists_a_valid_local_embedding_model() {
     assert!(body.contains("\"trust_policy\":\"disabled\""));
     assert!(body.contains("\"status\":\"registered\""));
     assert!(body.contains("\"dimensions\":384"));
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200);
     assert!(body.contains("\"source\":\"sentence-transformers/all-MiniLM-L6-v2\""));
     assert!(body.contains("\"revision\":\"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9\""));
-
     let (status, body) = send(&addr, "GET", "/ai/models", "");
     assert_eq!(status, 200);
     assert!(body.contains("\"count\":1"));
@@ -94,7 +89,6 @@ fn register_rejects_duplicate_model_name() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-duplicate");
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
-
     let (status, body) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 409);
     assert!(body.contains("already registered"));
@@ -104,7 +98,6 @@ fn register_rejects_duplicate_model_name() {
 #[test]
 fn register_rejects_empty_source_name_revision_task() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-invalid-fields");
-
     for (case, payload, must_contain) in [
         (
             "empty name",
@@ -167,7 +160,6 @@ fn register_rejects_empty_source_name_revision_task() {
 #[test]
 fn register_rejects_prompt_or_generation_task() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-unsupported-task");
-
     for task in ["prompt", "generation", "chat", "completion"] {
         let payload = format!(
             r#"{{"name":"m1","source":"x/y","task":"{task}","revision":"abc","dimensions":4}}"#
@@ -192,12 +184,10 @@ fn register_rejects_unknown_task() {
 #[test]
 fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-trust-policy");
-
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
     let (_, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert!(body.contains("\"trust_policy\":\"disabled\""));
-
     let payload = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -277,7 +267,6 @@ fn update_rejects_missing_or_invalid_fields() {
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", bumped);
     assert_eq!(status, 200);
     assert!(body.contains("\"revision\":\"v2.0.0\""));
-
     let (_, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert!(body.contains("\"revision\":\"v2.0.0\""));
 }

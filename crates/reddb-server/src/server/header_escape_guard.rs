@@ -64,38 +64,32 @@ impl HeaderEscapeGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn accepts_simple_ascii() {
         let v = HeaderEscapeGuard::header_value("application/json").unwrap();
         assert_eq!(v.as_bytes(), b"application/json");
     }
-
     #[test]
     fn accepts_empty_string() {
         let v = HeaderEscapeGuard::header_value("").unwrap();
         assert_eq!(v.as_bytes(), b"");
     }
-
     #[test]
     fn accepts_value_with_spaces_and_punctuation() {
         let v = HeaderEscapeGuard::header_value("text/html; charset=utf-8, q=0.9").unwrap();
         assert_eq!(v.as_bytes(), b"text/html; charset=utf-8, q=0.9");
     }
-
     #[test]
     fn accepts_max_length_value() {
         let s = "a".repeat(MAX_HEADER_VALUE_BYTES);
         let v = HeaderEscapeGuard::header_value(&s).unwrap();
         assert_eq!(v.as_bytes().len(), MAX_HEADER_VALUE_BYTES);
     }
-
     #[test]
     fn accepts_high_bit_bytes() {
         let v = HeaderEscapeGuard::header_value("café").unwrap();
         assert_eq!(v.as_bytes(), "café".as_bytes());
     }
-
     #[test]
     fn rejects_carriage_return() {
         assert_eq!(
@@ -103,7 +97,6 @@ mod tests {
             Err(EscapeError::ContainsCrlf)
         );
     }
-
     #[test]
     fn rejects_line_feed() {
         assert_eq!(
@@ -111,7 +104,6 @@ mod tests {
             Err(EscapeError::ContainsCrlf)
         );
     }
-
     #[test]
     fn rejects_crlf_pair_for_response_splitting() {
         let payload = "ok\r\nX-Forged: 1\r\n\r\n<html>pwned</html>";
@@ -120,7 +112,6 @@ mod tests {
             Err(EscapeError::ContainsCrlf)
         );
     }
-
     #[test]
     fn rejects_nul() {
         assert_eq!(
@@ -128,7 +119,6 @@ mod tests {
             Err(EscapeError::ContainsNull)
         );
     }
-
     #[test]
     fn rejects_tab() {
         assert_eq!(
@@ -136,7 +126,6 @@ mod tests {
             Err(EscapeError::ContainsTab)
         );
     }
-
     #[test]
     fn rejects_backspace() {
         assert_eq!(
@@ -144,7 +133,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x08))
         );
     }
-
     #[test]
     fn rejects_bell() {
         assert_eq!(
@@ -152,7 +140,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x07))
         );
     }
-
     #[test]
     fn rejects_form_feed() {
         assert_eq!(
@@ -160,7 +147,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x0C))
         );
     }
-
     #[test]
     fn rejects_vertical_tab() {
         assert_eq!(
@@ -168,7 +154,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x0B))
         );
     }
-
     #[test]
     fn rejects_escape_byte() {
         assert_eq!(
@@ -176,7 +161,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x1B))
         );
     }
-
     #[test]
     fn rejects_del_byte() {
         assert_eq!(
@@ -184,7 +168,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x7F))
         );
     }
-
     #[test]
     fn rejects_oversize() {
         let s = "a".repeat(MAX_HEADER_VALUE_BYTES + 1);
@@ -193,7 +176,6 @@ mod tests {
             Err(EscapeError::OversizeForBoundary(MAX_HEADER_VALUE_BYTES + 1))
         );
     }
-
     #[test]
     fn oversize_check_runs_before_byte_scan() {
         let mut s = String::with_capacity(MAX_HEADER_VALUE_BYTES + 4);
@@ -206,7 +188,6 @@ mod tests {
             Err(EscapeError::OversizeForBoundary(n))
         );
     }
-
     #[test]
     fn error_display_mentions_byte_class() {
         assert!(EscapeError::ContainsCrlf.to_string().contains("CR or LF"));
@@ -219,7 +200,6 @@ mod tests {
             .to_string()
             .contains("99999"));
     }
-
     #[test]
     fn snapshot_known_fixtures() {
         let cases: &[(&str, Result<&[u8], EscapeError>)] = &[
@@ -254,7 +234,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn fuzz_every_single_byte_position() {
         for byte in 0u8..=0x1F {
@@ -277,7 +256,6 @@ mod tests {
             Err(EscapeError::ContainsNonPrintable(0x7F))
         );
     }
-
     #[test]
     fn fuzz_every_printable_ascii_accepted() {
         for byte in 0x20u8..0x7F {
@@ -285,7 +263,6 @@ mod tests {
             assert!(HeaderEscapeGuard::header_value(&s).is_ok());
         }
     }
-
     #[test]
     fn fuzz_every_high_bit_byte_accepted() {
         for codepoint in 0x80u32..=0xFF {
@@ -294,7 +271,6 @@ mod tests {
             assert_eq!(v.as_bytes(), s.as_bytes());
         }
     }
-
     #[test]
     fn fuzz_oversize_boundary() {
         let exact = "a".repeat(MAX_HEADER_VALUE_BYTES);
@@ -305,7 +281,6 @@ mod tests {
             Err(EscapeError::OversizeForBoundary(MAX_HEADER_VALUE_BYTES + 1))
         );
     }
-
     #[test]
     fn fuzz_concatenation_attacks() {
         let trailers = [

@@ -20,18 +20,14 @@ fn persistent_reopen_restores_indexed_query_results() {
         }
         rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
         rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
-
         let pre = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
         assert_eq!(pre.result.records.len(), 50);
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     let total = rt.exec("SELECT * FROM users");
     assert_eq!(total.result.records.len(), 50);
-
     let post = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
     assert_eq!(post.result.records.len(), 50);
-
     let range = rt.exec("SELECT * FROM users WHERE age >= 25");
     assert_eq!(range.result.records.len(), 25);
     let explain = rt.exec("EXPLAIN SELECT * FROM users WHERE city = 'NYC'");

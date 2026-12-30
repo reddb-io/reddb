@@ -35,31 +35,26 @@ impl ResourceLimits {
         if out.max_memory_bytes.is_none() {
             out.max_memory_bytes = read_cgroup_memory_max();
         }
-
         out
     }
-
     fn read_u64(suffix: &str) -> Option<u64> {
         std::env::var(format!("RED_{suffix}"))
             .or_else(|_| std::env::var(format!("REDDB_{suffix}")))
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
     }
-
     pub fn db_size_exceeded(&self, current_bytes: u64) -> bool {
         match self.max_db_size_bytes {
             Some(limit) if limit > 0 => current_bytes > limit,
             _ => false,
         }
     }
-
     pub fn batch_size_exceeded(&self, requested: usize) -> bool {
         match self.max_batch_size {
             Some(limit) if limit > 0 => (requested as u64) > limit,
             _ => false,
         }
     }
-
     pub fn check_disk_headroom(
         &self,
         path: &str,
@@ -88,7 +83,6 @@ fn read_cgroup_memory_max() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn env_set(key: &str, value: &str) {
         unsafe {
             std::env::set_var(key, value);
@@ -99,7 +93,6 @@ mod tests {
             std::env::remove_var(key);
         }
     }
-
     #[test]
     fn from_env_reads_max_db_size() {
         env_set("RED_MAX_DB_SIZE_BYTES", "1073741824");
@@ -107,7 +100,6 @@ mod tests {
         env_unset("RED_MAX_DB_SIZE_BYTES");
         assert_eq!(limits.max_db_size_bytes, Some(1_073_741_824));
     }
-
     #[test]
     fn legacy_reddb_prefix_is_accepted() {
         env_set("REDDB_MAX_BATCH_SIZE", "10000");
@@ -115,7 +107,6 @@ mod tests {
         env_unset("REDDB_MAX_BATCH_SIZE");
         assert_eq!(limits.max_batch_size, Some(10_000));
     }
-
     #[test]
     fn unset_env_yields_no_limit() {
         env_unset("RED_MAX_QPS");
@@ -123,7 +114,6 @@ mod tests {
         let limits = ResourceLimits::from_env();
         assert!(limits.max_qps.is_none());
     }
-
     #[test]
     fn db_size_exceeded_respects_zero_as_unbounded() {
         let limits = ResourceLimits {
@@ -132,7 +122,6 @@ mod tests {
         };
         assert!(!limits.db_size_exceeded(u64::MAX));
     }
-
     #[test]
     fn db_size_exceeded_triggers_above_limit() {
         let limits = ResourceLimits {
@@ -142,7 +131,6 @@ mod tests {
         assert!(!limits.db_size_exceeded(1024));
         assert!(limits.db_size_exceeded(1025));
     }
-
     #[test]
     fn memory_mb_converts_to_bytes() {
         env_set("RED_MAX_MEMORY_MB", "256");
@@ -150,7 +138,6 @@ mod tests {
         env_unset("RED_MAX_MEMORY_MB");
         assert_eq!(limits.max_memory_bytes, Some(256 * 1024 * 1024));
     }
-
     #[test]
     fn query_duration_parses_to_duration() {
         env_set("RED_MAX_QUERY_DURATION_MS", "30000");

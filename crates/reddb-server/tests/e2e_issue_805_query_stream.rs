@@ -28,16 +28,13 @@ fn post_stream_raw(
 fn query_stream_emits_descriptor_first_then_rows_then_end() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream_raw(h.addr, "SELECT id, name FROM users", None, None);
     let (head, lines, _chunks) = stream_lines(&raw);
-
     assert!(head.starts_with("HTTP/1.1 200"));
     assert!(head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked"));
     assert!(head.to_ascii_lowercase().contains("application/x-ndjson"));
-
     assert!(lines.len() >= 4);
     let descriptor = &lines[0];
     assert!(descriptor.starts_with("{\"descriptor\":"));
@@ -69,7 +66,6 @@ fn query_stream_refuses_non_read_only_with_named_kind() {
         None,
     );
     let (head, body) = split_head_body(&raw);
-
     assert!(head.starts_with("HTTP/1.1 400"));
     assert!(!head
         .to_ascii_lowercase()
@@ -102,10 +98,8 @@ fn query_stream_backpressure_slow_reader_gets_full_stream_in_multiple_chunks() {
         Some(Duration::from_millis(1)),
     );
     let (head, lines, chunks) = stream_lines(&raw);
-
     assert!(head.starts_with("HTTP/1.1 200"));
     assert!(chunks >= 2);
-
     assert!(lines[0].starts_with("{\"descriptor\":"));
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
     assert_eq!(rows, 1500);

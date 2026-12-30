@@ -91,7 +91,6 @@ fn search_context_returns_each_model_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
     assert!(!result.tables.is_empty());
     assert!(!result.documents.is_empty());
     assert!(!result.key_values.is_empty());
@@ -104,7 +103,6 @@ fn search_context_no_match_yields_empty_grounded_response() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "supercalifragilistic-nonesuch-term-z9");
-
     let total = result.tables.len()
         + result.documents.len()
         + result.key_values.len()
@@ -119,9 +117,7 @@ fn search_context_no_match_yields_empty_grounded_response() {
 fn deterministic_sql_aggregate_skips_ai_provider() {
     let rt = open_rt();
     seed_multi_model(&rt);
-
     let result = rt.exec("SELECT COUNT(*) AS n FROM incidents");
-
     let record = result.result.records.first().expect("");
     let count = column_as_i64(record, &result.result.columns, "n").expect("");
     assert_eq!(count, 2);
@@ -157,13 +153,11 @@ fn ask_with_mock_provider_cites_grounded_sources() {
     let _api_base2 = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _api_key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _model = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "mock-chat");
-
     let rt = open_rt();
     exec(&rt, "SET CONFIG ai.ask.planner = false");
     seed_multi_model(&rt);
     rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
     let result = rt.exec("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5");
-
     let record = result.result.records.first().expect("");
     let answer = record
         .get("answer")
@@ -209,7 +203,6 @@ fn ask_without_grounding_yields_clear_limitation() {
     let _api_base = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _api_key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _model = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "mock-chat");
-
     let rt = open_rt();
     seed_multi_model(&rt);
     rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
@@ -218,7 +211,6 @@ fn ask_without_grounding_yields_clear_limitation() {
         .expect_err(
             "ASK with no usable tokens must surface a clear limitation, not invent an answer",
         );
-
     let msg = format!("{err}").to_lowercase();
     assert!(msg.contains("token") || msg.contains("ground") || msg.contains("usable"));
     assert_eq!(stub.request_count(), 0);
@@ -274,7 +266,6 @@ impl MockOpenAiStub {
                 }
             }
         });
-
         Self {
             addr,
             shutdown,
@@ -282,11 +273,9 @@ impl MockOpenAiStub {
             handle: Some(handle),
         }
     }
-
     fn addr(&self) -> SocketAddr {
         self.addr
     }
-
     fn request_count(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }

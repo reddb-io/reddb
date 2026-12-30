@@ -58,7 +58,6 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
     let temp = support::temp_data_dir("chaos-sigkill-migration");
     let data_path = temp.join("data.rdb");
     let port = free_port();
-
     let mut child = spawn_server(port, &data_path);
     wait_until_ready(port).expect("");
     let endpoint = format!("127.0.0.1:{port}");
@@ -79,7 +78,6 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
             .expect("");
         }
         c.query("VACUUM FULL").await.expect("");
-
         c.query(
             "CREATE MIGRATION mark_done BATCH 5 ROWS AS \
              UPDATE work_items SET status = 'done' WHERE status = 'pending'",
@@ -102,11 +100,9 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
     child.kill().expect("");
     let _ = child.wait();
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
-
     rt.exec("APPLY MIGRATION mark_done");
     let done = rt.exec("SELECT * FROM work_items WHERE status = 'done'");
     assert_eq!(done.result.records.len(), 200);
-
     let pending = rt.exec("SELECT * FROM work_items WHERE status = 'pending'");
     assert_eq!(pending.result.records.len(), 0);
 }

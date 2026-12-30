@@ -89,7 +89,6 @@ impl CertAuthenticator {
     pub fn new(config: CertAuthConfig) -> Self {
         Self { config }
     }
-
     pub fn validate<F>(
         &self,
         cert: &ParsedClientCert,
@@ -104,13 +103,11 @@ impl CertAuthenticator {
                 "cert auth disabled on this listener".into(),
             ));
         }
-
         if cert.not_after_unix_secs < now_unix_secs {
             return Err(CertAuthError::Expired {
                 not_after_unix_secs: cert.not_after_unix_secs,
             });
         }
-
         let username = match self.config.identity_mode {
             CertIdentityMode::CommonName => cert
                 .common_name
@@ -133,7 +130,6 @@ impl CertAuthenticator {
         } else {
             self.derive_role_from_cert(cert)?
         };
-
         Ok(CertIdentity {
             username,
             role,
@@ -142,7 +138,6 @@ impl CertAuthenticator {
             not_after_unix_secs: cert.not_after_unix_secs,
         })
     }
-
     fn derive_role_from_cert(&self, cert: &ParsedClientCert) -> Result<Role, CertAuthError> {
         let Some(oid) = &self.config.role_oid else {
             return Ok(self.config.default_role);
@@ -156,7 +151,6 @@ impl CertAuthenticator {
         Role::from_str(name.trim())
             .ok_or_else(|| CertAuthError::Parse(format!("unknown role '{name}'")))
     }
-
     pub fn config(&self) -> &CertAuthConfig {
         &self.config
     }
@@ -166,7 +160,6 @@ impl CertAuthenticator {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-
     fn base_cert() -> ParsedClientCert {
         ParsedClientCert {
             subject_dn: "CN=alice,O=reddb,C=BR".to_string(),
@@ -177,7 +170,6 @@ mod tests {
             extensions: HashMap::new(),
         }
     }
-
     fn cfg(mode: CertIdentityMode) -> CertAuthConfig {
         CertAuthConfig {
             enabled: true,
@@ -185,7 +177,6 @@ mod tests {
             ..CertAuthConfig::default()
         }
     }
-
     #[test]
     fn common_name_maps_to_username() {
         let auth = CertAuthenticator::new(cfg(CertIdentityMode::CommonName));
@@ -195,7 +186,6 @@ mod tests {
         assert_eq!(id.username, "alice");
         assert_eq!(id.role, Role::Read);
     }
-
     #[test]
     fn san_rfc822_maps_to_email() {
         let auth = CertAuthenticator::new(cfg(CertIdentityMode::SanRfc822Name));
@@ -204,7 +194,6 @@ mod tests {
             .unwrap();
         assert_eq!(id.username, "alice@example.com");
     }
-
     #[test]
     fn missing_cn_field_rejected() {
         let mut cert = base_cert();
@@ -213,7 +202,6 @@ mod tests {
         let err = auth.validate(&cert, 1_000_000_000, |_| None).unwrap_err();
         assert!(matches!(err, CertAuthError::MissingIdentity(_)));
     }
-
     #[test]
     fn expired_cert_rejected() {
         let mut cert = base_cert();
@@ -222,7 +210,6 @@ mod tests {
         let err = auth.validate(&cert, 1_000, |_| None).unwrap_err();
         assert!(matches!(err, CertAuthError::Expired { .. }));
     }
-
     #[test]
     fn role_extension_overrides_default_role() {
         let mut cert = base_cert();
@@ -235,7 +222,6 @@ mod tests {
         let id = auth.validate(&cert, 1_000_000_000, |_| None).unwrap();
         assert_eq!(id.role, Role::Admin);
     }
-
     #[test]
     fn missing_role_extension_errors_when_configured() {
         let mut config = cfg(CertIdentityMode::CommonName);

@@ -10,20 +10,13 @@ pub(crate) struct ClusterStatusInputs {
     pub(crate) started_at_unix_ms: u64,
     pub(crate) ready_at_unix_ms: Option<u64>,
     pub(crate) read_only: bool,
-
     pub(crate) deployment_shape: DeploymentShapeView,
     pub(crate) process_role: ProcessRoleView,
-
     pub(crate) transport: TransportSnapshot,
-
     pub(crate) connections: ConnectionSnapshot,
-
     pub(crate) storage: StorageSnapshot,
-
     pub(crate) wal: WalSnapshot,
-
     pub(crate) system: SystemSnapshot,
-
     pub(crate) replication: ReplicationSnapshot,
     pub(crate) latency: Option<LatencySample>,
     pub(crate) load: Option<NodeLoadSnapshot>,
@@ -179,7 +172,6 @@ pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
         );
     }
     object.insert("read_only".to_string(), JsonValue::Bool(inputs.read_only));
-
     object.insert("deployment".to_string(), deployment_json(inputs));
     object.insert("transports".to_string(), transport_json(&inputs.transport));
     object.insert(
@@ -199,12 +191,10 @@ pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
         "last_error".to_string(),
         unavailable_json("last_error_not_tracked"),
     );
-
     object.insert(
         "replication".to_string(),
         replication_json(&inputs.replication, inputs.wal.current_lsn),
     );
-
     JsonValue::Object(object)
 }
 
@@ -434,7 +424,6 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
     };
     object.insert("apply_health".to_string(), apply_health_json);
     object.insert("degraded".to_string(), degraded_json);
-
     let mut errors_obj = Map::new();
     for (kind, count) in &repl.apply_errors {
         errors_obj.insert(kind.clone(), JsonValue::Number(*count as f64));
@@ -448,14 +437,12 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
         ProcessRoleView::Unknown => unavailable_json("process_role_unknown"),
     };
     object.insert("reconnects_total".to_string(), reconnects_json);
-
     JsonValue::Object(object)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn base_inputs() -> ClusterStatusInputs {
         ClusterStatusInputs {
             snapshot_at_unix_ms: 1_700_000_000_000,
@@ -516,7 +503,6 @@ mod tests {
             load: None,
         }
     }
-
     fn obj<'a>(v: &'a JsonValue) -> &'a Map<String, JsonValue> {
         v.as_object().unwrap()
     }
@@ -531,7 +517,6 @@ mod tests {
         assert_eq!(o.get("available").and_then(JsonValue::as_bool), Some(false));
         s(o.get("reason").unwrap())
     }
-
     #[test]
     fn cluster_status_standalone_classifies_server_and_marks_unmeasurable_fields() {
         let json = cluster_status_json(&base_inputs());
@@ -558,7 +543,6 @@ mod tests {
         ] {
             assert!(root.contains_key(key));
         }
-
         assert_eq!(s(root.get("phase").unwrap()), "ready");
         assert_eq!(s(root.get("version").unwrap()), "0.0.0-test");
         let dep = obj(root.get("deployment").unwrap());
@@ -639,7 +623,6 @@ mod tests {
             Some(false)
         );
     }
-
     #[test]
     fn cluster_status_distinguishes_unknown_volume_from_zero_space() {
         let mut storage = base_inputs().storage;
@@ -652,7 +635,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn cluster_status_degraded_replica_reports_degraded_true_and_unavailable_memory() {
         let mut inputs = base_inputs();
@@ -683,7 +665,6 @@ mod tests {
             apply_errors: vec![("gap".to_string(), 3), ("apply".to_string(), 0)],
             reconnects_total: 4,
         };
-
         let json = cluster_status_json(&inputs);
         let root = obj(&json);
         let dep = obj(root.get("deployment").unwrap());
@@ -721,14 +702,12 @@ mod tests {
         assert_eq!(n(errs.get("apply").unwrap()), 0.0);
         assert_eq!(n(repl.get("reconnects_total").unwrap()), 4.0);
     }
-
     #[test]
     fn cluster_status_unknown_role_marks_role_and_apply_health_unavailable() {
         let mut inputs = base_inputs();
         inputs.process_role = ProcessRoleView::Unknown;
         inputs.replication.role = ProcessRoleView::Unknown;
         inputs.replication.apply_health = None;
-
         let json = cluster_status_json(&inputs);
         let repl = obj(obj(&json).get("replication").unwrap());
         assert_eq!(
@@ -744,7 +723,6 @@ mod tests {
             "process_role_unknown"
         );
     }
-
     #[test]
     fn latency_flips_from_unavailable_to_percentiles_once_sampled() {
         let json = cluster_status_json(&base_inputs());
@@ -770,7 +748,6 @@ mod tests {
         assert_eq!(n(lat.get("p99_seconds").unwrap()), 0.9);
         assert_eq!(n(lat.get("sample_count").unwrap()), 100.0);
     }
-
     #[test]
     fn occupancy_measured_carries_ratio_and_percent() {
         let mut inputs = base_inputs();
@@ -778,7 +755,6 @@ mod tests {
         inputs.system.ram_usage = OccupancyView::Measured(0.75);
         let json = cluster_status_json(&inputs);
         let sys = obj(obj(&json).get("system").unwrap());
-
         let cpu = obj(sys.get("cpu_usage").unwrap());
         assert_eq!(
             cpu.get("available").and_then(JsonValue::as_bool),
@@ -786,7 +762,6 @@ mod tests {
         );
         assert_eq!(n(cpu.get("usage_ratio").unwrap()), 0.4237);
         assert_eq!(n(cpu.get("usage_percent").unwrap()), 42.4);
-
         let ram = obj(sys.get("ram_usage").unwrap());
         assert_eq!(
             ram.get("available").and_then(JsonValue::as_bool),
@@ -795,7 +770,6 @@ mod tests {
         assert_eq!(n(ram.get("usage_ratio").unwrap()), 0.75);
         assert_eq!(n(ram.get("usage_percent").unwrap()), 75.0);
     }
-
     #[test]
     fn occupancy_not_sampled_is_honest_envelope() {
         let json = cluster_status_json(&base_inputs());
@@ -809,7 +783,6 @@ mod tests {
             "ram_usage_not_sampled"
         );
     }
-
     #[test]
     fn occupancy_unsupported_platform_is_honest_envelope() {
         let mut inputs = base_inputs();
@@ -826,7 +799,6 @@ mod tests {
             "ram_usage_not_supported"
         );
     }
-
     #[test]
     fn load_flips_from_unavailable_to_counters_once_connected() {
         let json = cluster_status_json(&base_inputs());
@@ -850,7 +822,6 @@ mod tests {
         assert_eq!(n(load.get("connects_total").unwrap()), 10.0);
         assert_eq!(n(load.get("disconnects_total").unwrap()), 7.0);
     }
-
     #[test]
     fn load_clamps_negative_active_queries_to_zero() {
         let mut inputs = base_inputs();
@@ -863,7 +834,6 @@ mod tests {
         let load = obj(obj(&json).get("load").unwrap());
         assert_eq!(n(load.get("active_queries").unwrap()), 0.0);
     }
-
     #[test]
     fn unavailable_envelope_is_stable() {
         let v = unavailable_json("foo");

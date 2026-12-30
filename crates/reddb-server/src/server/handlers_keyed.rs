@@ -20,7 +20,6 @@ impl RedDBServer {
         }
         None
     }
-
     fn handle_v1_kv(
         &self,
         method: &str,
@@ -85,7 +84,6 @@ impl RedDBServer {
             _ => json_error(404, "route not found under /v1/kv"),
         }
     }
-
     fn handle_v1_kv_put(&self, collection: &str, key: &str, body: &[u8]) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(body) {
             Ok(payload) => payload,
@@ -122,7 +120,6 @@ impl RedDBServer {
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
     }
-
     fn handle_v1_config(
         &self,
         method: &str,
@@ -190,7 +187,6 @@ impl RedDBServer {
             _ => json_error(404, "route not found under /v1/config"),
         }
     }
-
     fn handle_v1_config_put(&self, collection: &str, key: &str, body: &[u8]) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(body) {
             Ok(payload) => payload,
@@ -218,7 +214,6 @@ impl RedDBServer {
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
     }
-
     fn handle_v1_vault(
         &self,
         method: &str,
@@ -268,7 +263,6 @@ impl RedDBServer {
             _ => json_error(404, "route not found under /v1/vault"),
         }
     }
-
     fn handle_v1_vault_put(
         &self,
         collection: &str,
@@ -306,7 +300,6 @@ impl RedDBServer {
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
     }
-
     fn execute_keyed_sql(&self, sql: String) -> HttpResponse {
         match self.runtime.execute_client_query(&sql) {
             Ok(result) => json_response(
@@ -503,7 +496,6 @@ mod b130_tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-
     fn get(server: &RedDBServer, token: Option<&str>, path: &str) -> (u16, String) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().expect("");
@@ -532,7 +524,6 @@ mod b130_tests {
             .expect("");
         (status, body.to_string())
     }
-
     #[test]
     fn b130_v1_kv_watch_enforces_collection_select_policy() {
         std::thread::Builder::new()
@@ -571,7 +562,6 @@ mod b130_tests {
                 let permitted = get(&server, Some(&allowed), alias);
                 assert_eq!(permitted.0, 200);
                 assert!(permitted.1.contains("B130_PRIVATE_CANARY"));
-
                 let open = RedDBRuntime::mem();
                 open.exec("CREATE KV b130_open");
                 open.exec("KV PUT b130_open.token = 'B130_OPEN_CANARY'");

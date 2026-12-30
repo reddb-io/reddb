@@ -22,7 +22,6 @@ impl OtelProtocol {
             Self::HttpProtobuf => "http/protobuf",
         }
     }
-
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "grpc" | "" => Some(Self::Grpc),
@@ -89,7 +88,6 @@ pub fn init(cfg: &OtelConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn protocol_parse_known_values() {
         assert_eq!(OtelProtocol::parse("grpc"), Some(OtelProtocol::Grpc));
@@ -105,7 +103,6 @@ mod tests {
         );
         assert_eq!(OtelProtocol::parse("nope"), None);
     }
-
     #[test]
     fn resource_attributes_parsed() {
         let attrs = parse_resource_attributes("region=us-east-1,tenant=acme,env=prod");
@@ -113,14 +110,12 @@ mod tests {
         assert_eq!(attrs.get("tenant"), Some(&"acme".to_string()));
         assert_eq!(attrs.get("env"), Some(&"prod".to_string()));
     }
-
     #[test]
     fn resource_attributes_skip_empty_segments() {
         let attrs = parse_resource_attributes(",,k=v,,");
         assert_eq!(attrs.len(), 1);
         assert_eq!(attrs.get("k"), Some(&"v".to_string()));
     }
-
     #[test]
     fn sample_ratio_clamps_out_of_range() {
         unsafe {

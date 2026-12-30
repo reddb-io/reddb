@@ -41,7 +41,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -51,7 +50,6 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -83,7 +81,6 @@ fn runtime_queries_document_fields_json_paths_arrays_and_groups() {
         ({"level":"info","service":{"name":"checkout","tier":"edge"},"tags":["search"],"latency_ms":7}),
         ({"level":"error","service":{"name":"billing","tier":"core"},"tags":["payment"],"latency_ms":99})"#,
     );
-
     let projected = exec(
         &rt,
         "SELECT body.level AS severity, json_extract(body, '$.service.name') AS service \
@@ -97,7 +94,6 @@ fn runtime_queries_document_fields_json_paths_arrays_and_groups() {
         text(&projected.result.records[0], "service"),
         "\"checkout\""
     );
-
     let grouped = exec(
         &rt,
         "SELECT body.level AS severity, COUNT(*) AS count \
@@ -126,7 +122,6 @@ fn runtime_indexes_nested_document_path_filters() {
         &rt,
         "CREATE INDEX idx_events_service_tier ON events (body.service.tier)",
     );
-
     let indexes = exec(&rt, "SHOW INDEXES ON events");
     let index = indexes
         .result
@@ -135,7 +130,6 @@ fn runtime_indexes_nested_document_path_filters() {
         .find(|record| text(record, "name") == "idx_events_service_tier")
         .expect("");
     assert_eq!(int(index, "entries_indexed"), 3);
-
     let explain = exec(
         &rt,
         "EXPLAIN SELECT body.level AS severity FROM events WHERE body.service.tier = 'edge'",
@@ -151,7 +145,6 @@ fn runtime_indexes_nested_document_path_filters() {
         .collect::<Vec<_>>()
         .join(",");
     assert!(plan_ops.contains("index_seek"));
-
     let filtered = exec(
         &rt,
         "SELECT body.level AS severity FROM events \
@@ -174,7 +167,6 @@ fn http_query_document_fields_json_paths_arrays_and_groups() {
         ({"level":"info","service":{"name":"checkout","tier":"edge"},"tags":["search"],"latency_ms":7}),
         ({"level":"error","service":{"name":"billing","tier":"core"},"tags":["payment"],"latency_ms":99})"#,
     );
-
     let projected = post_query(
         &addr,
         "SELECT body.level AS severity, json_extract(body, '$.service.name') AS service \
@@ -189,7 +181,6 @@ fn http_query_document_fields_json_paths_arrays_and_groups() {
         json_value(&projected_rows[0], "service"),
         &json!("\"checkout\"")
     );
-
     let grouped = post_query(
         &addr,
         "SELECT body.level AS severity, COUNT(*) AS count \
@@ -272,7 +263,6 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         &rt,
         "CREATE INDEX idx_refresh_docs_tier ON refresh_docs (body.tier)",
     );
-
     let above_bronze = |rt: &RedDBRuntime| {
         exec(
             rt,

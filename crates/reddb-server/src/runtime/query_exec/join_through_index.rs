@@ -156,7 +156,6 @@ impl<'a> Side<'a> {
             .is_none_or(|own| conjuncts(own).all(|part| side.compares_own_column(part, true)));
         Ok(own_is_plain.then_some(side))
     }
-
     fn kind_of_column(&self, column: &str) -> Option<Kind> {
         let declared = self
             .contract
@@ -175,7 +174,6 @@ impl<'a> Side<'a> {
             _ => None,
         }
     }
-
     fn compares_own_column(&self, filter: &Filter, unqualified: bool) -> bool {
         let compares = |field: &FieldRef, values: &[&Value]| {
             let FieldRef::TableColumn { table, column } = field else {
@@ -196,7 +194,6 @@ impl<'a> Side<'a> {
             _ => false,
         }
     }
-
     fn conditions(&self, filter: Option<&Filter>, other: &Side<'_>) -> Vec<Filter> {
         let early = filter.into_iter().flat_map(conjuncts).filter(|part| {
             self.compares_own_column(part, false)
@@ -209,7 +206,6 @@ impl<'a> Side<'a> {
             .cloned()
             .collect()
     }
-
     fn is_only_here(&self, column: &str, other: &Side<'_>) -> bool {
         let key = |declared: &crate::physical::DeclaredColumnContract| {
             declared.primary_key && declared.name == column
@@ -222,7 +218,6 @@ impl<'a> Side<'a> {
                     .iter()
                     .any(|declared| declared.name.eq_ignore_ascii_case(column)))
     }
-
     fn rows_max(&self) -> usize {
         (self.rows / LARGE_SIDE_SHARE).clamp(LARGE_SIDE_ROWS_MIN, LARGE_SIDE_ROWS_MAX)
     }
@@ -427,7 +422,6 @@ pub(super) fn try_inputs(
         indexes,
         snapshot,
     };
-
     let small_rows = match all_of(conditions[small].iter().cloned()) {
         Some(condition) => {
             let side = &sides[small];
@@ -609,7 +603,6 @@ impl Reader<'_> {
         }
         rows.map(Some)
     }
-
     fn read(
         &self,
         side: &Side<'_>,

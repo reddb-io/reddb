@@ -17,7 +17,6 @@ impl JobHandle {
     pub fn id(&self) -> MlJobId {
         self.id
     }
-
     pub fn set_progress(&self, progress: u8) {
         let snapshot = {
             let mut guard = match self.shared.state.lock() {
@@ -39,7 +38,6 @@ impl JobHandle {
             persist_job(&self.shared, &job);
         }
     }
-
     pub fn is_cancelled(&self) -> bool {
         let guard = match self.shared.state.lock() {
             Ok(g) => g,
@@ -118,7 +116,6 @@ impl MlJobQueue {
     pub fn start(worker_count: usize, worker_fn: MlWorkFn) -> Self {
         Self::start_with(worker_count, worker_fn, None)
     }
-
     pub fn start_with_backend(
         worker_count: usize,
         worker_fn: MlWorkFn,
@@ -126,7 +123,6 @@ impl MlJobQueue {
     ) -> Self {
         Self::start_with(worker_count, worker_fn, Some(backend))
     }
-
     fn start_with(
         worker_count: usize,
         worker_fn: MlWorkFn,
@@ -154,7 +150,6 @@ impl MlJobQueue {
                 }
             }
         }
-
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState {
                 pending: initial_pending,
@@ -171,7 +166,6 @@ impl MlJobQueue {
                 persist_job(&shared, job);
             }
         }
-
         let workers = Arc::new(Mutex::new(Vec::with_capacity(worker_count.max(1))));
         let queue = MlJobQueue {
             shared: Arc::clone(&shared),
@@ -188,7 +182,6 @@ impl MlJobQueue {
         }
         queue
     }
-
     pub fn submit(
         &self,
         kind: MlJobKind,
@@ -212,7 +205,6 @@ impl MlJobQueue {
         self.shared.signal.notify_one();
         snapshot.id
     }
-
     pub fn get(&self, id: MlJobId) -> Option<MlJob> {
         let guard = match self.shared.state.lock() {
             Ok(g) => g,
@@ -220,7 +212,6 @@ impl MlJobQueue {
         };
         guard.jobs.iter().find(|j| j.id == id).cloned()
     }
-
     pub fn list(&self) -> Vec<MlJob> {
         let guard = match self.shared.state.lock() {
             Ok(g) => g,
@@ -228,7 +219,6 @@ impl MlJobQueue {
         };
         guard.jobs.clone()
     }
-
     pub fn cancel(&self, id: MlJobId) -> bool {
         let snapshot = {
             let mut guard = match self.shared.state.lock() {
@@ -253,7 +243,6 @@ impl MlJobQueue {
         persist_job(&self.shared, &snapshot);
         true
     }
-
     pub fn shutdown(&self) {
         {
             let mut guard = match self.shared.state.lock() {
@@ -310,13 +299,11 @@ fn worker_loop(shared: Arc<Shared>, worker_fn: MlWorkFn) {
         if let Some(job) = running_snapshot {
             persist_job(&shared, &job);
         }
-
         let handle = JobHandle {
             id: next_id,
             shared: Arc::clone(&shared),
         };
         let outcome = (worker_fn)(handle);
-
         let post_snapshot = {
             let mut guard = match shared.state.lock() {
                 Ok(g) => g,
@@ -358,7 +345,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
-
     fn wait_until<F: Fn() -> bool>(predicate: F, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -369,7 +355,6 @@ mod tests {
         }
         predicate()
     }
-
     #[test]
     fn submit_and_run_to_completion() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -395,7 +380,6 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 1);
         q.shutdown();
     }
-
     #[test]
     fn failed_work_records_error() {
         let q = MlJobQueue::start(1, Arc::new(|_| Err("bad hyperparameters".to_string())));
@@ -409,7 +393,6 @@ mod tests {
         assert_eq!(job.error_message.as_deref(), Some("bad hyperparameters"));
         q.shutdown();
     }
-
     #[test]
     fn cancel_while_queued_prevents_execution() {
         let ran = Arc::new(AtomicUsize::new(0));
@@ -434,7 +417,6 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 0);
         q.shutdown();
     }
-
     #[test]
     fn cancel_after_terminal_is_noop() {
         let q = MlJobQueue::start(1, Arc::new(|_| Ok("{}".to_string())));
@@ -446,7 +428,6 @@ mod tests {
         assert!(!q.cancel(id));
         q.shutdown();
     }
-
     #[test]
     fn cooperative_cancellation_observed_by_worker() {
         let observed = Arc::new(AtomicUsize::new(0));
@@ -482,7 +463,6 @@ mod tests {
         assert_eq!(job.status, MlJobStatus::Cancelled);
         q.shutdown();
     }
-
     #[test]
     fn backend_persists_submit_and_completion() {
         use super::super::persist::InMemoryMlPersistence;
@@ -502,7 +482,6 @@ mod tests {
         assert_eq!(decoded.status, MlJobStatus::Completed);
         assert_eq!(decoded.metrics_json.as_deref(), Some("{\"f1\":0.9}"));
     }
-
     #[test]
     fn delayed_queued_snapshot_cannot_replace_a_completed_job() {
         use super::super::persist::InMemoryMlPersistence;
@@ -525,7 +504,6 @@ mod tests {
         assert_eq!(restored.status, MlJobStatus::Completed);
         assert_eq!(restored.metrics_json.as_deref(), Some("{\"done\":true}"));
     }
-
     #[test]
     fn resume_from_backend_requeues_running_jobs() {
         use super::super::persist::InMemoryMlPersistence;
@@ -574,7 +552,6 @@ mod tests {
                 .put(super::ns::JOBS, &super::key::job(j.id), &j.to_json())
                 .unwrap();
         }
-
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_w = Arc::clone(&ran);
         let q = MlJobQueue::start_with_backend(
@@ -585,7 +562,6 @@ mod tests {
             }),
             backend.clone(),
         );
-
         assert!(wait_until(
             || ran.load(Ordering::SeqCst) >= 2,
             Duration::from_secs(3),
@@ -595,10 +571,8 @@ mod tests {
         assert_eq!(q.get(7).unwrap().status, MlJobStatus::Completed);
         let fresh_id = q.submit(MlJobKind::Train, "d", "{}");
         assert!(fresh_id > 7);
-
         q.shutdown();
     }
-
     #[test]
     fn multiple_workers_drain_backlog() {
         let q = MlJobQueue::start(

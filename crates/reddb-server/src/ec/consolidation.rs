@@ -57,7 +57,6 @@ pub(crate) fn consolidate_with(
     let _publication = store.vault_publication_lock.lock();
     let tx_collection = config.tx_collection_name();
     let pending = query_pending_transactions(store, &tx_collection, target_id)?;
-
     if pending.is_empty() {
         return Ok(ConsolidationResult::default());
     }
@@ -65,9 +64,7 @@ pub(crate) fn consolidate_with(
     for (eid, tx) in pending {
         groups.entry(tx.target_id).or_default().push((eid, tx));
     }
-
     let mut result = ConsolidationResult::default();
-
     for (tid, transactions) in groups {
         let outcome = read_counter_row(store, config, tid, true)
             .and_then(|entity| consolidate_record(store, config, entity, &transactions))
@@ -90,7 +87,6 @@ pub(crate) fn consolidate_with(
             }
         }
     }
-
     Ok(result)
 }
 
@@ -159,7 +155,6 @@ fn consolidate_record(
     let start_idx = last_set_idx.map(|i| i + 1).unwrap_or(0);
     let mut new_value = base_value;
     let mut count = 0u64;
-
     for (_, tx) in &transactions[start_idx..] {
         match tx.operation {
             EcOperation::Add => {
@@ -182,7 +177,6 @@ fn consolidate_record(
             }
         }
     }
-
     let ids: Vec<_> = transactions.iter().map(|(id, _)| *id).collect();
     let mut rows = transaction_updates(store, &config.tx_collection_name(), &ids, true, true)?;
     set_counter_value(&mut rows, store, config, entity, new_value)?;
@@ -253,10 +247,8 @@ pub fn get_ec_status(store: &UnifiedStore, config: &EcFieldConfig, target_id: u6
         .flatten()
         .and_then(|entity| field_value(&entity, &config.field))
         .unwrap_or(config.initial_value);
-
     let tx_collection = config.tx_collection_name();
     let pending = pending_for_status(store, &tx_collection, Some(target_id));
-
     let pending_value: f64 = pending
         .iter()
         .map(|(_, tx)| match tx.operation {
@@ -265,11 +257,9 @@ pub fn get_ec_status(store: &UnifiedStore, config: &EcFieldConfig, target_id: u6
             EcOperation::Set => 0.0,
         })
         .sum();
-
     let has_set = pending
         .iter()
         .any(|(_, tx)| tx.operation == EcOperation::Set);
-
     EcStatus {
         consolidated,
         pending_value,

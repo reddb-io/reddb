@@ -11,13 +11,9 @@ fn runtime() -> RedDBRuntime {
 #[test]
 fn json_position_array_round_trips_with_exact_integers() {
     let rt = runtime();
-
     rt.exec("INSERT INTO settings KV (key, value) VALUES ('nums', [1, 2, 9007199254740993])");
-
     let read = rt.exec("SELECT key, value FROM settings WHERE key = 'nums'");
-
     let value = read.result.records[0].get("value").expect("");
-
     assert_eq!(
         value,
         &Value::Array(vec![
@@ -31,13 +27,9 @@ fn json_position_array_round_trips_with_exact_integers() {
 #[test]
 fn json_position_mixed_type_array_round_trips() {
     let rt = runtime();
-
     rt.exec("INSERT INTO settings KV (key, value) VALUES ('mixed', ['a', 2, true, null])");
-
     let read = rt.exec("SELECT key, value FROM settings WHERE key = 'mixed'");
-
     let value = read.result.records[0].get("value").expect("");
-
     assert_eq!(
         value,
         &Value::Array(vec![
@@ -52,13 +44,10 @@ fn json_position_mixed_type_array_round_trips() {
 #[test]
 fn vector_position_array_still_resolves_to_a_vector() {
     let rt = runtime();
-
     rt.exec("CREATE VECTOR v DIM 2 METRIC cosine");
     rt.exec("INSERT INTO v VECTOR (embedding, content) VALUES ([1, 0], 'near')");
     rt.exec("INSERT INTO v VECTOR (embedding, content) VALUES ([0, 1], 'far')");
-
     let result = rt.exec("VECTOR SEARCH v SIMILAR TO [1, 0] LIMIT 1");
-
     let content = result.result.records[0].get("content").expect("");
     assert_eq!(content, &Value::text("near"));
 }

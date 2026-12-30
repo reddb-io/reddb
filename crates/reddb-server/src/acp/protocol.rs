@@ -14,7 +14,6 @@ pub fn build_result_message(id: Option<&JsonValue>, result: JsonValue) -> String
 pub fn build_error_message(id: Option<&JsonValue>, code: i64, message: &str) -> String {
     let error =
         crate::json_map!({ "code": JsonValue::Integer(code), "message": message.to_string() });
-
     crate::json!({
         "error": JsonValue::Object(error),
         "id": id.cloned().unwrap_or(JsonValue::Null),
@@ -41,7 +40,6 @@ pub fn write_message(writer: &mut impl Write, message: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn writes_one_json_rpc_message_per_line() {
         let mut output = Vec::new();

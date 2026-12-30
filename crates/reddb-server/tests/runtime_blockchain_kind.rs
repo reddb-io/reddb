@@ -41,7 +41,6 @@ fn sort_by_height(res: &mut RuntimeQueryResult) {
 fn create_collection_kind_blockchain_persists_kind_and_inserts_genesis() {
     let rt = rt();
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
-
     let res = select_all(&rt, "audit_log");
     assert_eq!(res.result.records.len(), 1);
     assert_eq!(height_at(&res, 0), 0);
@@ -55,11 +54,9 @@ fn insert_into_blockchain_appends_and_chains_hashes() {
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     rt.exec("INSERT INTO audit_log (actor, action) VALUES ('alice', 'login')");
     rt.exec("INSERT INTO audit_log (actor, action) VALUES ('bob', 'logout')");
-
     let mut res = select_all(&rt, "audit_log");
     sort_by_height(&mut res);
     assert_eq!(res.result.records.len(), 3);
-
     assert_eq!(blob_at(&res, 0, "prev_hash"), vec![0u8; 32]);
     assert_eq!(blob_at(&res, 1, "prev_hash"), blob_at(&res, 0, "hash"));
     assert_eq!(blob_at(&res, 2, "prev_hash"), blob_at(&res, 1, "hash"));
@@ -75,7 +72,6 @@ fn update_on_blockchain_returns_immutable_error() {
     let rt = rt();
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
-
     let err = rt.exec_err("UPDATE audit_log SET actor = 'mallory' WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
@@ -90,7 +86,6 @@ fn delete_on_blockchain_returns_immutable_error() {
     let rt = rt();
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
-
     let err = rt.exec_err("DELETE FROM audit_log WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {

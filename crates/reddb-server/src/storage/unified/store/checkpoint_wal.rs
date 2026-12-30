@@ -116,7 +116,6 @@ impl PreparedBulkWalAction {
             row_count: entities.len(),
         })
     }
-
     #[inline]
     pub(crate) fn action_bytes(&self) -> &[u8] {
         self.preframed.bytes()
@@ -161,7 +160,6 @@ impl CheckpointWalBatch {
         )?;
         Ok((bytes, batch))
     }
-
     pub(super) fn from_encoded_actions(
         frame_len: usize,
         actions: &[Vec<u8>],
@@ -184,7 +182,6 @@ impl CheckpointWalBatch {
         })?;
         Ok(batch)
     }
-
     pub(super) fn from_precomputed(
         collection: &str,
         pre_refs: &[PrecomputedWalRowRef],
@@ -230,7 +227,6 @@ impl CheckpointWalBatch {
             unlisted: Unlisted::Nothing,
         })
     }
-
     pub(super) fn replayed(
         span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
@@ -238,7 +234,6 @@ impl CheckpointWalBatch {
     ) -> Self {
         Self::replayed_for_lane(span, actions, generation, 0)
     }
-
     pub(super) fn replayed_for_lane(
         span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
@@ -261,14 +256,12 @@ impl CheckpointWalBatch {
         }
         batch
     }
-
     pub(super) fn unknown() -> Self {
         Self {
             unlisted: Unlisted::Everything,
             ..Self::default()
         }
     }
-
     fn list_only_collections(&mut self) {
         if self.unlisted == Unlisted::Nothing {
             self.unlisted = Unlisted::Collections(Default::default());
@@ -278,12 +271,10 @@ impl CheckpointWalBatch {
         }
         self.bytes = 0;
     }
-
     fn leave_out(&mut self, collection: &str) {
         self.list_only_collections();
         self.add_unlisted(collection);
     }
-
     fn add_unlisted(&mut self, collection: &str) {
         if let Unlisted::Collections(names) = &mut self.unlisted {
             if !names.contains(collection) {
@@ -291,7 +282,6 @@ impl CheckpointWalBatch {
             }
         }
     }
-
     fn visit_action(
         &mut self,
         action_offset: u64,
@@ -351,11 +341,9 @@ impl CheckpointWalBatch {
             Ok(())
         })
     }
-
     pub(super) fn relocate(&mut self, start_lsn: u64) -> std::io::Result<()> {
         self.relocate_on_lane(start_lsn, 0)
     }
-
     pub(super) fn relocate_on_lane(&mut self, start_lsn: u64, lane: u8) -> std::io::Result<()> {
         for row in &mut self.rows {
             row.reference.lane = lane;
@@ -379,15 +367,12 @@ impl WalRowReferences {
     pub(super) fn row_count(&self) -> usize {
         self.total_rows
     }
-
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }
-
     pub(super) fn get(&self, collection: &str, id: EntityId) -> Option<WalRowReference> {
         self.collections.get(collection)?.get(&id).copied()
     }
-
     pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) -> bool {
         if batch.unlisted == Unlisted::Everything || self.bytes > limit {
             *self = Self::default();
@@ -450,7 +435,6 @@ impl WalRowReferences {
         }
         all_retained
     }
-
     fn forget_collection(&mut self, name: &str) {
         if let Some(rows) = self.collections.remove(name) {
             self.total_rows = self.total_rows.saturating_sub(rows.len());
@@ -459,7 +443,6 @@ impl WalRowReferences {
                 .saturating_sub(rows.len().saturating_mul(row_reference_bytes(name)));
         }
     }
-
     pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
         for bucket in self.collections.values_mut() {
             for reference in bucket.values_mut() {
@@ -467,14 +450,12 @@ impl WalRowReferences {
             }
         }
     }
-
     pub(super) fn retain_collections(&mut self, kept: &std::collections::HashSet<&str>) {
         self.collections
             .retain(|name, _| kept.contains(name.as_str()));
         self.collections.shrink_to_fit();
         self.recount();
     }
-
     fn recount(&mut self) {
         let mut total_rows = 0usize;
         let mut bytes = 0usize;
@@ -513,7 +494,6 @@ impl<'a> CheckpointWalReader<'a> {
             lanes: std::array::from_fn(|_| None),
         }
     }
-
     fn lane_path(&self, lane_id: usize) -> Option<std::path::PathBuf> {
         let commit = self.store.commit.as_ref()?;
         let primary = commit.wal_path();
@@ -523,7 +503,6 @@ impl<'a> CheckpointWalReader<'a> {
             Some(reddb_file::unified_wal_lane_path(primary, lane_id))
         }
     }
-
     fn ensure_lane(
         &mut self,
         lane_id: usize,
@@ -582,7 +561,6 @@ impl<'a> CheckpointWalReader<'a> {
         }
         Ok(self.lanes[lane_id].as_mut())
     }
-
     fn check_post_read_generation(&self, lane_id: usize, generation: u64, end: u64) -> bool {
         if !self.verify_after_read {
             return true;
@@ -591,14 +569,12 @@ impl<'a> CheckpointWalReader<'a> {
             .paged_wal_durable_lsn(lane_id, generation)
             .is_some_and(|lsn| end <= lsn)
     }
-
     pub(super) fn checkpoint_row_matches(
         &mut self,
         reference: WalRowReference,
         expected: &[u8],
     ) -> std::io::Result<bool> {
         use std::io::{Read, Seek, SeekFrom};
-
         let len = reference.length as usize;
         if expected.len() != len {
             return Ok(false);
@@ -611,7 +587,6 @@ impl<'a> CheckpointWalReader<'a> {
             })?;
         let lane_id = reference.lane as usize;
         let verify_after_read = self.verify_after_read;
-
         if len <= CHECKPOINT_WAL_WINDOW_BYTES {
             let (checksum_ok, bytes_match, truncated) = {
                 let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
@@ -737,13 +712,11 @@ impl<'a> CheckpointWalReader<'a> {
         );
         Ok(bytes_match)
     }
-
     pub(super) fn checkpoint_row_bytes(
         &mut self,
         reference: WalRowReference,
     ) -> std::io::Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
-
         let len = reference.length as usize;
         let end = reference
             .offset
@@ -806,7 +779,6 @@ impl<'a> CheckpointWalReader<'a> {
 mod tests {
     use super::super::commit::{StoreCommitCoordinator, StoreWalAction};
     use super::*;
-
     fn action() -> (StoreWalAction, Vec<u8>) {
         let mut entity = UnifiedEntity::table_row(EntityId::new(7), "rows", 0, vec![]);
         entity.data = EntityData::Row(RowData::with_names(
@@ -822,13 +794,11 @@ mod tests {
             record,
         )
     }
-
     #[test]
     fn replayed_references_cover_the_exact_bytes_in_current_and_legacy_commit_frames() {
         use crate::storage::wal::WalRecord;
         use reddb_file::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
         use std::io::Cursor;
-
         let (action, record) = action();
         let actions = vec![
             StoreWalAction::CreateCollection {
@@ -865,7 +835,6 @@ mod tests {
             assert_eq!(reference.checksum, crc32fast::hash(&record));
         }
     }
-
     #[test]
     fn a_large_commit_forgets_only_its_own_collections() {
         const TOO_MANY: usize = ROW_REFERENCES_MAX + 1;
@@ -927,7 +896,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn an_unreadable_commit_forgets_everything() {
         let mut list = WalRowReferences::default();
@@ -937,7 +905,6 @@ mod tests {
         assert!(!list.remember(CheckpointWalBatch::unknown(), usize::MAX));
         assert_eq!((list.row_count(), list.memory_bytes()), (0, 0));
     }
-
     #[test]
     fn reference_matches_committed_bytes_in_strict_and_grouped_modes() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -962,7 +929,6 @@ mod tests {
                 .unwrap());
         }
     }
-
     #[test]
     fn truncation_invalidates_proofs_even_when_identical_bytes_reuse_the_lsn() {
         let directory = tempfile::tempdir().unwrap();
@@ -984,7 +950,6 @@ mod tests {
         assert!(!coordinator.checkpoint_row_matches(old, &record).unwrap());
         assert!(coordinator.checkpoint_row_matches(new, &record).unwrap());
     }
-
     #[test]
     fn corrupt_proof_bytes_fail_closed() {
         use std::io::{Seek, SeekFrom, Write};
@@ -1008,7 +973,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
-
     #[cfg(not(target_family = "wasm"))]
     mod m18_b33a {
         use super::*;
@@ -1021,7 +985,6 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         use std::time::Duration;
-
         fn table_row_action(
             collection: &str,
             id: u64,
@@ -1043,15 +1006,12 @@ mod tests {
                 record,
             )
         }
-
         fn zero_window_group_commit() -> crate::api::GroupCommitOptions {
             let mut cfg = crate::api::GroupCommitOptions::default();
             cfg.window_us_override = Some(0);
             cfg
         }
-
         struct B33aSparseCheckpointOracle;
-
         impl B33aSparseCheckpointOracle {
             fn check_remembered(
                 coordinator: &StoreCommitCoordinator,
@@ -1112,7 +1072,6 @@ mod tests {
                 }
                 Ok(())
             }
-
             fn check_no_unintended_republish(
                 republished: &[String],
                 collection: &str,
@@ -1131,18 +1090,15 @@ mod tests {
                 Ok(())
             }
         }
-
         #[derive(Clone, Copy)]
         enum BuggyRememberMode {
             ReversedOrdering,
             GlobalCrossLaneClock,
         }
-
         struct BuggyWalRowReferences {
             mode: BuggyRememberMode,
             rows: HashMap<(String, EntityId), WalRowReference>,
         }
-
         impl BuggyWalRowReferences {
             fn new(mode: BuggyRememberMode) -> Self {
                 Self {
@@ -1150,11 +1106,9 @@ mod tests {
                     rows: HashMap::new(),
                 }
             }
-
             fn get(&self, collection: &str, id: EntityId) -> Option<WalRowReference> {
                 self.rows.get(&(collection.to_owned(), id)).copied()
             }
-
             fn remember(&mut self, batch: CheckpointWalBatch) {
                 for row in batch.rows {
                     let key = (row.collection.to_string(), row.id);
@@ -1184,7 +1138,6 @@ mod tests {
                 }
             }
         }
-
         fn deliver_two_batches_reversed(
             name: &str,
             seed: u64,
@@ -1198,7 +1151,6 @@ mod tests {
             let mut ctrl = ChannelSimController::new(cfg);
             let actor_a = ctrl.actor(0);
             let actor_b = ctrl.actor(1);
-
             let refs_a = Arc::clone(&refs);
             let t_a = std::thread::spawn(move || {
                 assert_eq!(
@@ -1211,7 +1163,6 @@ mod tests {
                 );
                 refs_a.lock().remember(batch_a, limit);
             });
-
             let refs_b = Arc::clone(&refs);
             let t_b = std::thread::spawn(move || {
                 assert_eq!(
@@ -1242,12 +1193,10 @@ mod tests {
                 .expect("");
             ctrl.expect_and_decide(Step::new(1, Point::BeforeVisibility, 0), Decision::Continue)
                 .expect("");
-
             t_a.join().expect("");
             t_b.join().expect("");
             ctrl.trace("b33a_reversed_delivery_ok")
         }
-
         fn row_field<'a>(
             row: &'a RowData,
             schema: Option<&[String]>,
@@ -1261,7 +1210,6 @@ mod tests {
                 row.columns.get(pos)
             })
         }
-
         fn visible_rows_for_snapshot(
             rt: &RedDBRuntime,
             collection: &str,
@@ -1306,7 +1254,6 @@ mod tests {
             out.sort_by_key(|entry| (entry.3, entry.0));
             out
         }
-
         #[test]
         fn m18_b33a_sparse_checkpoint_reversed_refs_generation_cut_lanes_and_snapshot_reopen() {
             std::thread::Builder::new()
@@ -1337,7 +1284,6 @@ mod tests {
                         assert_eq!(ref_a.lane, ref_b.lane);
                         assert!(
                             ref_b.offset > ref_a.offset);
-
                         let refs = Arc::new(Mutex::new(WalRowReferences::default()));
                         let trace = deliver_two_batches_reversed(
                             "b33a_same_gen_reversed",
@@ -1393,7 +1339,6 @@ mod tests {
                             unlisted: Unlisted::Nothing,
                         };
                         coordinator.truncate().expect("");
-
                         let (action_b, bytes_b) = table_row_action("rows", 7, 200, 48);
                         let batch_b_rev = coordinator
                             .append_checkpoint_actions(&[action_b])
@@ -1496,7 +1441,6 @@ mod tests {
                         assert_eq!(ref_b.lane, 1);
                         assert!(
                             ref_b.offset < ref_a.offset);
-
                         let mut refs = WalRowReferences::default();
                         refs.remember(batch_a_full, LIMIT);
                         refs.remember(batch_b, LIMIT);
@@ -1518,7 +1462,6 @@ mod tests {
                             .with_bounded_disk_residency(true)
                             .with_durability_mode(DurabilityMode::WalDurableGrouped);
                         options.group_commit.window_us_override = Some(0);
-
                         let mut rt =
                             RedDBRuntime::with_options(options.clone()).expect("");
                         rt.stop_background_tasks_for_test();
@@ -1607,7 +1550,6 @@ mod tests {
                                 .expect("")
                                 .count(),
                             8);
-
                         rt.exec(
                             "INSERT INTO b33a_items (id, val, tag) VALUES (3, 403, 'v4') \
                              ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag",
@@ -1623,7 +1565,6 @@ mod tests {
                             "post-prune sparse checkpoint",
                         )
                         .expect("");
-
                         let (pre_reopen_snap, pre_reopen_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let expected_after_reopen =
@@ -1660,7 +1601,6 @@ mod tests {
                 .join()
                 .expect("");
         }
-
         #[test]
         fn m18_b33a_negative_control_reversed_ordering_and_cross_lane_clock_trip_oracle() {
             let row_id = EntityId::new(7);
@@ -1681,7 +1621,6 @@ mod tests {
                     .append_checkpoint_actions(&[action_b])
                     .expect("");
                 let ref_b = batch_b.rows[0].reference;
-
                 let mut buggy = BuggyWalRowReferences::new(BuggyRememberMode::ReversedOrdering);
                 buggy.remember(batch_b);
                 buggy.remember(batch_a);
@@ -1718,7 +1657,6 @@ mod tests {
                     .append_checkpoint_actions(&[action_b])
                     .expect("");
                 let ref_b = batch_b.rows[0].reference;
-
                 let mut buggy = BuggyWalRowReferences::new(BuggyRememberMode::ReversedOrdering);
                 buggy.remember(batch_b);
                 buggy.remember(batch_a);
@@ -1771,7 +1709,6 @@ mod tests {
                     .append_checkpoint_actions(&[action_b])
                     .expect("");
                 let ref_b = batch_b.rows[0].reference;
-
                 let mut buggy = BuggyWalRowReferences::new(BuggyRememberMode::GlobalCrossLaneClock);
                 buggy.remember(batch_a);
                 buggy.remember(batch_b);
@@ -1787,7 +1724,6 @@ mod tests {
                 assert!(err.contains("stale replacement"));
             }
         }
-
         #[test]
         fn prepared_and_scanned_actions_keep_the_same_checkpoint_proofs() {
             use reddb_engine::storage::entity::{
@@ -1875,7 +1811,6 @@ mod tests {
                 );
             }
         }
-
         #[test]
         fn m15_precomputed_checkpoint_wal_batch_matches_scanned_encode_exactly() {
             let schema = Arc::new(vec![
@@ -1905,7 +1840,6 @@ mod tests {
             let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
             let prepared =
                 PreparedBulkWalAction::build("accounts", &entities, format_version).expect("");
-
             let tx_id = 919u64;
             let generation = 3u64;
             let start_lsn = 4096u64;
@@ -1931,7 +1865,6 @@ mod tests {
                 lane,
             )
             .expect("");
-
             assert_eq!(fast_blob, legacy_blob);
             assert_eq!(fast_batch.unlisted, legacy_batch.unlisted);
             assert_eq!(fast_batch.bytes, legacy_batch.bytes);
@@ -1948,7 +1881,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn checkpoint_wal_reader_handles_sequential_window_rotation_oversized_and_crc_mismatch() {
         let dir = tempfile::tempdir().expect("");

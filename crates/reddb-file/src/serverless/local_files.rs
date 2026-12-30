@@ -150,7 +150,6 @@ impl ServerlessLocalState {
             Err(err) => Err(err.into()),
         }
     }
-
     pub fn store(&self, data_path: &Path) -> RdbFileResult<()> {
         let path = serverless_local_state_path(data_path);
         if let Some(parent) = path.parent() {
@@ -170,7 +169,6 @@ impl ServerlessLocalState {
         sync_dir_of(&path);
         Ok(())
     }
-
     fn encode(&self) -> RdbFileResult<Vec<u8>> {
         let copy_of = match &self.copy_of {
             Some(head) => serde_json::from_slice(&encode_serverless_snapshot_head_json(head)?)
@@ -200,7 +198,6 @@ impl ServerlessLocalState {
         }))
         .map_err(invalid)
     }
-
     fn decode(bytes: &[u8]) -> Option<Self> {
         let value: JsonValue = serde_json::from_slice(bytes).ok()?;
         let text = |value: &JsonValue| value.as_str().map(str::to_string);
@@ -241,7 +238,6 @@ impl ServerlessLocalState {
             replacing,
         })
     }
-
     pub fn has_nothing_of_its_own(&self, data_path: &Path) -> bool {
         self.copy_of.is_some()
             && (self.claims.is_empty()
@@ -326,7 +322,6 @@ pub fn install_serverless_copy(
     let replacing = replacing.clone();
     state.store(data_path)?;
     serverless_local_crash_point("replacement_noted");
-
     let folder = replacing
         .set_aside
         .as_ref()
@@ -350,7 +345,6 @@ pub fn install_serverless_copy(
         state.store(data_path)?;
     }
     serverless_local_crash_point("set_aside_noted");
-
     if !replacing.replay_log {
         for path in sidecars(data_path) {
             empty_path(&path)?;
@@ -380,7 +374,6 @@ pub fn install_serverless_copy(
         remove_path(&serverless_incoming_dir(data_path))?;
     }
     serverless_local_crash_point("installed");
-
     state.database_key.clone_from(&head.database_key);
     state.claims.clear();
     state.copy_of = Some(head.clone());

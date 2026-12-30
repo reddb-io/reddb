@@ -29,11 +29,9 @@ impl UnifiedStore {
                 .map_or(0, |summary| summary.high_water_mark),
         )
     }
-
     pub(crate) fn startup_xid_high_water_mark(&self) -> Option<u64> {
         self.base_xid_high_water_mark(&self.resident.collections.read(), &HashMap::new())
     }
-
     pub(crate) fn remember_startup_xid_high_water_mark(&self, high_water_mark: u64) {
         assert!(self.snapshot_manager.get().is_none());
         let roots = self
@@ -55,7 +53,6 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn legacy_catalog_reuses_complete_identity_scan_for_xid_floor() {
         let directory = tempfile::tempdir().expect("");
@@ -89,7 +86,6 @@ mod tests {
         let store = UnifiedStore::open_with_config(&path, config).expect("");
         assert_eq!(store.startup_xid_high_water_mark(), Some(100000));
     }
-
     #[test]
     fn xid_summary_preserves_imported_and_deleted_headers_across_reopen() {
         let directory = tempfile::tempdir().expect("");
@@ -108,7 +104,6 @@ mod tests {
         store.persist().expect("");
         assert_eq!(store.startup_xid_high_water_mark(), Some(12000));
         drop(store);
-
         let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
         assert_eq!(store.startup_xid_high_water_mark(), Some(12000));
         let mut imported = UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![]);

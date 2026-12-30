@@ -125,7 +125,6 @@ pub fn reorder(rels: &[RelStats], edges: &[JoinEdge]) -> Result<DpEntry, DpError
             }
         }
     }
-
     dp.remove(&full_mask).ok_or(DpError::Disconnected)
 }
 
@@ -161,9 +160,7 @@ fn cost_join(
     {
         return None;
     }
-
     let _ = (positions, rels);
-
     Some(DpEntry {
         mask: left.mask | right.mask,
         rows: out_rows,

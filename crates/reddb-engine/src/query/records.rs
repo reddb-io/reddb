@@ -157,11 +157,9 @@ impl RowRecordBuilder {
             values: Vec::with_capacity(capacity),
         }
     }
-
     fn guessed(&self) -> &[std::sync::Arc<str>] {
         self.guess.as_ref().map_or(&[], |guess| &guess.written)
     }
-
     pub fn push(&mut self, name: &str, value: Value) {
         let place = self.values.len();
         if self.names.is_none() && self.guessed().get(place).is_none_or(|next| **next != *name) {
@@ -172,7 +170,6 @@ impl RowRecordBuilder {
         }
         self.values.push(value);
     }
-
     pub fn finish(self) -> UnifiedRecord {
         let Self {
             guess,
@@ -222,7 +219,6 @@ impl RowEnvelope {
         record.push("created_at", Value::UnsignedInteger(self.created_at));
         record.push("updated_at", Value::UnsignedInteger(self.updated_at));
     }
-
     fn push(self, record: &mut RowRecordBuilder) {
         record.push("rid", Value::UnsignedInteger(self.logical_id));
         record.push("rcollection", self.collection);
@@ -593,7 +589,6 @@ pub fn runtime_table_record_from_entity_projected(
         return runtime_any_record_from_entity(entity);
     }
     let logical_id = entity.logical_id().raw();
-
     match entity.data {
         EntityData::Row(row) => {
             let doc_body = document_row_body_bytes(&row);
@@ -601,7 +596,6 @@ pub fn runtime_table_record_from_entity_projected(
             let collection = entity.kind.collection().to_string();
             let tenant = runtime_row_tenant_value(&row);
             let kind = public_row_kind(&row).to_string();
-
             if let Some(named) = row.named {
                 for col in columns {
                     if let Some(value) = named.get(col) {
@@ -635,13 +629,11 @@ pub fn runtime_table_record_from_entity_projected(
                 entity.updated_at,
             );
             fill_document_body_fields(&mut record, Some(columns), doc_body.as_deref());
-
             Some(record)
         }
         EntityData::TimeSeries(ts) => {
             let mut record = UnifiedRecord::new();
             record.set_arc(sys_key_rid(), Value::UnsignedInteger(logical_id));
-
             for col in columns {
                 match col.as_str() {
                     "metric" => record.set("metric", Value::text(ts.metric.clone())),
@@ -661,7 +653,6 @@ pub fn runtime_table_record_from_entity_projected(
                     }
                 }
             }
-
             Some(record)
         }
         _ => None,
@@ -727,7 +718,6 @@ pub fn runtime_table_record_from_entity_ref_projected(
         return runtime_any_record_from_entity_ref(entity);
     }
     let row = entity.data.as_row()?;
-
     let mut record = projected_row_fields(entity, row, columns);
     fill_document_body_fields(
         &mut record,
@@ -812,7 +802,6 @@ fn projected_row_fields(
 
 fn row_fields_by_name(entity: &UnifiedEntity, row: &RowData, columns: &[String]) -> UnifiedRecord {
     let mut record = UnifiedRecord::with_capacity(6 + columns.len());
-
     if let Some(ref named) = row.named {
         for col in columns {
             if let Some(value) = named.get(col.as_str()) {
@@ -991,7 +980,6 @@ pub fn timeseries_tags_value(tags: &HashMap<String, String>) -> Value {
 
 fn encode_timeseries_tags(tags: &HashMap<String, String>) -> Result<Vec<u8>, std::fmt::Error> {
     use crate::serde_json::write_quoted_string;
-
     let mut entries: Vec<_> = tags.iter().collect();
     entries.sort_unstable_by_key(|(key, _)| *key);
     let capacity = entries
@@ -1021,7 +1009,6 @@ fn encode_timeseries_tags(tags: &HashMap<String, String>) -> Result<Vec<u8>, std
     json.push('}');
     Ok(json.into_bytes())
 }
-
 #[inline(never)]
 pub fn set_runtime_entity_metadata(
     record: &mut UnifiedRecord,
@@ -1035,11 +1022,9 @@ pub fn set_runtime_entity_metadata(
     );
     record.set_arc(sys_key_red_capabilities(), Value::text(capabilities_text));
 }
-
 pub fn runtime_record_capability_list<const N: usize>(values: [&str; N]) -> BTreeSet<String> {
     values.into_iter().map(|value| value.to_string()).collect()
 }
-
 pub fn runtime_row_capabilities(row: &RowData) -> BTreeSet<String> {
     let mut capabilities = runtime_record_capability_list(["table", "structured"]);
     if row.has_kv_shape() {
@@ -1050,7 +1035,6 @@ pub fn runtime_row_capabilities(row: &RowData) -> BTreeSet<String> {
     }
     capabilities
 }
-
 pub fn runtime_row_capabilities_str(row: &RowData) -> &'static str {
     let is_kv = row.has_kv_shape();
     let is_doc = runtime_row_has_document_capability(row);
@@ -1061,19 +1045,16 @@ pub fn runtime_row_capabilities_str(row: &RowData) -> &'static str {
         (true, true) => "document,kv,structured,table",
     }
 }
-
 pub fn runtime_row_entity_type(row: &RowData) -> &'static str {
     if row.has_kv_shape() {
         return "kv";
     }
-
     if runtime_row_has_document_capability(row) {
         "document"
     } else {
         "table"
     }
 }
-
 pub fn runtime_row_has_document_capability(row: &RowData) -> bool {
     row.named
         .as_ref()
@@ -1081,11 +1062,9 @@ pub fn runtime_row_has_document_capability(row: &RowData) -> bool {
         .unwrap_or(false)
         || row.columns.iter().any(runtime_documentish_value)
 }
-
 pub fn runtime_documentish_value(value: &Value) -> bool {
     matches!(value, Value::Json(_) | Value::Blob(_))
 }
-
 pub fn runtime_entity_type_and_capabilities(
     entity: &UnifiedEntity,
 ) -> (&'static str, BTreeSet<String>) {
@@ -1116,7 +1095,6 @@ pub fn runtime_entity_type_and_capabilities(
         _ => ("unknown", BTreeSet::new()),
     }
 }
-
 pub fn apply_runtime_identity_hints(record: &mut UnifiedRecord, entity: &UnifiedEntity) {
     for cross_ref in entity.cross_refs() {
         let value = match cross_ref.ref_type {
@@ -1137,7 +1115,6 @@ pub fn apply_runtime_identity_hints(record: &mut UnifiedRecord, entity: &Unified
                 cross_ref.target_collection, cross_ref.target
             ))),
         };
-
         if let Some(value) = value {
             let link_key: std::sync::Arc<str> = std::sync::Arc::from("_linked_identity");
             match cross_ref.ref_type {

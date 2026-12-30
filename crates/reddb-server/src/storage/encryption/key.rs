@@ -8,7 +8,6 @@ impl SecureKey {
     pub fn new(data: &[u8]) -> Self {
         Self { data: data.into() }
     }
-
     pub fn as_bytes(&self) -> &[u8] {
         &self.data
     }

@@ -13,7 +13,6 @@ fn session_clause_persists_across_restart() {
         let rt = path.open_runtime();
         let q = &rt;
         q.exec("CREATE TIMESERIES events WITH SESSION_KEY user_id SESSION_GAP 30 m");
-
         let snapshot = rt.db().catalog_model_snapshot();
         let descriptor = snapshot
             .collections

@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_create_queue_roundtrips(s in queue_grammar::create_queue_stmt()) {
         harness::roundtrip_property::<QueueParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "create queue did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_queue_push_roundtrips(s in queue_grammar::queue_push_stmt()) {
         harness::roundtrip_property::<QueueParser>(&s);
@@ -39,7 +37,6 @@ proptest! {
             "queue push did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_queue_pop_roundtrips(s in queue_grammar::queue_pop_stmt()) {
         harness::roundtrip_property::<QueueParser>(&s);
@@ -48,7 +45,6 @@ proptest! {
             "queue pop did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_priority_modifier_roundtrips(s in queue_grammar::priority_modifier_stmt()) {
         harness::roundtrip_property::<QueueParser>(&s);
@@ -57,7 +53,6 @@ proptest! {
             "priority modifier did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_consumer_group_roundtrips(s in queue_grammar::consumer_group_stmt()) {
         harness::roundtrip_property::<QueueParser>(&s);
@@ -66,7 +61,6 @@ proptest! {
             "consumer group syntax did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_queue_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -83,7 +77,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<QueueParser>(&s);
     }
-
     #[test]
     fn proptest_queue_push_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -132,7 +125,6 @@ fn create_and_alter_queue_mode_parse() {
         }
         other => panic!("{other:?}"),
     }
-
     let q = parse_query("ALTER QUEUE tasks SET MODE WORK");
     match q {
         QueryExpr::AlterQueue(aq) => {

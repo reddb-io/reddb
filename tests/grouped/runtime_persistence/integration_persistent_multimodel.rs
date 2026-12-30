@@ -17,7 +17,6 @@ use reddb_types::Value;
 fn persistent_graph_then_table_reopens_and_scans_both_models() {
     let path = PersistentDbPath::new("graph_then_table");
     let rt = path.open_runtime();
-
     let hansel = insert_graph_node(&rt, "hansel", "Hansel");
     let gretel = insert_graph_node(&rt, "gretel", "Gretel");
     exec(
@@ -26,7 +25,6 @@ fn persistent_graph_then_table_reopens_and_scans_both_models() {
             "INSERT INTO tales EDGE (label, from, to, evidence) VALUES ('HAS_TRAIT', {hansel}, {gretel}, 'siblings') RETURNING *"
         ),
     );
-
     exec(
         &rt,
         "CREATE TABLE tale_words (tale_slug TEXT, word TEXT, occurrences INTEGER)",
@@ -35,9 +33,7 @@ fn persistent_graph_then_table_reopens_and_scans_both_models() {
         &rt,
         "INSERT INTO tale_words (tale_slug, word, occurrences) VALUES ('hansel-gretel', 'forest', 3), ('hansel-gretel', 'witch', 2)",
     );
-
     let rt = checkpoint_and_reopen(&path, rt);
-
     let words = exec(
         &rt,
         "SELECT word, occurrences FROM tale_words ORDER BY word ASC",
@@ -47,7 +43,6 @@ fn persistent_graph_then_table_reopens_and_scans_both_models() {
     assert_eq!(uint_at(&words, 0, "occurrences"), 3);
     assert_eq!(text_at(&words, 1, "word"), "witch");
     assert_eq!(uint_at(&words, 1, "occurrences"), 2);
-
     let path = exec(
         &rt,
         &format!(
@@ -64,21 +59,16 @@ fn persistent_medium_graph_then_table_reopens_without_checksum_or_schema_loss() 
     const NODE_COUNT: usize = 512;
     const TABLE_ROWS: usize = 4096;
     const BATCH_SIZE: usize = 128;
-
     let path = PersistentDbPath::new("medium_graph_then_table");
     let rt = path.open_runtime();
-
     let node_ids = insert_graph_nodes(&rt, "tales_medium", NODE_COUNT, BATCH_SIZE);
     insert_graph_chain_edges(&rt, "tales_medium", &node_ids, BATCH_SIZE);
-
     exec(
         &rt,
         "CREATE TABLE tale_words_medium (tale_slug TEXT, word TEXT, occurrences INTEGER)",
     );
     insert_word_rows(&rt, "tale_words_medium", TABLE_ROWS, BATCH_SIZE);
-
     let rt = checkpoint_and_reopen(&path, rt);
-
     let words = exec(
         &rt,
         "SELECT word, occurrences FROM tale_words_medium ORDER BY word ASC",
@@ -88,7 +78,6 @@ fn persistent_medium_graph_then_table_reopens_without_checksum_or_schema_loss() 
     assert_eq!(uint_at(&words, 0, "occurrences"), 1);
     assert_eq!(text_at(&words, TABLE_ROWS - 1, "word"), "word_4095");
     assert_eq!(uint_at(&words, TABLE_ROWS - 1, "occurrences"), 6);
-
     let path = exec(
         &rt,
         &format!(
@@ -105,13 +94,10 @@ fn persistent_medium_graph_then_table_reopens_without_checksum_or_schema_loss() 
 fn persistent_sql_fixture_reopens_with_same_logical_snapshot() {
     let path = PersistentDbPath::new("sql_fixture");
     let rt = path.open_runtime();
-
     build_sql_fixture(&rt);
     let before = logical_snapshot(&rt);
-
     let rt = checkpoint_and_reopen(&path, rt);
     let after = logical_snapshot(&rt);
-
     assert_eq!(after, before);
     assert_shared_query_behavior(&rt);
     assert_sql_function_queries(&rt);
@@ -122,13 +108,10 @@ fn persistent_sql_fixture_reopens_with_same_logical_snapshot() {
 fn persistent_api_fixture_reopens_with_same_logical_snapshot() {
     let path = PersistentDbPath::new("api_fixture");
     let rt = path.open_runtime();
-
     build_api_fixture(&rt);
     let before = logical_snapshot(&rt);
-
     let rt = checkpoint_and_reopen(&path, rt);
     let after = logical_snapshot(&rt);
-
     assert_eq!(after, before);
     assert_shared_query_behavior(&rt);
 }
@@ -138,15 +121,12 @@ fn persistent_api_fixture_reopens_with_same_logical_snapshot() {
 fn persistent_sql_and_api_fixtures_match() {
     let sql_path = PersistentDbPath::new("sql_match");
     let api_path = PersistentDbPath::new("api_match");
-
     let sql_rt = sql_path.open_runtime();
     build_sql_fixture(&sql_rt);
     let sql_rt = checkpoint_and_reopen(&sql_path, sql_rt);
-
     let api_rt = api_path.open_runtime();
     build_api_fixture(&api_rt);
     let api_rt = checkpoint_and_reopen(&api_path, api_rt);
-
     assert_eq!(logical_snapshot(&sql_rt), logical_snapshot(&api_rt));
     assert_shared_query_behavior(&sql_rt);
     assert_shared_query_behavior(&api_rt);
@@ -157,10 +137,8 @@ fn persistent_sql_and_api_fixtures_match() {
 fn persistent_native_metadata_and_catalog_stay_consistent() {
     let path = PersistentDbPath::new("native_consistency");
     let rt = path.open_runtime();
-
     build_api_fixture(&rt);
     let rt = checkpoint_and_reopen(&path, rt);
-
     assert_native_consistency(&rt);
     assert_shared_query_behavior(&rt);
 }

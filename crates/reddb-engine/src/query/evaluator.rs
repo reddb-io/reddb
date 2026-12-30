@@ -16,17 +16,13 @@ pub trait Row {
     fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
-
     fn get(&self, field: &FieldRef) -> Option<Value>;
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self.get(field))
     }
-
     fn regex_cache(&self) -> Option<&RegexCache> {
         None
     }
-
     fn evaluate_exists(
         &self,
         _query: &QueryExpr,
@@ -116,7 +112,6 @@ impl EvalError {
                 | Self::RegexArgumentType
         )
     }
-
     pub fn without_value(&self) -> String {
         match self {
             Self::ImplicitCastFailed { from, to, .. } => {
@@ -327,13 +322,11 @@ fn eval_binary(
         }
     }
     let mut r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
-
     match op {
         BinOp::And => return three_valued_and(&l, &r),
         BinOp::Or => return three_valued_or(&l, &r),
         _ => {}
     }
-
     if l.is_null() || r.is_null() {
         if op.is_distinctness_comparison() {
             let both_null = l.is_null() && r.is_null();
@@ -364,7 +357,6 @@ fn eval_binary(
             }));
         }
     }
-
     if let Some(result) = whole_number_arith(op, &l, &r) {
         return result;
     }
@@ -372,7 +364,6 @@ fn eval_binary(
         prepare_concat_operand(&mut l);
         prepare_concat_operand(&mut r);
     }
-
     let lhs_dt = l.data_type();
     let rhs_dt = r.data_type();
     let (entry, coercions) =
@@ -381,7 +372,6 @@ fn eval_binary(
             lhs: lhs_dt,
             rhs: rhs_dt,
         })?;
-
     let l = match coercions.at(0) {
         Some(target) => apply_implicit_cast(&l, lhs_dt, target)?,
         None => l,
@@ -390,7 +380,6 @@ fn eval_binary(
         Some(target) => apply_implicit_cast(&r, rhs_dt, target)?,
         None => r,
     };
-
     dispatch_binop(op, entry, l, r)
 }
 
@@ -795,24 +784,20 @@ impl Row for DocumentInputRow<'_> {
     fn document_source(&self) -> Option<super::runtime::field_resolution::DocumentSource<'_>> {
         Some(self.source)
     }
-
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.row
             .get(field)
             .map(|value| super::runtime::sql_json::document_input(self.source, field, value))
     }
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self
             .row
             .try_get(field)?
             .map(|value| super::runtime::sql_json::document_input(self.source, field, value)))
     }
-
     fn regex_cache(&self) -> Option<&RegexCache> {
         self.row.regex_cache()
     }
-
     fn evaluate_exists(&self, query: &QueryExpr, parameters: &[Value]) -> Result<bool, EvalError> {
         self.row.evaluate_exists(query, parameters)
     }
@@ -851,7 +836,6 @@ fn eval_function(
         }
         return Ok(Value::Null);
     }
-
     let sql_name = name.to_ascii_uppercase();
     let document_row;
     let source = row.document_source();
@@ -996,7 +980,6 @@ fn eval_function(
     {
         return Ok(Value::Null);
     }
-
     let (entry, coercions) =
         coercion_spine::resolve_function(name, &arg_types).ok_or_else(|| {
             EvalError::UnknownFunction {
@@ -1017,7 +1000,6 @@ fn eval_function(
     if !entry.variadic && coerced.iter().any(|v| v.is_null()) {
         return Ok(Value::Null);
     }
-
     dispatch_function(entry.name, &coerced)
 }
 
@@ -1217,7 +1199,6 @@ fn trim_function(name: &str, args: &[Value], left: bool, right: bool) -> Result<
             args: args.iter().map(|v| v.data_type()).collect(),
         }
     );
-
     match &args[0] {
         Value::Text(s) => {
             let trimmed = match (left, right) {
@@ -1300,7 +1281,6 @@ fn json_extract_value(input: &Value, path: &Value, as_text: bool) -> Value {
     let Some(target) = json_path_get(&json, &steps) else {
         return Value::Null;
     };
-
     if as_text {
         match target {
             crate::serde_json::Value::String(value) => Value::text(value.clone()),
@@ -1584,14 +1564,12 @@ fn eval_between(
 mod tests {
     use super::*;
     use reddb_rql::ast::Span;
-
     fn lit(v: Value) -> Expr {
         Expr::Literal {
             value: v,
             span: Span::synthetic(),
         }
     }
-
     fn binop(op: BinOp, l: Expr, r: Expr) -> Expr {
         Expr::BinaryOp {
             op,
@@ -1600,11 +1578,9 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     fn empty_row() -> impl Row {
         |_field: &FieldRef| -> Option<Value> { None }
     }
-
     #[test]
     fn contains_descends_into_json_object_values() {
         let detections = br#"[{"label":"person","confidence":0.9,"bbox":[0,0,1,1]},
@@ -1615,7 +1591,6 @@ mod tests {
         assert!(!value_contains(&json, "bicycle"));
         assert!(!value_contains(&json, "label"));
     }
-
     #[test]
     fn integer_addition_overflow_surfaces_as_eval_error() {
         let expr = binop(
@@ -1626,7 +1601,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Add });
     }
-
     #[test]
     fn integer_multiplication_overflow_surfaces_as_eval_error() {
         let expr = binop(
@@ -1637,7 +1611,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Mul });
     }
-
     #[test]
     fn integer_subtraction_overflow_surfaces_as_eval_error() {
         let expr = binop(
@@ -1648,7 +1621,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Sub });
     }
-
     #[test]
     fn unary_neg_overflow_on_min_int_surfaces_as_eval_error() {
         let expr = Expr::UnaryOp {
@@ -1659,21 +1631,18 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Sub });
     }
-
     #[test]
     fn null_propagates_through_arithmetic() {
         let expr = binop(BinOp::Add, lit(Value::Null), lit(Value::Integer(7)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn null_propagates_through_comparison() {
         let expr = binop(BinOp::Lt, lit(Value::Integer(1)), lit(Value::Null));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn null_propagates_through_concat() {
         let expr = binop(
@@ -1684,28 +1653,24 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn three_valued_and_returns_false_when_one_side_false_even_with_null() {
         let expr = binop(BinOp::And, lit(Value::Null), lit(Value::Boolean(false)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Boolean(false));
     }
-
     #[test]
     fn three_valued_or_returns_true_when_one_side_true_even_with_null() {
         let expr = binop(BinOp::Or, lit(Value::Null), lit(Value::Boolean(true)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Boolean(true));
     }
-
     #[test]
     fn three_valued_and_returns_null_for_null_and_true() {
         let expr = binop(BinOp::And, lit(Value::Null), lit(Value::Boolean(true)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn implicit_cast_triggers_for_decimal_plus_integer() {
         let expr = binop(
@@ -1716,7 +1681,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Decimal(30000));
     }
-
     #[test]
     fn whole_numbers_of_different_types_are_calculated_exactly() {
         let edge = 1i64 << 53;
@@ -1745,7 +1709,6 @@ mod tests {
             assert_eq!(result, expected);
         }
     }
-
     #[test]
     fn integer_predicates_preserve_precision_across_signed_and_unsigned_boundaries() {
         let mut values = Vec::new();
@@ -1811,14 +1774,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn implicit_cast_promotes_integer_to_float_for_float_addition() {
         let expr = binop(BinOp::Add, lit(Value::Integer(2)), lit(Value::Float(0.5)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Float(2.5));
     }
-
     #[test]
     fn integer_division_truncates_towards_zero() {
         let cases = [
@@ -1840,7 +1801,6 @@ mod tests {
             assert_eq!(evaluate(&expr, &empty_row()), Ok(expected));
         }
     }
-
     #[test]
     fn integer_division_overflow_is_eval_error() {
         let expr = binop(
@@ -1853,14 +1813,12 @@ mod tests {
             Err(EvalError::ArithmeticOverflow { op: BinOp::Div })
         );
     }
-
     #[test]
     fn division_by_zero_is_eval_error() {
         let expr = binop(BinOp::Div, lit(Value::Integer(7)), lit(Value::Integer(0)));
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::DivisionByZero);
     }
-
     #[test]
     fn unknown_function_surfaces_as_eval_error() {
         let expr = Expr::FunctionCall {
@@ -1877,7 +1835,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn coalesce_returns_first_non_null() {
         let expr = Expr::FunctionCall {
@@ -1893,7 +1850,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Integer(42));
     }
-
     #[test]
     fn coalesce_all_null_returns_null() {
         let expr = Expr::FunctionCall {
@@ -1904,7 +1860,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn variadic_concat_owns_null_semantics() {
         let expr = Expr::FunctionCall {
@@ -1919,7 +1874,6 @@ mod tests {
         let value = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(value, Value::Text(Arc::from("reddb")));
     }
-
     #[test]
     fn upper_lower_dispatch_through_function_catalog() {
         let expr = Expr::FunctionCall {
@@ -1930,7 +1884,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Text(Arc::from("HELLO")));
     }
-
     #[test]
     fn length_of_null_propagates() {
         let expr = Expr::FunctionCall {
@@ -1941,7 +1894,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn case_when_picks_first_true_branch() {
         let expr = Expr::Case {
@@ -1956,7 +1908,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Integer(2));
     }
-
     #[test]
     fn case_falls_through_to_else_when_no_branch_matches() {
         let expr = Expr::Case {
@@ -1967,7 +1918,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Integer(99));
     }
-
     #[test]
     fn case_returns_null_when_no_branch_matches_and_no_else() {
         let expr = Expr::Case {
@@ -1978,7 +1928,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn is_null_handles_null_and_non_null() {
         let null_expr = Expr::IsNull {
@@ -1990,7 +1939,6 @@ mod tests {
             evaluate(&null_expr, &empty_row()).unwrap(),
             Value::Boolean(true)
         );
-
         let non_null_expr = Expr::IsNull {
             operand: Box::new(lit(Value::Integer(7))),
             negated: false,
@@ -2001,7 +1949,6 @@ mod tests {
             Value::Boolean(false)
         );
     }
-
     #[test]
     fn between_inclusive_bounds() {
         let expr = Expr::Between {
@@ -2013,7 +1960,6 @@ mod tests {
         };
         assert_eq!(evaluate(&expr, &empty_row()).unwrap(), Value::Boolean(true));
     }
-
     #[test]
     fn in_list_match_and_miss() {
         let hit = Expr::InList {
@@ -2027,7 +1973,6 @@ mod tests {
             span: Span::synthetic(),
         };
         assert_eq!(evaluate(&hit, &empty_row()).unwrap(), Value::Boolean(true));
-
         let miss = Expr::InList {
             target: Box::new(lit(Value::Integer(99))),
             values: vec![lit(Value::Integer(1)), lit(Value::Integer(2))],
@@ -2039,7 +1984,6 @@ mod tests {
             Value::Boolean(false)
         );
     }
-
     #[test]
     fn column_lookup_walks_field_ref() {
         let row = |field: &FieldRef| -> Option<Value> {
@@ -2059,7 +2003,6 @@ mod tests {
         };
         assert_eq!(evaluate(&expr, &row).unwrap(), Value::Integer(11));
     }
-
     #[test]
     fn missing_column_surfaces_unknown_column() {
         let row = |_: &FieldRef| -> Option<Value> { None };
@@ -2076,7 +2019,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn parameter_without_bind_is_eval_error() {
         let expr = Expr::Parameter {
@@ -2086,7 +2028,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::UnboundParameter(1));
     }
-
     #[test]
     fn a_subquery_that_did_not_run_is_an_error_in_every_condition() {
         let subquery = Expr::Subquery {
@@ -2120,7 +2061,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn cast_integer_to_text_uses_explicit_path() {
         let expr = Expr::Cast {
@@ -2133,7 +2073,6 @@ mod tests {
             Value::Text(Arc::from("42"))
         );
     }
-
     #[test]
     fn concat_formats_values_without_changing_other_operators() {
         for (value, text) in [
@@ -2168,7 +2107,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn concat_returns_text() {
         let expr = binop(
@@ -2181,11 +2119,9 @@ mod tests {
             Value::Text(Arc::from("foobar"))
         );
     }
-
     #[test]
     fn histogram_scalar_functions_validate_and_preserve_empty_nulls() {
         use super::super::runtime::histogram::ExplicitBucketHistogram;
-
         let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
             name: name.to_string(),
             args,

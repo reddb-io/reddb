@@ -95,7 +95,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .write_gate()
         .flow_control()
         .configure_soft_target(1024);
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -106,7 +105,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .create_api_key("replica_a", "replication-a", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_a");
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = RedDBGrpcServer::with_options(
@@ -179,6 +177,5 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         0
     );
     runtime.exec("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')");
-
     handle.abort();
 }

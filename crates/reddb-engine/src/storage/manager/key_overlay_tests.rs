@@ -57,7 +57,6 @@ fn collection(saved: Saved, others: u64) -> SegmentManager {
         };
         manager.install_backing(Arc::new(base), 1, FORMAT, 64 * 1024, first.len() as u64);
     }
-
     manager.update(row(2, "new name")).expect("");
     manager.delete(EntityId::new(3)).expect("");
     manager.update(row(6, "replaced")).expect("");

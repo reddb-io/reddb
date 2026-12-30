@@ -45,15 +45,12 @@ impl ReplicaRelayLogSegment {
         segment.validate()?;
         Ok(segment)
     }
-
     pub fn checksum(&self) -> RdbFileResult<u32> {
         Ok(crc32(&self.encode()?))
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes_atomically(path.as_ref(), &self.encode()?)
     }
-
     pub fn write_verified_to_path(&self, path: &Path) -> RdbFileResult<u32> {
         let bytes = self.encode()?;
         write_bytes_atomically(path, &bytes)?;
@@ -66,11 +63,9 @@ impl ReplicaRelayLogSegment {
         );
         Ok(crc32(&bytes))
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         self.validate()?;
         let mut out = Vec::new();
@@ -92,7 +87,6 @@ impl ReplicaRelayLogSegment {
         put_u32(&mut out, checksum);
         Ok(out)
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes, "replica relay log segment")?;
         let payload_end = bytes.len() - CHECKSUM_LEN;
@@ -132,7 +126,6 @@ impl ReplicaRelayLogSegment {
         segment.validate()?;
         Ok(segment)
     }
-
     fn validate(&self) -> RdbFileResult<()> {
         crate::bail_if!(
             self.records.is_empty(),
@@ -214,7 +207,6 @@ impl ReplicaRelayLogManifest {
             segments: Vec::new(),
         }
     }
-
     pub fn push_segment(&mut self, segment: RelayLogSegmentRef) -> RdbFileResult<()> {
         if let Some(previous) = self.segments.last() {
             crate::bail_if!(
@@ -227,7 +219,6 @@ impl ReplicaRelayLogManifest {
         self.segments.push(segment);
         Ok(())
     }
-
     pub fn mark_applied(&mut self, applied_lsn: u64) -> RdbFileResult<()> {
         crate::bail_if!(
             applied_lsn > self.flushed_lsn,
@@ -239,7 +230,6 @@ impl ReplicaRelayLogManifest {
         self.applied_lsn = self.applied_lsn.max(applied_lsn);
         Ok(())
     }
-
     pub fn ack(&self) -> RdbFileResult<ReplicaAck> {
         ReplicaAck::with_positions(
             &self.replica_id,
@@ -250,15 +240,12 @@ impl ReplicaRelayLogManifest {
             self.applied_lsn,
         )
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes_atomically(path.as_ref(), &self.encode()?)
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn validate_segments(&self, relay_dir: impl AsRef<Path>) -> RdbFileResult<()> {
         let relay_dir = relay_dir.as_ref();
         for segment_ref in &self.segments {
@@ -291,7 +278,6 @@ impl ReplicaRelayLogManifest {
         }
         Ok(())
     }
-
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         crate::bail_if!(
             self.applied_lsn > self.flushed_lsn || self.flushed_lsn > self.received_lsn,
@@ -316,7 +302,6 @@ impl ReplicaRelayLogManifest {
         put_u32(&mut out, checksum);
         Ok(out)
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes, "replica relay log manifest")?;
         let payload_end = bytes.len() - CHECKSUM_LEN;

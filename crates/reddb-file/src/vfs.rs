@@ -22,7 +22,6 @@ impl OpenMode {
             write_through: false,
         }
     }
-
     pub fn create_keep() -> Self {
         Self {
             read: true,
@@ -33,7 +32,6 @@ impl OpenMode {
             write_through: false,
         }
     }
-
     pub fn wal_write_through() -> Self {
         Self {
             read: true,
@@ -44,7 +42,6 @@ impl OpenMode {
             write_through: true,
         }
     }
-
     pub fn read_only() -> Self {
         Self {
             read: true,
@@ -55,7 +52,6 @@ impl OpenMode {
             write_through: false,
         }
     }
-
     pub fn create_new() -> Self {
         Self {
             read: false,
@@ -66,7 +62,6 @@ impl OpenMode {
             write_through: false,
         }
     }
-
     pub fn create_keep_write() -> Self {
         Self {
             read: false,
@@ -141,7 +136,6 @@ pub trait VfsFile: Sized {
 
 pub trait Vfs: Clone {
     type File: VfsFile;
-
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
@@ -181,7 +175,6 @@ pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16]
     use windows_sys::Win32::Storage::FileSystem::{
         FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
     };
-
     let mut info = FILE_ID_INFO::default();
     let result = unsafe {
         GetFileInformationByHandleEx(
@@ -255,7 +248,6 @@ impl VfsFile for StdFile {
             write_through: self.write_through,
         })
     }
-
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         let left = self.file.metadata()?;
         let right = other.file.metadata()?;
@@ -280,51 +272,39 @@ impl VfsFile for StdFile {
             ))
         }
     }
-
     fn file_len(&self) -> io::Result<u64> {
         self.file.metadata().map(|metadata| metadata.len())
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         self.file.write_all(buf)
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         io::Read::read(&mut self.file, buf)
     }
-
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<io::Result<()>> {
         file_read_exact_at(&self.file, offset, buf)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.file.seek(pos)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
     }
-
     fn sync_data(&self) -> io::Result<()> {
         self.file.sync_data()
     }
-
     fn is_write_through(&self) -> bool {
         self.write_through
     }
-
     fn try_disable_cow(&self) -> bool {
         crate::fs_probe::try_disable_cow_on_file(&self.file)
     }
-
     #[cfg(target_os = "linux")]
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         use std::os::unix::io::AsRawFd;
-
         if len == 0 {
             return Ok(());
         }
@@ -342,7 +322,6 @@ impl VfsFile for StdFile {
             Err(io::Error::last_os_error())
         }
     }
-
     #[cfg(target_os = "linux")]
     fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         use std::os::unix::io::AsRawFd;
@@ -384,7 +363,6 @@ impl VfsFile for BorrowedStdFile<'_> {
 
 impl Vfs for StdVfs {
     type File = StdFile;
-
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<StdFile> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(mode.read)
@@ -421,11 +399,9 @@ impl Vfs for StdVfs {
             write_through,
         })
     }
-
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         std::fs::rename(from, to)
     }
-
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         #[cfg(windows)]
         {
@@ -440,11 +416,9 @@ impl Vfs for StdVfs {
             std::fs::File::open(dir).and_then(|directory| directory.sync_all())
         }
     }
-
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(dir)
     }
-
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<VfsDirEntry>> {
         std::fs::read_dir(dir)?
             .map(|entry| {
@@ -459,23 +433,18 @@ impl Vfs for StdVfs {
             })
             .collect()
     }
-
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
     }
-
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_dir_all(path)
     }
-
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
-
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
     }
-
     fn fs_profile(&self, path: &Path) -> crate::fs_probe::FsProfile {
         crate::fs_probe::FsProfile::probe_path(path)
     }

@@ -172,11 +172,9 @@ impl RedDbError {
     fn new(code: String, message: String) -> Self {
         Self { code, message }
     }
-
     fn __str__(&self) -> String {
         format!("[{}] {}", self.code, self.message)
     }
-
     fn __repr__(&self) -> String {
         format!(
             "RedDbError(code={:?}, message={:?})",
@@ -213,16 +211,13 @@ impl RedDb {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_open()?;
-
         if sql.trim().is_empty() {
             return Err(err(
                 "INVALID_ARGUMENT",
                 "query SQL must be a non-empty string",
             ));
         }
-
         let binds = collect_params(args, params)?;
-
         match self.backend() {
             #[cfg(feature = "embedded")]
             Backend::Embedded(rt) => {
@@ -384,7 +379,6 @@ impl RedDb {
     ) -> PyResult<Bound<'py, PyDict>> {
         self.query(py, sql, args, params)
     }
-
     fn insert<'py>(
         &self,
         py: Python<'py>,
@@ -426,7 +420,6 @@ impl RedDb {
             }
         }
     }
-
     fn bulk_insert<'py>(
         &self,
         py: Python<'py>,
@@ -487,7 +480,6 @@ impl RedDb {
             }
         }
     }
-
     fn delete<'py>(
         &self,
         py: Python<'py>,
@@ -522,7 +514,6 @@ impl RedDb {
             }
         }
     }
-
     fn get<'py>(
         &self,
         py: Python<'py>,
@@ -562,7 +553,6 @@ impl RedDb {
             }
         }
     }
-
     fn exists<'py>(
         &self,
         py: Python<'py>,
@@ -614,7 +604,6 @@ impl RedDb {
         out.set_item("items", rows)?;
         Ok(out)
     }
-
     fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_open()?;
         let out = PyDict::new(py);
@@ -641,7 +630,6 @@ impl RedDb {
         }
         Ok(out)
     }
-
     fn version<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_open()?;
         let out = PyDict::new(py);
@@ -705,7 +693,6 @@ impl RedDb {
     fn queue(&self) -> PyResult<QueueClient> {
         self.queues()
     }
-
     fn secrets(&self, collection: &str) -> PyResult<SecretsClient> {
         self.ensure_open()?;
         validate_vault_part(collection, "vault collection")?;
@@ -744,7 +731,6 @@ impl RedDb {
     fn helper_spec_version(&self) -> &'static str {
         HELPER_SPEC_VERSION
     }
-
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         if self.closed {
             return Ok(());
@@ -769,11 +755,9 @@ impl RedDb {
         }
         Ok(())
     }
-
     fn __enter__<'py>(slf: PyRef<'py, Self>) -> PyRef<'py, Self> {
         slf
     }
-
     fn __exit__(
         &mut self,
         py: Python<'_>,
@@ -791,7 +775,6 @@ impl RedDb {
             .as_ref()
             .expect("ensure_open must run before accessing the backend")
     }
-
     fn ensure_open(&self) -> PyResult<()> {
         if self.closed {
             return Err(err(
@@ -845,7 +828,6 @@ impl DocumentClient {
         out.set_item("item", item)?;
         Ok(out)
     }
-
     fn get<'py>(
         &self,
         py: Python<'py>,
@@ -877,7 +859,6 @@ impl DocumentClient {
         out.set_item("items", rows_to_pylist(py, &qr.rows)?)?;
         Ok(out)
     }
-
     fn patch<'py>(
         &self,
         py: Python<'py>,
@@ -922,7 +903,6 @@ impl DocumentClient {
             .ok_or_else(|| err("NOT_FOUND", format!("document {rid} was not found")))?;
         row_to_pydict(py, row)
     }
-
     fn delete<'py>(
         &self,
         py: Python<'py>,
@@ -976,7 +956,6 @@ impl KvClient {
         out.set_item("affected", qr.affected)?;
         Ok(out)
     }
-
     fn get<'py>(
         &self,
         py: Python<'py>,
@@ -998,7 +977,6 @@ impl KvClient {
             .ok_or_else(|| err("INVALID_RESPONSE", "KV GET expected value column"))?;
         kv_scalar_to_py(py, value)
     }
-
     fn exists<'py>(
         &self,
         py: Python<'py>,
@@ -1017,7 +995,6 @@ impl KvClient {
         )?;
         Ok(out)
     }
-
     fn delete<'py>(
         &self,
         py: Python<'py>,
@@ -1034,7 +1011,6 @@ impl KvClient {
         out.set_item("deleted", qr.affected > 0)?;
         Ok(out)
     }
-
     #[pyo3(signature = (collection, *, prefix=None, limit=None))]
     fn list<'py>(
         &self,
@@ -1097,7 +1073,6 @@ impl QueueClient {
     fn __call__(&self, name: &str) -> PyResult<ScopedQueueClient> {
         self.scope(name)
     }
-
     fn scope(&self, name: &str) -> PyResult<ScopedQueueClient> {
         let name = sql_identifier(name)?;
         Ok(ScopedQueueClient {
@@ -1105,7 +1080,6 @@ impl QueueClient {
             name,
         })
     }
-
     fn create<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyDict>> {
         let rt = self.embedded()?;
         let queue = sql_identifier(name)?;
@@ -1116,7 +1090,6 @@ impl QueueClient {
         out.set_item("affected", qr.affected)?;
         Ok(out)
     }
-
     fn push<'py>(
         &self,
         py: Python<'py>,
@@ -1151,7 +1124,6 @@ impl QueueClient {
     ) -> PyResult<Bound<'py, PyDict>> {
         self.fetch(py, "POP", name, limit)
     }
-
     fn len(&self, name: &str) -> PyResult<u64> {
         let rt = self.embedded()?;
         let queue = sql_identifier(name)?;
@@ -1171,7 +1143,6 @@ impl QueueClient {
             _ => 0,
         })
     }
-
     fn purge<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyDict>> {
         let rt = self.embedded()?;
         let queue = sql_identifier(name)?;
@@ -1236,7 +1207,6 @@ impl ScopedQueueClient {
     fn name(&self) -> &str {
         &self.name
     }
-
     fn push<'py>(
         &self,
         py: Python<'py>,
@@ -1251,7 +1221,6 @@ impl ScopedQueueClient {
         out.set_item("affected", if qr.affected == 0 { 1 } else { qr.affected })?;
         Ok(out)
     }
-
     #[pyo3(signature = (consumer, wait_ms, *, group=None, count=None))]
     fn read_wait<'py>(
         &self,
@@ -1271,20 +1240,16 @@ impl ScopedQueueClient {
         out.set_item("affected", qr.affected)?;
         Ok(out)
     }
-
     fn ack(&self, delivery_id: &str) -> PyResult<()> {
         self.delivery_command("ACK", delivery_id, None)
     }
-
     #[pyo3(signature = (delivery_id, *, delay=None))]
     fn nack(&self, delivery_id: &str, delay: Option<&str>) -> PyResult<()> {
         self.delivery_command("NACK", delivery_id, delay)
     }
-
     fn extend(&self, delivery_id: &str) -> PyResult<()> {
         self.delivery_command("EXTEND", delivery_id, None)
     }
-
     #[pyo3(signature = (consumer, *, wait_ms=30_000, group=None, retry_delay=None, concurrency=1, lease_heartbeat_ms=0, handler_timeout_ms=0))]
     fn consumer(
         &self,
@@ -1338,7 +1303,6 @@ impl ScopedQueueClient {
             HelperBackend::Unsupported(message) => Err(err("NOT_SUPPORTED", *message)),
         }
     }
-
     fn read_sql(
         &self,
         consumer: &str,
@@ -1367,7 +1331,6 @@ impl ScopedQueueClient {
             self.name
         ))
     }
-
     fn delivery_command(&self, verb: &str, delivery_id: &str, delay: Option<&str>) -> PyResult<()> {
         if delivery_id.is_empty() {
             return Err(err(
@@ -1415,26 +1378,22 @@ impl QueueConsumer {
             self.state.store(3, Ordering::Release);
         }
     }
-
     fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
         self.stop();
     }
-
     fn pause(&self) {
         if self.state.load(Ordering::Acquire) == 1 {
             self.paused.store(true, Ordering::Release);
             self.state.store(2, Ordering::Release);
         }
     }
-
     fn resume(&self) {
         if self.state.load(Ordering::Acquire) == 2 {
             self.paused.store(false, Ordering::Release);
             self.state.store(1, Ordering::Release);
         }
     }
-
     fn status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let state_code = self.state.load(Ordering::Acquire);
         let state = match state_code {
@@ -1453,7 +1412,6 @@ impl QueueConsumer {
         out.set_item("concurrency", 1)?;
         Ok(out)
     }
-
     fn run(&self, py: Python<'_>, handler: Py<PyAny>) -> PyResult<()> {
         if self
             .state
@@ -1610,7 +1568,6 @@ impl SecretsClient {
     fn collection(&self) -> &str {
         &self.collection
     }
-
     fn put<'py>(&self, py: Python<'py>, key: &str, value: &Bound<'py, PyAny>) -> PyResult<()> {
         let path = self.path(key)?;
         let literal = sql_value_literal(py, value)?;
@@ -1619,11 +1576,9 @@ impl SecretsClient {
             .map_err(|e| err("QUERY_ERROR", e))?;
         Ok(())
     }
-
     fn get<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.read(py, "GET", key)
     }
-
     fn reveal<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.read(py, "REVEAL", key)
     }
@@ -1637,12 +1592,10 @@ impl SecretsClient {
             HelperBackend::Unsupported(message) => Err(err("NOT_SUPPORTED", *message)),
         }
     }
-
     fn path(&self, key: &str) -> PyResult<String> {
         validate_vault_part(key, "vault key")?;
         Ok(format!("{}.{}", self.collection, key))
     }
-
     fn read<'py>(
         &self,
         py: Python<'py>,
@@ -1679,7 +1632,6 @@ impl QueueClient {
             HelperBackend::Unsupported(message) => Err(err("NOT_SUPPORTED", *message)),
         }
     }
-
     fn fetch<'py>(
         &self,
         py: Python<'py>,
@@ -1718,19 +1670,16 @@ impl TxClient {
         self.open.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
-
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = self.exec(py, "COMMIT")?;
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
-
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = self.exec(py, "ROLLBACK")?;
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
-
     fn run<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1769,7 +1718,6 @@ impl TxClient {
         out.set_item("affected", qr.affected)?;
         Ok(out)
     }
-
     #[cfg(feature = "embedded")]
     fn embedded(&self) -> PyResult<&EmbeddedRuntime> {
         match &self.backend {
@@ -1841,7 +1789,6 @@ impl CacheClient {
             )),
         }
     }
-
     fn exists(&self, namespace: &str, key: &str) -> PyResult<&'static str> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1859,7 +1806,6 @@ impl CacheClient {
             )),
         }
     }
-
     fn invalidate(&self, namespace: &str, key: &str) -> PyResult<usize> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1870,7 +1816,6 @@ impl CacheClient {
             )),
         }
     }
-
     fn invalidate_prefix(&self, namespace: &str, prefix: &str) -> PyResult<usize> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1883,7 +1828,6 @@ impl CacheClient {
             )),
         }
     }
-
     fn invalidate_tags(&self, namespace: &str, tags: Vec<String>) -> PyResult<usize> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1897,7 +1841,6 @@ impl CacheClient {
             )),
         }
     }
-
     fn flush_namespace(&self, namespace: &str) -> PyResult<()> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1979,7 +1922,6 @@ pub fn connect(
         }
         opts.max_lag_ms = max_lag_ms;
         opts.allow_primary_fallback = allow_primary_fallback;
-
         let client = py
             .detach(|| crate::get_runtime().block_on(RoutedClient::connect_with_options(uri, opts)))
             .map_err(|error| err(error.code.as_str(), error.message))?;
@@ -2033,7 +1975,6 @@ fn collect_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Vec<Bound<'py, PyAn
 fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     use pyo3::types::{PyByteArray, PyDict as PyDictT, PyFloat, PyList as PyListT};
     use reddb_types::Value as SV;
-
     if value.is_none() {
         return Ok(SV::Null);
     }
@@ -2048,7 +1989,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
             return Ok(SV::Boolean(b));
         }
     }
-
     if let Ok(b) = value.cast::<PyBytes>() {
         return Ok(SV::Blob(b.as_bytes().to_vec()));
     }
@@ -2067,7 +2007,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     if let Ok(f) = value.extract::<f64>() {
         return Ok(SV::Float(f));
     }
-
     if let Ok(s) = value.extract::<String>() {
         return Ok(SV::Text(std::sync::Arc::from(s.as_str())));
     }
@@ -2109,12 +2048,10 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
             }
         }
     }
-
     if let Ok(dict) = value.cast::<PyDictT>() {
         let json_str = pydict_to_json_str(dict)?;
         return Ok(SV::Json(json_str.into_bytes()));
     }
-
     Err(err(
         "INVALID_PARAMS",
         format!(
@@ -2439,7 +2376,6 @@ fn pydict_to_json_str(payload: &Bound<'_, PyDict>) -> PyResult<String> {
 fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<Bound<'py, PyDict>> {
     let parsed: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| err("INTERNAL_ERROR", format!("bad server JSON: {e}")))?;
-
     let out = PyDict::new(py);
     let result = parsed
         .get("result")
@@ -2467,7 +2403,6 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
         }
     }
     out.set_item("rows", rows_py)?;
-
     let columns_py = PyList::empty(py);
     if let Some(serde_json::Value::Array(cols)) = result.get("columns") {
         for col in cols {
@@ -2477,14 +2412,12 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
         }
     }
     out.set_item("columns", columns_py)?;
-
     let affected = parsed
         .get("affected")
         .or_else(|| parsed.get("affected_rows"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     out.set_item("affected", affected)?;
-
     let statement = parsed
         .get("statement_type")
         .or_else(|| {
@@ -2498,7 +2431,6 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
         .unwrap_or("select")
         .to_string();
     out.set_item("statement", statement)?;
-
     Ok(out)
 }
 

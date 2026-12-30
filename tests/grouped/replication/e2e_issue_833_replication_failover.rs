@@ -38,7 +38,6 @@ impl ClusterModel {
             tick: Duration::from_millis(10),
         }
     }
-
     fn request(&self, mode: FailoverMode, current_term: u64, hint: u64) -> FailoverRequest {
         FailoverRequest {
             old_primary: FailoverNode::new(&self.primary_id, "http://node-a:55055", "us-east"),
@@ -56,20 +55,16 @@ impl FailoverTransport for ClusterModel {
         self.writes_paused = true;
         self.primary_frontier
     }
-
     fn resume_primary(&mut self) {
         self.writes_paused = false;
     }
-
     fn elapsed(&self) -> Duration {
         self.elapsed
     }
-
     fn poll_target_frontier(&mut self) -> u64 {
         self.elapsed += self.tick;
         self.readings.pop_front().unwrap_or(self.stuck_at)
     }
-
     fn commit_handover(&mut self, new_term: u64) {
         self.target_role = NodeRole::Primary { term: new_term };
         self.primary_role = NodeRole::Replica {
@@ -89,7 +84,6 @@ fn clean_handover_swaps_roles_with_no_lost_write() {
         7,
         120,
     );
-
     let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("");
     assert!(outcome.is_zero_rpo());
     assert_eq!(outcome.skipped_lsn, 0);
@@ -125,10 +119,8 @@ fn coordinated_handover_aborts_without_losing_writes_when_target_lags() {
         7,
         120,
     );
-
     let err =
         FailoverCoordinator::run(&req, &mut cluster).expect_err("must abort, not lose writes");
-
     match err {
         FailoverError::CatchUpTimedOut {
             frontier_lsn,
@@ -155,9 +147,7 @@ fn forced_handover_completes_within_timeout_surfacing_skipped_catch_up() {
         7,
         120,
     );
-
     let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("");
-
     assert!(outcome.forced);
     assert_eq!(outcome.frontier_lsn, 200);
     assert_eq!(outcome.reached_lsn, 170);

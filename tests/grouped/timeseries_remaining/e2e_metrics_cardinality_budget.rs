@@ -46,11 +46,9 @@ fn check_series_registry() {
     let path = PersistentDbPath::new("metrics_cardinality_budget");
     let rt = path.open_runtime();
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
-
     let request = write_request(&[("i1", 1.0), ("i2", 2.0), ("i3", 3.0)]);
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
     assert_eq!(status, 204);
-
     let response = prom_query(&rt, "http_requests_total");
     let results = response["data"]["result"].as_array().expect("");
     assert_eq!(results.len(), 2);
@@ -61,7 +59,6 @@ fn check_series_registry() {
     assert!(instances.contains(&"i1"));
     assert!(instances.contains(&"i2"));
     assert!(!instances.contains(&"i3"));
-
     let (status, metrics) = get(rt.clone(), "/metrics");
     assert_eq!(status, 200);
     assert!(metrics.contains("reddb_metrics_remote_write_series_rejected_total 1"));
@@ -69,7 +66,6 @@ fn check_series_registry() {
         metrics.contains(
             "reddb_metrics_remote_write_series_rejected_by_reason_total{reason=\"cardinality_budget\"} 1"
         ));
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let request = write_request(&[("i4", 4.0)]);
     let (status, body) = post_remote_write(reopened.clone(), "sre", &request);

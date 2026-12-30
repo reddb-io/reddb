@@ -140,7 +140,6 @@ fn the_rules_of_the_column_see_the_value() {
             );
         }
     }
-
     let rt = runtime(&[
         r#"CREATE TABLE t (id INT, "level" TEXT)"#,
         r#"CREATE UNIQUE INDEX one ON t ("level") USING HASH"#,
@@ -155,7 +154,6 @@ fn the_rules_of_the_column_see_the_value() {
         "INSERT INTO t (id, level) VALUES (3, 'same') ON CONFLICT (level) DO NOTHING",
     );
     assert_eq!(texts(&rt, "SELECT id FROM t", "id").len(), 1);
-
     for strict in ["", " STRICT"] {
         let rt = runtime(&[&format!(r#"CREATE TABLE t (id INT, "level" INT){strict}"#)]);
         refused(
@@ -209,7 +207,6 @@ fn other_names_stay_as_they_are() {
         [Some("q".to_owned())]
     );
     assert_eq!(level(&rt, 4), (None, Some("q".to_owned())));
-
     let rt = runtime(&[
         "CREATE TABLE plain (id INT, Color TEXT)",
         "INSERT INTO plain (id, level) VALUES (1, 'a')",
@@ -255,7 +252,6 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
         .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     rt.set_auth_store(store);
-
     set_current_auth_identity("clerk".to_string(), Role::Write);
     let errors: Vec<String> = [
         "INSERT INTO t (id, level) VALUES (1, 'a')",
@@ -278,7 +274,6 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
     let masked = texts(&rt, "SELECT level FROM m", "level");
     let beside = texts(&rt, r#"SELECT "LEVEL" FROM m"#, "LEVEL");
     clear_current_auth_identity();
-
     for error in errors {
         assert!(error.contains("denie"));
     }
@@ -313,7 +308,6 @@ fn a_tenant_column_has_its_declared_name() {
         .set_config_tree("tenant_tables.old.column", &reddb_server::json!("KEY"));
     rt.flush().expect("");
     drop(rt);
-
     let rt = RedDBRuntime::with_options(options()).expect("");
     for table in tables {
         assert_eq!(rt.tenant_column(table).as_deref(), Some("key"));

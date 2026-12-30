@@ -25,9 +25,7 @@ pub(crate) trait RowRecords: Send + Sync {
         actions: DeferredStoreWalActions,
         rows: &[RecordedRows],
     ) -> Result<u64, StoreError>;
-
     fn together(&self) -> bool;
-
     fn logged(&self, rows: Vec<PublishedRow>, last_lsn: u64);
 }
 
@@ -102,7 +100,6 @@ impl UnifiedStore {
         let stripes = &self.row_publications.counter_generations;
         &stripes[hash.finish() as usize % stripes.len()].0
     }
-
     pub(crate) fn read_keyed<T>(
         &self,
         collection: &str,
@@ -127,7 +124,6 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         read()
     }
-
     pub(crate) fn can_group_same_table_updates(&self) -> bool {
         #[cfg(test)]
         if super::commit_bench::SERIAL_POINT_UPDATES.load(Ordering::Relaxed) {
@@ -135,7 +131,6 @@ impl UnifiedStore {
         }
         self.can_group_row_updates()
     }
-
     pub(crate) fn can_group_row_updates(&self) -> bool {
         #[cfg(test)]
         if super::commit_bench::legacy_updates() {
@@ -147,7 +142,6 @@ impl UnifiedStore {
             && !Self::deferred_store_wal_capture_active()
             && !self.vault_publication_lock.is_owned_by_current_thread()
     }
-
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         self.validate_row_publication(&rows)?;
@@ -160,7 +154,6 @@ impl UnifiedStore {
         let bytes = self.row_publication_bytes(&rows)?;
         self.enqueue_row_preparation(Box::new(move |_, _, _| Ok(rows)), bytes, false)
     }
-
     pub(crate) fn prepare_and_publish_rows<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
@@ -169,7 +162,6 @@ impl UnifiedStore {
     ) -> Result<T, StoreError> {
         self.prepare_rows(false, move |store, previous, _| prepare(store, previous))
     }
-
     pub(crate) fn prepare_and_publish_queue_rows<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
@@ -178,16 +170,13 @@ impl UnifiedStore {
     ) -> Result<T, StoreError> {
         self.prepare_rows(true, move |store, previous, _| prepare(store, previous))
     }
-
     pub(crate) fn publish_queue_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         self.prepare_and_publish_queue_rows(move |_, _| Ok((rows, ())))
     }
-
     #[cfg(test)]
     pub(crate) fn test_row_groups(&self) -> usize {
         self.row_publications.state.lock().groups
     }
-
     pub(crate) fn prepare_queue_rows_with_discard<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(
@@ -200,7 +189,6 @@ impl UnifiedStore {
     ) -> Result<T, StoreError> {
         self.prepare_rows(true, prepare)
     }
-
     fn prepare_rows<T: Send + 'static>(
         &self,
         early: bool,
@@ -229,7 +217,6 @@ impl UnifiedStore {
             .expect("successful preparation produces a result");
         Ok(value)
     }
-
     fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
         let estimate_entity =
             |collection: &str, entity: &UnifiedEntity, has_metadata: bool| -> u64 {
@@ -265,7 +252,6 @@ impl UnifiedStore {
         }
         Ok(bytes)
     }
-
     fn validate_row_publication(&self, rows: &RowPublication) -> Result<(), StoreError> {
         for (collection, entity, _) in rows.inserts.iter().chain(&rows.replacements) {
             super::config_keys::validate_config_entity(collection, entity)?;
@@ -286,7 +272,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn enqueue_row_preparation(
         &self,
         prepare: RowPreparation,
@@ -443,14 +428,12 @@ impl UnifiedStore {
             }
         }
     }
-
     fn can_wait_without_lock(&self) -> bool {
         self.config.embedded_wal_path.is_none()
             && self.wal_lane_count() == 1
             && self.effective_durability_mode() == DurabilityMode::WalDurableGrouped
             && !self.is_read_only()
     }
-
     pub(crate) fn wait_for_queued_log(&self) -> Result<(), StoreError> {
         self.vault_publication_lock.wait_for_exclusive_writer();
         match &self.commit {
@@ -460,7 +443,6 @@ impl UnifiedStore {
             _ => Ok(()),
         }
     }
-
     fn answer_when_on_disk(&self, group: Unanswered) {
         let on_disk = match group.logged {
             Logged::Nothing => self.wait_for_queued_log(),
@@ -575,12 +557,10 @@ impl UnifiedStore {
         let _ = flush(&mut rows, &mut results, &mut discards);
         unanswered
     }
-
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
         self.publish_row_group_with_transients(rows, &[], None, None, false)
             .map(|_| ())
     }
-
     pub(super) fn publish_control_rows(
         &self,
         rows: RowPublication,
@@ -589,7 +569,6 @@ impl UnifiedStore {
         self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None, false)
             .map(|_| ())
     }
-
     pub(crate) fn publish_keyed_chain(
         &self,
         collection: &str,
@@ -630,7 +609,6 @@ impl UnifiedStore {
         self.publish_row_group_with_transients(rows, &ids, None, None, false)?;
         Ok(true)
     }
-
     pub(crate) fn publish_rows_with_outbox(
         &self,
         rows: RowPublication,
@@ -640,7 +618,6 @@ impl UnifiedStore {
         self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)), false)
             .map(|_| ())
     }
-
     fn publish_row_group_with_transients(
         &self,
         rows: Vec<RowPublication>,
@@ -908,7 +885,6 @@ impl UnifiedStore {
         }
         Ok(logged)
     }
-
     fn restore_rows(
         &self,
         inserted: Vec<(String, EntityId)>,
@@ -949,7 +925,6 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn row(key: usize) -> UnifiedEntity {
         UnifiedEntity::table_row(
             EntityId::new(0),
@@ -958,7 +933,6 @@ mod tests {
             vec![Value::Integer(key as i64)],
         )
     }
-
     #[test]
     fn prepared_publication_failure_restores_every_accepted_request() {
         let store = UnifiedStore::new();
@@ -1031,7 +1005,6 @@ mod tests {
         );
         assert!(!UnifiedStore::deferred_store_wal_capture_active());
     }
-
     #[test]
     fn split_failure_discards_both_plans_before_preparing_the_next_request() {
         let store = UnifiedStore::new();
@@ -1087,7 +1060,6 @@ mod tests {
         assert_eq!(*staged.lock(), [0, 3]);
         assert_eq!(store.get_collection("keys").expect("").count(), 2);
     }
-
     #[test]
     fn rejected_preparation_does_not_abort_valid_publications() {
         let store = UnifiedStore::new();
@@ -1120,7 +1092,6 @@ mod tests {
         assert!(valid.lock().as_ref().expect("").is_ok());
         assert_eq!(store.get_collection("keys").expect("").count(), 1);
     }
-
     #[cfg(unix)]
     #[test]
     fn prepared_publications_obey_byte_limit_and_recover() {
@@ -1165,7 +1136,6 @@ mod tests {
             store.persist().expect("");
         }
     }
-
     #[cfg(unix)]
     #[test]
     fn native_publications_share_fsync_and_survive_checkpoint_and_cold_boot() {
@@ -1223,7 +1193,6 @@ mod tests {
             }
         }
     }
-
     #[cfg(unix)]
     #[test]
     fn concurrent_publication_checkpoint_and_failed_replacement_recover() {
@@ -1277,7 +1246,6 @@ mod tests {
             store.persist().expect("");
         }
     }
-
     #[test]
     fn failed_compound_publication_restores_all_rows() {
         let store = UnifiedStore::new();

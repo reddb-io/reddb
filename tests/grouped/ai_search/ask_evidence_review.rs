@@ -184,7 +184,6 @@ fn retrieval_shares_planner_spend_and_cache_hits_need_no_model_budget() {
     let error = rt.exec_err(&format!("{query} BUDGET 0.004010"));
     assert!(error.to_string().contains("budget_usd"));
     assert_eq!(stub.chat_bodies().len(), 1);
-
     exec(&rt, "SET CONFIG ai.ask.planner = false");
     let first = rt.exec(&format!("{query} BUDGET 0.01"));
     assert_eq!(

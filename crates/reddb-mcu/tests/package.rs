@@ -45,7 +45,6 @@ fn package_uses_canonical_sql_and_rdb() {
         .expect("");
     drop(database.into_inner());
     assert_required_capabilities(&path);
-
     let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
     let database = Database::open(file).expect("");
     let mut rows = Vec::new();

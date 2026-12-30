@@ -85,7 +85,6 @@ impl Server {
             .expect("");
         format!("Authorization: Bearer {}\r\n", session.token)
     }
-
     fn send(&self, login: &str, method: &str, path: &str, body: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(self.address).expect("");
         stream
@@ -106,22 +105,18 @@ impl Server {
             .unwrap_or_else(|| panic!("{method} {path}: {answer}"));
         (status, answer)
     }
-
     fn query(&self, login: &str, sql: &str) -> (u16, String) {
         let body = serde_json::json!({ "query": sql }).to_string();
         self.send(login, "POST", "/query", &body)
     }
-
     fn accepts(&self, login: &str, sql: &str) {
         let (status, answer) = self.query(login, sql);
         assert_eq!(status, 200);
     }
-
     fn refuses(&self, login: &str, sql: &str, reason: &str) {
         let (status, answer) = self.query(login, sql);
         assert!(status != 200 && answer.contains(reason));
     }
-
     fn stored(&self, collection: &str) -> Option<usize> {
         self.runtime
             .scan_collection(collection, None, 100)
@@ -158,7 +153,6 @@ fn server_work(file: &str) -> Vec<String> {
     ]
     .into()
 }
-
 #[test]
 fn nobody_does_administrator_work_without_a_login() {
     let directory = tempfile::tempdir().expect("");
@@ -185,7 +179,6 @@ fn nobody_does_administrator_work_without_a_login() {
     server.accepts("", "CREATE TABLE made (id INT)");
     server.accepts("", "DROP TABLE made");
 }
-
 #[test]
 fn a_tenant_administrator_stays_within_the_tenant() {
     let directory = tempfile::tempdir().expect("");
@@ -215,7 +208,6 @@ fn a_tenant_administrator_stays_within_the_tenant() {
     allow(&server, TENANT_WRITER, "all", "*", "*");
     check(true);
 }
-
 #[test]
 fn only_an_administrator_without_a_tenant_sees_a_migration() {
     let server = server(true);
@@ -254,7 +246,6 @@ fn only_an_administrator_without_a_tenant_sees_a_migration() {
     allow(&server, ADMINISTRATOR, "all", "*", "*");
     check(true);
 }
-
 #[test]
 fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     let server = server(true);
@@ -360,7 +351,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     );
     assert!(answer.contains("write"));
 }
-
 #[test]
 fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     let server = server(true);
@@ -419,7 +409,6 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     );
     assert_eq!(server.stored("plain"), Some(1));
 }
-
 #[test]
 fn a_migration_without_a_creator_runs_only_by_its_name() {
     let server = server(true);
@@ -433,7 +422,6 @@ fn a_migration_without_a_creator_runs_only_by_its_name() {
     server.accepts(&administrator, "APPLY MIGRATION m_old");
     assert_eq!(server.stored("made"), Some(0));
 }
-
 fn allow(server: &Server, user: User, id: &str, action: &str, resource: &str) {
     let (tenant, role) = user.expect("");
     server.login(user);
@@ -450,10 +438,8 @@ fn allow(server: &Server, user: User, id: &str, action: &str, resource: &str) {
         .attach_policy(PrincipalRef::User(UserId::from_parts(tenant, &name)), id)
         .expect("");
 }
-
 const RULE: &str = "has row policies or tenancy";
 const NO_RECORD: &str = "no record that your tenant created it";
-
 #[test]
 fn row_policies_and_tenancy_need_an_administrator_to_change() {
     let changes = [
@@ -506,14 +492,12 @@ fn row_policies_and_tenancy_need_an_administrator_to_change() {
             }
         }
     }
-
     let server = server(true);
     let login = server.login(ADMINISTRATOR);
     server.accepts(&login, "DROP POLICY nobody ON guarded");
     server.accepts(&login, "ALTER TABLE bills DISABLE TENANCY");
     server.accepts(&login, "DROP TABLE guarded");
 }
-
 #[test]
 fn an_access_policy_opens_one_change_of_a_guarded_table() {
     let server = server(true);
@@ -526,7 +510,6 @@ fn an_access_policy_opens_one_change_of_a_guarded_table() {
     server.accepts(&writer, "DROP TABLE guarded");
     assert_eq!(server.stored("guarded"), None);
 }
-
 #[test]
 fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
     let server = server(true);
@@ -597,7 +580,6 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
     server.users.detach_policy(user(), "ban").expect("");
     server.accepts(&login, "DROP TABLE bills");
 }
-
 #[test]
 fn a_collection_belongs_to_the_tenant_that_created_it_last() {
     const OTHER: User = Some((Some("acme"), Role::Admin));
@@ -713,7 +695,6 @@ const WAYS: &[(&str, &str, &str)] = &[
     ),
     ("KV PUT made.a = 1", "TRUNCATE KV made", "DROP KV made"),
 ];
-
 #[test]
 fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
     for &(create, change, drop) in WAYS {
@@ -757,7 +738,6 @@ fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
         }
     }
 }
-
 #[test]
 fn what_every_tenant_shares_and_what_is_not_there_has_no_owner() {
     let server = server(true);
@@ -770,7 +750,6 @@ fn what_every_tenant_shares_and_what_is_not_there_has_no_owner() {
     server.accepts(&chief, "CREATE VIEW seen AS SELECT id FROM plain");
     server.accepts(&chief, "DROP VIEW seen");
 }
-
 #[test]
 fn a_collection_without_a_record_needs_a_policy_that_names_it() {
     let server = server(true);
@@ -835,7 +814,6 @@ fn a_collection_without_a_record_needs_a_policy_that_names_it() {
         server.accepts(&chief, sql);
     }
 }
-
 #[test]
 fn a_tenant_keeps_its_materialized_views_after_an_upgrade() {
     let server = server(true);
@@ -853,7 +831,6 @@ fn a_tenant_keeps_its_materialized_views_after_an_upgrade() {
     server.accepts(&chief, create);
     server.accepts(&chief, drop);
 }
-
 #[test]
 fn a_collection_keeps_its_tenant_after_a_restart() {
     use reddb_server::runtime::mvcc::{clear_current_tenant, set_current_tenant};
@@ -880,7 +857,6 @@ fn a_collection_keeps_its_tenant_after_a_restart() {
         server.accepts(&chief, drop);
     }
 }
-
 #[test]
 fn no_route_changes_a_shared_collection_for_a_tenant() {
     let directory = tempfile::tempdir().expect("");
@@ -948,7 +924,6 @@ fn no_route_changes_a_shared_collection_for_a_tenant() {
         assert_eq!(status, 200);
     }
 }
-
 #[test]
 fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator() {
     use reddb_server::runtime::blockchain_kind::{
@@ -1006,7 +981,6 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
     assert_eq!(status, 200);
     assert_eq!(is_integrity_broken_persisted(&store, "ledger"), Some(false));
 }
-
 #[test]
 fn the_name_of_a_dropped_collection_has_no_owner() {
     use reddb_server::replication::ReplicationConfig;
@@ -1058,7 +1032,6 @@ fn the_name_of_a_dropped_collection_has_no_owner() {
         clear_current_tenant();
     }
 }
-
 #[test]
 fn only_an_administrator_without_a_tenant_changes_who_is_in_a_group() {
     let server = server(true);
@@ -1085,7 +1058,6 @@ fn only_an_administrator_without_a_tenant_changes_who_is_in_a_group() {
         server.accepts(&chief, "ALTER USER globex.write CONNECTION LIMIT 5");
     }
 }
-
 #[test]
 fn routes_that_change_the_stored_files_need_a_user_without_a_tenant() {
     let server = server(true);
@@ -1116,7 +1088,6 @@ fn routes_that_change_the_stored_files_need_a_user_without_a_tenant() {
     let (status, answer) = server.send("", "GET", "/stats", "");
     assert_ne!(status, 401);
 }
-
 #[test]
 fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
     let server = server(true);
@@ -1156,7 +1127,6 @@ fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
     }
     let (status, answer) = send(WRITER, "/checkpoint", "{}");
     assert!(![401, 403].contains(&status));
-
     allow(
         &server,
         WRITER,
@@ -1169,7 +1139,6 @@ fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
     let (status, answer) = send(WRITER, "/v1/ops/physical/snapshots", "{}");
     assert_eq!(status, 403);
 }
-
 #[test]
 fn projections_jobs_and_cleanup_of_the_server_need_a_user_without_a_tenant() {
     let server = server(true);
@@ -1198,7 +1167,6 @@ fn projections_jobs_and_cleanup_of_the_server_need_a_user_without_a_tenant() {
         assert!(![401, 403].contains(&status));
     }
 }
-
 #[test]
 fn only_an_administrator_changes_the_models_on_the_server() {
     let server = server(true);
@@ -1223,7 +1191,6 @@ fn only_an_administrator_changes_the_models_on_the_server() {
         assert!(![401, 403].contains(&status));
     }
 }
-
 #[test]
 fn users_of_a_tenant_cannot_change_branches() {
     let server = server(true);
@@ -1269,7 +1236,6 @@ fn users_of_a_tenant_cannot_change_branches() {
         assert!(status == 200 && !answer.contains("permission denied"));
     }
 }
-
 #[test]
 fn stored_functions_need_a_login_to_change() {
     let server = server(true);
@@ -1297,7 +1263,6 @@ fn stored_functions_need_a_login_to_change() {
         server.accepts(&login, &format!("DROP FUNCTION {name}"));
     }
 }
-
 #[test]
 fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
     const POLICY: &str = "decides who sees which rows";
@@ -1328,7 +1293,6 @@ fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
     let writer = server.login(WRITER);
     let (_, rows) = server.query(&writer, "SELECT * FROM plain");
     assert!(!rows.contains("shown"));
-
     allow(&server, WRITER, "creates", "create", "collection:guarded");
     server.accepts(&writer, "CREATE POLICY everyone ON guarded USING (true)");
     server.refuses(
@@ -1337,7 +1301,6 @@ fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
         RULE,
     );
 }
-
 #[test]
 fn functions_keep_the_chunks_of_a_protected_time_series() {
     let server = server(true);
@@ -1369,7 +1332,6 @@ fn functions_keep_the_chunks_of_a_protected_time_series() {
         server.accepts(&administrator, sql);
     }
 }
-
 #[test]
 fn a_tenant_sweeps_its_own_hypertables() {
     const TABLES: [&str; 3] = ["globex_ht", "acme_ht", "server_ht"];
@@ -1413,7 +1375,6 @@ fn a_tenant_sweeps_its_own_hypertables() {
     assert_eq!(sweep(&administrator), Some(1));
     assert_eq!(chunks(), [0, 0, 0]);
 }
-
 #[test]
 fn a_server_without_login_has_no_administrator() {
     let directory = tempfile::tempdir().expect("");

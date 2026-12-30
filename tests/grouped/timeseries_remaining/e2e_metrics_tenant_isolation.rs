@@ -56,11 +56,9 @@ fn vector_values(response: &JsonValue) -> Vec<String> {
 fn metrics_ingest_and_query_are_isolated_by_tenant_and_namespace() {
     let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
-
     write_same_label_series(&rt, "acme", "prod", 1.0);
     write_same_label_series(&rt, "globex", "prod", 2.0);
     write_same_label_series(&rt, "acme", "staging", 3.0);
-
     let raw = rt
         .db()
         .store()
@@ -86,7 +84,6 @@ fn metrics_ingest_and_query_are_isolated_by_tenant_and_namespace() {
             ("globex".to_string(), "prod".to_string()),
         ]
     );
-
     assert_eq!(vector_values(&query(&rt, "acme", "prod", "up")), vec!["1"]);
     assert_eq!(
         vector_values(&query(&rt, "globex", "prod", "up")),
@@ -96,15 +93,12 @@ fn metrics_ingest_and_query_are_isolated_by_tenant_and_namespace() {
         vector_values(&query(&rt, "acme", "staging", "up")),
         vec!["3"]
     );
-
     let guessed = query(&rt, "acme", "prod", r#"up{__tenant_id="globex"}"#);
     assert!(vector_values(&guessed).is_empty());
-
     let (status, body) = get(rt.clone(), "/api/v1/query?query=up");
     assert_eq!(status, 200);
     let default_response: JsonValue = serde_json::from_str(&body).expect("");
     assert!(vector_values(&default_response).is_empty());
-
     let (status, metrics) = get(rt.clone(), "/metrics");
     assert_eq!(status, 200);
     assert!(

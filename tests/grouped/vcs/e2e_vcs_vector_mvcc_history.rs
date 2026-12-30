@@ -50,11 +50,9 @@ fn search_contents(rt: &RedDBRuntime, collection: &str, dense: &str, limit: usiz
 fn non_versioned_vector_delete_excludes_from_search() {
     let rt = rt();
     rt.exec("CREATE VECTOR pvec_del DIM 2 METRIC cosine");
-
     let rid_a = insert_vector(&rt, "pvec_del", "[1.0, 0.0]", "a");
     insert_vector(&rt, "pvec_del", "[0.0, 1.0]", "b");
     rt.exec(&format!("DELETE FROM pvec_del WHERE rid = {rid_a}"));
-
     let hits = search_contents(&rt, "pvec_del", "[1.0, 0.0]", 5);
     assert!(!hits.contains(&"a".to_string()));
 }
@@ -66,11 +64,9 @@ fn versioned_vector_search_excludes_tombstoned_version() {
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_search", true)
         .unwrap();
-
     let rid_v1 = insert_vector(&rt, "vvec_search", "[1.0, 0.0]", "v1");
     rt.exec(&format!("DELETE FROM vvec_search WHERE rid = {rid_v1}"));
     insert_vector(&rt, "vvec_search", "[1.0, 0.0]", "v2");
-
     let hits = search_contents(&rt, "vvec_search", "[1.0, 0.0]", 5);
     assert_eq!(hits, vec!["v2".to_string()]);
 }
@@ -82,11 +78,9 @@ fn versioned_vector_delete_excludes_from_search() {
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_del", true)
         .unwrap();
-
     let rid = insert_vector(&rt, "vvec_del", "[1.0, 0.0]", "v1");
     insert_vector(&rt, "vvec_del", "[0.0, 1.0]", "keep");
     rt.exec(&format!("DELETE FROM vvec_del WHERE rid = {rid}"));
-
     let hits = search_contents(&rt, "vvec_del", "[1.0, 0.0]", 5);
     assert!(!hits.contains(&"v1".to_string()));
 }
@@ -99,7 +93,6 @@ fn versioned_vector_as_of_resolves_prior_version() {
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_asof", true)
         .unwrap();
-
     let rid_v1 = insert_vector(&rt, "vvec_asof", "[1.0, 0.0]", "v1");
     let before = rt
         .vcs_commit(CreateCommitInput {
@@ -113,7 +106,6 @@ fn versioned_vector_as_of_resolves_prior_version() {
         })
         .expect("");
     rt.exec(&format!("DELETE FROM vvec_asof WHERE rid = {rid_v1}"));
-
     let historical = rt.exec(&format!(
         "SELECT content FROM vvec_asof AS OF COMMIT '{}'",
         before.hash,
@@ -269,17 +261,14 @@ fn concurrent_versioned_vector_delete_conflicts_on_second_commit() {
         .set_versioned("vvec_wc", true)
         .unwrap();
     let rid = insert_vector(&rt, "vvec_wc", "[1.0, 0.0]", "v1");
-
     set_current_connection_id(80002);
     rt.exec("BEGIN");
     set_current_connection_id(80003);
     rt.exec("BEGIN");
-
     set_current_connection_id(80002);
     rt.exec(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"));
     set_current_connection_id(80003);
     rt.exec(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"));
-
     set_current_connection_id(80002);
     rt.exec("COMMIT");
     set_current_connection_id(80003);

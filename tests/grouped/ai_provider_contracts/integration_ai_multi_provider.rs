@@ -47,14 +47,12 @@ fn post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     let status = response
@@ -103,7 +101,6 @@ fn parse_provider_accepts_minimax_and_resolves_openai_compatible_base() {
 #[test]
 fn ddl_modality_gate_rejects_incapable_and_accepts_capable() {
     let registry = Registry::new();
-
     let err = registry
         .validate_policy_modality("local", "all-MiniLM-L6-v2", Modality::Generate)
         .expect_err("local cannot generate");
@@ -188,14 +185,12 @@ fn http_embeddings_rejects_local_when_local_models_feature_is_disabled() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     clear_local_embedding_backend_for_tests();
-
     let (_db, addr) = spawn_persistent_http_server("ai-multi-local-embeddings-http");
     let (status, body) = post_json(
         &addr,
         "/ai/embeddings",
         r#"{"provider":"local","inputs":["hello"]}"#,
     );
-
     assert_eq!(status, 501);
     assert_local_models_disabled_error(&body);
     clear_local_embedding_backend_for_tests();
@@ -209,7 +204,6 @@ fn http_prompt_rejects_local_because_generation_is_out_of_scope() {
         "/ai/prompt",
         r#"{"provider":"local","prompt":"hello"}"#,
     );
-
     assert_eq!(status, 400);
     let lower = body.to_ascii_lowercase();
     assert!(lower.contains("out of scope"));
@@ -223,7 +217,6 @@ fn grpc_embeddings_rejects_local_when_local_models_feature_is_disabled() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     clear_local_embedding_backend_for_tests();
-
     let rt = rt();
     let mut payload = Map::new();
     payload.insert("provider".to_string(), JsonValue::String("local".into()));
@@ -231,7 +224,6 @@ fn grpc_embeddings_rejects_local_when_local_models_feature_is_disabled() {
         "inputs".to_string(),
         JsonValue::Array(vec![JsonValue::String("hi".into())]),
     );
-
     let err = grpc_embeddings(&rt, &JsonValue::Object(payload))
         .expect_err("local embeddings should require the local-models feature");
     assert_local_models_disabled_error(&err.to_string());
@@ -309,7 +301,6 @@ fn search_similar_rejects_local_when_local_models_feature_is_disabled() {
             provider: Some("local".to_string()),
         })
         .expect_err("local SEARCH SIMILAR must require the local-models feature");
-
     assert_local_models_disabled_error(&err.to_string());
 }
 
@@ -324,6 +315,5 @@ fn auto_embed_insert_rejects_local_when_local_models_feature_is_disabled() {
                 .to_string(),
         })
         .expect_err("local AUTO EMBED must require the local-models feature");
-
     assert_local_models_disabled_error(&err.to_string());
 }

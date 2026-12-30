@@ -127,11 +127,9 @@ fn try_handle_query_binary_direct_inner(
         QueryExpr::Table(tq) => tq,
         _ => return None,
     };
-
     if !is_shape_direct_eligible(tq) {
         return None;
     }
-
     execute_direct_scan(runtime, tq)
 }
 
@@ -170,7 +168,6 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     if tq.select_items.is_empty() {
         return false;
     }
-
     for item in &tq.select_items {
         match item {
             SelectItem::Wildcard => {}
@@ -181,7 +178,6 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
             }
         }
     }
-
     true
 }
 
@@ -191,7 +187,6 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
     if extract_entity_id_from_filter(&effective_filter).is_some() {
         return None;
     }
-
     let db = runtime.db();
     let limit = tq.limit.map(|l| l as usize);
     let hard_limit = limit.unwrap_or(usize::MAX);
@@ -206,7 +201,6 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
         .iter()
         .any(|item| matches!(item, SelectItem::Wildcard));
     let mut unlisted_field = false;
-
     macro_rules! emit_one {
         ($entity:expr) => {{
             let entity: &UnifiedEntity = $entity;
@@ -240,7 +234,6 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
             }
         }};
     }
-
     if let Some(filter) = effective_filter.as_ref() {
         let idx_store = runtime.index_store_ref();
         let index_limit = if filter_is_single_indexable_leaf(filter) {
@@ -325,7 +318,6 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
             return Some(build_legacy_error_frame(error.to_string().as_bytes()).into());
         }
     }
-
     if unlisted_field {
         return None;
     }
@@ -410,15 +402,12 @@ fn parse_simple_select_parts(sql: &str) -> Option<SimpleSelectParts<'_>> {
     let from_pos = find_ascii_ci(rest, " FROM ")?;
     let projection = rest[..from_pos].trim();
     rest = rest[from_pos + " FROM ".len()..].trim_start();
-
     let where_pos = find_ascii_ci(rest, " WHERE ")?;
     let table = rest[..where_pos].trim();
     let predicate = rest[where_pos + " WHERE ".len()..].trim();
-
     if table.is_empty() || !is_simple_identifier(table) {
         return None;
     }
-
     Some(SimpleSelectParts {
         table,
         columns: parse_simple_projection_columns(projection)?,
@@ -431,19 +420,15 @@ fn parse_simple_ordered_select_parts(sql: &str) -> Option<SimpleOrderedSelectPar
     let from_pos = find_ascii_ci(rest, " FROM ")?;
     let projection = rest[..from_pos].trim();
     rest = rest[from_pos + " FROM ".len()..].trim_start();
-
     let where_pos = find_ascii_ci(rest, " WHERE ")?;
     let table = rest[..where_pos].trim();
     rest = rest[where_pos + " WHERE ".len()..].trim();
-
     let order_pos = find_ascii_ci(rest, " ORDER BY ")?;
     let predicate = rest[..order_pos].trim();
     let order_clause = rest[order_pos + " ORDER BY ".len()..].trim();
-
     if table.is_empty() || !is_simple_identifier(table) {
         return None;
     }
-
     Some(SimpleOrderedSelectParts {
         table,
         columns: parse_simple_projection_columns(projection)?,
@@ -460,12 +445,10 @@ fn parse_simple_hash_eq_select(sql: &str) -> Option<SimpleHashEqSelect> {
     if field.is_empty() || !is_simple_identifier(field) {
         return None;
     }
-
     let value_text = value_text.strip_suffix(';').unwrap_or(value_text).trim();
     if value_text.is_empty() || !value_text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-
     Some(SimpleHashEqSelect {
         table: parts.table.to_string(),
         columns: parts.columns,
@@ -482,7 +465,6 @@ fn parse_simple_between_select(sql: &str) -> Option<SimpleBetweenSelect> {
     if field.is_empty() || !is_simple_identifier(field) {
         return None;
     }
-
     let and_pos = find_ascii_ci(bounds, " AND ")?;
     let low_text = bounds[..and_pos].trim();
     let high_text = bounds[and_pos + " AND ".len()..].trim();
@@ -492,7 +474,6 @@ fn parse_simple_between_select(sql: &str) -> Option<SimpleBetweenSelect> {
     if high < low {
         return None;
     }
-
     Some(SimpleBetweenSelect {
         table: parts.table.to_string(),
         columns: parts.columns,
@@ -507,7 +488,6 @@ fn parse_simple_text_eq_int_gt_select(sql: &str) -> Option<SimpleTextEqIntGtSele
     let and_pos = find_ascii_ci(parts.predicate, " AND ")?;
     let left = parts.predicate[..and_pos].trim();
     let right = parts.predicate[and_pos + " AND ".len()..].trim();
-
     let ((eq_column, eq_value), (range_column, threshold)) =
         match (parse_text_eq_clause(left), parse_int_gt_clause(right)) {
             (Some(eq), Some(gt)) => (eq, gt),
@@ -516,7 +496,6 @@ fn parse_simple_text_eq_int_gt_select(sql: &str) -> Option<SimpleTextEqIntGtSele
                 _ => return None,
             },
         };
-
     Some(SimpleTextEqIntGtSelect {
         table: parts.table.to_string(),
         columns: parts.columns,
@@ -530,12 +509,10 @@ fn parse_simple_text_eq_int_gt_select(sql: &str) -> Option<SimpleTextEqIntGtSele
 fn parse_simple_ordered_complex_select(sql: &str) -> Option<SimpleOrderedComplexSelect> {
     let parts = parse_simple_ordered_select_parts(sql)?;
     let (order_column, limit) = parse_order_by_desc_clause(parts.order_clause)?;
-
     let first_and = find_ascii_ci(parts.predicate, " AND ")?;
     let eq_clause = parts.predicate[..first_and].trim();
     let rest = parts.predicate[first_and + " AND ".len()..].trim();
     let (eq_column, eq_value) = parse_text_eq_clause(eq_clause)?;
-
     let between_pos = find_ascii_ci(rest, " BETWEEN ")?;
     let range_column = rest[..between_pos].trim();
     if range_column.is_empty() || !is_simple_identifier(range_column) {
@@ -548,18 +525,15 @@ fn parse_simple_ordered_complex_select(sql: &str) -> Option<SimpleOrderedComplex
     let high_end = find_ascii_ci(high_and_float, " AND ")?;
     let high_text = high_and_float[..high_end].trim();
     let float_clause = high_and_float[high_end + " AND ".len()..].trim();
-
     let low = parse_i64_literal(low_text)?;
     let high = parse_i64_literal(high_text)?;
     if high < low {
         return None;
     }
-
     let (float_column, threshold) = parse_float_gt_clause(float_clause)?;
     if order_column != float_column {
         return None;
     }
-
     Some(SimpleOrderedComplexSelect {
         table: parts.table.to_string(),
         columns: parts.columns,
@@ -622,7 +596,6 @@ fn parse_order_by_desc_clause(clause: &str) -> Option<(String, Option<usize>)> {
         )?);
         order_text = order_text[..limit_pos].trim();
     }
-
     let mut parts = order_text.split_whitespace();
     let column = parts.next()?;
     let direction = parts.next()?;
@@ -675,7 +648,6 @@ fn execute_simple_hash_eq_select(
     if ids.is_empty() {
         return Some(encode_empty_simple_select(runtime, &parsed.columns));
     }
-
     execute_simple_indexed_select(runtime, &manager, &parsed.columns, &ids, |schema| {
         SimpleRowPredicate::EqU64 {
             field: RowFieldAccessor::for_column(&parsed.filter_column, schema),
@@ -732,7 +704,6 @@ fn execute_simple_between_select(
     if ids.len() > SIMPLE_INDEX_BREAK_EVEN_CAP {
         return None;
     }
-
     execute_simple_indexed_select(runtime, &manager, &parsed.columns, &ids, |schema| {
         SimpleRowPredicate::BetweenI64 {
             field: RowFieldAccessor::for_column(&parsed.filter_column, schema),
@@ -755,7 +726,6 @@ fn execute_simple_text_eq_int_gt_select(
     {
         return None;
     }
-
     let eq_key = value_to_canonical_key(&Value::text(parsed.eq_value.as_str()))?;
     let low_threshold = parsed.threshold.checked_add(1)?;
     let low_value = Value::Integer(low_threshold);
@@ -781,7 +751,6 @@ fn execute_simple_text_eq_int_gt_select(
     if ids.len() > SIMPLE_INDEX_BREAK_EVEN_CAP {
         return None;
     }
-
     execute_simple_indexed_select(runtime, &manager, &parsed.columns, &ids, |schema| {
         SimpleRowPredicate::TextEqIntGt {
             text_field: RowFieldAccessor::for_column(&parsed.eq_column, schema),
@@ -822,7 +791,6 @@ fn execute_simple_ordered_complex_select(
     {
         return None;
     }
-
     let eq_key = value_to_canonical_key(&Value::text(parsed.eq_value.as_str()))?;
     let low_value = Value::Integer(parsed.low);
     let high_value = Value::Integer(parsed.high);
@@ -845,7 +813,6 @@ fn execute_simple_ordered_complex_select(
     if ids.len() > SIMPLE_INDEX_BREAK_EVEN_CAP {
         return None;
     }
-
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());
     let city_field = RowFieldAccessor::for_column(&parsed.eq_column, schema_slice);
@@ -864,7 +831,6 @@ fn execute_simple_ordered_complex_select(
         Err(error) => return Some(buffer_error(error)),
     };
     let mut candidates: Vec<OrderedCandidate> = Vec::with_capacity(ids.len());
-
     let scan = manager.try_for_each_id(&ids, usize::MAX, |_, entity| {
         if !entity.data.is_row() || !entity_visible_under_current_snapshot(entity) {
             return true;
@@ -884,7 +850,6 @@ fn execute_simple_ordered_complex_select(
         if score <= parsed.threshold {
             return true;
         }
-
         candidates.push(OrderedCandidate {
             score,
             tie_id: value_as_u64(id_field.value(row)).unwrap_or_else(|| entity.id.raw()),
@@ -895,7 +860,6 @@ fn execute_simple_ordered_complex_select(
     if let Err(error) = scan {
         return Some(build_legacy_error_frame(error.to_string().as_bytes()).into());
     }
-
     if candidates.is_empty() {
         return Some(encode_empty_simple_select(runtime, &parsed.columns));
     }
@@ -909,7 +873,6 @@ fn execute_simple_ordered_complex_select(
         return Some(encode_empty_simple_select(runtime, &parsed.columns));
     }
     candidates.sort_unstable_by(compare_ordered_candidate);
-
     let _columns_charge = match body.workspace(named_columns_bytes(&parsed.columns)) {
         Ok(charge) => charge,
         Err(error) => return Some(buffer_error(error)),
@@ -941,7 +904,6 @@ fn execute_simple_ordered_complex_select(
             })
         }
     };
-
     body.header(cols.iter().map(|col| col.name.as_ref()));
     let mut row_count: u32 = 0;
     let slots_bytes = candidates.len().saturating_mul(
@@ -1087,7 +1049,6 @@ impl RowFieldAccessor {
             Self::Name(column.to_string())
         }
     }
-
     fn value<'a>(&self, row: &'a RowData) -> Option<&'a Value> {
         match self {
             Self::Index { index, name }
@@ -1287,7 +1248,6 @@ fn resolve_wire_columns(tq: &TableQuery, row: &RowData) -> Vec<WireColumn> {
         .select_items
         .iter()
         .any(|it| matches!(it, SelectItem::Wildcard));
-
     if wildcard {
         let fields = row.schema.as_ref().map_or_else(
             || row.named.as_ref().map_or(0, |named| named.len()),
@@ -1319,7 +1279,6 @@ fn resolve_wire_columns(tq: &TableQuery, row: &RowData) -> Vec<WireColumn> {
         }
         return out;
     }
-
     let mut out = Vec::with_capacity(tq.select_items.len());
     for item in &tq.select_items {
         if let SelectItem::Expr {
@@ -1343,7 +1302,6 @@ fn resolve_wire_columns_from_query_schema(tq: &TableQuery, schema: &[String]) ->
         .select_items
         .iter()
         .any(|it| matches!(it, SelectItem::Wildcard));
-
     if wildcard {
         let mut out = Vec::with_capacity(3 + schema.len());
         out.push(WireColumn::system("rid", WireColumnSource::Rid));
@@ -1364,7 +1322,6 @@ fn resolve_wire_columns_from_query_schema(tq: &TableQuery, schema: &[String]) ->
         }));
         return out;
     }
-
     let mut out = Vec::with_capacity(tq.select_items.len());
     for item in &tq.select_items {
         if let SelectItem::Expr {
@@ -1391,7 +1348,6 @@ fn resolve_wire_columns_for_empty_projection(tq: &TableQuery) -> Option<Vec<Wire
     {
         return None;
     }
-
     let mut out = Vec::with_capacity(tq.select_items.len());
     for item in &tq.select_items {
         let SelectItem::Expr { expr, alias } = item else {
@@ -1559,7 +1515,6 @@ fn encode_entity_wire_value(
 mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
-
     #[test]
     fn trusted_wire_column_checks_recovered_row_shape_and_keeps_alias() {
         let mut entity =
@@ -1583,11 +1538,9 @@ mod tests {
             Value::Integer(7)
         );
     }
-
     fn mk_runtime() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     fn decode_wire_header(bytes: &[u8]) -> (Vec<String>, u32, usize) {
         let body = &bytes[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]) as usize;
@@ -1603,7 +1556,6 @@ mod tests {
         pos += 4;
         (cols, nrows, pos)
     }
-
     fn seed_users(rt: &RedDBRuntime) {
         rt.exec("CREATE TABLE users (id INT, name TEXT, city TEXT, age INT)");
         rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
@@ -1613,7 +1565,6 @@ mod tests {
              (4, 'd', 'NYC', 40), (5, 'e', 'LA', 45)",
         );
     }
-
     fn scans_serve(rt: &RedDBRuntime) -> [bool; 6] {
         const RANGE: &str = "SELECT id, note FROM scans WHERE age BETWEEN 20 AND 40";
         const TEXT: &str = "SELECT id, note FROM scans WHERE city = 'NYC' AND age > 20";
@@ -1649,7 +1600,6 @@ mod tests {
             scan("SELECT id, note FROM scans LIMIT 3"),
         ]
     }
-
     #[test]
     fn no_direct_scan_serves_a_caller_or_table_that_needs_a_check() {
         use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
@@ -1664,7 +1614,6 @@ mod tests {
             rt.execute_query(sql).expect(sql);
         }
         assert_eq!(scans_serve(&rt), [true; 6]);
-
         let caller = |user: Option<&str>, tenant: Option<&str>, anonymous| SnapshotBundle {
             anonymous,
             auth: user.map(|user| (user.to_string(), crate::auth::Role::Admin)),
@@ -1685,11 +1634,9 @@ mod tests {
                 [false; 6]
             );
         }
-
         rt.exec("ALTER TABLE scans ENABLE ROW LEVEL SECURITY");
         assert_eq!(scans_serve(&rt), [false; 6]);
     }
-
     #[test]
     fn direct_wire_falls_back_if_index_publication_races_the_query() {
         use std::sync::{mpsc, Arc, Mutex};
@@ -1727,7 +1674,6 @@ mod tests {
         });
         rt.index_store_ref().set_mutation_test_hook(None);
     }
-
     #[test]
     fn shape_eligible_select_star_between() {
         let rt = mk_runtime();
@@ -1738,7 +1684,6 @@ mod tests {
         let bytes = resp.unwrap();
         assert!(bytes.len() > 5);
     }
-
     #[test]
     fn shape_miss_on_join() {
         let rt = mk_runtime();
@@ -1747,7 +1692,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn shape_miss_on_order_by() {
         let rt = mk_runtime();
@@ -1756,7 +1700,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn shape_miss_on_aggregate() {
         let rt = mk_runtime();
@@ -1765,7 +1708,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn shape_miss_on_group_by() {
         let rt = mk_runtime();
@@ -1774,7 +1716,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn shape_miss_unbounded_unfiltered() {
         let rt = mk_runtime();
@@ -1783,7 +1724,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn fast_path_hits_on_unfiltered_with_limit() {
         let rt = mk_runtime();
@@ -1800,7 +1740,6 @@ mod tests {
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         assert_eq!(nrows, 3);
     }
-
     #[test]
     fn a_value_that_depends_on_the_caller_misses_the_fast_path() {
         let rt = mk_runtime();
@@ -1814,7 +1753,6 @@ mod tests {
             assert!(try_handle_query_binary_direct(&rt, &sql).is_none());
         }
     }
-
     #[test]
     fn shape_miss_without_index() {
         let rt = mk_runtime();
@@ -1823,13 +1761,11 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn parses_simple_hash_eq_select_shape_only() {
         let parsed =
             parse_simple_hash_eq_select("SELECT id, name, email, age FROM users WHERE id = 42;")
                 .expect("");
-
         assert_eq!(parsed.table, "users");
         assert_eq!(parsed.columns, vec!["id", "name", "email", "age"]);
         assert_eq!(parsed.filter_column, "id");
@@ -1841,14 +1777,12 @@ mod tests {
             parse_simple_hash_eq_select("SELECT id FROM users WHERE id = 42 LIMIT 1").is_none()
         );
     }
-
     #[test]
     fn parses_simple_between_select_shape_only() {
         let parsed = parse_simple_between_select(
             "SELECT id, name, email, age FROM users WHERE age BETWEEN -10 AND 42;",
         )
         .expect("");
-
         assert_eq!(parsed.table, "users");
         assert_eq!(parsed.columns, vec!["id", "name", "email", "age"]);
         assert_eq!(parsed.filter_column, "age");
@@ -1863,14 +1797,12 @@ mod tests {
         )
         .is_none());
     }
-
     #[test]
     fn parses_simple_text_eq_int_gt_select_shape_only() {
         let parsed = parse_simple_text_eq_int_gt_select(
             "SELECT id, name, city, age FROM users WHERE city = 'O''Hare' AND age > 30;",
         )
         .expect("");
-
         assert_eq!(parsed.table, "users");
         assert_eq!(parsed.columns, vec!["id", "name", "city", "age"]);
         assert_eq!(parsed.eq_column, "city");
@@ -1886,7 +1818,6 @@ mod tests {
         )
         .is_none());
     }
-
     #[test]
     fn parses_simple_ordered_complex_select_shape_only() {
         let parsed = parse_simple_ordered_complex_select(
@@ -1895,7 +1826,6 @@ mod tests {
              ORDER BY score DESC LIMIT 25;",
         )
         .expect("");
-
         assert_eq!(parsed.table, "users");
         assert_eq!(
             parsed.columns,
@@ -1920,47 +1850,38 @@ mod tests {
         )
         .is_none());
     }
-
     #[test]
     fn fast_path_hits_hash_equality_index() {
         use crate::wire::protocol::decode_value;
-
         let rt = mk_runtime();
         seed_users(&rt);
         rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
-
         let sql = "SELECT id, name FROM users WHERE id = 3";
         let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
-
         assert_eq!(cols, vec!["id", "name"]);
         assert_eq!(nrows, 1);
         assert_eq!(decode_value(body, &mut pos), Value::Integer(3));
         assert_eq!(decode_value(body, &mut pos), Value::text("c"));
     }
-
     #[test]
     fn fast_path_returns_empty_hash_result_without_fallback() {
         let rt = mk_runtime();
         seed_users(&rt);
         rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
-
         let sql = "SELECT id, name FROM users WHERE id = 999";
         let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, _pos) = decode_wire_header(&resp);
-
         assert_eq!(cols, vec!["id", "name"]);
         assert_eq!(nrows, 0);
     }
-
     fn answered_rows(rt: &RedDBRuntime, sql: &str) -> u32 {
         match try_handle_query_binary_direct(rt, sql) {
             Some(response) => decode_wire_header(&response).1,
             None => rt.rows(sql).len() as u32,
         }
     }
-
     #[test]
     fn b410_a_number_finds_columns_of_another_type_through_an_index() {
         let rt = mk_runtime();
@@ -1987,7 +1908,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b410_deleted_rows_do_not_count_towards_the_limit() {
         let rt = mk_runtime();
@@ -2004,19 +1924,15 @@ mod tests {
             assert_eq!(answered_rows(&rt, &sql), right);
         }
     }
-
     #[test]
     fn fast_path_hits_simple_between_index() {
         use crate::wire::protocol::decode_value;
-
         let rt = mk_runtime();
         seed_users(&rt);
-
         let sql = "SELECT id, age FROM users WHERE age BETWEEN 30 AND 40";
         let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
-
         assert_eq!(cols, vec!["id", "age"]);
         assert_eq!(nrows, 3);
         assert_eq!(decode_value(body, &mut pos), Value::Integer(2));
@@ -2026,33 +1942,26 @@ mod tests {
         assert_eq!(decode_value(body, &mut pos), Value::Integer(4));
         assert_eq!(decode_value(body, &mut pos), Value::Integer(40));
     }
-
     #[test]
     fn fast_path_returns_empty_between_result_without_fallback() {
         let rt = mk_runtime();
         seed_users(&rt);
-
         let sql = "SELECT id, age FROM users WHERE age BETWEEN 1000 AND 1010";
         let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, _pos) = decode_wire_header(&resp);
-
         assert_eq!(cols, vec!["id", "age"]);
         assert_eq!(nrows, 0);
     }
-
     #[test]
     fn fast_path_hits_simple_text_eq_int_gt_composite_index() {
         use crate::wire::protocol::decode_value;
-
         let rt = mk_runtime();
         seed_users(&rt);
         rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
-
         let sql = "SELECT id, city, age FROM users WHERE city = 'NYC' AND age > 30";
         let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
-
         assert_eq!(cols, vec!["id", "city", "age"]);
         assert_eq!(nrows, 2);
         assert_eq!(decode_value(body, &mut pos), Value::Integer(3));
@@ -2062,11 +1971,9 @@ mod tests {
         assert_eq!(decode_value(body, &mut pos), Value::text("NYC"));
         assert_eq!(decode_value(body, &mut pos), Value::Integer(40));
     }
-
     #[test]
     fn fast_path_hits_simple_ordered_complex_composite_index() {
         use crate::wire::protocol::decode_value;
-
         let rt = mk_runtime();
         rt.exec(
             "CREATE TABLE users (id INT, name TEXT, email TEXT, age INT, city TEXT, score FLOAT, created_txt TEXT)",
@@ -2079,13 +1986,11 @@ mod tests {
              (3, 'c', 'c@example.com', 40, 'NYC', 60.0, 't3'), \
              (4, 'd', 'd@example.com', 30, 'LA', 99.0, 't4')",
         );
-
         let sql = "SELECT id, score FROM users WHERE city = 'NYC' AND age BETWEEN 20 AND 45 \
                    AND score > 70 ORDER BY score DESC LIMIT 2";
         let resp = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&resp);
         let body = &resp[5..];
-
         assert_eq!(cols, vec!["id", "score"]);
         assert_eq!(nrows, 2);
         assert_eq!(decode_value(body, &mut pos), Value::Integer(2));
@@ -2093,7 +1998,6 @@ mod tests {
         assert_eq!(decode_value(body, &mut pos), Value::Integer(1));
         assert_eq!(decode_value(body, &mut pos), Value::Float(80.0));
     }
-
     #[test]
     fn shape_miss_on_entity_id_lookup() {
         let rt = mk_runtime();
@@ -2102,7 +2006,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn shape_miss_on_limit_offset() {
         let rt = mk_runtime();
@@ -2111,7 +2014,6 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_none());
     }
-
     #[test]
     fn fast_path_pure_between_with_limit_row_count_parity() {
         let rt = mk_runtime();
@@ -2122,7 +2024,6 @@ mod tests {
             rt.exec(&format!("INSERT INTO t (id, age) VALUES ({i}, {age})"));
         }
         let sql = "SELECT * FROM t WHERE age BETWEEN 25 AND 45 LIMIT 100";
-
         let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard = rt.exec(sql);
         let standard_rows = standard.result.records.len() as u32;
@@ -2134,11 +2035,9 @@ mod tests {
             pos += 2 + name_len;
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
-
         assert_eq!(nrows, 100);
         assert_eq!(nrows, standard_rows);
     }
-
     #[test]
     fn fast_path_and_with_limit_returns_same_row_count_as_standard() {
         let rt = mk_runtime();
@@ -2153,7 +2052,6 @@ mod tests {
                 "INSERT INTO u (id, city, age) VALUES ({i}, '{city}', {age})"
             ));
         }
-
         let sql = "SELECT * FROM u WHERE city = 'NYC' AND age > 20 LIMIT 100";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard = rt.exec(sql);
@@ -2166,10 +2064,8 @@ mod tests {
             pos += 2 + name_len;
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
-
         assert_eq!(nrows, standard_rows);
     }
-
     #[test]
     fn fallback_predicate_is_applied_across_scan_strategies() {
         let rt = mk_runtime();
@@ -2180,7 +2076,6 @@ mod tests {
             "INSERT INTO fallback_rows (id, role, age) VALUES \
              (1, 'admin', 20), (2, 'guest', 30), (3, 'admin', 40)",
         );
-
         let predicate = "age BETWEEN 0 AND 100 AND role = CONFIG(app.missing.role, guest)";
         let select_sql = format!("SELECT id FROM fallback_rows WHERE {predicate}");
         let standard = rt.exec(&select_sql);
@@ -2189,7 +2084,6 @@ mod tests {
             standard.result.records[0].get("id"),
             Some(&Value::Integer(2))
         );
-
         let full_scan = rt.exec(
             "SELECT id FROM fallback_rows \
                  WHERE role = CONFIG(app.missing.role, guest) ORDER BY id",
@@ -2199,17 +2093,14 @@ mod tests {
             full_scan.result.records[0].get("id"),
             Some(&Value::Integer(2))
         );
-
         let hash_scan = rt.exec(
             "SELECT id FROM fallback_rows \
                  WHERE id = 1 AND role = CONFIG(app.missing.role, guest)",
         );
         assert!(hash_scan.result.records.is_empty());
-
         let direct = try_handle_query_binary_direct(&rt, &select_sql).expect("");
         let (_, direct_rows, _) = decode_wire_header(&direct);
         assert_eq!(direct_rows, 1);
-
         let aggregate = rt.exec(&format!(
             "SELECT role, COUNT(*) FROM fallback_rows WHERE {predicate} GROUP BY role"
         ));
@@ -2219,7 +2110,6 @@ mod tests {
             Some(&Value::text("guest"))
         );
     }
-
     #[test]
     fn shape_eligible_select_filtered_and() {
         let rt = mk_runtime();
@@ -2228,14 +2118,11 @@ mod tests {
         let resp = try_handle_query_binary_direct(&rt, sql);
         assert!(resp.is_some());
     }
-
     #[test]
     fn fast_path_response_matches_encode_result() {
         use crate::wire::protocol::decode_value;
-
         let rt = mk_runtime();
         seed_users(&rt);
-
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard_result = rt.exec(sql);
@@ -2259,28 +2146,23 @@ mod tests {
         }
         assert_eq!(pos, body.len());
     }
-
     #[test]
     fn fast_path_resolves_projection_alias_from_source_column() {
         use crate::wire::protocol::decode_value;
         use reddb_types::Value;
-
         let rt = mk_runtime();
         rt.exec("CREATE TABLE t (id INT, age INT)");
         rt.exec("CREATE INDEX idx_age ON t (age) USING BTREE");
         rt.exec("INSERT INTO t (id, age) VALUES (1, 25), (2, 30), (3, 35)");
-
         let sql = "SELECT age AS years, id AS ident FROM t WHERE age BETWEEN 30 AND 30";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let (cols, nrows, mut pos) = decode_wire_header(&fast);
         let body = &fast[5..];
-
         assert_eq!(cols, vec!["years".to_string(), "ident".to_string()]);
         assert_eq!(nrows, 1);
         assert_eq!(decode_value(body, &mut pos), Value::Integer(30));
         assert_eq!(decode_value(body, &mut pos), Value::Integer(2));
     }
-
     #[test]
     fn fast_path_full_range_after_create_index_matches_standard_count() {
         let rt = mk_runtime();
@@ -2290,16 +2172,13 @@ mod tests {
             rt.exec(&format!("INSERT INTO users (id, age) VALUES ({i}, {age})"));
         }
         rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
-
         let sql = "SELECT * FROM users WHERE age BETWEEN 0 AND 200";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("");
         let standard = rt.exec(sql);
         let (_cols, nrows, _pos) = decode_wire_header(&fast);
-
         assert_eq!(nrows, 500);
         assert_eq!(nrows as usize, standard.result.records.len());
     }
-
     fn direct_values(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<Value>> {
         let response = try_handle_query_binary_direct(rt, sql).expect(sql);
         let (columns, count, mut position) = decode_wire_header(&response);
@@ -2316,7 +2195,6 @@ mod tests {
         }
         rows
     }
-
     #[test]
     fn direct_reads_compare_the_named_column_of_each_row() {
         let rt = mk_runtime();
@@ -2357,7 +2235,6 @@ mod tests {
             assert_eq!(direct_values(&rt, sql), expected);
         }
     }
-
     #[test]
     fn whole_rows_have_the_columns_that_came_later() {
         let rt = mk_runtime();
@@ -2389,7 +2266,6 @@ mod tests {
         let first = "SELECT * FROM t WHERE id = 1";
         assert!(has(&columns(first).expect(first), "a"));
     }
-
     #[test]
     fn direct_reads_find_a_row_with_a_column_left_out_after_a_restart() {
         let directory = tempfile::tempdir().expect("");

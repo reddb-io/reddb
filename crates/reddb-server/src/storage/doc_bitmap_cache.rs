@@ -316,7 +316,6 @@ impl NumericPlanes {
             }
         }
     }
-
     #[inline]
     pub(crate) fn lt(&self, limit: i64) -> u64 {
         if limit <= 0 {
@@ -337,7 +336,6 @@ impl NumericPlanes {
         }
         lt
     }
-
     #[inline]
     pub(crate) fn le(&self, limit: i64) -> u64 {
         if limit < 0 {
@@ -348,7 +346,6 @@ impl NumericPlanes {
         }
         self.lt(limit + 1)
     }
-
     #[inline]
     pub(crate) fn eq_int(&self, target: i64) -> u64 {
         if !(0..=255).contains(&target) {
@@ -364,12 +361,10 @@ impl NumericPlanes {
         }
         eq
     }
-
     #[inline]
     pub(crate) fn gt(&self, limit: i64) -> u64 {
         self.valid & !self.le(limit)
     }
-
     #[inline]
     pub(crate) fn ge(&self, limit: i64) -> u64 {
         self.valid & !self.lt(limit)
@@ -442,13 +437,11 @@ impl DocBitmapQuery {
             prefer_borrowed: false,
         })
     }
-
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Option<Self> {
         let mut raw_names: Vec<String> = Vec::new();
         let mut raw_numeric: Vec<bool> = Vec::new();
         let mut raw_geo: Vec<bool> = Vec::new();
         let mut raw_h3: Vec<bool> = Vec::new();
-
         #[allow(clippy::too_many_arguments)]
         fn resolve_field_idx(
             field: &FieldRef,
@@ -492,7 +485,6 @@ impl DocBitmapQuery {
             h3.push(wants_h3);
             Some(names.len() - 1)
         }
-
         #[allow(clippy::too_many_arguments)]
         fn compile_expr(
             filter: &Filter,
@@ -852,7 +844,6 @@ impl DocBitmapQuery {
                 Filter::CompareFields { .. } => BitmapExpr::Uncertain,
             }
         }
-
         let raw_expr = compile_expr(
             filter,
             0,
@@ -913,7 +904,6 @@ impl DocBitmapQuery {
                 }
             })
             .collect();
-
         fn remap_expr(expr: BitmapExpr, remap: &[usize]) -> BitmapExpr {
             match expr {
                 BitmapExpr::IsNull(i) => BitmapExpr::IsNull(remap[i]),
@@ -952,7 +942,6 @@ impl DocBitmapQuery {
                 ),
             }
         }
-
         let expr = remap_expr(raw_expr, &remap);
         Some(Self {
             names,
@@ -964,7 +953,6 @@ impl DocBitmapQuery {
             prefer_borrowed: false,
         })
     }
-
     pub(crate) fn signature(&self) -> FieldSignature {
         FieldSignature {
             names: self.names.clone(),
@@ -973,17 +961,14 @@ impl DocBitmapQuery {
             h3_flags: self.h3.iter().map(Option::is_some).collect(),
         }
     }
-
     #[inline]
     pub(crate) fn plane_count(&self) -> usize {
         self.numeric.iter().flatten().count()
     }
-
     #[inline]
     pub(crate) fn geo_count(&self) -> usize {
         self.geo.iter().flatten().count()
     }
-
     #[inline]
     pub(crate) fn h3_count(&self) -> usize {
         self.h3.iter().flatten().count()
@@ -1012,7 +997,6 @@ impl WordEvalCtx<'_> {
             no: !truth & self.live,
         }
     }
-
     #[inline]
     fn uncertain(&self) -> MaybeMask {
         MaybeMask {
@@ -1020,7 +1004,6 @@ impl WordEvalCtx<'_> {
             no: self.live,
         }
     }
-
     #[inline]
     fn possible_field_present(&self, q_idx: usize) -> MaybeMask {
         let bit = self.query.anchors[q_idx];
@@ -1033,26 +1016,22 @@ impl WordEvalCtx<'_> {
             no: self.live,
         }
     }
-
     #[inline]
     fn exact_bits(&self, q_idx: usize) -> Option<FieldBits> {
         self.exact_word.map(|word| word[self.field_slots[q_idx]])
     }
-
     #[inline]
     fn numeric_plane(&self, q_idx: usize) -> Option<&NumericPlanes> {
         let planes = self.plane_word?;
         let slot = self.plane_slots[q_idx]?;
         Some(&planes[slot])
     }
-
     #[inline]
     fn geo_envelope(&self, q_idx: usize) -> Option<&GeoPageEnvelope> {
         let envs = self.geo_leaf?;
         let slot = self.geo_slots[q_idx]?;
         Some(&envs[slot])
     }
-
     #[inline]
     fn h3_bloom(&self, q_idx: usize) -> Option<&H3CellLeafBloom> {
         let blooms = self.h3_leaf?;
@@ -1072,7 +1051,6 @@ impl BitmapExpr {
             _ => false,
         }
     }
-
     fn eval_mask(&self, w: &WordEvalCtx<'_>) -> MaybeMask {
         match self {
             Self::Uncertain => w.uncertain(),
@@ -1319,22 +1297,18 @@ impl DocBitmapIndex {
             level: initial_level,
         }
     }
-
     #[inline]
     pub fn level(&self) -> u8 {
         self.level
     }
-
     #[inline]
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
-
     #[inline]
     pub fn payload_bytes(&self) -> usize {
         self.bytes_at_level(self.level)
     }
-
     pub fn bytes_at_level(&self, level: u8) -> usize {
         if level == 0 {
             return 0;
@@ -1358,7 +1332,6 @@ impl DocBitmapIndex {
         }
         n
     }
-
     pub(crate) fn trim_to_budget(&mut self, budget: usize) {
         if self.level >= 3 && (self.plane_stride == 0 || self.bytes_at_level(3) > budget) {
             self.planes.clear();
@@ -1391,7 +1364,6 @@ impl DocBitmapIndex {
             self.level = 0;
         }
     }
-
     fn shed_to_level(&self, max_level: u8) -> Option<Self> {
         if max_level == 0 || self.level == 0 {
             return None;
@@ -1450,7 +1422,6 @@ impl DocBitmapIndex {
             level: target,
         })
     }
-
     fn add_leaf(&mut self, first: u64, slots: usize, budget: usize) {
         if self.level == 0 {
             return;
@@ -1494,7 +1465,6 @@ impl DocBitmapIndex {
         }
         self.trim_to_budget(budget);
     }
-
     fn record_row(&mut self, slot_in_leaf: usize, row_bloom: u64, fields: &[Option<Value>]) {
         if self.level == 0 {
             return;
@@ -1537,7 +1507,6 @@ impl DocBitmapIndex {
             }
         }
     }
-
     fn finish_build(&mut self) {
         self.pages.shrink_to_fit();
         self.masks.shrink_to_fit();
@@ -1545,7 +1514,6 @@ impl DocBitmapIndex {
         self.geo_envelopes.shrink_to_fit();
         self.h3_blooms.shrink_to_fit();
     }
-
     #[inline]
     pub(crate) fn valid_for(
         &self,
@@ -1559,7 +1527,6 @@ impl DocBitmapIndex {
             && self.source.ptr_eq(&Arc::downgrade(source))
             && source.sealed_primary_image() == Some(self.image)
     }
-
     fn resolve_query(&self, query: &DocBitmapQuery) -> ResolvedQueryPlan {
         let mut field_slots = [0usize; MAX_BITMAP_FIELDS];
         let mut plane_slots = [None; MAX_BITMAP_FIELDS];
@@ -1631,7 +1598,6 @@ impl DocBitmapIndex {
             all_h3_present,
         }
     }
-
     pub(crate) fn covers(&self, query: &DocBitmapQuery) -> bool {
         let plan = self.resolve_query(query);
         let base_ok = if query.plane_count() > 0 {
@@ -1641,7 +1607,6 @@ impl DocBitmapIndex {
         };
         base_ok && plan.all_geo_present && plan.all_h3_present
     }
-
     fn evaluate_word(
         &self,
         leaf_idx: usize,
@@ -1677,7 +1642,6 @@ impl DocBitmapIndex {
         };
         query.expr.eval_mask(&ctx)
     }
-
     fn compute_candidates(
         &self,
         query: &DocBitmapQuery,
@@ -1786,17 +1750,14 @@ impl DocBitmapCache {
             exact_counts: AtomicU64::new(0),
         }
     }
-
     #[inline]
     pub fn bytes_in_use(&self) -> u64 {
         self.bytes_in_use.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn entries_count(&self) -> u64 {
         self.entries_count.load(Ordering::Relaxed)
     }
-
     pub fn cached_level(&self, collection: &str) -> Option<u8> {
         let guard = self.inner.lock();
         guard
@@ -1804,7 +1765,6 @@ impl DocBitmapCache {
             .get(collection)
             .and_then(|slot| slot.index.as_ref().map(|idx| idx.level()))
     }
-
     pub fn evict_collection(&self, collection: &str) -> usize {
         let mut guard = self.inner.lock();
         let Some(slot) = guard.slots.remove(collection) else {
@@ -1817,7 +1777,6 @@ impl DocBitmapCache {
         }
         freed
     }
-
     pub fn shed_under_pressure(&self, quarters: u64) -> usize {
         let q = quarters.min(4) as u8;
         let mut guard = self.inner.lock();
@@ -1856,7 +1815,6 @@ impl DocBitmapCache {
         }
         before.saturating_sub(after)
     }
-
     fn recompute_counters_locked(&self, guard: &CacheInner) {
         let mut bytes = 0u64;
         let mut entries = 0u64;
@@ -1869,7 +1827,6 @@ impl DocBitmapCache {
         self.bytes_in_use.store(bytes, Ordering::Relaxed);
         self.entries_count.store(entries, Ordering::Relaxed);
     }
-
     fn decide_action(
         &self,
         collection: &str,
@@ -1900,7 +1857,6 @@ impl DocBitmapCache {
             self.recompute_counters_locked(&guard);
             DOC_BITMAP_EVICTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
         }
-
         let current_bytes = self.bytes_in_use.load(Ordering::Relaxed) as usize;
         let slot = guard.slots.entry(collection.to_owned()).or_default();
         if slot.last_backing_revision != backing_revision {
@@ -1941,7 +1897,6 @@ impl DocBitmapCache {
         if !allow_learn || pressure_q <= 1 || global_budget == 0 {
             return AdmissionDecision::SkipToRowScan;
         }
-
         let sig = query.signature();
         let required_repeats = 1u32.saturating_add(u32::from(slot.churn_strikes > 0));
         if slot
@@ -1964,10 +1919,8 @@ impl DocBitmapCache {
             slot.pending_signature = Some(sig);
             slot.pending_hits = 1;
         }
-
         AdmissionDecision::SkipToRowScan
     }
-
     fn note_probe_outcome(
         &self,
         collection: &str,
@@ -2000,7 +1953,6 @@ impl DocBitmapCache {
             }
         }
     }
-
     fn publish_learned(&self, collection: &str, mut index: DocBitmapIndex, global_budget: usize) {
         if index.level() == 0 {
             return;
@@ -2022,7 +1974,6 @@ impl DocBitmapCache {
                 return;
             }
         }
-
         let old_bytes = guard
             .slots
             .get(collection)
@@ -2035,7 +1986,6 @@ impl DocBitmapCache {
         if index.level() == 0 {
             return;
         }
-
         let envelopes_built = if index.level() >= 2 && index.geo_stride > 0 {
             (index.pages.len() * index.geo_stride) as u64
         } else {
@@ -2317,7 +2267,6 @@ pub(crate) fn try_count_document_ge(
         return None;
     }
     drop(fence);
-
     let mut count = 0u64;
     for (leaf_idx, leaf) in index.pages.iter().enumerate() {
         for off in (0..leaf.slots).step_by(64) {
@@ -2410,7 +2359,6 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
             }
         }
     }
-
     let Some(mut query) = DocBitmapQuery::compile(filter, table_name, table_alias) else {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     };
@@ -2457,7 +2405,6 @@ pub fn try_scan_pinned_document_backing(
     };
     let backing_revision = view.backing_revision();
     let effective_limit = limit_bytes.min(view.read_bytes_max());
-
     match cache.decide_action(
         collection,
         source,
@@ -2536,7 +2483,6 @@ fn execute_learn_scan(
     let resident_ids = view.resident_identities();
     let mut resident_iter = resident_ids.into_iter().peekable();
     let mut cursor = source.cursor()?;
-
     let mut coverage = (index.level == 3).then_some(CountCoverage {
         writer_range: None,
         read_limit: limit_bytes,
@@ -2547,7 +2493,6 @@ fn execute_learn_scan(
     let mut current_leaf_left = 0usize;
     let mut learn_valid = true;
     let mut stopped_early = false;
-
     while let Some(base_id) = cursor.peek_id()? {
         while let Some(&res_id) = resident_iter.peek() {
             if res_id >= base_id {
@@ -2592,7 +2537,6 @@ fn execute_learn_scan(
                 }
             }
         }
-
         let record = cursor
             .next_record(limit_bytes)?
             .expect("invariant: peeked base row exists");
@@ -2600,7 +2544,6 @@ fn execute_learn_scan(
         if let Some(ref mut counters) = observed {
             counters.decoded += 1;
         }
-
         if let Some(proof) = &mut coverage {
             if entity.branch_version().is_some()
                 || !SegmentManager::scan_entity_visible(None, &entity)
@@ -2640,7 +2583,6 @@ fn execute_learn_scan(
             break;
         }
     }
-
     if !stopped_early {
         for res_id in resident_iter {
             if let Some(keep) = view.visit_resident(res_id, limit_bytes, |entity| {
@@ -2662,7 +2604,6 @@ fn execute_learn_scan(
         && seen_base == total_entities
         && source.sealed_primary_image() == Some(image)
         && index.level() > 0;
-
     if complete {
         index.count_coverage = coverage;
         index.finish_build();
@@ -2686,7 +2627,6 @@ fn execute_probe_scan(
     let mut pages_skipped = 0u64;
     let mut rows_skipped = 0u64;
     let mut stopped = false;
-
     if candidates.eligible == 0 {
         pages_skipped = index.pages.len() as u64;
         rows_skipped = index.total_entities;
@@ -2704,10 +2644,8 @@ fn execute_probe_scan(
         }
         return Ok((pages_skipped, rows_skipped));
     }
-
     let mut cursor: Option<Box<dyn CollectionCursor + '_>> = None;
     let mut last_visited_leaf: Option<usize> = None;
-
     'leaves: for (leaf_idx, leaf) in index.pages.iter().enumerate() {
         let (word_start, count) = candidates.leaves[leaf_idx];
         if count == 0 {
@@ -2760,7 +2698,6 @@ fn execute_probe_scan(
                 }
             }
         }
-
         let c = cursor
             .as_mut()
             .expect("cursor positioned on candidate leaf");
@@ -2772,7 +2709,6 @@ fn execute_probe_scan(
                 "unexpected leaf boundary key during bitmap probe",
             )));
         }
-
         for slot in 0..leaf.slots {
             let bit_set = (candidates.words[word_start + slot / 64] & (1u64 << (slot % 64))) != 0;
             if !bit_set {
@@ -2787,7 +2723,6 @@ fn execute_probe_scan(
                 rows_skipped += 1;
                 continue;
             }
-
             let base_id = c.peek_id()?.ok_or_else(|| {
                 StoreError::StorageIntegrity(StorageIntegrityError::new(
                     "doc-bitmap-cache",
@@ -2833,7 +2768,6 @@ fn execute_probe_scan(
                 c.skip_record()?;
                 continue;
             }
-
             let record = c.next_record(limit_bytes)?.ok_or_else(|| {
                 StoreError::StorageIntegrity(StorageIntegrityError::new(
                     "doc-bitmap-cache",
@@ -2853,7 +2787,6 @@ fn execute_probe_scan(
         }
         last_visited_leaf = Some(leaf_idx);
     }
-
     if !stopped {
         for res_id in resident_iter {
             if let Some(keep) = view.visit_resident(res_id, limit_bytes, |entity| {
@@ -2868,7 +2801,6 @@ fn execute_probe_scan(
             }
         }
     }
-
     Ok((pages_skipped, rows_skipped))
 }
 
@@ -2967,7 +2899,6 @@ pub(crate) fn probe_frozen_source(
     let candidates = index.compute_candidates(query, max_level);
     let mut overlay_iter = overlay.iter().peekable();
     let mut decoded = 0usize;
-
     fn drain_overlay_before<'a>(
         overlay_iter: &mut std::iter::Peekable<
             std::collections::btree_map::Iter<'a, EntityId, Option<Arc<[u8]>>>,
@@ -2995,7 +2926,6 @@ pub(crate) fn probe_frozen_source(
         }
         Ok(())
     }
-
     let mut cursor: Option<Box<dyn CollectionCursor + '_>> = None;
     let mut last_leaf: Option<usize> = None;
     for (k, leaf) in index.pages.iter().enumerate() {
@@ -3101,23 +3031,19 @@ mod tests {
     use reddb_engine::storage::pager::PagerError;
     use reddb_rql::ast::CompareOp;
     use std::collections::BTreeMap;
-
     const TEST_VERSION: u32 = 14;
     const TEST_LIMIT: usize = 4 << 20;
-
     fn col(name: &str) -> FieldRef {
         FieldRef::TableColumn {
             table: String::new(),
             column: name.to_string(),
         }
     }
-
     struct MemPageStore {
         pages: parking_lot::RwLock<BTreeMap<u32, Page>>,
         next_id: AtomicU64,
         reads: AtomicU64,
     }
-
     impl MemPageStore {
         fn new() -> Self {
             Self {
@@ -3126,15 +3052,12 @@ mod tests {
                 reads: AtomicU64::new(0),
             }
         }
-
         fn reset_reads(&self) {
             self.reads.store(0, Ordering::Relaxed);
         }
-
         fn read_count(&self) -> u64 {
             self.reads.load(Ordering::Relaxed)
         }
-
         fn corrupt_first_leaf(&self) -> u32 {
             let mut guard = self.pages.write();
             let (&page_id, page) = guard
@@ -3146,7 +3069,6 @@ mod tests {
             page_id
         }
     }
-
     impl PageStore for MemPageStore {
         fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError> {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed) as u32;
@@ -3154,7 +3076,6 @@ mod tests {
             self.pages.write().insert(id, page.clone());
             Ok(page)
         }
-
         fn read_page(&self, page_id: u32) -> Result<Page, PagerError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             self.pages
@@ -3163,26 +3084,21 @@ mod tests {
                 .cloned()
                 .ok_or(PagerError::PageNotFound(page_id))
         }
-
         fn write_page(&self, page_id: u32, mut page: Page) -> Result<(), PagerError> {
             page.update_checksum();
             self.pages.write().insert(page_id, page);
             Ok(())
         }
-
         fn free_page(&self, _page_id: u32) -> Result<(), PagerError> {
             Ok(())
         }
-
         fn page_count(&self) -> Result<u32, PagerError> {
             Ok(self.pages.read().len() as u32)
         }
-
         fn enable_deferred_reclamation(&self) -> Result<(), PagerError> {
             Ok(())
         }
     }
-
     fn encode_rdoc_record(id: u64, pairs: &[(&str, Value)]) -> Vec<u8> {
         let mut body = Vec::new();
         let refs: Vec<(&str, &Value)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
@@ -3201,7 +3117,6 @@ mod tests {
         );
         serialize_paged_entity_record(&entity, None, TEST_VERSION)
     }
-
     fn build_sealed_paged_docs(
         docs: &[(u64, Vec<(&str, Value)>)],
     ) -> (Arc<MemPageStore>, Arc<dyn CollectionRead + Send + Sync>) {
@@ -3217,14 +3132,12 @@ mod tests {
             Arc::new(PagedCollection::new(Arc::new(verified)));
         (store, source)
     }
-
     fn eval_filter_oracle(entity: &UnifiedEntity, filter: &Filter) -> bool {
         crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
             None, entity, filter, "docs", "docs",
         )
         .expect("")
     }
-
     fn scan_oracle_ids(
         source: &Arc<dyn CollectionRead + Send + Sync>,
         overlay: &Arc<FrozenOverlay>,
@@ -3241,7 +3154,6 @@ mod tests {
         }
         ids
     }
-
     #[test]
     fn b147g_duplicate_score_cannot_prove_a_count() {
         let docs = vec![(
@@ -3266,7 +3178,6 @@ mod tests {
         )
         .is_err());
     }
-
     #[test]
     fn b147a_wide_tag_preserves_mixed_type_and_negated_oracles() {
         assert_eq!(size_of::<NumericPlanes>(), 9 * size_of::<u64>());
@@ -3349,7 +3260,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn exhaustive_two_word_numeric_planes_and_partial_live_tails() {
         for start in [0i64, 64, 128, 192] {
@@ -3418,7 +3328,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn frozen_rdoc_collision_disjoint_null_exceptions_overlay_and_corruption() {
         assert_eq!(field_name_bloom("coupon"), field_name_bloom("xpx"));
@@ -3446,7 +3355,6 @@ mod tests {
             }
             docs.push((id, fields));
         }
-
         let (store, source) = build_sealed_paged_docs(&docs);
         let empty_overlay = Arc::new(FrozenOverlay::new());
         let f_coupon = Filter::IsNotNull(col("coupon"));
@@ -3462,7 +3370,6 @@ mod tests {
         )
         .expect("");
         assert_eq!(idx_coupon.level(), 2);
-
         store.reset_reads();
         let mut mask_hits = Vec::new();
         let (decoded_mask, _, lvl) = probe_frozen_source(
@@ -3675,7 +3582,6 @@ mod tests {
         );
         assert!(learn_res.is_err());
     }
-
     #[test]
     fn live_sql_document_bitmap_admission_overlay_invalidation_pressure_and_rollback() {
         let _lock = doc_bitmap_override_lock();
@@ -3685,9 +3591,7 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         const TOTAL_DOCS: i64 = 240;
-
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("");
             rt.exec("CREATE DOCUMENT orders");
@@ -3710,10 +3614,8 @@ mod tests {
             }
             rt.checkpoint().expect("");
         }
-
         let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-
         let count_query = |sql: &str| -> i64 {
             let res = rt.exec(sql);
             match res.result.records[0].get("n") {
@@ -3793,7 +3695,6 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
         );
-
         let bytes_l2 = rt.db().doc_bitmap_cache_bytes_in_use();
         let freed_q2 = rt.db().shed_doc_bitmap_cache_under_pressure(2);
         assert!(freed_q2 > 0);
@@ -3803,7 +3704,6 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
         );
-
         let freed_q1 = rt.db().shed_doc_bitmap_cache_under_pressure(1);
         assert!(freed_q1 > 0);
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), None);
@@ -3822,7 +3722,6 @@ mod tests {
             12
         );
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), Some(3));
-
         let pre_ckpt_evict = doc_bitmap_cache_stats_snapshot().evictions_total;
         rt.checkpoint().expect("");
         assert_eq!(
@@ -3847,7 +3746,6 @@ mod tests {
             assert_eq!(snap_post.learns_total, snap_pre.learns_total);
         }
     }
-
     #[test]
     fn runtime_e2e_lazy_geo_envelope_prunes_clusters_reuses_h3_and_handles_hollow_rings() {
         use crate::api::RedDBOptions;
@@ -3855,7 +3753,6 @@ mod tests {
         use crate::storage::geo_envelope::{
             geo_envelope_override_lock, geo_envelope_stats_snapshot, ScopedGeoEnvelopeOverride,
         };
-
         let _doc_lock = doc_bitmap_override_lock();
         let _geo_lock = geo_envelope_override_lock();
         let dir = tempfile::tempdir().expect("");
@@ -3864,7 +3761,6 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         let sp_nw = (-23.40_f64, -46.80_f64);
         let sp_se = (-23.70_f64, -46.45_f64);
         let sp_ne = (-23.42_f64, -46.47_f64);
@@ -3872,7 +3768,6 @@ mod tests {
         let cell_se = crate::geo::h3::lat_lng_to_cell(sp_se.0, sp_se.1, 7);
         let cell_ne = crate::geo::h3::lat_lng_to_cell(sp_ne.0, sp_ne.1, 7);
         let pad = "p".repeat(320);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT places");
@@ -3891,10 +3786,8 @@ mod tests {
             }
             seed.checkpoint().expect("");
         }
-
         let rt = RedDBRuntime::with_options(opts).expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-
         let count_query = |sql: &str| -> i64 {
             let res = rt.execute_query(sql).expect(sql);
             match res.result.records.first().and_then(|r| r.get("n")) {
@@ -3902,7 +3795,6 @@ mod tests {
                 other => panic!("{sql} {other:?}"),
             }
         };
-
         let poly_ne_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-23.44 -46.49), (-23.41 -46.49), (-23.41 -46.46), (-23.44 -46.46)))";
         let before = geo_envelope_stats_snapshot();
         for _ in 0..3 {

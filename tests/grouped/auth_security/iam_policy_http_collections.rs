@@ -41,7 +41,6 @@ fn spawn(tag: &str) -> Harness {
     }));
     store.create_user("alice", "p", Role::Admin).unwrap();
     let key = store.create_api_key("alice", "ci", Role::Admin).unwrap();
-
     let server = RedDBServer::new(rt.clone()).with_auth(store.clone());
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
@@ -207,7 +206,6 @@ fn assert_public_policy_deny(body: &str, action: &str, collection: &str) -> Valu
     assert_eq!(value["reason"], "denied by IAM policy");
     assert_eq!(value["resource"]["kind"], "collection");
     assert_eq!(value["resource"]["name"], collection);
-
     let mut keys: Vec<&str> = value
         .as_object()
         .expect("")
@@ -267,7 +265,6 @@ fn explicit_deny_blocks_insert_with_structured_body() {
         &["insert"],
         "audit",
     );
-
     let row_body = r#"{"fields":{"k":"v"}}"#;
     let (status, body) = http(
         &h.addr,
@@ -295,7 +292,6 @@ fn explicit_deny_blocks_scan_with_structured_body() {
         &["select"],
         "vault_logs",
     );
-
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -334,7 +330,6 @@ fn kv_write_denied_when_policy_denies_insert() {
         &["insert"],
         "cache",
     );
-
     let (status, body) = http(
         &h.addr,
         "PUT",
@@ -358,7 +353,6 @@ fn kv_watch_denied_when_policy_denies_select() {
         &["select"],
         "watch_cache",
     );
-
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -382,7 +376,6 @@ fn kv_tag_invalidation_denied_when_policy_denies_delete() {
         &["delete"],
         "tagged_cache",
     );
-
     let (status, body) = http(
         &h.addr,
         "POST",
@@ -401,7 +394,6 @@ fn security_journey_login_failures_do_not_reveal_identity_state() {
     h.store
         .create_user_in_tenant(Some("acme"), "alice", "alice-password", Role::Read)
         .expect("");
-
     let login = |tenant: &str, username: &str, password: &str| {
         let payload = json!({
             "tenant_id": tenant,
@@ -416,7 +408,6 @@ fn security_journey_login_failures_do_not_reveal_identity_state() {
         login("globex", "alice", "alice-password"),
         login("acme", "alice", "wrong-password"),
     ];
-
     for (status, body) in &failures {
         assert_eq!(*status, 401);
         assert_eq!(
@@ -427,7 +418,6 @@ fn security_journey_login_failures_do_not_reveal_identity_state() {
     }
     assert_eq!(failures[0].1, failures[1].1);
     assert_eq!(failures[1].1, failures[2].1);
-
     let (status, body) = login("acme", "alice", "alice-password");
     assert_eq!(status, 200);
     let success = parse_json(&body);
@@ -444,7 +434,6 @@ fn security_journey_prefix_policy_covers_table_document_and_kv() {
     let h = spawn("collection-prefix");
     seed_security_journey_collections(&h.runtime);
     install_security_prefix_guard(&h.store);
-
     for collection in ["public_orders", "public_docs", "public_cache"] {
         let (status, body) = http(
             &h.addr,
@@ -455,7 +444,6 @@ fn security_journey_prefix_policy_covers_table_document_and_kv() {
         );
         assert_eq!(status, 200);
     }
-
     for collection in ["private_orders", "private_docs", "private_cache"] {
         let (status, body) = http(
             &h.addr,
@@ -468,7 +456,6 @@ fn security_journey_prefix_policy_covers_table_document_and_kv() {
         assert_public_policy_deny(&body, "select", collection);
         assert_no_internal_details(&body);
     }
-
     let (_, existing_body) = http(
         &h.addr,
         "GET",
@@ -489,7 +476,6 @@ fn security_journey_prefix_policy_covers_table_document_and_kv() {
     existing["resource"]["name"] = json!("<requested>");
     missing["resource"]["name"] = json!("<requested>");
     assert_eq!(existing, missing);
-
     for (method, path, body) in [
         (
             "POST",
@@ -518,7 +504,6 @@ fn security_journey_prefix_policy_covers_table_document_and_kv() {
 fn security_journey_kv_prefix_deny_is_403_and_does_not_mutate() {
     let h = spawn("kv-prefix");
     install_security_prefix_guard(&h.store);
-
     let (status, body) = http(
         &h.addr,
         "POST",
@@ -531,7 +516,6 @@ fn security_journey_kv_prefix_deny_is_403_and_does_not_mutate() {
         h.store.plain_kv_get("public.setting").as_deref(),
         Some("visible")
     );
-
     let (status, body) = http(
         &h.addr,
         "POST",

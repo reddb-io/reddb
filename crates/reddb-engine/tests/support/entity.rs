@@ -53,7 +53,6 @@ fn entity_models_and_metadata() {
     )])));
     assert_eq!(row.get_field("count"), Some(&Value::Integer(8)));
     assert_eq!(row.iter_fields().count(), 1);
-
     let mut table = UnifiedEntity::table_row(EntityId::new(1024), "accounts", 1, vec![]);
     assert_eq!(table.logical_id(), table.id);
     assert!(!table.has_explicit_logical_id());

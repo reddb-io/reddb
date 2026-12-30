@@ -267,12 +267,10 @@ impl<'a> HashConjunct<'a> {
             Self::Eq { column, .. } | Self::In { column, .. } => column,
         }
     }
-
     #[inline]
     pub(crate) fn is_eq(&self) -> bool {
         matches!(self, Self::Eq { .. })
     }
-
     #[inline]
     pub(crate) fn key_count(&self) -> usize {
         match self {
@@ -467,7 +465,6 @@ fn select_best_equality_conjunct<'a>(
         };
         return Some((column, key, value, index));
     }
-
     let indices = (!count_search_telemetry).then(|| idx_store.list_indices(table));
     let mut resolved = Vec::new();
     for (ast_order, (column, key, value)) in eq_only.into_iter().enumerate() {
@@ -579,7 +576,6 @@ fn paged_hash_hint_digests(
     use crate::catalog::CollectionModel;
     use reddb_types::DataType;
     use sha2::{Digest, Sha256};
-
     let pure: [u8; 32] = Sha256::digest(raw_key).into();
     let Some(contract) = db.collection_contract_arc(table) else {
         return (pure, None);
@@ -657,7 +653,6 @@ fn probe_paged_hash_key_count(
     let published_id = store.published_secondary_identity(table, &index.name)?;
     let secondary = store.secondary_index_unfenced(table, &index.name, &published_id)?;
     let (primary_digest, fallback_digest) = paged_hash_hint_digests(db, table, column, raw_key);
-
     let count_digest = |digest: &[u8; 32]| -> Option<usize> {
         let mut cursor = secondary.candidates(digest).ok()?;
         let mut counted = 0usize;
@@ -670,7 +665,6 @@ fn probe_paged_hash_key_count(
         }
         Some(counted)
     };
-
     let mut counted = count_digest(&primary_digest)?;
     if counted == 0 {
         if let Some(fallback) = fallback_digest {
@@ -722,7 +716,6 @@ fn probe_hash_conjunct_count(
             }
         };
     }
-
     let has_paged_btree = idx_store.has_paged_btree_for_columns(table, &index.columns);
     match conjunct {
         HashConjunct::Eq { column, key, value } => {
@@ -787,7 +780,6 @@ fn estimate_hash_conjunct_rows(
     let column = conjunct.column();
     let col_stats = table_stats.columns.iter().find(|c| c.name == column);
     let mcv = persisted.mcvs.get(column);
-
     let single_selectivity = |value: &Value| -> Option<f64> {
         if let (Some(mcv), Some(cv)) = (mcv, stats_column_value(value)) {
             if let Some(freq) = mcv.frequency_of(&cv) {
@@ -805,7 +797,6 @@ fn estimate_hash_conjunct_rows(
             .filter(|col| col.distinct_count > 0)
             .map(|col| (1.0 / col.distinct_count as f64).clamp(0.0, 1.0))
     };
-
     match conjunct {
         HashConjunct::Eq { value, .. } => single_selectivity(value).map(|s| row_count * s),
         HashConjunct::In { values, .. } => {
@@ -836,7 +827,6 @@ pub(crate) fn rank_hash_conjuncts<'a>(
     if raw.is_empty() {
         return Vec::new();
     }
-
     let indices = idx_store.list_indices(table);
     let mut candidates: Vec<RankedHashCandidate<'a>> = Vec::with_capacity(raw.len());
     for (ast_order, conjunct) in raw.into_iter().enumerate() {
@@ -882,11 +872,9 @@ pub(crate) fn rank_hash_conjuncts<'a>(
             ast_order,
         });
     }
-
     if candidates.len() <= 1 {
         return candidates;
     }
-
     let has_unique_eq = candidates.iter().any(|c| c.is_unique_eq);
     if !has_unique_eq {
         for candidate in &mut candidates {
@@ -906,7 +894,6 @@ pub(crate) fn rank_hash_conjuncts<'a>(
                 }
             }
         }
-
         let any_small_exact = candidates.iter().any(|c| {
             c.exact_count
                 .is_some_and(|n| n <= HASH_SELECTIVITY_PROBE_CAP)
@@ -951,7 +938,6 @@ pub(crate) fn rank_hash_conjuncts<'a>(
             }
         }
     }
-
     candidates.sort_by(|left, right| left.cmp_selectivity(right));
     candidates
 }
@@ -1374,7 +1360,6 @@ pub(crate) fn resolve_entity_field<'a>(
     table_alias: &str,
 ) -> Option<std::borrow::Cow<'a, Value>> {
     use std::borrow::Cow;
-
     let (column, document_path) = match field {
         FieldRef::TableColumn { table, column } => {
             if !table.is_empty()
@@ -1495,11 +1480,9 @@ pub(crate) fn resolve_entity_field<'a>(
         }
         return None;
     }
-
     if let Some(value) = native_filter_value(&entity.data, column) {
         return Some(Cow::Owned(value));
     }
-
     if let Some(path) = document_path {
         if let Some(value) = resolve_entity_document_path(entity, path) {
             return Some(Cow::Owned(value));
@@ -1534,14 +1517,12 @@ pub(crate) fn resolve_entity_field<'a>(
             entity.logical_id().raw(),
         )));
     }
-
     None
 }
 
 pub(crate) fn resolve_entity_document_path(entity: &UnifiedEntity, path: &str) -> Option<Value> {
     let segments = parse_runtime_document_path(path);
     let (root, tail) = segments.split_first()?;
-
     if let Some(row) = entity.data.as_row() {
         if let Some(Value::Json(bytes)) = row.get_field("body").filter(|_| root != "body") {
             if let Some(value) = crate::document_body::read_body_field(bytes, path) {
@@ -1558,7 +1539,6 @@ pub(crate) fn resolve_entity_document_path(entity: &UnifiedEntity, path: &str) -
             return resolve_runtime_document_path_from_value(value, tail);
         }
     }
-
     let graph_properties = match &entity.data {
         EntityData::Node(node) => Some(&node.properties),
         EntityData::Edge(edge) => Some(&edge.properties),
@@ -1587,7 +1567,6 @@ pub(crate) fn resolve_entity_document_path(entity: &UnifiedEntity, path: &str) -
         }
         return resolve_runtime_document_path_from_value(&root_value, tail);
     }
-
     if let EntityData::QueueMessage(ref message) = entity.data {
         if root != "payload" {
             return None;
@@ -1597,7 +1576,6 @@ pub(crate) fn resolve_entity_document_path(entity: &UnifiedEntity, path: &str) -
         }
         return resolve_runtime_document_path_from_value(&message.payload, tail);
     }
-
     None
 }
 

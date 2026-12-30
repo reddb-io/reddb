@@ -38,7 +38,6 @@ fn test_ca() -> TestCa {
     params.key_usages.push(KeyUsagePurpose::DigitalSignature);
     params.key_usages.push(KeyUsagePurpose::KeyCertSign);
     params.key_usages.push(KeyUsagePurpose::CrlSign);
-
     let key_pair = KeyPair::generate().unwrap();
     let cert = params.self_signed(&key_pair).unwrap();
     let issuer = Issuer::new(params, key_pair);
@@ -62,7 +61,6 @@ fn signed_cert(ca: &Issuer<'static, KeyPair>, common_name: &str, server: bool) -
     } else {
         ExtendedKeyUsagePurpose::ClientAuth
     });
-
     let key_pair = KeyPair::generate().unwrap();
     let cert = params.signed_by(&key_pair, ca).unwrap();
     TestCert {
@@ -140,12 +138,10 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
             .expect("");
     assert_eq!(voter_identity, peer_identity);
     assert_eq!(peer_identity.as_str(), "CN=replica_a");
-
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -160,7 +156,6 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
         "p_replica_a_cert",
         &["cluster:replication:stream", "cluster:replication:ack"],
     );
-
     let (listener, port) = bind_port();
     let bind = format!("127.0.0.1:{port}");
     let server = RedDBGrpcServer::with_options(
@@ -179,26 +174,22 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
         server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     let mut no_cert_client = connect_mtls_client(port, &ca.cert.pem(), None).await;
     let no_cert = no_cert_client
         .health(tonic::Request::new(Empty {}))
         .await
         .expect_err("mTLS-required replication listener rejects clients without certs");
     assert_ne!(no_cert.code(), Code::Ok);
-
     let mut client = connect_mtls_client(port, &ca.cert.pem(), Some(&replica_cert)).await;
     client
         .pull_wal_records(pull_request(peer_identity.as_str()))
         .await
         .expect("");
-
     let forged = client
         .ack_replica_lsn(ack_request("CN=replica_b", 25))
         .await
         .expect_err("client cert subject cannot ack as another replica");
     assert_eq!(forged.code(), Code::PermissionDenied);
-
     let ack = client
         .ack_replica_lsn(ack_request(peer_identity.as_str(), 25))
         .await
@@ -206,13 +197,11 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
         .into_inner();
     let body: serde_json::Value = serde_json::from_str(&ack.payload).expect("");
     assert_eq!(body["replica_id"], peer_identity.as_str());
-
     let replica = runtime
         .primary_replica_snapshots()
         .into_iter()
         .find(|replica| replica.id == peer_identity.as_str())
         .expect("");
     assert_eq!(replica.last_acked_lsn, 25);
-
     server_handle.abort();
 }

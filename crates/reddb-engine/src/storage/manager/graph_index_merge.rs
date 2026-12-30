@@ -119,7 +119,6 @@ impl SegmentManager {
         }
         Ok(before_work())
     }
-
     fn capture_graph_merge_sources<E>(
         &self,
         collection: usize,
@@ -188,11 +187,9 @@ impl GraphIndexMergeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn edge(id: u64, from: &str, to: &str) -> UnifiedEntity {
         UnifiedEntity::graph_edge(EntityId::new(id), "step", from, to, 1.0, HashMap::new())
     }
-
     fn complete(
         managers: &[(usize, Arc<SegmentManager>)],
         keys: &[EntityId],
@@ -215,7 +212,6 @@ mod tests {
         expected.sort_unstable();
         expected
     }
-
     #[test]
     fn graph_merge_matches_complete_reader_across_aliases_segments_and_collections() {
         let managers: Vec<_> = [2, 7]
@@ -255,7 +251,6 @@ mod tests {
         assert!(actual.windows(2).any(|pair| pair[0] == pair[1]));
         assert_eq!(actual.last(), Some(&(EntityId::new(u64::MAX), 7)));
     }
-
     #[test]
     fn graph_merge_captures_all_alias_and_collection_bounds_before_delivery() {
         let first = Arc::new(SegmentManager::new("first"));
@@ -291,7 +286,6 @@ mod tests {
         .expect(""));
         assert_eq!(actual, expected);
     }
-
     #[test]
     fn graph_merge_admission_and_cancellation_release_sources_without_partial_delivery() {
         let manager = Arc::new(SegmentManager::new("graph"));
@@ -359,7 +353,6 @@ mod tests {
         .expect(""));
         assert_eq!(source.strong_count(), owners);
     }
-
     #[test]
     fn graph_merge_pins_retired_sources_and_hydrates_live_after_consolidation() {
         let manager = Arc::new(SegmentManager::with_config(

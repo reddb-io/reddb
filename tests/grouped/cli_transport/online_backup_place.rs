@@ -137,7 +137,6 @@ fn round(store: (&str, &str)) {
     assert_eq!(std::fs::read_dir(&server_folder).expect("").count(), 0);
     let points = server.json("GET", "/recovery/restore-points", "");
     assert_eq!(points["restore_points"].as_array().map(Vec::len), Some(1));
-
     #[cfg(unix)]
     {
         let old = server_folder
@@ -157,7 +156,6 @@ fn round(store: (&str, &str)) {
         assert!(copy.is_file());
     }
     drop(server);
-
     let prefixes = [
         "--snapshot-prefix".into(),
         place.join("snapshots").into_os_string(),
@@ -310,7 +308,6 @@ fn backup_settings_work_at_once_and_after_a_restart() {
     let first = oldest(&folders.snapshots);
     server.json("PUT", "/config/backup.interval_secs", r#"{"value": 86400}"#);
     drop(server);
-
     let count = snapshots(&folders.snapshots).len();
     let server = folders.server(&[]);
     let status = server.json("GET", "/backup/status", "");

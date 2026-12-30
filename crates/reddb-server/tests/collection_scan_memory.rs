@@ -133,7 +133,6 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
 fn cold_vault_reads_do_not_retain_all_version_payloads() {
     use reddb_server::auth::{AuthConfig, AuthStore};
     use std::sync::Arc;
-
     let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     let store = runtime.db().store();
@@ -380,7 +379,6 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
     use reddb_server::storage::{EntityId, RowData, UnifiedEntity};
     use std::collections::HashMap;
     use std::sync::Arc;
-
     let _measurement = measurement_lock();
     let (_directory, cold) = cold_runtime();
     let resident = RedDBRuntime::in_memory().expect("");

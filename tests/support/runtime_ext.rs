@@ -35,13 +35,11 @@ impl RuntimeTestExt for RedDBRuntime {
         self.execute_query(query)
             .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
-
     #[track_caller]
     fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
         self.execute_query_with_params(query, params)
             .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
-
     #[track_caller]
     fn exec_err(&self, query: &str) -> RedDBError {
         match self.execute_query(query) {
@@ -200,7 +198,6 @@ pub fn http_request(
     } else {
         request.push_str("\r\n");
     }
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -210,7 +207,6 @@ pub fn http_request(
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     let status = response

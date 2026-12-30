@@ -8,7 +8,6 @@ impl RedDBServer {
         let quota = integer(&self.runtime, "rest.rate_limit.max_requests", 0)?;
         self.charge_rest_scope((&user.tenant, &user.username), quota)
     }
-
     pub(super) fn charge_visitor_request(&self, publication: &str, headers: &Args) -> Result<()> {
         let peer = headers
             .get(":rest-peer")
@@ -23,7 +22,6 @@ impl RedDBServer {
         self.charge_rest_scope(("visitor-ip", (publication, peer)), per_ip)?;
         self.charge_rest_scope((("visitor", "publication"), publication), total)
     }
-
     fn charge_rest_scope<A: serde::Serialize, B: serde::Serialize>(
         &self,
         scope: (A, B),
@@ -69,7 +67,6 @@ impl RedDBServer {
         }
         Ok(())
     }
-
     fn increment_private_meter(&self, key: &str, seconds: u64) -> Result<i64> {
         let unavailable = || json_error(503, "REST rate limit store unavailable");
         let _meter_identity = crate::server::request_identity::RequestIdentityGuard::install(None);

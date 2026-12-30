@@ -33,7 +33,6 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
-
         insert_chunks(&rt);
         let same = rt.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
         assert_eq!(
@@ -44,11 +43,8 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
         drop(rt);
     }
     let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
-
     let reopened = rt2.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
-
     let star = rt2.exec("SELECT * FROM chapter_words");
-
     eprintln!("REOPEN projection columns = {:?}", reopened.result.columns);
     eprintln!(
         "REOPEN projection rows     = {}",
@@ -60,7 +56,6 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
         vec!["chapter".to_string(), "freq".to_string()]
     );
     assert_eq!(reopened.result.records.len(), 1);
-
     assert!(
         star.result.columns.contains(&"chapter".to_string())
             && star.result.columns.contains(&"word".to_string())

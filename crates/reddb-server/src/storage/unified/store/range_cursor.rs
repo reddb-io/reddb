@@ -16,15 +16,12 @@ impl RangeCursor {
     const BINARY_HEADER_LEN: usize = 2 + 1 + 8 + 8 + 8;
     const BINARY_TAIL_LEN: usize = 32;
     const BINARY_COMMITTED_LSN_LEN: usize = 8;
-
     pub(super) fn key(collection: &str, range_id: u64) -> String {
         format!("{range_id}/{collection}")
     }
-
     pub(super) fn encode_binary(self) -> Vec<u8> {
         self.encode_binary_v2(0)
     }
-
     pub(super) fn encode_binary_v2(self, committed_lsn: u64) -> Vec<u8> {
         let has_tail = self.tail.is_some();
         let has_committed = committed_lsn > 0;
@@ -57,7 +54,6 @@ impl RangeCursor {
         );
         out
     }
-
     pub(super) fn decode_binary_v2(bytes: &[u8]) -> Option<(Self, u64)> {
         if bytes.len() < Self::BINARY_HEADER_LEN || bytes[..2] != Self::BINARY_MAGIC {
             return None;
@@ -105,11 +101,9 @@ impl RangeCursor {
             committed_lsn,
         ))
     }
-
     pub(super) fn decode_binary(bytes: &[u8]) -> Option<Self> {
         Self::decode_binary_v2(bytes).map(|(cursor, _)| cursor)
     }
-
     pub(super) fn encode(self) -> String {
         let position = format!("{}:{}:{}", self.epoch, self.term, self.lsn);
         match self.tail {
@@ -117,7 +111,6 @@ impl RangeCursor {
             None => position,
         }
     }
-
     pub(super) fn decode(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
         let mut number = || parts.next()?.parse::<u64>().ok();
@@ -149,7 +142,6 @@ const _: () = assert!(
 mod tests {
     use super::super::UnifiedStore;
     use super::*;
-
     fn cursor(lsn: u64) -> RangeCursor {
         RangeCursor {
             epoch: 3,
@@ -158,7 +150,6 @@ mod tests {
             tail: (lsn % 2 == 0).then_some([lsn as u8; 32]),
         }
     }
-
     #[test]
     fn cursor_accepts_legacy_positions_and_rejects_invalid_hashes() {
         for lsn in [41, 42] {
@@ -176,7 +167,6 @@ mod tests {
         assert_eq!(RangeCursor::decode(&format!("{hashed}:0")), None);
         assert_eq!(RangeCursor::decode(&hashed[..hashed.len() - 2]), None);
     }
-
     #[test]
     fn staged_cursor_replaces_the_previous_one_per_range() {
         let store = UnifiedStore::new();
@@ -197,7 +187,6 @@ mod tests {
             .count();
         assert_eq!(rows, 2);
     }
-
     #[test]
     fn binary_cursor_roundtrips_and_decodes_legacy_text() {
         for lsn in [41, 42] {
@@ -237,7 +226,6 @@ mod tests {
             Some((legacy, 0))
         );
     }
-
     #[test]
     fn binary_cursor_v2_committed_lsn_roundtrips_and_preserves_legacy_v1_layout() {
         for (lsn, expected_flag, expected_len) in [(41, 0x00u8, 27usize), (42, 0x01u8, 59usize)] {
@@ -273,7 +261,6 @@ mod tests {
         unknown_flag[2] = 0x04;
         assert_eq!(RangeCursor::decode_binary_v2(&unknown_flag), None);
     }
-
     #[test]
     fn store_range_cursor_preserves_and_monotonically_advances_committed_lsn() {
         let store = UnifiedStore::new();

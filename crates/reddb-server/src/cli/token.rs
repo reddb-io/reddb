@@ -10,7 +10,6 @@ pub enum Token {
 pub fn tokenize(args: &[String]) -> Vec<Token> {
     let mut tokens = Vec::with_capacity(args.len());
     let mut past_eoo = false;
-
     for arg in args {
         if past_eoo {
             tokens.push(Token::Positional(arg.clone()));
@@ -41,7 +40,6 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 tokens.push(Token::Positional(arg.clone()));
                 continue;
             }
-
             let flag_char = chars[1];
             if arg.len() == 2 {
                 tokens.push(Token::ShortFlag {
@@ -69,22 +67,18 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
         }
         tokens.push(Token::Positional(arg.clone()));
     }
-
     tokens
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn s(v: &str) -> String {
         v.to_string()
     }
-
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|a| s(a)).collect()
     }
-
     #[test]
     fn test_long_flag() {
         let tokens = tokenize(&args(&["--verbose"]));
@@ -96,7 +90,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_long_flag_with_value() {
         let tokens = tokenize(&args(&["--output=json"]));
@@ -108,7 +101,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_long_flag_empty_value() {
         let tokens = tokenize(&args(&["--output="]));
@@ -120,7 +112,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_long_flag_value_with_equals() {
         let tokens = tokenize(&args(&["--config=key=value"]));
@@ -132,7 +123,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_long_flag_empty_name_with_value() {
         let tokens = tokenize(&args(&["--=value"]));
@@ -144,7 +134,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_short_flag() {
         let tokens = tokenize(&args(&["-v"]));
@@ -156,7 +145,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_short_flag_with_value() {
         let tokens = tokenize(&args(&["-o=json"]));
@@ -168,7 +156,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_short_flag_empty_value() {
         let tokens = tokenize(&args(&["-o="]));
@@ -180,25 +167,21 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn test_short_cluster() {
         let tokens = tokenize(&args(&["-vvv"]));
         assert_eq!(tokens, vec![Token::ShortCluster(vec!['v', 'v', 'v'])]);
     }
-
     #[test]
     fn test_short_cluster_mixed() {
         let tokens = tokenize(&args(&["-abc"]));
         assert_eq!(tokens, vec![Token::ShortCluster(vec!['a', 'b', 'c'])]);
     }
-
     #[test]
     fn test_end_of_options() {
         let tokens = tokenize(&args(&["--"]));
         assert_eq!(tokens, vec![Token::EndOfOptions]);
     }
-
     #[test]
     fn test_after_end_of_options() {
         let tokens = tokenize(&args(&["--", "--verbose"]));
@@ -207,7 +190,6 @@ mod tests {
             vec![Token::EndOfOptions, Token::Positional(s("--verbose")),]
         );
     }
-
     #[test]
     fn test_after_end_of_options_multiple() {
         let tokens = tokenize(&args(&["--", "-v", "--flag=val", "pos"]));
@@ -221,43 +203,36 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_positional() {
         let tokens = tokenize(&args(&["example.com"]));
         assert_eq!(tokens, vec![Token::Positional(s("example.com"))]);
     }
-
     #[test]
     fn test_negative_number() {
         let tokens = tokenize(&args(&["-42"]));
         assert_eq!(tokens, vec![Token::Positional(s("-42"))]);
     }
-
     #[test]
     fn test_negative_number_float() {
         let tokens = tokenize(&args(&["-3.14"]));
         assert_eq!(tokens, vec![Token::Positional(s("-3.14"))]);
     }
-
     #[test]
     fn test_single_dash() {
         let tokens = tokenize(&args(&["-"]));
         assert_eq!(tokens, vec![Token::Positional(s("-"))]);
     }
-
     #[test]
     fn test_empty_string() {
         let tokens = tokenize(&args(&[""]));
         assert_eq!(tokens, vec![Token::Positional(s(""))]);
     }
-
     #[test]
     fn test_empty_args() {
         let tokens = tokenize(&args(&[]));
         assert!(tokens.is_empty());
     }
-
     #[test]
     fn test_mixed() {
         let tokens = tokenize(&args(&[
@@ -289,7 +264,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_mixed_with_eoo() {
         let tokens = tokenize(&args(&[
@@ -316,7 +290,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_realistic_command() {
         let tokens = tokenize(&args(&[

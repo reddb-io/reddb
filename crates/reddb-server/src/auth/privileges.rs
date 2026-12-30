@@ -32,7 +32,6 @@ impl Action {
             _ => None,
         }
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Select => "SELECT",
@@ -77,7 +76,6 @@ impl Resource {
             },
         }
     }
-
     pub fn covers(&self, requested: &Resource) -> bool {
         match (self, requested) {
             (Resource::Database, _) => true,
@@ -143,11 +141,9 @@ impl Grant {
             columns: None,
         }
     }
-
     pub fn gives_access(&self) -> bool {
         self.actions.iter().any(|action| *action != Action::Unmask)
     }
-
     pub fn authorises(&self, action: Action, resource: &Resource, tenant: Option<&str>) -> bool {
         if self.tenant.as_deref() != tenant {
             return false;
@@ -160,7 +156,6 @@ impl Grant {
         }
         self.actions.contains(&action) || self.actions.contains(&Action::All)
     }
-
     pub fn authorises_column(
         &self,
         action: Action,
@@ -283,7 +278,6 @@ pub fn check_grant(
     if grants.user_grants.iter().any(scan) || grants.public_grants.iter().any(scan) {
         return Ok(());
     }
-
     Err(AuthzError::PermissionDenied {
         action,
         resource: resource.clone(),
@@ -309,11 +303,9 @@ impl PermissionCache {
         }
         Self { entries }
     }
-
     pub fn allows(&self, resource: &Resource, action: Action) -> bool {
         self.entries.contains_key(&(resource.clone(), action))
     }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -338,14 +330,12 @@ fn concrete_actions(set: &BTreeSet<Action>) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn t(name: &str) -> Resource {
         Resource::Table {
             schema: None,
             table: name.into(),
         }
     }
-
     fn grant_for(user: &str, res: Resource, action: Action) -> Grant {
         Grant::single(
             GrantPrincipal::User(UserId::platform(user)),
@@ -356,7 +346,6 @@ mod tests {
             None,
         )
     }
-
     fn ctx<'a>(user: &'a str, role: Role) -> AuthzContext<'a> {
         AuthzContext {
             principal: user,
@@ -364,7 +353,6 @@ mod tests {
             tenant: None,
         }
     }
-
     #[test]
     fn admin_bypasses_every_check() {
         let view = GrantsView {
@@ -374,7 +362,6 @@ mod tests {
         let ctx = ctx("root", Role::Admin);
         assert!(check_grant(&ctx, Action::Delete, &t("anything"), &view).is_ok());
     }
-
     #[test]
     fn legacy_fallback_when_no_grants_exist() {
         let view = GrantsView {
@@ -385,7 +372,6 @@ mod tests {
         assert!(check_grant(&ctx("alice", Role::Read), Action::Insert, &t("u"), &view).is_err());
         assert!(check_grant(&ctx("bob", Role::Write), Action::Insert, &t("u"), &view).is_ok());
     }
-
     #[test]
     fn user_grant_allows_action() {
         let g = grant_for("alice", t("orders"), Action::Select);
@@ -415,7 +401,6 @@ mod tests {
         )
         .is_err());
     }
-
     #[test]
     fn schema_grant_covers_tables_in_schema() {
         let g = Grant::single(
@@ -441,7 +426,6 @@ mod tests {
         };
         assert!(check_grant(&ctx("alice", Role::Read), Action::Select, &bad, &view).is_err());
     }
-
     #[test]
     fn public_grant_applies_to_everyone() {
         let g = Grant::single(
@@ -464,7 +448,6 @@ mod tests {
         )
         .is_ok());
     }
-
     #[test]
     fn all_action_authorises_everything() {
         let mut actions = BTreeSet::new();
@@ -493,7 +476,6 @@ mod tests {
             assert!(check_grant(&ctx("alice", Role::Read), a, &t("orders"), &view).is_ok());
         }
     }
-
     #[test]
     fn cross_tenant_grant_does_not_match() {
         let g = Grant::single(
@@ -514,7 +496,6 @@ mod tests {
         ctx.tenant = Some("acme");
         assert!(check_grant(&ctx, Action::Select, &t("orders"), &view).is_ok());
     }
-
     #[test]
     fn permission_cache_expands_all() {
         let mut actions = BTreeSet::new();
@@ -535,7 +516,6 @@ mod tests {
         assert!(cache.allows(&t("orders"), Action::Delete));
         assert!(!cache.allows(&t("nope"), Action::Select));
     }
-
     #[test]
     fn resource_table_from_dotted_name() {
         let r = Resource::table_from_name("public.users");
@@ -555,7 +535,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn database_grant_covers_anything() {
         let g = Grant::single(
@@ -578,7 +557,6 @@ mod tests {
         )
         .is_ok());
     }
-
     #[test]
     fn unmask_is_explicit_and_supports_column_scoping() {
         let mut all_actions = BTreeSet::new();
@@ -595,7 +573,6 @@ mod tests {
         };
         assert!(!grant_all.authorises(Action::Unmask, &t("users"), None));
         assert!(!grant_all.authorises_column(Action::Unmask, &t("users"), "email", None));
-
         let mut col_unmask = grant_for("alice", t("users"), Action::Unmask);
         col_unmask.columns = Some(vec!["email".into()]);
         assert!(col_unmask.authorises_column(Action::Unmask, &t("users"), "EMAIL", None));

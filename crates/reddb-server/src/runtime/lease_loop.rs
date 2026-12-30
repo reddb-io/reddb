@@ -278,7 +278,6 @@ pub fn start_prepared_lease_loop(
     lifecycle.try_acquire()?;
     let lifecycle_for_runtime = Arc::clone(&lifecycle);
     let _ = runtime.set_lease_lifecycle(lifecycle_for_runtime);
-
     spawn_refresh_thread(runtime.clone(), lifecycle);
     Ok(())
 }
@@ -436,7 +435,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
         "lease-refresh".to_string(),
         Instant::now() + lifecycle.refresh_delay(),
     );
-
     let wheel_for_handler = Arc::clone(&wheel);
     let _ = thread::Builder::new()
         .name("reddb-lease-refresh".into())
@@ -447,7 +445,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
                     let _ = lifecycle.release();
                     return false;
                 }
-
                 if lifecycle.refresh().is_err() {
                     return false;
                 }
@@ -584,11 +581,8 @@ fn lease_holder_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::storage::backend::{AtomicRemoteBackend as _, RemoteBackend as _};
-
     struct IgnoresPreconditions(crate::storage::backend::LocalBackend);
-
     impl crate::storage::backend::RemoteBackend for IgnoresPreconditions {
         fn name(&self) -> &str {
             "ignores-preconditions"
@@ -617,7 +611,6 @@ mod tests {
             self.0.list(prefix)
         }
     }
-
     impl crate::storage::backend::AtomicRemoteBackend for IgnoresPreconditions {
         fn object_version(
             &self,
@@ -648,7 +641,6 @@ mod tests {
             self.0.delete(key)
         }
     }
-
     #[test]
     fn conditional_write_self_test_accepts_cas_and_rejects_ignored_preconditions() {
         let root = tempfile::tempdir().unwrap();
@@ -660,7 +652,6 @@ mod tests {
         let err = verify_conditional_writes(&ignoring, &key).expect_err("must refuse");
         assert!(err.to_string().contains("cannot fence"));
     }
-
     #[test]
     fn lease_required_parses_truthy_values() {
         unsafe {
@@ -684,7 +675,6 @@ mod tests {
         }
         assert!(!lease_required());
     }
-
     #[test]
     fn ttl_defaults_to_60_when_unset() {
         unsafe {
@@ -692,7 +682,6 @@ mod tests {
         }
         assert_eq!(lease_ttl_secs(), 60);
     }
-
     #[test]
     fn ttl_rejects_zero_and_negative() {
         unsafe {
@@ -711,7 +700,6 @@ mod tests {
             std::env::remove_var("RED_LEASE_TTL_SECS");
         }
     }
-
     #[test]
     fn holder_id_falls_back_when_no_env() {
         unsafe {
@@ -721,7 +709,6 @@ mod tests {
         assert!(id.contains('-'));
         assert!(!id.is_empty());
     }
-
     #[test]
     fn holder_id_uses_explicit_when_set() {
         unsafe {

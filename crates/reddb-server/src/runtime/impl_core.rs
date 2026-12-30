@@ -222,7 +222,6 @@ pub(super) fn intent_lock_modes_for(
     let is = Some((IntentShared, IntentShared));
     let ix = Some((IntentExclusive, IntentExclusive));
     let ex = Some((IntentExclusive, Exclusive));
-
     match expr {
         Q::Table(_)
         | Q::Join(_)
@@ -341,7 +340,6 @@ impl RedDBRuntime {
         let _scope_guard = ScopeOverrideGuard::install(scope);
         self.execute_query(query)
     }
-
     pub fn execute_query(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
         super::execution_watchdog::label_current_execution(|| redact_sql_for_slow_log(query));
         let started = std::time::Instant::now();
@@ -352,21 +350,18 @@ impl RedDBRuntime {
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
-
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn exec(&self, query: &str) -> RuntimeQueryResult {
         self.execute_query(query)
             .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
-
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
         self.execute_query_with_params(query, params)
             .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
     }
-
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn exec_err(&self, query: &str) -> RedDBError {
@@ -375,19 +370,16 @@ impl RedDBRuntime {
             Ok(res) => panic!("{query} {res:?}"),
         }
     }
-
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn rows(&self, query: &str) -> Vec<UnifiedRecord> {
         self.exec(query).result.records
     }
-
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn mem() -> Self {
         Self::in_memory().unwrap()
     }
-
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn temp_persistent(file: &str) -> (tempfile::TempDir, Self) {
@@ -395,7 +387,6 @@ impl RedDBRuntime {
         let rt = Self::with_options(RedDBOptions::persistent(dir.path().join(file))).unwrap();
         (dir, rt)
     }
-
     pub fn execute_query_with_params(
         &self,
         query: &str,
@@ -415,7 +406,6 @@ impl RedDBRuntime {
             .collect::<RedDBResult<Vec<_>>>()?;
         self.execute_bound_params(query, &bound)
     }
-
     pub(super) fn execute_bound_params(
         &self,
         query: &str,
@@ -437,7 +427,6 @@ impl RedDBRuntime {
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
-
     pub fn execute_prepared_query(
         &self,
         query: &str,
@@ -445,7 +434,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.execute_prepared(query, expr, None)
     }
-
     pub(super) fn execute_prepared(
         &self,
         query: &str,
@@ -476,7 +464,6 @@ impl RedDBRuntime {
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
-
     fn take_short_way(
         &self,
         query: &str,
@@ -499,7 +486,6 @@ impl RedDBRuntime {
             .or_else(|| self.try_fast_param_insert(query, values))
             .or_else(|| self.try_fast_param_update(query, values))
     }
-
     pub(crate) fn in_statement_scope<T>(
         &self,
         query: &str,
@@ -515,7 +501,6 @@ impl RedDBRuntime {
             Err(message) => Err(RedDBError::Query(message)),
         }
     }
-
     fn finish_query_lifecycle(
         &self,
         query: &str,
@@ -566,7 +551,6 @@ impl RedDBRuntime {
         }
         result
     }
-
     fn bind_query_params(&self, query: &str, params: &[Value]) -> RedDBResult<QueryExpr> {
         let (parsed, vectors) = self.parameterized_query_ast(query)?;
         crate::storage::query::user_params::bind_with_vectors(&parsed, &vectors, params).map_err(
@@ -576,7 +560,6 @@ impl RedDBRuntime {
             },
         )
     }
-
     fn emit_control_events(
         &self,
         specs: &[QueryControlEventSpec],
@@ -595,7 +578,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn execute_query_with_params_inner(
         &self,
         query: &str,
@@ -631,7 +613,6 @@ impl RedDBRuntime {
         let bound = self.bind_query_params(query, params)?;
         self.execute_bound_query_expr_in_frame(query, bound)
     }
-
     fn parameterized_query_ast(&self, query: &str) -> RedDBResult<(QueryExpr, VectorBindings)> {
         use crate::storage::query::planner::{CachedPlan, QueryPlan};
         let word = reddb_rql::modes::detect::split_command_word(query).0;
@@ -661,7 +642,6 @@ impl RedDBRuntime {
         self.inner.query_cache.write().insert(key, entry);
         Ok((parsed, vectors))
     }
-
     fn execute_bound_query_expr_in_frame(
         &self,
         query: &str,
@@ -691,7 +671,6 @@ impl RedDBRuntime {
         };
         self.dispatch_expr(expr, query, mode)
     }
-
     pub fn causal_session(&self) -> CausalSession {
         CausalSession {
             runtime: self.clone(),
@@ -699,7 +678,6 @@ impl RedDBRuntime {
             wait_timeout: Duration::from_secs(5),
         }
     }
-
     pub fn wait_for_bookmark(
         &self,
         bookmark: &CausalBookmark,
@@ -708,7 +686,6 @@ impl RedDBRuntime {
         self.wait_for_causal_replay(bookmark, timeout)?
             .map_err(RedDBError::invalid_op)
     }
-
     pub fn wait_for_lsn(
         &self,
         target_lsn: u64,
@@ -717,7 +694,6 @@ impl RedDBRuntime {
         let bookmark = CausalBookmark::new(self.current_replication_term(), target_lsn);
         self.wait_for_causal_replay(&bookmark, timeout)
     }
-
     pub(crate) fn wait_for_causal_replay(
         &self,
         bookmark: &CausalBookmark,
@@ -726,7 +702,6 @@ impl RedDBRuntime {
         use super::impl_replica_loop::ReplicaReplayWatermark;
         use crate::replication::logical::BookmarkWaitError as Bwe;
         use crate::replication::lsn_wait::{LsnWatermark, WaitParkOutcome};
-
         let check_rebootstrap = || -> RedDBResult<()> {
             crate::bail_if!(
                 self.is_rebootstrapping(),
@@ -735,7 +710,6 @@ impl RedDBRuntime {
             Ok(())
         };
         check_rebootstrap()?;
-
         let from_wm = |wm: LsnWatermark| ReplicaReplayWatermark {
             term: wm.term,
             first_lsn: wm.first_lsn,
@@ -763,7 +737,6 @@ impl RedDBRuntime {
             }
             None
         };
-
         let deadline = Instant::now() + timeout;
         let registry = &self.inner.replica_watermark_signal;
         loop {
@@ -827,7 +800,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn execute_statement_by_text(&self, query: &str) -> RedDBResult<Option<RuntimeQueryResult>> {
         use super::{
             analytics_source_catalog as asc, metric_descriptor_catalog as mdc,
@@ -894,7 +866,6 @@ impl RedDBRuntime {
         }
         Ok(None)
     }
-
     fn execute_table_expr(
         &self,
         table: TableQuery,
@@ -992,7 +963,6 @@ impl RedDBRuntime {
             },
         ))
     }
-
     fn dispatch_common_expr(
         &self,
         expr: QueryExpr,
@@ -1120,7 +1090,6 @@ impl RedDBRuntime {
             other => CommonDispatch::Unhandled(other),
         }
     }
-
     fn execute_set_config(&self, query: &str, key: &str, value: &Value) -> CommonDispatch {
         use super::{
             control_events_retention as cer, durability_setting as ds,
@@ -1238,7 +1207,6 @@ impl RedDBRuntime {
             "set",
         )))
     }
-
     fn execute_show_config(
         &self,
         query: &str,
@@ -1339,7 +1307,6 @@ impl RedDBRuntime {
         }
         Ok(select(result))
     }
-
     fn abort_commit_tx<G>(
         &self,
         conn_id: u64,
@@ -1363,7 +1330,6 @@ impl RedDBRuntime {
         undo?;
         Err(err)
     }
-
     fn commit_transaction(&self, conn_id: u64) -> RedDBResult<Option<u64>> {
         let has_vault_writes = self
             .inner
@@ -1473,7 +1439,6 @@ impl RedDBRuntime {
         }
         Ok(Some(ctx.xid))
     }
-
     fn execute_transaction_control(
         &self,
         query: &str,
@@ -1561,7 +1526,6 @@ impl RedDBRuntime {
             kind,
         ))
     }
-
     fn execute_create_view(
         &self,
         query: &str,
@@ -1656,7 +1620,6 @@ impl RedDBRuntime {
             "create_view",
         )))
     }
-
     fn execute_refresh_materialized_view(&self, query: &str, name: &str) -> CommonDispatch {
         try_early!(self.check_write(WriteKind::Maintenance));
         let (view, owner) = try_early!(self.materialized_view_to_refresh(name));
@@ -1753,7 +1716,6 @@ impl RedDBRuntime {
             "refresh_materialized_view",
         )))
     }
-
     fn execute_maintenance_command(
         &self,
         query: &str,
@@ -1871,7 +1833,6 @@ impl RedDBRuntime {
             kind,
         ))
     }
-
     fn dispatch_runtime_only_expr(
         &self,
         expr: QueryExpr,
@@ -2301,7 +2262,6 @@ impl RedDBRuntime {
         };
         CommonDispatch::Done(res)
     }
-
     #[inline(never)]
     pub(super) fn execute_query_inner(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
         use super::statement_frame as sf;
@@ -2359,10 +2319,8 @@ impl RedDBRuntime {
                 return Ok(result);
             }
         }
-
         #[cfg(test)]
         RESULT_CACHE_MISS_EXECUTIONS.with(|count| count.set(count.get() + 1));
-
         let prepared = match transaction {
             Some(cmd) => sf::PreparedStatement {
                 expr: Q::TransactionControl(cmd),
@@ -2374,7 +2332,6 @@ impl RedDBRuntime {
         let _query_budget = super::query_budget::is_materialized_read(&expr)
             .then(|| self.query_budget_scope())
             .transpose()?;
-
         let cache_scopes = query_expr_result_cache_scopes(&expr);
         let cache_range = frame
             .can_read_result_cache()
@@ -2405,7 +2362,6 @@ impl RedDBRuntime {
                 return Err(err);
             }
         };
-
         let changes_accounts = matches!(
             expr,
             Q::Grant(_)
@@ -2459,7 +2415,6 @@ impl RedDBRuntime {
         }
         query_result
     }
-
     pub fn execute_query_expr(&self, expr: QueryExpr) -> RedDBResult<RuntimeQueryResult> {
         let frame = super::statement_frame::StatementExecutionFrame::build(
             self,
@@ -2467,17 +2422,14 @@ impl RedDBRuntime {
         )?;
         let _frame_guards = frame.install(self);
         let expr = self.rewrite_view_refs(expr)?;
-
         self.validate_model_operations_before_auth(&expr)?;
         if let Err(err) = self.check_query_privilege(&expr) {
             crate::bail!(Query, "permission denied: {err}");
         }
-
         frame.release_snapshot_for_maintenance(&expr);
         let statement = query_expr_name(&expr);
         self.dispatch_expr(expr, statement, detect_mode(statement))
     }
-
     pub(super) fn validate_model_operations_before_auth(
         &self,
         expr: &QueryExpr,
@@ -2486,7 +2438,6 @@ impl RedDBRuntime {
         use reddb_rql::ast::KvCommand as K;
         use CollectionModel as M;
         use QueryExpr as Q;
-
         if !matches!(
             expr,
             Q::Table(_)
@@ -2498,7 +2449,6 @@ impl RedDBRuntime {
             self.check_transaction_write()?;
         }
         self.validate_vault_table_access(expr)?;
-
         let (sys_check, name, expected_model) = match expr {
             Q::DropTable(q) => (true, q.name.as_str(), Some(M::TABLE)),
             Q::DropGraph(q) => (true, q.name.as_str(), Some(M::GRAPH)),
@@ -2570,11 +2520,9 @@ impl RedDBRuntime {
         }
         polymorphic_resolver::ensure_model_match(expected_model, actual_model)
     }
-
     pub fn has_views(&self) -> bool {
         self.inner.views.read().values().any(|v| !v.materialized)
     }
-
     pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
         let expr = self.resolve_keyword_columns(expr);
         self.refuse_lifetime_fields(&expr)?;
@@ -2585,7 +2533,6 @@ impl RedDBRuntime {
         nesting::check_views(&expr, &views).map_err(RedDBError::Query)?;
         Ok(self.rewrite_view_refs_inner(&views, expr))
     }
-
     fn replace_views_in_join(
         &self,
         views: &nesting::Views,
@@ -2617,12 +2564,10 @@ impl RedDBRuntime {
             };
         }
     }
-
     fn view_body(&self, views: &nesting::Views, name: &str) -> Option<QueryExpr> {
         let view = views.get(name).filter(|v| !v.materialized)?;
         Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
     }
-
     pub(super) fn view_select(&self, name: &str) -> RedDBResult<Option<QueryExpr>> {
         let views = self.inner.views.read();
         let Some(view) = views.get(name) else {
@@ -2633,7 +2578,6 @@ impl RedDBRuntime {
             self.rewrite_view_refs_inner(&views, (*view.query).clone()),
         ))
     }
-
     fn rewrite_view_refs_inner(&self, views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
         match expr {
             QueryExpr::Table(mut tq) => {
@@ -2669,7 +2613,6 @@ impl RedDBRuntime {
             other => other,
         }
     }
-
     fn run_table_query(&self, table: &TableQuery) -> RedDBResult<UnifiedResult> {
         execute_runtime_table_query(
             &self.inner.db.snapshot(),
@@ -2677,7 +2620,6 @@ impl RedDBRuntime {
             Some(&self.inner.index_store),
         )
     }
-
     fn resolve_table_expr_subqueries(
         &self,
         mut table: TableQuery,
@@ -2773,7 +2715,6 @@ impl RedDBRuntime {
         }
         Ok(table)
     }
-
     pub(super) fn runs_as_statement(&self, query: &QueryExpr) -> bool {
         let QueryExpr::Table(table) = query else {
             return true;
@@ -2794,7 +2735,6 @@ impl RedDBRuntime {
                 .collection_contract_arc(&table.table)
                 .is_some_and(|c| super::virtual_columns::contract_has_virtual_generated_columns(&c))
     }
-
     fn materialize_subquery(&self, query: QueryExpr) -> RedDBResult<TableSource> {
         let result = self.execute_query_expr(query)?.result;
         super::materialization_limit::guard(&self.db(), "subquery", result.records.len())?;
@@ -2803,7 +2743,6 @@ impl RedDBRuntime {
         let rows = recursive_cte_values(result, columns.len())?;
         Ok(TableSource::Values { columns, rows })
     }
-
     fn materialize_unnest(
         &self,
         column: String,
@@ -2849,7 +2788,6 @@ impl RedDBRuntime {
             .collect();
         Ok(TableSource::Values { columns, rows })
     }
-
     fn materialize_recursive_cte(
         &self,
         name: String,
@@ -2912,7 +2850,6 @@ impl RedDBRuntime {
         );
         Ok(TableSource::Values { columns, rows })
     }
-
     fn reads_row_in_subquery(&self, table: &TableQuery) -> bool {
         let scopes = table_scopes(table);
         table
@@ -2924,7 +2861,6 @@ impl RedDBRuntime {
             }))
             .any(|expr| self.reads_outer_row(expr, &scopes))
     }
-
     fn filter_values_by_row(
         &self,
         table: &mut TableQuery,
@@ -2958,7 +2894,6 @@ impl RedDBRuntime {
         table.filter = None;
         Ok(())
     }
-
     fn project_values_by_row(
         &self,
         table: &TableQuery,
@@ -3038,7 +2973,6 @@ impl RedDBRuntime {
             (table.limit, table.offset, table.distinct);
         Ok(output)
     }
-
     pub(super) fn resolve_select_expr_subqueries(
         &self,
         expr: QueryExpr,
@@ -3065,7 +2999,6 @@ impl RedDBRuntime {
             other => Ok(other),
         }
     }
-
     pub(super) fn resolve_expr_subqueries(
         &self,
         mut expr: RqlExpr,
@@ -3148,7 +3081,6 @@ impl RedDBRuntime {
         }
         Ok(expr)
     }
-
     pub(super) fn execute_expr_subquery_values(
         &self,
         subquery: reddb_rql::ast::ExprSubquery,
@@ -3174,7 +3106,6 @@ impl RedDBRuntime {
         };
         first_column_values(result)
     }
-
     fn execute_materialized_graph(
         &self,
         query: &str,
@@ -3210,7 +3141,6 @@ impl RedDBRuntime {
             result,
         ))
     }
-
     fn dispatch_expr(
         &self,
         expr: QueryExpr,
@@ -3248,7 +3178,6 @@ impl RedDBRuntime {
         }
         Ok(result)
     }
-
     fn execute_table_function(
         &self,
         table: &TableQuery,
@@ -3276,7 +3205,6 @@ impl RedDBRuntime {
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
-
     pub(crate) fn revive_versioned_updates_since(
         &self,
         conn_id: u64,
@@ -3329,12 +3257,10 @@ impl RedDBRuntime {
         }
         Ok(reverted)
     }
-
     fn explain_as_rows(&self, raw_query: &str, inner_sql: &str) -> RedDBResult<RuntimeQueryResult> {
         let explain = self.explain_query(inner_sql)?;
         self.explain_as_rows_from_explain(raw_query, explain)
     }
-
     fn explain_with_params_as_rows(
         &self,
         raw_query: &str,
@@ -3344,7 +3270,6 @@ impl RedDBRuntime {
         let explain = self.explain_query_with_params(inner_sql, params)?;
         self.explain_as_rows_from_explain(raw_query, explain)
     }
-
     fn explain_as_rows_from_explain(
         &self,
         raw_query: &str,
@@ -3389,13 +3314,11 @@ impl RedDBRuntime {
             },
         ))
     }
-
     fn can_show_storage_metrics(&self, source: Option<&str>) -> bool {
         current_tenant().is_none()
             && source.is_none_or(|s| !self.is_rls_enabled(s))
             && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin)
     }
-
     fn explain_analyze_vector_as_rows(
         &self,
         raw_query: &str,
@@ -3457,13 +3380,11 @@ impl RedDBRuntime {
             },
         ))
     }
-
     fn is_document_source(&self, source: &str) -> bool {
         self.db()
             .collection_contract_arc(source)
             .is_some_and(|c| c.declared_model == CollectionModel::Document)
     }
-
     fn explain_analyze_count_as_rows(
         &self,
         raw_query: &str,
@@ -3545,7 +3466,6 @@ impl RedDBRuntime {
         execution.engine = "runtime-explain-analyze";
         Ok(execution)
     }
-
     fn explain_analyze_select_with_explain_as_rows(
         &self,
         raw_query: &str,
@@ -3614,7 +3534,6 @@ impl RedDBRuntime {
             },
         ))
     }
-
     fn explain_analyze_select_or_count(
         &self,
         raw_query: &str,
@@ -3631,7 +3550,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn explain_analyze_with_params_as_rows(
         &self,
         raw_query: &str,
@@ -3650,7 +3568,6 @@ impl RedDBRuntime {
             self.explain_query_expr(inner_sql, detect_mode(inner_sql), e.clone(), Vec::new())
         })
     }
-
     fn explain_analyze_as_rows(
         &self,
         raw_query: &str,
@@ -4012,7 +3929,6 @@ mod declared_model_validation_tests {
     use super::*;
     use crate::storage::no_malloc_hot_paths::measure_allocations;
     use reddb_rql::ast::KvCommand;
-
     fn get(collection: &str) -> QueryExpr {
         QueryExpr::KvCommand(KvCommand::Get {
             model: CollectionModel::KV,
@@ -4020,17 +3936,14 @@ mod declared_model_validation_tests {
             key: "item".into(),
         })
     }
-
     fn rt_declared() -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.exec("KV PUT declared.item = 1");
         rt
     }
-
     fn check(rt: &RedDBRuntime, coll: &str) -> RedDBResult<()> {
         rt.validate_model_operations_before_auth(&get(coll))
     }
-
     #[test]
     fn declared_model_validation_keeps_mismatches_and_observes_contract_changes() {
         let rt = rt_declared();
@@ -4049,7 +3962,6 @@ mod declared_model_validation_tests {
             );
         }
     }
-
     #[test]
     fn declared_model_validation_preserves_legacy_inference_and_missing_collections() {
         let rt = RedDBRuntime::mem();
@@ -4073,7 +3985,6 @@ mod declared_model_validation_tests {
             .contains("model mismatch: expected kv, got table"));
         check(&rt, "missing").unwrap();
     }
-
     #[test]
     fn declared_model_validation_does_not_treat_orphan_contracts_as_collections() {
         let rt = rt_declared();
@@ -4085,7 +3996,6 @@ mod declared_model_validation_tests {
         assert!(db.store().get_collection("orphan").is_none());
         check(&rt, "orphan").unwrap();
     }
-
     #[test]
     fn declared_model_validation_allocates_nothing_with_unrelated_collections() {
         let rt = rt_declared();
@@ -4109,7 +4019,6 @@ mod declared_model_validation_tests {
 #[cfg(test)]
 mod multibyte_sql_tests {
     use super::*;
-
     #[test]
     fn explain_analyze_prefix_ignores_multibyte_text_at_the_keyword_boundary() {
         for pad in 0..16 {
@@ -4125,7 +4034,6 @@ mod multibyte_sql_tests {
             Some("DELETE FROM t")
         );
     }
-
     #[test]
     fn multibyte_sql_never_panics_execute_query() {
         let rt = RedDBRuntime::mem();
@@ -4152,11 +4060,9 @@ mod multibyte_sql_tests {
 #[cfg(test)]
 mod inline_graph_tvf_tests {
     use super::*;
-
     fn scopes_for(sql: &str) -> HashSet<String> {
         query_expr_result_cache_scopes(&reddb_rql::parser::parse(sql).unwrap().query)
     }
-
     #[test]
     fn inline_tvf_cache_scopes_include_source_collections() {
         let scopes = scopes_for(
@@ -4164,13 +4070,11 @@ mod inline_graph_tvf_tests {
         );
         assert!(scopes.contains("hosts") && scopes.contains("links"));
     }
-
     #[test]
     fn graph_collection_tvf_cache_scope_is_graph_argument() {
         let scopes = scopes_for("SELECT * FROM components(g)");
         assert!(scopes.contains("g") && scopes.contains("\0any"));
     }
-
     #[test]
     fn universal_source_scopes_every_collection() {
         for sql in [
@@ -4183,7 +4087,6 @@ mod inline_graph_tvf_tests {
         assert!(scopes_for("SELECT 1").is_empty());
         assert!(scopes_for("SELECT CURRENT_TENANT()").is_empty());
     }
-
     #[test]
     fn abstract_degree_centrality_counts_undirected_endpoints() {
         let nodes = ["a", "b", "c"].map(str::to_string).to_vec();
@@ -4201,7 +4104,6 @@ mod inline_graph_tvf_tests {
 #[cfg(test)]
 mod query_lifecycle_telemetry_tests {
     use super::*;
-
     #[test]
     fn failed_queries_do_not_enter_the_select_histogram() {
         let rt = RedDBRuntime::mem();
@@ -4213,14 +4115,12 @@ mod query_lifecycle_telemetry_tests {
                 .map_or(0, |h| h.count)
         };
         let (before_select, before_internal) = (count("select"), count("internal"));
-
         assert!(rt.execute_query("INSERT INTO").is_err());
         assert!(rt
             .execute_query_with_params("UPDATE latency_probe SET n = $2", &[Value::Integer(1)])
             .is_err());
         assert_eq!(count("select"), before_select);
         assert_eq!(count("internal"), before_internal + 2);
-
         rt.exec("SELECT n FROM latency_probe");
         assert_eq!(count("select"), before_select + 1);
     }
@@ -4229,9 +4129,7 @@ mod query_lifecycle_telemetry_tests {
 #[cfg(test)]
 mod result_cache_execution_tests {
     use super::*;
-
     const QUERY: &str = "SELECT SUM(n) AS n FROM result_cache_probe";
-
     fn runtime_with_rows(cache_enabled: bool) -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE result_cache_probe (id INT, n INT)");
@@ -4241,14 +4139,12 @@ mod result_cache_execution_tests {
         ));
         rt
     }
-
     fn aggregate_value(rt: &RedDBRuntime) -> i64 {
         match rt.rows(QUERY)[0].get("n") {
             Some(Value::Integer(value)) => *value,
             other => panic!("{other:?}"),
         }
     }
-
     fn assert_miss_then_hit(rt: &RedDBRuntime, expected: i64) {
         reset_result_cache_miss_executions();
         let before = rt.result_cache_metrics();
@@ -4259,12 +4155,10 @@ mod result_cache_execution_tests {
         assert_eq!(result_cache_miss_executions(), 1);
         assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
     }
-
     #[test]
     fn hot_hit_bypasses_query_execution_pipeline() {
         assert_miss_then_hit(&runtime_with_rows(true), 60);
     }
-
     #[test]
     fn disabled_cache_executes_every_read() {
         let rt = runtime_with_rows(false);
@@ -4275,7 +4169,6 @@ mod result_cache_execution_tests {
         assert_eq!(result_cache_miss_executions(), 2);
         assert_eq!(rt.result_cache_metrics(), before);
     }
-
     #[test]
     fn table_write_forces_one_reexecution_then_hits_again() {
         let rt = runtime_with_rows(true);
@@ -4291,22 +4184,18 @@ mod security_gate_tests {
     use super::*;
     use crate::auth::store::AuthStore;
     use crate::auth::{AuthConfig, Role};
-
     struct IdentityGuard(bool);
-
     impl IdentityGuard {
         fn install(username: &str, role: Role) -> Self {
             set_current_auth_identity(username.to_string(), role);
             Self(false)
         }
-
         fn scoped(tenant: &str, username: &str, role: Role) -> Self {
             set_current_auth_principal(UserId::scoped(tenant, username), role);
             set_current_tenant(tenant.to_string());
             Self(true)
         }
     }
-
     impl Drop for IdentityGuard {
         fn drop(&mut self) {
             clear_current_auth_identity();
@@ -4315,7 +4204,6 @@ mod security_gate_tests {
             }
         }
     }
-
     fn runtime_with_store(username: &str, role: Role) -> (RedDBRuntime, Arc<AuthStore>) {
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -4328,7 +4216,6 @@ mod security_gate_tests {
         rt.set_auth_store(Arc::clone(&store));
         (rt, store)
     }
-
     fn scoped_acme_admin() -> (RedDBRuntime, Arc<AuthStore>, IdentityGuard) {
         let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         store
@@ -4342,7 +4229,6 @@ mod security_gate_tests {
             IdentityGuard::scoped("acme", "admin", Role::Admin),
         )
     }
-
     fn assert_denied(username: &str, role: Role, sqls: &[&str], expected: &str) {
         let (rt, _) = runtime_with_store(username, role);
         let _id = IdentityGuard::install(username, role);
@@ -4350,15 +4236,12 @@ mod security_gate_tests {
             assert!(rt.exec_err(sql).to_string().contains(expected));
         }
     }
-
     fn assert_write_denied(sqls: &[&str]) {
         assert_denied("bob", Role::Write, sqls, "permission denied");
     }
-
     #[test]
     fn tenant_credential_cannot_override_credential_scope() {
         use crate::runtime::within_clause::{FieldOverride, ScopeOverride};
-
         let (rt, _, _id) = scoped_acme_admin();
         rt.exec("WITHIN TENANT 'acme' SELECT 1");
         for sql in [
@@ -4384,7 +4267,6 @@ mod security_gate_tests {
         rt.exec("ROLLBACK");
         clear_current_connection_id();
     }
-
     #[test]
     fn tenant_admin_sql_user_lifecycle_is_tenant_bounded() {
         let (rt, store, _id) = scoped_acme_admin();
@@ -4413,7 +4295,6 @@ mod security_gate_tests {
             assert!(store.get_user(Some("globex"), user).is_none());
         }
     }
-
     #[test]
     fn slow_log_redacts_user_password_statements() {
         for sql in [
@@ -4456,7 +4337,6 @@ mod security_gate_tests {
             "secret statement (SQL redacted)"
         );
     }
-
     #[test]
     fn b46b_parameterized_query_ast_bypasses_plan_cache_for_kv_and_large_mutations() {
         let rt = RedDBRuntime::mem();
@@ -4475,7 +4355,6 @@ mod security_gate_tests {
             .unwrap();
         assert_eq!(rt.inner.query_cache.read().stats().size, 1);
     }
-
     #[test]
     fn nested_reads_need_select_on_the_inner_table() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
@@ -4502,7 +4381,6 @@ mod security_gate_tests {
             assert!(rt.exec_err(sql).to_string().contains("permission denied"));
         }
     }
-
     #[test]
     fn policy_listings_are_self_or_policy_management() {
         let (rt, store) = runtime_with_store("ro", Role::Read);
@@ -4514,7 +4392,6 @@ mod security_gate_tests {
             .to_string()
             .contains("permission denied"));
     }
-
     #[test]
     fn secret_columns_stay_masked_for_readers_without_secret_read() {
         let (rt, store) = runtime_with_store("ro", Role::Read);
@@ -4531,12 +4408,10 @@ mod security_gate_tests {
         assert!(matches!(token_for("ro", Role::Read), Value::Secret(_)));
         assert!(matches!(token_for("root", Role::Admin), Value::Secret(_)));
     }
-
     #[test]
     fn store_wide_operations_need_the_admin_tier() {
         assert_write_denied(&["VACUUM", "SCRUB"]);
     }
-
     #[test]
     fn explain_needs_the_privilege_of_the_statement_it_plans() {
         let (rt, _) = runtime_with_store("ro", Role::Read);
@@ -4547,24 +4422,20 @@ mod security_gate_tests {
             .to_string()
             .contains("permission denied"));
     }
-
     #[test]
     fn copy_from_a_server_path_is_admin_only() {
         assert_write_denied(&["COPY leak FROM '/etc/hostname'"]);
     }
-
     #[test]
     fn vcs_history_rewrites_are_admin_only() {
         assert_write_denied(&["RESET HARD TO 'deadbeef'"]);
     }
-
     #[test]
     fn ai_provider_config_writes_are_admin_only() {
         assert_write_denied(&[
             "SET CONFIG ai.providers.openai.tokens.default.secret_ref = 'red.secret.aes_key'",
         ]);
     }
-
     #[test]
     fn engine_internal_vault_keys_are_not_writable_through_set_secret() {
         assert_denied(

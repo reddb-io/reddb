@@ -814,7 +814,6 @@ impl SsePromptState {
             stop_reason: None,
         }
     }
-
     fn feed_line(
         &mut self,
         line: &str,
@@ -856,7 +855,6 @@ impl SsePromptState {
         }
         Ok(false)
     }
-
     fn finish(self) -> RedDBResult<AiPromptResponse> {
         crate::bail_if!(
             self.chunks.is_empty(),
@@ -1097,11 +1095,9 @@ impl AiProvider {
             Self::Custom(name) => name.as_str(),
         }
     }
-
     fn env_prefix(&self) -> String {
         self.token().replace('-', "_").to_ascii_uppercase()
     }
-
     pub fn default_prompt_model(&self) -> &str {
         match self {
             Self::OpenAi | Self::Custom(_) | Self::OpenAiCompat | Self::RedRouter => {
@@ -1119,11 +1115,9 @@ impl AiProvider {
             Self::Local => "sentence-transformers/all-MiniLM-L6-v2",
         }
     }
-
     pub fn prompt_model_env_name(&self) -> String {
         format!("REDDB_{}_PROMPT_MODEL", self.env_prefix())
     }
-
     pub fn default_embedding_model(&self) -> &str {
         match self {
             Self::Ollama => "nomic-embed-text",
@@ -1134,7 +1128,6 @@ impl AiProvider {
             _ => DEFAULT_OPENAI_EMBEDDING_MODEL,
         }
     }
-
     pub fn default_api_base(&self) -> &str {
         match self {
             Self::OpenAi => DEFAULT_OPENAI_API_BASE,
@@ -1152,15 +1145,12 @@ impl AiProvider {
             Self::OpenAiCompat | Self::RedRouter => "",
         }
     }
-
     pub fn api_base_env_name(&self) -> String {
         format!("REDDB_{}_API_BASE", self.env_prefix())
     }
-
     pub fn default_key_env_name(&self) -> String {
         format!("REDDB_{}_API_KEY", self.env_prefix())
     }
-
     pub fn alias_key_env_name(&self, alias: &str) -> String {
         format!(
             "REDDB_{}_API_KEY_{}",
@@ -1168,12 +1158,10 @@ impl AiProvider {
             normalize_alias_token(alias)
         )
     }
-
     pub fn resolve_api_base(&self) -> String {
         env_non_empty(&self.api_base_env_name())
             .unwrap_or_else(|| self.default_api_base().to_string())
     }
-
     pub fn resolve_api_base_checked<F: Fn(&str) -> RedDBResult<Option<String>>>(
         &self,
         kv_getter: &F,
@@ -1196,19 +1184,15 @@ impl AiProvider {
         }
         Ok(endpoint)
     }
-
     pub fn requires_explicit_endpoint(&self) -> bool {
         matches!(self, Self::OpenAiCompat | Self::RedRouter | Self::Custom(_))
     }
-
     pub fn is_openai_compatible(&self) -> bool {
         !matches!(self, Self::Anthropic | Self::HuggingFace | Self::Local)
     }
-
     pub fn requires_api_key(&self) -> bool {
         !matches!(self, Self::Ollama | Self::Local)
     }
-
     pub fn supports_embeddings(&self) -> bool {
         Modalities::for_provider(self.token()).embed
     }
@@ -1849,7 +1833,6 @@ pub fn grpc_embeddings(runtime: &RedDBRuntime, payload: &JsonValue) -> RedDBResu
         AiProvider::Local => return grpc_embeddings_local(runtime, payload),
         _ => {}
     }
-
     let inputs = grpc_collect_embedding_inputs(runtime, payload)?;
     let model =
         resolve_embeddings_model_from_runtime(runtime, &provider, json_str(payload, "model"));
@@ -2181,13 +2164,11 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-
     fn exec_all(rt: &RedDBRuntime, qs: &[&str]) {
         for q in qs {
             rt.execute_query(q).expect(q);
         }
     }
-
     fn openai_payload(
         m: &str,
         t: Option<f32>,
@@ -2197,19 +2178,15 @@ pub(crate) mod tests {
     ) -> JsonValue {
         parse_val(&build_openai_prompt_payload(m, "hello", t, s, max, stream))
     }
-
     fn parse_val(s: &str) -> JsonValue {
         JsonValue::from(parse_json(s).expect(""))
     }
-
     fn kv0() -> impl Fn(&str) -> RedDBResult<Option<String>> {
         |_| Ok(None)
     }
-
     fn kv1<'a>(k: &'a str, v: &'a str) -> impl Fn(&str) -> RedDBResult<Option<String>> + 'a {
         move |key| Ok((key == k).then(|| v.to_string()))
     }
-
     fn kv_map<'a>(
         pairs: &'a [(&'a str, &'a str)],
     ) -> impl Fn(&str) -> RedDBResult<Option<String>> + 'a {
@@ -2220,7 +2197,6 @@ pub(crate) mod tests {
                 .map(|(_, v)| (*v).to_string()))
         }
     }
-
     fn resolve_key(
         p: &AiProvider,
         alias: Option<&str>,
@@ -2228,14 +2204,12 @@ pub(crate) mod tests {
     ) -> RedDBResult<String> {
         resolve_api_key(p, alias, kv_map(pairs))
     }
-
     fn with_env<T>(name: &str, value: &str, f: impl FnOnce() -> T) -> T {
         std::env::set_var(name, value);
         let out = f();
         std::env::remove_var(name);
         out
     }
-
     fn assert_err<T>(res: RedDBResult<T>, pipes: &str) {
         let Err(err) = res else {
             panic!("expected error")
@@ -2245,7 +2219,6 @@ pub(crate) mod tests {
             assert!(msg.contains(n), "expected {n} in {msg}");
         }
     }
-
     fn assert_prompt_resp(
         r: &AiPromptResponse,
         provider: &str,
@@ -2262,7 +2235,6 @@ pub(crate) mod tests {
         assert_eq!(r.total_tokens, usage.2);
         assert_eq!(r.stop_reason.as_deref(), Some(stop));
     }
-
     fn write_http(stream: &mut std::net::TcpStream, status_line: &str, body: &str) {
         let _ = write!(
             stream,
@@ -2270,7 +2242,6 @@ pub(crate) mod tests {
             body.len()
         );
     }
-
     fn prompt_req(api_base: &str, model: &str, prompt: &str, stream: bool) -> OpenAiPromptRequest {
         OpenAiPromptRequest {
             api_key: "key".into(),
@@ -2283,7 +2254,6 @@ pub(crate) mod tests {
             stream,
         }
     }
-
     fn chat_fixture() -> AiChatRequest {
         AiChatRequest {
             messages: vec![
@@ -2313,7 +2283,6 @@ pub(crate) mod tests {
             max_output_tokens: Some(256),
         }
     }
-
     #[derive(Default)]
     struct CapturedRequest {
         method: String,
@@ -2321,7 +2290,6 @@ pub(crate) mod tests {
         headers: Vec<(String, String)>,
         body: String,
     }
-
     fn parse_http_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
         let (mut buf, mut data) = ([0u8; 8192], Vec::new());
         while let Ok(read) = stream.read(&mut buf) {
@@ -2364,7 +2332,6 @@ pub(crate) mod tests {
         }
         CapturedRequest::default()
     }
-
     fn spawn_mock(
         status: u16,
         response_body: &'static str,
@@ -2387,7 +2354,6 @@ pub(crate) mod tests {
         });
         (format!("http://{addr}"), captured)
     }
-
     fn spawn_counting_embeddings() -> (String, Arc<AtomicUsize>) {
         const BODY: &str = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"choices":[{"message":{"role":"assistant","content":"hello"}}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
         let listener = TcpListener::bind("127.0.0.1:0").expect("");
@@ -2404,7 +2370,6 @@ pub(crate) mod tests {
         });
         (base, count)
     }
-
     pub(crate) fn runtime_with_counting_embeddings() -> (RedDBRuntime, Arc<AtomicUsize>) {
         let (base, count) = spawn_counting_embeddings();
         std::env::set_var("REDDB_VENICE_API_KEY", "synthetic");
@@ -2414,7 +2379,6 @@ pub(crate) mod tests {
         ));
         (rt, count)
     }
-
     #[test]
     fn openai_chat_uses_native_tool_wire_contract() {
         let json = parse_val(&build_openai_chat_payload("gpt-test", &chat_fixture()));
@@ -2424,7 +2388,6 @@ pub(crate) mod tests {
         assert_eq!(msgs[3]["tool_call_id"].as_str(), Some("call_1"));
         assert!(json["tools"].as_array().is_some());
     }
-
     #[test]
     fn anthropic_chat_uses_native_tool_wire_contract() {
         let json = parse_val(&build_anthropic_chat_payload(
@@ -2442,7 +2405,6 @@ pub(crate) mod tests {
             Some("call_1")
         );
     }
-
     #[test]
     fn native_provider_responses_preserve_structured_tool_calls() {
         let openai = parse_openai_chat_response(
@@ -2452,7 +2414,6 @@ pub(crate) mod tests {
         .expect("");
         assert_eq!(openai.tool_calls[0].name, "reddb_final_query");
         assert_eq!(openai.total_tokens, Some(14));
-
         let anthropic = parse_anthropic_chat_response(
             r#"{"model":"claude-test","content":[{"type":"tool_use","id":"tool_2","name":"reddb_query","input":{"sql":"SELECT 1","params":[],"purpose":"inspect"}}],"stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":3}}"#,
             "fallback",
@@ -2461,7 +2422,6 @@ pub(crate) mod tests {
         assert_eq!(anthropic.tool_calls[0].id, "tool_2");
         assert_eq!(anthropic.total_tokens, Some(11));
     }
-
     #[test]
     fn parse_openai_embedding_response_extracts_vectors() {
         let body = r#"{"object":"list","data":[{"object":"embedding","index":1,"embedding":[0.3,0.4]},{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":12,"total_tokens":12}}"#;
@@ -2472,13 +2432,11 @@ pub(crate) mod tests {
         assert_eq!(r.prompt_tokens, Some(12));
         assert_eq!(r.total_tokens, Some(12));
     }
-
     #[test]
     fn openai_error_message_extracts_nested_message() {
         let body = r#"{"error":{"message":"bad api key","type":"invalid_request_error"}}"#;
         assert_eq!(openai_error_message(body).as_deref(), Some("bad api key"));
     }
-
     #[test]
     fn parse_openai_prompt_response_extracts_text_and_usage() {
         let body = r#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Resumo pronto."}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#;
@@ -2492,7 +2450,6 @@ pub(crate) mod tests {
             "stop",
         );
     }
-
     #[test]
     fn parse_anthropic_prompt_response_extracts_text_and_usage() {
         let body = r#"{"id":"msg_1","model":"claude-3-5-haiku-latest","type":"message","content":[{"type":"text","text":"Action complete."}],"usage":{"input_tokens":11,"output_tokens":5},"stop_reason":"end_turn"}"#;
@@ -2507,7 +2464,6 @@ pub(crate) mod tests {
             "end_turn",
         );
     }
-
     #[test]
     fn resolve_api_key_prefers_new_vault_path_over_removed_paths() {
         let (p, a) = (AiProvider::OpenAi, "vault_unit_alias");
@@ -2523,7 +2479,6 @@ pub(crate) mod tests {
         );
         assert_eq!(k.expect(""), "vault-key");
     }
-
     #[test]
     fn resolve_api_key_rejects_removed_plaintext_config_path() {
         let p = AiProvider::Custom("cred1745legacy".into());
@@ -2536,7 +2491,6 @@ pub(crate) mod tests {
             &format!("{old}|{new}"),
         );
     }
-
     #[test]
     fn resolve_api_key_rejects_removed_vault_api_key_path() {
         let p = AiProvider::Custom("cred1745oldvault".into());
@@ -2549,7 +2503,6 @@ pub(crate) mod tests {
             &format!("{old}|{new}"),
         );
     }
-
     #[test]
     fn resolve_api_key_alias_token_overrides_default_per_request() {
         let p = AiProvider::OpenAi;
@@ -2564,7 +2517,6 @@ pub(crate) mod tests {
         );
         assert_eq!(resolve_key(&p, None, &pairs).expect(""), "default-token");
     }
-
     #[test]
     fn ai_api_secret_path_uses_providers_tokens_shape() {
         let p = AiProvider::OpenAi;
@@ -2577,7 +2529,6 @@ pub(crate) mod tests {
             "red.secret.ai.providers.openai.tokens.prod"
         );
     }
-
     #[test]
     fn resolve_api_key_uses_default_vault_secret_path() {
         let p = AiProvider::OpenAi;
@@ -2587,7 +2538,6 @@ pub(crate) mod tests {
             "default-vault-key"
         );
     }
-
     #[test]
     fn resolve_api_key_uses_env_when_no_vault_entry() {
         let p = AiProvider::Custom("cred1270envonly".into());
@@ -2596,7 +2546,6 @@ pub(crate) mod tests {
         });
         assert_eq!(res.expect(""), "env-fallback-key");
     }
-
     #[test]
     fn resolve_api_key_prefers_vault_over_env() {
         let p = AiProvider::Custom("cred1270both".into());
@@ -2606,7 +2555,6 @@ pub(crate) mod tests {
         });
         assert_eq!(res.expect(""), "vault-managed-key");
     }
-
     #[test]
     fn resolve_api_key_alias_prefers_vault_over_env() {
         let p = AiProvider::Custom("cred1270alias".into());
@@ -2616,7 +2564,6 @@ pub(crate) mod tests {
         });
         assert_eq!(res.expect(""), "vault-alias-key");
     }
-
     #[test]
     fn resolve_api_key_alias_falls_back_to_env_without_vault() {
         let p = AiProvider::Custom("cred1270aliasenv".into());
@@ -2625,7 +2572,6 @@ pub(crate) mod tests {
         });
         assert_eq!(res.expect(""), "env-alias-key");
     }
-
     #[test]
     fn openai_prompt_payload_includes_temperature_and_seed_when_present() {
         let p = openai_payload("gpt-4.1-mini", Some(0.0), Some(42), Some(128), false);
@@ -2638,14 +2584,12 @@ pub(crate) mod tests {
             (Some(0.0), Some(42), Some(128))
         );
     }
-
     #[test]
     fn openai_prompt_payload_omits_seed_when_none() {
         let p = openai_payload("gpt-4.1-mini", Some(0.0), None, None, false);
         assert!(p.get("seed").is_none() && p.get("stream").is_none());
         assert_eq!(p["temperature"].as_f64(), Some(0.0));
     }
-
     #[test]
     fn openai_prompt_payload_default_seed_is_portable_and_matches_audit() {
         use crate::runtime::ai::{determinism_decider as dd, provider_capabilities::Registry};
@@ -2668,7 +2612,6 @@ pub(crate) mod tests {
         let seed = p["seed"].as_u64().expect("");
         assert!(seed <= i32::MAX as u64 && Some(seed) == a.seed);
     }
-
     #[test]
     fn openai_prompt_payload_enables_stream_options() {
         let p = openai_payload("gpt-4.1-mini", Some(0.0), None, None, true);
@@ -2680,7 +2623,6 @@ pub(crate) mod tests {
             (Some(true), Some(true))
         );
     }
-
     #[test]
     fn openai_streaming_prompt_response_collects_delta_chunks() {
         let body = concat!(
@@ -2703,7 +2645,6 @@ pub(crate) mod tests {
             Some(["login ".into(), "failed".into()].as_slice())
         );
     }
-
     #[tokio::test]
     async fn requests_stay_at_the_configured_address() {
         let first = TcpListener::bind("127.0.0.1:0").expect("");
@@ -2743,14 +2684,12 @@ pub(crate) mod tests {
             std::io::ErrorKind::WouldBlock
         );
     }
-
     #[tokio::test]
     async fn openai_prompt_async_rejects_empty_model() {
         let t = AiTransport::new(Default::default());
         let req = prompt_req(DEFAULT_OPENAI_API_BASE, "  ", "hello", false);
         assert_err(openai_prompt_async(&t, req).await, "model cannot be empty");
     }
-
     #[tokio::test]
     async fn openai_prompt_async_rejects_empty_prompt() {
         let t = AiTransport::new(Default::default());
@@ -2763,7 +2702,6 @@ pub(crate) mod tests {
             "prompt cannot be empty",
         );
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn gateway_registration_drives_http_grpc_and_batch_with_saved_connection() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -2895,7 +2833,6 @@ pub(crate) mod tests {
         drop((srv, rt, db));
         let _ = std::fs::remove_file(path);
     }
-
     fn compat_req(base: &str, key: &str, model: &str, prompt: &str) -> OpenAiCompatChatRequest {
         OpenAiCompatChatRequest {
             api_base: base.into(),
@@ -2905,7 +2842,6 @@ pub(crate) mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn openai_compat_chat_roundtrip_honors_arbitrary_api_base_and_headers() {
         let body = r#"{"id":"chatcmpl_x","model":"custom-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"#;
@@ -2940,7 +2876,6 @@ pub(crate) mod tests {
         assert!(has("authorization", "Bearer sk-test") && has("x-custom-tag", "abc"));
         assert!(cap.body.contains("\"model\":\"custom-model\""));
     }
-
     #[test]
     fn openai_compat_embeddings_roundtrip_with_dimensions() {
         let body = r#"{"object":"list","model":"embed-model","data":[{"object":"embedding","index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":4,"total_tokens":4}}"#;
@@ -2963,7 +2898,6 @@ pub(crate) mod tests {
         assert_eq!(cap.path, "/embeddings");
         assert!(cap.body.contains("\"dimensions\":2"));
     }
-
     #[test]
     fn openai_compat_chat_non_2xx_returns_structured_error() {
         let (base, _) = spawn_mock(
@@ -2975,7 +2909,6 @@ pub(crate) mod tests {
             "status 401|bad api key",
         );
     }
-
     #[test]
     fn openai_compat_chat_rejects_empty_model_and_prompt() {
         assert_err(
@@ -2987,7 +2920,6 @@ pub(crate) mod tests {
             "prompt cannot be empty",
         );
     }
-
     #[test]
     fn parse_provider_mode_recognizes_all_three_tokens() {
         assert_eq!(
@@ -3004,7 +2936,6 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_provider_mode("groq"), None);
     }
-
     #[test]
     fn resolve_provider_mode_reads_kv_key() {
         let kv = kv1("ai.provider", "anthropic-native");
@@ -3013,7 +2944,6 @@ pub(crate) mod tests {
             Some(AiProviderMode::AnthropicNative)
         );
     }
-
     #[test]
     fn resolve_default_provider_keeps_vendor_when_mode_is_configured() {
         let kv = kv_map(&[
@@ -3022,7 +2952,6 @@ pub(crate) mod tests {
         ]);
         assert_eq!(resolve_default_provider(&kv).expect(""), AiProvider::Groq);
     }
-
     #[test]
     fn auto_embed_missing_gateway_connection_fails_before_row_write() {
         let rt = RedDBRuntime::mem();
@@ -3035,7 +2964,6 @@ pub(crate) mod tests {
             .records
             .is_empty());
     }
-
     #[test]
     fn embed_reports_a_failure_and_stores_nothing() {
         let rt = RedDBRuntime::mem();
@@ -3067,7 +2995,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     #[test]
     fn a_statement_asks_once_for_the_embedding_of_a_constant_text() {
         let (rt, count) = runtime_with_counting_embeddings();
@@ -3095,7 +3022,6 @@ pub(crate) mod tests {
             assert_eq!(count.swap(0, Ordering::SeqCst), n);
         }
     }
-
     #[test]
     fn a_slow_provider_does_not_hold_rows() {
         let (rt, _) = runtime_with_counting_embeddings();
@@ -3129,7 +3055,6 @@ pub(crate) mod tests {
             stmt.join().expect("").expect(sql);
         }
     }
-
     #[test]
     fn embed_in_where_works_on_a_table_that_is_scanned_in_parallel() {
         use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
@@ -3148,14 +3073,12 @@ pub(crate) mod tests {
         );
         assert!(count.load(Ordering::SeqCst) > 0);
     }
-
     #[test]
     fn a_materialized_view_asks_only_the_providers_its_owner_may_use() {
         use crate::auth::policies::Policy;
         use crate::auth::store::PrincipalRef;
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-
         const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         const NO_VENICE: &str = r#"{"effect":"deny","actions":["ai:provider:venice"],"resources":["ai-provider:venice"]}"#;
         let (rt, count) = runtime_with_counting_embeddings();
@@ -3201,7 +3124,6 @@ pub(crate) mod tests {
         rt.exec(refresh);
         assert!(reqs() >= before + 3);
         assert_eq!(audited(), audited_before + 1);
-
         policy("writer", &format!("{ALL},{NO_VENICE}"));
         rt.exec("INSERT INTO notes (id, body) VALUES (4, 'later')");
         let before = reqs();
@@ -3212,7 +3134,6 @@ pub(crate) mod tests {
         );
         assert_eq!(reqs(), before);
     }
-
     #[test]
     fn gateway_connections_fail_closed_when_either_part_is_missing() {
         let p = parse_provider("red-router").expect("");
@@ -3224,7 +3145,6 @@ pub(crate) mod tests {
         let ep_only = kv1("ai.providers.red-router.base_url", "https://example.com/v1");
         assert_err(resolve_connection(&p, None, &ep_only), "API key");
     }
-
     #[test]
     fn gateway_connections_preserve_endpoint_and_selected_credential() {
         let p = parse_provider("openai-compat").expect("");
@@ -3243,7 +3163,6 @@ pub(crate) mod tests {
         assert_eq!(conn.api_base, "https://example.com/Gateway/v1");
         assert_eq!(conn.api_key, "synthetic-key");
     }
-
     #[test]
     fn endpoint_validation_rejects_malformed_and_credential_bearing_urls() {
         let bad = "local ftp://example.com/v1 https:// https://user:pass@example.com/v1 \
@@ -3254,7 +3173,6 @@ pub(crate) mod tests {
         }
         assert!(validate_custom_provider_url("http://127.0.0.1:8000/MyGateway/v1").is_ok());
     }
-
     #[test]
     fn an_allowed_private_provider_works() {
         let privs = [
@@ -3277,7 +3195,6 @@ pub(crate) mod tests {
             assert!(validate_custom_provider_url(ep).is_ok());
         }
     }
-
     #[test]
     fn gateway_provider_names_and_url_paths_keep_their_identity() {
         for name in ["openai-compat", "red-router"] {
@@ -3290,7 +3207,6 @@ pub(crate) mod tests {
         let url = "https://example.com/MyGateway/v1";
         assert_eq!(parse_provider(url).expect("").default_api_base(), url);
     }
-
     #[test]
     fn implicit_credentials_reject_non_ai_secret_refs_before_reading_secret() {
         let p = AiProvider::Custom("invalid_secret_ref_test".into());
@@ -3304,14 +3220,12 @@ pub(crate) mod tests {
         });
         assert_err(res, "must reference");
     }
-
     #[test]
     fn invalid_provider_selection_does_not_fall_back_to_vendor_credentials() {
         let kv = kv1("ai.inference.provider", "typo-provider");
         assert!(resolve_default_provider(&kv).is_err());
         assert!(resolve_embeddings_provider(&kv).is_err());
     }
-
     #[test]
     fn inference_provider_ask_specific_beats_task_pointer() {
         let kv = kv_map(&[
@@ -3320,7 +3234,6 @@ pub(crate) mod tests {
         ]);
         assert_eq!(resolve_default_provider(&kv).expect(""), AiProvider::Groq);
     }
-
     #[test]
     fn inference_provider_falls_through_task_pointer_then_global_default() {
         let r = |k, v| resolve_default_provider(&kv1(k, v)).expect("");
@@ -3331,7 +3244,6 @@ pub(crate) mod tests {
             AiProvider::OpenAi
         );
     }
-
     #[test]
     fn inference_model_ask_specific_beats_models_block_then_global_default() {
         let (p, k) = (AiProvider::OpenAi, "ai.providers.openai.models.inference");
@@ -3345,7 +3257,6 @@ pub(crate) mod tests {
         let empty = kv0();
         assert_eq!(resolve_default_model(&p, &empty), p.default_prompt_model());
     }
-
     #[test]
     fn embeddings_provider_follows_task_pointer() {
         let kv = kv1("ai.embeddings.provider", "ollama");
@@ -3358,7 +3269,6 @@ pub(crate) mod tests {
             AiProvider::OpenAi
         );
     }
-
     #[test]
     fn embeddings_selection_rejects_chat_only_providers_and_accepts_routers() {
         for tok in ["anthropic", "groq", "deepseek"] {
@@ -3369,13 +3279,11 @@ pub(crate) mod tests {
             assert!(ensure_provider_supports_embeddings(&parse_provider(tok).expect("")).is_ok());
         }
     }
-
     #[test]
     fn embeddings_provider_rejects_modality_incapable_pointer() {
         let res = resolve_embeddings_provider(&kv1("ai.embeddings.provider", "anthropic"));
         assert_err(res, "ai.embeddings.provider|openai|no embeddings API");
     }
-
     #[test]
     fn embeddings_provider_falls_back_to_default_provider_chain() {
         let kv = kv1("ai.inference.provider", "ollama");
@@ -3384,7 +3292,6 @@ pub(crate) mod tests {
             AiProvider::Ollama
         );
     }
-
     #[test]
     fn embeddings_model_block_beats_builtin() {
         let kv = kv1(
@@ -3398,14 +3305,12 @@ pub(crate) mod tests {
         let def = AiProvider::Ollama.default_embedding_model();
         assert_eq!(resolve_embeddings_model(&AiProvider::Ollama, &kv0()), def);
     }
-
     #[test]
     fn base_url_reads_provider_block_key() {
         let kv = kv1("ai.providers.openai.base_url", "https://proxy.example/v1");
         let url = AiProvider::OpenAi.resolve_api_base_checked(&kv).expect("");
         assert_eq!(url, "https://proxy.example/v1");
     }
-
     #[test]
     fn removed_config_keys_rejected_naming_replacements() {
         let err = validate_ai_config_key_on_write("ai.openai.default.base_url");
@@ -3416,7 +3321,6 @@ pub(crate) mod tests {
             assert!(validate_ai_config_key_on_write(key).is_ok());
         }
     }
-
     #[test]
     fn ask_planner_model_and_effort_resolve() {
         let kv = kv_map(&[
@@ -3428,7 +3332,6 @@ pub(crate) mod tests {
         assert_eq!(resolve_ask_planner_model(&kv0(), "fallback"), "fallback");
         assert_eq!(resolve_ask_effort(&kv0()), None);
     }
-
     #[tokio::test]
     async fn anthropic_prompt_async_rejects_empty_api_key() {
         let t = AiTransport::new(Default::default());

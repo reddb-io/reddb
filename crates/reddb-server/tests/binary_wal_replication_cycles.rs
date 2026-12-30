@@ -112,7 +112,6 @@ fn child_replica_cycle() {
     let ready_path = PathBuf::from(std::env::var_os(READY_PATH_ENV).expect(""));
     let release_path = PathBuf::from(std::env::var_os(RELEASE_PATH_ENV).expect(""));
     let expected_state = std::env::var(EXPECTED_STATE_ENV).ok();
-
     let mut replication = ReplicationConfig::replica(endpoint);
     replication.max_batch_size = if phase == 2 { 1 } else { 2 };
     replication.poll_interval_ms = 20;
@@ -122,7 +121,6 @@ fn child_replica_cycle() {
     .expect("");
     std::fs::write(&ready_path, b"ready").expect("");
     let crash_expected = std::env::var_os(REPLICA_LOOP_CRASH_ENV).is_some();
-
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         let cursor = config_u64(&replica, "replication.last_applied_lsn").unwrap_or(0);
@@ -330,7 +328,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     .expect("");
     primary.exec("CREATE TABLE cycle_items (id TEXT, value INTEGER)");
     primary.exec("INSERT INTO cycle_items (id, value) VALUES ('before', 1)");
-
     let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     store
         .create_user(REPLICA_ID, "test-password", Role::Read)
@@ -339,7 +336,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         .create_api_key(REPLICA_ID, "binary-cycle", Role::Read)
         .expect("");
     install_replication_policy(&store);
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let port = listener.local_addr().expect("").port();
     let server = RedDBGrpcServer::with_options(
@@ -360,7 +356,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         replica_path: replica_path.clone(),
         api_key: api_key.key,
     };
-
     let phase1_baseline = primary.primary_logical_head_lsn();
     let phase1_target = phase1_baseline.saturating_add(5);
     let phase1_ready = directory.path().join("phase1.ready");
@@ -387,7 +382,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     join_child(phase1_child, "1 crash", 177).await;
     assert!(replica_ack_lsn(&primary) < phase1_target);
     assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
-
     let recovery_child = spawn_replica_child(
         child_context.clone(),
         1,
@@ -401,7 +395,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     release_child(&directory.path().join("phase1-recovery.release"));
     join_child(recovery_child, "1 recovery", 0).await;
     assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
-
     primary.exec("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'");
     primary.exec("DELETE FROM cycle_items WHERE id = 'before'");
     for index in 0..3 {
@@ -412,7 +405,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     }
     let phase2_target = primary.primary_logical_head_lsn();
     assert_eq!(phase2_target, phase1_target + 5);
-
     let interrupted = spawn_replica_child(
         child_context.clone(),
         2,
@@ -456,7 +448,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
             Some(0)
         );
     }
-
     let phase2_child = spawn_replica_child(
         child_context.clone(),
         2,
@@ -470,10 +461,8 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     release_child(&directory.path().join("phase2.release"));
     join_child(phase2_child, "2 restart", 0).await;
     assert_persisted_replica(&replica_path, 2, phase1_baseline + 1, phase2_target);
-
     server_task.abort();
     let _ = server_task.await;
-
     let behind_primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("behind-primary.rdb"))
             .with_replication(ReplicationConfig::primary()),

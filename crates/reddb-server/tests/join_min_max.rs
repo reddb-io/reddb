@@ -84,7 +84,6 @@ fn min_and_max_over_a_join() {
     runtime.set_auth_store(users);
     let pin = "SELECT MIN(card.pin) AS lo, MAX(card.pin) AS hi FROM card JOIN b ON card.id = b.aid";
     assert_eq!(rows(&runtime, pin, &["lo", "hi"]), [["4711", "4711"]]);
-
     set_current_auth_identity("alice".to_string(), Role::Write);
     check(&runtime, "alice");
     let masked = rows(&runtime, pin, &["lo", "hi"]);

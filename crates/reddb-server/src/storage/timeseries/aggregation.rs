@@ -37,7 +37,6 @@ pub fn time_bucket(
     let mut buckets: Vec<(u64, Vec<f64>)> = Vec::new();
     let mut current_bucket_start = (points[0].timestamp_ns / bucket_ns) * bucket_ns;
     let mut current_values = Vec::new();
-
     for point in points {
         let bucket_start = (point.timestamp_ns / bucket_ns) * bucket_ns;
         if bucket_start != current_bucket_start {
@@ -97,7 +96,6 @@ impl WindowAggregator {
             last: 0.0,
         }
     }
-
     pub fn add(&mut self, value: f64) {
         self.sum += value;
         self.count += 1;
@@ -108,7 +106,6 @@ impl WindowAggregator {
         }
         self.last = value;
     }
-
     pub fn result(&self) -> f64 {
         match self.agg_type {
             AggregationType::Avg => {
@@ -126,7 +123,6 @@ impl WindowAggregator {
             AggregationType::Last => self.last,
         }
     }
-
     pub fn reset(&mut self) {
         self.sum = 0.0;
         self.count = 0;
@@ -140,7 +136,6 @@ impl WindowAggregator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_points(data: &[(u64, f64)]) -> Vec<TimeSeriesPoint> {
         data.iter()
             .map(|&(ts, val)| TimeSeriesPoint {
@@ -149,7 +144,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn test_time_bucket_avg() {
         let points = make_points(&[
@@ -165,7 +159,6 @@ mod tests {
         assert_eq!(result[1], (1000, 35.0));
         assert_eq!(result[2], (2000, 50.0));
     }
-
     #[test]
     fn test_time_bucket_sum() {
         let points = make_points(&[(0, 1.0), (500, 2.0), (1000, 3.0)]);
@@ -173,20 +166,16 @@ mod tests {
         assert_eq!(result[0], (0, 3.0));
         assert_eq!(result[1], (1000, 3.0));
     }
-
     #[test]
     fn test_time_bucket_min_max() {
         let points = make_points(&[(0, 5.0), (500, 2.0), (1000, 8.0), (1500, 3.0)]);
-
         let mins = time_bucket(&points, 1000, AggregationType::Min);
         assert_eq!(mins[0], (0, 2.0));
         assert_eq!(mins[1], (1000, 3.0));
-
         let maxs = time_bucket(&points, 1000, AggregationType::Max);
         assert_eq!(maxs[0], (0, 5.0));
         assert_eq!(maxs[1], (1000, 8.0));
     }
-
     #[test]
     fn test_time_bucket_count() {
         let points = make_points(&[(0, 1.0), (100, 2.0), (200, 3.0), (1000, 4.0)]);
@@ -194,7 +183,6 @@ mod tests {
         assert_eq!(result[0], (0, 3.0));
         assert_eq!(result[1], (1000, 1.0));
     }
-
     #[test]
     fn test_window_aggregator() {
         let mut agg = WindowAggregator::new(AggregationType::Avg);
@@ -202,12 +190,10 @@ mod tests {
         agg.add(20.0);
         agg.add(30.0);
         assert_eq!(agg.result(), 20.0);
-
         agg.reset();
         agg.add(100.0);
         assert_eq!(agg.result(), 100.0);
     }
-
     #[test]
     fn test_aggregation_type_parse() {
         assert_eq!(AggregationType::from_str("avg"), Some(AggregationType::Avg));

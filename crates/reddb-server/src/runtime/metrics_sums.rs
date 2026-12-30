@@ -191,7 +191,6 @@ impl Total {
         };
         self.count += 1;
     }
-
     fn append(&mut self, delta: Self, op: &str) {
         self.value = match op {
             "min" => self.value.min(delta.value),
@@ -200,7 +199,6 @@ impl Total {
         };
         self.count += delta.count;
     }
-
     fn result(self, op: &str) -> f64 {
         if op == "avg" {
             self.value / self.count as f64
@@ -238,7 +236,6 @@ impl Bucket {
             self.restore(*before, *count, *value);
         }
     }
-
     fn restore(&mut self, before: u64, count: u64, value: f64) {
         self.tracked = true;
         if before > self.retired_before {
@@ -247,7 +244,6 @@ impl Bucket {
             self.total = self.retired;
         }
     }
-
     fn load_metadata(&mut self, sums: &SegmentManager) -> RedDBResult<()> {
         for i in 0..self.previous.len() {
             if let Some(meta) = sums.try_get_metadata(self.previous[i], usize::MAX)? {
@@ -271,7 +267,6 @@ impl Bucket {
         }
         Ok(())
     }
-
     fn metadata(&self) -> RedDBResult<Metadata> {
         let mut meta = Metadata::new();
         meta.set(
@@ -288,7 +283,6 @@ impl Bucket {
         meta.set("retired_value", MetadataValue::Float(self.retired.value));
         Ok(meta)
     }
-
     fn row(&self, key: Key, name: &str, op: &str, fields_supported: bool) -> UnifiedEntity {
         let mut fields = HashMap::new();
         if fields_supported {
@@ -349,7 +343,6 @@ impl RetentionHolds {
             keys.contains(&Key::of(point, Rollups::start(point.timestamp_ns, width)))
         })
     }
-
     pub(super) fn error(&self, raw: &str) -> Option<RedDBError> {
         self.0
             .values()
@@ -371,7 +364,6 @@ impl Rollups {
             })
             .collect())
     }
-
     pub(crate) fn touch(&mut self, point: &TimeSeriesData) {
         if point.value.is_finite() {
             let start = Self::start(point.timestamp_ns, self.policy.bucket_ns);
@@ -382,17 +374,14 @@ impl Rollups {
                 .push(point.value, &self.policy.aggregation);
         }
     }
-
     fn start(timestamp: u64, width: u64) -> u64 {
         timestamp / width * width
     }
-
     fn touches_expired_period(&self) -> bool {
         self.buckets
             .first_key_value()
             .is_some_and(|(key, _)| key.start < self.keep_from)
     }
-
     fn prepare_late(&self, runtime: &RedDBRuntime, raw: &str) -> RedDBResult<()> {
         let keep_from = self.keep_from;
         let pending = Self {
@@ -414,7 +403,6 @@ impl Rollups {
             &mut Refreshed::default(),
         )
     }
-
     fn add_to_known_totals(&mut self) -> bool {
         let Some(recent) = &self.recent else {
             return false;
@@ -433,7 +421,6 @@ impl Rollups {
         }
         true
     }
-
     fn refresh(
         mut self,
         runtime: &RedDBRuntime,
@@ -691,7 +678,6 @@ impl RedDBRuntime {
         }
         Ok(tiers)
     }
-
     pub(crate) fn refresh_metrics(
         &self,
         raw: &str,

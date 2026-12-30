@@ -36,7 +36,6 @@ impl SealedSample {
         let point = projectable_point(entity)?;
         Some(Self::from_point(point, entity.id.raw(), entity.xmin))
     }
-
     pub fn matches_entity(&self, entity: &UnifiedEntity) -> bool {
         let Some(point) = projectable_point(entity) else {
             return false;
@@ -54,7 +53,6 @@ impl SealedSample {
                 .iter()
                 .all(|(key, value)| point.tags.get(key) == Some(value))
     }
-
     fn from_point(point: &TimeSeriesData, entity_id: u64, xmin: u64) -> Self {
         Self {
             series: Arc::new(SeriesIdentity {
@@ -68,7 +66,6 @@ impl SealedSample {
             xmin,
         }
     }
-
     pub fn to_point(&self) -> TimeSeriesData {
         TimeSeriesData {
             metric: self.series.metric.clone(),
@@ -145,11 +142,9 @@ impl SealedSeriesArchive {
             blocks,
         })
     }
-
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
-
     pub fn decode(&self) -> Option<Vec<SealedSample>> {
         let mut samples = Vec::with_capacity(self.sample_count);
         for block in &self.blocks {
@@ -178,11 +173,9 @@ impl SealedSeriesArchive {
             .any(|pair| pair[0].entity_id == pair[1].entity_id))
         .then_some(samples)
     }
-
     pub fn to_json(&self) -> String {
         ::serde_json::to_string(self).expect("sealed archive contains only serializable values")
     }
-
     pub fn from_json(json: &str) -> Option<Self> {
         if json.len() > MAX_SEALED_ARCHIVE_BYTES {
             return None;

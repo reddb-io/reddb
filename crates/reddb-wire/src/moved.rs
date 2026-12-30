@@ -127,7 +127,6 @@ fn optional_u64(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn payload() -> MovedRedirect {
         MovedRedirect {
             slot: Some(42),
@@ -139,19 +138,15 @@ mod tests {
             reason: "transaction".into(),
         }
     }
-
     #[test]
     fn moved_payload_round_trips_owner_epoch_version_and_slot() {
         let encoded = encode_moved_redirect(&payload());
         let decoded = decode_moved_redirect(&encoded).expect("");
-
         assert_eq!(decoded, payload());
     }
-
     #[test]
     fn moved_frame_uses_server_to_client_kind() {
         let frame = build_moved_redirect_frame(99, &payload());
-
         assert_eq!(frame.kind, MessageKind::MovedRedirect);
         assert_eq!(frame.correlation_id, 99);
         assert_eq!(decode_moved_redirect(&frame.payload).expect(""), payload());

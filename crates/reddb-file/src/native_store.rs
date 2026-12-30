@@ -195,7 +195,6 @@ pub fn decode_native_paged_retired_trees(data: &[u8], pos: &mut usize) -> RdbFil
 #[cfg(test)]
 mod paged_retirement_tests {
     use super::*;
-
     #[test]
     fn ownership_epoch_is_optional_for_legacy_and_strict_when_present() {
         let mut legacy_pos = 0;
@@ -219,7 +218,6 @@ mod paged_retirement_tests {
         bytes[4..].fill(0);
         assert!(decode_native_paged_ownership_epoch(&bytes, &mut 0).is_err());
     }
-
     #[test]
     fn retirement_extension_accepts_legacy_padding_and_roundtrips() {
         let mut pos = 0;
@@ -236,7 +234,6 @@ mod paged_retirement_tests {
         );
         assert_eq!(pos, 16);
     }
-
     #[test]
     fn retirement_extension_rejects_truncation_duplicates_and_zero_roots() {
         let mut valid = Vec::new();
@@ -287,7 +284,6 @@ pub fn write_native_store_bytes_atomically(path: &Path, bytes: &[u8]) -> RdbFile
         writer.flush()?;
         writer.get_ref().sync_all()?;
     }
-
     fs::rename(&tmp_path, path)?;
     if let Some(parent) = path.parent() {
         if let Ok(dir) = File::open(parent) {
@@ -357,7 +353,6 @@ fn decode_record_body<'a>(
         metadata_len,
         "truncated entity record metadata",
     )?;
-
     Ok(NativeEntityRecordFrame {
         reference_names,
         entity,
@@ -1099,11 +1094,9 @@ pub fn decode_native_collection_roots_page(content: &[u8]) -> RdbFileResult<BTre
         content.len() < 8 || &content[0..4] != NATIVE_COLLECTION_ROOTS_MAGIC,
         RdbFileError::InvalidOperation("invalid native collection roots page".to_string(),)
     );
-
     let count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]) as usize;
     let mut pos = 8usize;
     let mut roots = BTreeMap::new();
-
     for _ in 0..count {
         if pos + 4 > content.len() {
             break;
@@ -1134,7 +1127,6 @@ pub fn decode_native_collection_roots_page(content: &[u8]) -> RdbFileResult<BTre
         pos += 8;
         roots.insert(name, root);
     }
-
     Ok(roots)
 }
 
@@ -1145,7 +1137,6 @@ fn page_cap(count: usize, content: &[u8], pos: usize, min_entry_bytes: usize) ->
 pub fn encode_native_manifest_summary_page(sequence: u64, events: &[ManifestEvent]) -> Vec<u8> {
     let sample_start = events.len().saturating_sub(NATIVE_MANIFEST_SAMPLE_LIMIT);
     let sample = &events[sample_start..];
-
     let mut data = Vec::with_capacity(1024);
     data.extend_from_slice(NATIVE_MANIFEST_MAGIC);
     data.extend_from_slice(&sequence.to_le_bytes());
@@ -1170,7 +1161,6 @@ pub fn encode_native_manifest_summary_page(sequence: u64, events: &[ManifestEven
             None => data.push(0),
         }
     }
-
     data
 }
 
@@ -1179,7 +1169,6 @@ pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<Nati
         content.len() < 25 || &content[0..4] != NATIVE_MANIFEST_MAGIC,
         RdbFileError::InvalidOperation("invalid native manifest summary page".to_string(),)
     );
-
     let sequence = u64::from_le_bytes([
         content[4],
         content[5],
@@ -1196,7 +1185,6 @@ pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<Nati
         u32::from_le_bytes([content[17], content[18], content[19], content[20]]);
     let sample_count =
         u32::from_le_bytes([content[21], content[22], content[23], content[24]]) as usize;
-
     let mut pos = 25usize;
     let mut recent_events = Vec::with_capacity(page_cap(sample_count, content, pos, 38));
     for _ in 0..sample_count {
@@ -1274,7 +1262,6 @@ pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<Nati
             }
             None => None,
         };
-
         recent_events.push(NativeManifestEntrySummary {
             collection,
             object_key,
@@ -1285,7 +1272,6 @@ pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<Nati
             snapshot_max,
         });
     }
-
     Ok(NativeManifestSummary {
         sequence,
         event_count,
@@ -1318,7 +1304,6 @@ pub fn encode_native_registry_summary_page(summary: &NativeRegistrySummary) -> V
     data.extend_from_slice(&(summary.graph_projections.len() as u32).to_le_bytes());
     data.extend_from_slice(&(summary.analytics_jobs.len() as u32).to_le_bytes());
     data.extend_from_slice(&(summary.vector_artifacts.len() as u32).to_le_bytes());
-
     for name in &summary.collection_names {
         push_native_string(&mut data, name);
     }
@@ -1396,7 +1381,6 @@ pub fn encode_native_registry_summary_page(summary: &NativeRegistrySummary) -> V
         data.extend_from_slice(&artifact.serialized_bytes.to_le_bytes());
         data.extend_from_slice(&artifact.checksum.to_le_bytes());
     }
-
     data
 }
 
@@ -1405,7 +1389,6 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         content.len() < 77 || &content[0..4] != NATIVE_REGISTRY_MAGIC,
         RdbFileError::InvalidOperation("invalid native registry summary page".to_string(),)
     );
-
     let collection_count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let index_count = u32::from_le_bytes([content[8], content[9], content[10], content[11]]);
     let graph_projection_count =
@@ -1439,14 +1422,12 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         u32::from_le_bytes([content[61], content[62], content[63], content[64]]) as usize;
     let vector_artifact_sample_count =
         u32::from_le_bytes([content[65], content[66], content[67], content[68]]) as usize;
-
     let mut pos = 69usize;
     let mut collection_names =
         Vec::with_capacity(page_cap(collection_sample_count, content, pos, 2));
     for _ in 0..collection_sample_count {
         collection_names.push(read_native_string(content, &mut pos)?);
     }
-
     let mut indexes = Vec::with_capacity(page_cap(index_sample_count, content, pos, 25));
     for _ in 0..index_sample_count {
         let name = read_native_string(content, &mut pos)?;
@@ -1473,7 +1454,6 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
             backend,
         });
     }
-
     let mut graph_projections =
         Vec::with_capacity(page_cap(projection_sample_count, content, pos, 43));
     for _ in 0..projection_sample_count {
@@ -1503,7 +1483,6 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
             last_materialized_sequence,
         });
     }
-
     let mut analytics_jobs = Vec::with_capacity(page_cap(job_sample_count, content, pos, 42));
     for _ in 0..job_sample_count {
         let id = read_native_string(content, &mut pos)?;
@@ -1542,7 +1521,6 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
             metadata,
         });
     }
-
     let mut vector_artifacts =
         Vec::with_capacity(page_cap(vector_artifact_sample_count, content, pos, 36));
     for _ in 0..vector_artifact_sample_count {
@@ -1566,7 +1544,6 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
             checksum,
         });
     }
-
     Ok(NativeRegistrySummary {
         collection_count,
         index_count,
@@ -1602,7 +1579,6 @@ pub fn encode_native_recovery_summary_page(summary: &NativeRecoverySummary) -> V
     data.extend_from_slice(&summary.omitted_export_count.to_le_bytes());
     data.extend_from_slice(&(summary.snapshots.len() as u32).to_le_bytes());
     data.extend_from_slice(&(summary.exports.len() as u32).to_le_bytes());
-
     for snapshot in &summary.snapshots {
         data.extend_from_slice(&snapshot.snapshot_id.to_le_bytes());
         data.extend_from_slice(&snapshot.created_at_unix_ms.to_le_bytes());
@@ -1610,7 +1586,6 @@ pub fn encode_native_recovery_summary_page(summary: &NativeRecoverySummary) -> V
         data.extend_from_slice(&snapshot.collection_count.to_le_bytes());
         data.extend_from_slice(&snapshot.total_entities.to_le_bytes());
     }
-
     for export in &summary.exports {
         push_native_string(&mut data, &export.name);
         data.extend_from_slice(&export.created_at_unix_ms.to_le_bytes());
@@ -1625,7 +1600,6 @@ pub fn encode_native_recovery_summary_page(summary: &NativeRecoverySummary) -> V
         data.extend_from_slice(&export.collection_count.to_le_bytes());
         data.extend_from_slice(&export.total_entities.to_le_bytes());
     }
-
     data
 }
 
@@ -1634,7 +1608,6 @@ pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<Nati
         content.len() < 30 || &content[0..4] != NATIVE_RECOVERY_MAGIC,
         RdbFileError::InvalidOperation("invalid native recovery summary page".to_string(),)
     );
-
     let snapshot_count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let export_count = u32::from_le_bytes([content[8], content[9], content[10], content[11]]);
     let snapshots_complete = content[12] == 1;
@@ -1647,7 +1620,6 @@ pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<Nati
         u32::from_le_bytes([content[22], content[23], content[24], content[25]]) as usize;
     let export_sample_count =
         u32::from_le_bytes([content[26], content[27], content[28], content[29]]) as usize;
-
     let mut pos = 30usize;
     let mut snapshots = Vec::with_capacity(page_cap(snapshot_sample_count, content, pos, 44));
     for _ in 0..snapshot_sample_count {
@@ -1667,7 +1639,6 @@ pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<Nati
             total_entities,
         });
     }
-
     let mut exports = Vec::with_capacity(page_cap(export_sample_count, content, pos, 39));
     for _ in 0..export_sample_count {
         let name = read_native_string(content, &mut pos)?;
@@ -1691,7 +1662,6 @@ pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<Nati
             total_entities,
         });
     }
-
     Ok(NativeRecoverySummary {
         snapshot_count,
         export_count,
@@ -1726,7 +1696,6 @@ pub fn decode_native_catalog_summary_page(content: &[u8]) -> RdbFileResult<Nativ
         content.len() < 25 || &content[0..4] != NATIVE_CATALOG_MAGIC,
         RdbFileError::InvalidOperation("invalid native catalog summary page".to_string(),)
     );
-
     let collection_count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]);
     let mut pos = 8usize;
     let total_entities = read_u64(content, &mut pos);
@@ -1735,7 +1704,6 @@ pub fn decode_native_catalog_summary_page(content: &[u8]) -> RdbFileResult<Nativ
         u32::from_le_bytes([content[17], content[18], content[19], content[20]]);
     let sample_count =
         u32::from_le_bytes([content[21], content[22], content[23], content[24]]) as usize;
-
     let mut pos = 25usize;
     let mut collections = Vec::with_capacity(page_cap(sample_count, content, pos, 22));
     for _ in 0..sample_count {
@@ -1753,7 +1721,6 @@ pub fn decode_native_catalog_summary_page(content: &[u8]) -> RdbFileResult<Nativ
             segments,
         });
     }
-
     Ok(NativeCatalogSummary {
         collection_count,
         total_entities,
@@ -1792,7 +1759,6 @@ pub fn decode_native_metadata_state_summary_page(
         content.len() < 22 || &content[0..4] != NATIVE_METADATA_STATE_MAGIC,
         RdbFileError::InvalidOperation("invalid native metadata state page".to_string(),)
     );
-
     let mut pos = 4usize;
     let protocol_version = read_native_string(content, &mut pos)?;
     crate::bail_if!(
@@ -1803,7 +1769,6 @@ pub fn decode_native_metadata_state_summary_page(
     let last_loaded_from = read_flagged_string(content, &mut pos)?;
     let last_healed_at_unix_ms =
         read_flagged_u128(content, &mut pos, "native metadata heal timestamp")?;
-
     Ok(NativeMetadataStateSummary {
         protocol_version,
         generated_at_unix_ms,

@@ -56,7 +56,6 @@ fn vacuum_preserves_update_history_until_old_snapshot_releases() {
         &rt,
         "INSERT INTO mvcc_vacuum_update (id, value) VALUES (1, 10)",
     );
-
     set_current_connection_id(44302);
     exec(&rt, "BEGIN");
     assert_eq!(
@@ -67,18 +66,15 @@ fn vacuum_preserves_update_history_until_old_snapshot_releases() {
         ),
         vec![10]
     );
-
     set_current_connection_id(44303);
     exec(&rt, "UPDATE mvcc_vacuum_update SET value = 20 WHERE id = 1");
     assert_eq!(physical_table_row_count(&rt, "mvcc_vacuum_update"), 2);
     assert_eq!(tombstoned_table_row_count(&rt, "mvcc_vacuum_update"), 1);
-
     let retained = vacuum_message(&rt, "VACUUM mvcc_vacuum_update");
     assert!(retained.contains("scanned_versions=1"));
     assert!(retained.contains("retained_versions=1"));
     assert!(retained.contains("reclaimed_versions=0"));
     assert_eq!(physical_table_row_count(&rt, "mvcc_vacuum_update"), 2);
-
     set_current_connection_id(44302);
     assert_eq!(
         selected_i64(
@@ -89,7 +85,6 @@ fn vacuum_preserves_update_history_until_old_snapshot_releases() {
         vec![10]
     );
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(44304);
     let reclaimed = vacuum_message(&rt, "VACUUM mvcc_vacuum_update");
     assert!(reclaimed.contains("scanned_versions=1"));
@@ -116,31 +111,26 @@ fn vacuum_preserves_delete_tombstone_until_old_snapshot_releases() {
         &rt,
         "INSERT INTO mvcc_vacuum_delete (id, value) VALUES (1, 10)",
     );
-
     set_current_connection_id(44312);
     exec(&rt, "BEGIN");
     assert_eq!(
         selected_i64(&rt, "SELECT id FROM mvcc_vacuum_delete WHERE id = 1", "id"),
         vec![1]
     );
-
     set_current_connection_id(44313);
     exec(&rt, "DELETE FROM mvcc_vacuum_delete WHERE id = 1");
     assert_eq!(physical_table_row_count(&rt, "mvcc_vacuum_delete"), 1);
     assert_eq!(tombstoned_table_row_count(&rt, "mvcc_vacuum_delete"), 1);
-
     let retained = vacuum_message(&rt, "VACUUM mvcc_vacuum_delete");
     assert!(retained.contains("retained_versions=1"));
     assert!(retained.contains("retained_tombstones=1"));
     assert_eq!(physical_table_row_count(&rt, "mvcc_vacuum_delete"), 1);
-
     set_current_connection_id(44312);
     assert_eq!(
         selected_i64(&rt, "SELECT id FROM mvcc_vacuum_delete WHERE id = 1", "id"),
         vec![1]
     );
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(44314);
     let reclaimed = vacuum_message(&rt, "VACUUM mvcc_vacuum_delete");
     assert!(reclaimed.contains("reclaimed_versions=1"));

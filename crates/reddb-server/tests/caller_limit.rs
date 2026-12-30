@@ -71,14 +71,12 @@ impl Postgres {
             }
         }
     }
-
     async fn send(&mut self, tag: u8, body: &str) {
         let mut frame = vec![tag];
         frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
         frame.extend_from_slice(body.as_bytes());
         self.0.write_all(&frame).await.expect("");
     }
-
     async fn receive(&mut self) -> (u8, Vec<u8>) {
         let tag = self.0.read_u8().await.expect("");
         let length = self.0.read_u32().await.expect("") as usize;
@@ -86,7 +84,6 @@ impl Postgres {
         self.0.read_exact(&mut body).await.expect("");
         (tag, body)
     }
-
     async fn answer(&mut self) -> Result<(), String> {
         let mut answer = Ok(());
         loop {
@@ -97,12 +94,10 @@ impl Postgres {
             }
         }
     }
-
     async fn query(&mut self, sql: &str) -> Result<(), String> {
         self.send(b'Q', &format!("{sql}\0")).await;
         self.answer().await
     }
-
     async fn prepared(&mut self, sql: &str) -> Result<(), String> {
         self.send(b'P', &format!("\0{sql}\0\0\0")).await;
         self.send(b'B', "\0\0\0\0\0\0\0\0").await;
@@ -127,12 +122,10 @@ impl RedWire {
         assert_eq!(connection.ask(login).await.kind, MessageKind::AuthOk);
         connection
     }
-
     async fn ask(&mut self, frame: Frame) -> Frame {
         write_frame_async(&mut self.0, &frame).await.expect("");
         read_frame_async(&mut self.0).await.expect("")
     }
-
     async fn query(&mut self, sql: &str) -> Result<(), String> {
         let answer = self.ask(build_query_frame(3, sql).expect("")).await;
         match answer.kind {
@@ -169,7 +162,6 @@ async fn limits() {
     runtime.set_auth_store(Arc::clone(&users));
     let alice = users.authenticate("alice", "p").expect("").token;
     let bob = users.authenticate("bob", "p").expect("").token;
-
     let http = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let http_address = http.local_addr().expect("");
     RedDBServer::new(runtime.clone())

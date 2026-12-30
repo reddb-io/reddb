@@ -127,42 +127,34 @@ impl UnifiedStoreConfig {
         self.data_dir = Some(path.into());
         self
     }
-
     pub fn with_wal(mut self) -> Self {
         self.enable_wal = true;
         self
     }
-
     pub fn with_durability_mode(mut self, mode: DurabilityMode) -> Self {
         self.durability_mode = mode;
         self
     }
-
     pub fn with_group_commit(mut self, options: GroupCommitOptions) -> Self {
         self.group_commit = options;
         self
     }
-
     pub fn with_embedded_wal_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.embedded_wal_path = Some(path.into());
         self
     }
-
     pub fn with_page_cache_slots(mut self, slots: usize) -> Self {
         self.page_cache_slots = Some(slots);
         self
     }
-
     pub fn with_max_refs(mut self, max: usize) -> Self {
         self.max_cross_refs = max;
         self
     }
-
     pub fn with_wal_lanes(mut self, lanes: usize) -> Self {
         self.wal_lanes = Some(lanes.clamp(1, reddb_file::MAX_WAL_LANES));
         self
     }
-
     pub fn with_wal_prealloc_bytes(mut self, bytes: u64) -> Self {
         self.wal_prealloc_bytes = Some(bytes);
         self
@@ -188,7 +180,6 @@ impl StoreStats {
             self.total_entities as f64 / self.collection_count as f64
         }
     }
-
     pub fn memory_mb(&self) -> f64 {
         self.total_memory_bytes as f64 / (1024.0 * 1024.0)
     }
@@ -220,7 +211,6 @@ impl PrimaryChanges {
         self.replacements.sort_unstable();
         self.replacements.dedup();
     }
-
     pub fn unchanged(&self, previous_end: Option<u64>, end: u64) -> bool {
         let first = self
             .replacements
@@ -250,7 +240,6 @@ impl CheckpointVersion {
             .as_ref()
             .is_none_or(|rows| !rows.is_empty())
     }
-
     fn deferred_again(&self) -> Self {
         Self {
             primary_changes: self.primary_changes.clone(),
@@ -272,7 +261,6 @@ impl CheckpointVersion {
             ),
         }
     }
-
     fn remember_deferred_row(&mut self, id: EntityId) {
         self.has_unprojected_rows = true;
         let Some(rows) = self.deferred_rows.as_mut() else {
@@ -422,13 +410,11 @@ impl UnifiedStore {
             manager.checkpoint_revisions(),
         )
     }
-
     fn dense_checkpoint_rows(&self, name: &str) -> Option<DenseCheckpointRows> {
         self.checkpoint_compression
             .get()
             .and_then(|select| select(name))
     }
-
     pub(crate) fn versioned_collections_cached<E>(
         &self,
         settings: &Arc<SegmentManager>,
@@ -489,7 +475,6 @@ pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard, The
 #[cfg(test)]
 mod shared_state_tests {
     use super::*;
-
     #[test]
     fn native_mutations_and_shared_reads_use_one_resident_state() {
         let store = UnifiedStore::new();

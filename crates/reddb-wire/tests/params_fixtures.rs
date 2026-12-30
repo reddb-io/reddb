@@ -15,20 +15,16 @@ fn params_manifest_is_complete_and_well_formed() {
         "../../../testdata/conformance/redwire/params/manifest.json"
     ))
     .expect("");
-
     assert_eq!(manifest["version"], 1);
     assert_eq!(manifest["layout"], "redwire-query-with-params-v1");
-
     let values = manifest["values"].as_array().expect("");
     let mut by_name = BTreeMap::new();
     let mut kinds = BTreeSet::new();
-
     for value in values {
         let name = value["name"].as_str().expect("");
         let kind = value["kind"].as_str().expect("");
         let hex = value["redwire_hex"].as_str().expect("");
         let grpc_hex = value["grpc_hex"].as_str().expect("");
-
         assert!(by_name.insert(name, kind).is_none());
         kinds.insert(kind);
         assert_valid_hex(hex, name);
@@ -41,7 +37,6 @@ fn params_manifest_is_complete_and_well_formed() {
         assert_redwire_value_eq(&redwire_value(name), &decoded, name);
         assert_eq!(grpc_hex, encode_grpc_value_hex(name));
     }
-
     for required in [
         "null",
         "bool",
@@ -56,7 +51,6 @@ fn params_manifest_is_complete_and_well_formed() {
     ] {
         assert!(kinds.contains(required));
     }
-
     for required in [
         "int_min",
         "int_max",
@@ -76,7 +70,6 @@ fn params_manifest_is_complete_and_well_formed() {
     ] {
         assert!(by_name.contains_key(required));
     }
-
     let queries = manifest["queries"].as_array().expect("");
     assert!(!queries.is_empty());
     for query in queries {

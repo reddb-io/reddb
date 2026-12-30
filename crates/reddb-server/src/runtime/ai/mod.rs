@@ -71,7 +71,6 @@ where
         ) {
             return Ok(tokio::task::block_in_place(|| handle.block_on(future)));
         }
-
         return std::thread::Builder::new()
             .name("reddb-ai-blocking".to_string())
             .spawn(move || {
@@ -85,7 +84,6 @@ where
             .join()
             .map_err(|_| crate::RedDBError::query("AI runtime thread panicked"))?;
     }
-
     #[cfg(target_family = "wasm")]
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(crate::RedDBError::query(

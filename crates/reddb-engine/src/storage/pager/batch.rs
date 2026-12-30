@@ -5,11 +5,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub(super) fn batch_active(&self) -> Result<bool, PagerError> {
         Ok(self.staged_pages_active.load(Ordering::Acquire))
     }
-
     pub(super) fn bounded_writeback(&self) -> Result<bool, PagerError> {
         Ok(self.batch_active()? || self.file_read()?.max_read_buffer_bytes() < 2 * PAGE_SIZE)
     }
-
     pub fn begin_write_batch(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -32,7 +30,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.staged_pages_active.store(true, Ordering::Release);
         Ok(())
     }
-
     pub fn commit_write_batch(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -64,7 +61,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     pub fn fence_write_batch(&self) {
         self.writeback_failed.store(true, Ordering::Release);
     }

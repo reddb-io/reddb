@@ -24,7 +24,6 @@ impl SideValues {
                     matches!(contract.declared_model, CollectionModel::TimeSeries(_))
                 })
     }
-
     pub(super) fn complete<'a>(
         &self,
         runtime: &RedDBRuntime,
@@ -90,11 +89,9 @@ fn names(columns: &BTreeSet<String>, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn run(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
         rt.exec(sql)
     }
-
     fn metrics(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
         let mut names: Vec<_> = run(rt, sql)
             .result
@@ -105,7 +102,6 @@ mod tests {
         names.sort();
         names
     }
-
     fn series(rt: &RedDBRuntime, name: &str) {
         for sql in [
             format!("CREATE TIMESERIES {name} RETENTION 700 d"),
@@ -123,7 +119,6 @@ mod tests {
             run(rt, &sql);
         }
     }
-
     #[test]
     fn a_name_in_capitals_reads_the_side_values() {
         let columns = |name: &str| BTreeSet::from([name.to_string()]);
@@ -134,7 +129,6 @@ mod tests {
             assert!(!names(&columns(name), "metadata"));
         }
     }
-
     #[test]
     fn delete_reads_the_tags_like_select() {
         let rt = RedDBRuntime::mem();
@@ -166,7 +160,6 @@ mod tests {
             assert_eq!(left, expected);
         }
     }
-
     #[test]
     fn delete_by_tag_ignores_a_field_of_the_same_name() {
         let rt = RedDBRuntime::mem();
@@ -185,7 +178,6 @@ mod tests {
         run(&rt, "DELETE FROM both WHERE tags.org = 'x'");
         assert_eq!(metrics(&rt, "SELECT * FROM both"), ["m0"]);
     }
-
     #[test]
     fn delete_with_a_subquery_reads_the_tags() {
         let rt = RedDBRuntime::mem();
@@ -199,7 +191,6 @@ mod tests {
         );
         assert_eq!(metrics(&rt, "SELECT * FROM outer_tags"), ["m1", "m2"]);
     }
-
     #[test]
     fn delete_stops_when_the_tags_are_missing() {
         let rt = RedDBRuntime::mem();
@@ -220,7 +211,6 @@ mod tests {
         run(&rt, "DELETE FROM lost WHERE metric = 'm0'");
         assert_eq!(metrics(&rt, "SELECT * FROM lost"), ["m1", "m2"]);
     }
-
     #[test]
     fn delete_by_vector_metadata_is_refused() {
         let rt = RedDBRuntime::mem();

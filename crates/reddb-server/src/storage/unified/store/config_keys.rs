@@ -82,7 +82,6 @@ impl UnifiedStore {
         })?;
         Ok(keys.len())
     }
-
     pub(crate) fn require_normalized_red_config_keys(&self) -> Result<(), StoreError> {
         let legacy = self.legacy_red_config_key_count()?;
         crate::bail_if!(legacy > 0, StoreError::Internal(format!(
@@ -90,7 +89,6 @@ impl UnifiedStore {
             )));
         Ok(())
     }
-
     pub(crate) fn old_config_to_move(&self) -> bool {
         let has_rows = |name| {
             self.get_collection(name)
@@ -98,12 +96,10 @@ impl UnifiedStore {
         };
         has_rows(OLD_CONFIG) && !has_rows("red.config")
     }
-
     fn holds_vault(&self) -> bool {
         self.pager()
             .is_some_and(|pager| crate::auth::vault::Vault::has_saved_state(pager))
     }
-
     fn newest_settings(
         &self,
         collection: &str,
@@ -128,7 +124,6 @@ impl UnifiedStore {
         })?;
         Ok(found)
     }
-
     pub(crate) fn access_rules_to_move(&self) -> Result<Vec<String>, StoreError> {
         let mut names: Vec<String> = self
             .newest_settings(OLD_CONFIG)?
@@ -141,7 +136,6 @@ impl UnifiedStore {
         }
         Ok(names)
     }
-
     pub(crate) fn unread_old_settings(&self) -> Result<Vec<String>, StoreError> {
         let old = self.newest_settings(OLD_CONFIG)?;
         if old.is_empty() {
@@ -157,7 +151,6 @@ impl UnifiedStore {
         names.sort_by_key(|key| !is_access_rule(key));
         Ok(names)
     }
-
     pub(crate) fn normalize_red_config_keys(&self) -> Result<usize, StoreError> {
         let (mut renamed, mut rules) = (0, None);
         if !self.old_config_to_move() {
@@ -188,7 +181,6 @@ impl UnifiedStore {
         }
         Ok(renamed + moved)
     }
-
     fn rename_config_keys(
         &self,
         collection: &str,
@@ -197,14 +189,12 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(0);
         };
-
         struct LegacySource {
             source_key: String,
             canonical_key: String,
             newest_id: EntityId,
             rows: Vec<(UnifiedEntity, Option<Metadata>)>,
         }
-
         let mut canonical_keys = std::collections::HashSet::new();
         let mut legacy = BTreeMap::<String, LegacySource>::new();
         let mut deletes = Vec::new();
@@ -247,17 +237,14 @@ impl UnifiedStore {
             }
             true
         })?;
-
         if let Some(key) = invalid_legacy_key {
             return Err(StoreError::Internal(format!(
                 "config key `{key}` has a redundant `red.` prefix but no canonical suffix"
             )));
         }
-
         if legacy.is_empty() {
             return Ok(0);
         }
-
         let mut migrated = legacy.len();
         let has_vault = self.holds_vault();
         let mut winners = BTreeMap::<String, LegacySource>::new();
@@ -279,7 +266,6 @@ impl UnifiedStore {
                 winners.insert(source.canonical_key.clone(), source);
             }
         }
-
         if collection == OLD_CONFIG {
             migrated = winners.len();
         }
@@ -313,7 +299,6 @@ impl UnifiedStore {
                 inserts.push(("red.config".to_string(), entity, metadata));
             }
         }
-
         self.publish_rows(RowPublication {
             inserts,
             deletes,
@@ -326,7 +311,6 @@ impl UnifiedStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
     pub(crate) const REPORTED_DATABASE_KEYS: &[&str] = &[
         "cache.blob.l1_bytes_max",
         "cache.blob.l2_bytes_max",
@@ -443,7 +427,6 @@ pub(crate) mod tests {
         "system.bootstrap.manifest.registry_entries",
         "system.bootstrap.preset",
     ];
-
     fn insert_raw_config(store: &UnifiedStore, key: &str, value: Value) -> EntityId {
         let id = store.next_entity_id();
         let mut entity = UnifiedEntity::new(
@@ -472,7 +455,6 @@ pub(crate) mod tests {
             .expect("");
         id
     }
-
     fn config_entity(key: &str, value: Value) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(0),
@@ -493,7 +475,6 @@ pub(crate) mod tests {
             }),
         )
     }
-
     fn insert_persisted_legacy_config(store: &UnifiedStore, key: &str, value: Value) {
         ALLOW_LEGACY_CONFIG_KEYS.with(|allow| {
             assert!(!allow.replace(true));
@@ -502,7 +483,6 @@ pub(crate) mod tests {
             result.expect("");
         });
     }
-
     fn insert_config_version(
         store: &UnifiedStore,
         key: &str,
@@ -553,7 +533,6 @@ pub(crate) mod tests {
             .expect("");
         id
     }
-
     fn stored_config_keys(store: &UnifiedStore) -> Vec<String> {
         let mut keys = Vec::new();
         store
@@ -574,7 +553,6 @@ pub(crate) mod tests {
         keys.sort();
         keys
     }
-
     #[test]
     fn normalizes_every_legacy_red_config_shape_without_overwriting_canonical_values() {
         let store = UnifiedStore::new();
@@ -591,9 +569,7 @@ pub(crate) mod tests {
             "cache.blob.l1_bytes_max",
             Value::UnsignedInteger(64),
         );
-
         let migrated = store.normalize_red_config_keys().expect("");
-
         assert_eq!(migrated, 3);
         assert_eq!(
             store.get_config("ai.default.provider"),
@@ -616,7 +592,6 @@ pub(crate) mod tests {
             .all(|key| !key.starts_with("red.")));
         assert_eq!(store.normalize_red_config_keys().unwrap(), 0);
     }
-
     #[test]
     fn preserves_the_complete_newest_legacy_history_group_and_physical_metadata() {
         let store = UnifiedStore::new();
@@ -631,7 +606,6 @@ pub(crate) mod tests {
         );
         insert_config_version(&store, "red.ai.default.model", 2, "new-a", false, "a2");
         insert_config_version(&store, "red.ai.default.model", 3, "deleted-a", true, "a3");
-
         let source_rows: Vec<(UnifiedEntity, Option<Metadata>)> = store
             .get_collection("red.config")
             .expect("")
@@ -648,9 +622,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(source_rows.len(), 3);
-
         assert_eq!(store.normalize_red_config_keys().unwrap(), 2);
-
         let migrated_rows: Vec<UnifiedEntity> = store
             .get_collection("red.config")
             .expect("")
@@ -662,7 +634,6 @@ pub(crate) mod tests {
             });
         assert_eq!(migrated_rows.len(), 3);
         assert_eq!(store.legacy_red_config_key_count().unwrap(), 0);
-
         for (source, source_metadata) in source_rows {
             let source_row = source.data.as_row().expect("");
             let source_version = source_row.get_field("version").expect("");
@@ -694,7 +665,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     #[test]
     fn failed_publication_restores_the_complete_legacy_state() {
         let store = UnifiedStore::new();
@@ -703,12 +673,10 @@ pub(crate) mod tests {
         let before = stored_config_keys(&store);
         let first_metadata = store.get_metadata("red.config", first);
         let second_metadata = store.get_metadata("red.config", second);
-
         store
             .test_fail_deferred_wal_append
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(store.normalize_red_config_keys().is_err());
-
         assert_eq!(stored_config_keys(&store), before);
         assert_eq!(store.legacy_red_config_key_count().unwrap(), 1);
         assert!(store
@@ -733,18 +701,15 @@ pub(crate) mod tests {
                 .map(|metadata| metadata.fields),
             second_metadata.map(|metadata| metadata.fields)
         );
-
         assert_eq!(store.normalize_red_config_keys().unwrap(), 1);
         assert_eq!(store.legacy_red_config_key_count().unwrap(), 0);
     }
-
     #[test]
     fn normalizes_the_complete_reported_database_inventory_without_loss() {
         let store = UnifiedStore::new();
         for key in REPORTED_DATABASE_KEYS {
             insert_raw_config(&store, key, Value::text(*key));
         }
-
         let expected_migrations = REPORTED_DATABASE_KEYS
             .iter()
             .filter(|key| canonical_key(key).is_some())
@@ -753,7 +718,6 @@ pub(crate) mod tests {
             store.normalize_red_config_keys().unwrap(),
             expected_migrations
         );
-
         let stored = stored_config_keys(&store);
         assert_eq!(stored.len(), REPORTED_DATABASE_KEYS.len());
         assert!(stored.iter().all(|key| !key.starts_with("red.")));
@@ -762,7 +726,6 @@ pub(crate) mod tests {
             assert_eq!(store.get_config(canonical), Some(Value::text(*legacy)));
         }
     }
-
     #[test]
     fn rejects_new_redundant_red_prefixes() {
         let store = UnifiedStore::new();
@@ -778,7 +741,6 @@ pub(crate) mod tests {
         assert!(store.try_get_config("red.auth.require_auth").is_err());
         assert_eq!(store.get_config("red"), Some(Value::Boolean(true)));
     }
-
     #[test]
     fn config_tree_rejects_every_invalid_flattened_key_before_mutation() {
         let store = UnifiedStore::new();
@@ -789,14 +751,12 @@ pub(crate) mod tests {
         let error = store
             .try_set_config_tree("", &tree)
             .expect_err("a nested legacy root must reject the complete config tree");
-
         assert!(error
             .to_string()
             .contains("omit the redundant `red.` prefix"));
         assert_eq!(store.get_config("allowed"), None);
         assert!(stored_config_keys(&store).is_empty());
     }
-
     #[test]
     fn every_store_insert_surface_rejects_redundant_red_prefixes() {
         let store = UnifiedStore::new();
@@ -821,7 +781,6 @@ pub(crate) mod tests {
                 }),
             )
         };
-
         for result in [
             store.insert_auto("red.config", legacy()).map(|_| ()),
             store.insert("red.config", legacy()).map(|_| ()),
@@ -834,12 +793,10 @@ pub(crate) mod tests {
         }
         assert!(stored_config_keys(&store).is_empty());
     }
-
     #[test]
     fn prepared_row_publication_rejects_every_invalid_config_row_before_mutation() {
         let store = UnifiedStore::new();
         store.get_or_create_collection("red.config");
-
         let error = store
             .prepare_and_publish_rows(|_, _| {
                 Ok((
@@ -867,14 +824,12 @@ pub(crate) mod tests {
                 ))
             })
             .expect_err("prepared publication must reject a legacy config key");
-
         assert!(error
             .to_string()
             .contains("omit the redundant `red.` prefix"));
         assert!(store.get_collection("publication.must.not.exist").is_none());
         assert!(stored_config_keys(&store).is_empty());
     }
-
     #[test]
     fn versioned_update_rejects_an_invalid_config_key_before_mutation() {
         let store = UnifiedStore::new();
@@ -891,18 +846,15 @@ pub(crate) mod tests {
         new_version.id = store.next_entity_id();
         new_version.set_logical_id(original.logical_id());
         new_version.set_xmin(77);
-
         let error = store
             .install_versioned_table_row_update("red.config", old_version, new_version, None)
             .expect_err("versioned update must reject a legacy config key");
-
         assert!(error
             .to_string()
             .contains("omit the redundant `red.` prefix"));
         assert_eq!(store.get("red.config", original_id).expect("").xmax, 0);
         assert_eq!(stored_config_keys(&store), vec!["auth.enabled".to_string()]);
     }
-
     fn insert_old_config(store: &UnifiedStore) {
         for (key, value) in [
             ("my.setting", Value::text("first")),
@@ -921,7 +873,6 @@ pub(crate) mod tests {
             insert_old_setting(store, key, value);
         }
     }
-
     fn insert_old_setting(store: &UnifiedStore, key: &str, value: Value) {
         let mut row = config_entity(key, value);
         if let EntityKind::TableRow { table, .. } = &mut row.kind {
@@ -931,7 +882,6 @@ pub(crate) mod tests {
             store.insert_auto(OLD_CONFIG, row).expect("")
         });
     }
-
     fn insert_newer_config(store: &UnifiedStore) {
         for (key, value) in [
             ("my.setting", Value::text("second")),
@@ -941,7 +891,6 @@ pub(crate) mod tests {
             insert_persisted_legacy_config(store, key, value);
         }
     }
-
     fn assert_access_rules_moved_once(store: &UnifiedStore) {
         assert_eq!(
             stored_config_keys(store),
@@ -966,7 +915,6 @@ pub(crate) mod tests {
         assert_eq!(old, 10);
         assert!(store.access_rules_to_move().unwrap().is_empty());
     }
-
     fn assert_old_config_moved_once(store: &UnifiedStore) {
         assert_eq!(
             stored_config_keys(store),
@@ -997,7 +945,6 @@ pub(crate) mod tests {
         assert_eq!(left, 0);
         assert!(!store.old_config_to_move());
     }
-
     #[test]
     fn old_config_moves_once_with_and_without_an_empty_red_config() {
         for empty_red_config in [false, true] {
@@ -1026,7 +973,6 @@ pub(crate) mod tests {
             }
         }
     }
-
     #[test]
     fn a_completed_bootstrap_moves_only_with_a_vault() {
         use crate::auth::store::AuthStore;
@@ -1053,17 +999,14 @@ pub(crate) mod tests {
             AuthStore::with_vault_passphrase(Default::default(), pager, "local-test").expect("");
         assert!(!auth.needs_bootstrap());
     }
-
     #[test]
     fn old_config_survives_a_kill_at_any_point_of_the_move() {
         kill_at_every_point_of_the_move(false);
     }
-
     #[test]
     fn access_rules_survive_a_kill_at_any_point_of_the_move() {
         kill_at_every_point_of_the_move(true);
     }
-
     fn kill_at_every_point_of_the_move(newer_rows: bool) {
         let assert_moved_once = if newer_rows {
             assert_access_rules_moved_once
@@ -1148,7 +1091,6 @@ pub(crate) mod tests {
             assert!(before_the_move > 0 && after_the_move > 0);
         }
     }
-
     #[test]
     fn a_failed_move_keeps_the_old_settings_and_refuses_the_open() {
         for newer_row in [false, true] {
@@ -1178,7 +1120,6 @@ pub(crate) mod tests {
             }
         }
     }
-
     #[test]
     fn old_config_beside_used_settings_stays_and_is_named() {
         let store = UnifiedStore::new();
@@ -1202,7 +1143,6 @@ pub(crate) mod tests {
         assert_eq!(store.normalize_red_config_keys().unwrap(), 0);
         assert_access_rules_moved_once(&store);
     }
-
     #[test]
     fn a_moved_access_rule_can_be_switched_off_for_good() {
         let directory = tempfile::tempdir().expect("");
@@ -1229,7 +1169,6 @@ pub(crate) mod tests {
             assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), 10);
         }
     }
-
     #[test]
     fn access_rules_are_compared_without_their_old_prefix() {
         let name = "tenant_tables.ten.column";
@@ -1253,7 +1192,6 @@ pub(crate) mod tests {
             }
         }
     }
-
     #[test]
     fn a_read_only_server_refuses_access_rules_that_did_not_move() {
         let directory = tempfile::tempdir().expect("");
@@ -1283,12 +1221,10 @@ pub(crate) mod tests {
         drop(UnifiedStore::open(&path).expect(""));
         assert!(!refusal().contains("can't move them"), "{}", refusal());
     }
-
     #[test]
     fn refuses_an_empty_legacy_suffix_instead_of_booting_partially_migrated() {
         let store = UnifiedStore::new();
         insert_raw_config(&store, "red.", Value::Boolean(true));
-
         assert_eq!(store.legacy_red_config_key_count().unwrap(), 1);
         let error = store
             .normalize_red_config_keys()
@@ -1296,7 +1232,6 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("no canonical suffix"));
         assert_eq!(stored_config_keys(&store), vec!["red.".to_string()]);
     }
-
     #[test]
     fn normalization_survives_a_persistent_reopen() {
         let directory = tempfile::tempdir().expect("");
@@ -1314,7 +1249,6 @@ pub(crate) mod tests {
             assert_eq!(store.normalize_red_config_keys().unwrap(), 2);
             store.persist().expect("");
         }
-
         let reopened = UnifiedStore::open(&path).expect("");
         assert_eq!(reopened.legacy_red_config_key_count().unwrap(), 0);
         assert_eq!(
@@ -1326,7 +1260,6 @@ pub(crate) mod tests {
             Some(Value::Boolean(false))
         );
     }
-
     #[test]
     fn writable_store_open_normalizes_legacy_keys_before_returning() {
         let directory = tempfile::tempdir().expect("");
@@ -1336,7 +1269,6 @@ pub(crate) mod tests {
             insert_raw_config(&store, "red.auth.require_auth", Value::Boolean(true));
             store.persist().expect("");
         }
-
         let reopened = UnifiedStore::open(&path).expect("");
         assert_eq!(reopened.legacy_red_config_key_count().unwrap(), 0);
         assert_eq!(
@@ -1344,7 +1276,6 @@ pub(crate) mod tests {
             Some(Value::Boolean(true))
         );
     }
-
     #[test]
     fn read_only_store_open_refuses_legacy_keys_without_mutating_the_database() {
         let directory = tempfile::tempdir().expect("");
@@ -1355,7 +1286,6 @@ pub(crate) mod tests {
             store.persist().expect("");
         }
         let before = std::fs::read(&path).expect("");
-
         let error = match UnifiedStore::open_read_only_with_config(
             &path,
             crate::storage::unified::UnifiedStoreConfig::default(),
@@ -1363,13 +1293,11 @@ pub(crate) mod tests {
             Ok(_) => panic!(),
             Err(error) => error,
         };
-
         assert!(error
             .to_string()
             .contains("open the database once in writable mode"));
         assert_eq!(std::fs::read(&path).expect(""), before);
     }
-
     #[test]
     fn runtime_boot_normalizes_legacy_keys_before_config_consumers_run() {
         let directory = tempfile::tempdir().expect("");
@@ -1384,7 +1312,6 @@ pub(crate) mod tests {
             );
             store.persist().expect("");
         }
-
         {
             let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path))
                 .expect("");
@@ -1400,7 +1327,6 @@ pub(crate) mod tests {
             );
             assert!(store.get_config("red.auth.require_auth").is_none());
         }
-
         let reopened = UnifiedStore::open(&path).expect("");
         assert_eq!(reopened.legacy_red_config_key_count().unwrap(), 0);
         assert_eq!(
@@ -1408,7 +1334,6 @@ pub(crate) mod tests {
             Some(Value::Boolean(false))
         );
     }
-
     #[test]
     fn bounded_runtime_boot_normalization_survives_a_second_cold_reopen() {
         let directory = tempfile::tempdir().expect("");
@@ -1430,7 +1355,6 @@ pub(crate) mod tests {
                 REPORTED_DATABASE_KEYS.len()
             );
         }
-
         let options = || crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
         let expected_provider = {
             let runtime = crate::RedDBRuntime::with_options(options()).expect("");
@@ -1443,7 +1367,6 @@ pub(crate) mod tests {
             }
             store.get_config("ai.inference.provider").expect("")
         };
-
         for reopen in 1..=2 {
             let runtime = crate::RedDBRuntime::with_options(options())
                 .unwrap_or_else(|error| panic!("{reopen} {error}"));
@@ -1460,7 +1383,6 @@ pub(crate) mod tests {
             );
         }
     }
-
     #[test]
     fn read_only_runtime_refuses_legacy_keys_without_mutating_the_database() {
         let directory = tempfile::tempdir().expect("");
@@ -1471,7 +1393,6 @@ pub(crate) mod tests {
             store.persist().expect("");
         }
         let before = std::fs::read(&path).expect("");
-
         let error = match crate::RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(&path).with_read_only(true),
         ) {
@@ -1481,7 +1402,6 @@ pub(crate) mod tests {
         assert!(error
             .to_string()
             .contains("open the database once in writable mode"));
-
         assert_eq!(std::fs::read(&path).expect(""), before);
     }
 }

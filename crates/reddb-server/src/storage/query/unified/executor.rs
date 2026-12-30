@@ -32,7 +32,6 @@ impl UnifiedExecutor {
     pub fn new(graph: Arc<GraphStore>, index: Arc<GraphTableIndex>) -> Self {
         Self::new_with_node_properties(graph, index, HashMap::new())
     }
-
     pub fn new_with_node_properties(
         graph: Arc<GraphStore>,
         index: Arc<GraphTableIndex>,
@@ -40,7 +39,6 @@ impl UnifiedExecutor {
     ) -> Self {
         Self::new_with_graph_properties(graph, index, node_properties, HashMap::new())
     }
-
     pub fn new_with_graph_properties(
         graph: Arc<GraphStore>,
         index: Arc<GraphTableIndex>,
@@ -55,14 +53,12 @@ impl UnifiedExecutor {
             work_check: None,
         }
     }
-
     fn check_work(&self, work: u64) -> Result<(), ExecutionError> {
         match self.work_check {
             Some(check) => check(work),
             None => Ok(()),
         }
     }
-
     fn matched_node(&self, node: &StoredNode) -> MatchedNode {
         let mut node = MatchedNode::from_stored(node);
         if let Some(properties) = self.node_properties.get(&node.id) {
@@ -70,7 +66,6 @@ impl UnifiedExecutor {
         }
         node
     }
-
     fn matched_edge(
         &self,
         source: &str,
@@ -88,7 +83,6 @@ impl UnifiedExecutor {
         }
         edge
     }
-
     fn node_stored_property_value(node: &StoredNode, property: &str) -> Option<Value> {
         if let Some(properties) = match property {
             "id" => Some(Value::text(node.id.clone())),
@@ -98,24 +92,20 @@ impl UnifiedExecutor {
         } {
             return Some(properties);
         }
-
         None
     }
-
     fn node_property_value(&self, node: &StoredNode, property: &str) -> Option<Value> {
         self.node_properties
             .get(&node.id)
             .and_then(|properties| properties.get(property).cloned())
             .or_else(|| Self::node_stored_property_value(node, property))
     }
-
     pub fn execute_on(
         graph: &GraphStore,
         query: &QueryExpr,
     ) -> Result<UnifiedResult, ExecutionError> {
         Self::execute_on_with_node_properties(graph, query, HashMap::new())
     }
-
     pub fn execute_on_with_node_properties(
         graph: &GraphStore,
         query: &QueryExpr,
@@ -123,7 +113,6 @@ impl UnifiedExecutor {
     ) -> Result<UnifiedResult, ExecutionError> {
         Self::execute_on_with_graph_properties(graph, query, node_properties, HashMap::new())
     }
-
     pub fn execute_on_with_graph_properties(
         graph: &GraphStore,
         query: &QueryExpr,
@@ -138,7 +127,6 @@ impl UnifiedExecutor {
             None,
         )
     }
-
     pub(crate) fn execute_on_with_graph_properties_checked(
         graph: &GraphStore,
         query: &QueryExpr,
@@ -152,10 +140,8 @@ impl UnifiedExecutor {
             node_properties,
             edge_properties,
         );
-
         temp.work_check = work_check;
         temp.check_work(0)?;
-
         match query {
             QueryExpr::Graph(q) => temp.exec_graph_on(graph, q),
             QueryExpr::Path(q) => temp.exec_path_on(graph, q),
@@ -176,7 +162,6 @@ impl UnifiedExecutor {
             )),
         }
     }
-
     fn exec_graph_on(
         &self,
         graph: &GraphStore,
@@ -187,7 +172,6 @@ impl UnifiedExecutor {
         let effective_filter = effective_graph_filter(query);
         let effective_projections = effective_graph_projections(query);
         let matches = self.match_pattern_on(graph, query, effective_filter.as_ref(), &mut stats)?;
-
         for matched in matches {
             self.check_work(1)?;
             if Self::graph_limit_reached(result.records.len(), query.limit) {
@@ -199,11 +183,9 @@ impl UnifiedExecutor {
             let record = self.project_match(matched, &effective_projections);
             result.records.push(record);
         }
-
         result.stats = stats;
         Ok(result)
     }
-
     fn exec_path_on(
         &self,
         graph: &GraphStore,
@@ -213,23 +195,19 @@ impl UnifiedExecutor {
         let mut queue: VecDeque<(String, GraphPath)> = VecDeque::new();
         let mut visited: HashSet<String> = HashSet::new();
         let start_ids = self.resolve_selector_on(graph, &query.from);
-
         for start in start_ids {
             queue.push_back((start.clone(), GraphPath::start(&start)));
             visited.insert(start);
         }
-
         let target_ids: HashSet<_> = self
             .resolve_selector_on(graph, &query.to)
             .into_iter()
             .collect();
         let max_len = query.max_length as usize;
-
         while let Some((current, path)) = queue.pop_front() {
             if path.len() > max_len {
                 continue;
             }
-
             if target_ids.contains(&current) && !path.is_empty() {
                 let mut record = UnifiedRecord::new();
                 record.paths.push(path.clone());
@@ -240,7 +218,6 @@ impl UnifiedExecutor {
                 if !query.via.is_empty() && !query.via.iter().any(|via| via == edge_type.as_str()) {
                     continue;
                 }
-
                 if !visited.contains(&neighbor) {
                     visited.insert(neighbor.clone());
                     let edge = MatchedEdge::from_tuple(&current, edge_type, &neighbor, weight);
@@ -249,11 +226,9 @@ impl UnifiedExecutor {
                 }
             }
         }
-
         result.stats.edges_scanned = visited.len() as u64;
         Ok(result)
     }
-
     fn resolve_selector_on(&self, graph: &GraphStore, selector: &NodeSelector) -> Vec<String> {
         match selector {
             NodeSelector::ById(id) => vec![id.clone()],
@@ -284,7 +259,6 @@ impl UnifiedExecutor {
                             }
                         }));
                     }
-
                     ids
                 } else {
                     Vec::new()
@@ -292,7 +266,6 @@ impl UnifiedExecutor {
             }
         }
     }
-
     pub fn execute(&self, query: &QueryExpr) -> Result<UnifiedResult, ExecutionError> {
         match query {
             QueryExpr::Table(q) => self.exec_table(q),
@@ -310,15 +283,12 @@ impl UnifiedExecutor {
             )),
         }
     }
-
     fn exec_table(&self, _query: &TableQuery) -> Result<UnifiedResult, ExecutionError> {
         Ok(UnifiedResult::empty())
     }
-
     fn graph_limit_reached(row_count: usize, limit: Option<u64>) -> bool {
         limit.is_some_and(|limit| row_count as u64 >= limit)
     }
-
     fn first_node_comparison<'a>(
         &self,
         pattern: &GraphPattern,
@@ -354,7 +324,6 @@ impl UnifiedExecutor {
         }
         Some((property, op, value))
     }
-
     fn match_pattern_on(
         &self,
         graph: &GraphStore,
@@ -369,7 +338,6 @@ impl UnifiedExecutor {
         let first = &pattern.nodes[0];
         let comparison = self.first_node_comparison(pattern, filter);
         let mut matches = self.find_matching_nodes_on(graph, first, comparison, stats)?;
-
         let Some((last, prefix)) = pattern.edges.split_last() else {
             return Ok(matches);
         };
@@ -377,7 +345,6 @@ impl UnifiedExecutor {
             matches =
                 self.extend_matches_on(graph, matches, edge, &pattern.nodes, stats, |_, _| true)?;
         }
-
         let cap = match filter {
             None => query.limit.map(|n| n.saturating_add(1)),
             Some(_) => None,
@@ -423,10 +390,8 @@ impl UnifiedExecutor {
                 check(1)?;
             }
         }
-
         Ok(matches)
     }
-
     fn node_matches_comparison(
         &self,
         node: &StoredNode,
@@ -440,7 +405,6 @@ impl UnifiedExecutor {
             .or_else(|| self.node_properties.get(&node.id)?.get(property));
         actual.is_some_and(|v| self.compare_values(v, op, expected))
     }
-
     fn find_matching_nodes_on(
         &self,
         graph: &GraphStore,
@@ -466,11 +430,9 @@ impl UnifiedExecutor {
                     break;
                 }
             }
-
             if !match_props {
                 continue;
             }
-
             if let Some((property, op, expected)) = comparison {
                 if !self.node_matches_comparison(&node, property, op, expected) {
                     continue;
@@ -481,10 +443,8 @@ impl UnifiedExecutor {
                 .insert(pattern.alias.clone(), self.matched_node(&node));
             matches.push(pm);
         }
-
         Ok(matches)
     }
-
     fn extend_matches_on(
         &self,
         graph: &GraphStore,
@@ -504,7 +464,6 @@ impl UnifiedExecutor {
                     edge_pattern.to
                 ))
             })?;
-
         for pm in matches {
             self.check_work(1)?;
             let source_node = pm.nodes.get(&edge_pattern.from).ok_or_else(|| {
@@ -539,7 +498,6 @@ impl UnifiedExecutor {
                     all
                 }
             };
-
             for (etype, other_id, weight, is_outgoing) in edges {
                 self.check_work(1)?;
                 stats.edges_scanned += 1;
@@ -549,7 +507,6 @@ impl UnifiedExecutor {
                     }
                 }
                 let target_id = &other_id;
-
                 if let Some(target_node) = graph.get_node(target_id) {
                     if let Some(ref expected) = target_pattern.node_label {
                         let expected_id = graph.registry.lookup(Namespace::Node, expected);
@@ -565,7 +522,6 @@ impl UnifiedExecutor {
                             break;
                         }
                     }
-
                     if match_props && retain(extended.len(), &target_node) {
                         let mut new_pm = pm.clone();
                         new_pm.nodes.insert(
@@ -585,10 +541,8 @@ impl UnifiedExecutor {
                 }
             }
         }
-
         Ok(extended)
     }
-
     fn eval_node_property_filter(
         &self,
         node: &StoredNode,
@@ -597,10 +551,8 @@ impl UnifiedExecutor {
         let Some(value) = self.node_property_value(node, filter.name.as_str()) else {
             return false;
         };
-
         self.compare_values(&value, &filter.op, &filter.value)
     }
-
     fn compare_values(&self, left: &Value, op: &CompareOp, right: &Value) -> bool {
         match op {
             CompareOp::Eq => left == right,
@@ -611,7 +563,6 @@ impl UnifiedExecutor {
             CompareOp::Ge => self.value_lt(right, left) || left == right,
         }
     }
-
     fn value_lt(&self, left: &Value, right: &Value) -> bool {
         match (left, right) {
             (Value::Integer(a), Value::Integer(b)) => a < b,
@@ -623,7 +574,6 @@ impl UnifiedExecutor {
             _ => false,
         }
     }
-
     fn eval_filter_on_match(
         &self,
         filter: &Option<Filter>,
@@ -634,7 +584,6 @@ impl UnifiedExecutor {
             Some(f) => Ok(self.eval_filter(f, matched)? == Some(true)),
         }
     }
-
     fn eval_filter(
         &self,
         filter: &Filter,
@@ -647,7 +596,6 @@ impl UnifiedExecutor {
             _ => Ok(Some(self.eval_filter_leaf(leaf, matched))),
         })
     }
-
     fn eval_expression_filter(
         &self,
         filter: &Filter,
@@ -677,7 +625,6 @@ impl UnifiedExecutor {
             Err(error) => Err(ExecutionError::new(error.to_string())),
         }
     }
-
     fn eval_filter_leaf(&self, filter: &Filter, matched: &PatternMatch) -> bool {
         match filter {
             Filter::Compare { field, op, value } => {
@@ -726,7 +673,6 @@ impl UnifiedExecutor {
             },
         }
     }
-
     fn get_field_value(&self, field: &FieldRef, matched: &PatternMatch) -> Option<Value> {
         match field {
             FieldRef::NodeId { alias } => {
@@ -769,7 +715,6 @@ impl UnifiedExecutor {
             }
         }
     }
-
     fn edge_property_value(edge: &MatchedEdge, property: &str) -> Option<Value> {
         match property {
             "weight" => Some(Value::Float(edge.weight as f64)),
@@ -779,7 +724,6 @@ impl UnifiedExecutor {
             other => edge.properties.get(other).cloned(),
         }
     }
-
     fn get_join_value(&self, field: &FieldRef, record: &UnifiedRecord) -> Option<Value> {
         match field {
             FieldRef::TableColumn { column, .. } => record.get(column.as_str()).cloned(),
@@ -812,7 +756,6 @@ impl UnifiedExecutor {
             }
         }
     }
-
     fn project_match(&self, matched: PatternMatch, projections: &[Projection]) -> UnifiedRecord {
         let mut record = UnifiedRecord::new();
         for proj in projections {
@@ -886,12 +829,10 @@ impl UnifiedExecutor {
                 _ => {}
             }
         }
-
         record.nodes = matched.nodes;
         record.edges = matched.edges;
         record
     }
-
     fn field_to_string(&self, field: &FieldRef) -> String {
         match field {
             FieldRef::NodeId { alias } => format!("{}.id", alias),
@@ -906,7 +847,6 @@ impl UnifiedExecutor {
             }
         }
     }
-
     fn exec_join(&self, query: &JoinQuery) -> Result<UnifiedResult, ExecutionError> {
         if !query.group_by.is_empty() || query.having.is_some() {
             return Err(ExecutionError::new(
@@ -918,10 +858,8 @@ impl UnifiedExecutor {
         let mut result = UnifiedResult::empty();
         for left in &left_result.records {
             let left_value = self.get_join_value(&query.on.left_field, left);
-
             for right in &right_result.records {
                 let right_value = self.get_join_value(&query.on.right_field, right);
-
                 if left_value == right_value {
                     let mut merged = left.clone();
                     merged.nodes.extend(right.nodes.clone());
@@ -941,10 +879,8 @@ impl UnifiedExecutor {
                 result.push(left.clone());
             }
         }
-
         Ok(result)
     }
-
     fn exec_path(&self, query: &PathQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
         let mut stats = QueryStats::default();
@@ -961,20 +897,16 @@ impl UnifiedExecutor {
                 query.max_length,
                 &mut stats,
             )?;
-
             for path in paths {
                 let _ = effective_path_filter(query);
-
                 let mut record = UnifiedRecord::new();
                 record.paths.push(path);
                 result.push(record);
             }
         }
-
         result.stats = stats;
         Ok(result)
     }
-
     fn resolve_selector(
         &self,
         selector: &NodeSelector,
@@ -1008,7 +940,6 @@ impl UnifiedExecutor {
             }
         }
     }
-
     fn bfs_paths(
         &self,
         start: &str,
@@ -1020,10 +951,8 @@ impl UnifiedExecutor {
         let mut paths = Vec::new();
         let mut queue: VecDeque<GraphPath> = VecDeque::new();
         let mut visited: HashSet<String> = HashSet::new();
-
         queue.push_back(GraphPath::start(start));
         visited.insert(start.to_string());
-
         while let Some(current_path) = queue.pop_front() {
             let Some(current_node) = current_path.nodes.last() else {
                 continue;
@@ -1043,14 +972,12 @@ impl UnifiedExecutor {
                 if visited.contains(&target_id) {
                     continue;
                 }
-
                 let edge = MatchedEdge::from_tuple(current_node, edge_type, &target_id, weight);
                 let new_path = current_path.extend(edge, &target_id);
                 visited.insert(target_id.clone());
                 queue.push_back(new_path);
             }
         }
-
         Ok(paths)
     }
 }
@@ -1072,7 +999,6 @@ mod first_node_tests {
     use super::*;
     use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
     use crate::{RedDBOptions, RedDBRuntime};
-
     fn ring(size: usize) -> UnifiedExecutor {
         let graph = Arc::new(GraphStore::new());
         let mut properties = HashMap::new();
@@ -1102,18 +1028,15 @@ mod first_node_tests {
             properties,
         )
     }
-
     fn graph_query(sql: &str) -> GraphQuery {
         let QueryExpr::Graph(query) = reddb_rql::modes::parse_multi(sql).unwrap() else {
             panic!();
         };
         query
     }
-
     const ONE: &str = "MATCH (n)-[e:calls]->(m) WHERE n.rank = 0 RETURN m.rank AS r";
     const TWO: &str =
         "MATCH (n)-[e:calls]->(m)-[:calls]->(lastnode) WHERE n.rank = 0 RETURN lastnode.rank AS r";
-
     #[test]
     fn final_hop_retains_only_the_requested_prefix_and_preserves_work_charges() {
         thread_local! { static CHARGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -1144,7 +1067,6 @@ mod first_node_tests {
             }
         }
     }
-
     #[test]
     fn final_hop_comparison_preserves_bindings_and_charges_rejected_paths() {
         let mut exec = ring(8);
@@ -1215,7 +1137,6 @@ mod first_node_tests {
         let error = exec.exec_graph_on(&exec.graph, &q).unwrap_err();
         assert!(error.to_string().contains("final work charge"));
     }
-
     fn parity(exec: &mut UnifiedExecutor, query: GraphQuery) -> (UnifiedResult, u64) {
         let query = QueryExpr::Graph(query);
         exec.work_check = Some(|_| Ok(()));
@@ -1237,7 +1158,6 @@ mod first_node_tests {
         }
         (actual, reference.stats.edges_scanned)
     }
-
     #[test]
     fn b162b_first_alias_reduces_one_and_two_hop_work_before_limit() {
         let mut exec = ring(108);
@@ -1261,7 +1181,6 @@ mod first_node_tests {
             }
         }
     }
-
     #[test]
     fn b162b_comparisons_preserve_null_missing_mixed_types_and_intrinsics() {
         let mut exec = ring(6);
@@ -1321,7 +1240,6 @@ mod first_node_tests {
             assert!(result.records.iter().any(|row| row.nodes["n"].id == "p0"));
         }
     }
-
     #[test]
     fn b162b_parallel_edges_and_directions_keep_order_and_multiplicity() {
         let mut exec = ring(4);
@@ -1345,7 +1263,6 @@ mod first_node_tests {
             }
         }
     }
-
     #[test]
     fn b162b_uncertain_bindings_and_work_checks_keep_late_evaluation() {
         let mut exec = ring(4);
@@ -1392,7 +1309,6 @@ mod first_node_tests {
         let err = exec.execute(&QueryExpr::Graph(broken)).unwrap_err();
         assert!(err.to_string().contains("Source node 'unknown' not found"));
     }
-
     fn seed(rt: &RedDBRuntime) {
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
@@ -1406,9 +1322,7 @@ mod first_node_tests {
             rt.exec(sql);
         }
     }
-
     const READ: &str = "MATCH (n)-[:calls]->(m) WHERE n.score = 0 RETURN m.score AS r";
-
     #[test]
     fn b162b_resident_and_paged_reopen_keep_rls_and_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -1452,7 +1366,6 @@ mod first_node_tests {
         rt.exec("CREATE POLICY edges ON EDGES OF links USING (false)");
         assert!(rt.exec(READ).result.is_empty());
     }
-
     #[test]
     fn b162b_collection_policy_and_active_masking_precede_expansion() {
         use crate::auth::{
@@ -1494,7 +1407,6 @@ mod first_node_tests {
             assert_eq!(result.len(), count);
             assert_eq!(result.stats.edges_scanned, count as u64);
         }
-
         let masked = RedDBRuntime::mem();
         masked.exec("CREATE TABLE contacts (email TEXT MASKED WITH EMAIL)");
         with_snapshot_bundle(

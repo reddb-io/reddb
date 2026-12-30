@@ -204,12 +204,10 @@ fn check_secret_files_of(
 pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
-
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
     }
-
     #[test]
     fn returns_inline_when_set() {
         let _g = env_lock().lock();
@@ -225,7 +223,6 @@ pub(crate) mod tests {
             std::env::remove_var("REDDB_TEST_INLINE");
         }
     }
-
     #[test]
     fn falls_back_to_file_when_inline_empty() {
         let _g = env_lock().lock();
@@ -247,7 +244,6 @@ pub(crate) mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn inline_wins_over_file() {
         let _g = env_lock().lock();
@@ -269,7 +265,6 @@ pub(crate) mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn returns_none_when_neither_set() {
         let _g = env_lock().lock();
@@ -279,7 +274,6 @@ pub(crate) mod tests {
         }
         assert_eq!(env_with_file_fallback("REDDB_TEST_NONE"), None);
     }
-
     #[test]
     fn read_failure_returns_none() {
         let _g = env_lock().lock();
@@ -296,7 +290,6 @@ pub(crate) mod tests {
         }
         assert_eq!(secret_from_env("SECRET_TEST_BAD"), Ok(None));
     }
-
     pub(crate) fn not_text() -> OsString {
         #[cfg(unix)]
         return std::os::unix::ffi::OsStringExt::from_vec(b"hidden\xe9".to_vec());
@@ -307,7 +300,6 @@ pub(crate) mod tests {
             std::os::windows::ffi::OsStringExt::from_wide(&units)
         }
     }
-
     #[test]
     fn a_protecting_switch_accepts_only_values_it_understands() {
         for (name, on, off) in PROTECTING_SWITCHES {
@@ -345,7 +337,6 @@ pub(crate) mod tests {
         let unreadable = |_: &str| Err("can't be read".to_string());
         check_protecting_switches_of(unreadable).expect_err("unreadable");
     }
-
     #[test]
     fn a_secret_file_must_be_readable_at_the_start() {
         let directory = tempfile::tempdir().expect("");

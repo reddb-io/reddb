@@ -96,7 +96,6 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
         .join("remote")
         .join("main.rdb");
     let remote_key = remote_key.to_string_lossy().to_string();
-
     let (a, plan) = boot(&root.path().join("a"), &remote_key);
     start_prepared_lease_loop(&a, plan).expect("");
     a.exec("CREATE TABLE takeover_rows (id INT)");
@@ -113,11 +112,9 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
     }
     a.graceful_shutdown(false).expect("");
     drop(a);
-
     let err = start_prepared_lease_loop(&b, plan_b).expect_err("stale restore must not claim");
     assert!(err.to_string().contains("previous writer archived WAL"));
     drop(b);
-
     let (c, plan_c) = boot(&root.path().join("c"), &remote_key);
     start_prepared_lease_loop(&c, plan_c).expect("");
     assert_eq!(rows(&c), 10);

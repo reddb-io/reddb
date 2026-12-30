@@ -40,7 +40,6 @@ fn cherry_pick_creates_new_commit_on_head() {
             force: false,
         })
         .unwrap();
-
     let outcome = vcs(&rt)
         .cherry_pick(1, &feature_commit, author())
         .expect("");
@@ -96,7 +95,6 @@ fn cherry_pick_of_merge_commit_errors() {
         })
         .unwrap();
     let merge_hash = outcome.merge_commit.unwrap().hash;
-
     let err = vcs(&rt)
         .cherry_pick(1, &merge_hash, author())
         .expect_err("merge commit refused");
@@ -109,7 +107,6 @@ fn revert_creates_new_commit_with_prefixed_message() {
     commit(&rt, 1, "root");
     let target = commit(&rt, 1, "feature: thing");
     commit(&rt, 1, "unrelated");
-
     let r = vcs(&rt).revert(1, &target, author()).expect("");
     assert!(r.message.starts_with("Revert \""));
     assert_eq!(r.parents.len(), 1);
@@ -152,7 +149,6 @@ fn non_ff_merge_records_conflicts_count() {
         })
         .unwrap();
     commit(&rt, 1, "main-1");
-
     let outcome = vcs(&rt)
         .merge(MergeInput {
             connection_id: 1,
@@ -173,7 +169,6 @@ fn log_includes_merge_and_cherry_pick_commits() {
     commit(&rt, 1, "c2");
     let c3 = commit(&rt, 1, "c3");
     vcs(&rt).cherry_pick(1, &c3, author()).expect("");
-
     let log = vcs(&rt)
         .log(reddb::application::LogInput {
             connection_id: 1,

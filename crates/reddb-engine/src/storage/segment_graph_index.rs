@@ -24,7 +24,6 @@ impl SegmentGraphIndex {
             _ => {}
         }
     }
-
     pub(super) fn remove(&mut self, entity: &UnifiedEntity) {
         match &entity.kind {
             EntityKind::GraphNode(_) => {
@@ -40,7 +39,6 @@ impl SegmentGraphIndex {
             _ => {}
         }
     }
-
     pub(super) fn candidates(
         &self,
         kind: GraphEntityKind,
@@ -48,7 +46,6 @@ impl SegmentGraphIndex {
     ) -> impl DoubleEndedIterator<Item = EntityId> + '_ {
         self.candidates_after(kind, key, None, EntityId::new(u64::MAX))
     }
-
     pub(super) fn candidates_after(
         &self,
         kind: GraphEntityKind,
@@ -66,11 +63,9 @@ impl SegmentGraphIndex {
             .range((start, Included((key, end))))
             .map(|(_, id)| *id)
     }
-
     pub(super) fn memory_bytes(&self) -> u64 {
         (self.nodes.len() + self.edges.len()) as u64 * 64
     }
-
     pub(super) fn same_keys(old: &UnifiedEntity, new: &UnifiedEntity) -> bool {
         match (&old.kind, &new.kind) {
             (EntityKind::GraphNode(_), EntityKind::GraphNode(_)) => {
@@ -91,13 +86,11 @@ mod tests {
     use super::*;
     use crate::storage::segment::{GrowingSegment, UnifiedSegment};
     use std::collections::HashMap;
-
     fn node(id: u64, logical: u64) -> UnifiedEntity {
         let mut node = UnifiedEntity::graph_node(EntityId::new(id), "node", "Node", HashMap::new());
         node.set_logical_id(EntityId::new(logical));
         node
     }
-
     fn candidates(segment: &GrowingSegment, kind: GraphEntityKind, key: u64) -> Vec<u64> {
         let mut ids = Vec::new();
         assert!(segment.visit_graph_index_candidates(
@@ -111,7 +104,6 @@ mod tests {
         ));
         ids
     }
-
     #[test]
     fn graph_index_cursor_seeks_once_per_batch_and_stops_at_opened_upper_id() {
         use crate::storage::segment::SCAN_BATCH_SIZE;
@@ -155,7 +147,6 @@ mod tests {
             assert!(work <= expected.len() + 10);
         }
     }
-
     #[test]
     fn graph_index_cursor_bounds_later_aliases_before_consuming_first_batch() {
         let mut segment = GrowingSegment::new(1, "graph");
@@ -187,7 +178,6 @@ mod tests {
         }
         assert_eq!(actual, (1..=1024).chain([2000]).collect::<Vec<_>>());
     }
-
     #[test]
     fn graph_index_keeps_history_through_bulk_seal_update_and_reclamation() {
         let mut segment = GrowingSegment::new(1, "graph");
@@ -226,7 +216,6 @@ mod tests {
         assert!(merged.evict_entity(EntityId::new(20)));
         assert!(candidates(&merged, GraphEntityKind::Node, 30).is_empty());
     }
-
     #[test]
     fn unrestricted_mutation_rebuild_is_cancellable_and_accounted() {
         let mut segment = GrowingSegment::new(1, "graph");
@@ -255,7 +244,6 @@ mod tests {
         segment.delete(EntityId::new(10)).expect("");
         assert!(candidates(&segment, GraphEntityKind::Node, 30).is_empty());
     }
-
     #[test]
     fn structural_updates_add_and_remove_graph_keys_in_mixed_segments() {
         let mut segment = GrowingSegment::new(1, "mixed");

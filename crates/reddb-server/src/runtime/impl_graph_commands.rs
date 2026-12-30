@@ -417,7 +417,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn execute_search_command(
         &self,
         raw_query: &str,
@@ -806,7 +805,6 @@ impl RedDBRuntime {
                     geo_region.flatten(),
                 );
                 read.retain_allowed(&mut entities);
-
                 let mut hits: Vec<(u64, f64)> = Vec::new();
                 let mut geo_values_seen = 0usize;
                 for entity in &entities {
@@ -819,7 +817,6 @@ impl RedDBRuntime {
                     }
                 }
                 partial_top_k(&mut hits, *limit, compare_spatial_hits);
-
                 let mut result =
                     UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
                 for (id, dist) in &hits {
@@ -882,7 +879,6 @@ impl RedDBRuntime {
                     geo_region.flatten(),
                 );
                 read.retain_allowed(&mut entities);
-
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
                 let mut geo_values_seen = 0usize;
@@ -945,7 +941,6 @@ impl RedDBRuntime {
                     geo_region.flatten(),
                 );
                 read.retain_allowed(&mut entities);
-
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
                 for entity in entities_by_id(&entities) {
@@ -998,7 +993,6 @@ impl RedDBRuntime {
                     });
                 let geo_values_seen = hits.len();
                 partial_top_k(&mut hits, *k, compare_spatial_hits);
-
                 let mut result =
                     UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
                 for (id, dist) in &hits {
@@ -1296,7 +1290,6 @@ fn scan_collection_with_candidates(
         });
         return out;
     }
-
     if !manager.has_backing() {
         return manager.scan(snapshot.as_ref(), |_| true);
     }
@@ -1387,7 +1380,6 @@ impl RedDBRuntime {
             crate::geo::RECOGNIZED_GEO_SHAPES
         ))
     }
-
     fn h3_index_resolution(&self, collection: &str, column: &str) -> Option<u8> {
         if spatial_snapshot_requires_scan(collection)
             || !self
@@ -1407,7 +1399,6 @@ impl RedDBRuntime {
             _ => None,
         }
     }
-
     pub(crate) fn existing_h3_filter_candidate_ids(
         &self,
         table_name: &str,
@@ -1415,7 +1406,6 @@ impl RedDBRuntime {
         filter: &reddb_rql::ast::Filter,
     ) -> Option<Vec<EntityId>> {
         use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
-
         fn literal_f64(expr: &Expr) -> Option<f64> {
             match expr {
                 Expr::Literal {
@@ -1438,7 +1428,6 @@ impl RedDBRuntime {
                 _ => None,
             }
         }
-
         fn flip_op(op: CompareOp) -> CompareOp {
             match op {
                 CompareOp::Eq => CompareOp::Eq,
@@ -1449,7 +1438,6 @@ impl RedDBRuntime {
                 CompareOp::Ge => CompareOp::Le,
             }
         }
-
         fn compare_candidates(
             rt: &RedDBRuntime,
             lhs: &Expr,
@@ -1520,7 +1508,6 @@ impl RedDBRuntime {
             ids.dedup();
             Some(ids)
         }
-
         match filter {
             Filter::CompareExpr { lhs, op, rhs } => {
                 compare_candidates(self, lhs, *op, rhs, table_name, table_alias).or_else(|| {
@@ -1555,7 +1542,6 @@ impl RedDBRuntime {
             _ => None,
         }
     }
-
     fn h3_postings(&self, collection: &str, column: &str, cells: &[u64]) -> Option<Vec<EntityId>> {
         let indexes = &self.inner.index_store;
         let generation = indexes.indexed_mutation_generation_for(collection);
@@ -1583,7 +1569,6 @@ impl RedDBRuntime {
         }
         Some(ids)
     }
-
     fn h3_cell_candidate_ids(
         &self,
         collection: &str,
@@ -1593,7 +1578,6 @@ impl RedDBRuntime {
         let ids = self.h3_postings(collection, column, cells)?;
         Some(ids.into_iter().map(|id| id.raw()).collect())
     }
-
     fn h3_radius_candidate_ids(
         &self,
         collection: &str,
@@ -1607,7 +1591,6 @@ impl RedDBRuntime {
             crate::geo::h3::radius_cover_cells(center_lat, center_lon, radius_km, resolution)?;
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
-
     fn h3_bbox_candidate_ids(
         &self,
         collection: &str,
@@ -1622,7 +1605,6 @@ impl RedDBRuntime {
         let cells = crate::geo::h3::bbox_cover_cells(bbox, resolution)?;
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
-
     fn h3_polygon_candidate_ids(
         &self,
         collection: &str,
@@ -1637,7 +1619,6 @@ impl RedDBRuntime {
         )?;
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
-
     fn h3_nearest_hits(
         &self,
         read: &SpatialRead<'_>,
@@ -1712,7 +1693,6 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod spatial_cold_reopen_tests {
     use super::*;
-
     const BBOX: &str =
         "SEARCH SPATIAL BBOX -23.44 -46.49 -23.40 -46.45 COLLECTION places COLUMN loc";
     const RADIUS: &str = "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places COLUMN loc";
@@ -1720,7 +1700,6 @@ mod spatial_cold_reopen_tests {
     const POLYGON: &str = "SEARCH SPATIAL WITHIN POLYGON ((-23.44 -46.49), (-23.40 -46.49), (-23.40 -46.45), (-23.44 -46.45)) COLLECTION places COLUMN loc";
     const SQL: &str =
         "SELECT doc_id FROM places WHERE GEO_DISTANCE(loc, -23.42, -46.47) < 2.0 ORDER BY doc_id";
-
     fn spatial_ids(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
         let column = if sql == SQL { "doc_id" } else { "entity_id" };
         let mut ids = rt
@@ -1733,7 +1712,6 @@ mod spatial_cold_reopen_tests {
         }
         ids
     }
-
     fn seed_places(rt: &RedDBRuntime) {
         rt.exec("CREATE DOCUMENT places");
         let docs = (0..14)
@@ -1750,11 +1728,9 @@ mod spatial_cold_reopen_tests {
         rt.exec(&format!("INSERT INTO places DOCUMENT VALUES {docs}"));
         rt.exec("CREATE INDEX places_loc ON places (loc) USING H3 (7)");
     }
-
     fn b168a_check_snapshot(paged: bool) {
         use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-
         let dir = tempfile::tempdir().unwrap();
         let mut rt = if paged {
             let opts = RedDBOptions::persistent(dir.path().join("spatial.rdb"))
@@ -1803,7 +1779,6 @@ mod spatial_cold_reopen_tests {
         rt.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
         let before = read();
         assert_eq!(before.each_ref().map(Vec::len), [7, 7, 3, 7, 7]);
-
         set_current_connection_id(10);
         rt.exec("UPDATE places SET loc = {lat: 35.68, lon: 139.69} WHERE doc_id = 0");
         rt.exec("DELETE FROM places WHERE doc_id = 1");
@@ -1814,7 +1789,6 @@ mod spatial_cold_reopen_tests {
         let current = read();
         assert_eq!(current.each_ref().map(Vec::len), [6, 6, 3, 6, 6]);
         assert_ne!(current[2], before[2]);
-
         set_current_connection_id(20);
         assert_eq!(read(), before);
         rt.exec("COMMIT");
@@ -1839,7 +1813,6 @@ mod spatial_cold_reopen_tests {
         }
         set_current_connection_id(previous);
     }
-
     #[test]
     fn spatial_hits_order_by_distance_then_id_with_nan_last() {
         let mut hits = vec![
@@ -1855,17 +1828,14 @@ mod spatial_cold_reopen_tests {
         assert_eq!(ids[..4], [4, 8, 3, 9]);
         assert!(hits[4].1.is_nan() && hits[5].1.is_nan());
     }
-
     #[test]
     fn b168a_h3_repeatable_read_resident() {
         b168a_check_snapshot(false);
     }
-
     #[test]
     fn b168a_h3_repeatable_read_paged_overlay() {
         b168a_check_snapshot(true);
     }
-
     #[test]
     fn spatial_bbox_nearest_and_h3_cover_all_paged_rows_after_cold_reopen() {
         let dir = tempfile::tempdir().expect("");
@@ -1877,12 +1847,10 @@ mod spatial_cold_reopen_tests {
         let sp_nw = (-23.40_f64, -46.80_f64);
         let sp_se = (-23.70_f64, -46.45_f64);
         let pad = "x".repeat(256);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT places_unindexed");
             seed.exec("CREATE DOCUMENT places_h3");
-
             for i in 0..240usize {
                 let (lat, lon) = if i < 110 {
                     sp_nw
@@ -1904,13 +1872,11 @@ mod spatial_cold_reopen_tests {
         let mut rt = RedDBRuntime::with_options(opts).expect("");
         rt.stop_background_tasks_for_test();
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-
         for col in ["places_unindexed", "places_h3"] {
             let mgr = rt.db().store().get_collection(col).expect("");
             assert!(mgr.has_backing());
             assert!(mgr.scan(None, |_| true).is_empty());
         }
-
         let bbox_unindexed =
             "SEARCH SPATIAL BBOX -23.44 -46.49 -23.40 -46.45 COLLECTION places_unindexed COLUMN loc LIMIT 50";
         let bbox_h3 =

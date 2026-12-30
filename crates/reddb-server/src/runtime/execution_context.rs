@@ -43,7 +43,6 @@ impl SqlInsertScope {
             previous: SQL_INSERT.replace(Some(collection.to_owned())),
         }
     }
-
     pub(crate) fn covers(collection: &str) -> bool {
         SQL_INSERT.with_borrow(|table| table.as_deref() == Some(collection))
     }
@@ -69,11 +68,9 @@ impl VisitorInsert {
             previous_connection: CURRENT_CONN_ID.replace(connection),
         }
     }
-
     pub(crate) fn active() -> bool {
         VISITOR_INSERT.with_borrow(Option::is_some)
     }
-
     pub(crate) fn permits(collection: &str) -> bool {
         VISITOR_INSERT.with_borrow(|target| target.as_deref() == Some(collection))
     }
@@ -136,7 +133,6 @@ impl UncachedResults {
     pub(crate) fn enter() -> Self {
         Self(BYPASS_RESULT_CACHE.replace(true))
     }
-
     pub(super) fn active() -> bool {
         BYPASS_RESULT_CACHE.get()
     }
@@ -798,21 +794,17 @@ pub(crate) fn forget_current_secrets() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn snapshot_thread_local_stays_private_to_the_statement_frame() {
         let src = include_str!("execution_context.rs");
-
         for name in ["CURRENT_SNAPSHOT", "HAS_SNAPSHOT"] {
             assert!(
                 !src.contains(&format!("pub static {name}"))
                     && !src.contains(&format!("pub(crate) static {name}"))
             );
         }
-
         assert!(src.contains("the only sanctioned ambient read"));
     }
-
     #[test]
     fn secret_snapshot_hard_blocks_system_keys() {
         let values = HashMap::from([
@@ -828,7 +820,6 @@ mod tests {
             Some("user-value")
         );
     }
-
     #[test]
     fn config_snapshot_does_not_copy_superseded_values() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -873,7 +864,6 @@ mod tests {
         let large = observe(64 * 1024);
         assert!(large.allocated_bytes <= empty.allocated_bytes + 2 * 64 * 1024);
     }
-
     #[test]
     fn config_snapshot_keeps_bare_and_namespaced_aliases_for_canonical_keys() {
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
@@ -904,7 +894,6 @@ mod tests {
         assert_eq!(values.get("other"), Some(&Value::text("hidden")));
         assert!(!values.contains_key("red.config/other"));
     }
-
     fn with_kv_values<T>(values: HashMap<String, String>, f: impl FnOnce() -> T) -> T {
         CURRENT_KV_RESOLVER.with(|cell| {
             cell.replace(Some(KvResolver {
@@ -919,11 +908,9 @@ mod tests {
         });
         result
     }
-
     #[test]
     fn current_kv_value_resolves_namespaced_and_bare_keys() {
         let values = HashMap::from([("acme.key".to_string(), "plain-value".to_string())]);
-
         with_kv_values(values, || {
             assert_eq!(
                 current_kv_value("red.kv/acme.key").as_deref(),
@@ -933,7 +920,6 @@ mod tests {
             assert_eq!(current_kv_value("red.kv/missing.key"), None);
         });
     }
-
     #[test]
     fn config_key_read_allowed_hard_blocks_reserved_namespace() {
         assert!(!config_key_read_allowed(
@@ -961,7 +947,6 @@ mod tests {
             "acme.flags.beta"
         ));
     }
-
     #[test]
     fn anonymous_request_is_never_privileged() {
         clear_current_auth_identity();
@@ -986,7 +971,6 @@ mod tests {
         clear_current_auth_identity();
         set_anonymous_request(previous);
     }
-
     #[test]
     fn is_config_collection_matches_system_config_stores() {
         assert!(is_config_collection("red.config"));
@@ -997,7 +981,6 @@ mod tests {
         assert!(!is_config_collection("users"));
         assert!(!is_config_collection("red_kv"));
     }
-
     #[test]
     fn update_current_kv_value_reflects_in_resolver() {
         with_kv_values(HashMap::new(), || {
@@ -1043,7 +1026,6 @@ fn latest_config_snapshot(db: &RedDB) -> RedDBResult<HashMap<String, Value>> {
             },
         )?;
     }
-
     Ok(latest
         .into_iter()
         .map(|(key, (_, value))| {
@@ -1103,7 +1085,6 @@ impl ConfigResolver {
         };
         !engine_config_hidden(false, key, stored.as_ref())
     }
-
     fn can_read_keyed(&self, collection: &str, key: &str) -> bool {
         let (Some(store), Some(identity)) = (self.store.as_ref(), self.identity.as_ref()) else {
             return true;
@@ -1456,13 +1437,11 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
             CURRENT_TENANT_ID.with(|cell| *cell.borrow_mut() = self.prev_tenant.take());
         }
     }
-
     let _guard = {
         let prev_snapshot = CURRENT_SNAPSHOT.with(|cell| cell.borrow().clone());
         let prev_auth = CURRENT_AUTH_IDENTITY.with(|cell| cell.borrow().clone());
         let prev_auth_principal = CURRENT_AUTH_PRINCIPAL.with(|cell| cell.borrow().clone());
         let prev_tenant = CURRENT_TENANT_ID.with(|cell| cell.borrow().clone());
-
         match bundle.snapshot.clone() {
             Some(ctx) => set_current_snapshot(ctx),
             None => clear_current_snapshot(),
@@ -1472,7 +1451,6 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
         CURRENT_TENANT_ID.with(|cell| *cell.borrow_mut() = bundle.tenant.clone());
         let prev_anonymous = set_anonymous_request(bundle.anonymous);
         let peer = RequestPeerGuard::install(bundle.peer);
-
         Guard {
             prev_snapshot,
             prev_auth,

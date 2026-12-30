@@ -14,13 +14,11 @@ impl RedDBRuntime {
         }
         Ok(snapshots)
     }
-
     pub fn create_snapshot(&self) -> RedDBResult<SnapshotDescriptor> {
         self.checkpoint()?;
         if let Some(snapshot) = self.inner.db.snapshot().snapshots().last().cloned() {
             return Ok(snapshot);
         }
-
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -52,7 +50,6 @@ impl RedDBRuntime {
                     .unwrap_or(1);
                 (sequence, catalog.total_collections, catalog.total_entities)
             };
-
         Ok(SnapshotDescriptor {
             snapshot_id: sequence,
             created_at_unix_ms: now,
@@ -61,11 +58,9 @@ impl RedDBRuntime {
             total_entities,
         })
     }
-
     pub fn exports(&self) -> RedDBResult<Vec<ExportDescriptor>> {
         Ok(self.inner.db.snapshot().exports())
     }
-
     pub fn native_header(&self) -> RedDBResult<PhysicalFileHeader> {
         self.inner
             .db
@@ -74,7 +69,6 @@ impl RedDBRuntime {
             .physical_file_header()
             .ok_or_else(|| RedDBError::NotFound("native physical header".into()))
     }
-
     pub fn native_collection_roots(&self) -> RedDBResult<BTreeMap<String, u64>> {
         self.inner
             .db
@@ -82,7 +76,6 @@ impl RedDBRuntime {
             .native_collection_roots()
             .ok_or_else(|| RedDBError::NotFound("native collection roots".into()))
     }
-
     pub fn native_manifest_summary(&self) -> RedDBResult<NativeManifestSummary> {
         self.inner
             .db
@@ -90,7 +83,6 @@ impl RedDBRuntime {
             .native_manifest_summary()
             .ok_or_else(|| RedDBError::NotFound("native manifest summary".into()))
     }
-
     pub fn native_registry_summary(&self) -> RedDBResult<NativeRegistrySummary> {
         self.inner
             .db
@@ -98,7 +90,6 @@ impl RedDBRuntime {
             .native_registry_summary()
             .ok_or_else(|| RedDBError::NotFound("native registry summary".into()))
     }
-
     pub fn native_recovery_summary(&self) -> RedDBResult<NativeRecoverySummary> {
         self.inner
             .db
@@ -106,7 +97,6 @@ impl RedDBRuntime {
             .native_recovery_summary()
             .ok_or_else(|| RedDBError::NotFound("native recovery summary".into()))
     }
-
     pub fn native_catalog_summary(&self) -> RedDBResult<NativeCatalogSummary> {
         self.inner
             .db
@@ -114,7 +104,6 @@ impl RedDBRuntime {
             .native_catalog_summary()
             .ok_or_else(|| RedDBError::NotFound("native catalog summary".into()))
     }
-
     pub fn native_physical_state(&self) -> RedDBResult<NativePhysicalState> {
         self.inner
             .db
@@ -122,7 +111,6 @@ impl RedDBRuntime {
             .native_physical_state()
             .ok_or_else(|| RedDBError::NotFound("native physical state".into()))
     }
-
     pub fn native_vector_artifact_pages(
         &self,
     ) -> RedDBResult<Vec<NativeVectorArtifactPageSummary>> {
@@ -132,7 +120,6 @@ impl RedDBRuntime {
             .native_vector_artifact_pages()
             .ok_or_else(|| RedDBError::NotFound("native vector artifact pages".into()))
     }
-
     pub fn inspect_native_vector_artifact(
         &self,
         collection: &str,
@@ -150,7 +137,6 @@ impl RedDBRuntime {
                 }
             })
     }
-
     pub fn warmup_native_vector_artifact(
         &self,
         collection: &str,
@@ -168,7 +154,6 @@ impl RedDBRuntime {
                 }
             })
     }
-
     pub fn inspect_native_vector_artifacts(
         &self,
     ) -> RedDBResult<NativeVectorArtifactBatchInspection> {
@@ -184,7 +169,6 @@ impl RedDBRuntime {
                 }
             })
     }
-
     pub fn warmup_native_vector_artifacts(
         &self,
     ) -> RedDBResult<NativeVectorArtifactBatchInspection> {
@@ -200,7 +184,6 @@ impl RedDBRuntime {
                 }
             })
     }
-
     pub fn native_header_repair_policy(&self) -> RedDBResult<String> {
         let policy = self
             .inner
@@ -215,7 +198,6 @@ impl RedDBRuntime {
         }
         .to_string())
     }
-
     pub fn repair_native_header_from_metadata(&self) -> RedDBResult<String> {
         let policy = self
             .inner
@@ -230,7 +212,6 @@ impl RedDBRuntime {
         }
         .to_string())
     }
-
     pub fn rebuild_physical_metadata_from_native_state(&self) -> RedDBResult<bool> {
         self.inner
             .db
@@ -238,7 +219,6 @@ impl RedDBRuntime {
             .rebuild_physical_metadata_from_native_state()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
-
     pub fn repair_native_physical_state_from_metadata(&self) -> RedDBResult<bool> {
         self.inner
             .db
@@ -246,7 +226,6 @@ impl RedDBRuntime {
             .repair_native_physical_state_from_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
-
     pub fn native_metadata_state_summary(&self) -> RedDBResult<NativeMetadataStateSummary> {
         self.inner
             .db
@@ -254,35 +233,27 @@ impl RedDBRuntime {
             .native_metadata_state_summary()
             .ok_or_else(|| RedDBError::NotFound("native metadata state".into()))
     }
-
     pub fn physical_authority_status(&self) -> PhysicalAuthorityStatus {
         self.inner.db.snapshot().physical_authority_status()
     }
-
     pub fn readiness_for_query(&self) -> bool {
         self.inner.db.snapshot().readiness_for_query()
     }
-
     pub fn readiness_for_query_serverless(&self) -> bool {
         self.inner.db.snapshot().readiness_for_query_serverless()
     }
-
     pub fn readiness_for_write(&self) -> bool {
         self.inner.db.snapshot().readiness_for_write() && !self.is_replica()
     }
-
     pub fn readiness_for_write_serverless(&self) -> bool {
         self.inner.db.snapshot().readiness_for_write_serverless() && !self.is_replica()
     }
-
     pub fn readiness_for_repair(&self) -> bool {
         self.inner.db.snapshot().readiness_for_repair()
     }
-
     pub fn readiness_for_repair_serverless(&self) -> bool {
         self.inner.db.snapshot().readiness_for_repair_serverless()
     }
-
     pub fn manifest_events(&self) -> RedDBResult<Vec<ManifestEvent>> {
         if let Some(metadata) = self.inner.db.snapshot().physical_metadata() {
             return Ok(metadata.manifest_events);
@@ -311,7 +282,6 @@ impl RedDBRuntime {
         }
         Err(RedDBError::NotFound("physical metadata".into()))
     }
-
     pub fn manifest_events_filtered(
         &self,
         collection: Option<&str>,
@@ -338,7 +308,6 @@ impl RedDBRuntime {
         }
         Ok(events)
     }
-
     pub fn collection_roots(&self) -> RedDBResult<BTreeMap<String, u64>> {
         if let Some(metadata) = self.inner.db.snapshot().physical_metadata() {
             return Ok(metadata.superblock.collection_roots);

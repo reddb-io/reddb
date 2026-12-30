@@ -46,12 +46,10 @@ impl DashboardDedupeMode {
             _ => Self::Off,
         }
     }
-
     #[inline]
     pub(crate) fn as_u8(self) -> u8 {
         self as u8
     }
-
     pub(crate) fn parse_config_value(key: &str, value: &Value) -> Result<Self, String> {
         let raw = match value {
             Value::Text(text) => text.as_ref(),
@@ -63,7 +61,6 @@ impl DashboardDedupeMode {
         };
         Self::parse_str(key, raw)
     }
-
     pub(crate) fn parse_str(key: &str, raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
@@ -109,7 +106,6 @@ impl SharedError {
             _ => None,
         }
     }
-
     fn into_reddb_error(self) -> RedDBError {
         match self {
             Self::Query(msg) => RedDBError::Query(msg),
@@ -201,16 +197,13 @@ impl DashboardDedupeCoordinator {
             test_leader_hook: Mutex::new(None),
         }
     }
-
     #[inline]
     pub(crate) fn mode(&self) -> DashboardDedupeMode {
         DashboardDedupeMode::from_u8(self.mode.load(Ordering::Acquire))
     }
-
     pub(crate) fn set_mode(&self, mode: DashboardDedupeMode) {
         self.mode.store(mode.as_u8(), Ordering::Release);
     }
-
     pub(crate) fn metrics_snapshot(&self) -> DashboardDedupeMetricsSnapshot {
         let active_inflight = self.inflight.lock().len();
         DashboardDedupeMetricsSnapshot {
@@ -223,16 +216,13 @@ impl DashboardDedupeCoordinator {
             active_inflight,
         }
     }
-
     pub(crate) fn render_metrics(&self, body: &mut String) {
         render_metrics_snapshot(self.metrics_snapshot(), body);
     }
-
     #[cfg(test)]
     pub(crate) fn set_test_leader_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.test_leader_hook.lock() = hook;
     }
-
     #[cfg(test)]
     fn fire_test_leader_hook(&self) {
         let hook = self.test_leader_hook.lock().clone();
@@ -240,7 +230,6 @@ impl DashboardDedupeCoordinator {
             hook();
         }
     }
-
     fn remove_slot(&self, key: &DashboardDedupeKey, slot_id: u64) {
         let mut map = self.inflight.lock();
         if map.get(key).is_some_and(|slot| slot.id == slot_id) {
@@ -251,14 +240,12 @@ impl DashboardDedupeCoordinator {
 
 pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body: &mut String) {
     use std::fmt::Write as _;
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_mode Opt-in same-cut aggregate dedupe mode (0=off, 1=shadow, 2=enabled)."
     );
     let _ = writeln!(body, "# TYPE reddb_dashboard_dedupe_mode gauge");
     let _ = writeln!(body, "reddb_dashboard_dedupe_mode {}", snap.mode.as_u8());
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_physical_executions_total Cumulative physical aggregate executions observed by the dashboard dedupe coordinator."
@@ -272,7 +259,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_physical_executions_total {}",
         snap.physical_executions_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_shared_hits_total Cumulative follower queries served from an in-flight same-cut leader execution."
@@ -286,7 +272,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_shared_hits_total {}",
         snap.shared_hits_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_shadow_proposed_total Cumulative same-cut sharing opportunities detected in shadow mode without sharing results."
@@ -300,7 +285,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_shadow_proposed_total {}",
         snap.shadow_proposed_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_discards_total Cumulative in-flight leader slots discarded due to cancellation, drop, panic, or non-shareable failure."
@@ -311,7 +295,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_discards_total {}",
         snap.discards_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_bypassed_total Cumulative aggregate queries that bypassed dashboard dedupe due to scope, transaction, volatility, or TTL safety gates."
@@ -393,7 +376,6 @@ pub(crate) fn enter_runtime_scope(
             previous,
         };
     }
-
     let conn_id = current_connection_id();
     let in_transaction =
         runtime.inner.transaction_state.in_transaction(conn_id) || runtime.current_xid().is_some();
@@ -416,7 +398,6 @@ pub(crate) fn enter_runtime_scope(
         [0u8; 32]
     };
     let raw_sql_volatile = may_answer_anew(raw_sql);
-
     let scope = ActiveDedupeScope {
         coordinator,
         in_transaction,
@@ -451,7 +432,6 @@ impl LeaderGuard {
         }
         self.finished = true;
     }
-
     fn finish_err(mut self, err: &RedDBError) {
         self.coordinator.remove_slot(&self.key, self.slot.id);
         if !self.shadow_only {
@@ -527,16 +507,13 @@ where
         let _restore = ScopeRestoreGuard(Some(scope));
         return execute_fn();
     }
-
     let coordinator = Arc::clone(&scope.coordinator);
     let key = build_eligible_dedupe_key(db, query, index_store, has_exists_evaluator, &scope);
     let _restore = ScopeRestoreGuard(Some(scope));
-
     let Some(key) = key else {
         coordinator.bypassed_total.fetch_add(1, Ordering::Relaxed);
         return execute_fn();
     };
-
     match mode {
         DashboardDedupeMode::Off => execute_fn(),
         DashboardDedupeMode::Shadow => {
@@ -589,7 +566,6 @@ where
                     Ok(slot)
                 }
             };
-
             match maybe_wait_slot {
                 Ok(slot) => {
                     let guard = LeaderGuard {
@@ -669,16 +645,13 @@ fn build_eligible_dedupe_key(
     {
         return None;
     }
-
     match &query.source {
         None | Some(TableSource::Name(_)) => {}
         Some(_) => return None,
     }
-
     if table_query_has_volatile_or_unsupported_expr(query) {
         return None;
     }
-
     let snap_ctx = capture_current_snapshot()?;
     if !snap_ctx.own_xids.is_empty()
         || snap_ctx.branch.is_some()
@@ -686,7 +659,6 @@ fn build_eligible_dedupe_key(
     {
         return None;
     }
-
     let manager = db.store().get_collection(&query.table)?;
     if db.collection_default_ttl_ms(&query.table).is_some() {
         return None;
@@ -702,17 +674,13 @@ fn build_eligible_dedupe_key(
             return None;
         }
     }
-
     let mut in_progress_xids: Vec<u64> = snap_ctx.snapshot.in_progress.iter().copied().collect();
     in_progress_xids.sort_unstable();
-
     let mut checkpoint_revisions = manager.checkpoint_revisions();
     checkpoint_revisions.sort_unstable();
-
     let collection_mutation_gen = index_store
         .map(|store| store.indexed_mutation_generation_for(&query.table))
         .unwrap_or(0);
-
     let masking_fingerprint = {
         let mut h = blake3::Hasher::new();
         h.update(b"mask:v1:");
@@ -723,11 +691,9 @@ fn build_eligible_dedupe_key(
         }
         *h.finalize().as_bytes()
     };
-
     let mut query_hasher = blake3::Hasher::new();
     hash_table_query(&mut query_hasher, query);
     let query_digest = *query_hasher.finalize().as_bytes();
-
     Some(DashboardDedupeKey {
         query_digest,
         table_name: query.table.clone(),
@@ -1194,7 +1160,6 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
     hash_str(h, &query.table);
     hash_opt_str(h, query.alias.as_deref());
     h.update(&[u8::from(query.distinct)]);
-
     h.update(&(query.select_items.len() as u64).to_le_bytes());
     for item in &query.select_items {
         match item {
@@ -1208,12 +1173,10 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             }
         }
     }
-
     h.update(&(query.columns.len() as u64).to_le_bytes());
     for col in &query.columns {
         hash_projection(h, col);
     }
-
     match &query.where_expr {
         Some(expr) => {
             h.update(&[1]);
@@ -1232,7 +1195,6 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             h.update(&[0]);
         }
     }
-
     h.update(&(query.group_by_exprs.len() as u64).to_le_bytes());
     for expr in &query.group_by_exprs {
         hash_expr(h, expr);
@@ -1241,7 +1203,6 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
     for col in &query.group_by {
         hash_str(h, col);
     }
-
     match &query.having_expr {
         Some(expr) => {
             h.update(&[1]);
@@ -1260,12 +1221,10 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             h.update(&[0]);
         }
     }
-
     h.update(&(query.order_by.len() as u64).to_le_bytes());
     for o in &query.order_by {
         hash_order_by(h, o);
     }
-
     match query.limit {
         Some(lim) => {
             h.update(&[1]);
@@ -1284,12 +1243,10 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             h.update(&[0]);
         }
     }
-
     h.update(&(query.distinct_on.len() as u64).to_le_bytes());
     for expr in &query.distinct_on {
         hash_expr(h, expr);
     }
-
     h.update(&(query.grouping_sets.len() as u64).to_le_bytes());
     for set in &query.grouping_sets {
         h.update(&(set.len() as u64).to_le_bytes());
@@ -1311,7 +1268,6 @@ mod tests {
     use crate::runtime::query_budget::RequestCancellation;
     use std::sync::atomic::AtomicBool;
     use std::sync::Barrier;
-
     fn extract_i64(res: &crate::runtime::RuntimeQueryResult, col: &str) -> i64 {
         match res.result.records[0].get(col) {
             Some(Value::Integer(n)) | Some(Value::BigInt(n)) => *n,
@@ -1319,7 +1275,6 @@ mod tests {
             other => panic!("{col} {other:?}"),
         }
     }
-
     fn seed_metrics_table(rt: &RedDBRuntime, table: &str, rows: usize) {
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec(&format!(
@@ -1340,13 +1295,11 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn b84a_default_off_set_config_validation_boot_reload_and_metrics() {
         let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b84a_cfg.rdb");
         let make_opts = || RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("");
             let coord = coordinator_for_store(&rt.db().store());
@@ -1393,7 +1346,6 @@ mod tests {
             .render_gate_metrics(&mut metrics_body);
         assert!(metrics_body.contains("reddb_dashboard_dedupe_mode 2"));
     }
-
     #[test]
     fn b84a_same_cut_concurrent_dedupe_enabled_vs_shadow_exact_parity() {
         let rt = Arc::new(
@@ -1405,7 +1357,6 @@ mod tests {
         seed_metrics_table(&rt, "dash_orders", 200);
         let sql = "SELECT region, COUNT(*) AS n, SUM(amount) AS s FROM dash_orders GROUP BY region ORDER BY region";
         let expected = rt.exec(sql).result;
-
         let coord = coordinator_for_store(&rt.db().store());
         rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
@@ -1427,7 +1378,6 @@ mod tests {
                 }
             })));
         }
-
         let before = coord.metrics_snapshot();
         let mut handles = Vec::new();
         {
@@ -1499,7 +1449,6 @@ mod tests {
                 }
             })));
         }
-
         let before_shadow = coord.metrics_snapshot();
         let mut shadow_handles = Vec::new();
         {
@@ -1545,7 +1494,6 @@ mod tests {
         assert!(after_shadow.shadow_proposed_total - before_shadow.shadow_proposed_total >= 7);
         assert_eq!(after_shadow.active_inflight, 0);
     }
-
     #[test]
     fn b84a_eight_way_negative_isolation_controls_zero_cross_scope_leaks() {
         let rt = Arc::new(
@@ -1572,7 +1520,6 @@ mod tests {
         rt.exec(
             "CREATE POLICY tenant_iso ON iso_tbl FOR SELECT USING (tenant_id = CURRENT_TENANT())",
         );
-
         let coord = coordinator_for_store(&rt.db().store());
         let start_hits = coord.metrics_snapshot().shared_hits_total;
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1597,7 +1544,6 @@ mod tests {
                 }
             })));
         }
-
         let base_sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM iso_tbl WHERE region = $1";
         let leader_rt = Arc::clone(&rt);
         let leader_handle = std::thread::spawn(move || {
@@ -1610,7 +1556,6 @@ mod tests {
             clear_current_connection_id();
             res
         });
-
         {
             let mut entered = leader_entered.0.lock();
             if !*entered {
@@ -1690,13 +1635,11 @@ mod tests {
         clear_current_auth_identity();
         clear_current_tenant();
         clear_current_connection_id();
-
         coord.set_test_leader_hook(None);
         let end_snap = coord.metrics_snapshot();
         assert_eq!(end_snap.shared_hits_total, start_hits);
         assert_eq!(end_snap.active_inflight, 0);
     }
-
     #[test]
     fn b84a_concurrent_same_table_writes_anti_livelock_and_valid_prefix_sums() {
         let rt = Arc::new(
@@ -1711,7 +1654,6 @@ mod tests {
         ));
         let coord = coordinator_for_store(&rt.db().store());
         let before = coord.metrics_snapshot();
-
         let stop_writer = Arc::new(AtomicBool::new(false));
         let writes_done = Arc::new(AtomicU64::new(0));
         let writer_rt = Arc::clone(&rt);
@@ -1748,21 +1690,17 @@ mod tests {
                 assert_eq!(s, n * 10);
             }
         }
-
         stop_writer.store(true, Ordering::Release);
         writer.join().expect("");
         assert!(writes_done.load(Ordering::Acquire) > 0);
-
         let final_rows = 50 + writes_done.load(Ordering::Acquire) as i64;
         let final_res = rt.exec(sql);
         assert_eq!(extract_i64(&final_res, "n"), final_rows);
         assert_eq!(extract_i64(&final_res, "s"), final_rows * 10);
-
         let after = coord.metrics_snapshot();
         assert_eq!(after.discards_total - before.discards_total, 0);
         assert_eq!(after.active_inflight, 0);
     }
-
     #[test]
     fn b84a_leader_cancellation_error_and_drop_raii_cleanup_zero_deadlock() {
         let rt = Arc::new(
@@ -1800,7 +1738,6 @@ mod tests {
                 }
             })));
         }
-
         let cancel_token = RequestCancellation::new();
         let leader_cancel = cancel_token.clone();
         let leader_rt = Arc::clone(&rt);
@@ -1925,7 +1862,6 @@ mod tests {
         }
         assert!(leader_h3.join().expect("").is_err());
         assert!(follower_h3.join().expect("").is_err());
-
         coord.set_test_leader_hook(None);
         assert_eq!(coord.metrics_snapshot().active_inflight, 0);
     }

@@ -96,14 +96,11 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
         RedDBRuntime::with_options(opts).expect("")
     };
     let primary_store = primary_rt.db().store();
-
     let entities = vec![table_row(1, "paid", 100), table_row(2, "paid", 200)];
-
     let serialized = primary_store
         .refresh_collection(BACKING, entities)
         .expect("");
     assert_eq!(serialized.len(), 2);
-
     let primary_snapshot = snapshot(&primary_store, BACKING);
     assert_eq!(primary_snapshot.len(), 2);
     let replica = RedDB::open(&replica_path).expect("");
@@ -113,7 +110,6 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
         .as_millis() as u64;
     let refresh_record =
         ChangeRecord::for_refresh(42, timestamp, BACKING.to_string(), serialized.clone());
-
     let applier = LogicalChangeApplier::new(0);
     assert_eq!(
         applier
@@ -122,10 +118,8 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
         ApplyOutcome::Applied
     );
     assert_eq!(applier.last_applied_lsn(), 42);
-
     let replica_snapshot = snapshot(&replica.store(), BACKING);
     assert_eq!(replica_snapshot, primary_snapshot);
-
     drop(primary_rt);
     drop(replica);
 }
@@ -141,14 +135,12 @@ fn replica_replay_of_refresh_collection_is_idempotent() {
 fn replica_replay_of_refresh_collection_is_idempotent_impl() {
     let path = temp_path("idempotent");
     let primary_path = temp_path("idempotent-primary");
-
     let primary_rt = {
         let opts =
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
         RedDBRuntime::with_options(opts).expect("")
     };
     let primary_store = primary_rt.db().store();
-
     let serialized = primary_store
         .refresh_collection(
             BACKING,
@@ -156,11 +148,9 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
         )
         .expect("");
     let primary_snapshot = snapshot(&primary_store, BACKING);
-
     let replica = RedDB::open(&path).expect("");
     let timestamp = 1_700_000_000_000u64;
     let refresh_record = ChangeRecord::for_refresh(7, timestamp, BACKING.to_string(), serialized);
-
     let applier = LogicalChangeApplier::new(0);
     assert_eq!(
         applier
@@ -175,10 +165,8 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
         ApplyOutcome::Idempotent
     );
     assert_eq!(applier.last_applied_lsn(), 7);
-
     let replica_snapshot = snapshot(&replica.store(), BACKING);
     assert_eq!(replica_snapshot, primary_snapshot);
-
     drop(primary_rt);
     drop(replica);
 }
@@ -196,7 +184,6 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
     let opts =
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
     let rt = RedDBRuntime::with_options(opts).expect("");
-
     rt.exec("CREATE TABLE orders_596 (id INT, total INT, status TEXT)");
     rt.exec(
         "INSERT INTO orders_596 (id, total, status) VALUES \
@@ -208,9 +195,7 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
         "CREATE MATERIALIZED VIEW mv_596 AS \
          SELECT id, total FROM orders_596 WHERE status = 'paid'",
     );
-
     let cdc_before = rt.cdc_current_lsn();
-
     rt.exec("REFRESH MATERIALIZED VIEW mv_596");
     let events = rt.cdc_poll(cdc_before, 64);
     let refresh_events: Vec<_> = events
@@ -220,6 +205,5 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
     assert_eq!(refresh_events.len(), 1);
     let refresh_event = refresh_events[0];
     assert_eq!(refresh_event.collection, "mv_596");
-
     drop(rt);
 }

@@ -83,7 +83,6 @@ impl SpillCodec for FlakyState {
         }
         self.value.encode(writer)
     }
-
     fn decode<R: Read>(reader: &mut R) -> Result<Option<Self>, SpillError> {
         Ok(u64::decode(reader)?.map(|value| Self {
             value,

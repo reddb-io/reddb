@@ -111,7 +111,6 @@ fn every_sql_example_in_the_guide_executes() {
     let markdown = guide();
     let fences = sql_fences(&markdown);
     assert!(fences.len() >= 8);
-
     let rt = fresh();
     let mut executed = 0usize;
     let mut produced_row = false;
@@ -192,7 +191,6 @@ fn guide_quotes_the_real_zero_geo_notice() {
         .execute_query("SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION sensors COLUMN spot")
         .unwrap();
     assert_eq!(res.notice, None);
-
     let miss = fresh();
     miss.execute_query("CREATE DOCUMENT sensors").unwrap();
     miss.execute_query(
@@ -305,7 +303,6 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
 fn guide_is_cross_linked_both_ways() {
     let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/legacy");
     let link = "/guides/spatial-search.md";
-
     let sidebar = fs::read_to_string(docs.join("_sidebar.md")).expect("");
     assert!(sidebar.contains(link));
     for (page, back_link) in [
@@ -374,7 +371,6 @@ fn guide_worked_example_prints_the_real_output() {
     let (rt, rids) = seeded_stores();
     rt.execute_query("CREATE INDEX idx_stores_loc ON stores (location) USING H3")
         .unwrap();
-
     let radius = rows(
         &rt,
         "SEARCH SPATIAL RADIUS 48.8566 2.3522 3.0 COLLECTION stores COLUMN location",
@@ -414,13 +410,11 @@ fn guide_promise_that_the_index_is_a_pure_optimization_holds() {
         "SEARCH SPATIAL NEAREST 48.8566 2.3522 K 3 COLLECTION stores COLUMN location",
         "SEARCH SPATIAL BBOX 48.85 2.30 48.89 2.40 COLLECTION stores COLUMN location",
     ];
-
     let (scan, _) = seeded_stores();
     let (indexed, _) = seeded_stores();
     indexed
         .execute_query("CREATE INDEX idx_stores_loc ON stores (location) USING H3")
         .unwrap();
-
     for query in QUERIES {
         let mut without = rows(&scan, query);
         let mut with = rows(&indexed, query);

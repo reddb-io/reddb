@@ -66,7 +66,6 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
             let value = result.result.records[0].get("value").expect("");
             assert!(matches!(value, Value::Secret(_)));
             assert_eq!(value.display_string(), "***");
-
             let Value::Secret(payload) = value else {
                 panic!("{sql}");
             };

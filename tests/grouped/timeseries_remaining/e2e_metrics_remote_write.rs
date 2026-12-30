@@ -126,7 +126,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
     use reddb::replication::primary::LogicalWalSpool;
     use reddb::replication::ReplicationConfig;
     use reddb::RedDBOptions;
-
     const CHILD: &str = "REDDB_METRICS_REPLICA_ACK_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().expect(""))
@@ -145,7 +144,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
         );
         return;
     }
-
     let primary_path = support::temp_db_file("metrics-ack-primary");
     let open_primary = || {
         RedDBRuntime::with_options(
@@ -273,7 +271,6 @@ fn http_request(addr: &str, request: Vec<u8>) -> (u16, String) {
         .expect("");
     stream.write_all(&request).expect("");
     stream.flush().expect("");
-
     let mut response = Vec::new();
     stream.read_to_end(&mut response).expect("");
     let response = String::from_utf8_lossy(&response).into_owned();
@@ -297,7 +294,6 @@ fn prometheus_remote_write_ingests_counters_gauges_and_survives_reopen() {
         &rt,
         "CREATE METRICS sre RETENTION 30 d TENANT BY (tenant_id)",
     );
-
     let request = WriteRequest {
         timeseries: vec![
             TimeSeries {
@@ -322,16 +318,13 @@ fn prometheus_remote_write_ingests_counters_gauges_and_survives_reopen() {
             },
         ],
     };
-
     let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&request));
     assert_eq!(status, 204);
     assert!(body.is_empty());
-
     let (status, metrics) = http_get(rt.clone(), "/metrics");
     assert_eq!(status, 200);
     assert!(metrics.contains("reddb_metrics_remote_write_samples_accepted_total 2"));
     assert!(metrics.contains("reddb_metrics_remote_write_series_accepted_total 2"));
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let selected = exec(
         &reopened,
@@ -389,7 +382,6 @@ fn prometheus_remote_write_preserves_dashboard_gaps_after_reopen() {
     };
     let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&request));
     assert_eq!(status, 204);
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let (status, body) = http_get(
         reopened.clone(),
@@ -398,7 +390,6 @@ fn prometheus_remote_write_preserves_dashboard_gaps_after_reopen() {
     assert_eq!(status, 200);
     let result: serde_json::Value = serde_json::from_str(&body).expect("");
     assert_eq!(result["data"]["result"][0]["value"][1], "3");
-
     let (status, body) = http_get(
         reopened.clone(),
         "/api/v1/query?query=queue_depth&time=1704067202",
@@ -406,7 +397,6 @@ fn prometheus_remote_write_preserves_dashboard_gaps_after_reopen() {
     assert_eq!(status, 200);
     let result: serde_json::Value = serde_json::from_str(&body).expect("");
     assert_eq!(result["data"]["result"], serde_json::json!([]));
-
     let (status, body) = http_get(
         reopened.clone(),
         "/api/v1/query_range?query=queue_depth&start=1704067200&end=1704067203&step=1",
@@ -420,7 +410,6 @@ fn prometheus_remote_write_preserves_dashboard_gaps_after_reopen() {
     assert_eq!(values[0][1], "3");
     assert_eq!(values[1][0].as_f64(), Some(1_704_067_203.0));
     assert_eq!(values[1][1], "7");
-
     let (status, body) = http_get(
         reopened,
         "/api/v1/query?query=increase%28requests_total%5B5s%5D%29&time=1704067203",
@@ -434,7 +423,6 @@ fn prometheus_remote_write_preserves_dashboard_gaps_after_reopen() {
 fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
     let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 7 d");
-
     let valid = WriteRequest {
         timeseries: vec![TimeSeries {
             labels: vec![label("__name__", "queue_depth"), label("queue", "billing")],
@@ -443,7 +431,6 @@ fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
     };
     let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&valid));
     assert_eq!(status, 204);
-
     let invalid = WriteRequest {
         timeseries: vec![TimeSeries {
             labels: vec![
@@ -457,7 +444,6 @@ fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
     let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&invalid));
     assert_eq!(status, 400);
     assert!(body.contains("duplicate label name"));
-
     let nonfinite = WriteRequest {
         timeseries: vec![TimeSeries {
             labels: vec![label("__name__", "queue_depth"), label("queue", "billing")],
@@ -467,13 +453,11 @@ fn prometheus_remote_write_rejects_invalid_payload_without_corrupting_data() {
     let (status, body) = http_post_remote_write(rt.clone(), "sre", remote_write_body(&nonfinite));
     assert_eq!(status, 400);
     assert!(body.contains("1704067201000 ms"));
-
     let selected = exec(
         &rt,
         "SELECT metric, value, timestamp, tags FROM sre WHERE metric = 'queue_depth'",
     );
     assert_eq!(selected.result.records.len(), 1);
-
     let (status, metrics) = http_get(rt.clone(), "/metrics");
     assert_eq!(status, 200);
     assert!(metrics.contains("reddb_metrics_remote_write_samples_accepted_total 1"));

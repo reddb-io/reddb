@@ -86,7 +86,6 @@ fn check(using: &str, visible: &[i64]) {
     );
     let joined = "SELECT v.id AS id FROM v JOIN other ON other.oid = v.id";
     assert_eq!(read(joined), visible);
-
     as_clerk(&runtime, "UPDATE v SET note = 'a'").expect(using);
     assert_eq!(stored(&runtime, "note = 'a'"), visible);
     as_clerk(

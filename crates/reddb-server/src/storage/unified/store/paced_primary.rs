@@ -159,7 +159,6 @@ impl PreparedPrimary {
     pub(super) fn get(&self, collection: &str) -> Option<&PreparedCollection> {
         self.collections.get(collection)
     }
-
     pub(super) fn sparse_delta(
         &self,
         collection: &str,
@@ -220,15 +219,12 @@ impl StagedPostingRun {
         self.bytes.extend_from_slice(posting);
         posting.len() + std::mem::size_of::<(u32, u16)>()
     }
-
     fn bytes(&self) -> usize {
         self.bytes.len() + self.spans.len() * std::mem::size_of::<(u32, u16)>()
     }
-
     fn is_empty(&self) -> bool {
         self.spans.is_empty() && self.spilled.is_empty()
     }
-
     fn sort_spans(&mut self) {
         let bytes = &self.bytes;
         self.spans.sort_unstable_by(|a, b| {
@@ -237,12 +233,10 @@ impl StagedPostingRun {
             left.cmp(right)
         });
     }
-
     fn clear_buffered(&mut self) {
         self.spans.clear();
         self.bytes.clear();
     }
-
     #[cfg(test)]
     fn spill(
         &mut self,
@@ -258,7 +252,6 @@ impl StagedPostingRun {
         self.spilled.push(temp);
         Ok(())
     }
-
     fn spill_in_epoch(
         &mut self,
         store: &UnifiedStore,
@@ -275,7 +268,6 @@ impl StagedPostingRun {
         self.spilled.push(temp);
         Ok(written_bytes)
     }
-
     fn write_sorted_in_epoch(
         &mut self,
         store: &UnifiedStore,
@@ -310,7 +302,6 @@ impl StagedPostingRun {
         self.clear_buffered();
         Ok(written_bytes)
     }
-
     #[cfg(test)]
     fn write_sorted(
         &mut self,
@@ -366,7 +357,6 @@ impl StagedPostingRun {
         self.clear_buffered();
         Ok(())
     }
-
     #[cfg(test)]
     fn finish_into(
         self,
@@ -444,12 +434,10 @@ impl SpilledRunMerger {
             heads,
         })
     }
-
     #[cfg(test)]
     fn is_exhausted(&self) -> bool {
         self.heads.is_empty()
     }
-
     fn drain_into_wave(
         &mut self,
         store: &UnifiedStore,
@@ -493,7 +481,6 @@ impl SpilledRunMerger {
             *wave_bytes = wave_bytes.saturating_add(entry_bytes);
             *wave_postings = wave_postings.saturating_add(1);
             chunk.push((posting, Vec::new()));
-
             if run_idx < self.cursors.len() {
                 if let Some((next_posting, _)) = self.cursors[run_idx].next().map_err(failed)? {
                     self.heads.push(std::cmp::Reverse((next_posting, run_idx)));
@@ -542,11 +529,9 @@ impl StagedIndexCollector {
             key_buf: [0u8; SECONDARY_KEY_BYTES_MAX],
         }
     }
-
     fn needs_spill(&self) -> bool {
         self.total_buffered_bytes >= self.total_budget_bytes
     }
-
     fn record_entity(&mut self, entity: &UnifiedEntity) -> Result<(), StoreError> {
         if self.indexed {
             if matches!(&entity.data, EntityData::Row(row) if row.named.is_none()
@@ -581,7 +566,6 @@ impl StagedIndexCollector {
         }
         Ok(())
     }
-
     fn maybe_spill_in_epoch(
         &mut self,
         store: &UnifiedStore,
@@ -646,7 +630,6 @@ impl StagedIndexCollector {
         }
         Ok(spilled_bytes)
     }
-
     fn finish(
         self,
         store: &UnifiedStore,
@@ -663,7 +646,6 @@ impl StagedIndexCollector {
         }
         let mut non_spilled: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
         let mut spilled_runs: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
-
         if self.indexed && !self.key_run.is_empty() {
             let mut key_run = self.key_run;
             key_run.sort_spans();
@@ -691,7 +673,6 @@ impl StagedIndexCollector {
             let mut run_idx = 0usize;
             let mut span_idx = 0usize;
             let mut part = Vec::with_capacity(chunk_postings.min(STAGED_INDEX_BATCH_POSTINGS));
-
             while run_idx < non_spilled.len() {
                 let current_mark = WriteActivityWatermark::capture(store, manager);
                 let effective = batch.with_contention(current_mark != *watermark);
@@ -753,7 +734,6 @@ impl StagedIndexCollector {
             let mut remaining = spilled_runs.into_iter();
             let mut active_merger: Option<SpilledRunMerger> = None;
             let mut chunk = Vec::with_capacity(batch.postings.min(STAGED_INDEX_BATCH_POSTINGS));
-
             loop {
                 if active_merger.is_none() {
                     let Some((tree, run)) = remaining.next() else {
@@ -792,7 +772,6 @@ impl StagedIndexCollector {
                 *watermark = WriteActivityWatermark::capture(store, manager);
             }
         }
-
         let secondary = sec_trees
             .into_iter()
             .map(|(name, spec, tree, _)| {
@@ -805,7 +784,6 @@ impl StagedIndexCollector {
                 )
             })
             .collect();
-
         Ok(PreparedKeyIndex {
             indexed: self.indexed,
             tree: key_tree,
@@ -844,7 +822,6 @@ impl PreparedCollection {
             t.last_fallback_reason = Some("identity or visibility state changed before final cut");
             return Ok(None);
         }
-
         let Some(mutated_ids) = (match &self._staging_first_pub_guard {
             Some(guard) => guard
                 .collect_mutations(&self.snapshot_revisions, manager)
@@ -881,7 +858,6 @@ impl PreparedCollection {
             t.last_fallback_reason = Some("delta exceeded CHECKPOINT_MUTATIONS_MAX at final cut");
             return Ok(None);
         }
-
         let specs_guard = store.secondary_index_specs.read();
         let specs = specs_guard.get(&self.collection);
         let mut active_secondary_names: Vec<String> = Vec::new();
@@ -905,7 +881,6 @@ impl PreparedCollection {
             }
             true
         });
-
         let build_published_key_index =
             |pki: &PreparedKeyIndex,
              active_names: &[String],
@@ -943,7 +918,6 @@ impl PreparedCollection {
                 entity_count: self.staged_entity_count,
             }));
         }
-
         let current_removed_set: HashSet<EntityId> = current_removed_vec.into_iter().collect();
         let read_limit = store
             .config
@@ -952,14 +926,12 @@ impl PreparedCollection {
             .unwrap_or(usize::MAX);
         let dense_rows = store.dense_checkpoint_rows(&self.collection);
         let format_version = store.format_version();
-
         let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<EntityId> = Vec::new();
         let mut entity_count_delta: i128 = 0;
         let mut postings = PostingPlan::new(store.posting_limits());
         let mut probe = self.tree.sorted_probe();
         let decode_limit = 1024 * 1024;
-
         for id in delta_ids {
             let key_bytes = id.raw().to_be_bytes();
             let old_bytes = probe
@@ -1013,10 +985,8 @@ impl PreparedCollection {
                     }
                 }
             }
-
             let mut published_after: Option<UnifiedEntity> = None;
             let mut new_bytes: Option<Vec<u8>> = None;
-
             if let Some(mut entity) = current_entity {
                 let hidden =
                     pending_vault_versions.contains(&entity.id) || excluded.contains(&entity.xmin);
@@ -1075,7 +1045,6 @@ impl PreparedCollection {
                     published_after = Some(entity);
                 }
             }
-
             match (&old_bytes, &new_bytes) {
                 (Some(old), Some(new)) if old == new => {
                     continue;
@@ -1095,7 +1064,6 @@ impl PreparedCollection {
                     upserts.push((key_bytes.to_vec(), new.clone()));
                 }
             }
-
             if can_reuse_key_index {
                 if let Some(pki) = &self.key_index {
                     if pki.indexed {
@@ -1162,7 +1130,6 @@ impl PreparedCollection {
                 .delete(&id.raw().to_be_bytes())
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
-
         let key_index = if can_reuse_key_index {
             if !postings.is_empty() {
                 let _ = postings.apply()?;
@@ -1173,14 +1140,12 @@ impl PreparedCollection {
         } else {
             None
         };
-
         let final_count = (self.staged_entity_count as i128)
             .checked_add(entity_count_delta)
             .and_then(|v| u64::try_from(v).ok())
             .ok_or_else(|| {
                 StoreError::Serialization("staged collection entity count underflow".into())
             })?;
-
         record_cut_hold();
         store.paced_primary_telemetry.lock().cut_accepted += 1;
         Ok(Some(PreparedCatchUp {
@@ -1189,7 +1154,6 @@ impl PreparedCollection {
             entity_count: final_count,
         }))
     }
-
     fn catch_up_off_lock_bounded(
         &mut self,
         store: &UnifiedStore,
@@ -1203,7 +1167,6 @@ impl PreparedCollection {
         let mut prev_delta_len = usize::MAX;
         let dense_rows = store.dense_checkpoint_rows(&self.collection);
         let decode_limit = 1024 * 1024;
-
         for pass in 0..MAX_OFF_LOCK_CATCHUP_PASSES {
             #[cfg(test)]
             fire_catchup_pass_hook(&self.collection, pass);
@@ -1310,7 +1273,6 @@ impl PreparedCollection {
                     specs,
                 )
             };
-
             let (
                 delta_ids,
                 next_revisions,
@@ -1344,7 +1306,6 @@ impl PreparedCollection {
             let mut postings = PostingPlan::new(store.posting_limits());
             let mut probe = self.tree.sorted_probe();
             let format_version = self.version;
-
             for id in delta_ids {
                 let key_bytes = id.raw().to_be_bytes();
                 let old_bytes = probe
@@ -1396,10 +1357,8 @@ impl PreparedCollection {
                         }
                     }
                 }
-
                 let mut published_after: Option<UnifiedEntity> = None;
                 let mut new_bytes: Option<Vec<u8>> = None;
-
                 if let Some(mut entity) = current_entity {
                     let hidden = next_pending_vault.contains(&entity.id)
                         || next_excluded.contains(&entity.xmin);
@@ -1465,7 +1424,6 @@ impl PreparedCollection {
                         published_after = Some(entity);
                     }
                 }
-
                 match (&old_bytes, &new_bytes) {
                     (Some(old), Some(new)) if old == new => continue,
                     (None, None) => continue,
@@ -1483,7 +1441,6 @@ impl PreparedCollection {
                         upserts.push((key_bytes.to_vec(), new.clone()));
                     }
                 }
-
                 if can_reuse_key_index {
                     if let Some(pki) = &self.key_index {
                         if pki.indexed {
@@ -1520,7 +1477,6 @@ impl PreparedCollection {
                 }
             }
             drop(probe);
-
             cumulative_bytes = cumulative_bytes.saturating_add(pass_encoded_bytes);
             if cumulative_bytes > OFF_LOCK_CATCHUP_BYTES_BUDGET {
                 let mut t = store.paced_primary_telemetry.lock();
@@ -1529,7 +1485,6 @@ impl PreparedCollection {
                     Some("off-lock catch-up byte budget exceeded before batch write");
                 return Ok(false);
             }
-
             if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
                 can_reuse_key_index = false;
             }
@@ -1550,7 +1505,6 @@ impl PreparedCollection {
             if !can_reuse_key_index {
                 self.key_index = None;
             }
-
             let updated_count = (self.staged_entity_count as i128)
                 .checked_add(entity_count_delta)
                 .and_then(|v| u64::try_from(v).ok())
@@ -1559,7 +1513,6 @@ impl PreparedCollection {
                         "staged collection entity count underflow during off-lock catch-up".into(),
                     )
                 })?;
-
             self.snapshot_revisions = next_revisions;
             self.snapshot_removed = next_removed_set;
             self.snapshot_pending_vault = next_pending_vault;
@@ -1568,7 +1521,6 @@ impl PreparedCollection {
             self.staged_entity_count = updated_count;
             prev_delta_len = delta_len;
             work_elapsed = work_elapsed.saturating_add(pass_started.elapsed());
-
             {
                 let mut t = store.paced_primary_telemetry.lock();
                 t.catchup_passes += 1;
@@ -1608,7 +1560,6 @@ impl UnifiedStore {
     pub(crate) fn paced_primary_telemetry(&self) -> PacedPrimaryTelemetry {
         *self.paced_primary_telemetry.lock()
     }
-
     pub(crate) fn prepare_paced_primary(
         &self,
         budget: usize,
@@ -1808,7 +1759,6 @@ impl UnifiedStore {
                 untracked_visibility_revision,
             )
         };
-
         if candidates.is_empty() && sparse_delta_candidates.is_empty() {
             return Ok(None);
         }
@@ -1851,7 +1801,6 @@ impl UnifiedStore {
                 prepared_sparse_deltas.insert(name, delta);
             }
         }
-
         if prepared_collections.is_empty() && prepared_sparse_deltas.is_empty() {
             Ok(None)
         } else {
@@ -1861,7 +1810,6 @@ impl UnifiedStore {
             }))
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn stage_candidate_off_lock(
         &self,
@@ -1879,7 +1827,6 @@ impl UnifiedStore {
     ) -> Result<Option<PreparedCollection>, StoreError> {
         #[cfg(test)]
         super::impl_pages::note_staged_copy(&candidate.collection);
-
         let mut watermark = WriteActivityWatermark::capture(self, &candidate.manager);
         let mut resident_ids: Vec<EntityId> = Vec::new();
         candidate.manager.for_each_entity(|entity| {
@@ -1888,7 +1835,6 @@ impl UnifiedStore {
         });
         resident_ids.sort_unstable();
         resident_ids.dedup();
-
         let dense_rows = self.dense_checkpoint_rows(&candidate.collection);
         let format_version = candidate.format_version;
         let mut snapshot_deferred_rows: Vec<EntityId> = Vec::new();
@@ -1900,7 +1846,6 @@ impl UnifiedStore {
             .resident_memory_bytes_max
             .is_some()
             .then(|| StagedIndexCollector::new(&candidate.secondary_specs, index_run_budget));
-
         let encode_resident = |id: EntityId,
                                deferred_rows: &mut Vec<EntityId>,
                                overflow: &mut bool,
@@ -1957,7 +1902,6 @@ impl UnifiedStore {
             let mut base_cursor = base.as_ref().map(|source| source.cursor()).transpose()?;
             let mut resident_iter = resident_ids.into_iter().peekable();
             let mut stream_exhausted = false;
-
             {
                 let mut pull_next_record =
                     |deferred_rows: &mut Vec<EntityId>,
@@ -2038,7 +1982,6 @@ impl UnifiedStore {
                             }
                         }
                     };
-
                 let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 while !stream_exhausted && !deferred_overflow && !read_limit_aborted {
                     records.clear();
@@ -2070,10 +2013,8 @@ impl UnifiedStore {
                     if deferred_overflow || read_limit_aborted || records.is_empty() {
                         break;
                     }
-
                     #[cfg(test)]
                     let wave_sample = records.first().cloned().into_iter().collect::<Vec<_>>();
-
                     let current_mark = WriteActivityWatermark::capture(self, &candidate.manager);
                     let writers_active = current_mark != watermark;
                     let wave_bytes_cap = if writers_active {
@@ -2087,7 +2028,6 @@ impl UnifiedStore {
                         STAGED_WAVE_ROWS_QUIET
                     };
                     let wave_started = std::time::Instant::now();
-
                     self.publish_staged(|| {
                         let mut wave_bytes = initial_chunk_bytes;
                         let mut wave_rows = records.len();
@@ -2098,7 +2038,6 @@ impl UnifiedStore {
                             let spilled = col.maybe_spill_in_epoch(self, pager, index_batch)?;
                             wave_bytes = wave_bytes.saturating_add(spilled);
                         }
-
                         while !stream_exhausted
                             && !deferred_overflow
                             && !read_limit_aborted
@@ -2131,7 +2070,6 @@ impl UnifiedStore {
                             wave_rows = wave_rows.saturating_add(1);
                             records.push((id.raw().to_be_bytes().to_vec(), value));
                             staged_entity_count += 1;
-
                             if index_collector
                                 .as_ref()
                                 .is_some_and(StagedIndexCollector::needs_spill)
@@ -2148,7 +2086,6 @@ impl UnifiedStore {
                                 }
                             }
                         }
-
                         if !records.is_empty() {
                             self.fill_staged_tree(&candidate.tree, &records)?;
                             records.clear();
@@ -2158,7 +2095,6 @@ impl UnifiedStore {
                         }
                         Ok(())
                     })?;
-
                     watermark = WriteActivityWatermark::capture(self, &candidate.manager);
                     if let Some(guard) = &candidate._staging_first_pub_guard {
                         guard.drain_if_needed();
@@ -2172,7 +2108,6 @@ impl UnifiedStore {
             drop(base_cursor);
             drop(base);
         }
-
         if deferred_overflow || read_limit_aborted || staged_entity_count == 0 {
             return Ok(None);
         }
@@ -2186,7 +2121,6 @@ impl UnifiedStore {
             )?),
             None => None,
         };
-
         let mut prepared = PreparedCollection {
             collection: candidate.collection,
             tree: candidate.tree,
@@ -2212,10 +2146,8 @@ impl UnifiedStore {
         )? {
             return Ok(None);
         }
-
         Ok(Some(prepared))
     }
-
     fn fill_staged_tree(
         &self,
         tree: &Arc<BTree>,
@@ -2229,7 +2161,6 @@ impl UnifiedStore {
         self.retire_btree(Arc::clone(tree));
         Ok(())
     }
-
     fn publish_staged(
         &self,
         fill: impl FnOnce() -> Result<(), StoreError>,
@@ -2266,7 +2197,6 @@ impl UnifiedStore {
         fence.1 = false;
         Ok(())
     }
-
     fn apply_staged_catchup(
         &self,
         tree: &Arc<BTree>,
@@ -2308,7 +2238,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn apply_staged_catchup_epoch(
         &self,
         tree: &Arc<BTree>,
@@ -2379,11 +2308,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-
     fn open_disk_runtime(path: &std::path::Path) -> RedDBRuntime {
         open_disk_runtime_with(path, DurabilityMode::Strict)
     }
-
     fn open_disk_runtime_with(path: &std::path::Path, mode: DurabilityMode) -> RedDBRuntime {
         let mut rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path.to_owned())
@@ -2396,7 +2323,6 @@ mod tests {
         rt.stop_background_tasks_for_test();
         rt
     }
-
     fn insert_rows(rt: &RedDBRuntime, table: &str, range: std::ops::Range<i64>) {
         let ids: Vec<i64> = range.collect();
         for chunk in ids.chunks(512) {
@@ -2410,14 +2336,12 @@ mod tests {
             ));
         }
     }
-
     fn assert_scrub_clean(path: &std::path::Path, context: &str) {
         let scrub = crate::storage::compact::scrub_paged(path).expect("");
         assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
     }
-
     fn run_with_server_stack(f: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -2426,7 +2350,6 @@ mod tests {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
-
     #[test]
     fn a_checkpoint_saves_an_update_that_is_logged_and_not_yet_committed() {
         let mut failed = Vec::new();
@@ -2456,7 +2379,6 @@ mod tests {
         }
         assert!(failed.is_empty());
     }
-
     fn checkpoint_between_log_and_commit(
         mode: DurabilityMode,
         single_file: bool,
@@ -2581,7 +2503,6 @@ mod tests {
                 assert_eq!((result.engine, result.affected_rows), (engine, 1));
             });
             rt.index_store_ref().set_mutation_test_hook(None);
-
             let reopened = open(&copy.path().join("logged.rdb"));
             let check = |runtime: &RedDBRuntime, when: &str| {
                 assert_eq!(numbers(runtime, "").len(), 100);
@@ -2602,7 +2523,6 @@ mod tests {
             assert_eq!(old_reader("COMMIT"), [1]);
         });
     }
-
     #[test]
     fn prepared_work_and_an_update_that_is_logged_and_not_yet_committed() {
         for id in [100, 2_500] {
@@ -2611,7 +2531,6 @@ mod tests {
             }
         }
     }
-
     fn prepared_around_a_logged_update(id: usize, prepare: usize, publish: usize) {
         run_with_server_stack(move || {
             use crate::runtime::MutationTestPhase;
@@ -2631,7 +2550,6 @@ mod tests {
             rt.checkpoint().expect("");
             rt.checkpoint().expect("");
             insert_rows(&rt, "logged", 2_048..3_072);
-
             let wait = Duration::from_secs(60);
             let (logged, is_logged) = mpsc::channel();
             let (go_on, may_go_on) = mpsc::channel::<()>();
@@ -2689,7 +2607,6 @@ mod tests {
             });
             rt.index_store_ref().set_mutation_test_hook(None);
             step(2);
-
             let reopened = open_disk_runtime_with(&copy.path().join("logged.rdb"), mode);
             for (runtime, when) in [(&reopened, "after a kill"), (&rt, "running")] {
                 let rows = |condition: &str| {
@@ -2710,7 +2627,6 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn prepared_work_is_used_although_other_transactions_are_open() {
         run_with_server_stack(|| {
@@ -2740,14 +2656,12 @@ mod tests {
                 4,
                 "INSERT INTO kept (id, grp, val) VALUES (5002, 1, 'stays open')",
             );
-
             let store = rt.db().store();
             let prepared = store
                 .prepare_paced_primary(16 * 1024 * 1024)
                 .expect("")
                 .expect("");
             assert!(prepared.sparse_delta("kept").is_some());
-
             run(2, "COMMIT");
             run(3, "ROLLBACK");
             run(5, "BEGIN");
@@ -2804,7 +2718,6 @@ mod tests {
                 ));
                 assert_eq!(insert.is_ok(), free);
             }
-
             run(4, "ROLLBACK");
             run(5, "COMMIT");
             run(6, "COMMIT");
@@ -2816,7 +2729,6 @@ mod tests {
             assert!(findings.is_empty());
         });
     }
-
     #[test]
     fn a_row_that_changes_after_the_check_is_published_with_its_change() {
         run_with_server_stack(|| {
@@ -2863,13 +2775,11 @@ mod tests {
             }
             run(2, "BEGIN");
             run(2, "UPDATE late SET val = 'committed late' WHERE id = 2");
-
             let prepared = store
                 .prepare_paced_primary(16 * 1024 * 1024)
                 .expect("")
                 .expect("");
             assert!(prepared.get("late").is_none());
-
             run(1, "UPDATE late SET val = 'updated late' WHERE id = 0");
             run(1, "DELETE FROM late WHERE id = 1");
             run(2, "COMMIT");
@@ -2915,14 +2825,12 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn paced_primary_stages_multiple_dirty_collections_off_lock_and_catches_up() {
         run_with_server_stack(|| {
             let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("multi.rdb");
             let rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 512;
-
             {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
@@ -2958,7 +2866,6 @@ mod tests {
                     ));
                     rt.exec(&format!("DELETE FROM {tbl} WHERE id >= 20 AND id < 30"));
                 }
-
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
                 store
                     .persist_checkpoint(
@@ -2969,14 +2876,12 @@ mod tests {
                         &HashMap::new(),
                     )
                     .expect("");
-
                 let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
                 assert!(serialized < 1_000);
                 let lock_hold_ms = super::impl_pages::last_checkpoint_lock_hold_ms();
                 eprintln!(
                 "paced_primary_stages_multiple_dirty_collections: final vault_publication_lock held for {lock_hold_ms} ms (serialized_small_system_rows={serialized})"
             );
-
                 rt.graceful_shutdown(false).expect("");
             }
             {
@@ -2987,14 +2892,11 @@ mod tests {
                         .unwrap()
                         .clone();
                     assert_eq!(cnt, reddb_types::Value::Integer(rows + 64 - 10));
-
                     let post_rows = rt.rows(&format!("SELECT id FROM {tbl} WHERE grp = 99"));
                     assert_eq!(post_rows.len(), 64);
-
                     let updated_rows =
                         rt.rows(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"));
                     assert_eq!(updated_rows.len(), 10);
-
                     let deleted_rows =
                         rt.rows(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"));
                     assert!(deleted_rows.is_empty());
@@ -3004,7 +2906,6 @@ mod tests {
             assert_scrub_clean(&path, "multi-collection catch-up");
         });
     }
-
     #[test]
     fn paced_primary_concurrent_same_and_unrelated_writes_catch_up_and_scrub_clean() {
         run_with_server_stack(|| {
@@ -3012,18 +2913,14 @@ mod tests {
             let path = dir.path().join("concurrent_hammer.rdb");
             let base_rows =
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 1_024;
-
             let expected_hot_inserts: Vec<i64>;
             let expected_side_inserts: Vec<i64>;
-
             {
                 let rt = Arc::new(open_disk_runtime(&path));
                 rt.exec("CREATE TABLE hot_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
                 rt.exec("CREATE INDEX idx_hot_grp ON hot_tbl (grp)");
                 rt.exec("CREATE TABLE side_tbl (id INTEGER PRIMARY KEY, val INTEGER)");
-
                 insert_rows(&rt, "hot_tbl", 0..base_rows);
-
                 let stop = Arc::new(AtomicBool::new(false));
                 let rt_hot = Arc::clone(&rt);
                 let stop_hot = Arc::clone(&stop);
@@ -3053,7 +2950,6 @@ mod tests {
                 }
                 (inserted, max_write_ms)
             });
-
                 let rt_side = Arc::clone(&rt);
                 let stop_side = Arc::clone(&stop);
                 let side_writer = std::thread::Builder::new()
@@ -3081,11 +2977,9 @@ mod tests {
                 rt.checkpoint().expect("");
                 let cp_total_ms = cp_started.elapsed().as_millis() as u64;
                 let lock_hold_ms = super::impl_pages::last_checkpoint_lock_hold_ms();
-
                 stop.store(true, Ordering::Release);
                 let (hot_ids, hot_max_ms) = hot_writer.expect("").join().expect("");
                 let (side_ids, side_max_ms) = side_writer.expect("").join().expect("");
-
                 eprintln!(
                 "concurrent_hammer: checkpoint_total={cp_total_ms}ms, final_lock_hold={lock_hold_ms}ms, hot_writes={} (max={hot_max_ms}ms), side_writes={} (max={side_max_ms}ms)",
                 hot_ids.len(),
@@ -3094,10 +2988,8 @@ mod tests {
                 assert!(!hot_ids.is_empty() && !side_ids.is_empty());
                 let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
                 assert!(serialized < 1_000);
-
                 expected_hot_inserts = hot_ids;
                 expected_side_inserts = side_ids;
-
                 rt.graceful_shutdown(false).expect("");
             }
             {
@@ -3110,13 +3002,10 @@ mod tests {
                     hot_cnt,
                     reddb_types::Value::Integer(base_rows + expected_hot_inserts.len() as i64)
                 );
-
                 let live_via_idx = rt.rows("SELECT id FROM hot_tbl WHERE grp = 88").len();
                 assert_eq!(live_via_idx, expected_hot_inserts.len());
-
                 let updated_via_idx = rt.rows("SELECT id FROM hot_tbl WHERE grp = 55").len();
                 assert_eq!(updated_via_idx, expected_hot_inserts.len() / 10);
-
                 let side_cnt = rt.rows("SELECT COUNT(*) AS c FROM side_tbl")[0]
                     .get("c")
                     .unwrap()
@@ -3125,22 +3014,18 @@ mod tests {
                     side_cnt,
                     reddb_types::Value::Integer(expected_side_inserts.len() as i64)
                 );
-
                 rt.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "concurrent same + unrelated writes");
         });
     }
-
     #[test]
     fn paced_primary_preserves_mvcc_uncommitted_transactions_across_staging_and_catchup() {
         run_with_server_stack(|| {
             use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
             let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("mvcc_staged.rdb");
             let base_rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 512;
-
             {
                 let rt = open_disk_runtime(&path);
                 rt.exec("CREATE TABLE mvcc_t (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
@@ -3192,13 +3077,10 @@ mod tests {
                 clear_current_connection_id();
                 let c1 = rt.rows("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id");
                 assert_eq!(c1.len(), 2);
-
                 let c2 = rt.rows("SELECT id FROM mvcc_t WHERE grp = 42");
                 assert!(c2.is_empty());
-
                 let c3 = rt.rows("SELECT id FROM mvcc_t WHERE grp = 43");
                 assert_eq!(c3.len(), 1);
-
                 rt.checkpoint().expect("");
                 rt.graceful_shutdown(false).expect("");
             }
@@ -3214,25 +3096,21 @@ mod tests {
                 assert_eq!(by_grp[&41], 2);
                 assert_eq!(by_grp[&42], 0);
                 assert_eq!(by_grp[&43], 1);
-
                 let total = rt.rows("SELECT COUNT(*) AS c FROM mvcc_t")[0]
                     .get("c")
                     .unwrap()
                     .clone();
                 assert_eq!(total, reddb_types::Value::Integer(base_rows + 2));
-
                 rt.graceful_shutdown(false).expect("");
             }
             assert_scrub_clean(&path, "mvcc staged catch-up");
         });
     }
-
     #[test]
     fn direct_store_persist_auto_stages_large_disk_resident_collection_off_lock() {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("direct_persist.rdb");
         let rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 512;
-
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(64 * 1024 * 1024),
             durability_mode: DurabilityMode::Strict,
@@ -3251,7 +3129,6 @@ mod tests {
                 })
                 .collect();
             store.bulk_insert("direct_rows", entities).expect("");
-
             super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
             store.persist().expect("");
             assert_eq!(
@@ -3268,7 +3145,6 @@ mod tests {
         }
         assert_scrub_clean(&path, "direct store.persist() auto-staging");
     }
-
     #[test]
     fn spilled_index_postings_are_published_in_full_batches() {
         const POSTINGS: u32 = 100_000;
@@ -3305,7 +3181,6 @@ mod tests {
         run.finish_into(&store, pager, &tree, batch).expect("");
         let published = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
         assert_eq!(published, 2);
-
         let mut cursor = tree.cursor_first().expect("");
         for key in 0..POSTINGS {
             let (posting, _) = cursor.next().expect("").expect("");
@@ -3313,7 +3188,6 @@ mod tests {
         }
         assert!(cursor.next().expect("").is_none());
     }
-
     #[test]
     fn m14_stage1_multipass_off_lock_catchup_converges_past_16384_ids_and_scrubs_clean() {
         run_with_server_stack(|| {
@@ -3324,13 +3198,11 @@ mod tests {
             let pass1_rows = 10_000i64;
             let pass2_rows = 3_000i64;
             let total_inserted = initial_rows + pass0_rows + pass1_rows + pass2_rows;
-
             {
                 let rt = open_disk_runtime(&path);
                 rt.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
                 rt.exec("CREATE INDEX idx_accounts_grp ON accounts (grp)");
                 insert_rows(&rt, "accounts", 0..initial_rows);
-
                 let rt_hook = rt.clone();
                 let hook = set_catchup_pass_hook(move |collection, pass| {
                     if collection != "accounts" {
@@ -3364,14 +3236,12 @@ mod tests {
                         _ => {}
                     }
                 });
-
                 let store = rt.db().store();
                 let prepared = store.prepare_paced_primary(32 * 1024 * 1024).expect("");
                 drop(hook);
                 let prepared =
                     prepared.unwrap_or_else(|| panic!("{:?}", store.paced_primary_telemetry()));
                 assert!(prepared.get("accounts").is_some());
-
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
                 store
                     .persist_checkpoint(
@@ -3384,7 +3254,6 @@ mod tests {
                     .expect("");
                 let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
                 assert!(serialized < 500);
-
                 let tel = store.paced_primary_telemetry();
                 assert!(tel.catchup_passes >= 3);
                 assert!(tel.catchup_rows_applied >= (pass0_rows + pass1_rows + pass2_rows) as u64);
@@ -3417,11 +3286,9 @@ mod tests {
             );
             reopened.checkpoint().expect("");
             drop(reopened);
-
             assert_scrub_clean(&path, "m14 stage1 multi-pass off-lock catch-up");
         });
     }
-
     #[test]
     fn m14_stage1_single_interval_overflow_aborts_safely_and_reclaims_pages() {
         run_with_server_stack(|| {
@@ -3429,14 +3296,12 @@ mod tests {
             let path = dir.path().join("m14_stage1_overflow.rdb");
             let initial_rows = 33_000i64;
             let burst_rows = 17_000i64;
-
             {
                 let rt = open_disk_runtime(&path);
                 rt.exec(
                     "CREATE TABLE overflow_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
                 );
                 insert_rows(&rt, "overflow_tbl", 0..initial_rows);
-
                 let rt_hook = rt.clone();
                 let hook = set_catchup_pass_hook(move |collection, pass| {
                     if collection == "overflow_tbl" && pass == 0 {
@@ -3447,7 +3312,6 @@ mod tests {
                         );
                     }
                 });
-
                 let store = rt.db().store();
                 let prepared = store.prepare_paced_primary(32 * 1024 * 1024).expect("");
                 drop(hook);
@@ -3465,11 +3329,9 @@ mod tests {
             );
             reopened.checkpoint().expect("");
             drop(reopened);
-
             assert_scrub_clean(&path, "m14 stage1 overflow fallback reclamation");
         });
     }
-
     #[test]
     fn staged_bulk_checkpoint_coalesces_publications_and_scrubs_clean() {
         run_with_server_stack(|| {
@@ -3477,13 +3339,11 @@ mod tests {
             let path = dir.path().join("coalesced_bulk.rdb");
             let total_rows = 24_576i64;
             let pad = "p".repeat(800);
-
             {
                 let rt = open_disk_runtime(&path);
                 rt.exec("CREATE TABLE bulk_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, payload TEXT)",);
                 rt.exec("CREATE INDEX idx_bulk_grp ON bulk_stage (grp)");
                 rt.exec("CREATE INDEX idx_bulk_bucket ON bulk_stage (bucket)");
-
                 let ids: Vec<i64> = (0..total_rows).collect();
                 for chunk in ids.chunks(512) {
                     let values = chunk
@@ -3505,7 +3365,6 @@ mod tests {
                 let publications = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
                 assert!((1..=3).contains(&publications));
                 assert!(prepared.get("bulk_stage").is_some());
-
                 store
                     .persist_checkpoint(
                         false,
@@ -3535,21 +3394,18 @@ mod tests {
             assert_scrub_clean(&path, "coalesced staged bulk checkpoint");
         });
     }
-
     #[test]
     fn staged_index_spill_coalesces_inside_primary_wave_and_reopens_clean() {
         run_with_server_stack(|| {
             let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("coalesced_spill.rdb");
             let total_rows = 25_000i64;
-
             {
                 let rt = open_disk_runtime(&path);
                 rt.exec("CREATE TABLE spill_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, tag TEXT)",);
                 rt.exec("CREATE INDEX idx_spill_grp ON spill_stage (grp)");
                 rt.exec("CREATE INDEX idx_spill_bucket ON spill_stage (bucket)");
                 rt.exec("CREATE INDEX idx_spill_tag ON spill_stage (tag)");
-
                 let ids: Vec<i64> = (0..total_rows).collect();
                 for chunk in ids.chunks(512) {
                     let values = chunk
@@ -3577,7 +3433,6 @@ mod tests {
                 let publications = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
                 assert!((1..=4).contains(&publications));
                 assert!(prepared.get("spill_stage").is_some());
-
                 store
                     .persist_checkpoint(
                         false,

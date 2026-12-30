@@ -26,27 +26,21 @@ impl Schema {
     pub fn new(fields: Vec<Field>) -> Self {
         Self { fields }
     }
-
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }
-
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|f| f.name == name)
     }
-
     pub fn field(&self, idx: usize) -> Option<&Field> {
         self.fields.get(idx)
     }
-
     pub fn len(&self) -> usize {
         self.fields.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
     }
-
     pub fn with_subset(&self, indices: &[usize]) -> Self {
         Self {
             fields: indices
@@ -86,11 +80,9 @@ impl ColumnVector {
             ColumnVector::Text { data, .. } => data.len(),
         }
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     pub fn kind(&self) -> ColumnKind {
         match self {
             ColumnVector::Int64 { .. } => ColumnKind::Int64,
@@ -99,7 +91,6 @@ impl ColumnVector {
             ColumnVector::Text { .. } => ColumnKind::Text,
         }
     }
-
     pub fn is_valid(&self, idx: usize) -> bool {
         let validity = match self {
             ColumnVector::Int64 { validity, .. } => validity.as_ref(),
@@ -111,7 +102,6 @@ impl ColumnVector {
             .map(|v| v.get(idx).copied().unwrap_or(false))
             .unwrap_or(true)
     }
-
     pub fn take_indices(&self, indices: &[usize]) -> ColumnVector {
         match self {
             ColumnVector::Int64 { data, validity } => {
@@ -186,7 +176,6 @@ impl<'a> ValueRef<'a> {
             _ => None,
         }
     }
-
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             ValueRef::Float64(v) => Some(*v),
@@ -194,21 +183,18 @@ impl<'a> ValueRef<'a> {
             _ => None,
         }
     }
-
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             ValueRef::Bool(v) => Some(*v),
             _ => None,
         }
     }
-
     pub fn as_str(&self) -> Option<&str> {
         match self {
             ValueRef::Text(s) => Some(s),
             _ => None,
         }
     }
-
     pub fn is_null(&self) -> bool {
         matches!(self, ValueRef::Null)
     }
@@ -239,7 +225,6 @@ impl ColumnBatch {
             len,
         }
     }
-
     pub fn empty(schema: Arc<Schema>) -> Self {
         let columns = schema
             .fields()
@@ -269,15 +254,12 @@ impl ColumnBatch {
             len: 0,
         }
     }
-
     pub fn len(&self) -> usize {
         self.len
     }
-
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-
     pub fn value(&self, row: usize, column: usize) -> ValueRef<'_> {
         if row >= self.len || column >= self.columns.len() {
             return ValueRef::Null;
@@ -293,7 +275,6 @@ impl ColumnBatch {
             ColumnVector::Text { data, .. } => ValueRef::Text(data[row].as_str()),
         }
     }
-
     pub fn take(&self, indices: &[usize]) -> ColumnBatch {
         let columns = self
             .columns
@@ -306,7 +287,6 @@ impl ColumnBatch {
             len: indices.len(),
         }
     }
-
     pub fn project(&self, indices: &[usize]) -> ColumnBatch {
         let new_schema = Arc::new(self.schema.with_subset(indices));
         let columns = indices
@@ -324,7 +304,6 @@ impl ColumnBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn simple_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
             Field {
@@ -344,7 +323,6 @@ mod tests {
             },
         ]))
     }
-
     fn batch_of(n: usize) -> ColumnBatch {
         let schema = simple_schema();
         let ids: Vec<i64> = (0..n as i64).collect();
@@ -368,7 +346,6 @@ mod tests {
             ],
         )
     }
-
     #[test]
     fn schema_lookup_by_name_returns_index() {
         let s = simple_schema();
@@ -376,7 +353,6 @@ mod tests {
         assert_eq!(s.index_of("value"), Some(1));
         assert_eq!(s.index_of("missing"), None);
     }
-
     #[test]
     fn value_access_by_row_and_column() {
         let b = batch_of(5);
@@ -384,14 +360,12 @@ mod tests {
         assert_eq!(b.value(3, 1), ValueRef::Float64(4.5));
         assert_eq!(b.value(4, 2), ValueRef::Text("row-4"));
     }
-
     #[test]
     fn value_out_of_range_yields_null() {
         let b = batch_of(3);
         assert!(b.value(99, 0).is_null());
         assert!(b.value(0, 99).is_null());
     }
-
     #[test]
     fn take_produces_reduced_batch_preserving_schema() {
         let b = batch_of(10);
@@ -400,7 +374,6 @@ mod tests {
         assert_eq!(taken.value(1, 0), ValueRef::Int64(2));
         assert_eq!(taken.value(2, 1), ValueRef::Float64(6.0));
     }
-
     #[test]
     fn project_drops_unwanted_columns() {
         let b = batch_of(4);
@@ -409,7 +382,6 @@ mod tests {
         assert_eq!(p.schema.index_of("value"), None);
         assert_eq!(p.value(2, 0), ValueRef::Int64(2));
     }
-
     #[test]
     fn validity_bits_mask_nulls() {
         let col = ColumnVector::Int64 {
@@ -420,7 +392,6 @@ mod tests {
         assert!(!col.is_valid(1));
         assert!(col.is_valid(2));
     }
-
     #[test]
     fn batch_size_constant_is_power_of_two() {
         assert_eq!(BATCH_SIZE & (BATCH_SIZE - 1), 0);

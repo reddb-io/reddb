@@ -18,7 +18,6 @@ const BLOCKING_PROBE: Duration = Duration::from_millis(100);
 fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
     use crate::application::vcs::{Author, CreateCommitInput};
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     let runtime = RedDBRuntime::mem();
     set_current_connection_id(89001);
     runtime.exec("CREATE GRAPH graph_publication");
@@ -78,7 +77,6 @@ fn graph_autocommit_snapshot_excludes_insert_before_wal_publication() {
 fn graph_autocommit_wal_failure_hides_insert_after_recovery() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::RedDBOptions;
-
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("graph-failed-insert.rdb");
     {
@@ -239,7 +237,6 @@ fn autocommit_update_preserves_row_during_version_publication() {
         paused_tx.send(()).expect("");
         resume_rx.lock().expect("").recv_timeout(TIMEOUT).expect("");
     }));
-
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             runtime.execute_query("UPDATE mutation_records SET record_key = 1 WHERE record_key = 1")
@@ -321,7 +318,6 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
 #[test]
 fn a_fast_update_that_is_not_stored_ends() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
     for phase in [1, 2] {
         let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
@@ -356,7 +352,6 @@ fn a_fast_update_that_is_not_stored_ends() {
             0
         );
         assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
-
         for _ in 0..20 {
             assert_eq!(run(update).expect(update).engine, "runtime-dml-fast");
         }
@@ -404,7 +399,6 @@ fn independent_primary_key_updates_prepare_concurrently() {
     runtime.exec("CREATE TABLE point_updates (id INTEGER PRIMARY KEY, n INTEGER)");
     runtime.exec("INSERT INTO point_updates (id, n) VALUES (1, 0), (2, 0)");
     runtime.checkpoint().expect("");
-
     let (ready_send, ready) = mpsc::channel();
     let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let hook_release = Arc::clone(&release);
@@ -1404,7 +1398,6 @@ fn assert_savepoint_journal_available(block_publication: bool) {
 fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::RedDBOptions;
-
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("online.rdb"));
     let sql = "CREATE INDEX CONCURRENTLY IF NOT EXISTS by_score ON scores (score)";
@@ -1491,7 +1484,6 @@ fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
 #[test]
 fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
     use std::sync::Barrier;
-
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("grouped_pk.rdb");
     let options = crate::RedDBOptions::persistent(&db_path)
@@ -1500,13 +1492,11 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
         .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
     let runtime = Arc::new(RedDBRuntime::with_options(options.clone()).expect(""));
     runtime.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, val TEXT)");
-
     let before_fsyncs = runtime.db().store().wal_fsync_count();
     let workers = 8usize;
     let per_worker = 16usize;
     let total_rows = workers * per_worker;
     let start = Arc::new(Barrier::new(workers));
-
     std::thread::scope(|scope| {
         for w in 0..workers {
             let rt = Arc::clone(&runtime);
@@ -1522,7 +1512,6 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
             });
         }
     });
-
     let after_fsyncs = runtime.db().store().wal_fsync_count();
     let issued_fsyncs = after_fsyncs.saturating_sub(before_fsyncs);
     assert!(issued_fsyncs > 0 && issued_fsyncs < total_rows as u64);

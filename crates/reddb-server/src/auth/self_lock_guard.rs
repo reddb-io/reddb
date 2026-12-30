@@ -65,11 +65,9 @@ pub fn check_self_lock_invariant(existing_policies: &[Arc<Policy>]) -> Invariant
         }
         refs.push(p.as_ref());
     }
-
     let ctx = synthetic_eval_context();
     let resource = ResourceRef::new("policy", "*");
     let outcome = iam_policies::simulate(&refs, "policy:detach", &resource, &ctx);
-
     match outcome.decision {
         Decision::Allow { .. } | Decision::AdminBypass => InvariantOutcome::Ok,
         Decision::Deny {
@@ -120,18 +118,15 @@ pub fn break_glass_audit_fields(boot_ts_ms: u128) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse(json: &str) -> Arc<Policy> {
         Arc::new(Policy::from_json_str(json).expect(""))
     }
-
     #[test]
     fn unlock_policy_compiles() {
         let p = unlock_policy();
         assert_eq!(p.id, PLATFORM_OWNER_UNLOCK_POLICY_ID);
         assert_eq!(p.statements.len(), 1);
     }
-
     #[test]
     fn synthetic_principal_check() {
         assert!(is_synthetic_principal(PLATFORM_OWNER_USERNAME));
@@ -139,13 +134,11 @@ mod tests {
         assert!(is_unlock_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID));
         assert!(!is_unlock_policy("p-something-else"));
     }
-
     #[test]
     fn invariant_ok_when_only_unlock() {
         let outcome = check_self_lock_invariant(&[]);
         assert!(matches!(outcome, InvariantOutcome::Ok));
     }
-
     #[test]
     fn invariant_blocks_deny_detach_on_wildcard() {
         let p = parse(
@@ -169,7 +162,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn invariant_blocks_deny_detach_on_policy_wildcard() {
         let p = parse(
@@ -186,7 +178,6 @@ mod tests {
         let outcome = check_self_lock_invariant(&[p]);
         assert!(matches!(outcome, InvariantOutcome::Blocked { .. }));
     }
-
     #[test]
     fn invariant_allows_narrower_deny() {
         let p = parse(
@@ -204,7 +195,6 @@ mod tests {
         let outcome = check_self_lock_invariant(&[p]);
         assert!(matches!(outcome, InvariantOutcome::Ok));
     }
-
     #[test]
     fn format_block_error_for_blocked() {
         let outcome = InvariantOutcome::Blocked {
@@ -217,12 +207,10 @@ mod tests {
         assert!(msg.contains("s-y"));
         assert!(msg.contains("__platform_owner__"));
     }
-
     #[test]
     fn format_block_error_none_for_ok() {
         assert!(format_block_error(&InvariantOutcome::Ok).is_none());
     }
-
     #[test]
     fn break_glass_audit_fields_carries_marker() {
         let fields = break_glass_audit_fields(123_456);
@@ -234,7 +222,6 @@ mod tests {
         );
         assert_eq!(fields.get("principal").unwrap(), PLATFORM_OWNER_USERNAME);
     }
-
     mod end_to_end {
         use super::*;
         use crate::auth::store::{PolicyMutationControl, PrincipalRef};
@@ -243,7 +230,6 @@ mod tests {
             ActorRef, ControlEvent, ControlEventConfig, ControlEventCtx, ControlEventError,
             ControlEventLedger, EventId, EventKind,
         };
-
         struct NoopLedger;
         impl ControlEventLedger for NoopLedger {
             fn emit(
@@ -254,11 +240,9 @@ mod tests {
                 Ok(EventId("test".into()))
             }
         }
-
         fn fresh_store() -> std::sync::Arc<AuthStore> {
             std::sync::Arc::new(AuthStore::new(AuthConfig::default()))
         }
-
         fn attach_with_ledger(
             store: &std::sync::Arc<AuthStore>,
             principal: PrincipalRef,
@@ -287,7 +271,6 @@ mod tests {
             };
             store.attach_policy_with_control_events(principal, policy_id, &control)
         }
-
         #[test]
         fn b172_source_ip_denial_is_a_self_lock_only_when_it_covers_loopback() {
             for (blocks, locked) in [
@@ -305,13 +288,11 @@ mod tests {
                 assert_eq!(matches!(outcome, InvariantOutcome::Blocked { .. }), locked);
             }
         }
-
         #[test]
         fn attach_refuses_self_lock_policy() {
             let store = fresh_store();
             store.create_user("alice", "p", Role::Admin).unwrap();
             let alice = UserId::platform("alice");
-
             let lock = Policy::from_json_str(
                 r#"{
                     "id": "p-self-lock",
@@ -326,7 +307,6 @@ mod tests {
             )
             .unwrap();
             store.put_policy(lock).unwrap();
-
             let err = attach_with_ledger(
                 &store,
                 PrincipalRef::User(alice.clone()),
@@ -339,13 +319,11 @@ mod tests {
             assert!(msg.contains("p-self-lock"));
             assert!(msg.contains("brick"));
         }
-
         #[test]
         fn attach_allows_narrower_deny() {
             let store = fresh_store();
             store.create_user("alice", "p", Role::Admin).unwrap();
             let alice = UserId::platform("alice");
-
             let narrow = Policy::from_json_str(
                 r#"{
                     "id": "p-narrow",
@@ -360,7 +338,6 @@ mod tests {
             )
             .unwrap();
             store.put_policy(narrow).unwrap();
-
             attach_with_ledger(
                 &store,
                 PrincipalRef::User(alice.clone()),
@@ -369,20 +346,15 @@ mod tests {
             )
             .expect("");
         }
-
         #[test]
         fn break_glass_installs_rebinds_and_hides_synthetic() {
             let store = fresh_store();
             store.apply_policy_break_glass(123_000).expect("");
-
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
-
             let users = store.list_users();
             assert!(!users.iter().any(|u| u.username == PLATFORM_OWNER_USERNAME));
-
             let scoped = store.list_users_scoped(Some(None));
             assert!(!scoped.iter().any(|u| u.username == PLATFORM_OWNER_USERNAME));
-
             let err = store
                 .authenticate_in_tenant(None, PLATFORM_OWNER_USERNAME, "")
                 .expect_err("synthetic principal must not authenticate");
@@ -390,7 +362,6 @@ mod tests {
             store.apply_policy_break_glass(124_000).expect("");
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
         }
-
         #[test]
         fn break_glass_recovers_from_tampered_attachment() {
             let store = fresh_store();
@@ -408,16 +379,13 @@ mod tests {
                 .iter()
                 .any(|p| p.id == PLATFORM_OWNER_UNLOCK_POLICY_ID));
         }
-
         #[test]
         fn event_kind_break_glass_str() {
             assert_eq!(EventKind::PolicyBreakGlass.as_str(), "policy.break_glass");
         }
-
         #[test]
         fn linter_and_attach_surface_same_self_lock_message() {
             use crate::auth::policy_linter::{lint, DiagnosticCode};
-
             let raw = r#"{
                 "id": "p-self-lock",
                 "version": 1,

@@ -100,16 +100,13 @@ impl RemoteBackend for LocalBackend {
     fn name(&self) -> &str {
         "local"
     }
-
     fn local_path(&self, key: &str) -> Option<PathBuf> {
         std::path::absolute(confined_path(key).ok()?).ok()
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         reddb_file::local_backend_download(&confined_key(remote_key)?, local_path)
             .map_err(|e| BackendError::Transport(format!("local download failed: {e}")))
     }
-
     fn download_range(
         &self,
         remote_key: &str,
@@ -137,7 +134,6 @@ impl RemoteBackend for LocalBackend {
             .map_err(|e| BackendError::Transport(format!("local range read failed: {e}")))?;
         Ok(Some(buf))
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let unique = LOCAL_UPLOAD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         reddb_file::local_backend_atomic_upload(
@@ -148,11 +144,9 @@ impl RemoteBackend for LocalBackend {
         )
         .map_err(|e| BackendError::Transport(format!("local upload failed: {e}")))
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         Ok(confined_path(remote_key)?.exists())
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         let path = confined_path(remote_key)?;
         if path.exists() {
@@ -161,12 +155,10 @@ impl RemoteBackend for LocalBackend {
         }
         Ok(())
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         let prefix_buf = confined_path(prefix)?;
         let prefix_path = prefix_buf.as_path();
         let mut results = Vec::new();
-
         if prefix_path.is_dir() {
             fn walk(dir: &Path, out: &mut Vec<String>) -> Result<(), BackendError> {
                 for entry in fs::read_dir(dir)
@@ -183,7 +175,6 @@ impl RemoteBackend for LocalBackend {
                 }
                 Ok(())
             }
-
             walk(prefix_path, &mut results)?;
         } else {
             let parent = prefix_path.parent().unwrap_or_else(|| Path::new("."));
@@ -204,7 +195,6 @@ impl RemoteBackend for LocalBackend {
                 }
             }
         }
-
         results.sort();
         Ok(results)
     }
@@ -222,14 +212,12 @@ impl AtomicRemoteBackend for LocalBackend {
             .map_err(|e| BackendError::Transport(e.to_string()))?;
         Ok(Some(bytes))
     }
-
     fn object_version(
         &self,
         remote_key: &str,
     ) -> Result<Option<BackendObjectVersion>, BackendError> {
         local_version_for(&confined_path(remote_key)?)
     }
-
     fn upload_conditional(
         &self,
         local_path: &Path,
@@ -253,7 +241,6 @@ impl AtomicRemoteBackend for LocalBackend {
         lock_file
             .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
-
         let observed = local_version_for(dest)?;
         let allowed = match (&condition, &observed) {
             (ConditionalPut::IfAbsent, None) => true,
@@ -268,7 +255,6 @@ impl AtomicRemoteBackend for LocalBackend {
                 remote_key
             )));
         }
-
         let upload_result = self.upload(local_path, remote_key);
         let version_result = upload_result.and_then(|_| {
             local_version_for(dest)?.ok_or_else(|| {
@@ -287,7 +273,6 @@ impl AtomicRemoteBackend for LocalBackend {
             (Ok(_), Err(err)) => Err(err),
         }
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,
@@ -310,7 +295,6 @@ impl AtomicRemoteBackend for LocalBackend {
         lock_file
             .lock()
             .map_err(|e| BackendError::Transport(format!("lock CAS file failed: {e}")))?;
-
         let observed = local_version_for(dest)?;
         let allowed = match (&condition, &observed) {
             (ConditionalDelete::IfVersion(expected), Some(actual)) => expected == actual,
@@ -323,7 +307,6 @@ impl AtomicRemoteBackend for LocalBackend {
                 remote_key
             )));
         }
-
         let delete_result = self.delete(remote_key);
         let unlock_result = lock_file
             .unlock()
@@ -376,7 +359,6 @@ impl NfsExclusiveLockGuard {
         let (node_tag, salt) = nfs_node_identity();
         let deadline = std::time::Instant::now() + NFS_LOCK_ACQUIRE_TIMEOUT;
         let mut backoff = std::time::Duration::from_millis(5);
-
         loop {
             let body = format!(
                 "node={node_tag:08x} salt={salt:016x} pid={} ts_ns={}\n",
@@ -430,15 +412,12 @@ impl RemoteBackend for NfsBackend {
     fn name(&self) -> &str {
         "nfs"
     }
-
     fn local_path(&self, key: &str) -> Option<PathBuf> {
         LocalBackend.local_path(key)
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn download_range(
         &self,
         remote_key: &str,
@@ -447,7 +426,6 @@ impl RemoteBackend for NfsBackend {
     ) -> Result<Option<Vec<u8>>, BackendError> {
         LocalBackend.download_range(remote_key, offset, length)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let (node_tag, salt) = nfs_node_identity();
         let seq = NFS_UPLOAD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -460,15 +438,12 @@ impl RemoteBackend for NfsBackend {
         )
         .map_err(|e| BackendError::Transport(format!("nfs upload failed: {e}")))
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -478,14 +453,12 @@ impl AtomicRemoteBackend for NfsBackend {
     fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
         LocalBackend.read_control_record(key)
     }
-
     fn object_version(
         &self,
         remote_key: &str,
     ) -> Result<Option<BackendObjectVersion>, BackendError> {
         LocalBackend.object_version(remote_key)
     }
-
     fn upload_conditional(
         &self,
         local_path: &Path,
@@ -499,7 +472,6 @@ impl AtomicRemoteBackend for NfsBackend {
                 .map_err(|e| BackendError::Transport(format!("nfs mkdir failed: {e}")))?;
         }
         let _guard = NfsExclusiveLockGuard::acquire(dest)?;
-
         let observed = local_version_for(dest)?;
         let allowed = match (&condition, &observed) {
             (ConditionalPut::IfAbsent, None) => true,
@@ -513,7 +485,6 @@ impl AtomicRemoteBackend for NfsBackend {
                 remote_key
             )));
         }
-
         self.upload(local_path, remote_key)?;
         local_version_for(dest)?.ok_or_else(|| {
             BackendError::Internal(format!(
@@ -522,7 +493,6 @@ impl AtomicRemoteBackend for NfsBackend {
             ))
         })
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,
@@ -535,7 +505,6 @@ impl AtomicRemoteBackend for NfsBackend {
                 .map_err(|e| BackendError::Transport(format!("nfs mkdir failed: {e}")))?;
         }
         let _guard = NfsExclusiveLockGuard::acquire(dest)?;
-
         let observed = local_version_for(dest)?;
         let allowed = match (&condition, &observed) {
             (ConditionalDelete::IfVersion(expected), Some(actual)) => expected == actual,
@@ -547,7 +516,6 @@ impl AtomicRemoteBackend for NfsBackend {
                 remote_key
             )));
         }
-
         self.delete(remote_key)
     }
 }
@@ -555,7 +523,6 @@ impl AtomicRemoteBackend for NfsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn temp_file(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "reddb-local-backend-test-{}-{}-{}",
@@ -564,29 +531,24 @@ mod tests {
             crate::utils::now_unix_nanos()
         ))
     }
-
     #[test]
     fn conditional_create_if_absent_rejects_existing_object() {
         let backend = LocalBackend;
         let src = temp_file("src");
         let remote = temp_file("remote");
         fs::write(&src, b"first").unwrap();
-
         let first = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap();
         assert!(first.token.contains("sha256:"));
-
         fs::write(&src, b"second").unwrap();
         let err = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap_err();
         assert!(matches!(err, BackendError::PreconditionFailed(_)));
-
         let _ = fs::remove_file(src);
         let _ = fs::remove_file(remote);
     }
-
     #[test]
     fn conditional_replace_rejects_stale_version() {
         let backend = LocalBackend;
@@ -596,7 +558,6 @@ mod tests {
         let stale = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap();
-
         fs::write(&src, b"second").unwrap();
         let fresh = backend
             .upload_conditional(
@@ -605,7 +566,6 @@ mod tests {
                 ConditionalPut::IfVersion(stale.clone()),
             )
             .unwrap();
-
         fs::write(&src, b"third").unwrap();
         let err = backend
             .upload_conditional(
@@ -623,11 +583,9 @@ mod tests {
                 .unwrap()
                 .token
         );
-
         let _ = fs::remove_file(src);
         let _ = fs::remove_file(remote);
     }
-
     #[test]
     fn conditional_delete_rejects_stale_version() {
         let backend = LocalBackend;
@@ -637,7 +595,6 @@ mod tests {
         let stale = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap();
-
         fs::write(&src, b"second").unwrap();
         let fresh = backend
             .upload_conditional(
@@ -646,7 +603,6 @@ mod tests {
                 ConditionalPut::IfVersion(stale.clone()),
             )
             .unwrap();
-
         let err = backend
             .delete_conditional(
                 remote.to_str().unwrap(),
@@ -661,10 +617,8 @@ mod tests {
             )
             .unwrap();
         assert!(!remote.exists());
-
         let _ = fs::remove_file(src);
     }
-
     #[test]
     fn nfs_backend_exclusive_cas_and_range_hydration() {
         let backend = NfsBackend;
@@ -673,7 +627,6 @@ mod tests {
         let remote = temp_file("nfs-remote");
         let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
         fs::write(&src, payload).unwrap();
-
         let v1 = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap();
@@ -701,13 +654,11 @@ mod tests {
             .delete_conditional(remote.to_str().unwrap(), ConditionalDelete::IfVersion(v1))
             .unwrap_err();
         assert!(matches!(del_err, BackendError::PreconditionFailed(_)));
-
         backend
             .delete_conditional(remote.to_str().unwrap(), ConditionalDelete::IfVersion(v2))
             .unwrap();
         assert!(!remote.exists());
         assert!(!nfs_lock_path_for(&remote).exists());
-
         let _ = fs::remove_file(src);
     }
 }
@@ -715,7 +666,6 @@ mod tests {
 #[cfg(test)]
 mod key_confinement_tests {
     use super::*;
-
     #[test]
     fn parent_directory_components_are_refused() {
         for key in [
@@ -728,7 +678,6 @@ mod key_confinement_tests {
         }
         assert!(confine("", None).is_err());
     }
-
     #[test]
     fn keys_stay_under_the_configured_root() {
         let root = Path::new("/var/lib/reddb/backups");
@@ -743,7 +692,6 @@ mod key_confinement_tests {
         let err = confine("/etc/shadow", Some(root)).expect_err("outside root");
         assert!(err.to_string().contains(ROOT_ENV), "{err}");
     }
-
     #[test]
     fn without_a_root_absolute_keys_pass_through() {
         assert_eq!(

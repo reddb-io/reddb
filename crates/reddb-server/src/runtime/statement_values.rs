@@ -36,11 +36,9 @@ impl Wanted {
             _ => {}
         }
     }
-
     fn add_all(&mut self, expr: &Expr) {
         visit_expr(expr, &mut |part| self.add(part));
     }
-
     fn add_query(&mut self, query: &QueryExpr) {
         let QueryExpr::Insert(insert) = query else {
             return visit_query_expr(query, &mut |part| self.add(part));
@@ -58,7 +56,6 @@ impl Wanted {
             }
         }
     }
-
     fn get(self) -> RedDBResult<()> {
         for path in &self.secrets {
             try_current_secret_value(path)?;

@@ -8,9 +8,7 @@ fn base_config() -> HttpBackendConfig {
 fn try_new_rejects_config_without_conditional_writes() {
     let cfg = base_config();
     assert!(!cfg.conditional_writes);
-
     let err = AtomicHttpBackend::try_new(cfg).err().expect("");
-
     match err {
         BackendError::Config(msg) => assert!(msg.contains("conditional_writes")),
         other => panic!("{other:?}"),

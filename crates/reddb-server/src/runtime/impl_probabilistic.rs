@@ -101,7 +101,6 @@ fn sketches_state_collection_contract() -> CollectionContract {
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-
         ..Default::default()
     }
 }
@@ -150,7 +149,6 @@ impl RedDBRuntime {
                 hlls.insert(entry.name, hll);
             }
         }
-
         {
             let entries = self.latest_probabilistic_state_entries(
                 PROB_SKETCH_STATE_PREFIX,
@@ -173,7 +171,6 @@ impl RedDBRuntime {
                 sketches.insert(entry.name, sketch);
             }
         }
-
         {
             let entries = self.latest_probabilistic_state_entries(
                 PROB_FILTER_STATE_PREFIX,
@@ -200,7 +197,6 @@ impl RedDBRuntime {
         self.apply_replayed_probabilistic_deltas()?;
         Ok(())
     }
-
     fn load_probabilistic_collection_states(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let store = db.store();
@@ -303,7 +299,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn move_old_sketches(&self) -> RedDBResult<()> {
         let db = self.db();
         if db.options().read_only
@@ -347,7 +342,6 @@ impl RedDBRuntime {
         tracing::info!(sketches = %old.join(", "), "moved sketches of an older version to red.sketches");
         Ok(())
     }
-
     fn install_probabilistic_state(&self, kind: &str, name: &str, bytes: Option<&[u8]>) {
         match (kind, bytes) {
             ("hll", Some(raw)) => {
@@ -399,7 +393,6 @@ impl RedDBRuntime {
             _ => {}
         }
     }
-
     pub(crate) fn sketch_kind_for(&self, name: &str) -> Option<&'static str> {
         if probabilistic_read(&self.inner.probabilistic.hlls, "probabilistic HLL store")
             .contains_key(name)
@@ -424,7 +417,6 @@ impl RedDBRuntime {
         }
         None
     }
-
     pub(crate) fn list_sketch_entries(&self) -> Vec<(String, &'static str, u64, u64, String)> {
         let mut out = Vec::new();
         {
@@ -473,7 +465,6 @@ impl RedDBRuntime {
         out.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
         out
     }
-
     pub(crate) fn sync_replicated_aux_state(
         &self,
         collection: &str,
@@ -562,7 +553,6 @@ impl RedDBRuntime {
         }
         false
     }
-
     fn latest_probabilistic_state_entries(
         &self,
         prefix: &str,
@@ -604,7 +594,6 @@ impl RedDBRuntime {
             }
             true
         })?;
-
         let mut entries = Vec::new();
         for (encoded_name, (_, value)) in latest {
             let Some(value) = value else {
@@ -635,7 +624,6 @@ impl RedDBRuntime {
         }
         Ok(entries)
     }
-
     fn probabilistic_raw_encoding_marker(&self) -> RedDBResult<bool> {
         let Some(manager) = self
             .inner
@@ -670,7 +658,6 @@ impl RedDBRuntime {
         })?;
         Ok(latest.map(|(_, is_raw)| is_raw).unwrap_or(false))
     }
-
     fn persist_probabilistic_blob(
         &self,
         prefix: &str,
@@ -682,7 +669,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn ensure_sketches_state_collection(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let store = db.store();
@@ -700,7 +686,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn persist_probabilistic_collection_state(
         &self,
         kind_tag: &str,
@@ -709,7 +694,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.write_sketch_state_row(kind_tag, name, Some(bytes))
     }
-
     fn drop_probabilistic_collection_state(&self, kind_tag: &str, name: &str) -> RedDBResult<()> {
         if self.sketch_changes_write_the_row() {
             self.write_sketch_state_row(kind_tag, name, None)
@@ -720,7 +704,6 @@ impl RedDBRuntime {
             Ok(())
         }
     }
-
     pub(crate) fn drop_own_sketch_rows(&self, changes: &[crate::replication::cdc::ChangeRecord]) {
         use crate::replication::cdc::{ChangeOperation, ChangeRecord};
         if !self.is_replica() {
@@ -780,7 +763,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn sketch_state_rows(&self, name: &str) -> RedDBResult<(Vec<EntityId>, u64)> {
         let store = self.inner.db.snapshot().store();
         let mut ids = Vec::new();
@@ -801,13 +783,11 @@ impl RedDBRuntime {
         })?;
         Ok((ids, max_version))
     }
-
     fn remove_sketch_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
         let kind = "probabilistic_state";
         let (removed, records) = self.remove_rows(collection, kind, ids)?;
         self.announce_removed_rows(collection, kind, &removed, records)
     }
-
     fn write_sketch_state_row(
         &self,
         kind_tag: &str,
@@ -831,7 +811,6 @@ impl RedDBRuntime {
         self.mark_sketch_saved(kind_tag, name);
         self.remove_sketch_rows(collection, &old_rows)
     }
-
     fn sketch_state_row(
         kind_tag: &str,
         name: &str,
@@ -869,13 +848,11 @@ impl RedDBRuntime {
             }),
         )
     }
-
     fn cleanup_legacy_probabilistic_config_key(&self, prefix: &str, name: &str) -> RedDBResult<()> {
         let key = format!("{prefix}{}", hex::encode(name.as_bytes()));
         self.compact_config_key(&key)?;
         Ok(())
     }
-
     pub(crate) fn persist_probabilistic_snapshots(&self) -> RedDBResult<()> {
         if self.has_cluster_coordinator() {
             return Ok(());
@@ -886,7 +863,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn save_sketch(&self, kind: u8, name: &str) -> RedDBResult<()> {
         let state = &self.inner.probabilistic;
         let (prefix, bytes) = match kind {
@@ -925,23 +901,19 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn mark_sketch_unsaved(&self, kind: u8, name: &str) {
         let mut unsaved = self.inner.probabilistic.unsaved.lock();
         unsaved.insert((kind, name.to_string()));
     }
-
     fn mark_sketch_saved(&self, tag: &str, name: &str) {
         if let Some(kind) = prob_wal_kind_for_tag(tag) {
             let mut unsaved = self.inner.probabilistic.unsaved.lock();
             unsaved.remove(&(kind, name.to_string()));
         }
     }
-
     fn sketch_changes_write_the_row(&self) -> bool {
         self.primary_replication().is_some() || self.has_cluster_coordinator()
     }
-
     fn append_probabilistic_add_delta(
         &self,
         kind: u8,
@@ -950,7 +922,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.append_probabilistic_delta(kind, PROB_WAL_OP_ADD, name, operands)
     }
-
     fn append_probabilistic_snapshot_delta(
         &self,
         kind: u8,
@@ -959,11 +930,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.append_probabilistic_delta(kind, PROB_WAL_OP_SNAPSHOT, name, vec![bytes])
     }
-
     fn append_probabilistic_drop_delta(&self, kind: u8, name: &str) -> RedDBResult<()> {
         self.append_probabilistic_delta(kind, PROB_WAL_OP_DROP, name, Vec::new())
     }
-
     fn append_probabilistic_delete_delta(
         &self,
         kind: u8,
@@ -972,7 +941,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.append_probabilistic_delta(kind, PROB_WAL_OP_DELETE, name, operands)
     }
-
     fn append_probabilistic_delta(
         &self,
         kind: u8,
@@ -992,7 +960,6 @@ impl RedDBRuntime {
         self.mark_sketch_unsaved(kind, name);
         Ok(())
     }
-
     fn apply_replayed_probabilistic_deltas(&self) -> RedDBResult<()> {
         let deltas = self
             .inner
@@ -1037,7 +1004,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn leave_out_sketch_change(&self, reason: String) {
         tracing::error!(%reason, "a change of a sketch in the log is left out");
         self.inner
@@ -1046,7 +1012,6 @@ impl RedDBRuntime {
             .lock()
             .get_or_insert(reason);
     }
-
     pub(crate) fn persist_offline_probabilistic_recovery(
         &self,
         deltas: Vec<(u8, u8, String, Vec<Vec<u8>>)>,
@@ -1070,7 +1035,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn apply_replayed_probabilistic_delta(
         &self,
         kind: u8,
@@ -1181,7 +1145,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn compact_config_key(&self, key: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection("red.config") else {
@@ -1198,7 +1161,6 @@ impl RedDBRuntime {
         })?;
         self.remove_sketch_rows("red.config", &ids)
     }
-
     pub(crate) fn execute_probabilistic_select(
         &self,
         query: &TableQuery,
@@ -1212,7 +1174,6 @@ impl RedDBRuntime {
                 read_projections.push(read_projection);
             }
         }
-
         let Some(actual_kind) = self.sketch_kind_for(&query.table) else {
             return if read_projections.is_empty() {
                 Ok(None)
@@ -1241,10 +1202,8 @@ impl RedDBRuntime {
                 ))
             };
         };
-
         crate::bail_if!(read_projections.is_empty(), Query, "probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
                 query.table);
-
         validate_probabilistic_read_kind(&query.table, actual_kind, &read_projections)?;
         let (columns, record) =
             self.materialize_probabilistic_select_row(&query.table, &read_projections)?;
@@ -1254,7 +1213,6 @@ impl RedDBRuntime {
         }
         Ok(Some(result))
     }
-
     pub fn execute_probabilistic_command(
         &self,
         raw_query: &str,
@@ -1295,7 +1253,6 @@ impl RedDBRuntime {
         }
         self.execute_probabilistic_command_in_store(raw_query, cmd, &self.inner.probabilistic, true)
     }
-
     fn execute_probabilistic_command_in_store(
         &self,
         raw_query: &str,
@@ -1979,7 +1936,6 @@ fn parse_probabilistic_read_projection(
             }));
         }
     }
-
     let Some((function, args)) = projection_function(projection) else {
         return Ok(None);
     };
@@ -1997,7 +1953,6 @@ fn parse_probabilistic_read_projection(
             label: probabilistic_projection_label(projection, "contains", index),
         }));
     }
-
     Ok(None)
 }
 
@@ -2213,7 +2168,6 @@ fn probabilistic_projection_form(projection: &ProbabilisticReadProjection) -> &'
 #[cfg(test)]
 mod recovery_tests {
     use crate::{RedDBOptions, RedDBRuntime};
-
     #[test]
     fn probabilistic_checkpoint_serializes_concurrent_mutations() {
         let directory = tempfile::tempdir().expect("");
@@ -2257,7 +2211,6 @@ mod recovery_tests {
         );
         reopened.graceful_shutdown(false).expect("");
     }
-
     #[test]
     fn probabilistic_snapshot_recovery_survives_interruption() {
         const CHILD: &str = "REDDB_TEST_PROBABILISTIC_SNAPSHOT_PATH";
@@ -2335,13 +2288,11 @@ mod recovery_tests {
             }
         }
     }
-
     fn options_in(directory: &tempfile::TempDir) -> RedDBOptions {
         RedDBOptions::persistent(directory.path().join("data.rdb"))
             .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("")
     }
-
     fn answers(runtime: &RedDBRuntime) -> [String; 3] {
         [
             ("SKETCH COUNT frequencies 'red'", "estimate"),
@@ -2354,13 +2305,11 @@ mod recovery_tests {
             value.display_string()
         })
     }
-
     fn run_all(runtime: &RedDBRuntime, statements: &[&str]) {
         for sql in statements {
             runtime.exec(sql);
         }
     }
-
     fn open_replica(directory: &tempfile::TempDir) -> RedDBRuntime {
         let options = options_in(directory).with_background_work(false);
         let runtime = RedDBRuntime::with_options(options).expect("");
@@ -2369,7 +2318,6 @@ mod recovery_tests {
         runtime.write_gate().set_role(role);
         runtime
     }
-
     fn follow(
         primary: &RedDBRuntime,
         applier: &crate::replication::logical::LogicalChangeApplier,
@@ -2402,13 +2350,11 @@ mod recovery_tests {
             replica.drop_own_sketch_rows(&changes);
         }
     }
-
     const CREATE_ALL: &[&str] = &[
         "CREATE SKETCH frequencies",
         "CREATE HLL visitors",
         "CREATE FILTER seen",
     ];
-
     #[test]
     fn a_change_counts_once_after_a_kill() {
         let primary = crate::replication::ReplicationConfig::primary;
@@ -2466,7 +2412,6 @@ mod recovery_tests {
             assert_eq!(answers(&runtime), ["3", "0", "false"]);
         }
     }
-
     #[test]
     fn logs_of_older_versions_start_and_count_once() {
         let directory = tempfile::tempdir().expect("");
@@ -2489,13 +2434,11 @@ mod recovery_tests {
             .remove_sketch_rows(super::SKETCHES_STATE_COLLECTION, &rows)
             .expect("");
         drop(runtime);
-
         let runtime = RedDBRuntime::with_options(options).expect("");
         assert!(runtime.execute_query("HLL COUNT visitors").is_err());
         run_all(&runtime, &["CREATE HLL visitors"]);
         assert_eq!(answers(&runtime), ["3", "0", "false"]);
     }
-
     #[test]
     fn a_replica_shows_the_sketch_of_its_primary_after_a_restart() {
         use crate::replication::logical::LogicalChangeApplier;
@@ -2546,7 +2489,6 @@ mod recovery_tests {
         let replica = open();
         assert!(replica.execute_query("HLL COUNT visitors").is_err());
     }
-
     #[test]
     fn a_replica_gets_a_change_that_a_kill_kept_from_it() {
         use crate::replication::logical::LogicalChangeApplier;
@@ -2568,7 +2510,6 @@ mod recovery_tests {
         follow(&primary, &LogicalChangeApplier::new(0), &replica, true);
         assert_eq!(answers(&replica), ["1", "2", "false"]);
         run_all(&replica, &["HLL COUNT dropped"]);
-
         let changed = {
             let state = &primary.inner.probabilistic;
             let mut sketches = state.sketches.write();
@@ -2599,7 +2540,6 @@ mod recovery_tests {
         drop(replica);
         let replica = open_replica(&directories[1]);
         assert_eq!(answers(&replica), ["1", "2", "false"]);
-
         let primary = open();
         assert_eq!(answers(&primary), ["6", "3", "true"]);
         primary.checkpoint().expect("");
@@ -2618,7 +2558,6 @@ mod recovery_tests {
             before
         );
     }
-
     #[test]
     fn a_lost_sketch_is_an_error_for_the_recovery_and_for_every_read() {
         let directory = tempfile::tempdir().expect("");
@@ -2646,14 +2585,12 @@ mod recovery_tests {
                 .remove_sketch_rows(super::SKETCHES_STATE_COLLECTION, &rows)
                 .expect("");
             drop(runtime);
-
             let recovered = directory.path().join(lost);
             let error = crate::storage::compact::recover_paged_wal(&source, &recovered)
                 .expect_err("a change is lost");
             let error = error.to_string();
             assert!(error.contains("no base state") && error.contains(lost));
             assert!(!recovered.join("data.rdb").exists());
-
             for after_a_checkpoint in [false, true] {
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 let questions: &[&str] = match *lost {
@@ -2689,7 +2626,6 @@ mod recovery_tests {
             }
         }
     }
-
     #[test]
     fn a_filter_without_room_does_not_stop_the_start() {
         let directory = tempfile::tempdir().expect("");
@@ -2720,7 +2656,6 @@ mod recovery_tests {
             assert_eq!(found.display_string(), "true");
         }
     }
-
     #[test]
     fn a_refused_element_leaves_the_filter_as_it_was() {
         for replication in [
@@ -2775,7 +2710,6 @@ mod recovery_tests {
             }
         }
     }
-
     #[test]
     fn a_checkpoint_leaves_unchanged_sketches_alone() {
         let directory = tempfile::tempdir().expect("");
@@ -2792,7 +2726,6 @@ mod recovery_tests {
             assert_eq!((rows.len(), saved), (1, changed.1 + 1));
         }
     }
-
     #[test]
     fn probabilistic_state_persists_in_own_collection_without_polluting_red_config() {
         let directory = tempfile::tempdir().expect("");
@@ -2800,7 +2733,6 @@ mod recovery_tests {
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-
         let assert_red_config_clean = |rt: &RedDBRuntime| {
             let store = rt.inner.db.snapshot().store();
             if let Some(manager) = store.get_collection("red.config") {
@@ -2824,7 +2756,6 @@ mod recovery_tests {
                 assert!(polluted.is_empty());
             }
         };
-
         let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for query in [
             "CREATE HLL active_tenants_hll",
@@ -2848,7 +2779,6 @@ mod recovery_tests {
         }
         assert_red_config_clean(&runtime);
         drop(runtime);
-
         let reopened = RedDBRuntime::with_options(options.clone()).expect("");
         assert_red_config_clean(&reopened);
         let sketch = reopened.exec("SKETCH COUNT top_endpoints_sketch '/v1/metrics'");
@@ -2882,7 +2812,6 @@ mod recovery_tests {
         assert_red_config_clean(&reopened);
         reopened.graceful_shutdown(false).expect("");
         drop(reopened);
-
         let reopened_after_drop = RedDBRuntime::with_options(options).expect("");
         assert_red_config_clean(&reopened_after_drop);
         assert!(reopened_after_drop
@@ -2890,7 +2819,6 @@ mod recovery_tests {
             .is_err());
         reopened_after_drop.graceful_shutdown(false).expect("");
     }
-
     #[test]
     fn probabilistic_versioned_collection_state_beats_stale_higher_entity_id() {
         let directory = tempfile::tempdir().expect("");
@@ -2945,7 +2873,6 @@ mod recovery_tests {
             .insert_auto("ddl_filter", stale_entity)
             .expect("");
         drop(runtime);
-
         let reopened = RedDBRuntime::with_options(options).expect("");
         for elem in ["evt-seed", "evt-sigkill"] {
             let res = reopened.exec(&format!("FILTER CHECK ddl_filter '{elem}'"));
@@ -2965,7 +2892,6 @@ mod recovery_tests {
 #[cfg(test)]
 mod b148_tests {
     use crate::{RedDBOptions, RedDBRuntime};
-
     #[test]
     fn b148_oversized_create_statements_are_rejected_before_allocation() {
         let runtime = RedDBRuntime::mem();

@@ -122,7 +122,6 @@ impl RedDBServer {
         ));
         response
     }
-
     pub(super) fn cache_operation(
         &self,
         request: &RouteRequest<'_>,
@@ -304,7 +303,6 @@ impl RedDBServer {
         };
         Ok(json_response(200, result))
     }
-
     fn cache_namespace(
         &self,
         headers: &BTreeMap<String, String>,
@@ -438,11 +436,9 @@ mod tests {
     use crate::auth::policies::Policy;
     use crate::auth::store::PrincipalRef;
     use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-
     fn server() -> RedDBServer {
         RedDBServer::new(RedDBRuntime::mem())
     }
-
     fn request(
         server: &RedDBServer,
         method: &str,
@@ -469,12 +465,10 @@ mod tests {
             body: body.as_bytes().to_vec(),
         })
     }
-
     fn value(response: HttpResponse) -> ::serde_json::Value {
         assert_eq!(response.status, 200);
         ::serde_json::from_slice(&response.body).expect("")
     }
-
     fn put(server: &RedDBServer, namespace: &str, key: &str, bytes: &[u8], token: Option<&str>) {
         let body = ::serde_json::json!({ "value": Base64::Standard.encode(bytes), "ttl_ms": 600_000, "tags": ["daily"] }).to_string();
         value(request(
@@ -485,7 +479,6 @@ mod tests {
             token,
         ));
     }
-
     #[test]
     fn native_cache_http_binary_roundtrip_ttl_and_reserved_key_names() {
         let server = server();
@@ -555,7 +548,6 @@ mod tests {
             "maybe"
         );
     }
-
     #[test]
     fn native_cache_http_batches_values_and_reports_ttl_metadata() {
         let server = server();
@@ -576,7 +568,6 @@ mod tests {
             ))["stored"],
             2
         );
-
         let response = value(request(
             &server,
             "POST",
@@ -596,12 +587,10 @@ mod tests {
         assert!(entries[1]["value"].is_null());
         assert_eq!(entries[2]["value"], Base64::Standard.encode([0, 255]));
     }
-
     #[test]
     fn native_cache_http_updates_and_removes_ttl_without_rewriting_value() {
         let server = server();
         put(&server, "sessions", "token", b"secret", None);
-
         assert_eq!(
             value(request(
                 &server,
@@ -621,7 +610,6 @@ mod tests {
         ));
         assert_eq!(expiring["value"], Base64::Standard.encode(b"secret"));
         assert!(expiring["ttl_ms"].as_i64().is_some_and(|ttl| ttl <= 25));
-
         assert_eq!(
             value(request(
                 &server,
@@ -661,7 +649,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn native_cache_http_rejects_empty_and_oversized_batches() {
         let server = server();
@@ -707,7 +694,6 @@ mod tests {
             413
         );
     }
-
     #[test]
     fn native_cache_http_invalidations_never_address_internal_or_other_namespaces() {
         let server = server();
@@ -793,7 +779,6 @@ mod tests {
             b"internal"
         );
     }
-
     #[test]
     fn native_cache_http_validates_input_before_touching_cache() {
         let server = server();
@@ -848,7 +833,6 @@ mod tests {
             value(request(&server, "GET", "/cache/ns/reports/key", "", None))["value"].is_null()
         );
     }
-
     #[test]
     fn native_cache_http_scopes_tenants_and_honors_roles_and_iam_denies() {
         let store = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -970,7 +954,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b101_http_mget_direct_json_parity_order_dups_escapes_expiry_binary_and_headers() {
         let server = server();

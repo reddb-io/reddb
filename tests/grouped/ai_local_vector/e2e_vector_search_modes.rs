@@ -110,12 +110,10 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
     rt.exec("BEGIN ISOLATION LEVEL SNAPSHOT");
     let query = "VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 3";
     assert_eq!(rt.rows(query).len(), 1);
-
     set_current_connection_id(99811);
     rt.exec("BEGIN");
     rt.exec("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([1,0],'later')");
     rt.exec("COMMIT");
-
     set_current_connection_id(99810);
     let result = rt.exec("VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 4");
     assert_eq!(result.result.records.len(), 1);
@@ -155,7 +153,6 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
     use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use reddb::storage::UnifiedEntity;
     use std::sync::Barrier;
-
     struct ConnectionGuard;
     impl Drop for ConnectionGuard {
         fn drop(&mut self) {

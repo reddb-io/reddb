@@ -35,10 +35,8 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
     let rt = RedDBRuntime::with_options(opts).expect("");
-
     let read = rt.exec("SELECT id, name FROM accounts");
     assert!(!read.result.records.is_empty());
-
     assert_read_only_err(
         rt.execute_query("CREATE TABLE other (id INT)"),
         "SQL DDL CREATE TABLE",
@@ -84,7 +82,6 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         "EntityPort::create_row",
         "replica",
     );
-
     assert_read_only_err(
         entity.delete(DeleteEntityInput {
             collection: "accounts".into(),
@@ -151,7 +148,6 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
     };
     let before = refs();
     assert_eq!(before.len(), 3);
-
     for sql in [
         "CHECKPOINT 'own'".to_string(),
         "MERGE work".to_string(),
@@ -171,7 +167,6 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
         assert_eq!(count(&rt, "SELECT id FROM items"), 2);
         assert_eq!(refs(), before);
     }
-
     let commit = vcs.commit(CreateCommitInput {
         message: "own".into(),
         author: author(),
@@ -228,7 +223,6 @@ fn explicit_read_only_flag_rejects_writes_on_standalone() {
         rt.exec("CREATE TABLE flag_test (id INT)");
         rt.exec("INSERT INTO flag_test (id) VALUES (1)");
     }
-
     let opts = RedDBOptions::persistent(&path).with_read_only(true);
     let rt = RedDBRuntime::with_options(opts).expect("");
     assert_read_only_err(
@@ -246,11 +240,9 @@ fn explicit_read_only_flag_rejects_writes_on_standalone() {
 #[test]
 fn standalone_primary_default_is_writable() {
     let path = support::temp_db_file("primary-writable");
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     rt.exec("CREATE TABLE writable (id INT)");
     rt.exec("INSERT INTO writable (id) VALUES (1)");
-
     let writable_gate = !rt.write_gate().is_read_only();
     assert!(writable_gate);
 }
@@ -258,7 +250,6 @@ fn standalone_primary_default_is_writable() {
 #[test]
 fn replica_internal_apply_path_remains_privileged() {
     use reddb::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
-
     let path = support::temp_db_file("replica-privileged");
     {
         let rt = RedDBRuntime::with_options(
@@ -267,7 +258,6 @@ fn replica_internal_apply_path_remains_privileged() {
         .expect("");
         rt.exec("CREATE TABLE shipped (id INT, payload TEXT)");
     }
-
     let opts = RedDBOptions::persistent(&path)
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
@@ -278,7 +268,6 @@ fn replica_internal_apply_path_remains_privileged() {
         "replica",
     );
     use std::sync::Arc;
-
     let store = rt.db().store();
     let table_arc: Arc<str> = Arc::from("shipped");
     let mut row = RowData::new(Vec::new());

@@ -11,15 +11,12 @@ impl SupervisorTerm {
     pub fn genesis() -> Self {
         Self(1)
     }
-
     pub fn new(value: u64) -> Self {
         Self(value)
     }
-
     pub fn value(self) -> u64 {
         self.0
     }
-
     pub fn next(self) -> Self {
         Self(self.0 + 1)
     }
@@ -44,18 +41,15 @@ impl LeaseClockSample {
             wall_ms,
         }
     }
-
     pub fn monotonic(monotonic_ms: u64) -> Self {
         Self {
             monotonic_ms,
             wall_ms: 0,
         }
     }
-
     pub fn monotonic_ms(self) -> u64 {
         self.monotonic_ms
     }
-
     pub fn wall_ms(self) -> u64 {
         self.wall_ms
     }
@@ -86,15 +80,12 @@ impl OwnershipLeaseClockConfig {
             max_clock_drift_ms,
         })
     }
-
     pub fn lease_ttl_ms(self) -> u64 {
         self.lease_ttl_ms
     }
-
     pub fn safety_margin_ms(self) -> u64 {
         self.safety_margin_ms
     }
-
     pub fn max_clock_drift_ms(self) -> u64 {
         self.max_clock_drift_ms
     }
@@ -177,51 +168,39 @@ impl OwnershipLease {
             expires_at_monotonic_ms: granted_at_monotonic_ms.saturating_add(ttl_ms),
         }
     }
-
     pub fn supervisor_term(&self) -> SupervisorTerm {
         self.supervisor_term
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn owner(&self) -> &NodeIdentity {
         &self.owner
     }
-
     pub fn epoch(&self) -> OwnershipEpoch {
         self.epoch
     }
-
     pub fn granted_at_ms(&self) -> u64 {
         self.granted_at_monotonic_ms
     }
-
     pub fn expires_at_ms(&self) -> u64 {
         self.expires_at_monotonic_ms
     }
-
     pub fn is_expired(&self, now_ms: u64) -> bool {
         now_ms >= self.expires_at_monotonic_ms
     }
-
     pub fn is_expired_at(&self, now: LeaseClockSample) -> bool {
         self.is_expired(now.monotonic_ms())
     }
-
     pub fn remaining_ms(&self, now_ms: u64) -> u64 {
         self.expires_at_monotonic_ms.saturating_sub(now_ms)
     }
-
     pub fn remaining_at(&self, now: LeaseClockSample) -> u64 {
         self.remaining_ms(now.monotonic_ms())
     }
-
     fn covers(&self, collection: &CollectionId, range_id: RangeId, owner: &NodeIdentity) -> bool {
         self.collection == *collection && self.range_id == range_id && self.owner == *owner
     }
@@ -287,7 +266,6 @@ impl OwnerWriteMode {
     pub fn may_write_durable(&self) -> bool {
         matches!(self, OwnerWriteMode::Durable)
     }
-
     pub fn is_fenced(&self) -> bool {
         matches!(self, OwnerWriteMode::Fenced(_))
     }
@@ -330,27 +308,22 @@ impl LeasedOwner {
             revoked: false,
         }
     }
-
     pub fn with_lease(lease: OwnershipLease) -> Self {
         Self {
             lease: Some(lease),
             revoked: false,
         }
     }
-
     pub fn grant(&mut self, lease: OwnershipLease) {
         self.lease = Some(lease);
         self.revoked = false;
     }
-
     pub fn revoke(&mut self) {
         self.revoked = true;
     }
-
     pub fn lease(&self) -> Option<&OwnershipLease> {
         self.lease.as_ref()
     }
-
     pub fn evaluate(
         &self,
         current_term: SupervisorTerm,
@@ -383,7 +356,6 @@ impl LeasedOwner {
         }
         OwnerWriteMode::Durable
     }
-
     pub fn evaluate_at_clock(
         &self,
         current_term: SupervisorTerm,
@@ -392,7 +364,6 @@ impl LeasedOwner {
     ) -> OwnerWriteMode {
         self.evaluate(current_term, current_epoch, now.monotonic_ms())
     }
-
     pub fn admit_request(
         &self,
         request: RangeRequest,
@@ -408,7 +379,6 @@ impl LeasedOwner {
             },
         }
     }
-
     pub fn admit_request_at_clock(
         &self,
         request: RangeRequest,
@@ -506,7 +476,6 @@ pub fn admit_durable_write<'c>(
             .ok_or_else(|| DurableWriteReject::NoRange {
                 collection: collection.clone(),
             })?;
-
     let role = range.role_of(node);
     let held_lease = holder.lease().filter(|lease| {
         lease.collection() == collection
@@ -536,13 +505,11 @@ pub fn admit_durable_write<'c>(
         });
     }
     let covered = held_lease.is_some();
-
     let mode = if covered {
         holder.evaluate(current_term, range.epoch(), now_ms)
     } else {
         OwnerWriteMode::Fenced(FenceReason::Unleased)
     };
-
     match mode {
         OwnerWriteMode::Durable => Ok(range),
         OwnerWriteMode::Fenced(reason) => Err(DurableWriteReject::Fenced {
@@ -557,15 +524,12 @@ pub fn admit_durable_write<'c>(
 mod tests {
     use super::*;
     use crate::cluster::ownership::{PlacementMetadata, RangeBounds, ShardKeyMode};
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -582,7 +546,6 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn next_epoch() -> OwnershipEpoch {
         RangeOwnership::establish(
             collection("orders"),
@@ -596,7 +559,6 @@ mod tests {
         .transfer_to(ident("CN=node-b"), [])
         .epoch()
     }
-
     fn lease_for(orders: &CollectionId, owner: &str, ttl_ms: u64) -> OwnershipLease {
         OwnershipLease::grant(
             SupervisorTerm::genesis(),
@@ -608,7 +570,6 @@ mod tests {
             ttl_ms,
         )
     }
-
     #[test]
     fn lease_window_is_half_open() {
         let orders = collection("orders");
@@ -623,7 +584,6 @@ mod tests {
         assert_eq!(lease.remaining_ms(1_000), 0);
         assert_eq!(lease.remaining_ms(5_000), 0);
     }
-
     #[test]
     fn lease_binds_term_range_owner_and_epoch() {
         let orders = collection("orders");
@@ -634,7 +594,6 @@ mod tests {
         assert_eq!(lease.owner(), &ident("CN=node-a"));
         assert_eq!(lease.epoch(), OwnershipEpoch::initial());
     }
-
     #[test]
     fn wall_clock_adjustments_do_not_change_lease_duration() {
         let orders = collection("orders");
@@ -648,7 +607,6 @@ mod tests {
             1_000,
         );
         let owner = LeasedOwner::with_lease(lease);
-
         let jumped_forward = LeaseClockSample::new(10_999, 86_401_000);
         assert_eq!(
             owner.evaluate_at_clock(
@@ -658,7 +616,6 @@ mod tests {
             ),
             OwnerWriteMode::Durable
         );
-
         let jumped_backward = LeaseClockSample::new(11_000, 1);
         assert!(matches!(
             owner.evaluate_at_clock(
@@ -669,11 +626,9 @@ mod tests {
             OwnerWriteMode::Fenced(FenceReason::Expired { .. })
         ));
     }
-
     #[test]
     fn lease_clock_config_requires_margin_at_least_max_drift() {
         assert!(OwnershipLeaseClockConfig::new(10_000, 250, 250).is_ok());
-
         let err = OwnershipLeaseClockConfig::new(10_000, 249, 250).unwrap_err();
         assert_eq!(
             err,
@@ -683,7 +638,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn valid_lease_authorises_durable_writes() {
         let orders = collection("orders");
@@ -693,14 +647,12 @@ mod tests {
         assert!(mode.may_write_durable());
         assert!(!mode.is_fenced());
     }
-
     #[test]
     fn unleased_owner_is_fenced() {
         let owner = LeasedOwner::unleased();
         let mode = owner.evaluate(SupervisorTerm::genesis(), OwnershipEpoch::initial(), 0);
         assert_eq!(mode, OwnerWriteMode::Fenced(FenceReason::Unleased));
     }
-
     #[test]
     fn expired_lease_self_fences() {
         let orders = collection("orders");
@@ -717,7 +669,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn epoch_mismatch_self_fences() {
         let orders = collection("orders");
@@ -735,7 +686,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn supervisor_term_advance_self_fences() {
         let orders = collection("orders");
@@ -753,7 +703,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn revoked_lease_self_fences_before_expiry() {
         let orders = collection("orders");
@@ -762,7 +711,6 @@ mod tests {
         let mode = owner.evaluate(SupervisorTerm::genesis(), OwnershipEpoch::initial(), 100);
         assert_eq!(mode, OwnerWriteMode::Fenced(FenceReason::Revoked));
     }
-
     #[test]
     fn revoke_takes_precedence_over_other_causes() {
         let orders = collection("orders");
@@ -771,7 +719,6 @@ mod tests {
         let mode = owner.evaluate(SupervisorTerm::genesis().next(), next_epoch(), 10_000);
         assert_eq!(mode, OwnerWriteMode::Fenced(FenceReason::Revoked));
     }
-
     #[test]
     fn renewing_a_lease_clears_a_prior_revoke_and_extends_window() {
         let orders = collection("orders");
@@ -792,13 +739,11 @@ mod tests {
         let mode = owner.evaluate(SupervisorTerm::genesis(), OwnershipEpoch::initial(), 1_500);
         assert_eq!(mode, OwnerWriteMode::Durable);
     }
-
     #[test]
     fn stale_renewal_racing_epoch_bump_does_not_restore_authority() {
         let orders = collection("orders");
         let mut owner = LeasedOwner::with_lease(lease_for(&orders, "CN=node-a", 1_000));
         let current_epoch = next_epoch();
-
         owner.grant(OwnershipLease::grant(
             SupervisorTerm::genesis(),
             orders.clone(),
@@ -813,7 +758,6 @@ mod tests {
             mode,
             OwnerWriteMode::Fenced(FenceReason::EpochSuperseded { .. })
         ));
-
         owner.grant(OwnershipLease::grant(
             SupervisorTerm::genesis(),
             orders,
@@ -828,7 +772,6 @@ mod tests {
             OwnerWriteMode::Durable
         );
     }
-
     #[test]
     fn valid_lease_admits_every_request_kind() {
         let orders = collection("orders");
@@ -848,7 +791,6 @@ mod tests {
                 .is_ok());
         }
     }
-
     #[test]
     fn self_fenced_read_mode_serves_reads_and_catch_up_but_rejects_durable_writes() {
         let orders = collection("orders");
@@ -868,7 +810,6 @@ mod tests {
         assert!(matches!(err.reason, FenceReason::Expired { .. }));
         assert!(err.to_string().contains("self-fenced"));
     }
-
     #[test]
     fn unleased_owner_rejects_durable_write_but_still_catches_up() {
         let owner = LeasedOwner::unleased();
@@ -885,7 +826,6 @@ mod tests {
             .admit_request(RangeRequest::ReplicationCatchUp, term, epoch, 0)
             .is_ok());
     }
-
     #[test]
     fn durable_write_admitted_for_leased_owner() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -903,7 +843,6 @@ mod tests {
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.range_id(), RangeId::new(1));
     }
-
     #[test]
     fn durable_write_rejected_for_catalog_owner_without_a_lease() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -923,7 +862,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn durable_write_rejected_for_non_owner_before_lease_is_even_consulted() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -946,7 +884,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn durable_write_rejected_when_no_range_covers_the_key() {
         let catalog = ShardOwnershipCatalog::new();
@@ -964,22 +901,18 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, DurableWriteReject::NoRange { .. }));
     }
-
     #[test]
     fn durable_write_fenced_when_lease_epoch_trails_the_catalog() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let stale_lease = lease_for(&orders, "CN=node-a", 100_000);
-
         let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         let v2 = v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
         catalog.apply_update(v2.clone()).unwrap();
         let v3 = v2.transfer_to(ident("CN=node-a"), [ident("CN=node-b")]);
         catalog.apply_update(v3).unwrap();
-
         let owner = LeasedOwner::with_lease(stale_lease);
         let current_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
         assert_eq!(current_epoch.value(), 3);
-
         let err = admit_durable_write(
             &catalog,
             &owner,
@@ -998,19 +931,16 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn stale_owner_rejects_durable_write_after_epoch_bump() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let old_owner = LeasedOwner::with_lease(lease_for(&orders, "CN=node-a", 100_000));
-
         let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         let v2 = v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
         catalog.apply_update(v2).unwrap();
         let current = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(current.owner(), &ident("CN=node-b"));
         assert_eq!(current.epoch().value(), 2);
-
         let new_owner = LeasedOwner::with_lease(OwnershipLease::grant(
             SupervisorTerm::genesis(),
             orders.clone(),
@@ -1020,7 +950,6 @@ mod tests {
             0,
             100_000,
         ));
-
         let err = admit_durable_write(
             &catalog,
             &old_owner,
@@ -1046,7 +975,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-
         let admitted = admit_durable_write(
             &catalog,
             &new_owner,
@@ -1060,7 +988,6 @@ mod tests {
         assert_eq!(admitted.owner(), &ident("CN=node-b"));
         assert_eq!(admitted.epoch(), current.epoch());
     }
-
     #[test]
     fn durable_write_fenced_when_lease_is_for_a_different_range() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -1089,7 +1016,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn durable_write_rejected_after_self_fence_then_restored_on_renewal() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);

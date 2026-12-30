@@ -114,7 +114,6 @@ fn caller_supplied_correct_values_appended_and_hash_recomputed() {
          VALUES ('alice', '{prev}', {height}, {ts})"
     );
     rt.exec(&stmt);
-
     let new_tip = rt.chain_tip_for_collection("audit_log").unwrap();
     assert_eq!(new_tip.height, height);
     assert_ne!(new_tip.hash, tip.hash);
@@ -142,7 +141,6 @@ fn tip_cache_advances_atomically_with_insert() {
 fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     let rt = Arc::new(rt());
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
-
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev_hex = hex32(&tip.hash);
     let next_height = tip.height + 1;
@@ -155,14 +153,12 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('b', '{prev_hex}', {next_height}, {ts})"
     );
-
     let rt_a = Arc::clone(&rt);
     let rt_b = Arc::clone(&rt);
     let h_a = std::thread::spawn(move || rt_a.execute_query(&stmt_a));
     let h_b = std::thread::spawn(move || rt_b.execute_query(&stmt_b));
     let res_a = h_a.join().expect("");
     let res_b = h_b.join().expect("");
-
     let (winner_ok, loser_err) = match (res_a, res_b) {
         (Ok(_), Err(e)) => ("a", e),
         (Err(e), Ok(_)) => ("b", e),

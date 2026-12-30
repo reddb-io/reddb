@@ -323,7 +323,6 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
             assert!(!files_with(&old, needle).is_empty());
         }
         let before = files(&old);
-
         let new = dir.path().join("new");
         let report =
             repair(&source, &new, format, &key).unwrap_or_else(|error| panic!("{label}: {error}"));
@@ -337,7 +336,6 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
         for needle in ["zqold", "@@plain@@"] {
             assert_eq!(files_with(&new, needle), Vec::<PathBuf>::new());
         }
-
         for reopened in [false, true] {
             let label = format!("{label}, reopened {reopened}");
             let path = new.join("data.rdb");
@@ -415,14 +413,11 @@ fn refused_repair_leaves_nothing_behind() {
             None => repair_plaintext_secrets(&source, &new, &|_, _| Err("no vault key".into()))
                 .map_err(|error| error.to_string()),
         };
-
         let error = repair(Some(&key)).expect_err("the database is open");
         assert!(error.contains("in use") || error.contains("already open"));
         drop(runtime);
-
         assert_eq!(repair(None).expect_err("no key"), "no vault key");
         assert!(!new.exists() && !stage.exists());
-
         std::fs::create_dir(&stage).expect("");
         let error = repair(Some(&key)).expect_err("left over");
         assert!(error.contains("left over"));
@@ -450,7 +445,6 @@ fn refused_repair_leaves_nothing_behind() {
         .to_string();
         assert!(error.contains("'many' has 0 of 1 current rows"));
         assert!(!new.exists() && !stage.exists());
-
         let error = repair_plaintext_secrets(&source, &new, &|path, _| {
             open_with(options(path, format)?, &key)
         })
@@ -458,7 +452,6 @@ fn refused_repair_leaves_nothing_behind() {
         .to_string();
         assert!(error.contains("background work"));
         assert!(!new.exists() && !stage.exists());
-
         assert_eq!(repair(Some(&key)).expect("").rows["many"], 1);
         let error = repair(Some(&key)).expect_err("the destination exists");
         assert!(error.contains("exists already"));
@@ -483,7 +476,6 @@ fn old_row_copies_stay_behind() {
             "INSERT INTO events (id, msg) VALUES (1, 'a'), (2, 'b')",
         );
         drop(runtime);
-
         let manifest = OperationalManifest::for_db_path(&source);
         let codec = AppendOnlySegmentCodec::None;
         for id in [1, 2] {
@@ -508,7 +500,6 @@ fn old_row_copies_stay_behind() {
         };
         assert_eq!(copies(&old), 4);
         let before = files(&old);
-
         let new = dir.path().join("new");
         let report = repair(&source, &new, format, &key)
             .unwrap_or_else(|error| panic!("{format:?}: {error}"));
@@ -516,7 +507,6 @@ fn old_row_copies_stay_behind() {
         assert_eq!(files(&old), before);
         assert_eq!(copies(&new), 0);
         assert_eq!(files_with(&new, "zqoldcopy"), Vec::<PathBuf>::new());
-
         let path = new.join("data.rdb");
         for _ in 0..2 {
             let options = options(&path, format).expect("");
@@ -541,7 +531,6 @@ fn database_without_background_work_keeps_old_versions_and_expired_rows() {
         assert_eq!(runtime.try_reclaim_history_burst_for_test(), 0);
         assert_eq!(counts(&runtime), expected);
         drop(runtime);
-
         let server = open_with(options(&path, format).expect(""), &key).expect("");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {

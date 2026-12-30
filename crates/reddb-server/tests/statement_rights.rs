@@ -176,7 +176,6 @@ impl Server {
             users.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         }
         runtime.set_auth_store(Arc::clone(&users));
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
         let address = listener.local_addr().expect("").to_string();
         let options = GrpcServerOptions {
@@ -197,7 +196,6 @@ impl Server {
             _folder: folder,
         }
     }
-
     fn login(&self, tenant: Option<&str>, name: &str) -> User {
         let session = self.users.authenticate_in_tenant(tenant, name, "p");
         User {
@@ -205,7 +203,6 @@ impl Server {
             token: session.expect(name).token,
         }
     }
-
     async fn state(&self, root: &User) -> Vec<serde_json::Value> {
         let mut collections = self.runtime.db().collections();
         collections.sort();
@@ -244,7 +241,6 @@ impl User {
         request.metadata_mut().insert("authorization", token);
         (self.client.clone(), request)
     }
-
     async fn query(&self, sql: &str) -> Answer {
         let (mut client, request) = self.ask(query_request(sql));
         let answer = client.query(request).await;
@@ -252,7 +248,6 @@ impl User {
             .map(|reply| reply.into_inner().result_json)
             .map_err(|status| status.message().to_string())
     }
-
     async fn batch(&self, sql: &str) -> Answer {
         let queries = vec![sql.to_string()];
         let (mut client, request) = self.ask(BatchQueryRequest { queries });
@@ -264,7 +259,6 @@ impl User {
             })
             .map_err(|status| status.message().to_string())
     }
-
     async fn explain(&self, sql: &str) -> Answer {
         let (mut client, request) = self.ask(query_request(sql));
         let answer = client.explain_query(request).await;
@@ -272,7 +266,6 @@ impl User {
             .map(|reply| reply.into_inner().payload)
             .map_err(|status| status.message().to_string())
     }
-
     async fn prepared(&self, sql: &str) -> Option<Answer> {
         let query = sql.to_string();
         let (mut client, request) = self.ask(PrepareQueryRequest { query });
@@ -364,7 +357,6 @@ async fn each_statement_needs_a_right_over_grpc() {
         }
     }
     let before = server.state(&root).await;
-
     let known = every_statement();
     for sql in HARMLESS.iter().chain(VERSION_CONTROL) {
         if !known.iter().any(|(statement, _)| statement == sql) {

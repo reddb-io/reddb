@@ -95,13 +95,11 @@ impl RecoveryWal {
             }
         }
     }
-
     pub(super) fn has_tip(&self, collection: &str, range: u64, lsn: u64) -> bool {
         self.ranges
             .get(&(collection.to_owned(), range))
             .is_some_and(|queue| queue.iter().rev().any(|b| b.last == lsn))
     }
-
     fn evict_one(&mut self) -> bool {
         let oldest = |min: usize| {
             self.ranges
@@ -127,7 +125,6 @@ impl RecoveryWal {
         }
         true
     }
-
     fn retain(&mut self, records: &[ChangeRecord], fragments: Arc<Vec<u8>>, from_replica: bool) {
         let (Some(last), true) = (
             records.last(),
@@ -166,7 +163,6 @@ impl RecoveryWal {
         while (self.bytes > CACHE_BYTES || self.total_batches > CACHE_BATCHES) && self.evict_one() {
         }
     }
-
     fn suffix(&self, req: &mut WalReq, missing: u64) -> Option<Suffix> {
         let mut suffix = Suffix::default();
         let (mut bytes, mut needed) = (0, missing);
@@ -204,7 +200,6 @@ impl RecoveryWal {
         }
         (needed == 0).then_some(suffix)
     }
-
     fn since(&self, req: &WalReq, from: u64, tail: &[u8]) -> Option<Suffix> {
         if req.target_lsn.checked_sub(from)? > MAX_RECORDS {
             return None;
@@ -244,7 +239,6 @@ impl RecoveryWal {
         }
         None
     }
-
     pub(super) fn delta_after(
         &self,
         collection: &str,
@@ -287,7 +281,6 @@ impl RecoveryWal {
         }
         None
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sibling_delta_after(
         &self,
@@ -314,7 +307,6 @@ impl RecoveryWal {
             expected_tail: None,
         })
     }
-
     fn sibling_delta_for(
         &self,
         s: &FetchSpec<'_>,
@@ -334,7 +326,6 @@ impl RecoveryWal {
         let mut out = Vec::new();
         let (mut bytes, mut next, mut ceil_t) = (0usize, s.through_lsn, s.donor_term);
         let mut final_tail: Option<[u8; 32]> = None;
-
         for b in queue.iter().rev() {
             if b.last > s.through_lsn {
                 continue;
@@ -387,7 +378,6 @@ impl RecoveryWal {
         }
         Err(unavail())
     }
-
     pub(super) fn frame_sibling_tail_delta(
         &self,
         plan: &SiblingTailFetchPlan,
@@ -569,7 +559,6 @@ impl SiblingTailFetchPlan {
             } => (c.as_str(), *r, *e),
         }
     }
-
     fn fetch_spec(&self) -> Option<FetchSpec<'_>> {
         let Self::FetchRequired {
             collection,
@@ -747,7 +736,6 @@ pub(crate) fn plan_sibling_tail_fetch(
     } else if reachable_replicas.is_empty() {
         return Err(not_reachable());
     }
-
     let (mut seen_nodes, mut seen_hashes) = (BTreeSet::new(), BTreeMap::<_, (&str, _)>::new());
     for r in reachable_replicas {
         let id = r.node_id.as_str();
@@ -783,7 +771,6 @@ pub(crate) fn plan_sibling_tail_fetch(
             }
         }
     }
-
     let cid = candidate_node_id;
     let cand = reachable_replicas
         .iter()
@@ -801,7 +788,6 @@ pub(crate) fn plan_sibling_tail_fetch(
     let (ce, ct, cl) = (cand.ownership_epoch, cand.applied_term, cand.applied_lsn);
     let (de, dt, dl) = (donor.ownership_epoch, donor.applied_term, donor.applied_lsn);
     let did = donor.node_id.as_str();
-
     if de != ce {
         return Err(SiblingErr::epoch_mismatch(cid, ce, did, de));
     }
@@ -998,7 +984,6 @@ pub(crate) fn decode_and_verify_sibling_tail_delta(
             "decoded {rlen} sibling delta records, expected {n}"
         )));
     }
-
     let mut prev_t = s.candidate_term;
     for (off, rec) in recs.iter().enumerate() {
         let off = u64::try_from(off).map_err(|_| bad("record offset overflow"))?;
@@ -1021,7 +1006,6 @@ pub(crate) fn decode_and_verify_sibling_tail_delta(
         prev_t = rec.term;
         validate_sibling_record_shape(rec)?;
     }
-
     let last = recs
         .last()
         .expect("invariant: expected_count > 0 guarantees non-empty records");
@@ -1494,7 +1478,6 @@ impl LiveClusterCoordinator {
         }
         true
     }
-
     pub(super) fn retain_applied_wal(&self, rows: &[ChangeRecord]) {
         let bad_op = rows.iter().any(|r| {
             !matches!(
@@ -1513,7 +1496,6 @@ impl LiveClusterCoordinator {
             .lock()
             .retain(rows, Arc::new(encode_change_record_fragments(rows)), true);
     }
-
     pub(super) fn encode_for_mirrors(
         &self,
         recs: &[ChangeRecord],
@@ -1529,20 +1511,17 @@ impl LiveClusterCoordinator {
         self.recovery_wal.lock().retain(fresh, retained, false);
         fragments
     }
-
     async fn send_wal_rpc(&self, addr: &str, req: WalReq, timeout: Duration) -> Option<WalReply> {
         self.supervisor
             .send_recover_range_wal_rpc(addr, req, timeout)
             .await
             .ok()
     }
-
     fn can_send_wal(&self, req: &WalReq, term: u64) -> bool {
         req.encoded_len() <= crate::transport::grpc_max_message_bytes()
             && self.supervisor.has_valid_cluster_lease()
             && self.supervisor.current_term() == term
     }
-
     pub(super) async fn try_range_wal(
         &self,
         wire: &WireRangeOwnership,
@@ -1605,7 +1584,6 @@ impl LiveClusterCoordinator {
         let reply = self.send_wal_rpc(addr, req, timeout).await?;
         (reply.applied && reply.digest == expected && reply.rows == count).then_some(missing)
     }
-
     pub(super) async fn try_range_position(
         &self,
         range: &RangeOwnership,
@@ -1664,7 +1642,6 @@ impl LiveClusterCoordinator {
             .await?;
         (reply.applied && reply.rows == sent).then_some((sent, target))
     }
-
     fn prove_position_suffix(
         &self,
         range: &RangeOwnership,
@@ -1731,7 +1708,6 @@ impl LiveClusterCoordinator {
         drop(guard);
         finish_owner_suffix(req, &images, pred, ver, (rows, ids))
     }
-
     fn validate_position_rows(
         &self,
         store: &UnifiedStore,
@@ -1797,7 +1773,6 @@ impl LiveClusterCoordinator {
         }
         Some(())
     }
-
     fn fresh_range_rows(
         &self,
         store: &UnifiedStore,
@@ -1831,7 +1806,6 @@ impl LiveClusterCoordinator {
         }
         Some(())
     }
-
     fn begin_mirror_apply(
         &self,
         req: &WalReq,
@@ -1845,7 +1819,6 @@ impl LiveClusterCoordinator {
             .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
             .ok()
     }
-
     fn admit_resumed(
         &self,
         req: &WalReq,
@@ -1871,7 +1844,6 @@ impl LiveClusterCoordinator {
         mirror.applied_cv.notify_all();
         Some(())
     }
-
     pub(crate) fn handle_recover_range_wal(
         &self,
         req: ClusterRangeWalRequest,
@@ -1881,7 +1853,6 @@ impl LiveClusterCoordinator {
             WalReply::default()
         })
     }
-
     fn recover_mirror(&self, req: &WalReq) -> Option<WalReply> {
         let _write = self.track_write();
         self.sync_from_supervisor_log();
@@ -2108,14 +2079,12 @@ impl LiveClusterCoordinator {
             ..Default::default()
         })
     }
-
     pub(super) fn extract_sibling_tail_delta(
         &self,
         plan: &SiblingTailFetchPlan,
     ) -> Result<Option<SiblingTailDelta>, SiblingErr> {
         self.recovery_wal.lock().frame_sibling_tail_delta(plan)
     }
-
     pub(super) fn apply_sibling_tail_before_promotion(
         &self,
         plan: &SiblingTailFetchPlan,
@@ -2131,7 +2100,6 @@ impl LiveClusterCoordinator {
         let mirror = self.range_mirror_state(col, rid);
         let mut state = mirror.state.lock();
         let _local = LocalExecGuard::enter();
-
         let (out, applied) =
             apply_sibling_tail_delta_with_records(plan, delta, &db, &state.applier)?;
         if !applied.is_empty() {
@@ -2151,30 +2119,24 @@ mod tests {
     use super::super::tests::{mirror_row, mirrored_ranges_with_inventory, two_mirrored_ranges};
     use super::*;
     use std::slice::from_ref as one;
-
     const KV_DDL: &str = r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#;
     const TS_DDL: &str = "CREATE TIMESERIES cloud_metrics";
-
     thread_local! {
         pub(super) static SUFFIX_DECODES: Cell<usize> = const { Cell::new(0) };
     }
-
     fn open_rdb(p: impl Into<std::path::PathBuf>) -> RedDBRuntime {
         RedDBRuntime::with_options(crate::RedDBOptions::persistent(p)).unwrap()
     }
-
     fn open_ddl(p: impl Into<std::path::PathBuf>, ddl: &str) -> RedDBRuntime {
         let rt = open_rdb(p);
         rt.exec(ddl);
         rt
     }
-
     fn kv_mem() -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
         rt.exec(KV_DDL);
         rt
     }
-
     fn auth(term: u64, epoch: u64) -> RangeAuthority {
         RangeAuthority {
             range_id: 0,
@@ -2182,22 +2144,18 @@ mod tests {
             min_ownership_epoch: epoch,
         }
     }
-
     fn recover(p: &Coord, req: WalReq) -> WalReply {
         p.handle_recover_range_wal(req)
     }
-
     fn req_with(mut b: WalReq, f: impl FnOnce(&mut WalReq)) -> WalReq {
         f(&mut b);
         b
     }
-
     fn rec_with(base: &ChangeRecord, f: impl FnOnce(&mut ChangeRecord)) -> ChangeRecord {
         let mut r = base.clone();
         f(&mut r);
         r
     }
-
     fn probe() -> WalReq {
         WalReq {
             collection: "kv".into(),
@@ -2210,7 +2168,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn full_probe(col: &str, lsn: u64, by_pos: bool) -> WalReq {
         req_with(probe(), |r| {
             r.collection = col.into();
@@ -2218,7 +2175,6 @@ mod tests {
             (r.target_lsn, r.by_position) = (lsn, by_pos);
         })
     }
-
     fn resume_req(
         b: WalReq,
         lsn: u64,
@@ -2239,17 +2195,14 @@ mod tests {
             ..b
         }
     }
-
     fn pos_resume(b: WalReq, lsn: u64, h: [u8; 32], rows: &[ChangeRecord]) -> WalReq {
         resume_req(b, lsn, h.to_vec(), Vec::new(), rows)
     }
-
     fn full_wire(base: &RangeOwnership, col: &str) -> Wire {
         let mut w = Wire::from_range(base);
         (w.collection, w.slot_start, w.slot_end) = (col.into(), 0, PRODUCTION_HASH_SLOT_COUNT);
         w
     }
-
     fn lower_rows(count: usize) -> Vec<ChangeRecord> {
         (1..1024u64)
             .filter(|id| {
@@ -2262,7 +2215,6 @@ mod tests {
             .map(|(id, lsn)| rec_with(&mirror_row(id, 1), |r| r.lsn = lsn))
             .collect()
     }
-
     fn retain_rows(wal: &mut RecoveryWal, rows: &[ChangeRecord], from_rep: bool) {
         wal.retain(
             rows,
@@ -2270,13 +2222,11 @@ mod tests {
             from_rep,
         );
     }
-
     fn wal_with(rows: &[ChangeRecord], from_rep: bool) -> RecoveryWal {
         let mut wal = RecoveryWal::default();
         retain_rows(&mut wal, rows, from_rep);
         wal
     }
-
     fn seed_rdb(
         p: &Path,
         ddl: &str,
@@ -2297,7 +2247,6 @@ mod tests {
         }
         open_rdb(p)
     }
-
     fn attach_mirror(
         rt: &RedDBRuntime,
         r: Option<RangeOwnership>,
@@ -2313,7 +2262,6 @@ mod tests {
         peer.supervisor.persist_self_vote_and_term(t).unwrap();
         (peer, lower)
     }
-
     fn seeded_mirror(
         p: &Path,
         ddl: &str,
@@ -2325,7 +2273,6 @@ mod tests {
         let (peer, lower) = attach_mirror(&rt, r, term);
         (rt, peer, lower)
     }
-
     fn owner_full_snap(
         p: &Path,
         ddl: &str,
@@ -2341,27 +2288,22 @@ mod tests {
         let snap = snap_rows(&coord, &rt, &wire);
         (rt, coord, wire, snap)
     }
-
     fn cat_update(p: &Coord, r: &RangeOwnership) {
         p.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
             range: Wire::from_range(r),
         });
     }
-
     fn cat_failover(p: &Coord, r: &RangeOwnership) {
         p.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![Wire::from_range(r)],
         });
     }
-
     fn snap_rows(p: &Coord, rt: &RedDBRuntime, w: &Wire) -> Vec<ChangeRecord> {
         p.snapshot_rows(&rt.db().store(), w, 1).unwrap()
     }
-
     fn digest_pair(rt: &RedDBRuntime, rows: &[ChangeRecord], ins: &[u64]) -> (Vec<u8>, Vec<u8>) {
         digests(rt, rows, &ins.iter().copied().collect()).unwrap()
     }
-
     fn owner_digest_proof(
         p: &Path,
         peer: &Coord,
@@ -2376,19 +2318,15 @@ mod tests {
         let img = snap_rows(peer, &owner, w);
         digest_pair(&owner, &img, ins)
     }
-
     fn exec_count(rt: &RedDBRuntime, sql: &str) -> usize {
         rt.exec(sql).result.records.len()
     }
-
     fn has_row(rt: &RedDBRuntime, col: &str, id: u64) -> bool {
         rt.db().store().get(col, EntityId::new(id)).is_some()
     }
-
     fn plan_c(reps: &[SiblingReplicaState]) -> Result<SiblingTailFetchPlan, SiblingErr> {
         plan_sibling_tail_fetch("kv", 0, "node-c", reps)
     }
-
     fn outcome_c(
         d: Option<&str>,
         n: usize,
@@ -2405,7 +2343,6 @@ mod tests {
             tail_hash_blake3: h,
         }
     }
-
     fn displace_lower(p: &Coord, rt: &RedDBRuntime, lower: RangeOwnership) -> RangeOwnership {
         assert!(p.runtime.set(rt.clone()).is_ok());
         let n3 = node_identity_for_id("node-3");
@@ -2416,7 +2353,6 @@ mod tests {
         cat_failover(p, &displaced);
         displaced
     }
-
     fn dml(col: &str, lsn: u64, op: ChangeOperation, id: u64, b: Option<Vec<u8>>) -> ChangeRecord {
         ChangeRecord {
             term: 1,
@@ -2432,7 +2368,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn sib(node: &str, e: u64, t: u64, l: u64, h: Option<[u8; 32]>) -> SiblingReplicaState {
         SiblingReplicaState {
             node_id: node.to_owned(),
@@ -2443,7 +2378,6 @@ mod tests {
             tail_hash_blake3: h,
         }
     }
-
     #[test]
     fn unadmitted_snapshot_can_catch_up_only_from_its_exact_durable_cursor() {
         let dir = tempfile::tempdir().unwrap();
@@ -2487,7 +2421,6 @@ mod tests {
         assert_eq!(store.range_cursor("kv", 0).unwrap().unwrap().lsn, 2);
         assert!(peer.promotion_watermark(&vacant, "node-1").is_none());
     }
-
     #[test]
     fn early_probe_and_unadmitted_replacement_leave_no_orphan_fence() {
         let dir = tempfile::tempdir().unwrap();
@@ -2507,7 +2440,6 @@ mod tests {
         req.ownership_epoch = wire.ownership_epoch;
         assert!(recover(&peer, req).digest.is_empty());
         assert!(!peer.range_mirrors.lock().contains_key(&("kv".into(), 0)));
-
         cat_update(&standby, &vacancy);
         assert!(standby.runtime.set(other).is_ok());
         assert_eq!(standby.peers.read().len(), 3);
@@ -2518,7 +2450,6 @@ mod tests {
         let re = peer.range_mirror_state("kv", 0).state.lock().resume_epoch;
         assert_eq!(re, Some(wire.ownership_epoch));
     }
-
     #[test]
     fn promoted_owner_retains_new_writes_apart_from_the_predecessor_tail() {
         let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
@@ -2533,14 +2464,12 @@ mod tests {
             encode_change_record_fragments(&records[1..])
         );
     }
-
     #[test]
     fn delta_after_extracts_exact_contiguous_local_owner_batches_and_rejects_gaps() {
         let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
         let (r1, r2, r3) = (mirror_row(1, 1), mirror_row(2, 1), mirror_row(3, 1));
         peer.encode_for_mirrors(one(&r1), 1);
         peer.encode_for_mirrors(&[r2, r3], 2);
-
         let wal = peer.recovery_wal.lock();
         assert!(wal.delta_after("kv", 0, 1, 1, 3, 3).unwrap().is_empty());
         let d = wal.delta_after("kv", 0, 1, 1, 1, 3).unwrap();
@@ -2551,7 +2480,6 @@ mod tests {
             assert!(wal.delta_after("kv", 0, e, t, from, to).is_none());
         }
     }
-
     #[test]
     fn promotion_reissues_only_proven_applied_prefix_from_the_previous_epoch() {
         let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::mem());
@@ -2586,7 +2514,6 @@ mod tests {
         assert_eq!(rows[0].entity_bytes, images[0].entity_bytes);
         assert_eq!((rows[0].ownership_epoch, rows[0].term), (Some(2), 2));
     }
-
     #[test]
     fn only_whole_contiguous_retained_batches_can_resume() {
         let mut wal = wal_with(&[mirror_row(1, 1), mirror_row(2, 1)], false);
@@ -2606,7 +2533,6 @@ mod tests {
         assert_eq!(wal.total_batches, CACHE_BATCHES);
         assert!(wal.suffix(&mut req, 1).is_none());
     }
-
     #[test]
     fn only_the_owner_can_reissue_exact_inserts_across_a_control_election() {
         let old = mirror_row(1, 1);
@@ -2639,7 +2565,6 @@ mod tests {
         }
         assert!(owner_suffix(&mut request(old), &images[..1], 0, ver).is_none());
     }
-
     #[test]
     fn owner_reissues_only_identical_insert_replays_across_a_control_election() {
         let insert = mirror_row(1, 1);
@@ -2665,7 +2590,6 @@ mod tests {
             (rows[1].operation, &rows[1].entity_bytes),
             (ChangeOperation::Update, &insert.entity_bytes)
         );
-
         let mut changed = plain_row(&replay, ver).unwrap();
         changed.updated_at += 1;
         replay.entity_bytes = Some(UnifiedStore::serialize_entity(&changed, ver));
@@ -2675,7 +2599,6 @@ mod tests {
         assert!(owner_suffix(&mut req, &images, 0, ver).is_none());
         assert!(decode_suffix(&req).is_none());
     }
-
     #[test]
     fn position_suffix_needs_the_retained_record_and_every_batch_after_it() {
         let src: Vec<_> = (0..=5).map(|id| mirror_row(id, 1)).collect();
@@ -2736,7 +2659,6 @@ mod tests {
         assert!(since(&reset, 5, 2, &hash(2)).is_none());
         assert_eq!(reset.bytes, 0);
     }
-
     #[tokio::test]
     async fn restarted_mirror_resumes_from_its_recorded_position() {
         let dir = tempfile::tempdir().unwrap();
@@ -2762,7 +2684,6 @@ mod tests {
             assert_eq!(probed.position_lsn, 1);
             assert_eq!(probed.position_hash, held);
             assert!(!probed.applied && probed.digest.is_empty());
-
             let suffix: Vec<_> = rows[1..target as usize]
                 .iter()
                 .cloned()
@@ -2777,7 +2698,6 @@ mod tests {
             }
             assert!(peer.range_install_incomplete("kv", 0));
             assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
-
             let reply = recover(&peer, resume);
             assert_eq!((reply.applied, reply.rows), (true, suffix.len() as u64));
             assert!(!peer.range_install_incomplete("kv", 0));
@@ -2792,7 +2712,6 @@ mod tests {
             assert!(recover(&peer, pos).position_hash.is_empty());
         }
     }
-
     #[test]
     fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
         let rt = kv_mem();
@@ -2847,7 +2766,6 @@ mod tests {
             .unwrap();
         assert!(peer.prove_position_suffix(&promoted, &mut req, 2).is_none());
     }
-
     #[test]
     fn reject_wrong_authority_lsn_conflicts_and_updates_to_the_base() {
         let mut req = probe();
@@ -2893,7 +2811,6 @@ mod tests {
         assert!(digests(&rt, &[row], &BTreeSet::new()).is_none());
         assert_ne!(img1(&a), img1(&b));
     }
-
     #[test]
     fn wal_digest_matches_omitted_and_empty_metadata_but_preserves_fields() {
         let rt = RedDBRuntime::mem();
@@ -2910,7 +2827,6 @@ mod tests {
         fields["rank"] = ChangeRecordJsonValue::from(1);
         assert_ne!(before, digest(Some(fields)));
     }
-
     #[tokio::test]
     async fn restarted_mirror_checks_base_before_wal_and_persists_failed_install() {
         let dir = tempfile::tempdir().unwrap();
@@ -2986,7 +2902,6 @@ mod tests {
             assert_eq!(pend.get("kv").is_some_and(|m| m.contains_key(&0)), corrupt);
         }
     }
-
     #[test]
     fn dynamic_cluster_retains_displaced_owner_base_until_resume_or_vacancy_fill() {
         let dir = tempfile::tempdir().unwrap();
@@ -3006,7 +2921,6 @@ mod tests {
             assert_eq!(re, Some(ep));
             let wire = WireRangeOwnership::from_range(&lower);
             assert_eq!(snap_rows(&peer, &rt, &wire).len(), 1);
-
             if filled_by_4 {
                 let n = node_identity_for_id;
                 cat_update(&peer, &lower.update_replicas([n("node-3"), n("node-4")]));
@@ -3029,7 +2943,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn recovery_wal_fair_eviction_protects_quiet_ranges_from_hot_range() {
         let quiet = rec_with(&mirror_row(1, 1), |r| r.collection = "cloud_metrics".into());
@@ -3046,7 +2959,6 @@ mod tests {
         });
         assert!(wal.since(&quiet_req, 1, &quiet_tail).is_some());
     }
-
     #[tokio::test]
     async fn restarted_mirror_resumes_timeseries_via_position_and_digest_with_different_series_ids()
     {
@@ -3062,7 +2974,6 @@ mod tests {
         assert_eq!(snap.len(), 2);
         snap.sort_by_key(|r| r.entity_id);
         (snap[0].lsn, snap[1].lsn) = (1, 2);
-
         let a = auth(1, 1);
         let held = range_position_hash(&snap[0]);
         for by_pos in [true, false] {
@@ -3083,7 +2994,6 @@ mod tests {
                 bad[0] ^= 0xff;
                 assert!(!recover(&peer, pos_resume(req.clone(), 1, bad, &snap[1..])).applied);
                 assert!(peer.range_install_incomplete("cloud_metrics", 0));
-
                 let reply = recover(&peer, pos_resume(req, 1, held, &snap[1..]));
                 assert_eq!((reply.applied, reply.rows), (true, 1));
             } else {
@@ -3102,7 +3012,6 @@ mod tests {
             }
         }
     }
-
     #[tokio::test]
     async fn restarted_mirror_resumes_table_and_document_updates_and_deletes_by_position() {
         let dir = tempfile::tempdir().unwrap();
@@ -3123,7 +3032,6 @@ mod tests {
         ] {
             owner_rt.exec(sql);
         }
-
         let store = owner_rt.db().store();
         let upd = store
             .try_get_table_row_by_logical_id("items", EntityId::new(r1))
@@ -3142,7 +3050,6 @@ mod tests {
             dml("items", 4, ChangeOperation::Delete, r2, None),
             ChangeRecord { lsn: 5, ..row3 },
         ];
-
         let mp1 = p("dml-mirror-cross.rdb");
         let (_, peer, _) = seeded_mirror(&mp1, ddl, &init, Some(rng.clone()), 1);
         let held = range_position_hash(&init[1]);
@@ -3155,7 +3062,6 @@ mod tests {
         let creq = pos_resume(req_with(req.clone(), |r| r.term = 2), 2, held, &cross);
         assert!(!recover(&peer, creq).applied);
         assert!(peer.range_install_incomplete("items", 0));
-
         let mp2 = p("dml-mirror-same.rdb");
         let (m_same, p_same, _) = seeded_mirror(&mp2, ddl, &init, Some(rng), 1);
         let reply = recover(&p_same, pos_resume(req, 2, held, &suffix));
@@ -3163,7 +3069,6 @@ mod tests {
         assert!(!p_same.range_install_incomplete("items", 0));
         assert_eq!(p_same.evicted_range_rows_total(), 0);
         assert_eq!(p_same.local_range_applied_lsn("items", 0), 5);
-
         let rows = m_same.exec(r#"SELECT id, val FROM "items" ORDER BY id"#);
         let recs = &rows.result.records;
         assert_eq!(recs.len(), 2);
@@ -3171,7 +3076,6 @@ mod tests {
         assert_eq!(recs[0].get("val"), Some(&Value::Integer(111)));
         assert_eq!(recs[1].get("id"), Some(&Value::Integer(3)));
         assert_eq!(recs[1].get("val"), Some(&Value::Integer(30)));
-
         let doc_ddl = "CREATE DOCUMENT notes";
         let d_ins = [r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#];
         let (doc_rt, doc_c, doc_w, mut d_init) =
@@ -3179,7 +3083,6 @@ mod tests {
         assert_eq!(d_init.len(), 1);
         d_init[0].lsn = 1;
         let d1 = d_init[0].entity_id;
-
         doc_rt.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#);
         let doc2 = snap_rows(&doc_c, &doc_rt, &doc_w)
             .into_iter()
@@ -3199,7 +3102,6 @@ mod tests {
         assert_eq!(d_peer.evicted_range_rows_total(), 0);
         assert_eq!(exec_count(&d_mir, "SELECT body FROM notes"), 1);
     }
-
     #[test]
     fn timeseries_snapshot_and_batch_interner_preserve_all_series_and_tags_at_scale() {
         let dir = tempfile::tempdir().unwrap();
@@ -3219,12 +3121,10 @@ mod tests {
                 values.join(",")
             ));
         }
-
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let w = full_wire(&base_lower, "cloud_metrics");
         let snap = snap_rows(&owner_coord, &owner_rt, &w);
         assert_eq!(snap.len(), 1_000);
-
         let target = open_ddl(dir.path().join("ts-scale-target.rdb"), TS_DDL);
         let a = auth(1, 1);
         let req = ClusterRangeBatchRequest {
@@ -3255,7 +3155,6 @@ mod tests {
             assert_eq!(exec_count(&target, &q), exp);
         }
     }
-
     #[test]
     fn recovery_wal_retains_large_burst_for_iterative_pre_cutover_delta_convergence() {
         let mut wal = RecoveryWal::default();
@@ -3283,7 +3182,6 @@ mod tests {
         }
         assert_eq!(total, 6_000);
     }
-
     #[test]
     fn sibling_tail_fetch_b42_to_c41_converges_before_promotion_without_loss() {
         let dir = tempfile::tempdir().expect("");
@@ -3305,7 +3203,6 @@ mod tests {
             ap.apply_range_batch(&rt.db(), &recs[..41], &a).expect("");
             assert_eq!(ap.last_applied_lsn(), 41);
             assert!(!has_row(&rt, "kv", 42));
-
             let donor_wal = if coalesced {
                 wal_with(&recs[40..42], true)
             } else {
@@ -3336,17 +3233,14 @@ mod tests {
             assert_eq!(ap.last_applied_lsn(), 42);
             assert_eq!(ap.last_applied_term(), t);
             assert!(has_row(&rt, "kv", 42));
-
             let cur = rt.db().store().range_cursor("kv", 0).expect("").expect("");
             assert_eq!((cur.epoch, cur.term, cur.lsn), (ep, t, 42));
             assert_eq!(cur.tail, Some(h42));
-
             let q = rt.exec(r#"SELECT id FROM "kv" WHERE id = 42"#);
             assert_eq!(q.result.records.len(), 1);
             assert_eq!(q.result.records[0].get("id"), Some(&Value::Integer(42)));
         }
     }
-
     #[test]
     fn sibling_tail_fetch_already_equal_is_zero_op_fast_path() {
         let rt = kv_mem();
@@ -3373,7 +3267,6 @@ mod tests {
         assert_eq!(out, outcome_c(None, 0, 5, 42, None));
         assert_eq!(ap.last_applied_lsn(), 42);
     }
-
     #[test]
     fn sibling_tail_fetch_donor_gap_or_truncated_wal_fails_closed_without_corrupting_candidate() {
         let rt = kv_mem();
@@ -3412,7 +3305,6 @@ mod tests {
         assert_eq!(rt.db().store().get_collection("kv").expect("").count(), 40);
         assert!(!has_row(&rt, "kv", 42));
     }
-
     #[test]
     fn sibling_tail_fetch_term_regression_and_checksum_corruption_fail_closed() {
         let rt = kv_mem();
@@ -3434,7 +3326,6 @@ mod tests {
             plan_c(&[b_div, c_div]),
             Err(SiblingErr::TermRegression { .. })
         ));
-
         let b_ok = sib("node-b", ep, 4, 42, Some(range_position_hash(&rec42_t4)));
         let c_ok = sib("node-c", ep, 3, 41, Some(range_position_hash(&rec41)));
         let plan = plan_c(&[b_ok, c_ok]).expect("");
@@ -3444,7 +3335,6 @@ mod tests {
         assert_eq!(ap.last_applied_lsn(), 41);
         let good = wal_with(&[rec42_t4], true);
         let delta = good.frame_sibling_tail_delta(&plan).expect("").expect("");
-
         let mut bad_payload = delta.clone();
         bad_payload.framed_wal[0] ^= 0xff;
         let res = apply_sibling_tail_delta(&plan, Some(&bad_payload), &rt.db(), &ap);

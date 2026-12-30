@@ -65,7 +65,6 @@ fn set_not_null_counts_the_rows_without_a_value() {
     let contract = runtime.db().collection_contract("t").expect("");
     let mut columns = contract.declared_columns.iter();
     assert!(!columns.any(|column| column.name == "extra"));
-
     run(&runtime, "UPDATE t SET n = 7 WHERE id = 2");
     let error = refusal(&runtime, SET);
     assert!(error.contains("1 row has no value"));

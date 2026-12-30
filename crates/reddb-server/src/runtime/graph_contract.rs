@@ -11,21 +11,17 @@ impl RedDBRuntime {
             .ok_or_else(|| crate::err!(NotFound, "collection '{collection}'"))?;
         Ok(contract.graph_contract)
     }
-
     pub(crate) fn needs_constraint_publication(&self, collection: &str) -> bool {
         self.has_graph_contract(collection) || self.participates_in_foreign_key(collection)
     }
-
     pub(crate) fn update_keeps_old_version(&self, collection: &str) -> RedDBResult<bool> {
         Ok(self.vcs_is_versioned(collection)? || self.needs_constraint_publication(collection))
     }
-
     pub(crate) fn has_graph_contract(&self, collection: &str) -> bool {
         self.db()
             .collection_contract_arc(collection)
             .is_some_and(|contract| contract.graph_contract.is_some())
     }
-
     pub fn set_graph_contract(
         &self,
         collection: &str,
@@ -98,7 +94,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(())
     }
-
     pub(crate) fn validate_entity_changes(
         &self,
         collection: &str,
@@ -125,7 +120,6 @@ impl RedDBRuntime {
         }
         self.validate_graph_projection(collection, graph, &snapshot, added, removed)
     }
-
     pub(crate) fn validate_graph_contracts_at_commit(&self) -> RedDBResult<()> {
         let (mut context, _retention) = self.native_read_snapshot()?;
         context.snapshot = self.snapshot_manager().fresh_read_snapshot();
@@ -143,7 +137,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn validate_graph_entities(
         &self,
         collection: &str,
@@ -182,7 +175,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn validate_graph_projection(
         &self,
         collection: &str,

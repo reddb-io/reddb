@@ -183,7 +183,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     assert_eq!(restored.last_lsn, 1);
     let bytes = fs::read(dir.path().join("restore").join(&wal_name)).unwrap();
     assert!(bytes.ends_with(b"genf1"));
-
     for key in backend.list("").unwrap() {
         let _ = backend.delete(&key);
     }

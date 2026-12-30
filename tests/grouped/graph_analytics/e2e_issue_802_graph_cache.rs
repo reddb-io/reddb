@@ -57,7 +57,6 @@ fn louvain_cache_hits_then_misses_after_mutation() {
     let n9 = make_node(&rt, "g", "9");
     make_edge(&rt, "g", &ids[7], &n9);
     let (h_after_mut, _, _) = rt.result_cache_metrics();
-
     let after = run_louvain(&rt, sql);
     let (h3, _, _) = rt.result_cache_metrics();
     assert_eq!(h3, h_after_mut);
@@ -72,7 +71,6 @@ fn result_cache_kill_switch_disables_cache_cleanly() {
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.enabled", &reddb::json!(false));
-
     let sql = "SELECT * FROM louvain(g)";
     let (h0, m0, e0) = rt.result_cache_metrics();
     let first = run_louvain(&rt, sql);
@@ -91,7 +89,6 @@ fn result_cache_ttl_zero_forces_recompute() {
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.ttl_seconds", &reddb::json!(0));
-
     let sql = "SELECT * FROM louvain(g)";
     let (h0, m0, _) = rt.result_cache_metrics();
     let first = run_louvain(&rt, sql);
@@ -112,12 +109,10 @@ fn result_cache_capacity_evicts_and_counts() {
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.capacity_entries", &reddb::json!(1));
-
     let (_, _, e0) = rt.result_cache_metrics();
     let _ = rt.exec("SELECT * FROM louvain(g)");
     let _ = rt.exec("SELECT * FROM components(g)");
     let (_, _, e1) = rt.result_cache_metrics();
-
     assert!(e1 >= e0 + 1);
 }
 

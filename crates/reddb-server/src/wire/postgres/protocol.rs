@@ -214,7 +214,6 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
         PgWireError::Protocol("startup payload too short".into())
     );
     let version = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-
     match version {
         PG_SSL_REQUEST => Ok(FrontendMessage::SslRequest),
         PG_GSSENC_REQUEST => Ok(FrontendMessage::GssEncRequest),
@@ -294,7 +293,6 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
         stream.read_exact(&mut heap_buf).await?;
         &heap_buf
     };
-
     Ok(match tag {
         b'Q' => {
             let mut pos = 0;
@@ -681,7 +679,6 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
     let mut pos = 0;
     let portal = read_cstring(payload, &mut pos)?;
     let statement = read_cstring(payload, &mut pos)?;
-
     let nformats = read_i16(payload, &mut pos, "Bind format count")?;
     crate::bail_if!(
         nformats < 0,
@@ -691,7 +688,6 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
     for _ in 0..nformats {
         param_format_codes.push(read_i16(payload, &mut pos, "Bind format code")?);
     }
-
     let nparams = read_i16(payload, &mut pos, "Bind parameter count")?;
     crate::bail_if!(
         nparams < 0,
@@ -712,7 +708,6 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
             ));
         }
     }
-
     let nresult_formats = read_i16(payload, &mut pos, "Bind result format count")?;
     crate::bail_if!(
         nresult_formats < 0,
@@ -723,7 +718,6 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
         result_format_codes.push(read_i16(payload, &mut pos, "Bind result format code")?);
     }
     ensure_consumed(payload, pos, "Bind")?;
-
     Ok(BindMessage {
         portal,
         statement,
@@ -821,7 +815,6 @@ fn ensure_consumed(payload: &[u8], pos: usize, frame: &'static str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn parse_startup_v3() {
         let mut payload: Vec<u8> = Vec::new();
@@ -832,7 +825,6 @@ mod tests {
         let mut frame = Vec::new();
         frame.extend_from_slice(&len.to_be_bytes());
         frame.extend_from_slice(&payload);
-
         let mut cursor = std::io::Cursor::new(frame);
         let msg = read_startup(&mut cursor).await.unwrap();
         match msg {
@@ -842,7 +834,6 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
-
     #[tokio::test]
     async fn parse_ssl_request() {
         let mut frame: Vec<u8> = Vec::new();
@@ -854,7 +845,6 @@ mod tests {
             FrontendMessage::SslRequest
         ));
     }
-
     #[tokio::test]
     async fn parse_query_frame() {
         let query = "SELECT 1\0";
@@ -869,7 +859,6 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
-
     #[tokio::test]
     async fn parse_extended_query_frames() {
         let mut parse_payload = Vec::new();
@@ -887,7 +876,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-
         let mut bind_payload = Vec::new();
         push_test_cstring(&mut bind_payload, "");
         push_test_cstring(&mut bind_payload, "");
@@ -909,7 +897,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-
         let mut describe_payload = vec![b'P'];
         push_test_cstring(&mut describe_payload, "");
         let mut cursor = std::io::Cursor::new(tagged_frame(b'D', describe_payload));
@@ -921,7 +908,6 @@ mod tests {
             })
         ));
     }
-
     #[tokio::test]
     async fn emit_ready_for_query() {
         let mut out: Vec<u8> = Vec::new();
@@ -933,7 +919,6 @@ mod tests {
         .unwrap();
         assert_eq!(out, vec![b'Z', 0, 0, 0, 5, b'I']);
     }
-
     #[tokio::test]
     async fn emit_row_description_and_data_row() {
         let mut out: Vec<u8> = Vec::new();
@@ -950,7 +935,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out[0], b'T');
-
         let mut data: Vec<u8> = Vec::new();
         write_frame(
             &mut data,
@@ -960,7 +944,6 @@ mod tests {
         .unwrap();
         assert_eq!(data[0], b'D');
     }
-
     #[tokio::test]
     async fn emit_extended_completion_frames() {
         let mut out = Vec::new();
@@ -984,11 +967,9 @@ mod tests {
             .unwrap();
         assert_eq!(collect_tags(&out), vec![b'1', b'2', b't', b'n', b'3']);
     }
-
     fn count_nul(buf: &[u8]) -> usize {
         buf.iter().filter(|&&b| b == 0).count()
     }
-
     #[tokio::test]
     async fn pg3_nul_error_response_message_field_sanitized() {
         let mut out: Vec<u8> = Vec::new();
@@ -1007,7 +988,6 @@ mod tests {
         assert_eq!(count_nul(body), 5, "{} {:?}", count_nul(body), body);
         assert!(body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
-
     #[tokio::test]
     async fn pg3_nul_notice_response_sanitized() {
         let mut out: Vec<u8> = Vec::new();
@@ -1024,7 +1004,6 @@ mod tests {
         assert_eq!(count_nul(body), 3);
         assert!(body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
-
     #[tokio::test]
     async fn pg3_nul_command_complete_sanitized() {
         let mut out: Vec<u8> = Vec::new();
@@ -1038,7 +1017,6 @@ mod tests {
         let body = &out[5..];
         assert_eq!(count_nul(body), 1);
     }
-
     #[tokio::test]
     async fn pg3_nul_row_description_column_name_sanitized() {
         let mut out: Vec<u8> = Vec::new();
@@ -1062,7 +1040,6 @@ mod tests {
             .windows(3)
             .any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
-
     #[test]
     fn sanitize_cstring_fastpath_no_nul() {
         let s = "no nuls here";
@@ -1070,7 +1047,6 @@ mod tests {
         assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(out, s.as_bytes());
     }
-
     #[test]
     fn sanitize_cstring_substitutes_nul_with_replacement_codepoint() {
         let s = b"a\0b\0c";
@@ -1080,19 +1056,16 @@ mod tests {
         assert_eq!(&out[1..4], &[0xEF, 0xBF, 0xBD]);
         assert_eq!(&out[5..8], &[0xEF, 0xBF, 0xBD]);
     }
-
     fn tagged_frame(tag: u8, payload: Vec<u8>) -> Vec<u8> {
         let mut frame = vec![tag];
         frame.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
         frame.extend_from_slice(&payload);
         frame
     }
-
     fn push_test_cstring(out: &mut Vec<u8>, value: &str) {
         out.extend_from_slice(value.as_bytes());
         out.push(0);
     }
-
     fn collect_tags(bytes: &[u8]) -> Vec<u8> {
         let mut tags = Vec::new();
         let mut pos = 0;

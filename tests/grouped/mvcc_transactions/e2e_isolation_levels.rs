@@ -74,7 +74,6 @@ fn int_cell(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -
 #[test]
 fn begin_isolation_level_round_trips_to_transaction_status() {
     let rt = rt();
-
     for (offset, (sql, requested, effective)) in [
         (
             "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
@@ -107,16 +106,13 @@ fn begin_isolation_level_round_trips_to_transaction_status() {
     {
         set_current_connection_id(9960 + offset as u64);
         try_exec(&rt, sql).expect("");
-
         let status = rt.exec("SELECT isolation_level, effective_isolation_level FROM red.status");
         assert_eq!(status.result.records.len(), 1);
         let row = &status.result.records[0];
         assert_eq!(text_cell(row, "isolation_level"), requested);
         assert_eq!(text_cell(row, "effective_isolation_level"), effective);
-
         try_exec(&rt, "COMMIT").expect("");
     }
-
     clear_current_connection_id();
 }
 
@@ -130,11 +126,9 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
         "INSERT INTO rc_statement_snap (id, label) VALUES (1, 'base')",
     )
     .unwrap();
-
     try_exec(&rt, "BEGIN ISOLATION LEVEL READ COMMITTED").unwrap();
     let rc_first = select_count(&rt, "SELECT * FROM rc_statement_snap");
     assert_eq!(rc_first, 1);
-
     set_current_connection_id(9971);
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
@@ -143,12 +137,10 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
     )
     .unwrap();
     try_exec(&rt, "COMMIT").unwrap();
-
     set_current_connection_id(9970);
     let rc_second = select_count(&rt, "SELECT * FROM rc_statement_snap");
     assert_eq!(rc_second, 2);
     try_exec(&rt, "COMMIT").unwrap();
-
     set_current_connection_id(9972);
     try_exec(
         &rt,
@@ -163,7 +155,6 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
     try_exec(&rt, "BEGIN ISOLATION LEVEL SNAPSHOT").unwrap();
     let snapshot_first = select_count(&rt, "SELECT * FROM snapshot_statement_snap");
     assert_eq!(snapshot_first, 1);
-
     set_current_connection_id(9973);
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
@@ -172,7 +163,6 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
     )
     .unwrap();
     try_exec(&rt, "COMMIT").unwrap();
-
     set_current_connection_id(9972);
     let snapshot_second = select_count(&rt, "SELECT * FROM snapshot_statement_snap");
     assert_eq!(snapshot_second, 1);
@@ -190,7 +180,6 @@ fn writer_sees_own_uncommitted_row() {
     let own = select_count(&rt, "SELECT * FROM ryo WHERE id = 1");
     assert_eq!(own, 1);
     try_exec(&rt, "ROLLBACK").unwrap();
-
     let after = select_count(&rt, "SELECT * FROM ryo WHERE id = 1");
     assert_eq!(after, 0);
     clear_current_connection_id();
@@ -210,7 +199,6 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
     let first = rt.exec("SELECT id FROM rc_own_writes");
     assert_eq!(first.result.records.len(), 1);
     assert_eq!(int_cell(&first.result.records[0], "id"), 1);
-
     set_current_connection_id(9981);
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
@@ -219,7 +207,6 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
     )
     .unwrap();
     try_exec(&rt, "COMMIT").unwrap();
-
     set_current_connection_id(9980);
     let second = rt.exec("SELECT id FROM rc_own_writes");
     let mut ids: Vec<i64> = second
@@ -237,7 +224,6 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
 #[test]
 fn other_connection_does_not_see_uncommitted_row() {
     let rt = rt();
-
     set_current_connection_id(9920);
     try_exec(&rt, "CREATE TABLE iso_check (id INT, val TEXT)").unwrap();
     try_exec(&rt, "BEGIN").unwrap();
@@ -253,11 +239,9 @@ fn other_connection_does_not_see_uncommitted_row() {
     assert_eq!(outsider_view, 0);
     set_current_connection_id(9920);
     try_exec(&rt, "COMMIT").unwrap();
-
     set_current_connection_id(9921);
     let after_commit = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(after_commit, 1);
-
     clear_current_connection_id();
 }
 
@@ -266,7 +250,6 @@ fn autocommit_insert_stamps_xmin_greater_than_zero() {
     let rt = rt();
     rt.exec("CREATE TABLE xmin_check (id INT, name TEXT)");
     rt.exec("INSERT INTO xmin_check (id, name) VALUES (1, 'fresh')");
-
     let store = rt.db().store();
     let mgr = store.get_collection("xmin_check").expect("");
     let entities = mgr.query_all(|_| true);
@@ -297,7 +280,6 @@ fn snapshot_isolation_blocks_read_skew() {
     assert_eq!(res2.result.records.len(), res1.result.records.len());
     assert_eq!(res2.result.records[0].get("v"), Some(&Value::Integer(10)));
     try_exec(&rt, "COMMIT").unwrap();
-
     let res3 = rt.exec(&format!("SELECT v FROM skew_check WHERE rid = {rid}"));
     assert_eq!(res3.result.records.len(), 1);
     assert_eq!(res3.result.records[0].get("v"), Some(&Value::Integer(99)));
@@ -307,7 +289,6 @@ fn snapshot_isolation_blocks_read_skew() {
 #[test]
 fn transaction_update_write_set_rolls_back_cleanly() {
     let rt = rt();
-
     set_current_connection_id(9950);
     try_exec(&rt, "CREATE TABLE tx_update_ws (id INT, v INT)").unwrap();
     try_exec(&rt, "INSERT INTO tx_update_ws (id, v) VALUES (1, 10)").unwrap();
@@ -325,14 +306,12 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     .unwrap();
     let writer = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(writer.result.records[0].get("v"), Some(&Value::Integer(20)));
-
     set_current_connection_id(9951);
     let outsider = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         outsider.result.records[0].get("v"),
         Some(&Value::Integer(10))
     );
-
     set_current_connection_id(9950);
     try_exec(&rt, "ROLLBACK").unwrap();
     let after_rollback = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
@@ -340,7 +319,6 @@ fn transaction_update_write_set_rolls_back_cleanly() {
         after_rollback.result.records[0].get("v"),
         Some(&Value::Integer(10))
     );
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
         &rt,
@@ -353,7 +331,6 @@ fn transaction_update_write_set_rolls_back_cleanly() {
         after_commit.result.records[0].get("v"),
         Some(&Value::Integer(30))
     );
-
     clear_current_connection_id();
 }
 
@@ -365,7 +342,6 @@ fn rolled_back_writer_row_stays_invisible_to_other_connection() {
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(&rt, "INSERT INTO rollback_check (id) VALUES (7)").unwrap();
     try_exec(&rt, "ROLLBACK").unwrap();
-
     set_current_connection_id(9931);
     let view = select_count(&rt, "SELECT * FROM rollback_check WHERE id = 7");
     assert_eq!(view, 0);

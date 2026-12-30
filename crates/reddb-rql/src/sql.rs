@@ -218,24 +218,19 @@ fn collection_model_profile_filter(model: &str, profile: &str) -> Filter {
 mod tests {
     use super::*;
     use reddb_types::catalog::CollectionModel;
-
     fn frontend(input: &str) -> FrontendStatement {
         parse_frontend(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
-
     fn expr(input: &str) -> QueryExpr {
         frontend(input).into_query_expr()
     }
-
     fn sql_command(input: &str) -> SqlCommand {
         sql_command_result(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
-
     fn sql_command_result(input: &str) -> Result<SqlCommand, ParseError> {
         let mut parser = Parser::new(input)?;
         parser.parse_sql_command()
     }
-
     #[test]
     fn temporary_table_as_select_keeps_a_typed_source() {
         let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS copied AS SELECT $1::INT AS value";
@@ -248,14 +243,12 @@ mod tests {
         assert_eq!(source.sql, "SELECT $1::INT AS value");
         assert!(matches!(*source.query, QueryExpr::Table(_)));
     }
-
     fn assert_text(value: &Value, expected: &str) {
         match value {
             Value::Text(text) => assert_eq!(text.as_ref(), expected),
             other => panic!("{expected:?} {other:?}"),
         }
     }
-
     #[test]
     fn parse_frontend_routes_core_sql_statements() {
         let FrontendStatement::Sql(SqlStatement::Query(SqlQuery::Select(query))) =
@@ -264,7 +257,6 @@ mod tests {
             panic!();
         };
         assert_eq!(query.table, "users");
-
         let QueryExpr::Insert(query) = expr("INSERT INTO users (id, name) VALUES (1, 'ada')")
         else {
             panic!();
@@ -272,33 +264,28 @@ mod tests {
         assert_eq!(query.table, "users");
         assert_eq!(query.columns, vec!["id", "name"]);
         assert_eq!(query.values.len(), 1);
-
         let QueryExpr::Update(query) = expr("UPDATE users SET name = 'ada' WHERE id = 1") else {
             panic!();
         };
         assert_eq!(query.table, "users");
         assert_eq!(query.assignments[0].0, "name");
-
         let QueryExpr::Delete(query) = expr("DELETE FROM users WHERE id = 1") else {
             panic!();
         };
         assert_eq!(query.table, "users");
         assert!(query.filter.is_some());
-
         let QueryExpr::CreateTable(query) = expr("CREATE TABLE users (id INT, name TEXT)") else {
             panic!();
         };
         assert_eq!(query.collection_model, CollectionModel::TABLE);
         assert_eq!(query.name, "users");
         assert_eq!(query.columns[0].name, "id");
-
         let QueryExpr::DropTable(query) = expr("DROP TABLE IF EXISTS users") else {
             panic!();
         };
         assert_eq!(query.name, "users");
         assert!(query.if_exists);
     }
-
     #[test]
     fn parse_frontend_routes_admin_and_catalog_sql() {
         let QueryExpr::Table(query) = expr("SHOW COLLECTIONS") else {
@@ -306,14 +293,12 @@ mod tests {
         };
         assert_eq!(query.table, "red.collections");
         assert!(query.filter.is_some());
-
         let QueryExpr::Table(query) = expr("SHOW TABLES LIMIT 5") else {
             panic!();
         };
         assert_eq!(query.table, "red.collections");
         assert_eq!(query.limit, Some(5));
         assert!(query.filter.is_some());
-
         assert!(matches!(
             expr("SHOW CONFIG durability.mode"),
             QueryExpr::ShowConfig { prefix: Some(prefix), as_json: false } if prefix == "durability.mode"
@@ -336,14 +321,12 @@ mod tests {
                 as_json: true
             }
         ));
-
         let QueryExpr::SetConfig { key, value } = expr("SET CONFIG durability.mode = 'sync'")
         else {
             panic!();
         };
         assert_eq!(key, "durability.mode");
         assert_text(&value, "sync");
-
         let QueryExpr::SetSecret { key, value } = expr("SET SECRET provider.api_key = 'sk_test'")
         else {
             panic!();
@@ -354,7 +337,6 @@ mod tests {
             expr("SET SECRET red.secrets.provider.api_key = 'sk_test'"),
             QueryExpr::SetSecret { key, .. } if key == "red.secret.provider.api_key"
         ));
-
         assert!(matches!(
             expr("DELETE SECRET provider.api_key"),
             QueryExpr::DeleteSecret { key } if key == "provider.api_key"
@@ -395,7 +377,6 @@ mod tests {
             }) if target == "users"
         ));
     }
-
     #[test]
     fn config_paths_accept_reserved_words_as_the_first_segment() {
         for (query, expected) in [
@@ -415,14 +396,12 @@ mod tests {
         ] {
             assert!(matches!(expr(query), QueryExpr::SetConfig { key, .. } if key == expected));
         }
-
         assert!(matches!(
             expr("SHOW CONFIG queue.max_wait_ms"),
             QueryExpr::ShowConfig { prefix: Some(prefix), as_json: false }
                 if prefix == "queue.max_wait_ms"
         ));
     }
-
     #[test]
     fn parse_frontend_routes_extended_schema_sql() {
         assert!(matches!(
@@ -456,7 +435,6 @@ mod tests {
                 if_exists: true,
             }) if name == "seq"
         ));
-
         let QueryExpr::CopyFrom(copy) = expr(
             "COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ';')",
         ) else {
@@ -467,7 +445,6 @@ mod tests {
         assert_eq!(copy.format, CopyFormat::Csv);
         assert_eq!(copy.delimiter, Some(';'));
         assert!(copy.has_header);
-
         let QueryExpr::CreateView(view) = expr(
             "CREATE MATERIALIZED VIEW IF NOT EXISTS mv WITH RETENTION 1 h \
              AS SELECT id FROM users REFRESH EVERY 5 s",
@@ -480,7 +457,6 @@ mod tests {
         assert_eq!(view.retention_duration_ms, Some(3_600_000));
         assert_eq!(view.refresh_every_ms, Some(5_000));
         assert!(matches!(*view.query, QueryExpr::Table(_)));
-
         assert!(matches!(
             expr("DROP MATERIALIZED VIEW IF EXISTS mv"),
             QueryExpr::DropView(DropViewQuery {
@@ -494,7 +470,6 @@ mod tests {
             QueryExpr::RefreshMaterializedView(RefreshMaterializedViewQuery { name }) if name == "mv"
         ));
     }
-
     #[test]
     fn parse_frontend_routes_fdw_policy_auth_and_migrations() {
         let QueryExpr::CreateServer(server) = expr(
@@ -509,7 +484,6 @@ mod tests {
             server.options,
             vec![("path".to_string(), "/data".to_string())]
         );
-
         let QueryExpr::CreateForeignTable(table) = expr(
             "CREATE FOREIGN TABLE IF NOT EXISTS ext_users \
              (id INT, name TEXT) SERVER csvsrv OPTIONS (file 'users.csv')",
@@ -521,7 +495,6 @@ mod tests {
         assert!(table.if_not_exists);
         assert_eq!(table.columns.len(), 2);
         assert!(!table.columns[0].not_null);
-
         assert!(matches!(
             expr("DROP SERVER IF EXISTS csvsrv CASCADE"),
             QueryExpr::DropServer(DropServerQuery {
@@ -537,7 +510,6 @@ mod tests {
                 if_exists: true,
             }) if name == "ext_users"
         ));
-
         let QueryExpr::CreatePolicy(policy) = expr(
             "CREATE POLICY readonly ON NODES OF mygraph FOR SELECT TO analytics USING (public = 1)",
         ) else {
@@ -548,7 +520,6 @@ mod tests {
         assert_eq!(policy.action, Some(PolicyAction::Select));
         assert_eq!(policy.role.as_deref(), Some("analytics"));
         assert_eq!(policy.target_kind.as_ident(), "nodes");
-
         assert!(matches!(
             expr("DROP POLICY IF EXISTS readonly ON mygraph"),
             QueryExpr::DropPolicy(DropPolicyQuery {
@@ -557,7 +528,6 @@ mod tests {
                 if_exists: true,
             }) if name == "readonly" && table == "mygraph"
         ));
-
         assert!(matches!(
             expr("GRANT SELECT ON TABLE public.users TO tenant1.alice"),
             QueryExpr::Grant(grant)
@@ -581,7 +551,6 @@ mod tests {
                     && user.password == "pw"
                     && user.role == "write"
         ));
-
         assert!(matches!(
             expr("CREATE POLICY 'readonly' AS '{\"Statement\":[]}'"),
             QueryExpr::CreateIamPolicy { id, json }
@@ -591,7 +560,6 @@ mod tests {
             expr("DROP POLICY 'readonly'"),
             QueryExpr::DropIamPolicy { id } if id == "readonly"
         ));
-
         assert!(matches!(
             expr("CREATE MIGRATION m2 DEPENDS ON m0 BATCH 10 ROWS AS CREATE TABLE accounts (id INT)"),
             QueryExpr::CreateMigration(migration)
@@ -613,7 +581,6 @@ mod tests {
             QueryExpr::ExplainMigration(ExplainMigrationQuery { name }) if name == "m2"
         ));
     }
-
     #[test]
     fn parse_sql_statement_covers_statement_category_wrapping() {
         enum Expected {
@@ -622,14 +589,12 @@ mod tests {
             CreateSchema,
             SetTenant,
         }
-
         let cases = [
             ("SELECT * FROM users", Expected::Select),
             ("INSERT INTO users (id) VALUES (1)", Expected::Insert),
             ("CREATE SCHEMA app", Expected::CreateSchema),
             ("SET TENANT 'acme'", Expected::SetTenant),
         ];
-
         for (input, expected) in cases {
             let mut parser = Parser::new(input).expect("");
             let statement = parser
@@ -654,7 +619,6 @@ mod tests {
             assert!(matched);
         }
     }
-
     #[test]
     fn parse_frontend_routes_non_sql_frontends() {
         let QueryExpr::KvCommand(KvCommand::Get {
@@ -668,7 +632,6 @@ mod tests {
         assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
         assert_eq!(key, "feature");
-
         let QueryExpr::ConfigCommand(ConfigCommand::Watch {
             collection,
             key,
@@ -682,7 +645,6 @@ mod tests {
         assert_eq!(key, "feature");
         assert!(prefix);
         assert_eq!(from_lsn, Some(7));
-
         let QueryExpr::ConfigCommand(ConfigCommand::List {
             collection,
             prefix,
@@ -696,7 +658,6 @@ mod tests {
         assert_eq!(prefix.as_deref(), Some("feature"));
         assert_eq!(limit, Some(3));
         assert_eq!(offset, 1);
-
         let QueryExpr::KvCommand(KvCommand::List {
             model,
             collection,
@@ -714,7 +675,6 @@ mod tests {
         assert_eq!(limit, Some(10));
         assert_eq!(offset, 2);
         assert!(!as_json);
-
         let QueryExpr::KvCommand(KvCommand::List {
             model,
             collection,
@@ -732,7 +692,6 @@ mod tests {
         assert_eq!(limit, Some(10));
         assert_eq!(offset, 2);
         assert!(!as_json);
-
         let QueryExpr::KvCommand(KvCommand::List {
             model,
             collection,
@@ -747,7 +706,6 @@ mod tests {
         assert_eq!(collection, "settings");
         assert_eq!(prefix.as_deref(), Some("feature"));
         assert!(as_json);
-
         let QueryExpr::KvCommand(KvCommand::Watch {
             model,
             collection,
@@ -763,7 +721,6 @@ mod tests {
         assert_eq!(key, "user");
         assert!(prefix);
         assert_eq!(from_lsn, Some(3));
-
         let QueryExpr::KvCommand(KvCommand::Watch {
             model,
             collection,
@@ -779,7 +736,6 @@ mod tests {
         assert_eq!(key, "api");
         assert!(prefix);
         assert_eq!(from_lsn, Some(7));
-
         let QueryExpr::KvCommand(KvCommand::List {
             model,
             collection,
@@ -797,7 +753,6 @@ mod tests {
         assert_eq!(limit, Some(10));
         assert_eq!(offset, 2);
         assert!(!as_json);
-
         assert!(matches!(
             expr("INVALIDATE CONFIG app feature_flag"),
             QueryExpr::ConfigCommand(ConfigCommand::InvalidVolatileOperation {
@@ -811,7 +766,6 @@ mod tests {
             QueryExpr::KvCommand(KvCommand::InvalidateTags { collection, tags })
                 if collection == "sessions" && tags == vec!["user:42".to_string(), "org:7".to_string()]
         ));
-
         let QueryExpr::EventsBackfill(query) =
             expr("EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10")
         else {
@@ -821,14 +775,12 @@ mod tests {
         assert_eq!(query.where_filter.as_deref(), Some("status = 'active'"));
         assert_eq!(query.target_queue, "audit");
         assert_eq!(query.limit, Some(10));
-
         let QueryExpr::Table(query) = expr("EVENTS STATUS users LIMIT 2") else {
             panic!();
         };
         assert_eq!(query.table, "red.subscriptions");
         assert_eq!(query.limit, Some(2));
         assert!(query.filter.is_some());
-
         assert!(matches!(
             expr("EVENTS BACKFILL STATUS users"),
             QueryExpr::EventsBackfillStatus { collection } if collection == "users"
@@ -836,7 +788,6 @@ mod tests {
         assert!(parse_frontend("LIST UNKNOWN").is_err());
         assert!(parse_frontend("EVENTS UNKNOWN").is_err());
     }
-
     #[test]
     fn parse_frontend_routes_ranking_reads() {
         assert!(matches!(
@@ -866,7 +817,6 @@ mod tests {
         ));
         assert!(parse_frontend("RANK RANGE 3 TO 1 IN page_rank").is_err());
     }
-
     #[test]
     fn parse_frontend_covers_multimodel_command_routing() {
         assert!(matches!(
@@ -912,25 +862,21 @@ mod tests {
                 if names == vec!["visitors".to_string()]
         ));
     }
-
     #[test]
     fn sql_command_round_trips_multimodel_schema_variants() {
         macro_rules! assert_command_round_trip {
             ($input:expr, $pattern:pat) => {{
                 let command = sql_command($input);
                 assert!(matches!(command, $pattern));
-
                 let statement = sql_command($input).into_statement();
                 let command = statement.into_command();
                 assert!(
                     matches!(command, $pattern));
-
                 let expr = sql_command($input).into_query_expr();
                 assert!(
                     !matches!(expr, QueryExpr::Table(TableQuery { table, .. }) if table.is_empty()));
             }};
         }
-
         assert_command_round_trip!(
             "EXPLAIN ALTER FOR CREATE TABLE users (id INT) FORMAT JSON",
             SqlCommand::ExplainAlter(_)
@@ -1032,7 +978,6 @@ mod tests {
             SqlCommand::DropForeignTable(_)
         );
     }
-
     #[test]
     fn sql_command_round_trips_drop_truncate_and_maintenance_variants() {
         macro_rules! assert_command_round_trip {
@@ -1043,7 +988,6 @@ mod tests {
                 assert!(matches!(statement.into_command(), $pattern));
             }};
         }
-
         assert_command_round_trip!("DROP GRAPH IF EXISTS identity", SqlCommand::DropGraph(_));
         assert_command_round_trip!(
             "DROP VECTOR IF EXISTS embeddings",
@@ -1099,7 +1043,6 @@ mod tests {
             SqlCommand::Maintenance(MaintenanceCommand::Vacuum { .. })
         );
     }
-
     #[test]
     fn parse_sql_command_covers_show_and_error_branches() {
         assert!(matches!(
@@ -1144,7 +1087,6 @@ mod tests {
         ));
         assert!(sql_command_result("EVENTS BACKFILL STATUS users").is_err());
     }
-
     #[test]
     fn parse_sql_command_covers_remaining_catalog_and_copy_shapes() {
         for input in [
@@ -1159,7 +1101,6 @@ mod tests {
         ] {
             assert!(matches!(sql_command(input), SqlCommand::Select(_)));
         }
-
         for input in [
             "TRUNCATE TABLE users",
             "TRUNCATE GRAPH identity",
@@ -1173,21 +1114,18 @@ mod tests {
             assert!(matches!(sql_command(input), SqlCommand::Truncate(_)));
         }
         assert!(sql_command_result("TRUNCATE UNKNOWN users").is_err());
-
         let SqlCommand::CopyFrom(copy) = sql_command("COPY users FROM '/tmp/u.csv' WITH (HEADER)")
         else {
             panic!();
         };
         assert!(copy.has_header);
         assert_eq!(copy.delimiter, None);
-
         let SqlCommand::CopyFrom(copy) =
             sql_command("COPY users FROM '/tmp/u.csv' WITH (HEADER = false)")
         else {
             panic!();
         };
         assert!(!copy.has_header);
-
         let SqlCommand::CopyFrom(copy) =
             sql_command("COPY users FROM '/tmp/u.csv' DELIMITER '|' HEADER")
         else {
@@ -1196,7 +1134,6 @@ mod tests {
         assert_eq!(copy.delimiter, Some('|'));
         assert!(copy.has_header);
     }
-
     #[test]
     fn parse_sql_command_covers_remaining_ranking_and_event_errors() {
         assert!(matches!(
@@ -1209,24 +1146,20 @@ mod tests {
         assert!(parse_frontend("RANK RANGE 0 TO 3 IN page_rank").is_err());
         assert!(parse_frontend("ZRANK page_rank -1").is_err());
         assert!(parse_frontend("ZRANGE page_rank 3 1").is_err());
-
         let QueryExpr::Table(query) = expr("EVENTS STATUS 'users' WHERE active = true") else {
             panic!();
         };
         assert_eq!(query.table, "red.subscriptions");
         assert!(query.filter.is_some());
         assert!(query.where_expr.is_some());
-
         let QueryExpr::EventsBackfill(query) = expr("EVENTS BACKFILL users TO audit") else {
             panic!();
         };
         assert_eq!(query.collection, "users");
         assert_eq!(query.where_filter, None);
         assert_eq!(query.limit, None);
-
         assert!(parse_frontend("EVENTS BACKFILL users WHERE TO audit").is_err());
     }
-
     #[test]
     fn parse_sql_command_covers_analytics_non_goal_rejections() {
         for head in ["ANALYTICS", "EVENT", "COHORT", "FUNNEL", "SLA", "ADAPTER"] {
@@ -1235,7 +1168,6 @@ mod tests {
             assert!(err.to_string().contains(&format!("CREATE {head}")));
         }
     }
-
     #[test]
     fn parse_sql_command_covers_transaction_isolation_edges() {
         for (input, expected) in [
@@ -1266,7 +1198,6 @@ mod tests {
                     if level == expected
             ));
         }
-
         assert!(sql_command_result("BEGIN ISOLATION LEVEL READ").is_err());
         assert!(sql_command_result("BEGIN ISOLATION LEVEL REPEATABLE").is_err());
         assert!(sql_command_result("BEGIN ISOLATION LEVEL CHAOS").is_err());
@@ -1287,7 +1218,6 @@ mod tests {
         ));
         assert!(sql_command_result("BEGIN READ ONLY,").is_err());
     }
-
     #[test]
     fn parse_sql_command_covers_vcs_working_set_verbs() {
         assert!(matches!(
@@ -1329,7 +1259,6 @@ mod tests {
             SqlCommand::SetTenant(None)
         ));
     }
-
     #[test]
     fn parse_sql_command_covers_store_fork_promotion() {
         let SqlCommand::PromoteFork(query) = sql_command("PROMOTE FORK exp") else {
@@ -1337,7 +1266,6 @@ mod tests {
         };
         assert_eq!(query.name, "exp");
     }
-
     #[test]
     fn parse_sql_command_covers_iam_and_hypertable_dispatch_edges() {
         assert!(matches!(
@@ -1347,7 +1275,6 @@ mod tests {
         ));
         assert!(sql_command_result("CREATE OR TABLE bad (id INT)").is_err());
         assert!(sql_command_result("DROP MATERIALIZED TABLE bad").is_err());
-
         assert!(matches!(
             expr("ATTACH POLICY 'readonly' TO USER tenant1.alice"),
             QueryExpr::AttachPolicy { policy_id, .. } if policy_id == "readonly"
@@ -1381,7 +1308,6 @@ mod tests {
         ));
         assert!(parse_frontend("MIGRATE OTHER").is_err());
     }
-
     #[test]
     fn parse_frontend_rejects_trailing_tokens() {
         let err = parse_frontend("SET TENANT 'acme' junk")
@@ -1698,7 +1624,6 @@ impl SqlStatement {
             }
         }
     }
-
     pub fn into_query_expr(self) -> QueryExpr {
         self.into_command().into_query_expr()
     }
@@ -1838,7 +1763,6 @@ impl SqlCommand {
             SqlCommand::ExplainMigration(q) => QueryExpr::ExplainMigration(q),
         }
     }
-
     pub fn into_statement(self) -> SqlStatement {
         match self {
             SqlCommand::Select(query) => SqlStatement::Query(SqlQuery::Select(query)),
@@ -2039,7 +1963,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_events_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect_ident()?;
         if self.consume_ident_ci("STATUS")? {
@@ -2074,24 +1997,20 @@ impl<'a> Parser<'a> {
             }
             return Ok(QueryExpr::Table(query));
         }
-
         crate::bail_if!(
             !self.consume_ident_ci("BACKFILL")?,
             ParseError::expected(vec!["BACKFILL", "STATUS"], self.peek(), self.position(),)
         );
-
         if self.consume_ident_ci("STATUS")? {
             let collection = self.parse_collection_name()?;
             return Ok(QueryExpr::EventsBackfillStatus { collection });
         }
-
         let collection = self.parse_collection_name()?;
         let where_filter = if self.consume(&Token::Where)? {
             Some(self.parse_filter_text()?)
         } else {
             None
         };
-
         self.expect(Token::To)?;
         let target_queue = self.parse_collection_name()?;
         let limit = if self.consume(&Token::Limit)? {
@@ -2099,7 +2018,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         Ok(QueryExpr::EventsBackfill(EventsBackfillQuery {
             collection,
             where_filter,
@@ -2107,7 +2025,6 @@ impl<'a> Parser<'a> {
             limit,
         }))
     }
-
     pub(crate) fn parse_fdw_options_clause(&mut self) -> Result<Vec<(String, String)>, ParseError> {
         if !self.consume(&Token::Options)? {
             return Ok(Vec::new());
@@ -2131,14 +2048,12 @@ impl<'a> Parser<'a> {
         self.expect(Token::RParen)?;
         Ok(out)
     }
-
     pub fn parse_frontend_statement(&mut self) -> Result<FrontendStatement, ParseError> {
         self.enter_depth()?;
         let result = self.parse_frontend_statement_inner();
         self.exit_depth();
         result
     }
-
     fn parse_frontend_statement_inner(&mut self) -> Result<FrontendStatement, ParseError> {
         if self.starts_function_command()? {
             return self
@@ -2699,7 +2614,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_ranking_read(&mut self) -> Result<QueryExpr, ParseError> {
         let head = self.expect_ident()?;
         if head.eq_ignore_ascii_case("RANK") {
@@ -2724,7 +2638,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_rank_after_rank(&mut self, approximate: bool) -> Result<QueryExpr, ParseError> {
         if self.consume(&Token::Of)? {
             let entity_id = self.parse_u64_slot("rank entity id")?;
@@ -2737,7 +2650,6 @@ impl<'a> Parser<'a> {
                 QueryExpr::RankOf(query)
             });
         }
-
         if !approximate && self.consume(&Token::Range)? {
             let lo = self.parse_positive_u64_slot("rank range lower bound")?;
             self.expect(Token::To)?;
@@ -2754,7 +2666,6 @@ impl<'a> Parser<'a> {
             let ranking = self.expect_ident()?;
             return Ok(QueryExpr::RankRange(RankRangeQuery { ranking, lo, hi }));
         }
-
         Err(ParseError::expected(
             if approximate {
                 vec!["OF"]
@@ -2765,13 +2676,11 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_zrank(&mut self) -> Result<QueryExpr, ParseError> {
         let ranking = self.expect_ident()?;
         let entity_id = self.parse_u64_slot("ZRANK entity id")?;
         Ok(QueryExpr::RankOf(RankOfQuery { ranking, entity_id }))
     }
-
     fn parse_zrange(&mut self) -> Result<QueryExpr, ParseError> {
         let ranking = self.expect_ident()?;
         let start = self.parse_u64_slot("ZRANGE start")?;
@@ -2791,7 +2700,6 @@ impl<'a> Parser<'a> {
             hi: stop + 1,
         }))
     }
-
     fn parse_positive_u64_slot(&mut self, field: &'static str) -> Result<u64, ParseError> {
         let value = self.parse_u64_slot(field)?;
         crate::bail_if!(
@@ -2800,7 +2708,6 @@ impl<'a> Parser<'a> {
         );
         Ok(value)
     }
-
     fn parse_u64_slot(&mut self, field: &'static str) -> Result<u64, ParseError> {
         let pos = self.position();
         crate::bail_if!(
@@ -2913,11 +2820,9 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     pub fn parse_sql_statement(&mut self) -> Result<SqlStatement, ParseError> {
         self.parse_sql_command().map(SqlCommand::into_statement)
     }
-
     fn parse_fork_store_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.advance()?;
         crate::bail_if!(
@@ -2937,7 +2842,6 @@ impl<'a> Parser<'a> {
         };
         Ok(SqlCommand::ForkStore(ForkStoreQuery { name, at_lsn }))
     }
-
     fn parse_promote_fork_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.advance()?;
         crate::bail_if!(
@@ -2947,7 +2851,6 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         Ok(SqlCommand::PromoteFork(PromoteForkQuery { name }))
     }
-
     fn parse_dotted_admin_path(&mut self, lowercase: bool) -> Result<String, ParseError> {
         let head = self.collection_name_segment(true)?;
         let path = self.finish_collection_name(head, false)?;
@@ -2957,7 +2860,6 @@ impl<'a> Parser<'a> {
             path
         })
     }
-
     fn normalize_secret_admin_path(path: String) -> String {
         if let Some(rest) = path.strip_prefix("red.secrets.") {
             format!("red.secret.{rest}")
@@ -2971,7 +2873,6 @@ impl<'a> Parser<'a> {
     fn parse_create_command(&mut self) -> Result<SqlCommand, ParseError> {
         let pos = self.position();
         self.advance()?;
-
         if self.consume_ident_ci("TEMP")? || self.consume_ident_ci("TEMPORARY")? {
             self.expect(Token::Table)?;
             let QueryExpr::CreateTable(table) =
@@ -3050,7 +2951,6 @@ impl<'a> Parser<'a> {
             or_replace || materialized,
             ParseError::expected(vec!["VIEW"], self.peek(), self.position(),)
         );
-
         if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("USER")) {
             let stmt = self.parse_create_user_statement()?;
             Ok(SqlCommand::CreateUser(stmt))
@@ -3233,7 +3133,6 @@ impl<'a> Parser<'a> {
             }
             let name = self.expect_ident()?;
             self.expect(Token::On)?;
-
             let (target_kind, table) = {
                 use crate::ast::PolicyTargetKind;
                 let kw = match self.peek() {
@@ -3260,7 +3159,6 @@ impl<'a> Parser<'a> {
                     (PolicyTargetKind::Table, coll)
                 }
             };
-
             let action = if self.consume(&Token::For)? {
                 let a = match self.peek() {
                     Token::Select => {
@@ -3289,19 +3187,16 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-
             let role = if self.consume(&Token::To)? {
                 Some(self.expect_ident()?)
             } else {
                 None
             };
-
             self.expect(Token::Using)?;
             self.expect(Token::LParen)?;
             let filter = self.parse_filter()?;
             let source_sql = Some(self.source_through_current_token().into());
             self.expect(Token::RParen)?;
-
             Ok(SqlCommand::CreatePolicy(CreatePolicyQuery {
                 source_sql,
                 name,
@@ -3432,7 +3327,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     pub fn parse_sql_command(&mut self) -> Result<SqlCommand, ParseError> {
         self.enter_depth()?;
         let result = self.parse_sql_command_inner();
@@ -3477,7 +3371,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
     fn parse_sql_command_inner(&mut self) -> Result<SqlCommand, ParseError> {
         if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("MERGE"))
             && matches!(self.peek_next()?, Token::Into)
@@ -3634,7 +3527,6 @@ impl<'a> Parser<'a> {
                     materialized,
                     ParseError::expected(vec!["VIEW"], self.peek(), self.position(),)
                 );
-
                 if self.consume_ident_ci("FORK")? {
                     let if_exists = self.match_if_exists()?;
                     let name = self.expect_ident()?;
@@ -3959,7 +3851,6 @@ impl<'a> Parser<'a> {
                     !self.consume_ident_ci("STATUS")?,
                     ParseError::expected(vec!["STATUS"], self.peek(), self.position(),)
                 );
-
                 let mut query = TableQuery::new("red.subscriptions");
                 let collection = match self.peek().clone() {
                     Token::Ident(name) => {
@@ -4528,7 +4419,6 @@ impl<'a> Parser<'a> {
                 let table = self.parse_collection_name()?;
                 self.expect(Token::From)?;
                 let path = self.parse_string()?;
-
                 let mut delimiter: Option<char> = None;
                 let mut has_header = false;
                 let format = CopyFormat::Csv;
@@ -4582,7 +4472,6 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-
                 Ok(SqlCommand::CopyFrom(CopyFromQuery {
                     table,
                     path,

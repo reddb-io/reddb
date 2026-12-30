@@ -138,7 +138,6 @@ fn copy_released_database(path: &std::path::Path) {
 #[test]
 fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
-
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.rdb");
     copy_released_database(&path);
@@ -159,7 +158,6 @@ fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
             })
             .collect::<Vec<_>>()
     };
-
     let db = open();
     let prior = read(&db);
     assert_eq!(prior.len(), 1);
@@ -179,7 +177,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
     use reddb_server::api::DurabilityMode;
     use reddb_server::{RedDBOptions, RedDBRuntime};
     use std::process::Command;
-
     const CHILD: &str = "REDDB_PRIMITIVE_RECOVERY_CHILD";
     const COMMITTED: &str =
         "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')";
@@ -187,7 +184,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         "INSERT INTO events (id,uid) VALUES (9,'00112233-4455-6677-8899-aabbccddeeff')";
     const LOOKUP: &str =
         "SELECT id,uid FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' ORDER BY id";
-
     if let Ok(mode) = std::env::var(CHILD) {
         let durability = match mode.as_str() {
             "strict" => DurabilityMode::Strict,
@@ -209,7 +205,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         assert_eq!(db.exec(LOOKUP).result.records.len(), 3);
         std::process::exit(77);
     }
-
     for mode in ["strict", "grouped"] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.rdb");
@@ -257,7 +252,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
 #[test]
 fn wide_integer_and_multilingual_columns_survive_reopen() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
-
     let directory = tempfile::tempdir().unwrap();
     let options = RedDBOptions::persistent(directory.path().join("values.rdb"));
     let db = RedDBRuntime::with_options(options.clone()).unwrap();

@@ -33,7 +33,6 @@ impl SelectStep {
             pop: Pop::Last,
         }
     }
-
     pub fn with_pop(select_labels: Vec<String>, pop: Pop) -> Self {
         Self {
             id: format!("select_{:?}_{}", pop, select_labels.join("_")),
@@ -42,7 +41,6 @@ impl SelectStep {
             pop,
         }
     }
-
     pub fn select_labels(&self) -> &[String] {
         &self.select_labels
     }
@@ -50,13 +48,11 @@ impl SelectStep {
 
 impl Step for SelectStep {
     super::step_common_methods!("SelectStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::Path, TraverserRequirement::Labels];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_value = self.map(&traverser);
         if new_value.is_null() {
@@ -65,7 +61,6 @@ impl Step for SelectStep {
             StepResult::emit_one(traverser.clone_with_value(new_value))
         }
     }
-
     fn reset(&mut self) {}
 }
 
@@ -123,7 +118,6 @@ impl ProjectStep {
             keys,
         }
     }
-
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
@@ -131,16 +125,13 @@ impl ProjectStep {
 
 impl Step for ProjectStep {
     super::step_common_methods!("ProjectStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_value = self.map(&traverser);
         StepResult::emit_one(traverser.clone_with_value(new_value))
     }
-
     fn reset(&mut self) {}
 }
 
@@ -156,7 +147,6 @@ impl MapStep for ProjectStep {
                 }
             }
         }
-
         TraverserValue::Map(result)
     }
 }
@@ -184,17 +174,14 @@ impl Default for PathStep {
 
 impl Step for PathStep {
     super::step_common_methods!("PathStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Path];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_value = self.map(&traverser);
         StepResult::emit_one(traverser.clone_with_value(new_value))
     }
-
     fn reset(&mut self) {}
 }
 
@@ -225,7 +212,6 @@ impl ValueMapStep {
             with_tokens: false,
         }
     }
-
     pub fn with_keys(keys: Vec<String>) -> Self {
         Self {
             id: format!("valueMap_{}", keys.join("_")),
@@ -234,7 +220,6 @@ impl ValueMapStep {
             with_tokens: false,
         }
     }
-
     pub fn with_tokens(mut self) -> Self {
         self.with_tokens = true;
         self
@@ -249,23 +234,19 @@ impl Default for ValueMapStep {
 
 impl Step for ValueMapStep {
     super::step_common_methods!("ValueMapStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_value = self.map(&traverser);
         StepResult::emit_one(traverser.clone_with_value(new_value))
     }
-
     fn reset(&mut self) {}
 }
 
 impl MapStep for ValueMapStep {
     fn map(&self, traverser: &Traverser) -> TraverserValue {
         let mut result = HashMap::new();
-
         match traverser.value() {
             TraverserValue::Vertex(id) if self.with_tokens => {
                 result.insert("@id".to_string(), json!(id));
@@ -292,7 +273,6 @@ impl MapStep for ValueMapStep {
             }
             _ => {}
         }
-
         TraverserValue::Map(result)
     }
 }
@@ -320,16 +300,13 @@ impl Default for IdStep {
 
 impl Step for IdStep {
     super::step_common_methods!("IdStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_value = self.map(&traverser);
         StepResult::emit_one(traverser.clone_with_value(new_value))
     }
-
     fn reset(&mut self) {}
 }
 
@@ -366,16 +343,13 @@ impl Default for LabelStep {
 
 impl Step for LabelStep {
     super::step_common_methods!("LabelStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let new_value = self.map(&traverser);
         StepResult::emit_one(traverser.clone_with_value(new_value))
     }
-
     fn reset(&mut self) {}
 }
 
@@ -411,18 +385,15 @@ impl Default for CountStep {
 
 impl Step for CountStep {
     super::step_common_methods!("CountStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::Barrier, TraverserRequirement::Bulk];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let count = traverser.bulk();
         StepResult::emit_one(traverser.clone_with_value(TraverserValue::Integer(count as i64)))
     }
-
     fn reset(&mut self) {}
 }
 
@@ -435,65 +406,52 @@ impl MapStep for CountStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_select_single() {
         let step = SelectStep::new(vec!["a".to_string()]);
         assert_eq!(step.select_labels(), &["a"]);
         assert_eq!(step.name(), "SelectStep");
     }
-
     #[test]
     fn test_select_multiple() {
         let step = SelectStep::new(vec!["a".to_string(), "b".to_string()]);
         assert_eq!(step.select_labels().len(), 2);
     }
-
     #[test]
     fn test_project_step() {
         let step = ProjectStep::new(vec!["name".to_string(), "age".to_string()]);
         assert_eq!(step.keys().len(), 2);
     }
-
     #[test]
     fn test_path_step() {
         let step = PathStep::new();
         assert_eq!(step.name(), "PathStep");
-
         let mut traverser = Traverser::new("v1");
         traverser.enable_path();
-
         let result = step.map(&traverser);
         assert!(matches!(result, TraverserValue::Path(_)));
     }
-
     #[test]
     fn test_value_map_step() {
         let step = ValueMapStep::new().with_tokens();
         assert_eq!(step.name(), "ValueMapStep");
-
         let traverser = Traverser::new("v1");
         let result = step.map(&traverser);
-
         if let TraverserValue::Map(map) = result {
             assert!(map.contains_key("@id"));
             assert!(map.contains_key("@type"));
         }
     }
-
     #[test]
     fn test_id_step() {
         let step = IdStep::new();
-
         let traverser = Traverser::new("vertex123");
         let result = step.map(&traverser);
         assert!(matches!(result, TraverserValue::String(id) if id == "vertex123"));
     }
-
     #[test]
     fn test_label_step() {
         let step = LabelStep::new();
-
         let edge = TraverserValue::Edge {
             id: "e1".to_string(),
             source: "v1".to_string(),
@@ -504,14 +462,11 @@ mod tests {
         let result = step.map(&traverser);
         assert!(matches!(result, TraverserValue::String(l) if l == "knows"));
     }
-
     #[test]
     fn test_count_step() {
         let step = CountStep::new();
-
         let mut traverser = Traverser::new("v1");
         traverser.set_bulk(5);
-
         let result = step.map(&traverser);
         assert!(matches!(result, TraverserValue::Integer(5)));
     }

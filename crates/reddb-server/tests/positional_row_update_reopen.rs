@@ -87,7 +87,6 @@ fn assert_platform_row_is_indexed(runtime: &RedDBRuntime, expected_status: &str)
             .as_text(),
         Some(expected_status)
     );
-
     for query in [
         "SELECT id,status FROM databases WHERE id = '566bf064-849b-4233-8ea5-78f13734e28b'",
         "SELECT id,status FROM databases WHERE org_id = '699e23ba-bf9a-4974-9979-10147e782c48'",
@@ -111,7 +110,6 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
         row.get("id").and_then(|value| value.as_text()) == Some(LONG_ENGINE_ROLLOUT_ID)
             && row.get("status").and_then(|value| value.as_text()) == Some(expected_status)
     }));
-
     let equality = runtime.exec_params(
         "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
         &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
@@ -123,7 +121,6 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
             .and_then(|value| value.as_text()),
         Some(expected_status)
     );
-
     let literal = runtime.exec(&format!(
         "SELECT id,status FROM database_engine_rollouts WHERE id = '{LONG_ENGINE_ROLLOUT_ID}'"
     ));
@@ -134,7 +131,6 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
             .and_then(|value| value.as_text()),
         Some(expected_status)
     );
-
     let range = runtime.exec(
         "SELECT id,status FROM database_engine_rollouts \
              WHERE id >= 'er_' AND id < 'es_' ORDER BY id",
@@ -149,7 +145,6 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
 fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("platform.rdb");
-
     {
         let runtime = open(&path, true);
         runtime.checkpoint().expect("");
@@ -194,7 +189,6 @@ fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
 fn cold_non_indexed_update_preserves_platform_btree_lookups() {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("platform.rdb");
-
     {
         let runtime = open(&path, true);
         runtime.checkpoint().expect("");

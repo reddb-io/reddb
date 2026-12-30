@@ -119,7 +119,6 @@ fn assert_limits(runtime: &RedDBRuntime, when: &str) {
                 assert_eq!(found.len(), all.len().saturating_sub(offset).min(limit));
                 assert_eq!(distinct.len(), found.len());
                 assert!(distinct.is_subset(&matching));
-
                 let sql = format!("{select} ORDER BY a DESC {window}");
                 let expected: Vec<i64> =
                     all.iter().rev().skip(offset).take(limit).copied().collect();

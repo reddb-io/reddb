@@ -17,21 +17,17 @@ pub(crate) fn query_explain_json(
     universal_mode: bool,
 ) -> JsonValue {
     let mut object = Map::new();
-
     if include_ok {
         object.insert("ok".to_string(), JsonValue::Bool(true));
     }
-
     object.insert("query".to_string(), JsonValue::String(result.query.clone()));
     object.insert("mode".to_string(), JsonValue::String(mode.to_string()));
-
     if let Some(capability) = capability {
         object.insert(
             "capability".to_string(),
             JsonValue::String(capability.to_string()),
         );
     }
-
     object.insert(
         "statement".to_string(),
         JsonValue::String(result.statement.to_string()),
@@ -40,7 +36,6 @@ pub(crate) fn query_explain_json(
         "is_universal".to_string(),
         JsonValue::Bool(result.is_universal),
     );
-
     object.insert(
         "cost".to_string(),
         crate::json!({

@@ -34,13 +34,11 @@ fn commit_and_log_linear_history() {
     let c1 = vcs(&rt).commit(commit_input(1, "first")).expect("");
     let c2 = vcs(&rt).commit(commit_input(1, "second")).expect("");
     let c3 = vcs(&rt).commit(commit_input(1, "third")).expect("");
-
     assert_eq!(c1.height, 0);
     assert_eq!(c2.height, 1);
     assert_eq!(c3.height, 2);
     assert_eq!(c2.parents, vec![c1.hash.clone()]);
     assert_eq!(c3.parents, vec![c2.hash.clone()]);
-
     let log = vcs(&rt)
         .log(LogInput {
             connection_id: 1,
@@ -57,7 +55,6 @@ fn commit_and_log_linear_history() {
 fn branches_and_checkout() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "root")).unwrap();
-
     let feature = vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "feature-x".to_string(),
@@ -67,12 +64,10 @@ fn branches_and_checkout() {
         .expect("");
     assert_eq!(feature.name, "refs/heads/feature-x");
     assert_eq!(feature.target, c1.hash);
-
     let branches = vcs(&rt).branch_list().expect("");
     let names: Vec<String> = branches.iter().map(|r| r.name.clone()).collect();
     assert!(names.contains(&"refs/heads/main".to_string()));
     assert!(names.contains(&"refs/heads/feature-x".to_string()));
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -80,7 +75,6 @@ fn branches_and_checkout() {
             force: false,
         })
         .expect("");
-
     let c2 = vcs(&rt).commit(commit_input(1, "on-feature")).unwrap();
     assert_eq!(c2.parents, vec![c1.hash.clone()]);
     let refs = vcs(&rt).branch_list().unwrap();
@@ -113,7 +107,6 @@ fn tags_pin_commits() {
         .expect("");
     assert_eq!(tag.name, "refs/tags/v1.0");
     assert_eq!(tag.target, c1.hash);
-
     let tags = vcs(&rt).tag_list().unwrap();
     assert!(tags.iter().any(|r| r.name == "refs/tags/v1.0"));
 }
@@ -137,7 +130,6 @@ fn resolve_as_of_by_snapshot_and_commit_and_branch() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "c1")).unwrap();
     let c2 = vcs(&rt).commit(commit_input(1, "c2")).unwrap();
-
     assert_eq!(
         vcs(&rt)
             .resolve_as_of(AsOfSpec::Commit(c1.hash.clone()))
@@ -189,7 +181,6 @@ fn lca_finds_common_ancestor() {
         })
         .unwrap();
     let c3 = vcs(&rt).commit(commit_input(2, "main-1")).unwrap();
-
     let lca = vcs(&rt).lca(&c2.hash, &c3.hash).unwrap();
     assert_eq!(lca, Some(c1.hash));
 }
@@ -229,12 +220,10 @@ fn fast_forward_merge_advances_branch() {
             author: author(),
         })
         .expect("");
-
     assert!(outcome.fast_forward);
     assert!(outcome.is_clean());
     let merged = outcome.merge_commit.unwrap();
     assert_eq!(merged.hash, c3.hash);
-
     let branches = vcs(&rt).branch_list().unwrap();
     let main_target = branches
         .iter()
@@ -266,7 +255,6 @@ fn non_fast_forward_merge_creates_commit_without_pending_state() {
         })
         .unwrap();
     let _a1 = vcs(&rt).commit(commit_input(1, "alpha-1")).unwrap();
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -275,7 +263,6 @@ fn non_fast_forward_merge_creates_commit_without_pending_state() {
         })
         .unwrap();
     let _m1 = vcs(&rt).commit(commit_input(1, "main-1")).unwrap();
-
     let outcome = vcs(&rt)
         .merge(MergeInput {
             connection_id: 1,
@@ -284,7 +271,6 @@ fn non_fast_forward_merge_creates_commit_without_pending_state() {
             author: author(),
         })
         .expect("");
-
     assert!(!outcome.fast_forward);
     let merge_commit = outcome.merge_commit.expect("");
     assert_eq!(merge_commit.parents.len(), 2);
@@ -310,7 +296,6 @@ fn ff_only_strategy_refuses_non_ff() {
         })
         .unwrap();
     let _a = vcs(&rt).commit(commit_input(1, "alpha-1")).unwrap();
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -319,7 +304,6 @@ fn ff_only_strategy_refuses_non_ff() {
         })
         .unwrap();
     let _m = vcs(&rt).commit(commit_input(1, "main-1")).unwrap();
-
     let err = vcs(&rt)
         .merge(MergeInput {
             connection_id: 1,
@@ -342,7 +326,6 @@ fn reset_soft_moves_branch_back() {
     let c1 = vcs(&rt).commit(commit_input(1, "c1")).unwrap();
     let _c2 = vcs(&rt).commit(commit_input(1, "c2")).unwrap();
     let _c3 = vcs(&rt).commit(commit_input(1, "c3")).unwrap();
-
     vcs(&rt)
         .reset(ResetInput {
             connection_id: 1,
@@ -350,7 +333,6 @@ fn reset_soft_moves_branch_back() {
             mode: ResetMode::Soft,
         })
         .expect("");
-
     let status = vcs(&rt).status(StatusInput { connection_id: 1 }).expect("");
     assert_eq!(status.head_commit.as_deref(), Some(c1.hash.as_str()));
     let branches = vcs(&rt).branch_list().unwrap();

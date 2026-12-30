@@ -93,10 +93,8 @@ fn text_vector_search_routes_through_local_provider_when_default_provider_is_loc
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
-
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'match-a')",
@@ -105,16 +103,13 @@ fn text_vector_search_routes_through_local_provider_when_default_provider_is_loc
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'match-b')",
     );
-
     let result = exec(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 1",
     );
-
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "match-a");
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -129,13 +124,11 @@ fn text_vector_search_with_local_provider_fails_on_missing_model() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
     );
-
     let err = exec_err(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'whatever' LIMIT 1",
@@ -143,7 +136,6 @@ fn text_vector_search_with_local_provider_fails_on_missing_model() {
     let message = format!("{err:?}");
     assert!(matches!(err, RedDBError::NotFound(_)));
     assert!(message.contains("nope") && message.contains("not registered"));
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -158,7 +150,6 @@ fn text_vector_search_with_local_provider_fails_on_dimension_mismatch() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0, 0.0, 0.0],
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "wide", 4);
     exec(
@@ -169,7 +160,6 @@ fn text_vector_search_with_local_provider_fails_on_dimension_mismatch() {
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
     );
-
     let err = exec_err(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'whatever' LIMIT 1",
@@ -177,7 +167,6 @@ fn text_vector_search_with_local_provider_fails_on_dimension_mismatch() {
     let message = format!("{err:?}");
     assert!(matches!(err, RedDBError::Query(_)));
     assert!(message.contains("dimension mismatch"));
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -192,7 +181,6 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     let payload = r#"{"name":"pending","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":2,"status":"registered","pull_policy":"never"}"#;
     rt.db()
@@ -202,12 +190,10 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
             &reddb::json::Value::String(payload.to_string()),
         )
         .expect("");
-
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
     );
-
     let err = exec_err(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'whatever' LIMIT 1",
@@ -217,6 +203,5 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
     assert!(!message.to_ascii_lowercase().contains("openai"));
     assert!(!message.to_ascii_lowercase().contains("huggingface"));
     assert!(message.contains("/ai/models/pending/pull"));
-
     clear_local_embedding_backend_for_tests();
 }

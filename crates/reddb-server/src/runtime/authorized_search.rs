@@ -27,7 +27,6 @@ impl AuthorizedSearch {
             tenant = ?scope.effective_scope(),
         );
         let _enter = span.enter();
-
         let visible = require_visible(scope, "SEARCH SIMILAR")?;
         if !visible.contains(collection) {
             warn!(
@@ -61,7 +60,6 @@ impl AuthorizedSearch {
             tenant = ?scope.effective_scope(),
         );
         let _enter = span.enter();
-
         let visible = require_visible(scope, "SEARCH TEXT")?;
         let constrained = constrain_collections(collections, visible);
         if let Some(ref c) = constrained {
@@ -84,7 +82,6 @@ impl AuthorizedSearch {
             )
         })
     }
-
     pub(crate) fn execute_context(
         runtime: &RedDBRuntime,
         scope: &dyn ReadFrame,
@@ -95,7 +92,6 @@ impl AuthorizedSearch {
             tenant = ?scope.effective_scope(),
         );
         let _enter = span.enter();
-
         let visible = require_visible(scope, "SEARCH CONTEXT")?;
         input.collections = constrain_collections(input.collections, visible);
         if let Some(ref c) = input.collections {
@@ -110,7 +106,6 @@ impl AuthorizedSearch {
             bounded.sort();
             input.collections = Some(bounded);
         }
-
         let mut result = with_read_frame(runtime, scope, || runtime.search_context(input))?;
         post_filter_context_result(&mut result, visible);
         Ok(result)
@@ -152,7 +147,6 @@ fn post_filter_context_result(result: &mut ContextSearchResult, allowed: &HashSe
     result
         .connections
         .retain(|c| visible_ids.contains(&c.from_id) && visible_ids.contains(&c.to_id));
-
     result.summary.total_entities = result.tables.len()
         + result.graph.nodes.len()
         + result.graph.edges.len()
@@ -204,15 +198,12 @@ mod tests {
     use crate::auth::Role;
     use crate::runtime::statement_frame::test_support::FakeReadFrame;
     use crate::runtime::RedDBRuntime;
-
     fn rt() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     fn set(items: &[&str]) -> HashSet<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
-
     #[test]
     fn execute_similar_refuses_without_scope() {
         let rt = rt();
@@ -221,7 +212,6 @@ mod tests {
             .expect_err("refuses without scope");
         assert!(format!("{err}").contains("requires an authenticated scope"));
     }
-
     #[test]
     fn execute_similar_refuses_collection_outside_scope() {
         let rt = rt();
@@ -230,7 +220,6 @@ mod tests {
             .expect_err("refuses out-of-scope collection");
         assert!(format!("{err}").contains("not in the caller's visible scope"));
     }
-
     #[test]
     fn execute_context_refuses_without_scope() {
         let rt = rt();
@@ -246,7 +235,6 @@ mod tests {
         .expect_err("refuses without scope");
         assert!(format!("{err}").contains("requires an authenticated scope"));
     }
-
     #[test]
     fn constrain_collections_drops_out_of_scope_items() {
         let visible = set(&["a", "b"]);
@@ -265,7 +253,6 @@ mod tests {
     use crate::storage::unified::entity::{EntityData, EntityKind, RowData, UnifiedEntity};
     use crate::storage::unified::EntityId;
     use proptest::prelude::*;
-
     fn fake_entity(id: u64, collection: &str) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(id),
@@ -276,7 +263,6 @@ mod tests {
             EntityData::Row(RowData::new(Vec::new())),
         )
     }
-
     fn fake_ctx_entity(id: u64, collection: &str) -> ContextEntity {
         ContextEntity {
             entity: fake_entity(id, collection),
@@ -285,7 +271,6 @@ mod tests {
             collection: collection.to_string(),
         }
     }
-
     fn empty_summary() -> ContextSummary {
         ContextSummary {
             total_entities: 0,
@@ -299,7 +284,6 @@ mod tests {
             entities_reindexed: 0,
         }
     }
-
     fn build_result(rows: &[(u64, &str)]) -> ContextSearchResult {
         let entities: Vec<ContextEntity> =
             rows.iter().map(|(id, c)| fake_ctx_entity(*id, c)).collect();
@@ -321,7 +305,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
         #[test]
@@ -362,7 +345,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn tenant_a_cannot_see_tenant_b_collection() {
         let rt = rt();
@@ -371,7 +353,6 @@ mod tests {
             .expect_err("tenant-A scope must refuse tenant-B collection");
         assert!(format!("{err}").contains("not in the caller's visible scope"));
     }
-
     #[test]
     fn search_context_refuses_all_out_of_scope_collections() {
         let rt = rt();
@@ -389,7 +370,6 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("no requested collection is in the caller's visible scope"));
     }
-
     #[test]
     fn auth_cache_stats_are_exposed_via_authstore() {
         use crate::auth::store::AuthStore;
@@ -415,13 +395,11 @@ mod tests {
         assert!(stats2.hits >= 1);
         let _ = stats2.hit_rate();
     }
-
     #[test]
     fn visible_collections_cache_keeps_principals_separate() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
         use crate::auth::store::AuthStore;
         use crate::auth::{AuthConfig, UserId};
-
         let store = AuthStore::new(AuthConfig::default());
         store.create_user("admin", "p", Role::Admin).unwrap();
         store.create_user("alice", "p", Role::Read).unwrap();
@@ -437,11 +415,9 @@ mod tests {
                 None,
             )
             .expect("");
-
         let collections = vec!["orders".to_string()];
         let alice = store.visible_collections_for_scope(None, Role::Read, "alice", &collections);
         let bob = store.visible_collections_for_scope(None, Role::Read, "bob", &collections);
-
         assert!(alice.contains("orders"));
         assert!(!bob.contains("orders"));
     }
@@ -457,7 +433,6 @@ mod frame_regression_tests {
     use crate::runtime::statement_frame::test_support::FakeReadFrame;
     use crate::storage::unified::entity::EntityData;
     use reddb_types::Value;
-
     fn text(runtime: &RedDBRuntime, frame: &dyn ReadFrame, limit: usize) -> Vec<String> {
         let result = AuthorizedSearch::execute_text(
             runtime,
@@ -485,7 +460,6 @@ mod frame_regression_tests {
             })
             .collect()
     }
-
     fn as_admin(runtime: &RedDBRuntime, statements: &[&str]) {
         crate::runtime::masking::tests::as_user("admin", Role::Admin, || {
             for sql in statements {
@@ -493,14 +467,12 @@ mod frame_regression_tests {
             }
         });
     }
-
     fn analyst_finds_one(runtime: &RedDBRuntime, sql: &str) {
         let found = crate::runtime::masking::tests::as_user("analyst", Role::Read, || {
             runtime.execute_query(sql)
         });
         assert_eq!(found.expect(sql).result.records.len(), 1, "{sql}");
     }
-
     #[test]
     fn a_table_created_after_a_search_can_be_searched_at_once() {
         let (runtime, _auth) = crate::runtime::masking::tests::setup_auth_runtime();
@@ -523,7 +495,6 @@ mod frame_regression_tests {
             "SEARCH SIMILAR [1.0, 0.0] COLLECTION new_vectors LIMIT 1",
         );
     }
-
     #[test]
     fn a_table_that_takes_the_place_of_a_dropped_collection_can_be_searched_at_once() {
         for (create, drop) in [
@@ -559,7 +530,6 @@ mod frame_regression_tests {
             analyst_finds_one(&runtime, "SEARCH TEXT 'needle' COLLECTION new_notes");
         }
     }
-
     #[test]
     fn search_text_uses_frame_allowlist_and_identity_before_limit() {
         let rt = RedDBRuntime::mem();
@@ -605,7 +575,6 @@ mod frame_regression_tests {
         )
         .is_err());
     }
-
     #[test]
     fn search_text_reads_frame_snapshot_even_after_committed_update() {
         let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -618,7 +587,6 @@ mod frame_regression_tests {
         frame.snapshot = rt.current_snapshot();
         assert_eq!(text(&rt, &frame, 10), ["needle new"]);
     }
-
     #[test]
     fn search_similar_filters_policy_before_topk_and_uses_frame_identity() {
         let rt = RedDBRuntime::mem();

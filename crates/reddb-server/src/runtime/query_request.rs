@@ -57,10 +57,8 @@ impl ParamValue {
     pub(crate) fn from_json_bytes(input: &[u8]) -> Result<Self, String> {
         crate::json::canonicalize_v1(input).map(Self::Json)
     }
-
     pub fn decode_json(value: &crate::json::Value) -> Result<Self, String> {
         use crate::json::Value as JsonValue;
-
         match value {
             JsonValue::Null => Ok(Self::Null),
             JsonValue::Bool(value) => Ok(Self::Bool(*value)),
@@ -145,7 +143,6 @@ impl ParamValue {
             }
         }
     }
-
     pub fn decode_json_lossy(value: &crate::json::Value) -> Self {
         if let (crate::json::Value::Number(_), Some(whole)) = (value, json_i64(value)) {
             return Self::Int64(whole);
@@ -187,7 +184,6 @@ impl QueryRequest {
             pinned: false,
         }
     }
-
     pub fn prepared(prepared_id: PreparedId, params: Vec<ParamValue>) -> Self {
         Self {
             source: QuerySource::Prepared(prepared_id),
@@ -196,12 +192,10 @@ impl QueryRequest {
             pinned: false,
         }
     }
-
     pub(crate) fn pinned(mut self) -> Self {
         self.pinned = true;
         self
     }
-
     pub fn with_commit_policy(mut self, commit_policy: crate::replication::CommitPolicy) -> Self {
         self.commit_policy = Some(commit_policy);
         self
@@ -215,7 +209,6 @@ impl PreparedId {
     pub const fn from_raw(value: u64) -> Self {
         Self(value)
     }
-
     pub const fn into_raw(self) -> u64 {
         self.0
     }
@@ -260,14 +253,12 @@ impl PreparedRegistry {
                 .expect("invariant: DEFAULT_PREPARED_CAPACITY is non-zero"),
         )
     }
-
     pub fn with_capacity(capacity: usize) -> RedDBResult<Self> {
         let capacity = NonZeroUsize::new(capacity).ok_or_else(|| {
             RedDBError::invalid_op("prepared registry capacity must be greater than zero")
         })?;
         Ok(Self::with_nonzero_capacity(capacity))
     }
-
     fn with_nonzero_capacity(capacity: NonZeroUsize) -> Self {
         Self {
             statements: parking_lot::RwLock::new(BTreeMap::new()),
@@ -278,14 +269,12 @@ impl PreparedRegistry {
             capacity,
         }
     }
-
     pub fn prepare(&self, runtime: &RedDBRuntime, sql: &str) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
         self.insert(runtime, sql, ParamBinding::UserPlaceholders, None)
     }
-
     pub fn prepare_auto_parameterized(
         &self,
         runtime: &RedDBRuntime,
@@ -294,7 +283,6 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, None)
     }
-
     pub(crate) fn prepare_for(
         &self,
         runtime: &RedDBRuntime,
@@ -304,7 +292,6 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, owner)
     }
-
     pub(crate) fn check_owner(
         &self,
         id: PreparedId,
@@ -317,7 +304,6 @@ impl PreparedRegistry {
             Err(not_found())
         }
     }
-
     fn plan(
         runtime: &RedDBRuntime,
         sql: &str,
@@ -359,7 +345,6 @@ impl PreparedRegistry {
             owner: None,
         })
     }
-
     fn insert(
         &self,
         runtime: &RedDBRuntime,
@@ -381,7 +366,6 @@ impl PreparedRegistry {
             parameter_count,
         })
     }
-
     fn current(&self, runtime: &RedDBRuntime, id: PreparedId) -> RedDBResult<PreparedStatement> {
         let mut statement = self.get(id)?;
         for _ in 0..MAX_REPLANS {
@@ -403,15 +387,12 @@ impl PreparedRegistry {
         }
         Err(RedDBError::Query(NEEDS_REPLAN.to_string()))
     }
-
     pub fn disable(&self) {
         self.enabled.store(false, Ordering::Release);
     }
-
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
     }
-
     pub(crate) fn reads_whole_rows(&self, id: PreparedId) -> bool {
         let statements = self.statements.read();
         let shape = statements.get(&id).map(|statement| &statement.shape);
@@ -420,7 +401,6 @@ impl PreparedRegistry {
                 .iter()
                 .any(|column| matches!(column, reddb_rql::ast::Projection::All)))
     }
-
     pub(crate) fn try_point_read(
         &self,
         runtime: &RedDBRuntime,
@@ -439,19 +419,16 @@ impl PreparedRegistry {
         }
         runtime.try_fast_param_indexed_lookup(&statement.sql, &[Value::from(param.clone())])
     }
-
     pub(crate) fn with_shape(&self, id: PreparedId, inspect: impl FnOnce(&QueryExpr)) {
         if let Some(statement) = self.statements.read().get(&id) {
             inspect(&statement.shape);
         }
     }
-
     pub(crate) fn insert_on_conflict_do_select(
         &self,
         id: PreparedId,
     ) -> Option<reddb_rql::ast::InsertQuery> {
         use reddb_rql::ast::OnConflictAction;
-
         let statements = self.statements.read();
         let QueryExpr::Insert(insert) = &statements.get(&id)?.shape else {
             return None;
@@ -462,23 +439,19 @@ impl PreparedRegistry {
             .filter(|clause| matches!(clause.action, OnConflictAction::DoSelect))?;
         Some(insert.clone())
     }
-
     pub fn ddl_epoch(&self, id: PreparedId) -> Option<u64> {
         self.statements
             .read()
             .get(&id)
             .map(|statement| statement.ddl_epoch)
     }
-
     #[cfg(test)]
     pub(crate) fn parse_count(&self) -> u64 {
         self.parse_count.load(Ordering::Relaxed)
     }
-
     pub fn release(&self, id: PreparedId) {
         self.statements.write().remove(&id);
     }
-
     fn get(&self, id: PreparedId) -> RedDBResult<PreparedStatement> {
         self.ensure_enabled()?;
         self.statements
@@ -487,7 +460,6 @@ impl PreparedRegistry {
             .cloned()
             .ok_or_else(not_found)
     }
-
     fn ensure_enabled(&self) -> RedDBResult<()> {
         if self.enabled.load(Ordering::Acquire) {
             Ok(())
@@ -566,7 +538,6 @@ impl BoundRequest {
             BoundStatement::Sql { .. } => None,
         }
     }
-
     pub(crate) fn names_a_scope(&self) -> bool {
         let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
             &self.statement;
@@ -583,7 +554,6 @@ impl<'a> QueryRequestExecutor<'a> {
     pub fn new(runtime: &'a RedDBRuntime, prepared: &'a PreparedRegistry) -> Self {
         Self { runtime, prepared }
     }
-
     pub fn bind(&self, request: QueryRequest) -> RedDBResult<BoundRequest> {
         let commit_policy = request.commit_policy;
         let params = request
@@ -690,12 +660,10 @@ impl<'a> QueryRequestExecutor<'a> {
             statement_kind,
         })
     }
-
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
         self.run_bound(bound)
             .and_then(|result| self.runtime.own_query_result(result))
     }
-
     fn run_bound(&self, bound: BoundRequest) -> RedDBResult<RuntimeQueryResult> {
         match &bound.statement {
             BoundStatement::Sql { sql, params, .. } => {
@@ -832,7 +800,6 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         Ok(result)
     }
-
     pub fn execute(&self, request: QueryRequest) -> RedDBResult<OwnedQueryResult> {
         self.execute_bound(self.bind(request)?)
     }
@@ -853,7 +820,6 @@ impl RedDBRuntime {
         let executor = QueryRequestExecutor::new(self, &prepared);
         executor.run_bound(executor.bind(QueryRequest::sql(sql, Vec::new()))?)
     }
-
     pub(crate) fn execute_client_query_under_commit_policy(
         &self,
         sql: &str,
@@ -864,7 +830,6 @@ impl RedDBRuntime {
         }
         self.execute_query_under_commit_policy(sql)
     }
-
     pub(crate) fn execute_client_query(&self, sql: &str) -> RedDBResult<super::RuntimeQueryResult> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.cluster_coordinator() {
@@ -877,7 +842,6 @@ impl RedDBRuntime {
         }
         self.execute_query(sql)
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn is_complete_local_read(
         &self,
@@ -897,7 +861,6 @@ impl RedDBRuntime {
             .iter()
             .all(|collection| cluster.has_copy_of_every_range(collection))
     }
-
     pub(crate) fn check_direct_write(&self) -> RedDBResult<()> {
         #[cfg(not(target_family = "wasm"))]
         if self.has_cluster_coordinator()
@@ -1167,7 +1130,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         }
         prev = b;
     }
-
     let mut pos = 0usize;
     let skip_ws = |pos: &mut usize| {
         while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
@@ -1386,7 +1348,6 @@ fn is_reserved_fast_select_keyword(ident: &str) -> bool {
 #[cfg(test)]
 mod fast_classify_tests {
     use super::*;
-
     fn slow_commit_statement_kind(sql: &str) -> RedDBResult<(bool, bool)> {
         let mut inner = sql;
         while let Some((_, statement)) = super::super::within_clause::try_strip_within_prefix(inner)
@@ -1419,7 +1380,6 @@ mod fast_classify_tests {
         );
         Ok((write, commit))
     }
-
     #[test]
     fn fast_pk_select_classifier_matches_full_parser_across_valid_and_adversarial_inputs() {
         let should_fast_accept = [
@@ -1443,7 +1403,6 @@ mod fast_classify_tests {
             commit_statement_kind(within_sql, None, 0).expect(""),
             slow_commit_statement_kind(within_sql).expect("")
         );
-
         let must_reject_to_full_parser = [
             "SELECT id, tenant_id, amount FROM m14_orders WHERE id = 123;",
             "SELECT id FROM t WHERE id = 1; DROP TABLE t",
@@ -1480,7 +1439,6 @@ mod fast_classify_tests {
             );
         }
     }
-
     #[test]
     fn a_vector_search_is_known_by_its_first_words() {
         let same_as_the_full_parser = [
@@ -1533,7 +1491,6 @@ mod fast_classify_tests {
             assert!(error.contains("Parse error"));
         }
     }
-
     #[test]
     fn fast_pk_select_on_published_8kib_overflow_rows_borrows_overflow_pages_with_zero_extra_clones(
     ) {
@@ -1576,7 +1533,6 @@ mod fast_classify_tests {
             );
         }
         runtime.checkpoint().expect("");
-
         let prepared = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &prepared);
         let inline_sql = "SELECT id, tag, payload FROM m14_ovf WHERE id = 3";
@@ -1597,7 +1553,6 @@ mod fast_classify_tests {
             warm_overflow.result.records[0].get("payload"),
             Some(&Value::Blob(overflow_payload.clone()))
         );
-
         let inline_clones_before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
         let inline_borrowed_before =
             reddb_engine::storage::page_cache::borrowed_page_stats_snapshot().borrowed_hits_total;
@@ -1617,7 +1572,6 @@ mod fast_classify_tests {
         let inline_borrowed = reddb_engine::storage::page_cache::borrowed_page_stats_snapshot()
             .borrowed_hits_total
             .saturating_sub(inline_borrowed_before);
-
         let overflow_clones_before =
             reddb_engine::storage::page_cache::owned_page_clone_hits_total();
         let overflow_borrowed_before =
@@ -1638,11 +1592,9 @@ mod fast_classify_tests {
         let overflow_borrowed = reddb_engine::storage::page_cache::borrowed_page_stats_snapshot()
             .borrowed_hits_total
             .saturating_sub(overflow_borrowed_before);
-
         assert_eq!(overflow_clones, inline_clones);
         assert!(overflow_borrowed >= inline_borrowed.saturating_add(32));
     }
-
     #[test]
     fn b114a_single_pass_batch_insert_skips_double_parse_and_preserves_policy_auth_rls_readonly_fallback(
     ) {
@@ -1700,14 +1652,12 @@ mod fast_classify_tests {
         runtime.exec("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)");
         let prepared = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &prepared);
-
         let payload_a = format!("rowA''café-東京-🚀-{}", "x".repeat(8192));
         let payload_b = format!("rowB-{}", "y".repeat(8192));
         let expected_a = payload_a.replace("''", "'");
         let batch_sql = format!(
             "INSERT INTO b114a_docs (id, note) VALUES (1, '{payload_a}'), (2, '{payload_b}')"
         );
-
         reset_b114a_bind_fast_batch_insert_hits();
         reset_b114a_batch_insert_counters();
         let res = executor
@@ -1716,7 +1666,6 @@ mod fast_classify_tests {
         assert_eq!(res.statement_type, "insert");
         assert_eq!(b114a_bind_fast_batch_insert_hits(), 1);
         assert_eq!(b114a_batch_insert_counters(), (1, 0));
-
         let rows = runtime.exec("SELECT id, note FROM b114a_docs ORDER BY id ASC");
         assert_eq!(rows.result.records.len(), 2);
         assert_eq!(
@@ -1735,7 +1684,6 @@ mod fast_classify_tests {
             .expect("");
         assert_eq!(ret.result.records.len(), 1);
         assert_eq!(ret.result.records[0].get("id"), Some(&Value::Integer(3)));
-
         runtime.exec(
             "CREATE TABLE b114a_checked (id INTEGER PRIMARY KEY, score INTEGER CHECK (score > 0))",
         );
@@ -1809,7 +1757,6 @@ mod fast_classify_tests {
             Some(&Value::Integer(0))
         );
     }
-
     #[test]
     fn b123_question_mark_is_only_a_complete_single_bound_rhs() {
         for sql in [
@@ -1843,7 +1790,6 @@ mod fast_classify_tests {
             );
         }
     }
-
     #[test]
     fn b123_bound_point_reads_preserve_masking_read_only_and_binding_errors() {
         use super::super::execution_context::{self, SessionReadOnlyGuard};
@@ -1892,7 +1838,6 @@ mod fast_classify_tests {
             Err(RedDBError::ReadOnly(_))
         ));
     }
-
     #[test]
     fn a_changed_definition_plans_a_statement_again_from_its_text() {
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
@@ -1909,7 +1854,6 @@ mod fast_classify_tests {
         let request = || QueryRequest::prepared(id, vec![ParamValue::Int64(1)]);
         executor.execute(request()).unwrap();
         assert_eq!(registry.parse_count(), 1);
-
         runtime.exec("ALTER TABLE planned ADD COLUMN extra TEXT DEFAULT 'new'");
         let refused = executor.execute(request().pinned()).unwrap_err();
         assert!(matches!(&refused, RedDBError::Query(message) if message == NEEDS_REPLAN));
@@ -1924,7 +1868,6 @@ mod fast_classify_tests {
         assert_eq!(registry.parse_count(), 2);
         executor.execute(request().pinned()).unwrap();
     }
-
     const TENANT_ROWS: [&str; 5] = [
         "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
         "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G'), (3, 'acme', 'B')",
@@ -1932,7 +1875,6 @@ mod fast_classify_tests {
         "CREATE TABLE side (num INT)",
         "INSERT INTO side (num) VALUES (1), (2)",
     ];
-
     fn values(result: &crate::runtime::RuntimeQueryResult, column: &str) -> Vec<String> {
         let mut values: Vec<_> = result
             .result
@@ -1946,7 +1888,6 @@ mod fast_classify_tests {
         values.sort();
         values
     }
-
     #[test]
     fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
@@ -1998,7 +1939,6 @@ mod fast_classify_tests {
                 }
             }
         }
-
         let by_id = "WITHIN TENANT 'acme' SELECT val FROM ten WHERE id = $1";
         let id = registry.prepare(&runtime, by_id).unwrap().id;
         for (row, expected) in [(1, &["A"][..]), (2, &[]), (3, &["B"])] {
@@ -2025,7 +1965,6 @@ mod fast_classify_tests {
             assert_eq!(values(&runtime.exec(&sql), "val"), expected);
         }
     }
-
     #[test]
     fn a_prepared_statement_cannot_name_the_tenant_of_others() {
         use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
@@ -2054,7 +1993,6 @@ mod fast_classify_tests {
             }
         });
     }
-
     #[test]
     fn a_prepared_statement_follows_its_table_as_it_is_now() {
         use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
@@ -2115,11 +2053,9 @@ mod fast_classify_tests {
             }
         }
     }
-
     #[test]
     fn b118a_session_read_only_sql_guard_and_hash_slot_parity() {
         use super::super::execution_context::{session_read_only_active, SessionReadOnlyGuard};
-
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime.exec("CREATE TABLE b118a_items (id INTEGER PRIMARY KEY, val TEXT)");
         runtime.exec("INSERT INTO b118a_items (id, val) VALUES (1, 'one'), (2, 'two')");
@@ -2127,7 +2063,6 @@ mod fast_classify_tests {
         runtime.exec("KV PUT b118a_kv.k1 = 'v1'");
         runtime.exec("CREATE QUEUE b118a_q");
         runtime.exec("QUEUE PUSH b118a_q 'msg1'");
-
         let registry = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &registry);
         let prepared_select = registry
@@ -2145,7 +2080,6 @@ mod fast_classify_tests {
                 Vec::new(),
             ))
             .expect("");
-
         assert!(!session_read_only_active());
         {
             let _ro = SessionReadOnlyGuard::install(true);
@@ -2202,7 +2136,6 @@ mod fast_classify_tests {
                     .expect_err(&format!("read-only session must reject `{sql}`"));
                 assert!(matches!(err, RedDBError::ReadOnly(_)));
             }
-
             let prep_write_err = executor
                 .execute(QueryRequest::prepared(
                     prepared_insert.id,
@@ -2210,7 +2143,6 @@ mod fast_classify_tests {
                 ))
                 .expect_err("prepared insert must be rejected");
             assert!(matches!(prep_write_err, RedDBError::ReadOnly(_)));
-
             let prebound_err = executor
                 .execute_bound(prebound_write)
                 .expect_err("prebound write must be rejected in execute_bound");

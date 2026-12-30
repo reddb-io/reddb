@@ -5,7 +5,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
     let rt = open_runtime();
     assert_eq!(rt.query_latency_rollup().count, 0);
     assert_eq!(rt.query_latency_rollup().quantile(0.50), None);
-
     exec(&rt, "CREATE TABLE lat_1241 (id INT, body TEXT)");
     for i in 0..20 {
         exec(

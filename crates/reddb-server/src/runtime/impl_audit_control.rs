@@ -78,7 +78,6 @@ fn push_query_audit_collection(collections: &mut Vec<String>, name: &str) {
 
 pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEventSpec> {
     use crate::runtime::control_events::{EventKind, Sensitivity};
-
     let mut specs = Vec::new();
     let mut schema = |action: &'static str, resource: Option<String>| {
         specs.push(QueryControlEventSpec {
@@ -352,7 +351,6 @@ impl RedDBRuntime {
         use crate::runtime::control_events::{
             ActorRef, ControlEvent, ControlEventCtx, ControlEventLedger, Sensitivity,
         };
-
         let tenant = current_tenant();
         let principal = current_auth_identity();
         let actor_user = principal
@@ -402,7 +400,6 @@ impl RedDBRuntime {
             Err(_) => Ok(()),
         }
     }
-
     pub(crate) fn policy_mutation_control_ctx<'a>(
         &self,
         actor: &'a crate::auth::UserId,
@@ -418,7 +415,6 @@ impl RedDBRuntime {
             trace_id: None,
         }
     }
-
     pub(crate) fn emit_query_audit(
         &self,
         query: &str,

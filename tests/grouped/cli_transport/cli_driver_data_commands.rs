@@ -55,7 +55,6 @@ fn query_output_matches_driver_row_format_goldens() {
             ("toon", format_query_result(&result, RowFormat::Toon)),
         ]
     });
-
     assert_eq!(expected[0].1, b"id  name\n--  -----\n1   Ada\n2   Linus\n");
     assert_eq!(
         expected[1].1,
@@ -63,7 +62,6 @@ fn query_output_matches_driver_row_format_goldens() {
 "#
     );
     assert_eq!(expected[2].1, b"[2]{id,name}:\n  1,Ada\n  2,Linus\n");
-
     for (format, driver_output) in expected {
         assert_eq!(run_red_query(&path, format), driver_output);
     }
@@ -171,7 +169,6 @@ fn explicit_bind_routes_query_through_the_driver_http_adapter() {
             break;
         }
     });
-
     let output = Command::new(red_binary())
         .args([
             "query",
@@ -201,7 +198,6 @@ fn migrated_data_command_slice_has_no_raw_http_client() {
     let (migrated, _) = migrated_and_after
         .split_once("// DATA COMMANDS END (issue #2124)")
         .expect("");
-
     assert!(migrated.contains("reddb_client::Reddb"));
     assert!(!migrated.contains("TcpStream"));
     assert!(!migrated.contains("post_json_to_http"));
@@ -211,7 +207,6 @@ fn migrated_data_command_slice_has_no_raw_http_client() {
 #[test]
 fn cli_binary_has_no_parallel_http_value_or_flag_schema_implementation() {
     let source = include_str!("../../../src/bin/red.rs");
-
     for retired in [
         "post_json_to_http",
         "get_from_http",
@@ -226,7 +221,6 @@ fn cli_binary_has_no_parallel_http_value_or_flag_schema_implementation() {
     ] {
         assert!(!source.contains(retired));
     }
-
     let cli_commands = include_str!("../../../crates/reddb-server/src/cli/commands.rs");
     assert!(cli_commands.contains("pub fn flags_for_command"));
 }
@@ -253,7 +247,6 @@ fn admin_query_output_matches_driver_row_format_golden() {
             stream.write_all(response.as_bytes()).expect("");
         }
     });
-
     let output = Command::new(red_binary())
         .args([
             "admin",
@@ -266,7 +259,6 @@ fn admin_query_output_matches_driver_row_format_golden() {
         .output()
         .expect("");
     assert!(output.status.success());
-
     let driver_result = QueryResult {
         statement: "select".to_string(),
         affected: 0,
@@ -391,7 +383,6 @@ fn auth_commands_reach_the_server_or_fail() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains(r#""username":"ana""#));
     server.join().expect("");
-
     assert_eq!(create("127.0.0.1:1").status.code(), Some(1));
     for args in [
         &["auth", "create-user", "ana"][..],
@@ -416,7 +407,6 @@ fn status_asks_the_server_that_bind_names() {
     assert!(output.status.success());
     assert!(text.contains(&address) && text.contains(r#""collections":7,"entities":42"#));
     server.join().expect("");
-
     let output = run_red_admin(&["status", "--bind", "127.0.0.1:1"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -472,7 +462,6 @@ fn admin_cache_accepts_its_documented_flags() {
     let requests = server.join().expect("");
     assert!(requests[0].starts_with("POST /admin/blob_cache/sweep"));
     assert!(requests[1].starts_with("POST /admin/cache/compare-and-set"));
-
     let output = run_red_admin(&["admin", "cache", "sweep", "--limit-millis", "soon"]);
     assert_eq!(output.status.code(), Some(1));
 }
@@ -518,7 +507,6 @@ fn admin_collections_show_csv_carries_a_leading_section_column() {
         Box::leak(section_body("rows", "42").into_boxed_str()),
     ];
     let (address, server) = mock_http_server(bodies);
-
     let output = run_red_admin(&[
         "admin",
         "collections",

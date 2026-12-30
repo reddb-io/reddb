@@ -16,7 +16,6 @@ fn field<'a>(row: &'a [(String, ValueOut)], name: &str) -> &'a ValueOut {
 async fn document_helpers_cover_crud_filter_and_patch() {
     let db = Reddb::connect("memory://").await.expect("");
     let docs = db.documents();
-
     let inserted = docs
         .insert(
             "events",
@@ -33,10 +32,8 @@ async fn document_helpers_cover_crud_filter_and_patch() {
         field(&inserted.fields, "event_type"),
         &ValueOut::String("login".into())
     );
-
     let fetched = docs.get("events", &inserted.rid).await.expect("");
     assert_eq!(fetched.rid, inserted.rid);
-
     let patched = docs
         .patch(
             "events",
@@ -53,7 +50,6 @@ async fn document_helpers_cover_crud_filter_and_patch() {
         field(&patched.fields, "status"),
         &ValueOut::String("reviewed".into())
     );
-
     let listed = docs
         .list(
             "events",
@@ -65,7 +61,6 @@ async fn document_helpers_cover_crud_filter_and_patch() {
         .await
         .expect("");
     assert_eq!(listed.items.len(), 1);
-
     let deleted = docs.delete("events", &inserted.rid).await.expect("");
     assert!(deleted.deleted);
     let missing = docs
@@ -79,7 +74,6 @@ async fn document_helpers_cover_crud_filter_and_patch() {
 async fn kv_helpers_preserve_namespaced_keys_and_missing_state() {
     let db = Reddb::connect("memory://").await.expect("");
     let kv = db.kv_collection("settings");
-
     kv.set("characters:hansel", JsonValue::string("trail"))
         .await
         .expect("");
@@ -88,13 +82,11 @@ async fn kv_helpers_preserve_namespaced_keys_and_missing_state() {
     assert_eq!(item.key, "characters:hansel");
     assert_eq!(item.value, ValueOut::String("trail".into()));
     assert!(kv.exists("characters:hansel").await.expect("").exists);
-
     let listed = kv
         .list(ListOptions::new().filter("key = 'characters:hansel'"))
         .await
         .expect("");
     assert_eq!(listed.items.len(), 1);
-
     let deleted = kv.delete("characters:hansel").await.expect("");
     assert!(deleted.deleted);
     assert!(kv.get("characters:hansel").await.expect("").is_none());
@@ -104,7 +96,6 @@ async fn kv_helpers_preserve_namespaced_keys_and_missing_state() {
 async fn queue_and_transaction_helpers_use_engine_contracts() {
     let db = Reddb::connect("memory://").await.expect("");
     let queue = db.queue();
-
     queue.create("tasks").await.expect("");
     queue
         .push(
@@ -121,7 +112,6 @@ async fn queue_and_transaction_helpers_use_engine_contracts() {
     assert_eq!(queue.peek("tasks", Some(1)).await.expect("").items.len(), 1);
     assert_eq!(queue.pop("tasks").await.expect("").items.len(), 1);
     assert_eq!(queue.len("tasks").await.expect(""), 0);
-
     db.query("CREATE TABLE tx_items (name TEXT)")
         .await
         .expect("");
@@ -146,7 +136,6 @@ async fn scoped_queue_consumer_handles_and_acks() {
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
         .expect("");
-
     let stopping = std::sync::atomic::AtomicBool::new(false);
     queue
         .consume(
@@ -164,7 +153,6 @@ async fn scoped_queue_consumer_handles_and_acks() {
         )
         .await
         .expect("");
-
     assert_eq!(queue.len().await.expect(""), 0);
 }
 
@@ -190,7 +178,6 @@ async fn scoped_queue_extends_an_active_delivery() {
         .into_iter()
         .next()
         .expect("");
-
     queue.extend(&message.delivery_id).await.expect("");
     queue.ack(&message.delivery_id).await.expect("");
 }
@@ -206,7 +193,6 @@ async fn queue_worker_heartbeats_and_stops_gracefully() {
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
         .expect("");
-
     let worker = queue
         .worker(
             QueueWorkerOptions::new("worker1")
@@ -227,7 +213,6 @@ async fn queue_worker_heartbeats_and_stops_gracefully() {
         })
         .await
         .expect("");
-
     assert_eq!(queue.len().await.expect(""), 0);
     assert_eq!(control.status().state, QueueWorkerState::Stopped);
     assert_eq!(control.status().in_flight, 0);
@@ -244,7 +229,6 @@ async fn queue_worker_times_out_then_nacks() {
         .push(&JsonValue::string("work"), QueuePushOptions::new())
         .await
         .expect("");
-
     let worker = queue
         .worker(
             QueueWorkerOptions::new("worker1")
@@ -259,7 +243,6 @@ async fn queue_worker_times_out_then_nacks() {
         })
         .await
         .expect_err("handler must time out");
-
     assert_eq!(error.code, ErrorCode::QueueHandlerTimeout);
     assert_eq!(worker.status().state, QueueWorkerState::Failed);
     assert_eq!(queue.len().await.expect(""), 1);

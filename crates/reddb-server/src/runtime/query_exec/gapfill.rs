@@ -333,7 +333,6 @@ impl Plan {
                 self.limit,
             )?;
         }
-
         result.columns = self.columns;
         result.pre_serialized_json = None;
         let schema: Arc<Vec<Arc<str>>> = Arc::new(

@@ -148,7 +148,6 @@ pub(super) fn path_to_runtime(graph: &GraphStore, path: &Path) -> RuntimeGraphPa
         .filter_map(|id| graph.get_node(id))
         .map(stored_node_to_runtime)
         .collect();
-
     let mut edges = Vec::new();
     for index in 0..path.edge_types.len() {
         let Some(source) = path.nodes.get(index) else {
@@ -175,7 +174,6 @@ pub(super) fn path_to_runtime(graph: &GraphStore, path: &Path) -> RuntimeGraphPa
             weight,
         });
     }
-
     RuntimeGraphPath {
         hop_count: path.len(),
         total_weight: path.total_weight,
@@ -196,7 +194,6 @@ pub(super) fn cycle_to_runtime(
         .collect::<Vec<_>>();
     let mut edges = Vec::new();
     let mut total_weight = 0.0;
-
     for window in cycle.nodes.windows(2) {
         let Some(source) = window.first() else {
             continue;
@@ -218,7 +215,6 @@ pub(super) fn cycle_to_runtime(
             });
         }
     }
-
     RuntimeGraphPath {
         hop_count: cycle.length,
         total_weight,
@@ -244,17 +240,14 @@ pub(super) fn merge_edge_filters(
     projection: Option<&RuntimeGraphProjection>,
 ) -> Option<BTreeSet<String>> {
     let mut merged = BTreeSet::new();
-
     if let Some(filters) = normalize_edge_filters(edge_labels) {
         merged.extend(filters);
     }
-
     if let Some(filters) =
         projection.and_then(|projection| normalize_edge_filters(projection.edge_labels.clone()))
     {
         merged.extend(filters);
     }
-
     if merged.is_empty() {
         None
     } else {
@@ -281,9 +274,7 @@ pub(super) fn merge_runtime_projection(
                 Some(values.into_iter().collect())
             }
         };
-
     let _ = base.clone().or(overlay.clone())?;
-
     Some(RuntimeGraphProjection {
         node_labels: merge_list(
             base.as_ref()
@@ -320,7 +311,6 @@ pub(super) fn graph_adjacent_edges(
     edge_filters: Option<&BTreeSet<String>>,
 ) -> Vec<(String, RuntimeGraphEdge)> {
     let mut adjacent = Vec::new();
-
     if matches!(
         direction,
         RuntimeGraphDirection::Outgoing | RuntimeGraphDirection::Both
@@ -339,7 +329,6 @@ pub(super) fn graph_adjacent_edges(
             }
         }
     }
-
     if matches!(
         direction,
         RuntimeGraphDirection::Incoming | RuntimeGraphDirection::Both
@@ -358,7 +347,6 @@ pub(super) fn graph_adjacent_edges(
             }
         }
     }
-
     adjacent
 }
 
@@ -392,12 +380,9 @@ pub(super) fn bellman_ford_runtime(
         .map(|node| (node.clone(), f64::INFINITY))
         .collect();
     let mut previous: HashMap<String, (String, RuntimeGraphEdge)> = HashMap::new();
-
     dist.insert(source.to_string(), 0.0);
-
     for _ in 0..nodes.len().saturating_sub(1) {
         let mut changed = false;
-
         for node in &nodes {
             nodes_visited += 1;
             let Some(current_dist) = dist.get(node).copied() else {
@@ -406,7 +391,6 @@ pub(super) fn bellman_ford_runtime(
             if !current_dist.is_finite() {
                 continue;
             }
-
             let mut adjacent = graph_adjacent_edges(graph, node, direction, edge_filters);
             adjacent.sort_by(|left, right| left.0.cmp(&right.0));
             for (neighbor, edge) in adjacent {
@@ -418,12 +402,10 @@ pub(super) fn bellman_ford_runtime(
                 }
             }
         }
-
         if !changed {
             break;
         }
     }
-
     let mut has_negative_cycle = false;
     for node in &nodes {
         let Some(current_dist) = dist.get(node).copied() else {
@@ -432,7 +414,6 @@ pub(super) fn bellman_ford_runtime(
         if !current_dist.is_finite() {
             continue;
         }
-
         let adjacent = graph_adjacent_edges(graph, node, direction, edge_filters);
         for (neighbor, edge) in adjacent {
             let next_cost = current_dist + edge.weight as f64;
@@ -441,18 +422,15 @@ pub(super) fn bellman_ford_runtime(
                 break;
             }
         }
-
         if has_negative_cycle {
             break;
         }
     }
-
     let path = if has_negative_cycle {
         None
     } else {
         rebuild_runtime_path(graph, source, target, &previous)
     };
-
     RuntimeGraphPathResult {
         source: source.to_string(),
         target: target.to_string(),
@@ -473,28 +451,23 @@ pub(super) fn rebuild_runtime_path(
     if source != target && !previous.contains_key(target) {
         return None;
     }
-
     let mut node_ids = vec![target.to_string()];
     let mut edges = Vec::new();
     let mut current = target.to_string();
-
     while current != source {
         let (parent, edge) = previous.get(&current)?.clone();
         edges.push(edge);
         node_ids.push(parent.clone());
         current = parent;
     }
-
     node_ids.reverse();
     edges.reverse();
-
     let total_weight = edges.iter().map(|edge| edge.weight as f64).sum();
     let nodes = node_ids
         .iter()
         .filter_map(|id| graph.get_node(id))
         .map(stored_node_to_runtime)
         .collect();
-
     Some(RuntimeGraphPath {
         hop_count: node_ids.len().saturating_sub(1),
         total_weight,

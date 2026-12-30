@@ -19,7 +19,6 @@ impl SeededRng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-
     fn next_index(&mut self, bound: usize) -> usize {
         assert!(bound > 0);
         let bound_u64 = u64::try_from(bound).expect("");
@@ -74,11 +73,9 @@ impl SimNode {
             partitioned: false,
         }
     }
-
     fn tail_hash(&self) -> [u8; 32] {
         self.wal.last().map_or([0u8; 32], |r| r.chained_tail_hash)
     }
-
     fn hash_at_lsn(&self, lsn: u64) -> Option<[u8; 32]> {
         if lsn == 0 {
             return Some([0u8; 32]);
@@ -86,7 +83,6 @@ impl SimNode {
         let idx = usize::try_from(lsn - 1).expect("");
         self.wal.get(idx).map(|r| r.chained_tail_hash)
     }
-
     fn append_durable_and_apply(&mut self, entry: SimWalRecord) {
         assert_eq!(entry.lsn, self.durable_lsn + 1);
         let op_rec = decode_record(&entry.encoded_op_dedup).expect("");
@@ -97,7 +93,6 @@ impl SimNode {
         self.term = entry.term;
         self.wal.push(entry);
     }
-
     fn wipe_blank(&mut self) {
         self.wal.clear();
         self.kv.clear();
@@ -106,7 +101,6 @@ impl SimNode {
         self.known_committed_lsn = 0;
         self.dedup = RangeOpDedupTable::new();
     }
-
     fn install_snapshot_from(&mut self, donor: &Self) {
         let bytes = donor.dedup.encode_snapshot().expect("");
         let dedup = RangeOpDedupTable::decode_snapshot_with_min_floor(
@@ -123,7 +117,6 @@ impl SimNode {
         self.epoch = donor.epoch;
         self.dedup = dedup;
     }
-
     fn probe(&self) -> ReplicaCursorProbe {
         ReplicaCursorProbe {
             node_id: self.node_id.clone(),
@@ -138,11 +131,9 @@ impl SimNode {
             gap_free: true,
         }
     }
-
     fn descriptor(&self) -> ReplicaDescriptor {
         ReplicaDescriptor::new(&self.node_id, &self.region, self.durability_class)
     }
-
     fn layout_view(&self) -> MemberLayoutView {
         MemberLayoutView {
             node_id: self.node_id.clone(),
@@ -226,7 +217,6 @@ impl MultiRegionFailoverSim {
             next_ts_ms: 100_000,
         }
     }
-
     fn three_region() -> Self {
         let f = ReplicaDurabilityClass::FullDurable;
         let spec = StrictQuorumSpec {
@@ -251,7 +241,6 @@ impl MultiRegionFailoverSim {
             &["region-a", "region-b", "region-c"],
         )
     }
-
     fn two_region_plus_witness() -> Self {
         let (f, w) = (
             ReplicaDurabilityClass::FullDurable,
@@ -280,7 +269,6 @@ impl MultiRegionFailoverSim {
             &["region-a", "region-b"],
         )
     }
-
     fn four_region_joint() -> Self {
         let f = ReplicaDurabilityClass::FullDurable;
         let old_spec = StrictQuorumSpec {
@@ -315,24 +303,19 @@ impl MultiRegionFailoverSim {
             &["region-a", "region-c", "region-d"],
         )
     }
-
     fn node(&self, id: &str) -> &SimNode {
         self.nodes.get(id).expect("")
     }
-
     fn node_mut(&mut self, id: &str) -> &mut SimNode {
         self.nodes.get_mut(id).expect("")
     }
-
     fn voters_by_region(&self) -> BTreeMap<String, Vec<(String, bool)>> {
         let views: Vec<MemberLayoutView> = self.nodes.values().map(SimNode::layout_view).collect();
         supervisor_voters_by_region_from_members(&views)
     }
-
     fn payload(key: &str, value: &str) -> Vec<u8> {
         format!("{key}={value}").into_bytes()
     }
-
     fn make_entry(
         &self,
         owner_id: &str,
@@ -373,7 +356,6 @@ impl MultiRegionFailoverSim {
         };
         (rec, outcome)
     }
-
     fn stream_missing(&mut self, from_id: &str, to_id: &str, through_lsn: Option<u64>) {
         let after_lsn = self.node(to_id).durable_lsn;
         let missing: Vec<SimWalRecord> = self
@@ -387,13 +369,11 @@ impl MultiRegionFailoverSim {
             self.node_mut(to_id).append_durable_and_apply(rec);
         }
     }
-
     fn write_ok(&mut self, op_id: &str, key: &str, value: &str, delayed: &[&str]) {
         let set: BTreeSet<&str> = delayed.iter().copied().collect();
         self.write_strict(op_id, None, key, value, &set, false)
             .expect("");
     }
-
     fn write_strict(
         &mut self,
         op_id: &str,
@@ -443,7 +423,6 @@ impl MultiRegionFailoverSim {
             OpDedupLookup::WindowExpired { .. } => return Err("window expired".to_owned()),
             OpDedupLookup::Miss => {}
         }
-
         let (entry, outcome) = self.make_entry(&owner_id, op_id, ts, key, value);
         let lsn = entry.lsn;
         let mut ack = match &self.joint_new_spec {
@@ -460,7 +439,6 @@ impl MultiRegionFailoverSim {
         self.node_mut(&owner_id).append_durable_and_apply(entry);
         ack.record_owner_local_durable(lsn);
         self.replicate_targets(&owner_id, owner_epoch, lsn, delayed, &mut ack);
-
         match ack.evaluate() {
             WriteDurabilityDecision::ConfirmedStrict => {
                 self.node_mut(&owner_id).known_committed_lsn = lsn;
@@ -495,7 +473,6 @@ impl MultiRegionFailoverSim {
             }
         }
     }
-
     fn replicate_targets(
         &mut self,
         owner_id: &str,
@@ -534,7 +511,6 @@ impl MultiRegionFailoverSim {
             }
         }
     }
-
     fn write_to_isolated_owner(
         &mut self,
         former_id: &str,
@@ -574,7 +550,6 @@ impl MultiRegionFailoverSim {
         self.record_journal(op_id, ts_ms, key, value, ClientStatus::Rejected);
         Err(format!("fenced former owner {former_id} cannot confirm"))
     }
-
     fn kill_region(&mut self, region: &str) {
         self.removed.insert(region.to_owned());
         for n in self.nodes.values_mut().filter(|n| n.region == region) {
@@ -582,14 +557,12 @@ impl MultiRegionFailoverSim {
             n.partitioned = true;
         }
     }
-
     fn partition_region(&mut self, region: &str) {
         self.removed.insert(region.to_owned());
         for n in self.nodes.values_mut().filter(|n| n.region == region) {
             n.partitioned = true;
         }
     }
-
     fn failover(&mut self) -> RegionalFailoverVerdict {
         let voters = self.voters_by_region();
         let verdict = evaluate_automatic_regional_failover(
@@ -645,7 +618,6 @@ impl MultiRegionFailoverSim {
         }
         verdict
     }
-
     fn apply_plan(&mut self, plan: &ManualRecoveryPlan) {
         if let Some(tc) = &plan.tail_copy_needed {
             self.stream_missing(&tc.from_node_id, &tc.to_node_id, Some(tc.through_lsn));
@@ -663,7 +635,6 @@ impl MultiRegionFailoverSim {
         succ.known_committed_lsn = sealed_lsn;
         self.active_epoch = new_epoch;
     }
-
     fn rejoin_region(
         &mut self,
         region: &str,
@@ -694,7 +665,6 @@ impl MultiRegionFailoverSim {
             let n = self.node_mut(id);
             n.alive = true;
             n.partitioned = false;
-
             let returning = {
                 let r = self.node(id);
                 let a = self.node(&owner_id);
@@ -760,7 +730,6 @@ impl MultiRegionFailoverSim {
         self.halted = false;
         plans
     }
-
     fn record_journal(
         &mut self,
         op_id: &str,
@@ -783,7 +752,6 @@ impl MultiRegionFailoverSim {
             status,
         });
     }
-
     fn converge_and_assert_parity(&mut self) {
         let owner_id = self.active_spec.owner_id.clone();
         let (epoch, committed) = {
@@ -807,7 +775,6 @@ impl MultiRegionFailoverSim {
             rep.epoch = epoch;
             rep.known_committed_lsn = committed;
         }
-
         let owner = self.node(&owner_id);
         let mut expected_kv = BTreeMap::new();
         let mut rejected_only = BTreeSet::new();
@@ -879,7 +846,6 @@ fn regional_failover_config_opt_in_guard_and_supervisor_quorum_gates() {
     assert!(!cfg.automatic_regional_failover_enabled);
     assert!(!cfg.allow_auto_failback_on_return);
     assert!(cfg.require_surviving_strict_post_loss_capacity);
-
     let mut sim = MultiRegionFailoverSim::three_region();
     sim.config = cfg;
     sim.kill_region("region-a");
@@ -888,7 +854,6 @@ fn regional_failover_config_opt_in_guard_and_supervisor_quorum_gates() {
         .expect_err("invariant: default config blocks auto failover");
     assert_eq!(disabled, FailoverBlocked::DisabledByConfig);
     assert!(!disabled.to_string().is_empty());
-
     sim.config = RegionalFailoverConfig::enabled_for_qualification();
     sim.permitted = rset(&["region-a"]);
     let no_perm = sim
@@ -903,7 +868,6 @@ fn regional_failover_config_opt_in_guard_and_supervisor_quorum_gates() {
     );
     assert!(!no_perm.to_string().is_empty());
     sim.permitted = rset(&["region-a", "region-b", "region-c"]);
-
     sim.kill_region("region-b");
     let no_quorum = sim
         .failover()
@@ -918,7 +882,6 @@ fn regional_failover_config_opt_in_guard_and_supervisor_quorum_gates() {
         }
     );
     assert!(!no_quorum.to_string().is_empty());
-
     let witness_only = BTreeMap::from([
         ("region-a".to_owned(), vec![("a1".to_owned(), false)]),
         ("region-w1".to_owned(), vec![("w1".to_owned(), true)]),
@@ -944,7 +907,6 @@ fn regional_failover_config_opt_in_guard_and_supervisor_quorum_gates() {
             surviving_electable_non_witness_voters: 0,
         })
     );
-
     let dup_voters = BTreeMap::from([
         ("region-a".to_owned(), vec![("v1".to_owned(), false)]),
         ("region-b".to_owned(), vec![("v1".to_owned(), false)]),
@@ -969,7 +931,6 @@ fn regional_failover_config_opt_in_guard_and_supervisor_quorum_gates() {
 fn regional_failover_three_region_survives_killing_each_region_in_turn() {
     let mut sim = MultiRegionFailoverSim::three_region();
     let no_delay = BTreeSet::new();
-
     sim.write_ok("op-a1", "acct:1", "100", &[]);
     sim.write_ok("op-a2", "acct:2", "200", &["c1"]);
     sim.kill_region("region-a");
@@ -1029,7 +990,6 @@ fn regional_failover_three_region_survives_killing_each_region_in_turn() {
         .write_strict("op-a1", Some(retry_ts), "acct:1", "100", &no_delay, false)
         .expect("");
     assert_eq!(retry.applied_lsn, 1);
-
     sim.converge_and_assert_parity();
     assert_eq!(sim.node("a1").wal.len(), 7);
     assert_eq!(sim.node("b1").wal.len(), 7);
@@ -1093,7 +1053,6 @@ fn regional_failover_blocks_stale_candidate_and_fences_isolated_former_owner() {
     let mut sim = MultiRegionFailoverSim::three_region();
     let old_spec = sim.active_spec.clone();
     let no_delay = BTreeSet::new();
-
     sim.write_ok("op-41", "k:41", "v41", &[]);
     let op42_ts = 150_000u64;
     let delay_c1 = BTreeSet::from(["c1"]);
@@ -1287,7 +1246,6 @@ fn regional_failover_returning_owner_rejoins_as_verified_replica_never_auto_fail
     sim.failover().expect("");
     let owner_e3 = sim.active_spec.owner_id.clone();
     sim.write_ok("op-4", "k:4", "v4", &[]);
-
     let blank = sim.rejoin_region("region-b", ReturningDiskMode::BlankDisk);
     assert!(blank[0].stale_epoch_fenced);
     assert_eq!(
@@ -1350,7 +1308,6 @@ fn regional_failover_returning_owner_rejoins_as_verified_replica_never_auto_fail
         0,
     )
     .is_err());
-
     sim.converge_and_assert_parity();
 }
 
@@ -1361,7 +1318,6 @@ fn seeded_multi_region_fault_matrix_zero_acknowledged_loss_and_exact_parity() {
         let mut sim = MultiRegionFailoverSim::three_region();
         let mut op_seq = 0u64;
         let mut dropped_ops: Vec<(String, u64, String, String)> = Vec::new();
-
         for round in 0u64..6u64 {
             for step in 0u64..3u64 {
                 op_seq += 1;
@@ -1393,7 +1349,6 @@ fn seeded_multi_region_fault_matrix_zero_acknowledged_loss_and_exact_parity() {
                     assert!(res.is_ok());
                 }
             }
-
             let killed = sim.active_spec.owner_region.clone();
             let pre_epoch = sim.active_epoch;
             sim.kill_region(&killed);
@@ -1406,13 +1361,11 @@ fn seeded_multi_region_fault_matrix_zero_acknowledged_loss_and_exact_parity() {
                 } if fenced_old_epoch == pre_epoch
             ));
             assert_eq!(sim.active_epoch, pre_epoch + 1);
-
             let no_delay = BTreeSet::new();
             for (op_id, ts, key, val) in dropped_ops.drain(..) {
                 sim.write_strict(&op_id, Some(ts), &key, &val, &no_delay, false)
                     .expect("");
             }
-
             let mode = if rng.next_index(2) == 0 {
                 ReturningDiskMode::OriginalDisk
             } else {
@@ -1425,7 +1378,6 @@ fn seeded_multi_region_fault_matrix_zero_acknowledged_loss_and_exact_parity() {
                 ReturnAuthorityAction::RemainReplica
             );
         }
-
         sim.converge_and_assert_parity();
     }
 }

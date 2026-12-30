@@ -164,7 +164,6 @@ fn catalog_to_persisted(catalog: &CatalogSnapshot) -> reddb_file::PhysicalCatalo
             },
         );
     }
-
     reddb_file::PhysicalCatalogSnapshot {
         name: catalog.name.clone(),
         total_entities: catalog.total_entities,
@@ -195,7 +194,6 @@ fn catalog_from_persisted(
             )
         })
         .collect();
-
     Ok(CatalogSnapshot {
         name: catalog.name,
         total_entities: catalog.total_entities,
@@ -461,7 +459,6 @@ pub(super) fn export_descriptor_from_json(value: &JsonValue) -> io::Result<Expor
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn minimal_contract_object(with_ctx_enabled: Option<bool>) -> JsonValue {
         let mut obj = Map::new();
         obj.insert("name".to_string(), JsonValue::String("docs".into()));
@@ -490,28 +487,24 @@ mod tests {
         }
         JsonValue::Object(obj)
     }
-
     #[test]
     fn legacy_sidecar_missing_context_index_defaults_true() {
         let value = minimal_contract_object(None);
         let contract = collection_contract_from_json(&value).expect("");
         assert!(contract.context_index_enabled);
     }
-
     #[test]
     fn explicit_context_index_false_is_respected() {
         let value = minimal_contract_object(Some(false));
         let contract = collection_contract_from_json(&value).expect("");
         assert!(!contract.context_index_enabled);
     }
-
     #[test]
     fn explicit_context_index_true_is_respected() {
         let value = minimal_contract_object(Some(true));
         let contract = collection_contract_from_json(&value).expect("");
         assert!(contract.context_index_enabled);
     }
-
     #[test]
     fn columnar_page_round_trips_through_chunk_json() {
         let chunk = PhysicalHypertableChunk {
@@ -534,7 +527,6 @@ mod tests {
         assert!(decoded.sealed);
         assert_eq!(decoded.ttl_override_ns, Some(99));
     }
-
     #[test]
     fn legacy_chunk_without_columnar_page_decodes_none() {
         let mut obj = Map::new();
@@ -547,7 +539,6 @@ mod tests {
         assert_eq!(decoded.columnar_page, None);
         assert!(!decoded.columnar_derived);
     }
-
     #[test]
     fn analytical_storage_round_trips_and_defaults_none() {
         let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
@@ -566,7 +557,6 @@ mod tests {
         assert_eq!(cfg.time_key, "ts");
         assert_eq!(cfg.order_by_key.as_deref(), Some("host"));
     }
-
     #[test]
     fn ai_policy_round_trips_and_defaults_none() {
         let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
@@ -594,7 +584,6 @@ mod tests {
                 model: "gpt-4o".to_string(),
             }),
         });
-
         let encoded = collection_contract_to_json(&contract);
         let decoded = collection_contract_from_json(&encoded).expect("");
         assert_eq!(decoded.ai_policy, contract.ai_policy);

@@ -18,7 +18,6 @@ impl DeployProfile {
             Self::Cluster => "cluster",
         }
     }
-
     pub fn parse(raw: &str) -> Option<Self> {
         match normalize(raw).as_str() {
             "embedded" | "standalone" => Some(Self::Embedded),
@@ -44,11 +43,9 @@ impl StoragePackaging {
             Self::OperationalDirectory => "operational-directory",
         }
     }
-
     pub const fn is_operational(self) -> bool {
         matches!(self, Self::OperationalDirectory)
     }
-
     pub fn parse(raw: &str) -> Option<Self> {
         match normalize(raw).as_str() {
             "singlefile" | "embedded" => Some(Self::SingleFile),
@@ -84,7 +81,6 @@ impl StorageDeployPreset {
         Self::PrimaryReplicaWalRetention,
         Self::Cluster,
     ];
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Embedded => "embedded",
@@ -97,7 +93,6 @@ impl StorageDeployPreset {
             Self::Cluster => "cluster",
         }
     }
-
     pub const fn selection(self) -> StorageProfileSelection {
         match self {
             Self::Embedded => StorageProfileSelection {
@@ -158,7 +153,6 @@ impl StorageDeployPreset {
             },
         }
     }
-
     pub fn parse(raw: &str) -> Option<Self> {
         match normalize(raw).as_str() {
             "embedded" | "standalone" => Some(Self::Embedded),
@@ -192,23 +186,19 @@ impl StorageProfileSelection {
     pub const fn embedded_single_file() -> Self {
         StorageDeployPreset::Embedded.selection()
     }
-
     pub fn inferred_preset(self) -> Option<StorageDeployPreset> {
         StorageDeployPreset::ALL
             .into_iter()
             .find(|preset| preset.selection() == self)
     }
-
     pub fn preset_name(self) -> &'static str {
         self.inferred_preset()
             .map(StorageDeployPreset::as_str)
             .unwrap_or("custom")
     }
-
     pub fn validate(self) -> Result<Self, String> {
         crate::bail_if!(self.deploy_profile == DeployProfile::Cluster && !self.packaging.is_operational(), "storage deploy profile `cluster` requires storage packaging `operational-directory`; embedded single-file packaging is not allowed"
                     .to_string());
-
         if self.deploy_profile == DeployProfile::PrimaryReplica
             && !self.packaging.is_operational()
             && (self.managed_backup || self.wal_retention || self.replica_count > 1)
@@ -224,7 +214,6 @@ impl StorageProfileSelection {
                 "production primary-replica deployment with {reason} requires storage packaging `operational-directory`"
             ));
         }
-
         crate::bail_if!(
             self.deploy_profile == DeployProfile::Serverless && self.replica_count > 0,
             format!(
@@ -233,7 +222,6 @@ impl StorageProfileSelection {
                 self.replica_count
             )
         );
-
         Ok(self)
     }
 }
@@ -249,7 +237,6 @@ fn normalize(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn dev_primary_replica_allows_single_file() {
         StorageDeployPreset::PrimaryReplicaDev
@@ -261,7 +248,6 @@ mod tests {
             .validate()
             .expect("");
     }
-
     #[test]
     fn production_primary_replica_requires_operational_directory() {
         let err = StorageProfileSelection {
@@ -275,7 +261,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("production primary-replica"));
         assert!(err.contains("operational-directory"));
-
         let err = StorageProfileSelection {
             deploy_profile: DeployProfile::PrimaryReplica,
             packaging: StoragePackaging::SingleFile,
@@ -286,7 +271,6 @@ mod tests {
         .validate()
         .unwrap_err();
         assert!(err.contains("managed backup"));
-
         let err = StorageProfileSelection {
             deploy_profile: DeployProfile::PrimaryReplica,
             packaging: StoragePackaging::SingleFile,
@@ -298,7 +282,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("WAL retention"));
     }
-
     #[test]
     fn production_presets_select_operational_directory() {
         for preset in [
@@ -311,7 +294,6 @@ mod tests {
             assert_eq!(selection.packaging, StoragePackaging::OperationalDirectory);
         }
     }
-
     #[test]
     fn cluster_rejects_single_file_packaging() {
         let err = StorageProfileSelection {
@@ -326,7 +308,6 @@ mod tests {
         assert!(err.contains("cluster"));
         assert!(err.contains("embedded single-file"));
     }
-
     #[test]
     fn selection_reports_matching_preset_or_custom() {
         assert_eq!(
@@ -335,7 +316,6 @@ mod tests {
                 .preset_name(),
             "primary-replica-production-ha"
         );
-
         let custom = StorageProfileSelection {
             deploy_profile: DeployProfile::PrimaryReplica,
             packaging: StoragePackaging::OperationalDirectory,
@@ -345,7 +325,6 @@ mod tests {
         };
         assert_eq!(custom.preset_name(), "custom");
     }
-
     #[test]
     fn canonical_four_topology_aliases_parse_consistently() {
         assert_eq!(

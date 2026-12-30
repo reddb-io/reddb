@@ -104,7 +104,6 @@ pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dlon = to_rad(lon2 - lon1);
     let lat1_r = to_rad(lat1);
     let lat2_r = to_rad(lat2);
-
     let a = (dlat / 2.0).sin().powi(2) + lat1_r.cos() * lat2_r.cos() * (dlon / 2.0).sin().powi(2);
     EARTH_RADIUS_KM * 2.0 * a.sqrt().asin()
 }
@@ -117,12 +116,10 @@ pub fn vincenty_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let u1 = ((1.0 - WGS84_F) * to_rad(lat1).tan()).atan();
     let u2 = ((1.0 - WGS84_F) * to_rad(lat2).tan()).atan();
     let l = to_rad(lon2 - lon1);
-
     let sin_u1 = u1.sin();
     let cos_u1 = u1.cos();
     let sin_u2 = u2.sin();
     let cos_u2 = u2.cos();
-
     let mut lambda = l;
     let mut prev_lambda;
     let mut sin_sigma;
@@ -131,32 +128,25 @@ pub fn vincenty_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let mut sin_alpha;
     let mut cos2_alpha;
     let mut cos_2sigma_m;
-
     for _ in 0..100 {
         let sin_lambda = lambda.sin();
         let cos_lambda = lambda.cos();
-
         sin_sigma = ((cos_u2 * sin_lambda).powi(2)
             + (cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lambda).powi(2))
         .sqrt();
-
         if sin_sigma == 0.0 {
             return 0.0;
         }
-
         cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_lambda;
         sigma = sin_sigma.atan2(cos_sigma);
         sin_alpha = cos_u1 * cos_u2 * sin_lambda / sin_sigma;
         cos2_alpha = 1.0 - sin_alpha.powi(2);
-
         cos_2sigma_m = if cos2_alpha != 0.0 {
             cos_sigma - 2.0 * sin_u1 * sin_u2 / cos2_alpha
         } else {
             0.0
         };
-
         let c = WGS84_F / 16.0 * cos2_alpha * (4.0 + WGS84_F * (4.0 - 3.0 * cos2_alpha));
-
         prev_lambda = lambda;
         lambda = l
             + (1.0 - c)
@@ -165,13 +155,11 @@ pub fn vincenty_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
                 * (sigma
                     + c * sin_sigma
                         * (cos_2sigma_m + c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m.powi(2))));
-
         if (lambda - prev_lambda).abs() < 1e-12 {
             let u_sq = cos2_alpha * (WGS84_A.powi(2) - WGS84_B.powi(2)) / WGS84_B.powi(2);
             let a_coeff =
                 1.0 + u_sq / 16384.0 * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)));
             let b_coeff = u_sq / 1024.0 * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)));
-
             let delta_sigma = b_coeff
                 * sin_sigma
                 * (cos_2sigma_m
@@ -181,7 +169,6 @@ pub fn vincenty_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
                                 * cos_2sigma_m
                                 * (-3.0 + 4.0 * sin_sigma.powi(2))
                                 * (-3.0 + 4.0 * cos_2sigma_m.powi(2))));
-
             return WGS84_B * a_coeff * (sigma - delta_sigma);
         }
     }
@@ -196,10 +183,8 @@ pub fn bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let lat1_r = to_rad(lat1);
     let lat2_r = to_rad(lat2);
     let dlon = to_rad(lon2 - lon1);
-
     let y = dlon.sin() * lat2_r.cos();
     let x = lat1_r.cos() * lat2_r.sin() - lat1_r.sin() * lat2_r.cos() * dlon.cos();
-
     (to_deg(y.atan2(x)) + 360.0) % 360.0
 }
 
@@ -211,14 +196,11 @@ pub fn midpoint(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64) {
     let lat1_r = to_rad(lat1);
     let lat2_r = to_rad(lat2);
     let dlon = to_rad(lon2 - lon1);
-
     let bx = lat2_r.cos() * dlon.cos();
     let by = lat2_r.cos() * dlon.sin();
-
     let lat =
         (lat1_r.sin() + lat2_r.sin()).atan2(((lat1_r.cos() + bx).powi(2) + by.powi(2)).sqrt());
     let lon = to_rad(lon1) + by.atan2(lat1_r.cos() + bx);
-
     (to_deg(lat), to_deg(lon))
 }
 
@@ -226,23 +208,19 @@ pub fn destination(lat: f64, lon: f64, bearing_deg: f64, distance_km: f64) -> (f
     let lat_r = to_rad(lat);
     let brng_r = to_rad(bearing_deg);
     let d = distance_km / EARTH_RADIUS_KM;
-
     let lat2 = (lat_r.sin() * d.cos() + lat_r.cos() * d.sin() * brng_r.cos()).asin();
     let lon2 = to_rad(lon)
         + (brng_r.sin() * d.sin() * lat_r.cos()).atan2(d.cos() - lat_r.sin() * lat2.sin());
-
     (to_deg(lat2), to_deg(lon2))
 }
 
 pub fn bounding_box(lat: f64, lon: f64, radius_km: f64) -> (f64, f64, f64, f64) {
     let lat_delta = radius_km / 111.32;
     let lon_delta = radius_km / (111.32 * to_rad(lat).cos().max(0.0001));
-
     let min_lat = (lat - lat_delta).max(-90.0);
     let max_lat = (lat + lat_delta).min(90.0);
     let min_lon = lon - lon_delta;
     let max_lon = lon + lon_delta;
-
     (min_lat, min_lon, max_lat, max_lon)
 }
 
@@ -251,14 +229,12 @@ pub fn polygon_area_km2(vertices: &[(f64, f64)]) -> f64 {
     if n < 3 {
         return 0.0;
     }
-
     let mut total = 0.0f64;
     for i in 0..n {
         let (lat1, lon1) = vertices[i];
         let (lat2, lon2) = vertices[(i + 1) % n];
         total += to_rad(lon2 - lon1) * (2.0 + to_rad(lat1).sin() + to_rad(lat2).sin());
     }
-
     (total.abs() / 2.0) * EARTH_RADIUS_KM * EARTH_RADIUS_KM
 }
 
@@ -299,18 +275,15 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::collections::HashMap;
-
     fn json_value(json: &str) -> Value {
         Value::Json(json.as_bytes().to_vec())
     }
-
     fn fields(values: &[(&str, Value)]) -> HashMap<String, Value> {
         values
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
             .collect()
     }
-
     #[test]
     fn exact_decimal_text_coordinates_are_recognized() {
         let decimal = fields(&[
@@ -322,7 +295,6 @@ mod tests {
             Some((38.76, -77.15))
         );
     }
-
     #[test]
     fn both_halves_of_the_seam_cover_the_same_numeric_shapes() {
         for (text, expected) in [("38.76000000", 38.76), ("-77.15000000", -77.15)] {
@@ -336,69 +308,58 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn test_haversine_paris_london() {
         let d = haversine_km(48.8566, 2.3522, 51.5074, -0.1278);
         assert!((d - 344.0).abs() < 5.0);
     }
-
     #[test]
     fn test_haversine_zero_distance() {
         let d = haversine_km(0.0, 0.0, 0.0, 0.0);
         assert!(d.abs() < 0.001);
     }
-
     #[test]
     fn test_haversine_antipodal() {
         let d = haversine_km(0.0, 0.0, 0.0, 180.0);
         assert!((d - 20015.0).abs() < 100.0);
     }
-
     #[test]
     fn test_vincenty_paris_london() {
         let d = vincenty_km(48.8566, 2.3522, 51.5074, -0.1278);
         assert!((d - 343.5).abs() < 2.0);
     }
-
     #[test]
     fn test_vincenty_coincident() {
         let d = vincenty_m(48.8566, 2.3522, 48.8566, 2.3522);
         assert!(d.abs() < 0.001);
     }
-
     #[test]
     fn test_vincenty_new_york_tokyo() {
         let d = vincenty_km(40.7128, -74.0060, 35.6762, 139.6503);
         assert!((d - 10838.0).abs() < 50.0);
     }
-
     #[test]
     fn test_bearing_north() {
         let b = bearing(0.0, 0.0, 1.0, 0.0);
         assert!((b - 0.0).abs() < 1.0);
     }
-
     #[test]
     fn test_bearing_east() {
         let b = bearing(0.0, 0.0, 0.0, 1.0);
         assert!((b - 90.0).abs() < 1.0);
     }
-
     #[test]
     fn test_midpoint_equator() {
         let (lat, lon) = midpoint(0.0, 0.0, 0.0, 10.0);
         assert!((lat - 0.0).abs() < 0.01);
         assert!((lon - 5.0).abs() < 0.01);
     }
-
     #[test]
     fn test_destination() {
         let (lat, lon) = destination(0.0, 0.0, 0.0, 111.32);
         assert!((lat - 1.0).abs() < 0.1);
         assert!(lon.abs() < 0.1);
     }
-
     #[test]
     fn test_bounding_box() {
         let (min_lat, min_lon, max_lat, max_lon) = bounding_box(0.0, 0.0, 111.32);
@@ -407,7 +368,6 @@ mod tests {
         assert!(min_lon < 0.0);
         assert!(max_lon > 0.0);
     }
-
     #[test]
     fn test_micro_conversion() {
         let lat = -23.550520;
@@ -415,7 +375,6 @@ mod tests {
         let back = micro_to_deg(micro);
         assert!((lat - back).abs() < 0.000001);
     }
-
     #[test]
     fn recognize_geo_value_accepts_geopoint_json_aliases_and_geojson_point() {
         assert_eq!(
@@ -441,7 +400,6 @@ mod tests {
             Some((38.76, -77.15))
         );
     }
-
     #[test]
     fn recognize_geojson_point_uses_lon_lat_order() {
         assert_eq!(
@@ -451,7 +409,6 @@ mod tests {
             Some((1.3521, 103.8198))
         );
     }
-
     #[test]
     fn recognize_geo_fields_accepts_numeric_aliases() {
         let row = fields(&[
@@ -462,14 +419,12 @@ mod tests {
             recognize_geo_fields(|key| row.get(key)),
             Some((38.0, -77.15))
         );
-
         let node = fields(&[("lat", Value::Float(38.76)), ("lng", Value::Integer(-77))]);
         assert_eq!(
             recognize_geo_fields(|key| node.get(key)),
             Some((38.76, -77.0))
         );
     }
-
     #[test]
     fn recognize_geo_rejects_non_geo_shapes() {
         for value in [
@@ -493,22 +448,18 @@ mod tests {
         ] {
             assert_eq!(recognize_geo_value(&value), None);
         }
-
         let string_fields = fields(&[
             ("lat", Value::text("38.76".to_string())),
             ("lon", Value::Float(-77.15)),
         ]);
         assert_eq!(recognize_geo_fields(|key| string_fields.get(key)), None);
-
         let missing_fields = fields(&[("lat", Value::Float(38.76))]);
         assert_eq!(recognize_geo_fields(|key| missing_fields.get(key)), None);
-
         let non_finite_fields = fields(&[
             ("lat", Value::Float(f64::NAN)),
             ("lon", Value::Float(-77.15)),
         ]);
         assert_eq!(recognize_geo_fields(|key| non_finite_fields.get(key)), None);
-
         let out_of_range_fields =
             fields(&[("lat", Value::Float(38.76)), ("lon", Value::Float(-181.0))]);
         assert_eq!(
@@ -516,7 +467,6 @@ mod tests {
             None
         );
     }
-
     proptest! {
         #[test]
         fn recognize_geo_json_and_field_maps_do_not_drift(
@@ -537,7 +487,6 @@ mod tests {
                 recognize_geo_fields(|key| fields.get(key))
             );
         }
-
         #[test]
         fn recognize_geo_rejects_generated_out_of_range_values(
             lat in prop_oneof![-1000.0f64..-90.000_001, 90.000_001f64..1000.0],

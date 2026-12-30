@@ -69,7 +69,6 @@ impl MockAiProvider {
         let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(MockAiProviderState::default());
-
         let server_shutdown = Arc::clone(&shutdown);
         let server_state = Arc::clone(&state);
         let handle = thread::spawn(move || {
@@ -91,7 +90,6 @@ impl MockAiProvider {
                 }
             }
         });
-
         Ok(Self {
             addr,
             shutdown,
@@ -99,11 +97,9 @@ impl MockAiProvider {
             handle: Some(handle),
         })
     }
-
     pub fn api_base(&self) -> String {
         format!("http://{}/v1", self.addr)
     }
-
     pub fn counters(&self) -> MockAiProviderCounters {
         MockAiProviderCounters {
             total_requests: self.state.total_requests.load(Ordering::Relaxed),
@@ -111,7 +107,6 @@ impl MockAiProvider {
             unique_inputs: self.state.unique_inputs.lock().expect("").len() as u64,
         }
     }
-
     pub fn latency(&self) -> MockAiProviderLatency {
         let mut samples = self.state.request_latencies_us.lock().expect("").clone();
         samples.sort_unstable();
@@ -121,7 +116,6 @@ impl MockAiProvider {
             p99_ms: percentile_ms(&samples, 0.99),
         }
     }
-
     pub fn duplicate_bench_inputs(total: usize, dup_text_count: usize) -> Vec<String> {
         let duplicate_prefix = dup_text_count.min(total);
         (0..total)
@@ -163,11 +157,9 @@ fn handle_stream(
         return;
     };
     let request_no = state.total_requests.fetch_add(1, Ordering::Relaxed) + 1;
-
     if config.latency_ms > 0 {
         thread::sleep(Duration::from_millis(config.latency_ms));
     }
-
     if should_error(config.error_rate, request_no) {
         match config.error_kind {
             MockAiErrorKind::RateLimit => {
@@ -190,7 +182,6 @@ fn handle_stream(
         }
         return;
     }
-
     if request.path.ends_with("/embeddings") {
         let body = embedding_response(&request.body, config.dup_text_count, state);
         write_json(&mut stream, 200, body);
@@ -240,7 +231,6 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
             break pos;
         }
     };
-
     let header = String::from_utf8_lossy(&buffer[..header_end]);
     let mut lines = header.lines();
     let request_line = lines.next()?;
@@ -250,7 +240,6 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
-
     let body_start = header_end + 4;
     while buffer.len().saturating_sub(body_start) < content_len {
         let read = stream.read(&mut chunk).ok()?;
@@ -259,7 +248,6 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
-
     Some(HttpRequest {
         path,
         body: buffer[body_start..body_start + content_len].to_vec(),
@@ -289,7 +277,6 @@ fn embedding_response(body: &[u8], dup_text_count: usize, state: &MockAiProvider
         .unwrap_or("mock-embedding")
         .to_string();
     let inputs = collect_inputs(parsed.get("input"));
-
     state
         .total_inputs
         .fetch_add(inputs.len() as u64, Ordering::Relaxed);
@@ -299,7 +286,6 @@ fn embedding_response(body: &[u8], dup_text_count: usize, state: &MockAiProvider
             unique.insert(input.clone());
         }
     }
-
     let data = inputs
         .iter()
         .enumerate()
@@ -316,7 +302,6 @@ fn embedding_response(body: &[u8], dup_text_count: usize, state: &MockAiProvider
             })
         })
         .collect::<Vec<_>>();
-
     json!({
         "object": "list",
         "data": data,

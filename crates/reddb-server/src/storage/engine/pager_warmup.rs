@@ -148,7 +148,6 @@ pub(crate) fn encode_warmup_manifest(
     if clean.len() > MAX_WARMUP_MANIFEST_PAGES {
         clean.truncate(MAX_WARMUP_MANIFEST_PAGES);
     }
-
     let flags: u16 = if encrypted { 1 } else { 0 };
     let total_len = WARMUP_MANIFEST_HEADER_LEN + clean.len() * 4 + WARMUP_MANIFEST_CRC_LEN;
     let mut buf = Vec::with_capacity(total_len);
@@ -205,7 +204,6 @@ pub(crate) fn decode_warmup_manifest(bytes: &[u8]) -> Result<Vec<u32>, WarmupDec
     if bytes.len() != expected_len {
         return Err(WarmupDecodeError::LengthMismatch);
     }
-
     let payload_end = bytes.len() - WARMUP_MANIFEST_CRC_LEN;
     let stored_crc = u32::from_le_bytes([
         bytes[payload_end],
@@ -217,7 +215,6 @@ pub(crate) fn decode_warmup_manifest(bytes: &[u8]) -> Result<Vec<u32>, WarmupDec
     if stored_crc != computed_crc {
         return Err(WarmupDecodeError::ChecksumMismatch);
     }
-
     let mut page_ids = Vec::with_capacity(entry_count);
     let mut prev: Option<u32> = None;
     for chunk in bytes[WARMUP_MANIFEST_HEADER_LEN..payload_end].chunks_exact(4) {
@@ -238,7 +235,6 @@ pub(crate) fn write_warmup_manifest_atomic(db_path: &Path, bytes: &[u8]) -> std:
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
-
     let mut f = fs::File::create(&tmp)?;
     f.write_all(bytes)?;
     f.flush()?;
@@ -281,7 +277,6 @@ mod tests {
     use super::*;
     use crate::storage::engine::page::PageType;
     use crate::storage::engine::pager::{Pager, PagerConfig};
-
     #[test]
     fn codec_round_trips_and_rejects_corrupt_truncated_and_unsorted_manifests() {
         let encoded = encode_warmup_manifest(500, false, &[120, 70, 90, 70, 3, 600, 88]);
@@ -316,13 +311,11 @@ mod tests {
             Err(WarmupDecodeError::UnsortedOrOutOfRange)
         );
     }
-
     #[test]
     fn pager_persists_hot_manifest_prewarms_cold_open_and_survives_corruption_and_rollback() {
         let _lock = warmup_manifest_override_lock();
         let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("serverless-warmup.rdb");
-
         let mut allocated = Vec::new();
         {
             let pager = Pager::open(

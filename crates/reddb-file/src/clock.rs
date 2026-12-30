@@ -26,11 +26,9 @@ impl SimClock {
             now_ms: AtomicU64::new(seed_ms),
         }
     }
-
     pub fn advance_ms(&self, delta_ms: u64) {
         self.now_ms.fetch_add(delta_ms, Ordering::Relaxed);
     }
-
     pub fn set_ms(&self, ms: u64) {
         self.now_ms.store(ms, Ordering::Relaxed);
     }

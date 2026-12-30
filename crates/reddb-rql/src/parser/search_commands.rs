@@ -35,7 +35,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_search_similar(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let mut vector_param: Option<usize> = None;
@@ -86,7 +85,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         Ok(QueryExpr::SearchCommand(SearchCommand::Similar {
             vector,
             text,
@@ -100,10 +98,8 @@ impl<'a> Parser<'a> {
             text_param,
         }))
     }
-
     fn parse_search_text(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let mut query_param: Option<usize> = None;
         let query = if matches!(self.peek(), Token::Dollar | Token::Question) {
             query_param = Some(self.parse_param_slot("SEARCH TEXT query")?);
@@ -128,7 +124,6 @@ impl<'a> Parser<'a> {
             10
         };
         let fuzzy = self.consume(&Token::Fuzzy)?;
-
         Ok(QueryExpr::SearchCommand(SearchCommand::Text {
             query,
             collection,
@@ -138,13 +133,10 @@ impl<'a> Parser<'a> {
             limit_param,
         }))
     }
-
     fn parse_search_hybrid(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let mut vector = None;
         let mut query = None;
-
         loop {
             if self.consume(&Token::Similar)? || self.consume(&Token::Vector)? {
                 vector = Some(self.parse_vector_literal()?);
@@ -178,7 +170,6 @@ impl<'a> Parser<'a> {
         } else {
             10
         };
-
         Ok(QueryExpr::SearchCommand(SearchCommand::Hybrid {
             vector,
             query,
@@ -187,12 +178,9 @@ impl<'a> Parser<'a> {
             limit_param,
         }))
     }
-
     fn parse_search_multimodal(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let query = self.parse_string()?;
-
         let collection = if self.consume(&Token::Collection)? {
             Some(self.expect_ident()?)
         } else {
@@ -209,7 +197,6 @@ impl<'a> Parser<'a> {
         } else {
             25
         };
-
         Ok(QueryExpr::SearchCommand(SearchCommand::Multimodal {
             query,
             collection,
@@ -217,14 +204,11 @@ impl<'a> Parser<'a> {
             limit_param,
         }))
     }
-
     fn parse_search_index(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let index = self.expect_ident()?;
         self.expect_search_ident("VALUE")?;
         let value = self.parse_string()?;
-
         let collection = if self.consume(&Token::Collection)? {
             Some(self.expect_ident()?)
         } else {
@@ -241,13 +225,11 @@ impl<'a> Parser<'a> {
         } else {
             25
         };
-
         let fuzzy = self.consume(&Token::Fuzzy)? || self.consume_search_ident("FUZZY")?;
         if !fuzzy {
             let _ = self.consume_search_ident("EXACT")?;
         }
         let exact = !fuzzy;
-
         Ok(QueryExpr::SearchCommand(SearchCommand::Index {
             index,
             value,
@@ -257,12 +239,10 @@ impl<'a> Parser<'a> {
             limit_param,
         }))
     }
-
     fn expect_collection_name(&mut self) -> Result<String, ParseError> {
         let head = self.collection_name_segment(true)?;
         self.finish_collection_name(head, false)
     }
-
     fn expect_search_ident(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_search_ident(expected)? {
             Ok(())
@@ -274,7 +254,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn consume_search_ident(&mut self, expected: &str) -> Result<bool, ParseError> {
         match self.peek().clone() {
             Token::Ident(name) if name.eq_ignore_ascii_case(expected) => {
@@ -284,18 +263,14 @@ impl<'a> Parser<'a> {
             _ => Ok(false),
         }
     }
-
     fn parse_search_context(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let query = self.parse_string()?;
-
         let field = if self.consume_search_ident("FIELD")? {
             Some(self.expect_ident()?)
         } else {
             None
         };
-
         let collection = if self.consume(&Token::Collection)? {
             Some(self.expect_ident()?)
         } else {
@@ -316,7 +291,6 @@ impl<'a> Parser<'a> {
                 depth = self.parse_integer()? as usize;
             }
         }
-
         Ok(QueryExpr::SearchCommand(SearchCommand::Context {
             query,
             field,
@@ -326,10 +300,8 @@ impl<'a> Parser<'a> {
             limit_param,
         }))
     }
-
     fn parse_search_spatial(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         match self.peek().clone() {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("RADIUS") => {
                 self.advance()?;
@@ -351,13 +323,10 @@ impl<'a> Parser<'a> {
                     radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater),
                     ParseError::value_out_of_range("radius", "must be a positive number", r_pos,)
                 );
-
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
-
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
-
                 let mut limit_param: Option<usize> = None;
                 let limit = if self.consume(&Token::Limit)? {
                     if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -369,7 +338,6 @@ impl<'a> Parser<'a> {
                 } else {
                     100
                 };
-
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialRadius {
                     center_lat,
                     center_lon,
@@ -406,13 +374,10 @@ impl<'a> Parser<'a> {
                     !(-180.0..=180.0).contains(&max_lon),
                     ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", p,)
                 );
-
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
-
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
-
                 let mut limit_param: Option<usize> = None;
                 let limit = if self.consume(&Token::Limit)? {
                     if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -424,7 +389,6 @@ impl<'a> Parser<'a> {
                 } else {
                     100
                 };
-
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialBbox {
                     min_lat,
                     min_lon,
@@ -441,13 +405,10 @@ impl<'a> Parser<'a> {
                 self.expect_search_ident("POLYGON")?;
                 let vertices = self.parse_search_spatial_polygon_vertices()?;
                 validate_search_spatial_polygon(&vertices, self.position())?;
-
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
-
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
-
                 let mut limit_param: Option<usize> = None;
                 let limit = if self.consume(&Token::Limit)? {
                     if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -459,7 +420,6 @@ impl<'a> Parser<'a> {
                 } else {
                     100
                 };
-
                 Ok(QueryExpr::SearchCommand(
                     SearchCommand::SpatialWithinPolygon {
                         vertices,
@@ -484,7 +444,6 @@ impl<'a> Parser<'a> {
                     !(-180.0..=180.0).contains(&lon),
                     ParseError::value_out_of_range("lon", "must be in -180.0..=180.0", lon_pos,)
                 );
-
                 self.expect(Token::K)?;
                 let mut k_param: Option<usize> = None;
                 let k = if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -495,10 +454,8 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
-
                 let _ = self.consume(&Token::Column)? || self.consume_search_ident("COLUMN")?;
                 let column = self.parse_search_spatial_column()?;
-
                 Ok(QueryExpr::SearchCommand(SearchCommand::SpatialNearest {
                     lat,
                     lon,
@@ -515,7 +472,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_search_spatial_polygon_vertices(&mut self) -> Result<Vec<(f64, f64)>, ParseError> {
         self.expect(Token::LParen)?;
         let mut vertices = Vec::new();
@@ -532,7 +488,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::RParen)?;
         Ok(vertices)
     }
-
     fn parse_search_spatial_column(&mut self) -> Result<String, ParseError> {
         let mut segments = vec![self.expect_spatial_column_segment()?];
         while self.consume(&Token::Dot)? {
@@ -540,7 +495,6 @@ impl<'a> Parser<'a> {
         }
         Ok(segments.join("."))
     }
-
     pub(crate) fn expect_spatial_column_segment(&mut self) -> Result<String, ParseError> {
         if let Token::Ident(name) = &self.current.token {
             let name = name.clone();
@@ -563,7 +517,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_vector_literal(&mut self) -> Result<Vec<f32>, ParseError> {
         self.expect(Token::LBracket)?;
         let mut items = Vec::new();
@@ -624,15 +577,12 @@ pub(crate) fn validate_polygon_vertices(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse_query(input: &str) -> QueryExpr {
         crate::parser::parse(input).unwrap().query
     }
-
     fn assert_parse_err(input: &str) {
         assert!(crate::parser::parse(input).is_err());
     }
-
     #[test]
     fn parses_search_similar_text_vector_and_limit_parameters() {
         let query = parse_query(
@@ -663,7 +613,6 @@ mod tests {
         assert_eq!(limit_param, None);
         assert_eq!(min_score_param, None);
         assert_eq!(text_param, None);
-
         let query = parse_query("SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2 MIN_SCORE $3");
         let QueryExpr::SearchCommand(SearchCommand::Similar {
             vector,
@@ -687,7 +636,6 @@ mod tests {
         assert_eq!(limit_param, Some(1));
         assert_eq!(min_score_param, Some(2));
         assert_eq!(text_param, Some(0));
-
         let query = parse_query("SEARCH SIMILAR $1 COLLECTION embeddings");
         let QueryExpr::SearchCommand(SearchCommand::Similar {
             vector,
@@ -704,7 +652,6 @@ mod tests {
         assert_eq!(limit, 10);
         assert!((min_score).abs() < 0.01);
     }
-
     #[test]
     fn parses_search_text_in_collection_with_question_limit() {
         let query = parse_query("SEARCH TEXT 'needle' IN docs LIMIT ? FUZZY");
@@ -726,7 +673,6 @@ mod tests {
         assert_eq!(query_param, None);
         assert_eq!(limit_param, Some(0));
     }
-
     #[test]
     fn parses_search_text_with_bound_query_parameter() {
         let query = parse_query("SEARCH TEXT $1 COLLECTION docs LIMIT 50");
@@ -747,7 +693,6 @@ mod tests {
         assert!(!fuzzy);
         assert_eq!(query_param, Some(0));
         assert_eq!(limit_param, None);
-
         let query = parse_query("SEARCH TEXT $1 COLLECTION docs LIMIT $2 FUZZY");
         let QueryExpr::SearchCommand(SearchCommand::Text {
             query,
@@ -766,7 +711,6 @@ mod tests {
         assert!(fuzzy);
         assert_eq!(query_param, Some(0));
         assert_eq!(limit_param, Some(1));
-
         let query = parse_query("SEARCH TEXT ? IN docs LIMIT ?");
         let QueryExpr::SearchCommand(SearchCommand::Text {
             query_param,
@@ -779,7 +723,6 @@ mod tests {
         assert_eq!(query_param, Some(0));
         assert_eq!(limit_param, Some(1));
     }
-
     #[test]
     fn parses_search_hybrid_vector_keyword_k_equals_and_keyword_collection() {
         let query = parse_query("SEARCH HYBRID VECTOR [1, 2] TEXT 'needle' IN TEXT K = $1");
@@ -799,7 +742,6 @@ mod tests {
         assert_eq!(limit, 0);
         assert_eq!(limit_param, Some(0));
     }
-
     #[test]
     fn parses_multimodal_and_index_parameterized_limits() {
         let query = parse_query("SEARCH MULTIMODAL 'image query' COLLECTION assets LIMIT $1");
@@ -816,7 +758,6 @@ mod tests {
         assert_eq!(collection, Some("assets".to_string()));
         assert_eq!(limit, 0);
         assert_eq!(limit_param, Some(0));
-
         let query = parse_query(
             "SEARCH INDEX email VALUE 'a@example.test' COLLECTION users LIMIT $1 EXACT",
         );
@@ -838,7 +779,6 @@ mod tests {
         assert!(exact);
         assert_eq!(limit_param, Some(0));
     }
-
     #[test]
     fn parses_search_context_depth_before_parameterized_limit() {
         let query =
@@ -861,7 +801,6 @@ mod tests {
         assert_eq!(depth, 3);
         assert_eq!(limit_param, Some(0));
     }
-
     #[test]
     fn parses_search_spatial_bbox_and_nearest_parameters() {
         let query =
@@ -887,7 +826,6 @@ mod tests {
         assert_eq!(column, "geog");
         assert_eq!(limit, 0);
         assert_eq!(limit_param, Some(0));
-
         let query =
             parse_query("SEARCH SPATIAL NEAREST 48.85 2.35 K ?2 COLLECTION sites COLUMN geog");
         let QueryExpr::SearchCommand(SearchCommand::SpatialNearest {
@@ -908,7 +846,6 @@ mod tests {
         assert_eq!(column, "geog");
         assert_eq!(k_param, Some(1));
     }
-
     #[test]
     fn rejects_invalid_search_command_forms() {
         for input in [

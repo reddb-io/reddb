@@ -19,11 +19,9 @@ impl McpCapability {
             Self::ReadOnly
         }
     }
-
     pub fn permits(self, required: McpCapability) -> bool {
         self >= required
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
@@ -31,7 +29,6 @@ impl McpCapability {
             Self::Admin => "admin",
         }
     }
-
     fn enabling_flag(self) -> &'static str {
         match self {
             Self::ReadOnly => "(no flag needed)",
@@ -109,7 +106,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     if trimmed.is_empty() {
         return McpCapability::Write;
     }
-
     let upper: String = trimmed
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
@@ -154,7 +150,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
             _ => {}
         }
     }
-
     McpCapability::Write
 }
 
@@ -165,7 +160,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
     };
     use reddb_rql::stored_function::FunctionCommand;
     use reddb_types::catalog::CollectionModel;
-
     match expr {
         QueryExpr::Table(_)
         | QueryExpr::Graph(_)
@@ -198,7 +192,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | FunctionCommand::Drop { .. }
             | FunctionCommand::Call { .. } => McpCapability::Write,
         },
-
         QueryExpr::ProbabilisticCommand(cmd) => match cmd {
             ProbabilisticCommand::HllCount { .. }
             | ProbabilisticCommand::HllInfo { .. }
@@ -220,7 +213,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | ProbabilisticCommand::FilterDelete { .. }
             | ProbabilisticCommand::DropFilter { .. } => McpCapability::Write,
         },
-
         QueryExpr::QueueCommand(cmd) => match cmd {
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. } => {
                 McpCapability::ReadOnly
@@ -239,7 +231,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | QueueCommand::Nack { .. }
             | QueueCommand::Move { .. } => McpCapability::Write,
         },
-
         QueryExpr::StreamCommand(cmd) => match cmd {
             StreamCommand::Read {
                 auto_commit: false, ..
@@ -257,7 +248,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | StreamCommand::GroupDrop { .. }
             | StreamCommand::Trim { .. } => McpCapability::Write,
         },
-
         QueryExpr::KvCommand(cmd) => match cmd {
             KvCommand::Reveal { .. } => McpCapability::Admin,
             KvCommand::Get { model, .. }
@@ -284,7 +274,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | KvCommand::Purge { .. }
             | KvCommand::InvalidateTags { .. } => McpCapability::Write,
         },
-
         QueryExpr::ConfigCommand(cmd) => match cmd {
             ConfigCommand::Resolve { .. } => McpCapability::Admin,
             ConfigCommand::Get { .. }
@@ -296,7 +285,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | ConfigCommand::Delete { .. }
             | ConfigCommand::InvalidVolatileOperation { .. } => McpCapability::Write,
         },
-
         QueryExpr::TreeCommand(cmd) => match cmd {
             TreeCommand::Validate { .. } | TreeCommand::Rebalance { dry_run: true, .. } => {
                 McpCapability::ReadOnly
@@ -362,7 +350,6 @@ pub fn refusal(subject: &str, granted: McpCapability, required: McpCapability) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn default_session_is_read_only() {
         assert_eq!(McpCapability::default(), McpCapability::ReadOnly);
@@ -374,7 +361,6 @@ mod tests {
         assert_eq!(McpCapability::from_flags(false, true), McpCapability::Admin);
         assert_eq!(McpCapability::from_flags(true, true), McpCapability::Admin);
     }
-
     #[test]
     fn levels_are_ordered_and_inclusive() {
         assert!(McpCapability::Admin.permits(McpCapability::Write));
@@ -382,7 +368,6 @@ mod tests {
         assert!(!McpCapability::ReadOnly.permits(McpCapability::Write));
         assert!(!McpCapability::Write.permits(McpCapability::Admin));
     }
-
     #[test]
     fn destructive_and_credential_tools_are_not_read_only() {
         for tool in [
@@ -403,7 +388,6 @@ mod tests {
             assert_eq!(tool_capability(tool), McpCapability::Admin);
         }
     }
-
     #[test]
     fn both_reveal_forms_require_the_admin_surface() {
         for sql in [
@@ -415,12 +399,10 @@ mod tests {
             assert_eq!(statement_capability(sql), McpCapability::Admin);
         }
     }
-
     #[test]
     fn unknown_tools_default_to_admin() {
         assert_eq!(tool_capability("reddb_future_tool"), McpCapability::Admin);
     }
-
     #[test]
     fn statement_classification_follows_the_statement_not_the_tool() {
         assert_eq!(
@@ -448,7 +430,6 @@ mod tests {
             assert_eq!(statement_capability(sql), McpCapability::Admin);
         }
     }
-
     #[test]
     fn leading_comments_do_not_hide_the_verb() {
         assert_eq!(
@@ -456,7 +437,6 @@ mod tests {
             McpCapability::Write
         );
     }
-
     #[test]
     fn kv_reads_and_writes_are_separated() {
         assert_eq!(statement_capability("KV GET c.k"), McpCapability::ReadOnly);
@@ -465,7 +445,6 @@ mod tests {
             McpCapability::Write
         );
     }
-
     #[test]
     fn config_resolve_requires_admin_capability() {
         assert_eq!(
@@ -481,7 +460,6 @@ mod tests {
             McpCapability::Admin
         );
     }
-
     #[test]
     fn block_comments_and_stacked_statements_cannot_bypass_read_only() {
         assert_eq!(
@@ -502,7 +480,6 @@ mod tests {
         );
         assert_eq!(statement_capability("SELECT 1;"), McpCapability::ReadOnly);
     }
-
     #[test]
     fn multi_model_read_queries_are_allowed_in_read_only() {
         for sql in [

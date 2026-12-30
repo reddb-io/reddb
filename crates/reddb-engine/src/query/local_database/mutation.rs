@@ -341,9 +341,7 @@ fn plan_insert(
     enforcer
         .enforce_batch_uniqueness(&inserted_fields)
         .map_err(contract_error)?;
-
     check_insert_uniqueness(resident, contract, columns, table, &inserted_fields)?;
-
     let first_id = resident.next_entity_id()?.max(FIRST_USER_ENTITY_ID);
     inserted_fields
         .into_iter()
@@ -413,7 +411,6 @@ fn check_insert_uniqueness(
             conflict = Some(unsupported());
             return false;
         }
-
         let row_schema = row.schema.as_deref().unwrap_or(&schema);
         let matching_rule = rules
             .iter()

@@ -68,12 +68,10 @@ fn serialized_versioned_kv_put_does_not_conflict() {
     exec(&rt, "BEGIN");
     exec(&rt, "KV PUT wcs.'k' = 'v1'");
     exec(&rt, "COMMIT");
-
     set_current_connection_id(52003);
     exec(&rt, "BEGIN");
     exec(&rt, "KV PUT wcs.'k' = 'v1b'");
     exec(&rt, "COMMIT");
-
     set_current_connection_id(52004);
     let live = live_values(&rt, "wcs", "k");
     assert_eq!(live, vec!["v1b".to_string()]);
@@ -87,17 +85,14 @@ fn concurrent_versioned_kv_delete_then_put_conflicts() {
     exec(&rt, "KV PUT wcd.'k' = 'v0'");
     vcs(&rt).set_versioned("wcd", true).unwrap();
     exec(&rt, "KV PUT wcd.'k' = 'v0'");
-
     set_current_connection_id(53002);
     exec(&rt, "BEGIN");
     set_current_connection_id(53003);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(53002);
     exec(&rt, "KV DELETE wcd.'k'");
     set_current_connection_id(53003);
     exec(&rt, "KV PUT wcd.'k' = 'v1'");
-
     set_current_connection_id(53002);
     exec(&rt, "COMMIT");
     set_current_connection_id(53003);

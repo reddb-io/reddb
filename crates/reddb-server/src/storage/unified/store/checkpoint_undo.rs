@@ -26,7 +26,6 @@ impl StoreCommitCoordinator {
     pub(crate) fn restore_checkpoint_page_images(&self, store: &UnifiedStore) -> io::Result<()> {
         Self::restore_checkpoint_page_images_from_path(store, &self.wal_path)
     }
-
     pub(crate) fn restore_checkpoint_page_images_from_path(
         store: &UnifiedStore,
         wal_path: &Path,
@@ -123,7 +122,6 @@ impl StoreCommitCoordinator {
             return Ok(());
         }
         images.remove_range(header.page_count..);
-
         #[cfg(test)]
         if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_UNDO_IO") {
             match fault.as_str() {
@@ -133,7 +131,6 @@ impl StoreCommitCoordinator {
                 _ => panic!("unknown undo recovery I/O fault {fault}"),
             }
         }
-
         for item in WalReader::open(wal_path)?.iter() {
             let (_, record) = match item {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -176,7 +173,6 @@ mod tests {
     use super::*;
     const CHILD: &str = "REDDB_CHECKPOINT_PAGE_UNDO_CHILD";
     const TEST: &str = "storage::unified::store::commit::checkpoint_undo::tests::overflow_checkpoint_undo_survives_interrupted_recovery_and_publication";
-
     fn run_child(command: &mut std::process::Command) -> std::process::Output {
         let mut child = command
             .stdout(std::process::Stdio::piped())
@@ -198,7 +194,6 @@ mod tests {
         }
         child.wait_with_output().expect("")
     }
-
     fn row(id: u64, generation: u64) -> UnifiedEntity {
         let mut random = id + generation * 137;
         let payload: String = (0..24 * 1024)
@@ -211,7 +206,6 @@ mod tests {
             .collect();
         UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::text(payload)])
     }
-
     fn pages_past_the_count(pages: &[u8], epoch: u64) -> [(&'static str, Vec<u8>); 2] {
         let counted = reddb_file::decode_published_database_header(&pages[..PAGE_SIZE])
             .expect("")
@@ -236,7 +230,6 @@ mod tests {
         .collect();
         [("image", written_before), ("retired", given_back)]
     }
-
     fn database_with_records(
         pages: &[u8],
         wal: &[u8],
@@ -250,7 +243,6 @@ mod tests {
         std::fs::write(&wal_path, [wal, records].concat()).expect("");
         (directory, path)
     }
-
     #[test]
     fn overflow_checkpoint_undo_survives_interrupted_recovery_and_publication() {
         let config = || UnifiedStoreConfig::default().with_page_cache_slots(4);

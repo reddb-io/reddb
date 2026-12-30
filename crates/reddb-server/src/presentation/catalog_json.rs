@@ -29,13 +29,11 @@ pub(crate) fn catalog_model_snapshot_json(snapshot: &CatalogModelSnapshot) -> Js
             }),
         );
     }
-
     let collections = snapshot
         .collections
         .iter()
         .map(collection_descriptor_json)
         .collect();
-
     let mut summary = Map::new();
     summary.insert(
         "name".to_string(),
@@ -81,7 +79,6 @@ pub(crate) fn catalog_model_snapshot_json(snapshot: &CatalogModelSnapshot) -> Js
         "analytics_jobs_requiring_rerun_count".to_string(),
         JsonValue::Number(snapshot.analytics_jobs_requiring_rerun_count as f64),
     );
-
     crate::json!({
         "summary": JsonValue::Object(summary),
         "collections": JsonValue::Array(collections),
@@ -662,7 +659,6 @@ pub(crate) fn collection_ui_metadata_json(
             "append_only": contract.map(|c| c.append_only).unwrap_or(false),
         }),
     );
-
     object.insert(
         "indexes".to_string(),
         crate::json!({
@@ -693,7 +689,6 @@ pub(crate) fn collection_ui_metadata_json(
             "in_sync": descriptor.indexes_in_sync,
         }),
     );
-
     object.insert(
         "retention".to_string(),
         crate::json!({
@@ -713,7 +708,6 @@ pub(crate) fn collection_ui_metadata_json(
             "reason": "tenant-aware collection ownership deferred to #740/#741",
         }),
     );
-
     object.insert("entity_count".to_string(), count_json(descriptor.entities));
     let mut model_specific = Map::new();
     if matches!(model, CollectionModel::Queue) {
@@ -809,7 +803,6 @@ pub(crate) fn collection_ui_metadata_json(
     } else {
         None
     };
-
     let mut actions = crate::json_map!({
         "read": ui_action_decision(Some(can_read), deny_read_reason),
         "write": ui_action_decision(Some(can_write), deny_write_reason),
@@ -873,12 +866,10 @@ pub(crate) fn collection_ui_metadata_json(
         _ => {}
     }
     object.insert("actions".to_string(), JsonValue::Object(actions));
-
     object.insert(
         "attention_required".to_string(),
         JsonValue::Bool(descriptor.attention_required),
     );
-
     JsonValue::Object(object)
 }
 
@@ -981,7 +972,6 @@ fn contract_columns_json(contract: &crate::physical::CollectionContract) -> Vec<
             })
             .collect();
     }
-
     contract
         .declared_columns
         .iter()

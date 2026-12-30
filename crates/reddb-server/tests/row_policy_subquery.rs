@@ -509,7 +509,6 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
         AuthStore, UserId,
     };
     use std::sync::Arc;
-
     let runtime = protected(BLOCKED);
     root(
         &runtime,
@@ -543,7 +542,6 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
-
     let search = |collections: Option<Vec<String>>| {
         runtime.search_text("needle".into(), collections, None, None, None, None, false)
     };
@@ -566,7 +564,6 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
         assert_eq!(found.matches[0].entity.kind.collection(), "plain");
     });
     assert_eq!(stored(&runtime, "items", "val = 0", "id"), [1, 2, 3, 4]);
-
     as_clerk(&runtime, "UPDATE items SET val = 1").expect("");
     assert_eq!(stored(&runtime, "items", "val = 1", "id"), [2, 4]);
 }

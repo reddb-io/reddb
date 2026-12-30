@@ -16,7 +16,6 @@ impl StreamScope {
             None => StreamScope::Global,
         }
     }
-
     pub fn label(&self) -> String {
         match self {
             StreamScope::Tenant(t) => format!("tenant:{t}"),
@@ -120,7 +119,6 @@ impl DurableStream {
             consumer_offsets: HashMap::new(),
         }
     }
-
     fn descriptor(&self, scope: StreamScope, name: String) -> StreamDescriptor {
         let head_offset = self.events.first().map(|e| e.offset).unwrap_or(0);
         let tail_offset = self.events.last().map(|e| e.offset).unwrap_or(0);
@@ -133,7 +131,6 @@ impl DurableStream {
             event_count: self.events.len(),
         }
     }
-
     fn apply_retention(&mut self, now_ms: u128) {
         if let Some(max_events) = self.retention.max_events {
             let overflow = self.events.len().saturating_sub(max_events);
@@ -164,7 +161,6 @@ impl StreamRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn create_stream(
         &self,
         scope: StreamScope,
@@ -183,7 +179,6 @@ impl StreamRegistry {
         guard.insert(key, DurableStream::new(retention));
         Ok(())
     }
-
     pub fn exists(&self, scope: &StreamScope, name: &str) -> bool {
         let key = StreamKey {
             scope: scope.clone(),
@@ -191,7 +186,6 @@ impl StreamRegistry {
         };
         self.inner.lock().contains_key(&key)
     }
-
     pub fn list_streams(&self, scope: &StreamScope) -> Vec<StreamDescriptor> {
         let guard = self.inner.lock();
         guard
@@ -200,7 +194,6 @@ impl StreamRegistry {
             .map(|(k, s)| s.descriptor(k.scope.clone(), k.name.clone()))
             .collect()
     }
-
     pub fn describe(&self, scope: &StreamScope, name: &str) -> Option<StreamDescriptor> {
         let key = StreamKey {
             scope: scope.clone(),
@@ -209,7 +202,6 @@ impl StreamRegistry {
         let guard = self.inner.lock();
         guard.get(&key).map(|s| s.descriptor(key.scope, key.name))
     }
-
     pub fn append(
         &self,
         scope: StreamScope,
@@ -243,7 +235,6 @@ impl StreamRegistry {
         stream.apply_retention(now_ms);
         Ok(offset)
     }
-
     pub fn append_authorized(
         &self,
         principal_tenant: Option<&str>,
@@ -258,7 +249,6 @@ impl StreamRegistry {
         Self::authorize(principal_tenant, &target, &name, has_cross_tenant_cap)?;
         self.append(target, name, key, payload, now_ms)
     }
-
     pub fn read_since(
         &self,
         scope: &StreamScope,
@@ -283,7 +273,6 @@ impl StreamRegistry {
             .cloned()
             .collect())
     }
-
     pub fn read_since_authorized(
         &self,
         principal_tenant: Option<&str>,
@@ -297,7 +286,6 @@ impl StreamRegistry {
         Self::authorize(principal_tenant, &target, &name, has_cross_tenant_cap)?;
         self.read_since(&target, &name, from, limit)
     }
-
     pub fn save_offset(
         &self,
         scope: &StreamScope,
@@ -323,7 +311,6 @@ impl StreamRegistry {
         }
         Ok(*entry)
     }
-
     pub fn get_offset(
         &self,
         scope: &StreamScope,
@@ -341,7 +328,6 @@ impl StreamRegistry {
         })?;
         Ok(stream.consumer_offsets.get(consumer).copied().unwrap_or(0))
     }
-
     fn authorize(
         principal_tenant: Option<&str>,
         target: &StreamScope,
@@ -367,11 +353,9 @@ impl StreamRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn t(name: &str) -> StreamScope {
         StreamScope::Tenant(name.into())
     }
-
     #[test]
     fn create_then_discover_via_list() {
         let reg = StreamRegistry::new();
@@ -386,7 +370,6 @@ mod tests {
         assert!(reg.exists(&t("acme"), "orders"));
         assert!(reg.describe(&t("acme"), "orders").is_some());
     }
-
     #[test]
     fn duplicate_create_rejected() {
         let reg = StreamRegistry::new();
@@ -397,7 +380,6 @@ mod tests {
             .expect_err("dup create must fail");
         assert!(matches!(err, StreamError::AlreadyExists { .. }));
     }
-
     #[test]
     fn append_assigns_monotonic_offsets() {
         let reg = StreamRegistry::new();
@@ -414,7 +396,6 @@ mod tests {
         assert_eq!(desc.tail_offset, 3);
         assert_eq!(desc.event_count, 3);
     }
-
     #[test]
     fn append_on_unknown_stream_errors() {
         let reg = StreamRegistry::new();
@@ -423,7 +404,6 @@ mod tests {
             .expect_err("append on unknown stream must error");
         assert!(matches!(err, StreamError::NotFound { .. }));
     }
-
     #[test]
     fn read_since_returns_events_from_offset() {
         let reg = StreamRegistry::new();
@@ -437,17 +417,14 @@ mod tests {
         assert_eq!(from_start.len(), 4);
         assert_eq!(from_start[0].offset, 1);
         assert_eq!(from_start[3].payload, "d");
-
         let from_middle = reg.read_since(&t("acme"), "orders", 3, 100).unwrap();
         assert_eq!(from_middle.len(), 2);
         assert_eq!(from_middle[0].offset, 3);
         assert_eq!(from_middle[1].offset, 4);
-
         let bounded = reg.read_since(&t("acme"), "orders", 0, 2).unwrap();
         assert_eq!(bounded.len(), 2);
         assert_eq!(bounded[1].offset, 2);
     }
-
     #[test]
     fn read_does_not_advance_consumer_offset_no_pending_state() {
         let reg = StreamRegistry::new();
@@ -462,7 +439,6 @@ mod tests {
         }
         assert_eq!(reg.get_offset(&t("acme"), "orders", "c1").unwrap(), 0);
     }
-
     #[test]
     fn save_offset_is_monotonic() {
         let reg = StreamRegistry::new();
@@ -477,7 +453,6 @@ mod tests {
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 5).unwrap(), 5,);
         assert_eq!(reg.get_offset(&t("acme"), "orders", "c1").unwrap(), 5);
     }
-
     #[test]
     fn get_offset_defaults_to_zero_for_new_consumer() {
         let reg = StreamRegistry::new();
@@ -485,7 +460,6 @@ mod tests {
             .unwrap();
         assert_eq!(reg.get_offset(&t("acme"), "orders", "fresh").unwrap(), 0);
     }
-
     #[test]
     fn consumer_offsets_are_isolated_per_consumer() {
         let reg = StreamRegistry::new();
@@ -496,7 +470,6 @@ mod tests {
         assert_eq!(reg.get_offset(&t("acme"), "orders", "c1").unwrap(), 1);
         assert_eq!(reg.get_offset(&t("acme"), "orders", "c2").unwrap(), 0);
     }
-
     #[test]
     fn streams_are_tenant_isolated() {
         let reg = StreamRegistry::new();
@@ -511,7 +484,6 @@ mod tests {
         assert_eq!(reg.list_streams(&t("acme")).len(), 1);
         assert_eq!(reg.list_streams(&t("globex")).len(), 1);
     }
-
     #[test]
     fn retention_max_events_drops_oldest() {
         let reg = StreamRegistry::new();
@@ -538,7 +510,6 @@ mod tests {
             vec![3, 4, 5],
         );
     }
-
     #[test]
     fn retention_max_age_drops_old_events() {
         let reg = StreamRegistry::new();
@@ -560,7 +531,6 @@ mod tests {
         assert_eq!(events[0].payload, "fresh");
         assert_eq!(events[0].offset, 3);
     }
-
     #[test]
     fn consumer_lagged_past_retention_does_not_error() {
         let reg = StreamRegistry::new();
@@ -582,7 +552,6 @@ mod tests {
             vec![4, 5],
         );
     }
-
     #[test]
     fn same_tenant_append_does_not_require_cross_tenant_cap() {
         let reg = StreamRegistry::new();
@@ -592,11 +561,9 @@ mod tests {
             .append_authorized(Some("acme"), t("acme"), "orders", None, "x", false, 0)
             .expect("");
         assert_eq!(offset, 1);
-
         reg.read_since_authorized(Some("acme"), t("acme"), "orders", 0, 100, false)
             .expect("");
     }
-
     #[test]
     fn cross_tenant_append_denied_without_cap() {
         let reg = StreamRegistry::new();
@@ -618,7 +585,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn cross_tenant_read_denied_without_cap() {
         let reg = StreamRegistry::new();
@@ -629,7 +595,6 @@ mod tests {
             .expect_err("cross-tenant read must be denied without cap");
         assert!(matches!(err, StreamError::CrossTenantDenied { .. }));
     }
-
     #[test]
     fn cross_tenant_append_allowed_with_cap() {
         let reg = StreamRegistry::new();
@@ -648,7 +613,6 @@ mod tests {
             .expect("");
         assert_eq!(offset, 1);
     }
-
     #[test]
     fn global_scope_requires_cross_tenant_cap_for_tenant_principal() {
         let reg = StreamRegistry::new();
@@ -671,7 +635,6 @@ mod tests {
             .expect("");
         assert_eq!(offset, 1);
     }
-
     #[test]
     fn from_principal_tenant_maps_correctly() {
         assert_eq!(
@@ -683,7 +646,6 @@ mod tests {
             StreamScope::Global
         );
     }
-
     #[test]
     fn event_carries_optional_key_for_future_cdc() {
         let reg = StreamRegistry::new();

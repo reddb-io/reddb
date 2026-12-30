@@ -23,7 +23,6 @@ impl RedDBRuntime {
             })
         })
     }
-
     pub fn graph_traverse(
         &self,
         source: &str,
@@ -54,7 +53,6 @@ impl RedDBRuntime {
             })
         })
     }
-
     pub fn graph_bidirectional_shortest_path(
         &self,
         source: &str,
@@ -72,7 +70,6 @@ impl RedDBRuntime {
             projection,
         )
     }
-
     pub fn graph_shortest_path(
         &self,
         source: &str,
@@ -95,7 +92,6 @@ impl RedDBRuntime {
                 )
             });
         }
-
         let graph = materialize_graph_with_projection(self, projection.as_ref())?;
         let source = resolve_graph_node_id(&graph, source)?;
         let target = resolve_graph_node_id(&graph, target)?;
@@ -119,7 +115,6 @@ impl RedDBRuntime {
             edge_filters.as_ref(),
         ))
     }
-
     pub fn graph_components(
         &self,
         mode: RuntimeGraphComponentsMode,
@@ -162,14 +157,12 @@ impl RedDBRuntime {
                 })
                 .collect::<Vec<_>>(),
         };
-
         Ok(RuntimeGraphComponentsResult {
             mode,
             count: components.len(),
             components,
         })
     }
-
     pub fn graph_centrality(
         &self,
         algorithm: RuntimeGraphCentralityAlgorithm,
@@ -182,7 +175,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeGraphCentralityResult> {
         let graph = materialize_graph_with_projection(self, projection.as_ref())?;
         let top_k = top_k.max(1);
-
         match algorithm {
             RuntimeGraphCentralityAlgorithm::Degree => {
                 let result = DegreeCentrality::compute(&graph);
@@ -195,7 +187,6 @@ impl RedDBRuntime {
                 pairs
                     .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
                 pairs.truncate(top_k);
-
                 for (node_id, total_degree) in pairs {
                     if let Some(node) = graph.get_node(&node_id) {
                         degree_scores.push(RuntimeGraphDegreeScore {
@@ -206,7 +197,6 @@ impl RedDBRuntime {
                         });
                     }
                 }
-
                 Ok(RuntimeGraphCentralityResult {
                     algorithm,
                     normalized: None,
@@ -279,7 +269,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn graph_communities(
         &self,
         algorithm: RuntimeGraphCommunityAlgorithm,
@@ -290,7 +279,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeGraphCommunityResult> {
         let graph = materialize_graph_with_projection(self, projection.as_ref())?;
         let min_size = min_size.max(1);
-
         match algorithm {
             RuntimeGraphCommunityAlgorithm::LabelPropagation => {
                 let mut runner = LabelPropagation::new();
@@ -355,7 +343,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn graph_clustering(
         &self,
         top_k: usize,
@@ -370,14 +357,12 @@ impl RedDBRuntime {
         } else {
             None
         };
-
         Ok(RuntimeGraphClusteringResult {
             global: result.global,
             local: top_runtime_scores(&graph, result.local, top_k),
             triangle_count,
         })
     }
-
     pub fn graph_personalized_pagerank(
         &self,
         seeds: Vec<String>,
@@ -395,7 +380,6 @@ impl RedDBRuntime {
         for seed in &seeds {
             ensure_graph_node(&graph, seed)?;
         }
-
         let mut runner = PersonalizedPageRank::new(seeds);
         if let Some(alpha) = alpha {
             runner = runner.alpha(alpha);
@@ -407,7 +391,6 @@ impl RedDBRuntime {
             runner = runner.max_iterations(max_iterations.max(1));
         }
         let result = runner.run(&graph);
-
         Ok(RuntimeGraphCentralityResult {
             algorithm: RuntimeGraphCentralityAlgorithm::PageRank,
             normalized: None,
@@ -417,7 +400,6 @@ impl RedDBRuntime {
             degree_scores: Vec::new(),
         })
     }
-
     pub fn graph_hits(
         &self,
         top_k: usize,
@@ -434,7 +416,6 @@ impl RedDBRuntime {
             runner.max_iterations = max_iterations.max(1);
         }
         let result = runner.compute(&graph);
-
         Ok(RuntimeGraphHitsResult {
             iterations: result.iterations,
             converged: result.converged,
@@ -442,7 +423,6 @@ impl RedDBRuntime {
             authorities: top_runtime_scores(&graph, result.authority_scores, top_k.max(1)),
         })
     }
-
     pub fn graph_cycles(
         &self,
         max_length: usize,
@@ -454,7 +434,6 @@ impl RedDBRuntime {
             .max_length(max_length.max(2))
             .max_cycles(max_cycles.max(1))
             .find(&graph);
-
         Ok(RuntimeGraphCyclesResult {
             limit_reached: result.limit_reached,
             cycles: result
@@ -464,7 +443,6 @@ impl RedDBRuntime {
                 .collect(),
         })
     }
-
     pub fn graph_topological_sort(
         &self,
         projection: Option<RuntimeGraphProjection>,
@@ -478,13 +456,11 @@ impl RedDBRuntime {
                 .collect(),
             None => Vec::new(),
         };
-
         Ok(RuntimeGraphTopologicalSortResult {
             acyclic: !ordered_nodes.is_empty() || graph.node_count() == 0,
             ordered_nodes,
         })
     }
-
     pub fn graph_properties(
         &self,
         projection: Option<RuntimeGraphProjection>,
@@ -493,7 +469,6 @@ impl RedDBRuntime {
         let node_count = graph.node_count() as usize;
         let edges = graph.iter_all_edges();
         let edge_count = edges.len();
-
         let connected = ConnectedComponents::find(&graph);
         let weak = WeaklyConnectedComponents::find(&graph);
         let strong = StronglyConnectedComponents::find(&graph);
@@ -501,12 +476,10 @@ impl RedDBRuntime {
             .max_length(node_count.max(2))
             .max_cycles(1)
             .find(&graph);
-
         let mut self_loop_count = 0usize;
         let mut negative_edge_count = 0usize;
         let mut directed_pairs = HashSet::new();
         let mut undirected_pairs = HashSet::new();
-
         for edge in &edges {
             if edge.weight < 0.0 {
                 negative_edge_count += 1;
@@ -515,7 +488,6 @@ impl RedDBRuntime {
                 self_loop_count += 1;
                 continue;
             }
-
             directed_pairs.insert((edge.source_id.clone(), edge.target_id.clone()));
             let (left, right) = if edge.source_id <= edge.target_id {
                 (edge.source_id.clone(), edge.target_id.clone())
@@ -524,7 +496,6 @@ impl RedDBRuntime {
             };
             undirected_pairs.insert((left, right));
         }
-
         let expected_undirected_pairs = node_count.saturating_mul(node_count.saturating_sub(1)) / 2;
         let expected_directed_pairs = node_count.saturating_mul(node_count.saturating_sub(1));
         let density = if expected_undirected_pairs == 0 {
@@ -537,13 +508,11 @@ impl RedDBRuntime {
         } else {
             directed_pairs.len() as f64 / expected_directed_pairs as f64
         };
-
         let is_empty = node_count == 0;
         let is_connected = node_count <= 1 || connected.count == 1;
         let is_weakly_connected = node_count <= 1 || weak.count == 1;
         let is_strongly_connected = node_count <= 1 || strong.count == 1;
         let is_cyclic = !cycle_result.cycles.is_empty();
-
         Ok(RuntimeGraphPropertiesResult {
             node_count,
             edge_count,

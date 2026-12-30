@@ -9,19 +9,15 @@ use crate::lexer::Token;
 impl<'a> Parser<'a> {
     pub fn parse_match_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Match)?;
-
         let pattern = self.parse_graph_pattern()?;
-
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_filter()?)
         } else {
             None
         };
-
         self.expect(Token::Return)?;
         let return_ = self.parse_return_list()?;
         let limit = self.parse_match_limit()?;
-
         Ok(QueryExpr::Graph(GraphQuery {
             alias: None,
             pattern,
@@ -30,18 +26,15 @@ impl<'a> Parser<'a> {
             limit,
         }))
     }
-
     fn parse_match_limit(&mut self) -> Result<Option<u64>, ParseError> {
         if !self.consume(&Token::Limit)? && !self.consume_ident_ci("LIMIT")? {
             return Ok(None);
         }
-
         let pos = self.position();
         crate::bail_if!(
             matches!(self.current.token, Token::Minus | Token::Dash),
             ParseError::value_out_of_range("MATCH LIMIT", "must be a non-negative integer", pos,)
         );
-
         let raw = self.parse_integer()?;
         crate::bail_if!(
             raw < 0,
@@ -49,7 +42,6 @@ impl<'a> Parser<'a> {
         );
         Ok(Some(raw as u64))
     }
-
     pub fn parse_graph_pattern(&mut self) -> Result<GraphPattern, ParseError> {
         let mut pattern = GraphPattern::new();
         let first_node = self.parse_node_pattern()?;
@@ -60,13 +52,10 @@ impl<'a> Parser<'a> {
             pattern.edges.push(edge);
             pattern.nodes.push(next_node);
         }
-
         Ok(pattern)
     }
-
     pub fn parse_node_pattern(&mut self) -> Result<NodePattern, ParseError> {
         self.expect(Token::LParen)?;
-
         let alias = self.expect_ident()?;
         let node_label = if self.consume(&Token::Colon)? {
             let label = self.expect_ident_or_keyword()?;
@@ -74,22 +63,18 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let properties = if self.consume(&Token::LBrace)? {
             self.parse_property_filters()?
         } else {
             Vec::new()
         };
-
         self.expect(Token::RParen)?;
-
         Ok(NodePattern {
             alias,
             node_label,
             properties,
         })
     }
-
     fn parse_edge_and_node(
         &mut self,
         from_alias: String,
@@ -99,7 +84,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::Dash)?;
         }
         self.expect(Token::LBracket)?;
-
         let alias = if let Token::Ident(name) = self.peek() {
             let name = name.clone();
             self.advance()?;
@@ -107,7 +91,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let edge_label = if self.consume(&Token::Colon)? {
             let label = self.expect_ident_or_keyword()?;
             Some(self.parse_edge_label(&label)?)
@@ -129,7 +112,6 @@ impl<'a> Parser<'a> {
         } else {
             (1, 1)
         };
-
         self.expect(Token::RBracket)?;
         let direction = if incoming {
             self.expect(Token::Dash)?;
@@ -141,7 +123,6 @@ impl<'a> Parser<'a> {
             EdgeDirection::Both
         };
         let next_node = self.parse_node_pattern()?;
-
         let edge = EdgePattern {
             alias,
             from: from_alias,
@@ -151,49 +132,39 @@ impl<'a> Parser<'a> {
             min_hops,
             max_hops,
         };
-
         Ok((edge, next_node))
     }
-
     pub fn parse_property_filters(&mut self) -> Result<Vec<PropertyFilter>, ParseError> {
         let mut filters = Vec::new();
-
         loop {
             let name = self.expect_ident()?;
             self.expect(Token::Colon)?;
             let value = self.parse_value()?;
-
             filters.push(PropertyFilter {
                 name,
                 op: CompareOp::Eq,
                 value,
             });
-
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
-
         self.expect(Token::RBrace)?;
         Ok(filters)
     }
-
     pub fn parse_return_list(&mut self) -> Result<Vec<Projection>, ParseError> {
         let mut projections = Vec::new();
         loop {
             let proj = self.parse_graph_projection()?;
             projections.push(proj);
-
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
         Ok(projections)
     }
-
     fn parse_graph_projection(&mut self) -> Result<Projection, ParseError> {
         let first = self.expect_ident()?;
-
         let field = if self.consume(&Token::Dot)? {
             let prop = self.expect_ident()?;
             FieldRef::NodeProperty {
@@ -203,16 +174,13 @@ impl<'a> Parser<'a> {
         } else {
             FieldRef::NodeId { alias: first }
         };
-
         let alias = if self.consume(&Token::As)? {
             Some(self.expect_ident()?)
         } else {
             None
         };
-
         Ok(Projection::Field(field, alias))
     }
-
     pub fn parse_node_label(&self, name: &str) -> Result<String, ParseError> {
         let canonical = match name.to_uppercase().as_str() {
             "HOST" => "host",
@@ -228,7 +196,6 @@ impl<'a> Parser<'a> {
         };
         Ok(canonical.to_string())
     }
-
     pub fn parse_edge_label(&self, name: &str) -> Result<String, ParseError> {
         let canonical = match name.to_uppercase().as_str() {
             "HAS_SERVICE" => "has_service",

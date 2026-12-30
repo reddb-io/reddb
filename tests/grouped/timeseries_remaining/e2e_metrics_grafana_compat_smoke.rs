@@ -205,7 +205,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         &rt,
         "CREATE METRICS sre RETENTION 30 d DOWNSAMPLE 60s:raw:avg",
     );
-
     let request = WriteRequest {
         timeseries: vec![
             counter_series(
@@ -254,7 +253,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         &[("X-RedDB-Tenant", "acme"), ("X-RedDB-Namespace", "prod")],
     );
     assert_eq!(status, 204);
-
     let globex = WriteRequest {
         timeseries: vec![gauge_series(
             "process_resident_memory_bytes",
@@ -269,7 +267,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         &[("X-RedDB-Tenant", "globex"), ("X-RedDB-Namespace", "prod")],
     );
     assert_eq!(status, 204);
-
     let (status, response) = prom_query(
         &rt,
         "acme",
@@ -278,7 +275,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
     );
     assert_eq!(status, 200);
     assert_eq!(first_value(&response), "2048");
-
     let (status, response) = query_range(
         &rt,
         "acme",
@@ -292,7 +288,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         response["data"]["result"][0]["values"],
         serde_json::json!([[1704067200, "0"], [1704067210, "100"], [1704067220, "180"]])
     );
-
     let (status, response) = prom_query(
         &rt,
         "acme",
@@ -308,7 +303,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
         .collect::<Vec<_>>();
     assert!(services.contains(&"billing"));
     assert!(services.contains(&"checkout"));
-
     let (status, response) = prom_query(
         &rt,
         "acme",
@@ -318,7 +312,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
     assert_eq!(status, 200);
     let p95 = first_value(&response).parse::<f64>().expect("");
     assert!((p95 - 1.75).abs() < 0.000_001);
-
     let (status, response) = query_range(
         &rt,
         "acme",
@@ -329,7 +322,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
     );
     assert_eq!(status, 200);
     assert_eq!(response["data"]["result"][0]["values"][0][1], "20");
-
     let (status, response) = prom_query(
         &rt,
         "globex",
@@ -338,7 +330,6 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
     );
     assert_eq!(status, 200);
     assert_eq!(first_value(&response), "999");
-
     let (status, response) = prom_query(
         &rt,
         "acme",
@@ -359,7 +350,6 @@ fn grafana_smoke_surfaces_cardinality_rejection_visibility() {
 fn check_cardinality_rejection() {
     let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
-
     let request = WriteRequest {
         timeseries: vec![
             counter_series("checkout", "200", &[(1.0, 1_704_067_200_000)]),
@@ -377,7 +367,6 @@ fn check_cardinality_rejection() {
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
     assert_eq!(status, 204);
-
     let (status, metrics) = get(rt.clone(), "/metrics");
     assert_eq!(status, 200);
     assert!(

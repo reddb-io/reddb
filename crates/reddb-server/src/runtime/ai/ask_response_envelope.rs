@@ -198,7 +198,6 @@ fn validation_value(v: &Validation) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn fixture() -> AskResult {
         AskResult {
             answer: "X is 42 [^1].".into(),
@@ -229,7 +228,6 @@ mod tests {
             retry_count: 0,
         }
     }
-
     #[test]
     fn build_emits_every_required_key() {
         let v = build(&fixture());
@@ -258,7 +256,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn answer_text_preserved_with_inline_markers() {
         let v = build(&fixture());
@@ -267,7 +264,6 @@ mod tests {
             Some("X is 42 [^1].")
         );
     }
-
     #[test]
     fn planner_trace_is_preserved_without_reformatting() {
         let mut result = fixture();
@@ -286,7 +282,6 @@ mod tests {
         )]);
         result.final_query = Some("SELECT id FROM events ORDER BY id DESC LIMIT 1".into());
         result.final_query_params = Value::Array(vec![Value::Integer(7)]);
-
         let value = build(&result);
         assert_eq!(
             value
@@ -300,7 +295,6 @@ mod tests {
             Some("SELECT id FROM events ORDER BY id DESC LIMIT 1")
         );
     }
-
     #[test]
     fn cache_hit_serializes_as_bool() {
         let mut r = fixture();
@@ -308,7 +302,6 @@ mod tests {
         let v = build(&r);
         assert_eq!(v.get("cache_hit").and_then(|x| x.as_bool()), Some(true));
     }
-
     #[test]
     fn citations_are_sorted_by_marker_ascending() {
         let mut r = fixture();
@@ -334,7 +327,6 @@ mod tests {
             .collect();
         assert_eq!(markers, vec![1, 2, 3]);
     }
-
     #[test]
     fn sources_flat_preserves_input_order() {
         let mut r = fixture();
@@ -353,7 +345,6 @@ mod tests {
         assert_eq!(arr[0].get("urn").and_then(|x| x.as_str()), Some("urn:z"));
         assert_eq!(arr[1].get("urn").and_then(|x| x.as_str()), Some("urn:a"));
     }
-
     #[test]
     fn sources_row_carries_payload_as_string() {
         let v = build(&fixture());
@@ -363,7 +354,6 @@ mod tests {
             Some("{\"k\":\"v\"}")
         );
     }
-
     #[test]
     fn validation_ok_carries_empty_arrays() {
         let v = build(&fixture());
@@ -381,7 +371,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn validation_carries_warnings_and_errors_with_kind_detail() {
         let mut r = fixture();
@@ -414,7 +403,6 @@ mod tests {
             Some("out_of_range")
         );
     }
-
     #[test]
     fn mode_serializes_as_strict_or_lenient() {
         let mut r = fixture();
@@ -429,7 +417,6 @@ mod tests {
             Some("lenient")
         );
     }
-
     #[test]
     fn usage_fields_flat_at_top_level() {
         let v = build(&fixture());
@@ -440,7 +427,6 @@ mod tests {
         );
         assert!(v.get("cost_usd").is_some());
     }
-
     #[test]
     fn cost_usd_keeps_fractional_precision() {
         let mut r = fixture();
@@ -448,7 +434,6 @@ mod tests {
         let v = build(&r);
         assert_eq!(v.get("cost_usd").and_then(|x| x.as_f64()), Some(0.000_321));
     }
-
     #[test]
     fn retry_count_zero_and_one_both_round_trip() {
         let mut r = fixture();
@@ -463,7 +448,6 @@ mod tests {
             Some(1)
         );
     }
-
     #[test]
     fn does_not_expose_seed_or_temperature() {
         let v = build(&fixture());
@@ -471,7 +455,6 @@ mod tests {
         assert!(!obj.contains_key("seed"));
         assert!(!obj.contains_key("temperature"));
     }
-
     #[test]
     fn empty_sources_and_citations_are_arrays_not_null() {
         let mut r = fixture();
@@ -489,7 +472,6 @@ mod tests {
             .unwrap()
             .is_empty());
     }
-
     #[test]
     fn answer_escaping_handled_by_compact_encoder() {
         let mut r = fixture();
@@ -498,7 +480,6 @@ mod tests {
         assert!(bytes.contains(r#"\"hi\""#));
         assert!(bytes.contains(r#"\n"#));
     }
-
     #[test]
     fn build_is_deterministic_across_calls() {
         let r = fixture();
@@ -506,7 +487,6 @@ mod tests {
         let b = build(&r).to_string_compact();
         assert_eq!(a, b);
     }
-
     #[test]
     fn build_is_deterministic_across_clone_inputs() {
         let r1 = fixture();
@@ -516,7 +496,6 @@ mod tests {
             build(&r2).to_string_compact()
         );
     }
-
     #[test]
     fn top_level_key_order_is_alphabetical() {
         let bytes = build(&fixture()).to_string_compact();
@@ -528,7 +507,6 @@ mod tests {
         assert!(cache_pos < citations_pos);
         assert!(citations_pos < validation_pos);
     }
-
     #[test]
     fn citation_with_same_marker_is_stable_under_sort() {
         let mut r = fixture();

@@ -573,7 +573,6 @@ fn topo_walk(store: &UnifiedStore, start: &str, range: &LogRange) -> RedDBResult
         .map(|h| ancestor_set(store, h, 100_000))
         .transpose()?
         .unwrap_or_default();
-
     let mut visited: HashSet<CommitHash> = HashSet::new();
     let mut stack: Vec<CommitHash> = vec![start.to_string()];
     let mut out: Vec<Commit> = Vec::new();
@@ -759,12 +758,10 @@ impl RedDBRuntime {
     pub(crate) fn vcs_has_versioned_collections(&self) -> RedDBResult<bool> {
         Ok(!versioned_collections_shared(&self.db().store())?.is_empty())
     }
-
     pub(crate) fn vcs_reject_destructive_ddl(&self, collection: &str) -> RedDBResult<()> {
         crate::bail_if!(self.vcs_is_versioned(collection)?, InvalidOperation, "cannot physically drop or truncate versioned collection '{collection}'; use versioned deletes or QUEUE PURGE");
         Ok(())
     }
-
     pub(super) fn rehydrate_vcs_snapshot_pins(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let Some(commits) = store.get_collection(vc::COMMITS) else {
@@ -799,24 +796,20 @@ impl RedDBRuntime {
             None => Ok(()),
         }
     }
-
     pub fn vcs_commit(&self, input: CreateCommitInput) -> RedDBResult<Commit> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
-
         if let Some((_, _, Some(state))) = load_workset_state(store, input.connection_id)? {
             return merge_data::finish_pending(self, input, &state);
         }
-
         ensure_no_pending_merge(store, input.connection_id)?;
         let workset = load_workset(store, input.connection_id)?;
         let branch_ref = workset
             .as_ref()
             .map(|(b, _)| b.clone())
             .unwrap_or_else(|| vc::DEFAULT_BRANCH_REF.to_string());
-
         crate::bail_if!(
             !branch_ref.starts_with(vc::BRANCH_REF_PREFIX),
             RedDBError::invalid_op("cannot commit a detached or tag checkout")
@@ -824,12 +817,10 @@ impl RedDBRuntime {
         let parent_hash = load_ref(store, &branch_ref)?
             .map(|reference| reference.target)
             .or_else(|| workset.as_ref().and_then(|(_, base)| base.clone()));
-
         let parents: Vec<CommitHash> = match parent_hash.clone() {
             Some(h) if !h.is_empty() => vec![h],
             _ => Vec::new(),
         };
-
         let mut parent_height = 0;
         for parent in &parents {
             let commit = load_commit(store, parent)?
@@ -846,7 +837,6 @@ impl RedDBRuntime {
         let root_xid = snapshot.xid;
         let timestamp_ms = now_ms();
         let committer = input.committer.unwrap_or_else(|| input.author.clone());
-
         let hash = compute_commit_hash(
             root_xid,
             &parents,
@@ -854,13 +844,11 @@ impl RedDBRuntime {
             &input.message,
             timestamp_ms,
         );
-
         crate::bail_if!(
             load_commit(store, &hash)?.is_some(),
             InvalidConfig,
             "commit {hash} already exists (duplicate timestamp+content)"
         );
-
         let commit = Commit {
             hash: hash.clone(),
             root_xid,
@@ -872,7 +860,6 @@ impl RedDBRuntime {
             timestamp_ms,
             signature: None,
         };
-
         crate::bail_if!(
             !branch_ref.starts_with(vc::BRANCH_REF_PREFIX),
             RedDBError::invalid_op("cannot commit a detached or tag checkout")
@@ -885,11 +872,9 @@ impl RedDBRuntime {
             &snapshot,
             None,
         )?;
-
         snapshot.retained = true;
         Ok(commit)
     }
-
     pub fn vcs_branch_create(&self, input: CreateBranchInput) -> RedDBResult<Ref> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -905,7 +890,6 @@ impl RedDBRuntime {
             Some(spec) => RedDBRuntime::vcs_resolve_commitish(self, spec)?,
             None => {
                 let workset = load_workset(store, input.connection_id)?;
-
                 workset
                     .and_then(|(_, base)| base)
                     .or(load_ref(store, vc::DEFAULT_BRANCH_REF)?.map(|r| r.target))
@@ -924,7 +908,6 @@ impl RedDBRuntime {
         store.publish_rows(publication)?;
         Ok(r)
     }
-
     pub fn vcs_branch_delete(&self, name: &str) -> RedDBResult<()> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -952,7 +935,6 @@ impl RedDBRuntime {
         store.publish_rows(publication)?;
         Ok(())
     }
-
     pub fn vcs_tag_create(&self, input: CreateTagInput) -> RedDBResult<Ref> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -974,7 +956,6 @@ impl RedDBRuntime {
         save_ref(store, &r)?;
         Ok(r)
     }
-
     pub fn vcs_tag_delete(&self, name: &str) -> RedDBResult<()> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -987,13 +968,11 @@ impl RedDBRuntime {
         delete_ref(store, &full)?;
         Ok(())
     }
-
     pub fn vcs_list_refs(&self, prefix: Option<&str>) -> RedDBResult<Vec<Ref>> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         list_refs_by_prefix(store, prefix)
     }
-
     pub fn vcs_checkout(&self, input: CheckoutInput) -> RedDBResult<Ref> {
         if input.connection_id == crate::runtime::request_connection::SHARED {
             self.check_server_administrator(
@@ -1036,7 +1015,6 @@ impl RedDBRuntime {
                 (String::new(), resolved)
             }
         };
-
         stage_workset(
             store,
             &mut publication,
@@ -1062,7 +1040,6 @@ impl RedDBRuntime {
                 protected: false,
             },
         )?;
-
         store.publish_rows(publication)?;
         store.open_positions.lock().insert(input.connection_id);
         Ok(Ref {
@@ -1080,7 +1057,6 @@ impl RedDBRuntime {
             protected: false,
         })
     }
-
     pub fn vcs_merge(&self, input: MergeInput) -> RedDBResult<MergeOutcome> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -1112,7 +1088,6 @@ impl RedDBRuntime {
         );
         let from_ancestors = ancestor_set(store, &from_hash, 100_000)?;
         let can_fast_forward = from_ancestors.contains(&head_hash);
-
         match input.opts.strategy {
             MergeStrategy::FastForwardOnly if !can_fast_forward => {
                 return Err(RedDBError::invalid_config(
@@ -1121,7 +1096,6 @@ impl RedDBRuntime {
             }
             _ => {}
         }
-
         if can_fast_forward && input.opts.strategy != MergeStrategy::NoFastForward {
             crate::bail_if!(
                 head_branch.is_empty(),
@@ -1144,7 +1118,6 @@ impl RedDBRuntime {
                 merge_state_id: None,
             });
         }
-
         crate::bail_if!(
             !head_branch.starts_with(vc::BRANCH_REF_PREFIX),
             RedDBError::invalid_op("cannot merge into a detached or tag checkout")
@@ -1153,7 +1126,6 @@ impl RedDBRuntime {
         branches::ensure_clean(self, input.connection_id, &head_hash)?;
         let lca = RedDBRuntime::vcs_lca(self, &head_hash, &from_hash)?
             .ok_or_else(|| RedDBError::invalid_op("cannot merge unrelated histories"))?;
-
         let message = input
             .opts
             .message
@@ -1171,9 +1143,7 @@ impl RedDBRuntime {
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let mut snapshot = capture_commit_snapshot(&snapshot_manager);
         let root_xid = snapshot.xid;
-
         let hash = compute_commit_hash(root_xid, &parents, &author, &message, timestamp_ms);
-
         let merge_commit = Commit {
             hash: hash.clone(),
             root_xid,
@@ -1185,9 +1155,7 @@ impl RedDBRuntime {
             timestamp_ms,
             signature: None,
         };
-
         let merge_state_id = format!("ms:{}", &hash[..16]);
-
         let plan = merge_data::plan(self, &lca, &head_hash, &from_hash, &merge_state_id)?;
         let conflicts = plan.conflicts.clone();
         if conflicts.is_empty() {
@@ -1218,7 +1186,6 @@ impl RedDBRuntime {
         }
         let mut publication = crate::storage::unified::store::RowPublication::default();
         stage_merge_conflicts(store, &mut publication, &conflicts)?;
-
         let mut ms_fields: HashMap<String, Value> = HashMap::new();
         ms_fields.insert("id".to_string(), Value::text(merge_state_id.as_str()));
         ms_fields.insert("kind".to_string(), Value::text("merge"));
@@ -1241,7 +1208,6 @@ impl RedDBRuntime {
             &merge_state_id,
             ms_fields,
         )?;
-
         let head_xid = self.vcs_resolve_as_of(AsOfSpec::Commit(head_hash.clone()))?;
         let conn_id = input.connection_id.to_string();
         branches::stage_metadata(
@@ -1270,7 +1236,6 @@ impl RedDBRuntime {
             merge_state_id: Some(merge_state_id),
         })
     }
-
     pub fn vcs_merge_abort(&self, connection_id: u64) -> RedDBResult<()> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -1302,7 +1267,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(())
     }
-
     pub fn vcs_cherry_pick(
         &self,
         connection_id: u64,
@@ -1326,7 +1290,6 @@ impl RedDBRuntime {
             RedDBError::invalid_config("cannot cherry-pick a merge commit; resolve manually")
         );
         let parent_hash = src_commit.parents[0].clone();
-
         let picked = merge_data::apply_delta(
             self,
             connection_id,
@@ -1342,7 +1305,6 @@ impl RedDBRuntime {
             merge_state_id: None,
         })
     }
-
     pub fn vcs_revert(
         &self,
         connection_id: u64,
@@ -1362,7 +1324,6 @@ impl RedDBRuntime {
             RedDBError::invalid_config("cannot revert a root commit")
         );
         let parent_hash = src_commit.parents[0].clone();
-
         crate::bail_if!(
             src_commit.parents.len() != 1,
             RedDBError::invalid_op("cannot revert a merge commit without selecting a parent")
@@ -1376,7 +1337,6 @@ impl RedDBRuntime {
             format!("Revert \"{}\"", src_commit.message),
         )
     }
-
     pub fn vcs_reset(&self, input: ResetInput) -> RedDBResult<()> {
         self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
@@ -1391,7 +1351,6 @@ impl RedDBRuntime {
             .as_ref()
             .map(|(b, _)| b.clone())
             .unwrap_or_else(|| vc::DEFAULT_BRANCH_REF.to_string());
-
         crate::bail_if!(
             !branch.starts_with(vc::BRANCH_REF_PREFIX),
             RedDBError::invalid_op("reset requires a branch")
@@ -1427,7 +1386,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn vcs_log(&self, input: LogInput) -> RedDBResult<Vec<Commit>> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1446,7 +1404,6 @@ impl RedDBRuntime {
         }
         topo_walk(store, &start, &input.range)
     }
-
     pub fn vcs_diff(&self, input: DiffInput) -> RedDBResult<Diff> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1520,7 +1477,6 @@ impl RedDBRuntime {
             }
         }
         entries = coalesce_modifications(entries, &mut added, &mut removed, &mut modified);
-
         Ok(Diff {
             from: from_hash,
             to: to_hash,
@@ -1530,7 +1486,6 @@ impl RedDBRuntime {
             modified,
         })
     }
-
     pub fn vcs_status(&self, input: StatusInput) -> RedDBResult<Status> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1561,7 +1516,6 @@ impl RedDBRuntime {
             merge_state_id,
         })
     }
-
     pub fn vcs_lca(&self, a: &str, b: &str) -> RedDBResult<Option<CommitHash>> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1595,7 +1549,6 @@ impl RedDBRuntime {
         }
         Ok(best.map(|(_, h)| h))
     }
-
     pub fn vcs_conflicts_list(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
         let conflicts = self.pending_conflicts(merge_state_id)?;
         let masked = |conflict: &&Conflict| self.has_active_masking_for(&conflict.collection);
@@ -1604,13 +1557,11 @@ impl RedDBRuntime {
             None => Ok(conflicts),
         }
     }
-
     fn pending_conflicts(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
         merge_data::read_conflicts(self, merge_state_id)
     }
-
     pub fn vcs_conflict_resolve(&self, conflict_id: &str, resolved: JsonValue) -> RedDBResult<()> {
         self.check_write(WriteKind::History)?;
         let store = self.db().store();
@@ -1652,11 +1603,9 @@ impl RedDBRuntime {
         store.publish_rows(publication)?;
         Ok(())
     }
-
     pub fn vcs_resolve_as_of(&self, spec: AsOfSpec) -> RedDBResult<Xid> {
         Ok(self.vcs_resolve_snapshot(spec)?.xid)
     }
-
     pub(super) fn vcs_resolve_snapshot(&self, spec: AsOfSpec) -> RedDBResult<Snapshot> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1731,7 +1680,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub fn vcs_set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1844,7 +1792,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(())
     }
-
     pub fn vcs_list_versioned(&self) -> RedDBResult<Vec<String>> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1852,13 +1799,11 @@ impl RedDBRuntime {
         list.sort();
         Ok(list)
     }
-
     pub fn vcs_is_versioned(&self, collection: &str) -> RedDBResult<bool> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         is_versioned(store, collection)
     }
-
     pub fn vcs_resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -1888,7 +1833,6 @@ impl RedDBRuntime {
         if let Some(hash) = resolve_short_commit(store, spec)? {
             return Ok(hash);
         }
-
         Err(crate::err!(
             NotFound,
             "commitish `{spec}` did not resolve to any ref or commit"

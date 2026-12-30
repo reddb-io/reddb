@@ -28,10 +28,8 @@ fn manifest_round_trip_validates_checksum() {
             source: None,
         },
     );
-
     let bytes = manifest_to_bytes(&manifest).unwrap();
     let decoded = manifest_from_bytes(&bytes).unwrap();
-
     assert_eq!(decoded.generation, 7);
     assert_eq!(decoded.collections["users"].path, "users.rcol");
 }
@@ -54,7 +52,6 @@ fn streamed_manifest_preserves_the_previous_encoding_and_write_errors() {
     let previous = serde_json::to_vec_pretty(&Value::Object(body)).unwrap();
     assert_eq!(manifest_to_bytes(&manifest).unwrap(), previous);
     assert_eq!(manifest_from_bytes(&previous).unwrap().generation, 7);
-
     struct FailedWriter;
     impl io::Write for FailedWriter {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -76,7 +73,6 @@ fn checksum_rejects_corruption() {
     manifest.generation = 1;
     let mut text = String::from_utf8(manifest_to_bytes(&manifest).unwrap()).unwrap();
     text = text.replace("\"generation\": 1", "\"generation\": 9");
-
     let err = manifest_from_bytes(text.as_bytes()).unwrap_err();
     assert!(err.to_string().contains("checksum mismatch"));
 }
@@ -90,9 +86,7 @@ fn recover_removes_pending_drop_and_quarantines_orphans() {
         .unwrap();
     fs::write(manifest.collection_path_for_test("orphan"), b"orphan").unwrap();
     let _drop = manifest.prepare_collection_drop("gone").unwrap();
-
     let completed = manifest.recover_or_bootstrap(&[]).unwrap();
-
     assert_eq!(completed, vec!["gone".to_string()]);
     assert!(manifest.collection_path_for_test("live").exists());
     assert!(!manifest.collection_path_for_test("gone").exists());
@@ -104,7 +98,6 @@ fn recover_removes_pending_drop_and_quarantines_orphans() {
 fn create_and_drop_collection_are_idempotent_and_escape_names() {
     let path = temp_db_path("create_drop");
     let manifest = OperationalManifest::for_db_path(&path);
-
     manifest.create_collection("tenant/a b").unwrap();
     let first_generation = manifest.read_generation_for_test().unwrap();
     manifest.create_collection("tenant/a b").unwrap();
@@ -119,7 +112,6 @@ fn create_and_drop_collection_are_idempotent_and_escape_names() {
         .unwrap()
         .to_string_lossy()
         .contains("%2F"));
-
     let _drop = manifest.prepare_collection_drop("missing").unwrap();
     assert_eq!(
         manifest.read_generation_for_test().unwrap(),
@@ -142,7 +134,6 @@ fn collection_rename_keeps_files_and_is_idempotent() {
     let old_path = manifest.collection_path_for_test("red_queue_meta");
     fs::write(&old_path, b"preserved").unwrap();
     let generation = manifest.read_generation_for_test().unwrap();
-
     manifest
         .rename_collections(&[("red_queue_meta", "red.queue.meta")])
         .unwrap();
@@ -188,7 +179,6 @@ fn collision_reconciliation_rejects_append_only_rows_owned_by_loser() {
     current.generation += 1;
     manifest.publish(&current).unwrap();
     let generation = current.generation;
-
     let error = manifest
         .reconcile_collection_collisions(&[("red_config", "red.config", "red.config")])
         .expect_err("append-only data cannot be discarded as an empty duplicate");
@@ -231,7 +221,6 @@ fn collection_rename_preserves_a_live_shared_fork() {
     let parent = manifest.load_current().unwrap().unwrap();
     assert!(parent.collections.contains_key("red.config"));
     assert!(!parent.collections.contains_key("red_config"));
-
     let fork = manifest.fork_handle("shared");
     let before = fork.load_current().unwrap().unwrap();
     let source = before.collections["red_config"].source.clone();
@@ -283,7 +272,6 @@ fn next_manifest_helper_writes_next_file_without_publishing() {
     let manifest = OperationalManifest::for_db_path(&path);
     manifest.recover_or_bootstrap(&[]).unwrap();
     manifest.write_next_manifest_for_test("future").unwrap();
-
     assert!(manifest.root.join(NEXT_MANIFEST_FILE).exists());
     assert!(manifest
         .load_current()
@@ -298,33 +286,27 @@ fn manifest_parser_rejects_malformed_shapes() {
     assert!(manifest_from_bytes(b"[]").is_err());
     assert!(manifest_from_bytes(br#"{"format_version":1}"#).is_err());
     assert!(CollectionState::parse("bad").is_err());
-
     let mut object = Map::new();
     object.insert("format_version".to_string(), Value::from(2));
     object.insert("generation".to_string(), Value::from(0));
     object.insert("collections".to_string(), Value::Object(Map::new()));
     assert!(manifest_from_object(&object).is_err());
-
     object.insert("format_version".to_string(), Value::from(FORMAT_VERSION));
     object.remove("generation");
     assert!(manifest_from_object(&object).is_err());
-
     object.insert("generation".to_string(), Value::from(0));
     object.remove("collections");
     assert!(manifest_from_object(&object).is_err());
-
     let mut collections = Map::new();
     collections.insert("users".to_string(), Value::String("bad".into()));
     object.insert("collections".to_string(), Value::Object(collections));
     assert!(manifest_from_object(&object).is_err());
-
     let mut entry = Map::new();
     entry.insert("path".to_string(), Value::String("users.rcol".into()));
     let mut collections = Map::new();
     collections.insert("users".to_string(), Value::Object(entry));
     object.insert("collections".to_string(), Value::Object(collections));
     assert!(manifest_from_object(&object).is_err());
-
     let mut entry = Map::new();
     entry.insert("state".to_string(), Value::String("active".into()));
     let mut collections = Map::new();
@@ -340,7 +322,6 @@ fn unique_quarantine_path_adds_suffix_when_needed() {
     manifest.ensure_dirs().unwrap();
     fs::write(manifest.quarantine_dir().join("orphan.rcol"), b"one").unwrap();
     fs::write(manifest.quarantine_dir().join("orphan.rcol.1"), b"two").unwrap();
-
     assert_eq!(
         manifest.unique_quarantine_path("orphan.rcol"),
         manifest.quarantine_dir().join("orphan.rcol.2")
@@ -361,7 +342,6 @@ fn fork_create_is_metadata_only_and_copies_no_data() {
     let parent = OperationalManifest::for_db_path(&path);
     parent.recover_or_bootstrap(&["users".to_string()]).unwrap();
     write_collection(&parent, "users", b"parent-rows");
-
     parent.create_fork("exp", 42).unwrap();
     let fork = parent.fork_handle("exp");
     assert!(!fork.collection_path_for_test("users").exists());
@@ -384,7 +364,6 @@ fn fork_writes_are_invisible_to_parent() {
     let fork = parent.fork_handle("exp");
     fork.hydrate_collection("users").unwrap();
     write_collection(&fork, "users", b"fork-only");
-
     assert_eq!(read_collection(&fork, "users"), b"fork-only");
     assert_eq!(read_collection(&parent, "users"), b"v0");
     assert!(fork.fork_origin().unwrap().is_some());
@@ -398,11 +377,8 @@ fn fork_recovery_quarantines_partial_hydration_artifact() {
     write_collection(&parent, "users", b"complete-parent-copy");
     parent.create_fork("exp", 1).unwrap();
     let fork = parent.fork_handle("exp");
-
     write_collection(&fork, "users", b"partial");
-
     fork.recover_or_bootstrap(&[]).unwrap();
-
     assert!(!fork.collection_path_for_test("users").exists());
     assert_eq!(read_collection(&parent, "users"), b"complete-parent-copy");
     let forks = parent.list_forks().unwrap();
@@ -419,9 +395,7 @@ fn recovery_rejects_manifest_referencing_missing_artifact() {
     let parent = OperationalManifest::for_db_path(&path);
     parent.recover_or_bootstrap(&["users".to_string()]).unwrap();
     fs::remove_file(parent.collection_path_for_test("users")).unwrap();
-
     let err = parent.recover_or_bootstrap(&[]).unwrap_err();
-
     assert!(err.to_string().contains("missing collection artifact"));
 }
 
@@ -450,7 +424,6 @@ fn drop_fork_removes_private_files_and_leaves_parent_intact() {
     fork.hydrate_collection("users").unwrap();
     write_collection(&fork, "users", b"fork-private");
     let fork_root = fork.root.clone();
-
     assert!(parent.drop_fork("exp").unwrap());
     assert!(!fork_root.exists());
     assert_eq!(read_collection(&parent, "users"), b"keep-me");
@@ -465,10 +438,8 @@ fn parent_recovery_retains_dropped_collection_file_referenced_by_live_fork() {
     parent.recover_or_bootstrap(&["users".to_string()]).unwrap();
     write_collection(&parent, "users", b"as-of-fork");
     parent.create_fork("exp", 12).unwrap();
-
     let _drop = parent.prepare_collection_drop("users").unwrap();
     let completed = parent.recover_or_bootstrap(&[]).unwrap();
-
     assert_eq!(completed, vec!["users".to_string()]);
     assert!(parent.collection_path_for_test("users").exists());
     let fork = parent.fork_handle("exp");
@@ -485,9 +456,7 @@ fn dropping_last_referencing_fork_releases_parent_file_to_retention() {
     parent.create_fork("exp", 12).unwrap();
     let _drop = parent.prepare_collection_drop("users").unwrap();
     parent.recover_or_bootstrap(&[]).unwrap();
-
     assert!(parent.drop_fork("exp").unwrap());
-
     assert!(!parent.collection_path_for_test("users").exists());
     assert!(parent.quarantine_path_for_test("users.rcol").exists());
 }
@@ -499,16 +468,13 @@ fn detach_fork_hydrates_and_survives_parent_removal() {
     parent.recover_or_bootstrap(&["users".to_string()]).unwrap();
     write_collection(&parent, "users", b"successful-experiment");
     parent.create_fork("exp", 21).unwrap();
-
     let detached = parent.detach_fork("exp").unwrap().unwrap();
-
     assert!(parent.list_forks().unwrap().is_empty());
     assert!(detached.fork_origin().unwrap().is_none());
     assert_eq!(
         read_collection(&detached, "users"),
         b"successful-experiment"
     );
-
     fs::remove_dir_all(&parent.root).unwrap();
     assert_eq!(
         detached.recover_or_bootstrap(&[]).unwrap(),
@@ -530,9 +496,7 @@ fn promote_fork_replaces_primary_and_archives_parent() {
     let fork = parent.fork_handle("exp");
     fork.hydrate_collection("users").unwrap();
     write_collection(&fork, "users", b"new-primary");
-
     let outcome = parent.promote_fork("exp").unwrap().unwrap();
-
     assert_eq!(outcome.name, "exp");
     assert_eq!(outcome.fork_lsn, 21);
     assert_eq!(read_collection(&parent, "users"), b"new-primary");
@@ -556,9 +520,7 @@ fn promotion_recovery_resumes_after_fork_moves_to_staging() {
     write_collection(&fork, "users", b"new-primary");
     let staging = parent.promoting_fork_handle("exp");
     fs::rename(&fork.root, &staging.root).unwrap();
-
     parent.recover_or_bootstrap(&[]).unwrap();
-
     assert_eq!(read_collection(&parent, "users"), b"new-primary");
     assert!(parent.fork_origin().unwrap().is_none());
     assert!(parent.list_forks().unwrap().is_empty());
@@ -575,14 +537,11 @@ fn detach_fork_resumes_after_move_before_origin_clear() {
     parent.recover_or_bootstrap(&["users".to_string()]).unwrap();
     write_collection(&parent, "users", b"as-of-fork");
     parent.create_fork("exp", 34).unwrap();
-
     let fork = parent.fork_handle("exp");
     fork.hydrate_shared_collections().unwrap();
     let detached = parent.detached_fork_handle("exp");
     fs::rename(&fork.root, &detached.root).unwrap();
-
     let resumed = parent.detach_fork("exp").unwrap().unwrap();
-
     assert_eq!(resumed.root, detached.root);
     assert!(parent.list_forks().unwrap().is_empty());
     assert!(resumed.fork_origin().unwrap().is_none());
@@ -599,10 +558,8 @@ fn detach_fork_releases_parent_retention_pin() {
     let _drop = parent.prepare_collection_drop("users").unwrap();
     parent.recover_or_bootstrap(&[]).unwrap();
     assert!(parent.collection_path_for_test("users").exists());
-
     let detached = parent.detach_fork("exp").unwrap().unwrap();
     parent.recover_or_bootstrap(&[]).unwrap();
-
     assert!(!parent.collection_path_for_test("users").exists());
     assert_eq!(read_collection(&detached, "users"), b"as-of-fork");
 }

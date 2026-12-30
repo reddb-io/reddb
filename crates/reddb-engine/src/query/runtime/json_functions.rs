@@ -393,7 +393,6 @@ fn grow_json_array(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn array_growth_budget_is_shared_and_rejection_keeps_arrays_intact() {
         let mut remaining = 3;
@@ -409,7 +408,6 @@ mod tests {
         assert_eq!(grow_json_array(&mut first, 0, &mut remaining), Some(0));
         assert_eq!(remaining, 1);
     }
-
     #[test]
     fn sqlite_json_valid_type_and_array_length_semantics() {
         assert_eq!(
@@ -425,7 +423,6 @@ mod tests {
             json_valid_impl(&Value::Json(br#"[1,2]"#.to_vec())),
             Some(Value::Boolean(true))
         );
-
         assert_eq!(
             json_type_impl(&Value::text("null"), None),
             Some(Value::text("null"))
@@ -473,7 +470,6 @@ mod tests {
             Some(Value::Null)
         );
         assert_eq!(json_type_impl(&Value::Null, None), Some(Value::Null));
-
         let payload = Value::text(r#"{"items":[10,20,30],"name":"x"}"#);
         assert_eq!(
             json_array_length_impl(&Value::text("[1,2,3,4]"), None),

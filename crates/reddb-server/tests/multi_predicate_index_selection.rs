@@ -23,18 +23,15 @@ impl CollectionRead for CountingNoScan {
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
         self.0.as_paged_source()
     }
-
     fn get_record(&self, id: EntityId, limit: usize) -> Result<Option<EncodedRecord>, StoreError> {
         PAGED_POINT_FETCHES.set(PAGED_POINT_FETCHES.get() + 1);
         self.0.get_record(id, limit)
     }
-
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
         Err(StoreError::Serialization(
             "unexpected full table scan on indexed skewed query".into(),
         ))
     }
-
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
         Err(StoreError::Serialization(
             "unexpected full table scan on indexed skewed query".into(),
@@ -152,7 +149,6 @@ fn seed_skewed_tables(runtime: &RedDBRuntime, index_ddl: &[&str]) {
     for ddl in index_ddl {
         run(runtime, ddl);
     }
-
     for chunk_start in (0..SKEWED_ROWS).step_by(500) {
         let item_rows = (chunk_start..chunk_start + 500)
             .map(|i| {
@@ -192,7 +188,6 @@ fn seed_skewed_tables(runtime: &RedDBRuntime, index_ddl: &[&str]) {
                 ),
             );
         }
-
         let event_rows = (chunk_start..chunk_start + 500)
             .map(|i| {
                 let kind = if i % 2 == 0 { "thread" } else { "run" };
@@ -328,7 +323,6 @@ fn verify_all_five_patterns(runtime: &RedDBRuntime, paged: bool, label: &str) {
     if paged {
         assert!(PAGED_POINT_FETCHES.get() <= 6);
     }
-
     let p6b_sql = "SELECT turn_item_id FROM {t}
                    WHERE status <> 'cancelled' AND run_id IN ('run-7', 'run-8')";
     let expected_p6b = query_text_col(
@@ -359,7 +353,6 @@ fn skewed_multi_predicate_btree_resident_and_paged_without_and_with_analyze() {
         "CREATE INDEX idx_z_stream ON orchestration_events (stream_id) USING BTREE",
         "CREATE INDEX idx_z_version ON orchestration_events (stream_version) USING BTREE",
     ];
-
     for paged in [false, true] {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("skewed_btree.rdb");
@@ -403,7 +396,6 @@ fn skewed_multi_predicate_hash_resident_and_paged_without_and_with_analyze() {
         "CREATE INDEX idx_a_kind ON orchestration_events (aggregate_kind) USING HASH",
         "CREATE INDEX idx_z_stream ON orchestration_events (stream_id) USING HASH",
     ];
-
     for paged in [false, true] {
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("skewed_hash.rdb");
@@ -447,7 +439,6 @@ fn mixed_pk_hash_and_btree_prefers_unique_pk_and_selective_hash() {
         "CREATE INDEX idx_a_kind ON orchestration_events (aggregate_kind) USING BTREE",
         "CREATE INDEX idx_z_stream ON orchestration_events (stream_id) USING HASH",
     ];
-
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("mixed_pk_btree_hash.rdb");
     {
@@ -476,7 +467,6 @@ fn resident_three_way_and_btree_preserves_all_conjuncts() {
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("resident_three_way.rdb");
     let runtime = open_runtime(&path, false);
-
     for table in ["items", "plain_items"] {
         run(
             &runtime,
@@ -489,7 +479,6 @@ fn resident_three_way_and_btree_preserves_all_conjuncts() {
     run(&runtime, "CREATE INDEX idx_b ON items (b) USING BTREE");
     run(&runtime, "CREATE INDEX idx_c ON items (c) USING BTREE");
     run(&runtime, "CREATE INDEX idx_tag ON items (tag) USING BTREE");
-
     for start in (0..2_000i64).step_by(250) {
         let rows = (start..start + 250)
             .map(|i| {
@@ -505,7 +494,6 @@ fn resident_three_way_and_btree_preserves_all_conjuncts() {
             );
         }
     }
-
     for condition in [
         "a > 1950 AND b < 10 AND c >= 0",
         "c >= 0 AND a > 1950 AND b < 10",

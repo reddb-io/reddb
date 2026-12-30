@@ -27,7 +27,6 @@ fn update_compound_add_matches_explicit_expression() {
     exec(&rt, "CREATE TABLE compound_add (id INT, score INT)");
     exec(&rt, "INSERT INTO compound_add (id, score) VALUES (1, 10)");
     exec(&rt, "INSERT INTO compound_add (id, score) VALUES (2, 10)");
-
     let compound = exec(
         &rt,
         "UPDATE compound_add SET score += 5 WHERE id = 1 RETURNING score",
@@ -36,7 +35,6 @@ fn update_compound_add_matches_explicit_expression() {
         &rt,
         "UPDATE compound_add SET score = score + 5 WHERE id = 2 RETURNING score",
     );
-
     assert_eq!(
         int_field(only_record(&compound), "score"),
         int_field(only_record(&explicit), "score")
@@ -55,13 +53,11 @@ fn update_compound_supports_all_numeric_operators() {
         &rt,
         "INSERT INTO compound_ops (id, add_v, sub_v, mul_v, div_v, rem_v) VALUES (1, 10, 10, 10, 9.0, 10)",
     );
-
     let result = exec(
         &rt,
         "UPDATE compound_ops SET add_v += 2, sub_v -= 3, mul_v *= 4, div_v /= 2, rem_v %= 4 WHERE id = 1 RETURNING add_v, sub_v, mul_v, div_v, rem_v",
     );
     let record = only_record(&result);
-
     assert_eq!(int_field(record, "add_v"), 12);
     assert_eq!(int_field(record, "sub_v"), 7);
     assert_eq!(int_field(record, "mul_v"), 40);
@@ -80,13 +76,11 @@ fn update_compound_multiple_assignments_read_pre_image() {
         &rt,
         "INSERT INTO compound_pre_image (id, a, b) VALUES (1, 10, 1)",
     );
-
     let result = exec(
         &rt,
         "UPDATE compound_pre_image SET a += 5, b += a WHERE id = 1 RETURNING a, b",
     );
     let record = only_record(&result);
-
     assert_eq!(int_field(record, "a"), 15);
     assert_eq!(int_field(record, "b"), 11);
 }
@@ -102,7 +96,6 @@ fn update_compound_rejects_invalid_left_hand_fields_without_partial_write() {
         &rt,
         "INSERT INTO compound_invalid (id, n, label, nullable) VALUES (1, 10, 'text', NULL)",
     );
-
     assert!(rt
         .execute_query("UPDATE compound_invalid SET missing += 1 WHERE id = 1")
         .is_err());
@@ -115,7 +108,6 @@ fn update_compound_rejects_invalid_left_hand_fields_without_partial_write() {
     assert!(rt
         .execute_query("UPDATE compound_invalid SET n += 1, label += 1 WHERE id = 1")
         .is_err());
-
     let result = exec(&rt, "SELECT n FROM compound_invalid WHERE id = 1");
     assert_eq!(int_field(only_record(&result), "n"), 10);
 }
@@ -128,7 +120,6 @@ fn update_compound_rejects_zero_division_modulo_and_overflow() {
         &rt,
         "INSERT INTO compound_failures (id, n) VALUES (1, 10), (2, 9223372036854775807)",
     );
-
     assert!(rt
         .execute_query("UPDATE compound_failures SET n /= 0 WHERE id = 1")
         .is_err());
@@ -138,7 +129,6 @@ fn update_compound_rejects_zero_division_modulo_and_overflow() {
     assert!(rt
         .execute_query("UPDATE compound_failures SET n += 1 WHERE id = 2")
         .is_err());
-
     let row_one = exec(&rt, "SELECT n FROM compound_failures WHERE id = 1");
     let row_two = exec(&rt, "SELECT n FROM compound_failures WHERE id = 2");
     assert_eq!(int_field(only_record(&row_one), "n"), 10);
@@ -170,7 +160,6 @@ fn update_compound_refreshes_indexes_events_and_persists_materialized_value() {
             &rt,
             "INSERT INTO compound_materialized (id, score) VALUES (1, 10)",
         );
-
         exec(
             &rt,
             "UPDATE compound_materialized SET score += 5 WHERE id = 1",
@@ -180,12 +169,10 @@ fn update_compound_refreshes_indexes_events_and_persists_materialized_value() {
             "SELECT id, score FROM compound_materialized WHERE score = 15",
         );
         assert_eq!(int_field(only_record(&indexed), "score"), 15);
-
         let payload = read_event_payload(&rt, "compound_materialized_events");
         assert_eq!(payload["op"].as_str(), Some("update"));
         assert_eq!(payload["after"]["score"].as_i64(), Some(15));
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let reopened = exec(&rt, "SELECT score FROM compound_materialized WHERE id = 1");
     assert_eq!(int_field(only_record(&reopened), "score"), 15);

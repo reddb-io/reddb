@@ -19,7 +19,6 @@ fn rfc_7677_success_exchange_authenticates_without_io() {
         reddb_wire::redwire::handshake::base64_std_decode("W22ZaJ0SNY7soEsUEjb6gQ==").expect("");
     let verifier = ScramVerifier::from_password("pencil", salt, 4096);
     let mut handshake = ScramServerHandshake::new(SERVER_NONCE, vec![0; 16]);
-
     assert_eq!(
         handshake.step(client_message(
             1,
@@ -36,7 +35,6 @@ fn rfc_7677_success_exchange_authenticates_without_io() {
             payload: SERVER_FIRST.as_bytes().to_vec(),
         }
     );
-
     let final_message =
         format!("c=biws,r={COMBINED_NONCE},p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
     let output = handshake.step(client_message(2, final_message.into_bytes()));
@@ -62,7 +60,6 @@ fn wrong_proof_exchange_is_rejected_without_io() {
         reddb_wire::redwire::handshake::base64_std_decode("W22ZaJ0SNY7soEsUEjb6gQ==").expect("");
     let verifier = ScramVerifier::from_password("pencil", salt, 4096);
     let mut handshake = ScramServerHandshake::new(SERVER_NONCE, vec![0; 16]);
-
     assert!(matches!(
         handshake.step(client_message(
             11,
@@ -74,7 +71,6 @@ fn wrong_proof_exchange_is_rejected_without_io() {
         handshake.step(ScramServerInput::Verifier(Some(verifier))),
         ScramServerOutput::Challenge { .. }
     ));
-
     let output = handshake.step(client_message(
         12,
         format!("c=biws,r={COMBINED_NONCE},p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
@@ -95,7 +91,6 @@ fn malformed_exchange_is_rejected_without_io() {
         reddb_wire::redwire::handshake::base64_std_decode("W22ZaJ0SNY7soEsUEjb6gQ==").expect("");
     let verifier = ScramVerifier::from_password("pencil", salt, 4096);
     let mut handshake = ScramServerHandshake::new(SERVER_NONCE, vec![0; 16]);
-
     assert!(matches!(
         handshake.step(client_message(
             21,
@@ -107,7 +102,6 @@ fn malformed_exchange_is_rejected_without_io() {
         handshake.step(ScramServerInput::Verifier(Some(verifier))),
         ScramServerOutput::Challenge { .. }
     ));
-
     assert_eq!(
         handshake.step(client_message(
             22,
@@ -123,7 +117,6 @@ fn malformed_exchange_is_rejected_without_io() {
 #[test]
 fn rfc_7677_client_exchange_authenticates_without_io() {
     let mut handshake = ScramClientHandshake::new("user", "pencil", CLIENT_NONCE).expect("");
-
     assert_eq!(
         handshake.start().expect(""),
         ScramClientOutput::Response(format!("n,,n=user,r={CLIENT_NONCE}").into_bytes())
@@ -137,7 +130,6 @@ fn rfc_7677_client_exchange_authenticates_without_io() {
                 .into_bytes()
         )
     );
-
     let auth_ok = br#"{"session_id":"fixture","username":"user","role":"read","features":0,"v":"6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="}"#;
     let output = handshake.step(MessageKind::AuthOk, auth_ok).expect("");
     let ScramClientOutput::Authenticated(auth_ok) = output else {
@@ -151,7 +143,6 @@ fn rfc_7677_client_exchange_authenticates_without_io() {
 fn client_rejects_server_nonce_that_does_not_extend_its_nonce() {
     let mut handshake = ScramClientHandshake::new("user", "pencil", CLIENT_NONCE).expect("");
     handshake.start().expect("");
-
     let error = handshake
         .step(
             MessageKind::AuthRequest,
@@ -168,7 +159,6 @@ fn client_rejects_server_nonce_that_does_not_extend_its_nonce() {
 fn client_rejects_weak_iteration_count() {
     let mut handshake = ScramClientHandshake::new("user", "pencil", CLIENT_NONCE).expect("");
     handshake.start().expect("");
-
     let weak = format!("r={COMBINED_NONCE},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1024");
     let error = handshake
         .step(MessageKind::AuthRequest, weak.as_bytes())
@@ -186,7 +176,6 @@ fn client_rejects_forged_server_signature() {
     handshake
         .step(MessageKind::AuthRequest, SERVER_FIRST.as_bytes())
         .expect("");
-
     let forged = br#"{"session_id":"fixture","username":"user","role":"read","features":0,"v":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
     let error = handshake
         .step(MessageKind::AuthOk, forged)

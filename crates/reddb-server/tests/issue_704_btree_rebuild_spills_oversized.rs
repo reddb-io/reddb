@@ -14,7 +14,6 @@ fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
     }
     let hex_value: String = payload.iter().map(|b| format!("{b:02x}")).collect();
     assert!(hex_value.len() > 1024);
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         rt.exec("CREATE TABLE big_rows (tag TEXT, blob TEXT)");
@@ -24,11 +23,8 @@ fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
         rt.checkpoint().expect("");
         drop(rt);
     }
-
     let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
-
     let result = rt2.exec("SELECT tag, blob FROM big_rows WHERE tag = 'legacy'");
-
     assert_eq!(result.result.records.len(), 1);
     let row = &result.result.records[0];
     let blob_value = row.get("blob").expect("");

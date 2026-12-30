@@ -9,7 +9,6 @@ mod tests {
     use reddb_types::Value;
     use std::collections::HashSet;
     use std::sync::Arc;
-
     fn seal_bulk_segment(manager: &SegmentManager, count: usize) -> Vec<EntityId> {
         let entities: Vec<UnifiedEntity> = (0..count)
             .map(|i| {
@@ -25,7 +24,6 @@ mod tests {
         manager.force_seal().expect("");
         ids
     }
-
     fn drain_maintenance(manager: &SegmentManager) {
         for _ in 0..1_000 {
             manager.run_maintenance().expect("");
@@ -36,22 +34,18 @@ mod tests {
         }
         panic!();
     }
-
     #[test]
     fn query_scan_callers_use_snapshot_api_for_visibility() {
         let table = include_str!("../../runtime/query_exec/table.rs");
         let aggregate = include_str!("../../runtime/query_exec/aggregate.rs");
-
         assert!(!table.contains(".for_each_entity("));
         assert!(!table.contains(".query_all_zoned_with_stats("));
         assert!(!table.contains(".for_each_entity_zoned_with_stats("));
         assert!(!table.contains("TableRowMvccReadResolver::captured"));
-
         assert!(!aggregate.contains("TableRowMvccReadResolver"));
         assert!(!aggregate.contains(".for_each_entity("));
         assert!(!aggregate.contains(".fold_entities_parallel("));
     }
-
     #[test]
     fn remaining_visibility_scan_callers_use_snapshot_api() {
         let aggregate_pushdown =
@@ -69,7 +63,6 @@ mod tests {
         let record_search = include_str!("../../runtime/record_search.rs");
         let search = include_str!("../../runtime/impl_search.rs");
         let vector = include_str!("../../runtime/query_exec/vector.rs");
-
         assert!(!aggregate_pushdown.contains("TableRowMvccReadResolver"));
         assert!(!aggregate_pushdown.contains(".for_each_entity("));
         assert!(!ask.contains("for entity in manager.query_all(|_| true)"));
@@ -91,7 +84,6 @@ mod tests {
         assert!(!search.contains("for entity in manager.query_all(|_| true)"));
         assert!(!vector.contains("manager.query_all("));
     }
-
     fn production_source(src: &str) -> String {
         let mut kept: Vec<&str> = Vec::new();
         let lines: Vec<&str> = src.lines().collect();
@@ -119,7 +111,6 @@ mod tests {
         }
         kept.join("\n")
     }
-
     fn raw_iteration_sites(src: &str) -> usize {
         src.matches("query_all(").count()
             + src.matches(".for_each_entity").count()
@@ -130,7 +121,6 @@ mod tests {
             + src.matches(".try_paged_key_physical_cursor(").count()
             + src.matches(".scan_physical_batches(").count()
     }
-
     #[test]
     fn raw_iteration_gate_counts_fallible_physical_entry_points() {
         for source in [
@@ -151,7 +141,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn raw_iteration_confined_to_maintenance_allowlist() {
         let allowlist: &[(&str, &str, usize, &str)] = &[
@@ -307,13 +296,11 @@ mod tests {
                 "maintenance: ask-audit retention sweep must see every physical row",
             ),
         ];
-
         for (path, src, allowed, reason) in allowlist {
             let found = raw_iteration_sites(&production_source(src));
             assert_eq!(found, *allowed);
         }
     }
-
     #[test]
     fn incomplete_snapshots_never_certify_a_resident_scan() {
         let manager = SegmentManager::new("readings");
@@ -356,7 +343,6 @@ mod tests {
             .scan_resident_if_all_visible(Some(&snapshot), |_| true)
             .is_some());
     }
-
     #[test]
     fn explicit_snapshot_scan_ignores_ambient_thread_local() {
         let manager = Arc::new(SegmentManager::new("accounts"));
@@ -373,7 +359,6 @@ mod tests {
             entity.set_xmax(*xmax);
             manager.insert(entity).unwrap();
         }
-
         let explicit = SnapshotContext {
             branch: None,
             snapshot: Snapshot {
@@ -398,7 +383,6 @@ mod tests {
             hidden_writers_only: false,
             serializable_reader: None,
         };
-
         let row_ids = |entities: Vec<UnifiedEntity>| -> HashSet<u64> {
             entities
                 .into_iter()
@@ -408,11 +392,9 @@ mod tests {
                 })
                 .collect()
         };
-
         let guard = crate::runtime::execution_context::CurrentSnapshotGuard::install(decoy);
         let on_installing_thread = row_ids(manager.scan(Some(&explicit), |_| true));
         drop(guard);
-
         let spawned_manager = Arc::clone(&manager);
         let spawned_snapshot = explicit.clone();
         let on_fresh_thread = std::thread::spawn(move || {
@@ -420,7 +402,6 @@ mod tests {
         })
         .join()
         .unwrap();
-
         assert_eq!(on_installing_thread, on_fresh_thread);
         assert_eq!(on_installing_thread, HashSet::from([1, 2, 6, 7]));
         let raw_manager = Arc::clone(&manager);
@@ -429,12 +410,10 @@ mod tests {
             .unwrap();
         assert_eq!(raw_count, versions.len());
     }
-
     #[test]
     fn retained_memory_gates_runtime_growth_until_the_cursor_is_cancelled() {
         use crate::storage::memory_pools::MemoryPool;
         use crate::{RedDBOptions, RedDBRuntime};
-
         let budget = 128 * 1024;
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))

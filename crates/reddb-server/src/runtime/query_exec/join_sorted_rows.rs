@@ -15,7 +15,6 @@ impl SortedRow {
         self.identity
             .get_or_init(|| runtime_record_identity_key(&self.record))
     }
-
     fn compare(&self, other: &Self, clauses: &[OrderByClause]) -> Ordering {
         for ((clause, left), right) in clauses.iter().zip(&self.keys).zip(&other.keys) {
             let ordering =
@@ -91,7 +90,6 @@ impl<'a> SortedRows<'a> {
             left_key: left_order_key(query),
         }
     }
-
     fn keys(&self, record: &UnifiedRecord) -> RedDBResult<Vec<Option<Value>>> {
         let (left_name, left_alias, right_name, right_alias) =
             runtime_join_table_context(self.query);
@@ -117,7 +115,6 @@ impl<'a> SortedRows<'a> {
             })
             .collect()
     }
-
     fn prune(&mut self) {
         let clauses = &self.query.order_by;
         self.rows
@@ -125,7 +122,6 @@ impl<'a> SortedRows<'a> {
         self.rows.truncate(self.keep);
         self.pruned = true;
     }
-
     pub(super) fn finish(mut self) -> Vec<UnifiedRecord> {
         let clauses = &self.query.order_by;
         self.rows
@@ -161,7 +157,6 @@ impl JoinOutput for SortedRows<'_> {
         )
         .is_gt()
     }
-
     fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()> {
         if self.keep == 0 {
             return Ok(());
@@ -191,18 +186,15 @@ impl JoinOutput for SortedRows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("")
     }
-
     fn join_query(sql: &str) -> JoinQuery {
         match reddb_rql::modes::parse_multi(sql).expect(sql) {
             QueryExpr::Join(query) => query,
             other => panic!("{sql}: {other:?}"),
         }
     }
-
     fn full_order(rows: &[UnifiedRecord], query: &JoinQuery) -> Vec<Option<Value>> {
         let mut rows = rows.to_vec();
         rows.sort_by(|left, right| {
@@ -226,7 +218,6 @@ mod tests {
         });
         rows.iter().map(|row| row.get("place").cloned()).collect()
     }
-
     #[test]
     fn a_limit_returns_the_first_rows_of_the_full_order() {
         let runtime = runtime();
@@ -285,7 +276,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn skip_only_pairs_strictly_beyond_the_limit_and_offset() {
         let runtime = runtime();
@@ -311,7 +301,6 @@ mod tests {
         other.set("a.id", Value::Integer(1));
         assert!(!rows.can_skip_pair(&row(3), &other));
     }
-
     #[test]
     fn every_join_with_a_limit_returns_a_part_of_the_answer_without_it() {
         let runtime = runtime();

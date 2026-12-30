@@ -45,7 +45,6 @@ fn redwire_frame_contracts_live_only_in_reddb_wire() {
         "crates/reddb-client/src/redwire/mod.rs",
         "crates/reddb-client/src/connector/redwire.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -71,7 +70,6 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
     let server_non_test = non_test_source(&server_input);
     let server_output_non_test = non_test_source(&server_output);
     let wire_stream = read(root.join("crates/reddb-wire/src/redwire/stream.rs"));
-
     for (file, text) in [
         ("input_stream.rs", server_non_test),
         ("output_stream.rs", server_output_non_test),
@@ -100,7 +98,6 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "pub struct OpenStreamRequest",
         "pub enum OpenStreamParseError",
@@ -115,7 +112,6 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
     ] {
         assert!(wire_stream.contains(required));
     }
-
     for required in [
         "pub struct InputChunk",
         "pub enum ChunkParseError",
@@ -128,7 +124,6 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
     ] {
         assert!(wire_stream.contains(required));
     }
-
     for required in [
         "reddb_wire::redwire::stream::parse_input_chunk_json",
         "reddb_wire::redwire::stream::build_input_stream_error_frame",
@@ -154,7 +149,6 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
     let server_queue = read(root.join("crates/reddb-server/src/wire/redwire/queue_wait.rs"));
     let server_non_test = non_test_source(&server_queue);
     let wire_queue = read(root.join("crates/reddb-wire/src/redwire/queue.rs"));
-
     for forbidden in [
         "pub struct QueueWaitOpenRequest",
         "struct QueueWaitOpenRequest",
@@ -166,7 +160,6 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
     ] {
         assert!(!server_non_test.contains(forbidden));
     }
-
     for required in [
         "pub struct QueueWaitOpenRequest",
         "pub enum QueueWaitParseError",
@@ -182,7 +175,6 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
     ] {
         assert!(wire_queue.contains(required));
     }
-
     for required in [
         "reddb_wire::redwire::queue::parse_queue_wait_open",
         "reddb_wire::redwire::queue::build_queue_event_push_frame_from_json_bytes",
@@ -197,7 +189,6 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
 fn server_public_reexport_describes_reddb_wire_as_protocol_authority() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/lib.rs"));
-
     for forbidden in [
         "connection-string parser today",
         "RedWire frames in a follow-up",
@@ -206,7 +197,6 @@ fn server_public_reexport_describes_reddb_wire_as_protocol_authority() {
     ] {
         assert!(!text.contains(forbidden));
     }
-
     for required in [
         "connection strings",
         "audit-safe sanitizers",
@@ -224,7 +214,6 @@ fn context_declares_reddb_wire_as_protocol_authority() {
     let root = repo_root();
     let persistence = read(root.join(".red/context/persistence.md"));
     let wire = read(root.join("crates/reddb-wire/src/lib.rs"));
-
     for required in [
         "File/protocol ownership boundary",
         "`reddb-wire` is the authority for communication contracts",
@@ -234,7 +223,6 @@ fn context_declares_reddb_wire_as_protocol_authority() {
         assert!(
             persistence.contains(required));
     }
-
     for required in [
         "connection-string parser",
         "audit-safe sanitizers",
@@ -253,7 +241,6 @@ fn client_connection_string_vocabulary_lives_in_reddb_wire() {
     let connect = read(root.join("crates/reddb-client/src/connect.rs"));
     let red_client = read(root.join("crates/reddb-client/src/bin/red_client.rs"));
     let wire = read(root.join("crates/reddb-wire/src/conn_string.rs"));
-
     for forbidden in [
         "fn is_embedded_uri",
         "\"red://\" | \"red:\"",
@@ -263,11 +250,9 @@ fn client_connection_string_vocabulary_lives_in_reddb_wire() {
     ] {
         assert!(!red_client.contains(forbidden));
     }
-
     for forbidden in ["Url::parse", "split_once(\"://\")"] {
         assert!(!connect.contains(forbidden));
     }
-
     for required in [
         "use reddb_wire::{parse as wire_parse",
         "is_embedded_connection_uri",
@@ -286,7 +271,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
     let wire_lib = read(root.join("crates/reddb-wire/src/lib.rs"));
     let wire_conn = read(root.join("crates/reddb-wire/src/conn_string.rs"));
     let wire_sanitizer = read(root.join("crates/reddb-wire/src/sanitizer.rs"));
-
     for path in rust_files_under(&server_root)
         .into_iter()
         .chain(rust_files_under(&client_root))
@@ -294,7 +278,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
     {
         let text = read(&path);
         let rel = path.strip_prefix(&root).unwrap_or(&path).display();
-
         for forbidden in [
             "pub enum ConnectionTarget",
             "enum ConnectionTarget",
@@ -318,7 +301,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
             assert!(!text.contains(forbidden), "{rel} {forbidden:?}");
         }
     }
-
     for required in [
         "pub enum ConnectionTarget",
         "pub struct ConnStringLimits",
@@ -328,7 +310,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
     ] {
         assert!(wire_conn.contains(required));
     }
-
     for required in [
         "pub enum Boundary",
         "pub struct Tainted",
@@ -340,7 +321,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
     ] {
         assert!(wire_sanitizer.contains(required));
     }
-
     for required in [
         "parse_with_limits",
         "ConnStringLimits",
@@ -364,7 +344,6 @@ fn client_auth_wire_vocabulary_lives_in_reddb_wire() {
     let http = read(root.join("crates/reddb-client/src/http.rs"));
     let bin_http = read(root.join("crates/reddb-client/src/connector/http.rs"));
     let wire = read(root.join("crates/reddb-wire/src/auth.rs"));
-
     for (file, text) in [
         (
             "crates/reddb-client-connector/src/lib.rs",
@@ -384,7 +363,6 @@ fn client_auth_wire_vocabulary_lives_in_reddb_wire() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "pub const AUTHORIZATION_HEADER",
         "pub const BEARER_AUTH_SCHEME",
@@ -401,7 +379,6 @@ fn server_replication_basebackup_payload_fields_live_in_reddb_wire() {
     let replica = read(root.join("crates/reddb-server/src/replication/replica.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/basebackup.rs"));
     let non_test = non_test_source(&replica);
-
     for forbidden in [
         "\"basebackup_manifest_hex\"",
         "\"basebackup_chunk_ordinal\"",
@@ -410,7 +387,6 @@ fn server_replication_basebackup_payload_fields_live_in_reddb_wire() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "BASEBACKUP_MANIFEST_HEX_FIELD",
         "BASEBACKUP_CHUNK_ORDINAL_FIELD",
@@ -429,7 +405,6 @@ fn server_replication_wal_ack_payloads_live_in_reddb_wire() {
     let grpc = read(root.join("crates/reddb-server/src/grpc/service_impl.rs"));
     let non_test = non_test_source(&grpc);
     let wire = read(root.join("crates/reddb-wire/src/replication/wal_stream.rs"));
-
     for forbidden in [
         "reply.insert(\"replica_id\"",
         "reply.insert(\"applied_lsn\"",
@@ -441,7 +416,6 @@ fn server_replication_wal_ack_payloads_live_in_reddb_wire() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "WalStreamAck::decode_json",
         "WalStreamAckReply::from_ack",
@@ -449,7 +423,6 @@ fn server_replication_wal_ack_payloads_live_in_reddb_wire() {
     ] {
         assert!(non_test.contains(required));
     }
-
     for required in [
         "pub struct WalStreamAck",
         "pub struct WalStreamAckReply",
@@ -466,7 +439,6 @@ fn server_rejoin_rewind_confirmation_payload_lives_in_reddb_wire() {
     let handler = read(root.join("crates/reddb-server/src/server/handlers_replication.rs"));
     let non_test = non_test_source(&handler);
     let wire = read(root.join("crates/reddb-wire/src/replication/timeline.rs"));
-
     for forbidden in [
         "serde_json::from_slice::<crate::serde_json::Value>(&body)",
         "payload.get(\"target_timeline\")",
@@ -477,14 +449,12 @@ fn server_rejoin_rewind_confirmation_payload_lives_in_reddb_wire() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "RejoinRewindConfirmation::decode_json",
         "RejoinRewindConfirmationReply::confirmed",
     ] {
         assert!(non_test.contains(required));
     }
-
     for required in [
         "pub struct RejoinRewindConfirmation",
         "pub struct RejoinRewindConfirmationReply",
@@ -493,11 +463,9 @@ fn server_rejoin_rewind_confirmation_payload_lives_in_reddb_wire() {
     ] {
         assert!(wire.contains(required));
     }
-
     for required in ["RejoinRewindConfirmation {", ".encode_json()"] {
         assert!(handler.contains(required));
     }
-
     for forbidden in [
         r#"{"target_timeline":3,"rewind_to_lsn":42}"#,
         r#"{"target_timeline":3,"rewind_to_lsn":41}"#,
@@ -512,7 +480,6 @@ fn server_failover_promotion_payload_lives_in_reddb_wire() {
     let handler = read(root.join("crates/reddb-server/src/server/handlers_failover.rs"));
     let non_test = non_test_source(&handler);
     let wire = read(root.join("crates/reddb-wire/src/replication/timeline.rs"));
-
     for forbidden in [
         "serde_json::from_slice::<crate::serde_json::Value>(&body)",
         ".get(\"holder_id\")",
@@ -527,18 +494,15 @@ fn server_failover_promotion_payload_lives_in_reddb_wire() {
     ] {
         assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "FailoverPromotionRequest::decode_json",
         "FailoverPromotionReply::promoted",
     ] {
         assert!(non_test.contains(required));
     }
-
     for required in ["FailoverPromotionRequest {", ".encode_json()"] {
         assert!(handler.contains(required));
     }
-
     for required in [
         "pub struct FailoverPromotionRequest",
         "pub struct FailoverPromotionReply",
@@ -547,7 +511,6 @@ fn server_failover_promotion_payload_lives_in_reddb_wire() {
     ] {
         assert!(wire.contains(required));
     }
-
     assert!(!handler.contains(r#"{"holder_id":"replica-a","ttl_ms":30000}"#));
 }
 
@@ -555,7 +518,6 @@ fn server_failover_promotion_payload_lives_in_reddb_wire() {
 fn server_redwire_frame_header_length_routes_through_reddb_wire() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
-
     for forbidden in [
         "u32::from_le_bytes([buf[0]",
         "u32::from_le_bytes([header[0]",
@@ -579,7 +541,6 @@ fn client_connector_redwire_is_compatibility_adapter_only() {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("//!"))
         .collect::<Vec<_>>();
-
     for forbidden in [
         "tokio::net::TcpStream",
         "AsyncReadExt",
@@ -618,14 +579,12 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
     let server_manifest = read(root.join("crates/reddb-server/Cargo.toml"));
     let client_connector = read(root.join("crates/reddb-client/src/connector/mod.rs"));
     let server_stdio = read(root.join("crates/reddb-server/src/rpc_stdio.rs"));
-
     assert!(
         engine.contains("#[deprecated(")
             && engine.contains("SILENT NO-OP")
             && engine.contains("RedDBRuntime")
             && engine.contains("RedDBServer")
     );
-
     assert!(connector.contains("reddb_grpc_proto") && connector.contains("RedDBClient"));
     for aliased in [
         "HealthStatus",
@@ -640,7 +599,6 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
         );
     }
     assert!(!grpc_client.contains("pub struct BulkCreateStatus"));
-
     assert!(grpc_lib.contains("pub use client::RedDBClient"));
     assert!(
         grpc_client.contains("Result<HealthReply")
@@ -649,7 +607,6 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
             && grpc_client.contains("Result<BulkEntityReply")
             && grpc_client.contains("Result<OperationReply")
     );
-
     for (manifest_name, manifest) in [
         ("reddb-client", client_manifest),
         ("reddb-server", server_manifest),
@@ -674,11 +631,9 @@ fn client_connector_public_items_carry_item_level_deprecation() {
         "pub async fn ",
         "pub use ",
     ];
-
     let root = repo_root();
     let connector = read(root.join("crates/reddb-client-connector/src/lib.rs"));
     let lines: Vec<&str> = connector.lines().collect();
-
     let mut last_item: isize = -1;
     let mut last_deprecated: isize = -1;
     let mut items = 0usize;
@@ -703,7 +658,6 @@ fn client_connector_public_items_carry_item_level_deprecation() {
 fn client_connector_keeps_its_pre_deprecation_surface() {
     let root = repo_root();
     let connector = read(root.join("crates/reddb-client-connector/src/lib.rs"));
-
     for required in [
         "pub async fn health(&mut self) -> Result<String",
         "pub async fn create_row(",
@@ -730,7 +684,6 @@ fn client_redwire_client_type_has_single_definition() {
             definitions.push(path.strip_prefix(&root).unwrap_or(&path).to_path_buf());
         }
     }
-
     assert_eq!(
         definitions,
         vec![PathBuf::from("crates/reddb-client/src/redwire/mod.rs")]
@@ -752,7 +705,6 @@ fn server_redwire_tests_build_fixtures_through_reddb_wire() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for (file, required) in [
         (
             "crates/reddb-server/tests/queue_read_wait_redwire_smoke.rs",
@@ -783,7 +735,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     let handshake = read(root.join("crates/reddb-client/src/redwire/handshake.rs"));
     let io = read(root.join("crates/reddb-client/src/redwire/io.rs"));
     let wire_io = read(root.join("crates/reddb-wire/src/redwire/io.rs"));
-
     for forbidden in [
         "FRAME_HEADER_SIZE",
         "decode_frame",
@@ -794,7 +745,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     ] {
         assert!(!handshake.contains(forbidden));
     }
-
     for forbidden in [
         "FRAME_HEADER_SIZE",
         "decode_frame",
@@ -805,7 +755,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     ] {
         assert!(!client.contains(forbidden));
     }
-
     for forbidden in [
         "frame_len_from_header",
         "decode_frame_parts",
@@ -815,7 +764,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     ] {
         assert!(!io.contains(forbidden));
     }
-
     for required in [
         "read_frame_async",
         "write_frame_async",
@@ -824,7 +772,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     ] {
         assert!(io.contains(required));
     }
-
     for required in [
         "pub async fn read_frame_async",
         "pub async fn write_frame_async",
@@ -834,7 +781,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     ] {
         assert!(wire_io.contains(required));
     }
-
     assert!(handshake.contains("build_client_hello_frame"));
 }
 
@@ -845,11 +791,9 @@ fn client_redwire_request_frames_live_in_reddb_wire() {
     let handshake = read(root.join("crates/reddb-client/src/redwire/handshake.rs"));
     let builder = read(root.join("crates/reddb-wire/src/redwire/builder.rs"));
     let wire_handshake = read(root.join("crates/reddb-wire/src/redwire/handshake.rs"));
-
     for file in [&client, &handshake] {
         assert!(!file.contains("Frame::new("));
     }
-
     for required in [
         "build_query_frame",
         "build_query_with_params_frame",
@@ -863,7 +807,6 @@ fn client_redwire_request_frames_live_in_reddb_wire() {
         assert!(client.contains(required));
         assert!(builder.contains(&format!("pub fn {required}")));
     }
-
     for required in ["build_client_hello_frame", "build_auth_response_frame"] {
         assert!(handshake.contains(required));
         assert!(wire_handshake.contains(&format!("pub fn {required}")));
@@ -877,17 +820,14 @@ fn server_redwire_test_request_frames_use_reddb_wire_builders() {
         "crates/reddb-server/src/wire/redwire/session.rs",
         "crates/reddb-server/src/wire/redwire/session/session_bulk_stream_tests.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         assert!(!text.contains("Frame::new("));
     }
-
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let bulk_stream = read(
         root.join("crates/reddb-server/src/wire/redwire/session/session_bulk_stream_tests.rs"),
     );
-
     assert!(session.contains("build_bulk_insert_frame"));
     for required in [
         "build_request_frame",
@@ -921,7 +861,6 @@ fn redwire_startup_preface_lives_in_reddb_wire() {
     let listener = read(root.join("crates/reddb-server/src/wire/redwire/listener.rs"));
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/mod.rs"));
-
     for forbidden in [
         "pub const MAGIC",
         "pub const SUPPORTED_VERSION",
@@ -930,15 +869,12 @@ fn redwire_startup_preface_lives_in_reddb_wire() {
     ] {
         assert!(!client.contains(forbidden));
     }
-
     for forbidden in ["magic[0] != REDWIRE_MAGIC", "got 0x{:02x}"] {
         assert!(!listener.contains(forbidden));
     }
-
     assert!(!session.contains("minor > MAX_KNOWN_MINOR_VERSION"));
     assert!(!session.contains("MAX_KNOWN_MINOR_VERSION"));
     assert!(session.contains("choose_hello_minor_version"));
-
     for required in [
         "supported_client_preface",
         "validate_startup_magic",
@@ -954,7 +890,6 @@ fn redwire_startup_preface_lives_in_reddb_wire() {
 fn client_redwire_bulk_binary_value_tags_come_from_reddb_wire() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
-
     for forbidden in [
         "TAG_I64", "TAG_F64", "TAG_TEXT", "TAG_BOOL", "TAG_NULL", "VAL_I64", "VAL_F64", "VAL_TEXT",
         "VAL_BOOL", "VAL_NULL",
@@ -975,7 +910,6 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
     let wire = read(root.join("crates/reddb-wire/src/legacy.rs"));
     let listener_non_test = non_test_source(&listener);
     let query_direct_non_test = non_test_source(&query_direct);
-
     for forbidden in [
         "write_frame_header(&mut resp",
         "write_frame_header(&mut resp, MSG_RESULT",
@@ -990,7 +924,6 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
         assert!(!listener_non_test.contains(forbidden));
         assert!(!query_direct_non_test.contains(forbidden));
     }
-
     for required in ["build_legacy_result_frame", "build_legacy_error_frame"] {
         assert!(listener.contains(required));
         if required == "build_legacy_result_frame" {
@@ -1005,7 +938,6 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
     assert!(wire.contains("pub fn encode_result_payload_header"));
     assert!(query_direct.contains("set_result_payload_row_count"));
     assert!(wire.contains("pub fn set_result_payload_row_count"));
-
     for required in [
         "build_legacy_bulk_ok_frame",
         "build_legacy_bulk_stream_ack_frame",
@@ -1027,7 +959,6 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
         read(root.join("crates/reddb-server/src/wire/redwire/session.rs")),
         read(root.join("crates/reddb-server/src/presentation/query_result.rs")),
     );
-
     for forbidden in [
         "obj.insert(\n            \"collection\"",
         "obj.insert(\"payload\"",
@@ -1061,7 +992,6 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
     ] {
         assert!(client.contains(required));
     }
-
     for forbidden in [
         "obj.get(\"collection\")",
         "obj.get(\"payload\")",
@@ -1098,7 +1028,6 @@ fn redwire_binary_bulk_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let client = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "payload.extend_from_slice(&(collection.len() as u16).to_le_bytes())",
         "payload.extend_from_slice(collection.as_bytes())",
@@ -1109,7 +1038,6 @@ fn redwire_binary_bulk_payload_lives_in_reddb_wire() {
         assert!(!client.contains(forbidden));
     }
     assert!(client.contains("encode_bulk_binary_payload"));
-
     for forbidden in [
         "binary bulk: missing collection length",
         "binary bulk: missing column count",
@@ -1127,7 +1055,6 @@ fn redwire_binary_bulk_payload_lives_in_reddb_wire() {
 fn redwire_json_bulk_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "bulk insert: payload too short",
         "bulk insert: missing collection length",
@@ -1139,7 +1066,6 @@ fn redwire_json_bulk_payload_lives_in_reddb_wire() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     assert!(server.contains("decode_bulk_json_payload"));
 }
 
@@ -1148,7 +1074,6 @@ fn redwire_bulk_ok_count_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let client = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "BulkOk truncated: expected 8-byte count",
         "u64::from_le_bytes([\n                    resp.payload",
@@ -1156,7 +1081,6 @@ fn redwire_bulk_ok_count_payload_lives_in_reddb_wire() {
         assert!(!client.contains(forbidden));
     }
     assert!(client.contains("decode_bulk_ok_count_payload"));
-
     for forbidden in [
         "resp.extend_from_slice(&count.to_le_bytes())",
         "resp.extend_from_slice(&(count as u64).to_le_bytes())",
@@ -1174,7 +1098,6 @@ fn redwire_bulk_ok_count_payload_lives_in_reddb_wire() {
 fn redwire_prepared_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "truncated prepare stmt_id",
         "truncated prepare sql_len",
@@ -1188,7 +1111,6 @@ fn redwire_prepared_payloads_live_in_reddb_wire() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "decode_prepare_payload",
         "decode_execute_prepared_payload",
@@ -1203,7 +1125,6 @@ fn redwire_prepared_payloads_live_in_reddb_wire() {
 fn redwire_cursor_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "truncated declare cursor_id",
         "truncated declare sql_len",
@@ -1216,7 +1137,6 @@ fn redwire_cursor_payloads_live_in_reddb_wire() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "decode_declare_cursor_payload",
         "decode_fetch_payload",
@@ -1232,7 +1152,6 @@ fn redwire_cursor_payloads_live_in_reddb_wire() {
 fn redwire_bulk_stream_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "stream start: missing collection length",
         "stream start: missing column count",
@@ -1241,7 +1160,6 @@ fn redwire_bulk_stream_payloads_live_in_reddb_wire() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "decode_bulk_stream_start_payload",
         "decode_bulk_stream_rows_payload",
@@ -1256,7 +1174,6 @@ fn causal_bookmark_wire_token_lives_in_reddb_wire() {
     let server = read(root.join("crates/reddb-server/src/replication/bookmark.rs"));
     let client = read(root.join("crates/reddb-client/src/bookmark_routing.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/bookmark.rs"));
-
     for forbidden in [
         "pub struct CausalBookmark",
         "pub enum BookmarkDecodeError",
@@ -1271,7 +1188,6 @@ fn causal_bookmark_wire_token_lives_in_reddb_wire() {
     for forbidden in ["pub struct BookmarkTarget", "pub commit_lsn: u64"] {
         assert!(!client.contains(forbidden));
     }
-
     assert!(
         server.contains("pub use reddb_wire::replication::{BookmarkDecodeError, CausalBookmark};")
     );
@@ -1291,7 +1207,6 @@ fn replication_change_record_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/replication/cdc.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/change_record.rs"));
-
     for forbidden in [
         "pub struct ChangeRecord",
         "pub enum ChangeOperation",
@@ -1328,7 +1243,6 @@ fn replication_basebackup_payload_lives_in_reddb_wire() {
     let grpc = read(root.join("crates/reddb-server/src/grpc/service_impl.rs"));
     let replica = read(root.join("crates/reddb-server/src/replication/replica.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/basebackup.rs"));
-
     for forbidden in [
         "\"basebackup_available\"",
         "\"basebackup_timeline\"",
@@ -1369,7 +1283,6 @@ fn redwire_queue_wait_payload_and_frame_builders_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/redwire/queue_wait.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/queue.rs"));
-
     for forbidden in [
         "FrameBuilder::reply_to",
         "kind(MessageKind::QueueEventPush)",
@@ -1384,7 +1297,6 @@ fn redwire_queue_wait_payload_and_frame_builders_live_in_reddb_wire() {
     ] {
         assert!(!server.contains(forbidden));
     }
-
     for required in [
         "build_queue_event_push_frame_from_json_bytes",
         "build_queue_wait_timeout_frame",
@@ -1402,7 +1314,6 @@ fn redwire_stream_frame_builders_live_in_reddb_wire() {
     let input = read(root.join("crates/reddb-server/src/wire/redwire/input_stream.rs"));
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/stream.rs"));
-
     for (file, text) in [
         ("output_stream.rs", output.as_str()),
         ("input_stream.rs", input.as_str()),
@@ -1424,7 +1335,6 @@ fn redwire_stream_frame_builders_live_in_reddb_wire() {
             assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "build_open_ack_frame",
         "build_stream_chunk_frame_from_json_bytes",
@@ -1435,7 +1345,6 @@ fn redwire_stream_frame_builders_live_in_reddb_wire() {
     ] {
         assert!(wire.contains(required));
     }
-
     assert!(output.contains("build_open_ack_frame"));
     assert!(output.contains("build_stream_chunk_frame_from_json_bytes"));
     assert!(input.contains("build_input_stream_error_frame"));
@@ -1450,7 +1359,6 @@ fn redwire_generic_reply_frame_builders_live_in_reddb_wire() {
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let session_non_test = non_test_source(&session);
     let wire = read(root.join("crates/reddb-wire/src/redwire/builder.rs"));
-
     for forbidden in [
         "fn build_error_frame_lossy",
         "fn build_dispatch_reply_frame",
@@ -1465,7 +1373,6 @@ fn redwire_generic_reply_frame_builders_live_in_reddb_wire() {
     ] {
         assert!(!session_non_test.contains(forbidden));
     }
-
     for required in [
         "build_reply_frame",
         "build_error_frame_lossy",
@@ -1485,7 +1392,6 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/handshake.rs"));
     let wire_scram = read(root.join("crates/reddb-wire/src/redwire/scram.rs"));
-
     for forbidden in [
         "fn parse_bearer_response",
         "obj.get(\"token\")",
@@ -1508,7 +1414,6 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
     ] {
         assert!(!session.contains(forbidden));
     }
-
     for required in [
         "parse_auth_response_bearer_token",
         "build_scram_auth_ok_payload",
@@ -1524,7 +1429,6 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
     assert!(wire.contains("pub fn expect_auth_response_payload"));
     assert!(session.contains("parse_auth_response_oauth_jwt"));
     assert!(wire.contains("pub fn parse_auth_response_oauth_jwt"));
-
     for forbidden in [
         "parse_scram_client_first",
         "build_scram_server_first",

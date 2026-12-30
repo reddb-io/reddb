@@ -62,15 +62,12 @@ pub fn authorize_with_owner_proof(
     if already_completed {
         return Ok(BootstrapDisposition::AlreadyComplete);
     }
-
     if no_auth {
         return Ok(BootstrapDisposition::SkipDevBypass);
     }
-
     if !is_cluster_shaped(deploy_profile) {
         return Ok(BootstrapDisposition::ProceedLocal);
     }
-
     if let Some(proof) = owner_proof {
         if proof.is_authoritative() {
             return Ok(BootstrapDisposition::ProceedLocal);
@@ -86,7 +83,6 @@ pub fn authorize_with_owner_proof(
             proof.lease_valid,
         ));
     }
-
     Err(format!(
         "cluster bootstrap authority: refusing to run auth bootstrap on a \
          cluster-shaped boot ({}) — no concrete authority owner is available. \
@@ -145,7 +141,6 @@ pub fn authorize_vault_bootstrap_with_owner_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn non_cluster_profiles_proceed_locally() {
         for profile in [
@@ -160,7 +155,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn cluster_no_auth_is_the_dev_bypass_carveout() {
         let disposition = authorize(
@@ -172,7 +166,6 @@ mod tests {
         .unwrap();
         assert_eq!(disposition, BootstrapDisposition::SkipDevBypass);
     }
-
     #[test]
     fn non_cluster_no_auth_also_skips() {
         let disposition = authorize(
@@ -184,7 +177,6 @@ mod tests {
         .unwrap();
         assert_eq!(disposition, BootstrapDisposition::SkipDevBypass);
     }
-
     #[test]
     fn cluster_env_bootstrap_fails_closed() {
         let err = authorize(
@@ -197,7 +189,6 @@ mod tests {
         assert!(err.contains("no concrete authority owner"));
         assert!(err.contains("env/preset"));
     }
-
     #[test]
     fn cluster_manifest_bootstrap_fails_closed() {
         let err = authorize(
@@ -210,7 +201,6 @@ mod tests {
         assert!(err.contains("no concrete authority owner"));
         assert!(err.contains("manifest"));
     }
-
     #[test]
     fn cluster_without_explicit_input_still_fails_closed() {
         let err = authorize(
@@ -222,7 +212,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("no concrete authority owner"));
     }
-
     #[test]
     fn cluster_with_valid_system_range_owner_proof_proceeds() {
         let proof = SystemRangeOwnerProof {
@@ -240,7 +229,6 @@ mod tests {
         )
         .expect("");
         assert_eq!(disposition, BootstrapDisposition::ProceedLocal);
-
         let vault = authorize_vault_bootstrap_with_owner_proof(
             DeployProfile::Cluster,
             false,
@@ -256,7 +244,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn cluster_with_expired_or_zero_epoch_owner_proof_fails_closed() {
         let owner_id = ClusterVoterIdentity::from_certificate_subject("CN=node-1").unwrap();
@@ -291,7 +278,6 @@ mod tests {
             assert!(err.contains("not authoritative"));
         }
     }
-
     #[test]
     fn completion_marker_makes_local_restart_idempotent() {
         for profile in [
@@ -305,7 +291,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn completion_marker_short_circuits_cluster_fail_closed() {
         let disposition = authorize(
@@ -317,7 +302,6 @@ mod tests {
         .unwrap();
         assert_eq!(disposition, BootstrapDisposition::AlreadyComplete);
     }
-
     #[test]
     fn duplicate_bootstrap_after_completion_is_idempotent_for_every_input() {
         for input in [
@@ -331,14 +315,12 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn completion_marker_wins_over_dev_bypass() {
         let disposition =
             authorize(DeployProfile::Cluster, true, AuthBootstrapInput::None, true).unwrap();
         assert_eq!(disposition, BootstrapDisposition::AlreadyComplete);
     }
-
     #[test]
     fn owner_first_boot_plan_opens_real_store_and_consumes_secrets() {
         assert_eq!(
@@ -348,7 +330,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn restart_after_completion_unseals_real_store_without_consuming_secrets() {
         assert_eq!(
@@ -358,7 +339,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn dev_bypass_plan_skips_the_vault() {
         assert_eq!(
@@ -366,7 +346,6 @@ mod tests {
             VaultBootstrapPlan::SkipNoVault
         );
     }
-
     #[test]
     fn cluster_first_boot_mints_no_vault_and_consumes_no_secret() {
         for input in [
@@ -379,7 +358,6 @@ mod tests {
             assert!(err.contains("no concrete authority owner"));
         }
     }
-
     #[test]
     fn non_cluster_owner_gets_real_store_vault_plan() {
         for profile in [
@@ -395,7 +373,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn completed_cluster_restart_gets_unseal_only_plan() {
         assert_eq!(
@@ -411,7 +388,6 @@ mod tests {
             }
         );
     }
-
     fn vault_test_pager() -> (crate::storage::engine::pager::Pager, std::path::PathBuf) {
         use crate::storage::engine::pager::{Pager, PagerConfig};
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -423,7 +399,6 @@ mod tests {
         let pager = Pager::open(&tmp_dir.join("cluster.rdb"), PagerConfig::default()).unwrap();
         (pager, tmp_dir)
     }
-
     #[test]
     fn owner_certificate_unseals_the_same_store_on_restart() {
         use crate::auth::vault::{KeyPair, Vault, VaultState};
@@ -440,7 +415,6 @@ mod tests {
                 consume_secret_inputs: true
             }
         ));
-
         let (pager, tmp_dir) = vault_test_pager();
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
@@ -461,15 +435,12 @@ mod tests {
         let loaded = reopened.load(&pager).unwrap().unwrap();
         assert!(loaded.bootstrapped);
         assert_eq!(loaded.master_secret, Some(kp.master_secret.clone()));
-
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
-
     #[test]
     fn scratch_certificate_cannot_unseal_the_real_store() {
         use crate::auth::vault::{KeyPair, Vault, VaultState};
-
         let (pager, tmp_dir) = vault_test_pager();
         let owner = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &owner.certificate).unwrap();
@@ -486,7 +457,6 @@ mod tests {
         let scratch = KeyPair::generate();
         let scratch_vault = Vault::with_certificate_bytes(&pager, &scratch.certificate).unwrap();
         assert!(scratch_vault.load(&pager).is_err());
-
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

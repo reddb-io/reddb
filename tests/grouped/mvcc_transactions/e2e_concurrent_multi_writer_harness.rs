@@ -48,7 +48,6 @@ fn run_harness(config: HarnessConfig) {
     assert!(config.transactions_per_connection > 0);
     assert!(config.conflict_rows > 0);
     assert!(config.conflict_rows <= config.connections);
-
     let rt = rt();
     exec(
         &rt,
@@ -69,21 +68,17 @@ fn run_harness(config: HarnessConfig) {
             ) as u64
         })
         .collect();
-
     let next_xid_before = rt.snapshot_manager().peek_next_xid();
     let expected_rows: BTreeSet<usize> = (0..config.connections)
         .map(|writer| target_row(config.seed, writer, config.conflict_rows))
         .collect();
-
     let rt = Arc::new(rt);
     let mut outcomes = Vec::with_capacity(config.connections * config.transactions_per_connection);
-
     for transaction_index in 0..config.transactions_per_connection {
         let begin_barrier = Arc::new(Barrier::new(config.connections));
         let update_barrier = Arc::new(Barrier::new(config.connections));
         let commit_turn = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::with_capacity(config.connections);
-
         for writer in 0..config.connections {
             let rt = Arc::clone(&rt);
             let begin_barrier = Arc::clone(&begin_barrier);
@@ -97,7 +92,6 @@ fn run_harness(config: HarnessConfig) {
                 );
                 exec(&rt, "BEGIN");
                 begin_barrier.wait();
-
                 let update = rt
                     .execute_query(&format!(
                         "UPDATE tm_multi_writer SET value += 1 WHERE rid = {row_rid}"
@@ -108,7 +102,6 @@ fn run_harness(config: HarnessConfig) {
                 while commit_turn.load(Ordering::Acquire) != writer {
                     thread::yield_now();
                 }
-
                 let outcome = match update {
                     Ok(()) => match rt.execute_query("COMMIT") {
                         Ok(_) => WriterOutcome {
@@ -135,27 +128,22 @@ fn run_harness(config: HarnessConfig) {
                         }
                     }
                 };
-
                 commit_turn.fetch_add(1, Ordering::Release);
                 clear_current_connection_id();
                 outcome
             }));
         }
-
         outcomes.extend(handles.into_iter().map(|handle| handle.join().expect("")));
     }
-
     let committed = outcomes.iter().filter(|outcome| outcome.committed).count();
     let aborted = outcomes.len() - committed;
     let expected_commits = expected_rows.len() * config.transactions_per_connection;
-
     assert_eq!(committed, expected_commits);
     assert_eq!(aborted, outcomes.len() - expected_commits);
     for outcome in outcomes.iter().filter(|outcome| !outcome.committed) {
         let message = outcome.error.as_deref().unwrap_or("");
         assert!(message.contains("serialization conflict"));
     }
-
     set_current_connection_id(1650_999);
     let visible_sum = selected_i64(
         &rt,
@@ -169,7 +157,6 @@ fn run_harness(config: HarnessConfig) {
         "row_count",
     );
     assert_eq!(changed_rows, expected_rows.len() as i64);
-
     exec(&rt, "VACUUM tm_multi_writer");
     let snapshot_manager = rt.snapshot_manager();
     assert_eq!(snapshot_manager.oldest_active_xid(), None);

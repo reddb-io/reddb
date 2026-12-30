@@ -118,7 +118,6 @@ fn scrape_metrics(runtime: &RedDBRuntime) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     let handle = thread::spawn(move || server.serve_one_on(listener));
-
     let mut stream = StdTcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -145,7 +144,6 @@ fn read_redwire_wait_function_source() -> String {
     let path = std::path::Path::new(&manifest).join("src/runtime/impl_queue.rs");
     let source =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
-
     let needle = "async fn redwire_queue_wait_json";
     let start = source.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let after_sig = &source[start..];
@@ -289,7 +287,6 @@ async fn wait_opened_then_post_open_push_is_delivered() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(77, 3, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
@@ -299,11 +296,9 @@ async fn wait_opened_then_post_open_push_is_delivered() {
     assert_eq!(push.kind, MessageKind::QueueEventPush);
     assert_eq!(push.stream_id, 3);
     assert_eq!(push.correlation_id, 77);
-
     let body = String::from_utf8(push.payload.clone()).expect("");
     assert!(body.contains("hello-live"));
     assert!(body.contains("\"message_id\""));
-
     let metrics = scrape_metrics(&server.runtime);
     assert_metric_line(
         &metrics,
@@ -326,7 +321,6 @@ async fn native_waiters_do_not_consume_execution_workers() {
         RedDBServer::new(server.runtime.as_ref().clone()).with_http_execution_workers(2);
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut waiter_one = connect_and_handshake(server.addr).await;
     let mut waiter_two = connect_and_handshake(server.addr).await;
     write_frame(
@@ -340,7 +334,6 @@ async fn native_waiters_do_not_consume_execution_workers() {
     )
     .await;
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
-
     assert_eq!(execution_limits.http_execution_workers(), 2);
     timeout(Duration::from_secs(1), async {
         while execution_limits.http_execution_active() != 0 {
@@ -349,7 +342,6 @@ async fn native_waiters_do_not_consume_execution_workers() {
     })
     .await
     .expect("");
-
     let mut query_client = connect_and_handshake(server.addr).await;
     write_frame(
         &mut query_client,
@@ -362,7 +354,6 @@ async fn native_waiters_do_not_consume_execution_workers() {
         .expect("");
     assert_eq!(response.kind, MessageKind::Result);
     assert_eq!(response.correlation_id, 103);
-
     server.runtime.queue_wait_registry().cancel_all();
     let _ = read_frame(&mut waiter_one).await;
     let _ = read_frame(&mut waiter_two).await;
@@ -382,7 +373,6 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let (wait_ms, registration) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         (700, Duration::from_secs(3))
@@ -400,9 +390,7 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
         .await;
     }
     wait_for_waiters_within(&server.runtime, "", "jobs", 5, registration).await;
-
     server.runtime.exec("QUEUE PUSH jobs 'one'");
-
     let mut pushed = 0usize;
     let mut timed_out = 0usize;
     for _ in 0..5 {
@@ -418,7 +406,6 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
             other => panic!("{other:?}"),
         }
     }
-
     assert_eq!(pushed, 1);
     assert_eq!(timed_out, 4);
     let snap = server.runtime.queue_telemetry_snapshot();
@@ -434,9 +421,7 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
         .runtime
         .exec("CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
-
     write_frame(&mut client, &queue_wait_open(200, 20, "jobs", "ack_worker")).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.exec("QUEUE PUSH jobs 'ack-me'");
@@ -451,7 +436,6 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
         .runtime
         .exec("QUEUE READ jobs GROUP workers CONSUMER verifier COUNT 1");
     assert!(empty.result.records.is_empty());
-
     write_frame(
         &mut client,
         &queue_wait_open(201, 21, "jobs", "nack_worker"),
@@ -466,7 +450,6 @@ async fn redwire_delivery_preserves_ack_nack_and_dlq_lifecycle() {
     server
         .runtime
         .exec(&format!("QUEUE NACK jobs GROUP workers '{retry_id}'"));
-
     let main_len = server.runtime.exec("QUEUE LEN jobs");
     assert_eq!(uint(&main_len.result.records[0], "len"), 0);
     let dlq_len = server.runtime.exec("QUEUE LEN failed_jobs");
@@ -484,7 +467,6 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
         server.runtime.exec("CREATE QUEUE jobs");
         server.runtime.exec("QUEUE GROUP CREATE jobs workers");
     });
-
     let session = store.authenticate("alice", "p").expect("");
     attach_policy(
         store,
@@ -500,7 +482,6 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     assert!(body.contains("queue_wait_failed"));
     assert!(body.contains("action=`queue:read`"));
     assert!(body.contains("denied by IAM policy"));
-
     store
         .create_user_in_tenant(Some("acme"), "tenant_alice", "p", Role::Write)
         .unwrap();
@@ -521,7 +502,6 @@ async fn authz_denial_and_tenant_scope_apply_to_redwire_wait() {
     .await;
     let timeout = read_frame(&mut scoped).await;
     assert_eq!(timeout.kind, MessageKind::QueueWaitTimeout);
-
     let snap = server.runtime.queue_telemetry_snapshot();
     assert_eq!(wait_count(&snap.wait_started, "acme", "jobs"), 1);
     assert_eq!(wait_count(&snap.wait_started, "", "jobs"), 0);
@@ -533,12 +513,10 @@ async fn wait_times_out_with_distinct_frame() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(42, 9, "jobs", "c1", 1, 300);
     let started = std::time::Instant::now();
     write_frame(&mut client, &open).await;
-
     let timeout_frame = read_frame(&mut client).await;
     let elapsed = started.elapsed();
     assert_eq!(timeout_frame.kind, MessageKind::QueueWaitTimeout);
@@ -559,7 +537,6 @@ async fn wait_times_out_with_distinct_frame() {
             .live_waiters("", "jobs"),
         0
     );
-
     let metrics = scrape_metrics(&server.runtime);
     assert_metric_line(
         &metrics,
@@ -580,20 +557,17 @@ async fn wait_cancelled_records_prometheus_counter() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(66, 13, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
-
     let err = read_frame(&mut client).await;
     assert_eq!(err.kind, MessageKind::StreamError);
     assert_eq!(err.stream_id, 13);
     assert_eq!(err.correlation_id, 66);
     let body = String::from_utf8(err.payload.clone()).expect("");
     assert!(body.contains("queue_wait_cancelled"));
-
     let metrics = scrape_metrics(&server.runtime);
     assert_metric_line(
         &metrics,
@@ -607,7 +581,6 @@ async fn wait_cancelled_records_prometheus_counter() {
         &metrics,
         "queue_wait_duration_ms_count{queue=\"jobs\",scope=\"\"} 1",
     );
-
     server.runtime.queue_wait_registry().reset_cancelled();
 }
 
@@ -616,10 +589,8 @@ async fn wake_all_waiters_record_prometheus_counters() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut c1 = connect_and_handshake(server.addr).await;
     let mut c2 = connect_and_handshake(server.addr).await;
-
     write_frame(
         &mut c1,
         &queue_wait_open_with(81, 21, "jobs", "c1", 1, 5000),
@@ -630,18 +601,15 @@ async fn wake_all_waiters_record_prometheus_counters() {
         &queue_wait_open_with(82, 22, "jobs", "c2", 1, 5000),
     )
     .await;
-
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
     server.runtime.exec("QUEUE PUSH jobs 'first-live'");
     server.runtime.exec("QUEUE PUSH jobs 'second-live'");
-
     let f1 = read_frame(&mut c1);
     let f2 = read_frame(&mut c2);
     let (first, second) = tokio::join!(f1, f2);
     for frame in [&first, &second] {
         assert_eq!(frame.kind, MessageKind::QueueEventPush);
     }
-
     let metrics = scrape_metrics(&server.runtime);
     assert_metric_line(
         &metrics,
@@ -662,12 +630,10 @@ async fn wait_above_server_cap_is_rejected() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(55, 11, "jobs", "c1", 1, 3_600_000);
     let started = std::time::Instant::now();
     write_frame(&mut client, &open).await;
-
     let err = read_frame(&mut client).await;
     let elapsed = started.elapsed();
     assert_eq!(err.kind, MessageKind::StreamError);
@@ -685,13 +651,11 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(91, 4, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
-
     let frame = read_frame(&mut client).await;
     assert_eq!(frame.kind, MessageKind::StreamError);
     assert_ne!(frame.kind, MessageKind::QueueEventPush);
@@ -706,11 +670,9 @@ async fn connection_close_mid_wait_releases_registry_slot() {
     let server = start_server().await;
     server.runtime.exec("CREATE QUEUE jobs");
     server.runtime.exec("QUEUE GROUP CREATE jobs workers");
-
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(55, 6, "jobs", "c1", 1, 30_000);
     write_frame(&mut client, &open).await;
-
     let registry = server.runtime.queue_wait_registry();
     let mut parked = false;
     for _ in 0..200 {
@@ -826,7 +788,6 @@ async fn open_waits_end_when_the_right_to_read_is_revoked() {
     push("before");
     let delivery = read_frame(&mut without_credit).await;
     assert_eq!(delivery.kind, MessageKind::QueueEventPush);
-
     let mut subscribed = connect_and_handshake_bearer(server.addr, &token).await;
     subscribe(&mut subscribed, "idle", 8).await;
     let mut waiting = connect_and_handshake_bearer(server.addr, &token).await;
@@ -834,12 +795,10 @@ async fn open_waits_end_when_the_right_to_read_is_revoked() {
     write_frame(&mut waiting, &open).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     let sql = sql_wait_of_alice(&server).await;
-
     store
         .detach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
         .expect("");
     push("after");
-
     let denied = "denied by IAM policy";
     for stream in [&mut subscribed, &mut waiting, &mut without_credit] {
         assert_ends_with(stream, MessageKind::StreamError, denied).await;
@@ -862,7 +821,6 @@ async fn open_waits_end_when_the_user_is_deleted() {
         .attach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
         .unwrap();
     server.runtime.exec("QUEUE PUSH jobs 'after'");
-
     let changed = "the user was removed or changed";
     assert_ends_with(&mut subscribed, MessageKind::Error, changed).await;
     let error = sql.join().expect("").expect_err("no message");
@@ -883,7 +841,6 @@ async fn a_new_row_policy_hides_messages_from_an_open_subscription() {
     ] {
         server.runtime.execute_query(sql).expect(sql);
     }
-
     let delivery = read_frame(&mut subscribed).await;
     assert_eq!(delivery.kind, MessageKind::QueueEventPush);
     let messages = decode_queue_push_batch_event(&delivery.payload).expect("");
@@ -896,7 +853,6 @@ async fn a_new_row_policy_hides_messages_from_an_open_subscription() {
         panic!("{payloads:?}");
     };
     assert!(json.contains("acme"));
-
     let left = server
         .runtime
         .exec("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10");
@@ -916,7 +872,6 @@ async fn a_read_only_server_delivers_nothing_to_waits() {
     let open = queue_wait_open_with(1, 1, "jobs", "once", 1, 15_000);
     write_frame(&mut waiting, &open).await;
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
-
     let gate = server.runtime.write_gate();
     gate.set_read_only(true);
     server.runtime.queue_wait_registry().notify("", "jobs");

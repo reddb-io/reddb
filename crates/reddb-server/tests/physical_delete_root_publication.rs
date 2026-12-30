@@ -27,7 +27,6 @@ fn child(path: &Path) {
         store.insert("empty_after_gc", entity).expect("");
     }
     store.persist().expect("");
-
     let ids: Vec<_> = (1..=if shrink { rows - 1 } else { rows })
         .map(EntityId::new)
         .collect();
@@ -89,7 +88,6 @@ fn check_recovery(case: &str, expected_rows: usize) {
     }
     child.0.kill().expect("");
     child.0.wait().expect("");
-
     let reopened = UnifiedStore::open_with_config(&path, configuration()).expect("");
     assert!(reopened.get("empty_after_gc", EntityId::new(1)).is_none());
     assert_eq!(

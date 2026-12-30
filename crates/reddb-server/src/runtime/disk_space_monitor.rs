@@ -31,16 +31,13 @@ impl DiskSpaceMonitor {
             critical_pct: Box::new(critical_pct),
         }
     }
-
     pub fn spawn(self) {
         let path = self.path;
         let critical_pct = self.critical_pct;
-
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(run(path, critical_pct));
             return;
         }
-
         std::thread::Builder::new()
             .name("reddb-disk-space-monitor".into())
             .spawn(move || {
@@ -132,7 +129,6 @@ impl FanotifyWatcher {
             )
         };
         crate::bail_if!(fd < 0, ());
-
         let path_cstr = match CString::new(path.as_os_str().as_bytes()) {
             Ok(s) => s,
             Err(_) => {
@@ -153,10 +149,8 @@ impl FanotifyWatcher {
             unsafe { libc::close(fd) };
             return Err(());
         }
-
         Ok(Self { fd })
     }
-
     async fn run_loop(
         &self,
         path: &Path,
@@ -178,7 +172,6 @@ impl FanotifyWatcher {
                 }
             }
         });
-
         while rx.recv().await.is_some() {
             check(&path, threshold(critical_pct), last_emit);
         }
@@ -206,7 +199,6 @@ async fn run_poll(path: &Path, critical_pct: &CriticalPct) {
 mod tests {
     use super::*;
     use std::time::Instant;
-
     #[test]
     fn check_no_emit_below_threshold() {
         let path = std::env::temp_dir();
@@ -216,7 +208,6 @@ mod tests {
             assert!(last.is_none());
         }
     }
-
     #[test]
     fn a_changed_threshold_applies_to_the_next_check() {
         let runtime = crate::RedDBRuntime::mem();
@@ -230,7 +221,6 @@ mod tests {
             assert_eq!(threshold(&*monitor.critical_pct), used);
         }
     }
-
     #[test]
     fn debounce_suppresses_second_emit() {
         let temp = tempfile::tempdir().unwrap();
@@ -240,7 +230,6 @@ mod tests {
         assert!(check(temp.path(), 0, &mut last));
         assert_eq!(last, Some(first));
     }
-
     #[test]
     fn disk_free_total_returns_values_for_tmp() {
         let result = disk_free_total(&std::env::temp_dir());

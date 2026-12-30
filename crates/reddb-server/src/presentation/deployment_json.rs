@@ -11,7 +11,6 @@ pub(crate) fn deployment_profile_json(profile: DeploymentProfileView) -> JsonVal
     let name = deployment_profile_name(profile);
     let (label, description, allowed, forbidden, opaque, mandatory, warmup, recommended) =
         deployment_profile_contract(profile);
-
     crate::json!({
         "name": name.to_string(),
         "label": label.to_string(),

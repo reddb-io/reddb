@@ -26,7 +26,6 @@ fn assert_query_error_contains(rt: &RedDBRuntime, sql: &str, expected: &str) {
 #[test]
 fn postgres_math_canonical_functions_execute_through_sql_expressions() {
     let rt = runtime();
-
     let source_free = exec(
         &rt,
         "SELECT SQRT(9) AS root, POWER(2, 3) AS power_value, EXP(1) AS exp_value, \
@@ -55,7 +54,6 @@ fn postgres_math_canonical_functions_execute_through_sql_expressions() {
     assert_close(float_value(row, "degrees_value"), 180.0);
     assert_close(float_value(row, "radians_value"), std::f64::consts::PI);
     assert_close(float_value(row, "pi_value"), std::f64::consts::PI);
-
     exec(&rt, "CREATE TABLE math_inputs (id INT, x FLOAT)");
     exec(&rt, "INSERT INTO math_inputs (id, x) VALUES (1, 16)");
     let table_result = exec(&rt, "SELECT SQRT(x) AS root FROM math_inputs");
@@ -65,14 +63,12 @@ fn postgres_math_canonical_functions_execute_through_sql_expressions() {
 #[test]
 fn postgres_math_aliases_return_float_values() {
     let rt = runtime();
-
     let result = exec(
         &rt,
         "SELECT POW(2, 4) AS pow_value, ARCSIN(0) AS arcsin_value, \
          ARCCOS(1) AS arccos_value, ARCTAN(1) AS arctan_value",
     );
     let row = only_record(&result);
-
     assert_close(float_value(row, "pow_value"), 16.0);
     assert_close(float_value(row, "arcsin_value"), 0.0);
     assert_close(float_value(row, "arccos_value"), 0.0);
@@ -85,7 +81,6 @@ fn postgres_math_aliases_return_float_values() {
 #[test]
 fn postgres_math_invalid_numeric_results_surface_as_errors() {
     let rt = runtime();
-
     assert_query_error_contains(&rt, "SELECT 1 / 0 AS bad", "division by zero");
     assert_query_error_contains(&rt, "SELECT 1 % 0 AS bad", "division by zero");
     assert_query_error_contains(

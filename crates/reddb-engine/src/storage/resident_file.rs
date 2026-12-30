@@ -47,7 +47,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
             failed: false,
         })
     }
-
     pub fn open(
         file: F,
         name: impl Into<PathBuf>,
@@ -67,7 +66,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
             failed: false,
         })
     }
-
     fn recover_resident(
         file: &mut EmbeddedRdbFile<F>,
         manager_config: &ManagerConfig,
@@ -114,7 +112,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         }
         Ok(resident)
     }
-
     pub fn publish_actions(&mut self, actions: &[StoreWalAction]) -> Result<(), StoreError> {
         self.check_healthy()?;
         if actions.is_empty() {
@@ -152,7 +149,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         self.failed = false;
         Ok(())
     }
-
     fn reserve_wal_capacity(&mut self, encoded_len: u64) -> Result<(), StoreError> {
         let state = self.file.state().map_err(file_error)?;
         let available = state
@@ -171,7 +167,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         }
         Ok(())
     }
-
     pub fn checkpoint(&mut self) -> Result<(), StoreError> {
         self.check_healthy()?;
         self.failed = true;
@@ -182,7 +177,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         self.failed = false;
         Ok(())
     }
-
     pub fn publish_snapshot(&mut self, snapshot: &[u8]) -> Result<(), StoreError> {
         self.check_healthy()?;
         let resident = ResidentStore::from_snapshot(
@@ -199,7 +193,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         self.failed = false;
         Ok(())
     }
-
     pub fn get(
         &self,
         collection: &str,
@@ -215,12 +208,10 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
                     .map(|entity| (entity, manager.get_metadata(id)))
             }))
     }
-
     pub fn collection_names(&self) -> Result<Vec<String>, StoreError> {
         self.check_healthy()?;
         Ok(self.resident.list_collections())
     }
-
     pub fn state(&mut self) -> Result<EmbeddedRdbOpen, StoreError> {
         self.check_healthy()?;
         self.failed = true;
@@ -228,11 +219,9 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         self.failed = false;
         Ok(state)
     }
-
     pub fn into_inner(self) -> F {
         self.file.into_inner()
     }
-
     fn check_healthy(&self) -> Result<(), StoreError> {
         if self.failed {
             return Err(StoreError::Io(std::io::Error::other(
@@ -241,7 +230,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         }
         Ok(())
     }
-
     pub(crate) fn committed_resident(&self) -> Result<&ResidentStore, StoreError> {
         self.check_healthy()?;
         Ok(&self.resident)

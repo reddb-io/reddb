@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_create_migration_roundtrips(s in migration_grammar::create_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "create migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_apply_migration_roundtrips(s in migration_grammar::apply_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -39,7 +37,6 @@ proptest! {
             "apply migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_rollback_migration_roundtrips(s in migration_grammar::rollback_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -48,7 +45,6 @@ proptest! {
             "rollback migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_explain_migration_roundtrips(s in migration_grammar::explain_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -57,7 +53,6 @@ proptest! {
             "explain migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_migration_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -71,7 +66,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<MigrationParser>(&s);
     }
-
     #[test]
     fn proptest_migration_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {

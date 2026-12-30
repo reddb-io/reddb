@@ -44,13 +44,11 @@ fn seed_collection_inventory(rt: &RedDBRuntime) {
         rt,
         "CREATE INDEX acme_orders_id ON acme_orders (id) USING HASH",
     );
-
     exec(rt, "SET TENANT 'globex'");
     exec(
         rt,
         "CREATE TABLE globex_orders (id INT, tenant_id TEXT) TENANT BY (tenant_id)",
     );
-
     exec(rt, "SET TENANT NULL");
 }
 
@@ -86,14 +84,11 @@ fn names(records: &[UnifiedRecord]) -> Vec<String> {
 fn select_star_from_red_collections_returns_collection_inventory() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
-
     let result = rt.exec("SELECT * FROM red.collections");
-
     assert_collection_columns(&result.result.columns);
     let names = names(&result.result.records);
     assert!(names.iter().any(|name| name == "acme_orders"));
     assert!(names.iter().any(|name| name == "globex_orders"));
-
     let acme = result
         .result
         .records
@@ -121,10 +116,8 @@ fn select_star_from_red_collections_returns_collection_inventory() {
 fn show_collections_reaches_same_result_as_selecting_red_collections() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
-
     let via_select = rt.exec("SELECT * FROM red.collections WHERE internal = false");
     let via_show = rt.exec("SHOW COLLECTIONS");
-
     assert_collection_columns(&via_show.result.columns);
     assert_eq!(via_show.result.columns, via_select.result.columns);
     assert_eq!(
@@ -137,11 +130,9 @@ fn show_collections_reaches_same_result_as_selecting_red_collections() {
 fn dlq_is_internal_and_show_collections_hides_it_by_default() {
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE foo WITH DLQ failed_foo");
-
     let catalog = rt.exec("SELECT name, internal FROM red.collections WHERE name = 'failed_foo'");
     assert_eq!(catalog.result.records.len(), 1);
     assert!(bool_field(&catalog.result.records[0], "internal"));
-
     let shown = rt.exec("SHOW COLLECTIONS");
     let shown_names = names(&shown.result.records);
     assert!(shown_names.iter().any(|name| name == "foo"));
@@ -152,7 +143,6 @@ fn dlq_is_internal_and_show_collections_hides_it_by_default() {
 fn show_collections_including_internal_returns_dlq() {
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE foo WITH DLQ failed_foo");
-
     let shown = rt.exec("SHOW COLLECTIONS INCLUDING INTERNAL");
     let shown_names = names(&shown.result.records);
     assert!(shown_names.iter().any(|name| name == "foo"));
@@ -163,7 +153,6 @@ fn show_collections_including_internal_returns_dlq() {
 fn red_collections_respects_tenant_scope_and_cluster_admin_bypass() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
-
     let acme = ScopeOverride {
         tenant: FieldOverride::Set("acme".into()),
         ..Default::default()
@@ -174,7 +163,6 @@ fn red_collections_respects_tenant_scope_and_cluster_admin_bypass() {
     let acme_names = names(&acme_result.result.records);
     assert!(acme_names.iter().any(|name| name == "acme_orders"));
     assert!(!acme_names.iter().any(|name| name == "globex_orders"));
-
     let cluster_admin = ScopeOverride {
         tenant: FieldOverride::Clear,
         role: FieldOverride::Set("admin".into()),
@@ -192,7 +180,6 @@ fn red_collections_respects_tenant_scope_and_cluster_admin_bypass() {
 fn red_system_schema_is_read_only_for_dml() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
-
     for sql in [
         "INSERT INTO red.collections (name) VALUES ('evil')",
         "UPDATE red.collections SET model = 'table' WHERE name = 'acme_orders'",
@@ -276,10 +263,8 @@ fn http_query_endpoint_returns_red_collections_inventory() {
     let rt = open_runtime();
     seed_collection_inventory(&rt);
     let (addr, handle) = spawn_http(rt);
-
     let (status, body) = http_post_query(&addr, "SELECT * FROM red.collections");
     handle.join().expect("").expect("");
-
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     assert_eq!(
@@ -304,7 +289,6 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
     exec(&rt, "CREATE TABLE orders (id INT, tenant_id TEXT)");
     exec(&rt, "INSERT INTO orders (id, tenant_id) VALUES (1, 'acme')");
     rt.checkpoint().expect("");
-
     let catalog = rt.exec("SELECT on_disk_bytes FROM red.collections WHERE name = 'orders'");
     let collection_bytes: u64 = catalog
         .result
@@ -315,11 +299,9 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
             other => panic!("{other:?}"),
         })
         .sum();
-
     let (addr, handle) = spawn_http(rt);
     let (status, body) = http_get(&addr, "/cluster/status");
     handle.join().expect("").expect("");
-
     assert_eq!(status, 200);
     let db_size_bytes = body["storage"]["db_size_bytes"]
         .as_u64()

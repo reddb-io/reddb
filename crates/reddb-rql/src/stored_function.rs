@@ -68,7 +68,6 @@ impl<'a> Parser<'a> {
         };
         Ok(starts)
     }
-
     pub(crate) fn parse_function_command(&mut self) -> Result<FunctionCommand, ParseError> {
         let head = self.peek().clone();
         self.advance()?;
@@ -154,7 +153,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
     fn parse_function_name(&mut self) -> Result<String, ParseError> {
         let name = self.expect_ident()?;
         if self.consume(&Token::Dot)? {
@@ -163,7 +161,6 @@ impl<'a> Parser<'a> {
             Ok(name)
         }
     }
-
     fn function_keyword(&mut self, keyword: &'static str) -> Result<(), ParseError> {
         if self.consume_ident_ci(keyword)? {
             return Ok(());
@@ -174,7 +171,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_function_parameters(&mut self) -> Result<Vec<FunctionParameter>, ParseError> {
         self.expect(Token::LParen)?;
         let mut parameters: Vec<FunctionParameter> = Vec::new();
@@ -258,7 +254,6 @@ pub fn parse_function_body(body: &str) -> Result<Vec<(String, QueryExpr)>, Parse
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn parses_definitions_calls_and_lifecycle() {
         for sql in [
@@ -269,7 +264,6 @@ mod tests {
             assert!(matches!(crate::parser::parse(sql).expect(sql).query, QueryExpr::Function(_)));
         }
     }
-
     #[test]
     fn body_split_preserves_strings_and_rejects_control_and_nesting() {
         let statements = parse_function_body("SELECT 'a;b'; SELECT 2").expect("");

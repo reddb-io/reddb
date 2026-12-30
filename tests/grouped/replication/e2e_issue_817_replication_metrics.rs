@@ -104,7 +104,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -120,7 +119,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .unwrap();
     install_replication_policy(&store, "replica_a");
     install_replication_policy(&store, "replica_b");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
@@ -135,7 +133,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
     });
     wait_for_port(port).await;
     let mut client = connect_client(port).await;
-
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
@@ -147,14 +144,12 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .into_inner();
     let first: serde_json::Value = serde_json::from_str(&first.payload).expect("");
     let received = first["current_lsn"].as_u64().expect("");
-
     runtime.exec("CREATE TABLE issue_817_replication_metrics (id INTEGER, name TEXT)");
     for id in 1..=3 {
         runtime.exec(&format!(
             "INSERT INTO issue_817_replication_metrics (id, name) VALUES ({id}, 'r{id}')"
         ));
     }
-
     let pull = client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
@@ -166,7 +161,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
     assert!(current_lsn >= 2);
     let applied_lsn = current_lsn - 1;
     let durable_lsn = current_lsn - 2;
-
     client
         .ack_replica_lsn(ack_request(
             "replica_a",
@@ -176,10 +170,8 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         ))
         .await
         .expect("");
-
     let (status, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(status, 200);
-
     assert_eq!(
         metric_value(
             &metrics,
@@ -230,6 +222,5 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         0
     );
     assert!(!metrics.contains("replica_id=\"ghost\""));
-
     handle.abort();
 }

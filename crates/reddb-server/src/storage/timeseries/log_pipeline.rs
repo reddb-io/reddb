@@ -19,7 +19,6 @@ impl LogSeverity {
     pub fn as_i64(self) -> i64 {
         self as i64
     }
-
     pub fn token(self) -> &'static str {
         match self {
             LogSeverity::Trace => "TRACE",
@@ -30,7 +29,6 @@ impl LogSeverity {
             LogSeverity::Fatal => "FATAL",
         }
     }
-
     pub fn from_token(token: &str) -> Option<LogSeverity> {
         match token.to_ascii_uppercase().as_str() {
             "TRACE" => Some(LogSeverity::Trace),
@@ -77,17 +75,14 @@ impl LogLine {
             span_id: None,
         }
     }
-
     pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.labels.insert(key.into(), value.into());
         self
     }
-
     pub fn with_field(mut self, key: impl Into<String>, value: f64) -> Self {
         self.numeric_fields.insert(key.into(), value);
         self
     }
-
     pub fn with_trace(mut self, trace_id: impl Into<String>, span_id: impl Into<String>) -> Self {
         self.trace_id = Some(trace_id.into());
         self.span_id = Some(span_id.into());
@@ -144,24 +139,19 @@ impl LogPipeline {
             recent_capacity: 4096,
         })
     }
-
     pub fn with_recent_capacity(mut self, capacity: usize) -> Self {
         self.recent_capacity = capacity.max(64);
         self
     }
-
     pub fn hypertables(&self) -> &HypertableRegistry {
         &self.hypertables
     }
-
     pub fn retention(&self) -> &RetentionRegistry {
         &self.retention
     }
-
     pub fn name(&self) -> &str {
         &self.name
     }
-
     pub fn ingest_one(&self, line: LogLine) -> Option<ChunkId> {
         let chunk = self.hypertables.route(&self.name, line.ts_ns)?;
         self.record_recent(&line);
@@ -172,7 +162,6 @@ impl LogPipeline {
         stats.lines_ingested += 1;
         Some(chunk)
     }
-
     pub fn ingest_batch(&self, lines: &[LogLine]) -> u64 {
         if lines.is_empty() {
             return 0;
@@ -201,7 +190,6 @@ impl LogPipeline {
             .unwrap_or(0);
         lines.len() as u64
     }
-
     fn record_recent(&self, line: &LogLine) {
         let mut guard = match self.recent.lock() {
             Ok(g) => g,
@@ -213,7 +201,6 @@ impl LogPipeline {
             guard.drain(0..overflow);
         }
     }
-
     pub fn tail_since(&self, watermark_ns: u64) -> Vec<LogLine> {
         let guard = match self.recent.lock() {
             Ok(g) => g,
@@ -225,12 +212,10 @@ impl LogPipeline {
             .cloned()
             .collect()
     }
-
     pub fn set_retention(&self, max_age_secs: u64) {
         self.retention
             .set_policy(self.name.clone(), RetentionPolicy::from_secs(max_age_secs));
     }
-
     pub fn set_partition_ttl(&self, ttl: &str) -> bool {
         let ns = match super::retention::parse_duration_ns(ttl) {
             Some(n) if n > 0 => n,
@@ -239,11 +224,9 @@ impl LogPipeline {
         self.hypertables.set_default_ttl_ns(&self.name, Some(ns));
         true
     }
-
     pub fn sweep_expired_chunks(&self, now_ns: u64) -> Vec<super::hypertable::ChunkMeta> {
         self.hypertables.sweep_expired(&self.name, now_ns)
     }
-
     pub fn stats(&self) -> LogIngestStats {
         let guard = match self.stats.lock() {
             Ok(g) => g,
@@ -251,7 +234,6 @@ impl LogPipeline {
         };
         guard.clone()
     }
-
     pub fn recent_count_at_or_above(&self, severity: LogSeverity) -> u64 {
         let guard = match self.recent.lock() {
             Ok(g) => g,
@@ -259,7 +241,6 @@ impl LogPipeline {
         };
         guard.iter().filter(|l| l.severity >= severity).count() as u64
     }
-
     pub fn retention_backend(&self) -> Arc<dyn RetentionBackend> {
         Arc::new(LogRetentionBackend {
             name: self.name.clone(),
@@ -277,7 +258,6 @@ impl RetentionBackend for LogRetentionBackend {
     fn time_series_collections(&self) -> Vec<String> {
         vec![self.name.clone()]
     }
-
     fn drop_chunks_older_than(&self, collection: &str, cutoff_ns: u64) -> u64 {
         if collection != self.name {
             return 0;
@@ -291,7 +271,6 @@ impl RetentionBackend for LogRetentionBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn line_at(ts_ns: u64, sev: LogSeverity, msg: &str) -> LogLine {
         LogLine {
             ts_ns,
@@ -304,7 +283,6 @@ mod tests {
             span_id: None,
         }
     }
-
     #[test]
     fn severity_token_round_trips() {
         for s in [
@@ -325,14 +303,12 @@ mod tests {
         );
         assert!(LogSeverity::from_token("nope").is_none());
     }
-
     #[test]
     fn severity_comparisons_use_syslog_rank() {
         assert!(LogSeverity::Error > LogSeverity::Warn);
         assert!(LogSeverity::Warn > LogSeverity::Info);
         assert_eq!(LogSeverity::Info.as_i64(), 2);
     }
-
     #[test]
     fn ingest_one_routes_to_chunk_and_updates_stats() {
         let pipe = LogPipeline::new("access_log", "ts", "1h").unwrap();
@@ -343,7 +319,6 @@ mod tests {
         assert_eq!(pipe.stats().lines_ingested, 1);
         assert_eq!(pipe.hypertables().total_rows("access_log"), 1);
     }
-
     #[test]
     fn ingest_batch_bumps_stats_with_distinct_chunk_count() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
@@ -357,7 +332,6 @@ mod tests {
         assert_eq!(stats.batches_flushed, 1);
         assert_eq!(stats.chunks_touched, 5);
     }
-
     #[test]
     fn tail_since_returns_only_newer_lines() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
@@ -369,7 +343,6 @@ mod tests {
         assert_eq!(tailed[0].ts_ns, 30);
         assert_eq!(tailed[1].ts_ns, 40);
     }
-
     #[test]
     fn recent_ring_respects_capacity() {
         let pipe = LogPipeline::new("logs", "ts", "1h")
@@ -383,7 +356,6 @@ mod tests {
         assert_eq!(all[0].ts_ns, 150);
         assert_eq!(all.last().unwrap().ts_ns, 249);
     }
-
     #[test]
     fn recent_count_at_or_above_filters_correctly() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
@@ -395,7 +367,6 @@ mod tests {
         assert_eq!(pipe.recent_count_at_or_above(LogSeverity::Warn), 3);
         assert_eq!(pipe.recent_count_at_or_above(LogSeverity::Error), 2);
     }
-
     #[test]
     fn retention_backend_drops_expired_chunks() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
@@ -403,14 +374,12 @@ mod tests {
             pipe.ingest_one(line_at(t, LogSeverity::Info, "m"));
         }
         assert_eq!(pipe.hypertables().show_chunks("logs").len(), 3);
-
         pipe.set_retention(3_600);
         let backend = pipe.retention_backend();
         let dropped = backend.drop_chunks_older_than("logs", 3_600_000_000_000);
         assert_eq!(dropped, 2);
         assert_eq!(pipe.hypertables().show_chunks("logs").len(), 1);
     }
-
     #[test]
     fn log_line_builder_composes_labels_and_fields() {
         let line = LogLine::now(LogSeverity::Error, "api", "boom")
@@ -423,13 +392,11 @@ mod tests {
         assert_eq!(line.numeric_fields.get("latency_ms").unwrap(), &230.0);
         assert_eq!(line.trace_id.as_deref(), Some("trace-42"));
     }
-
     #[test]
     fn pipeline_without_valid_interval_returns_none() {
         assert!(LogPipeline::new("x", "ts", "raw").is_none());
         assert!(LogPipeline::new("x", "ts", "bogus").is_none());
     }
-
     #[test]
     fn partition_ttl_sweep_drops_expired_chunks() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
@@ -442,7 +409,6 @@ mod tests {
         assert_eq!(dropped.len(), 2);
         assert_eq!(pipe.hypertables().show_chunks("logs").len(), 1);
     }
-
     #[test]
     fn partition_ttl_rejects_invalid_duration() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();

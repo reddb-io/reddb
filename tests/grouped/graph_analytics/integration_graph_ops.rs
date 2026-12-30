@@ -60,7 +60,6 @@ fn test_graph_neighborhood() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "neighborhood_net";
     let center = make_node(&entity, col, "center");
     let mut spokes = Vec::new();
@@ -69,7 +68,6 @@ fn test_graph_neighborhood() {
         make_edge(&entity, col, "connects_to", &center, &spoke, 1.0);
         spokes.push(spoke);
     }
-
     let result = graph
         .neighborhood(GraphNeighborhoodInput {
             node: center.graph_id.clone(),
@@ -93,17 +91,14 @@ fn test_graph_traversal_bfs() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "traversal_chain";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
     let d = make_node(&entity, col, "D");
-
     make_edge(&entity, col, "connects_to", &a, &b, 1.0);
     make_edge(&entity, col, "connects_to", &b, &c, 1.0);
     make_edge(&entity, col, "connects_to", &c, &d, 1.0);
-
     let result = graph
         .traverse(GraphTraversalInput {
             source: a.graph_id.clone(),
@@ -127,18 +122,15 @@ fn test_graph_shortest_path() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "shortest_path_net";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
     let d = make_node(&entity, col, "D");
-
     make_edge(&entity, col, "connects_to", &a, &b, 1.0);
     make_edge(&entity, col, "connects_to", &b, &d, 1.0);
     make_edge(&entity, col, "connects_to", &a, &c, 5.0);
     make_edge(&entity, col, "connects_to", &c, &d, 5.0);
-
     let result = graph
         .shortest_path(GraphShortestPathInput {
             source: a.graph_id.clone(),
@@ -149,7 +141,6 @@ fn test_graph_shortest_path() {
             projection: None,
         })
         .expect("");
-
     let path = result.path.expect("");
     assert_eq!(path.hop_count, 2);
     assert!(path.total_weight <= 2.5);
@@ -160,18 +151,15 @@ fn test_graph_shortest_path_astar() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "shortest_path_astar_net";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
     let d = make_node(&entity, col, "D");
-
     make_edge(&entity, col, "connects_to", &a, &b, 1.0);
     make_edge(&entity, col, "connects_to", &b, &d, 1.0);
     make_edge(&entity, col, "connects_to", &a, &c, 10.0);
     make_edge(&entity, col, "connects_to", &c, &d, 10.0);
-
     let result = graph
         .shortest_path(GraphShortestPathInput {
             source: a.graph_id.clone(),
@@ -182,7 +170,6 @@ fn test_graph_shortest_path_astar() {
             projection: None,
         })
         .expect("");
-
     let path = result.path.expect("");
     assert_eq!(path.hop_count, 2);
     assert!(path.total_weight <= 2.5);
@@ -193,18 +180,15 @@ fn test_graph_shortest_path_bellman_ford_negative_edges() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "shortest_path_bellman_ford_net";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
     let d = make_node(&entity, col, "D");
-
     make_edge(&entity, col, "connects_to", &a, &b, 2.0);
     make_edge(&entity, col, "connects_to", &b, &d, -5.0);
     make_edge(&entity, col, "connects_to", &a, &c, 3.0);
     make_edge(&entity, col, "connects_to", &c, &d, 3.0);
-
     let result = graph
         .shortest_path(GraphShortestPathInput {
             source: a.graph_id.clone(),
@@ -215,7 +199,6 @@ fn test_graph_shortest_path_bellman_ford_negative_edges() {
             projection: None,
         })
         .expect("");
-
     assert_eq!(result.negative_cycle_detected, Some(false));
     let path = result.path.expect("");
     assert_eq!(path.hop_count, 2);
@@ -227,7 +210,6 @@ fn test_graph_components() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "components_net";
     let x1 = make_node(&entity, col, "X1");
     let x2 = make_node(&entity, col, "X2");
@@ -240,7 +222,6 @@ fn test_graph_components() {
     make_edge(&entity, col, "connects_to", &y2, &y1, 1.0);
     make_edge(&entity, col, "connects_to", &y2, &y3, 1.0);
     make_edge(&entity, col, "connects_to", &y3, &y2, 1.0);
-
     let result = graph
         .components(GraphComponentsInput {
             mode: RuntimeGraphComponentsMode::Connected,
@@ -256,14 +237,12 @@ fn test_graph_centrality() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "centrality_star";
     let hub = make_node(&entity, col, "hub");
     for i in 0..5 {
         let spoke = make_node(&entity, col, &format!("spoke_{i}"));
         make_edge(&entity, col, "connects_to", &hub, &spoke, 1.0);
     }
-
     let result = graph
         .centrality(GraphCentralityInput {
             algorithm: RuntimeGraphCentralityAlgorithm::Degree,
@@ -292,7 +271,6 @@ fn test_graph_community() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "community_net";
     let a1 = make_node(&entity, col, "a1");
     let a2 = make_node(&entity, col, "a2");
@@ -313,7 +291,6 @@ fn test_graph_community() {
     make_edge(&entity, col, "connects_to", &b1, &b3, 1.0);
     make_edge(&entity, col, "connects_to", &b3, &b1, 1.0);
     make_edge(&entity, col, "connects_to", &a3, &b1, 0.1);
-
     let result = graph
         .communities(GraphCommunitiesInput {
             algorithm: RuntimeGraphCommunityAlgorithm::LabelPropagation,
@@ -331,16 +308,13 @@ fn test_graph_cycles() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "cycle_net";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
-
     make_edge(&entity, col, "connects_to", &a, &b, 1.0);
     make_edge(&entity, col, "connects_to", &b, &c, 1.0);
     make_edge(&entity, col, "connects_to", &c, &a, 1.0);
-
     let result = graph
         .cycles(GraphCyclesInput {
             max_length: 10,
@@ -356,23 +330,19 @@ fn test_graph_properties() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "properties_net";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
-
     make_edge(&entity, col, "connects_to", &a, &b, 1.0);
     make_edge(&entity, col, "connects_to", &b, &a, 1.0);
     make_edge(&entity, col, "connects_to", &a, &c, 1.0);
     make_edge(&entity, col, "connects_to", &c, &a, 1.0);
     make_edge(&entity, col, "connects_to", &b, &c, -1.0);
     make_edge(&entity, col, "connects_to", &c, &b, 1.0);
-
     let result = graph
         .properties(GraphPropertiesInput { projection: None })
         .expect("");
-
     assert_eq!(result.node_count, 3);
     assert_eq!(result.edge_count, 6);
     assert!(result.is_connected);
@@ -388,19 +358,16 @@ fn test_graph_clustering_coefficient() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let graph = GraphUseCases::new(&rt);
-
     let col = "clustering_net";
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
-
     make_edge(&entity, col, "connects_to", &a, &b, 1.0);
     make_edge(&entity, col, "connects_to", &b, &a, 1.0);
     make_edge(&entity, col, "connects_to", &b, &c, 1.0);
     make_edge(&entity, col, "connects_to", &c, &b, 1.0);
     make_edge(&entity, col, "connects_to", &a, &c, 1.0);
     make_edge(&entity, col, "connects_to", &c, &a, 1.0);
-
     let result = graph
         .clustering(GraphClusteringInput {
             top_k: 10,
@@ -428,7 +395,6 @@ fn test_catalog_collections() {
             })
             .unwrap();
     }
-
     let collections = catalog.db().collections();
     for name in &["cat_alpha", "cat_beta", "cat_gamma"] {
         assert!(collections.contains(&name.to_string()));
@@ -449,7 +415,6 @@ fn test_catalog_stats() {
             })
             .unwrap();
     }
-
     let stats = catalog.stats();
     assert!(stats.store.total_entities >= 5);
     assert!(stats.store.collection_count >= 1);
@@ -471,7 +436,6 @@ fn test_health_report() {
             })
             .unwrap();
     }
-
     let report2 = native.health();
     assert!(!matches!(report2.state, HealthState::Unhealthy));
 }
@@ -481,11 +445,9 @@ fn test_index_lifecycle() {
     let declared = ArtifactState::Declared;
     assert!(declared.can_rebuild());
     assert!(!declared.is_queryable());
-
     let building = ArtifactState::Building;
     assert!(!building.is_queryable());
     assert!(!building.can_rebuild());
-
     let ready = ArtifactState::Ready;
     assert!(ready.is_queryable());
     assert!(!ready.can_rebuild());
@@ -551,7 +513,6 @@ fn test_multiple_collections() {
     }
     for col in &collections {
         let result = query.exec(&format!("SELECT * FROM {col}"));
-
         let count = result.result.records.len();
         assert_eq!(count, 3);
     }
@@ -562,7 +523,6 @@ fn test_large_batch_insert() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let catalog = &rt;
-
     let col = "batch_500";
     for i in 0..500 {
         entity
@@ -576,7 +536,6 @@ fn test_large_batch_insert() {
             })
             .unwrap();
     }
-
     let stats = catalog.stats();
     assert!(stats.store.total_entities >= 500);
     let query = &rt;
@@ -589,7 +548,6 @@ fn test_concurrent_read_after_write() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     let col = "raw_consistency";
     for i in 0..20 {
         entity
@@ -600,7 +558,6 @@ fn test_concurrent_read_after_write() {
             })
             .unwrap();
         let result = query.exec(&format!("SELECT * FROM {col}"));
-
         let count = result.result.records.len();
         assert_eq!(count, (i + 1) as usize);
     }

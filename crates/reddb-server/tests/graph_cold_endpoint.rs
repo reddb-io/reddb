@@ -83,12 +83,10 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
     }
     connect(&runtime, 10);
     assert_eq!(reached(&runtime, 10), 2);
-
     runtime.checkpoint().expect("");
     connect(&runtime, 20);
     assert_eq!(reached(&runtime, 20), 2);
     assert_eq!(reached(&runtime, 10), 2);
-
     let runtime = restart(runtime, &path);
     connect(&runtime, 30);
     for from in [10, 20, 30] {
@@ -120,7 +118,6 @@ fn label_gives_the_same_answer(open: fn(&std::path::Path) -> RedDBRuntime) {
         &runtime,
         "UPDATE g NODES SET note = 'x' WHERE label = 'once'",
     );
-
     let check = |runtime: &RedDBRuntime, when: &str| {
         assert_eq!(edge(runtime, "once", "hub"), Ok(()));
         for (label, expected) in [
@@ -176,7 +173,6 @@ fn a_transaction_finds_nodes_of_the_file_and_its_own() {
         "INSERT INTO g NODE (label, node_type) VALUES ('hub', 'S'), ('n_1', 'S')",
     );
     let runtime = restart(runtime, &path);
-
     let add = "INSERT INTO g NODE (label, node_type) VALUES ('n_2', 'S')";
     run(&runtime, "BEGIN");
     run(&runtime, add);
@@ -185,7 +181,6 @@ fn a_transaction_finds_nodes_of_the_file_and_its_own() {
     assert_eq!(reached(&runtime, 1), 1);
     let error = edge(&runtime, "n_2", "hub").expect_err("rolled back");
     assert!(error.contains("no graph node"));
-
     run(&runtime, "BEGIN");
     run(&runtime, add);
     connect(&runtime, 1);

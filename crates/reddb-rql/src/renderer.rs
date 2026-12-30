@@ -388,12 +388,10 @@ pub fn render_value_sql(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::render;
-
     #[test]
     fn insert_on_conflict_round_trips_through_the_canonical_renderer() {
         let sql = "INSERT INTO counters (name, value) VALUES ('jobs', 3) ON CONFLICT (name) DO UPDATE SET value = value + EXCLUDED.value";
         let parsed = crate::parser::parse(sql).expect("");
-
         assert_eq!(render(&parsed.query), sql);
     }
 }

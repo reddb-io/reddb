@@ -70,7 +70,6 @@ impl BackingReservation<'_> {
     pub fn root_page(&self) -> Option<u32> {
         self.guard.as_ref().map(|base| base.root_page)
     }
-
     pub fn count_at_root(&self, root_page: u32) -> Option<u64> {
         self.guard
             .as_ref()
@@ -102,7 +101,6 @@ impl BackingRefusal {
             Self::UnloggedRemovals => "rows were removed without a WAL record",
         }
     }
-
     pub fn is_reader(self) -> bool {
         matches!(
             self,
@@ -156,7 +154,6 @@ impl PinnedBackingView<'_> {
     pub fn is_removed(&self, id: EntityId) -> bool {
         self.backing.removed.contains(&id)
     }
-
     pub fn resident_identities(&self) -> Vec<EntityId> {
         let mut identities = Vec::new();
         self.manager.for_each_entity(|entity| {
@@ -167,7 +164,6 @@ impl PinnedBackingView<'_> {
         identities.dedup();
         identities
     }
-
     pub fn visit_resident(
         &self,
         id: EntityId,
@@ -187,7 +183,6 @@ impl PinnedBackingView<'_> {
         });
         result.transpose()
     }
-
     pub fn project_base_record<'p>(
         &self,
         id: EntityId,
@@ -205,7 +200,6 @@ impl PinnedBackingView<'_> {
             vocab_cache,
         )
     }
-
     pub fn decode_base_record(
         &self,
         record: &EncodedRecord,
@@ -218,7 +212,6 @@ impl PinnedBackingView<'_> {
             .restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(entity)
     }
-
     pub fn base_record_decoder(
         &self,
         limit_bytes: usize,
@@ -247,7 +240,6 @@ impl CleanBackingCut {
     pub fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         self.source.sealed_primary_image()
     }
-
     fn matches(&self, base: &BackingRead, root: u32, format: u32, read_limit: usize) -> bool {
         Arc::ptr_eq(&base.source, &self.source)
             && base.root_page == root
@@ -388,7 +380,6 @@ impl SegmentManager {
         });
         result
     }
-
     pub fn try_for_each_newest_base_entity(
         &self,
         count: usize,
@@ -436,18 +427,15 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_paged_entity_cursor(
         &self,
         snapshot: Option<SnapshotContext>,
     ) -> Result<Option<PagedEntityCursor>, StoreError> {
         self.try_paged_cursor(snapshot, true, None)
     }
-
     pub fn try_paged_physical_cursor(&self) -> Result<Option<PagedEntityCursor>, StoreError> {
         self.try_paged_cursor(None, false, None)
     }
-
     pub fn try_for_each_physical_with_metadata(
         &self,
         mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
@@ -464,7 +452,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_paged_key_entity_cursor(
         &self,
         key: &str,
@@ -472,14 +459,12 @@ impl SegmentManager {
     ) -> Result<Option<PagedEntityCursor>, StoreError> {
         self.try_paged_cursor(snapshot, true, Some(key))
     }
-
     pub fn try_paged_key_physical_cursor(
         &self,
         key: &str,
     ) -> Result<Option<PagedEntityCursor>, StoreError> {
         self.try_paged_cursor(None, false, Some(key))
     }
-
     fn try_paged_cursor(
         &self,
         snapshot: Option<SnapshotContext>,
@@ -520,11 +505,9 @@ impl SegmentManager {
             finished: false,
         }))
     }
-
     pub fn has_backing(&self) -> bool {
         self.backing.read().is_some()
     }
-
     pub fn try_with_pinned_backing<T>(
         &self,
         f: impl FnOnce(&PinnedBackingView<'_>) -> Result<T, StoreError>,
@@ -539,29 +522,24 @@ impl SegmentManager {
         };
         f(&view).map(Some)
     }
-
     pub fn backing_root_page(&self) -> Option<u32> {
         self.backing.read().as_ref().map(|base| base.root_page)
     }
-
     pub fn backing_source(&self) -> Option<Arc<dyn CollectionRead + Send + Sync>> {
         self.backing
             .read()
             .as_ref()
             .map(|base| Arc::clone(&base.source))
     }
-
     pub fn backing_revision(&self) -> u64 {
         self.backing_revision.load(Ordering::Relaxed)
     }
-
     pub fn backing_read_bytes_max(&self) -> Option<usize> {
         self.backing
             .read()
             .as_ref()
             .map(|backing| backing.read_bytes_max)
     }
-
     pub fn clean_backing_cut(&self) -> Option<CleanBackingCut> {
         let guard = self.backing.read();
         let base = guard.as_ref()?;
@@ -576,7 +554,6 @@ impl SegmentManager {
             physical_count: base.total_entities,
         })
     }
-
     pub fn publish_checkpoint_backing<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -606,7 +583,6 @@ impl SegmentManager {
             read_bytes_max,
         )
     }
-
     pub fn publish_checkpoint_backing_within<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -637,7 +613,6 @@ impl SegmentManager {
             read_bytes_max,
         ))
     }
-
     fn checkpoint_backing_unchanged<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -674,7 +649,6 @@ impl SegmentManager {
             })
             .then(|| Some(self.checkpoint_revisions()))
     }
-
     pub fn publish_checkpoint_backing_reserved<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -696,7 +670,6 @@ impl SegmentManager {
             read_bytes_max,
         )
     }
-
     fn publish_checkpoint_backing_in<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -732,7 +705,6 @@ impl SegmentManager {
         );
         Some(self.checkpoint_revisions())
     }
-
     pub fn reserve_backing(&self, wait: std::time::Duration) -> Option<BackingReservation<'_>> {
         self.backing
             .try_write_for(wait)
@@ -741,7 +713,6 @@ impl SegmentManager {
                 manager: self,
             })
     }
-
     pub fn install_paged_backing<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -774,7 +745,6 @@ impl SegmentManager {
             total_entities,
         );
     }
-
     fn installed_base_matches<P: crate::storage::page_store::PageStore + Send + Sync + 'static>(
         &self,
         base: &BackingRead,
@@ -795,7 +765,6 @@ impl SegmentManager {
             && self.growing.read().is_none()
             && self.sealed.read().is_empty()
     }
-
     fn install_paged_backing_in<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(
@@ -830,7 +799,6 @@ impl SegmentManager {
         )
         .expect("unconditional backing installation");
     }
-
     pub fn install_backing(
         &self,
         source: Arc<dyn CollectionRead + Send + Sync>,
@@ -1010,7 +978,6 @@ impl SegmentManager {
             update,
         )
     }
-
     pub(super) fn backing_delta_wait(&self, wait_max: std::time::Duration) -> std::time::Duration {
         let rows = u32::try_from(self.count()).unwrap_or(u32::MAX);
         UNSHARED_BACKING_WAIT_PER_ROW
@@ -1078,7 +1045,6 @@ impl SegmentManager {
             BackingRefusal::ReaderLeft
         }
     }
-
     pub fn backing_count_at_root(&self, root_page: u32) -> Option<u64> {
         self.backing
             .read()
@@ -1098,7 +1064,6 @@ impl SegmentManager {
         backing.total_entities = count;
         true
     }
-
     pub fn backing_row_is_shadowed(&self, id: EntityId) -> bool {
         let backing = self.backing.read();
         backing
@@ -1106,14 +1071,12 @@ impl SegmentManager {
             .is_none_or(|base| base.removed.contains(&id))
             || self.get_with(id, |_| ()).is_some()
     }
-
     pub fn backing_row_is_removed(&self, id: EntityId) -> bool {
         self.backing
             .read()
             .as_ref()
             .is_some_and(|base| base.removed.contains(&id))
     }
-
     pub fn backing_removed_rows(&self) -> Vec<EntityId> {
         self.backing
             .read()
@@ -1121,14 +1084,12 @@ impl SegmentManager {
             .map(|base| base.removed.iter().copied().collect())
             .unwrap_or_default()
     }
-
     pub fn backing_removed_count(&self) -> usize {
         self.backing
             .read()
             .as_ref()
             .map_or(0, |base| base.removed.len())
     }
-
     pub fn checkpoint_backing_view(
         &self,
         max_removed: usize,
@@ -1144,7 +1105,6 @@ impl SegmentManager {
             )
         })
     }
-
     pub fn try_get(
         &self,
         id: EntityId,
@@ -1154,7 +1114,6 @@ impl SegmentManager {
             base.source.get_record(id, limit)
         })
     }
-
     pub fn try_get_cold_with_metadata(
         &self,
         id: EntityId,
@@ -1187,7 +1146,6 @@ impl SegmentManager {
                 && !backing.removed.contains(&id)
         })
     }
-
     fn try_get_with_base(
         &self,
         id: EntityId,
@@ -1233,7 +1191,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(Some(entity))
     }
-
     fn try_get_projected_with_base(
         &self,
         id: EntityId,
@@ -1283,7 +1240,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(Some(entity))
     }
-
     pub fn try_project_key_entity<T>(
         &self,
         key: &str,
@@ -1300,7 +1256,6 @@ impl SegmentManager {
             |entity, _| project(entity),
         )
     }
-
     pub fn try_project_key_entity_with_metadata<T>(
         &self,
         key: &str,
@@ -1369,7 +1324,6 @@ impl SegmentManager {
         }
         Ok(best.map(|(_, projected)| projected))
     }
-
     pub fn try_visible_key_entities(
         &self,
         key: &str,
@@ -1387,7 +1341,6 @@ impl SegmentManager {
         rows.sort_by_key(|(entity, _)| std::cmp::Reverse((entity.xmin, entity.id.raw())));
         Ok(rows)
     }
-
     pub fn try_for_each_entity(
         &self,
         limit_bytes: usize,
@@ -1395,7 +1348,6 @@ impl SegmentManager {
     ) -> Result<(), StoreError> {
         self.try_for_each_entity_with_time(limit_bytes, None, callback)
     }
-
     pub fn try_for_each_entity_projected(
         &self,
         limit_bytes: usize,
@@ -1414,7 +1366,6 @@ impl SegmentManager {
         let format_version = backing.format_version;
         let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
         let mut sealed_cache = SealedBlockCache::default();
-
         let mut identities = Vec::new();
         self.for_each_entity(|entity| {
             identities.push(entity.id);
@@ -1424,7 +1375,6 @@ impl SegmentManager {
         identities.dedup();
         let mut identities = identities.into_iter().peekable();
         let mut cursor = backing.source.cursor()?;
-
         loop {
             let base = cursor.peek_id()?;
             let resident = identities.peek().copied();
@@ -1482,7 +1432,6 @@ impl SegmentManager {
             }
         }
     }
-
     pub fn try_scan_for_each_projected(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -1494,7 +1443,6 @@ impl SegmentManager {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         })
     }
-
     fn try_for_each_entity_with_time(
         &self,
         limit_bytes: usize,
@@ -1510,7 +1458,6 @@ impl SegmentManager {
             callback(&entity)
         })
     }
-
     pub fn try_for_each_entity_with_projection(
         &self,
         limit_bytes: usize,
@@ -1521,7 +1468,6 @@ impl SegmentManager {
             visit(id, row.as_deref())
         })
     }
-
     pub fn try_for_each_projected_record(
         &self,
         limit_bytes: usize,
@@ -1552,7 +1498,6 @@ impl SegmentManager {
             visit,
         )
     }
-
     pub fn try_scan_projected_for_group_agg(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -1570,13 +1515,11 @@ impl SegmentManager {
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
-
         let mut identities = Vec::new();
         self.for_each_entity(|entity| {
             identities.push(entity.id);
             true
         });
-
         let mut vocab_cache = LeafVocabCache::default();
         let mut sealed_cache = Some(SealedBlockCache::default());
         let mut stopped = false;
@@ -1684,9 +1627,7 @@ impl SegmentManager {
             }
             return Ok(());
         }
-
         let mut cursor = backing.source.cursor()?;
-
         if identities.is_empty() && backing.removed.is_empty() {
             while !stopped {
                 let mut cb = |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| {
@@ -1710,11 +1651,9 @@ impl SegmentManager {
             }
             return Ok(());
         }
-
         identities.sort_unstable();
         identities.dedup();
         let mut identities = identities.into_iter().peekable();
-
         while !stopped {
             let base = cursor.peek_id()?;
             let resident = identities.peek().copied();
@@ -1773,7 +1712,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     fn visit_backed_projected_payload<F>(
         &self,
         rec_id: EntityId,
@@ -1867,7 +1805,6 @@ impl SegmentManager {
             None => doc.xmax == 0,
         }
     }
-
     pub fn try_scan_borrowed_documents(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -1880,7 +1817,6 @@ impl SegmentManager {
             workers_used: 1,
             ..Default::default()
         };
-
         let backing_guard = self.backing.read();
         let Some(backing) = backing_guard.as_ref() else {
             self.scan_for_each(snapshot, |entity| {
@@ -1898,11 +1834,9 @@ impl SegmentManager {
                 .saturating_sub(borrowed_before.miss_fallbacks_total);
             return Ok(metrics);
         };
-
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
-
         let mut identities = Vec::new();
         self.for_each_entity(|entity| {
             identities.push(entity.id);
@@ -1913,11 +1847,9 @@ impl SegmentManager {
         } else {
             identities.iter().copied().collect()
         };
-
         let mut vocab_cache = DocLeafVocabCache::default();
         let mut sealed_cache = Some(SealedBlockCache::default());
         let mut stopped = false;
-
         let leaf_ids = backing.source.collect_borrowed_leaf_page_ids()?;
         if let Some(ref leaf_ids) = leaf_ids {
             let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
@@ -2128,7 +2060,6 @@ impl SegmentManager {
                 }
             })?;
         }
-
         let clones_after = crate::storage::page_cache::owned_page_clone_hits_total();
         let borrowed_after = crate::storage::page_cache::borrowed_page_stats_snapshot();
         metrics.owned_hot_page_clones = clones_after.saturating_sub(clones_before);
@@ -2140,7 +2071,6 @@ impl SegmentManager {
             .saturating_sub(borrowed_before.miss_fallbacks_total);
         Ok(metrics)
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn try_scan_borrowed_documents_parallel<A, Init, Visit>(
         &self,
@@ -2158,7 +2088,6 @@ impl SegmentManager {
     {
         let clones_before = crate::storage::page_cache::owned_page_clone_hits_total();
         let borrowed_before = crate::storage::page_cache::borrowed_page_stats_snapshot();
-
         let backing_guard = self.backing.read();
         let ssi_active = snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some());
         let leaf_ids = if workers > 1 && !ssi_active {
@@ -2170,12 +2099,10 @@ impl SegmentManager {
         } else {
             None
         };
-
         let morsel_size = morsel_leaves.max(1);
         let can_parallel = leaf_ids
             .as_ref()
             .is_some_and(|ids| ids.len() >= morsel_size.saturating_mul(2));
-
         if !can_parallel {
             drop(backing_guard);
             let mut acc = init_acc();
@@ -2184,7 +2111,6 @@ impl SegmentManager {
             })?;
             return Ok((vec![acc], metrics));
         }
-
         let backing = backing_guard.as_ref().expect("checked backing");
         let leaf_ids = leaf_ids.expect("checked leaf_ids");
         let total_chunks = leaf_ids.len().div_ceil(morsel_size);
@@ -2193,7 +2119,6 @@ impl SegmentManager {
         let effective_limit = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
-
         let mut identities = Vec::new();
         self.for_each_entity(|entity| {
             identities.push(entity.id);
@@ -2204,12 +2129,10 @@ impl SegmentManager {
         } else {
             identities.iter().copied().collect()
         };
-
         let next_chunk = AtomicUsize::new(0);
         let chunk_bounds = vec![std::sync::OnceLock::new(); total_chunks];
         let stop_all = AtomicBool::new(false);
         let first_err: parking_lot::Mutex<Option<StoreError>> = parking_lot::Mutex::new(None);
-
         let capture_reads = crate::storage::scan_metrics::active();
         let worker_outputs: Vec<(A, BorrowedDocumentScanMetrics)> = std::thread::scope(|scope| {
             let run_worker = {
@@ -2226,7 +2149,6 @@ impl SegmentManager {
                     let mut local_metrics = BorrowedDocumentScanMetrics::default();
                     let mut vocab_cache = DocLeafVocabCache::default();
                     let mut sealed_cache = Some(SealedBlockCache::default());
-
                     while !stop_all_ref.load(Ordering::Acquire) {
                         let chunk_idx = next_chunk_ref.fetch_add(1, Ordering::Relaxed);
                         if chunk_idx >= total_chunks {
@@ -2383,7 +2305,6 @@ impl SegmentManager {
             }
             outputs
         });
-
         drop(helpers);
         if let Some(err) = first_err.into_inner() {
             return Err(err);
@@ -2402,7 +2323,6 @@ impl SegmentManager {
             }
             previous_high = Some(high);
         }
-
         let mut accs = Vec::with_capacity(worker_outputs.len() + 1);
         let mut metrics = BorrowedDocumentScanMetrics {
             workers_used: active_workers,
@@ -2447,7 +2367,6 @@ impl SegmentManager {
             }
             accs.push(overlay_acc);
         }
-
         let clones_after = crate::storage::page_cache::owned_page_clone_hits_total();
         let borrowed_after = crate::storage::page_cache::borrowed_page_stats_snapshot();
         metrics.owned_hot_page_clones = clones_after.saturating_sub(clones_before);
@@ -2459,7 +2378,6 @@ impl SegmentManager {
             .saturating_sub(borrowed_before.miss_fallbacks_total);
         Ok((accs, metrics))
     }
-
     pub fn try_for_each_entity_observed(
         &self,
         limit_bytes: usize,
@@ -2486,7 +2404,6 @@ impl SegmentManager {
             visit(&row)
         })
     }
-
     fn try_for_each_backed_entity(
         &self,
         backing: &BackingRead,
@@ -2504,7 +2421,6 @@ impl SegmentManager {
             |_, row, _| callback(row.expect("unprojected scan decodes every row")),
         )
     }
-
     fn try_for_each_backed_entity_with_projection(
         &self,
         backing: &BackingRead,
@@ -2598,7 +2514,6 @@ impl SegmentManager {
             }
         }
     }
-
     pub fn try_page_in_id_order(
         &self,
         offset: usize,
@@ -2648,7 +2563,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(items.iter_mut());
         Ok((total, items))
     }
-
     pub fn try_page_in_id_order_where(
         &self,
         offset: usize,
@@ -2658,7 +2572,6 @@ impl SegmentManager {
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
         self.try_page_in_id_order_where_at_snapshot(None, offset, limit, limit_bytes, predicate)
     }
-
     pub fn try_page_in_id_order_where_at_snapshot(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2708,7 +2621,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(items.iter_mut());
         Ok((visible, items))
     }
-
     pub fn try_for_each_key_entity(
         &self,
         key: &str,
@@ -2728,7 +2640,6 @@ impl SegmentManager {
                 || callback(entity)
         })
     }
-
     pub fn try_scan_for_each(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2737,7 +2648,6 @@ impl SegmentManager {
     ) -> Result<(), StoreError> {
         self.try_scan_for_each_in_time_range(snapshot, limit_bytes, None, callback)
     }
-
     pub fn try_scan_for_each_with_metadata(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2757,7 +2667,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_scan_for_each_in_time_range(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2771,7 +2680,6 @@ impl SegmentManager {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         })
     }
-
     pub fn try_scan_for_each_zoned_with_stats(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2790,7 +2698,6 @@ impl SegmentManager {
             segments_pruned: 0,
         })
     }
-
     pub fn try_scan_project_zoned_with_stats<T, F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2821,7 +2728,6 @@ impl SegmentManager {
         )?;
         Ok((projected, stats))
     }
-
     pub fn try_get_many(
         &self,
         ids: &[EntityId],
@@ -2834,7 +2740,6 @@ impl SegmentManager {
             .map(|id| self.try_get(*id, read_bytes_max))
             .collect()
     }
-
     pub fn try_for_each_id(
         &self,
         ids: &[EntityId],
@@ -2874,7 +2779,6 @@ impl SegmentManager {
         });
         failure.map_or(Ok(()), Err)
     }
-
     pub fn try_for_each_sorted_id(
         &self,
         ids: &[EntityId],
@@ -2906,7 +2810,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_for_each_id_projected(
         &self,
         ids: &[EntityId],
@@ -2935,7 +2838,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_for_each_sorted_id_projected(
         &self,
         ids: &[EntityId],
@@ -2976,7 +2878,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_visit_ids_projected(
         &self,
         ids: &[EntityId],
@@ -2999,7 +2900,6 @@ impl SegmentManager {
         let mut plan = (!needed_columns.is_empty())
             .then(|| TableRowProjectionPlan::new(needed_columns, self.column_schema()));
         let mut sealed_cache = SealedBlockCache::default();
-
         for (position, &id) in ids.iter().enumerate() {
             enum ResidentFetch {
                 Visited(bool),
@@ -3047,7 +2947,6 @@ impl SegmentManager {
                 Some(Err(err)) => return Err(err),
                 None => {}
             }
-
             let cold_entity = {
                 let backing_guard = self.backing.read();
                 let Some(backing) = backing_guard.as_ref() else {
@@ -3100,7 +2999,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub(super) fn reject_backing_duplicate(&self, id: EntityId) -> Result<(), SegmentError> {
         let backing = self.backing.read();
         let Some(backing) = backing.as_ref() else {
@@ -3123,7 +3021,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub(super) fn reject_backing_duplicates_batch(
         &self,
         entities: &[UnifiedEntity],
@@ -3174,7 +3071,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn try_get_metadata(
         &self,
         id: EntityId,
@@ -3204,7 +3100,6 @@ impl SegmentManager {
             .transpose()
             .map(Option::flatten)
     }
-
     pub fn rebuild_metadata_expiry(&self, id: EntityId) -> Result<(), StoreError> {
         if let Some(entity) = self.get(id) {
             let metadata = self.get_metadata(id);
@@ -3230,7 +3125,6 @@ impl SegmentManager {
         self.restore_metadata_expiry(&entity, metadata.as_ref());
         Ok(())
     }
-
     pub(super) fn materialize_backing_entity(&self, id: EntityId) -> Result<(), SegmentError> {
         if self.get_with(id, |_| ()).is_some() {
             return Ok(());
@@ -3267,7 +3161,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub fn update_replacing_backed(
         &self,
         mut entity: UnifiedEntity,
@@ -3288,7 +3181,6 @@ impl SegmentManager {
         if !cold_valid {
             return self.update(entity);
         }
-
         self.record_observed_row_fields(&entity);
         self.restore_snapshot_row_layout(&mut entity);
         self.maybe_seal_growing()?;
@@ -3311,7 +3203,6 @@ impl SegmentManager {
         }
         Ok(())
     }
-
     pub(super) fn remember_backing_delete_locked(
         &self,
         backing: &mut Option<BackingRead>,
@@ -3325,7 +3216,6 @@ impl SegmentManager {
                 .retain(|other| *other != id);
         }
     }
-
     #[cfg(test)]
     pub(super) fn remember_backing_delete(&self, id: EntityId) {
         let mut backing = self.backing.write();
@@ -3348,7 +3238,6 @@ impl SegmentManager {
             }
         }
     }
-
     fn fold_unconfirmed_removals(&self, base: &mut BackingRead) {
         let waiting = std::mem::take(&mut *self.unconfirmed_removals.lock());
         if base.removed.len() <= crate::storage::segment::CHECKPOINT_MUTATIONS_MAX {
@@ -3356,7 +3245,6 @@ impl SegmentManager {
                 .extend(waiting.into_iter().filter(|id| base.removed.contains(id)));
         }
     }
-
     pub fn visit_base_and_changes(
         &self,
         limit_bytes: usize,
@@ -3412,7 +3300,6 @@ impl SegmentManager {
         visit_base(None, &mut visit)?;
         Ok(true)
     }
-
     pub fn current_backing_overlay(
         &self,
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
@@ -3427,7 +3314,6 @@ impl SegmentManager {
         });
         Some((Arc::clone(&backing.source), Arc::new(overlay)))
     }
-
     fn current_backing_key_overlay(
         &self,
         key: &str,
@@ -3502,40 +3388,33 @@ mod projected_scan_tests {
     use reddb_types::Value;
     use std::sync::atomic::AtomicU32;
     use std::sync::Mutex;
-
     #[derive(Default)]
     struct TestPages {
         next: AtomicU32,
         pages: Mutex<HashMap<u32, Page>>,
     }
-
     impl PageStore for TestPages {
         fn read_page(&self, id: u32) -> Result<Page, PagerError> {
             Ok(self.pages.lock().expect("").get(&id).expect("").clone())
         }
-
         fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
             self.pages.lock().expect("").insert(id, page);
             Ok(())
         }
-
         fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
             let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
             let page = Page::new(kind, id);
             self.write_page(id, page.clone())?;
             Ok(page)
         }
-
         fn free_page(&self, id: u32) -> Result<(), PagerError> {
             self.pages.lock().expect("").remove(&id);
             Ok(())
         }
-
         fn page_count(&self) -> Result<u32, PagerError> {
             Ok(self.next.load(Ordering::Relaxed) + 1)
         }
     }
-
     fn build_row(id: u64, schema: &Arc<Vec<String>>, payload_repeat: usize) -> UnifiedEntity {
         let mut row = RowData::new(vec![
             Value::text(format!("msg-{id:05}")),
@@ -3562,7 +3441,6 @@ mod projected_scan_tests {
         }
         entity
     }
-
     #[test]
     fn projected_id_and_entity_scans_match_full_decode_with_overlay_and_tombstones() {
         let schema = Arc::new(vec![
@@ -3577,7 +3455,6 @@ mod projected_scan_tests {
             let encoded = serialize_paged_entity_record(&entity, None, STORE_VERSION_CURRENT);
             tree.insert(&id.to_be_bytes(), &encoded).expect("");
         }
-
         let manager = SegmentManager::new("messages");
         manager.set_column_schema_if_empty((*schema).clone());
         manager.install_paged_backing(
@@ -3595,7 +3472,6 @@ mod projected_scan_tests {
         assert!(manager.delete(EntityId::new(20)).expect(""));
         let inserted = build_row(65, &schema, 250);
         manager.insert(inserted).expect("");
-
         let extract = |entity: &UnifiedEntity| {
             let row = entity.data.as_row().expect("");
             (
@@ -3610,7 +3486,6 @@ mod projected_scan_tests {
                 row.get_field("thread_id").cloned(),
             )
         };
-
         let needed = ["message_id", "thread_id"];
         let sorted_ids: Vec<EntityId> = (1u64..=65).map(EntityId::new).collect();
         let mut full_sorted = Vec::new();

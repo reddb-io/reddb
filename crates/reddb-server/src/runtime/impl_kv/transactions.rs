@@ -15,7 +15,6 @@ impl KvAtomicOps<'_> {
         }
         Ok(())
     }
-
     pub(super) fn visit_pending_vault_entries(
         &self,
         collection: &str,
@@ -49,7 +48,6 @@ impl KvAtomicOps<'_> {
             visit(entry);
         }
     }
-
     pub(super) fn stage_or_store_vault_version(
         &self,
         collection: &str,
@@ -153,7 +151,6 @@ impl RedDBRuntime {
         }
         self.vault_write_snapshot()
     }
-
     pub(super) fn vault_write_snapshot(&self) -> RedDBResult<SnapshotContext> {
         let context = self
             .inner
@@ -175,7 +172,6 @@ impl RedDBRuntime {
             serializable_reader,
         })
     }
-
     pub(crate) fn prepare_pending_vault_writes(
         &self,
         connection_id: u64,
@@ -256,7 +252,6 @@ impl RedDBRuntime {
         }
         result
     }
-
     fn store_vault_write(&self, write: &mut PendingVaultWrite) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if let (Some(branch), Some(previous)) = (write.entity.branch_version(), write.previous_id) {
@@ -295,7 +290,6 @@ impl RedDBRuntime {
             .ok_or_else(|| RedDBError::Internal("stored vault version disappeared".into()))?;
         Ok(())
     }
-
     fn remove_applied_vault_writes(&self, writes: &[PendingVaultWrite]) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         for write in writes.iter().filter(|write| write.applied) {
@@ -311,7 +305,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn discard_pending_vault_writes(&self, connection_id: u64) -> RedDBResult<()> {
         let writes = self
             .inner
@@ -321,7 +314,6 @@ impl RedDBRuntime {
             .unwrap_or_default();
         self.remove_applied_vault_writes(&writes)
     }
-
     pub(crate) fn finalize_pending_vault_writes(&self, connection_id: u64) {
         let writes = self
             .inner
@@ -341,7 +333,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn rollback_vault_savepoint(&self, connection_id: u64, writer_xid: u64) {
         if let Some(writes) = self
             .inner
@@ -373,11 +364,9 @@ mod tests {
     use crate::{RedDBOptions, StorageDeployPreset};
     use std::path::Path;
     use std::sync::Arc;
-
     const CHILD_PATH: &str = "REDDB_VAULT_PREPARE_CRASH_PATH";
     const CHILD_PROFILE: &str = "REDDB_VAULT_PREPARE_CRASH_PROFILE";
     const TEST: &str = "runtime::impl_kv::transactions::tests::checkpoint_during_vault_prepare_cannot_recover_an_uncommitted_batch";
-
     fn open(path: &Path, operational: bool) -> RedDBRuntime {
         let profile = if operational {
             StorageProfileSelection {
@@ -406,7 +395,6 @@ mod tests {
         runtime.set_auth_store(auth);
         runtime
     }
-
     #[test]
     fn checkpoint_during_vault_prepare_cannot_recover_an_uncommitted_batch() {
         if let Some(path) = std::env::var_os(CHILD_PATH) {

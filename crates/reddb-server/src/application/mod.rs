@@ -74,7 +74,6 @@ mod architecture_tests {
     const PORTS: &str = include_str!("ports.rs");
     const PORT_IMPLS: &str = include_str!("ports_impls.rs");
     const QUERY: &str = include_str!("query.rs");
-
     #[test]
     fn query_and_catalog_pass_through_ports_stay_deleted() {
         for retired_name in [

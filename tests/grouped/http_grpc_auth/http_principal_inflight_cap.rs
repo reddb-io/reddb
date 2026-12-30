@@ -68,7 +68,6 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
 #[test]
 fn disabled_cap_admits_unlimited_concurrency_per_principal() {
     let (_db, addr, _server) = boot(0, 300);
-
     let mut handles = Vec::new();
     for _ in 0..6 {
         let addr = addr.clone();

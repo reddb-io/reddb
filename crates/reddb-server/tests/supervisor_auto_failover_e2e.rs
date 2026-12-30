@@ -68,7 +68,6 @@ impl LiveDataNode {
         }
         assert!(self.supervisor.handle_status().lease_valid);
     }
-
     fn kill(self) {
         self.supervisor.stop();
         self.server_task.abort();
@@ -198,11 +197,9 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
     let witness_dir = dir.path().join("witness_state");
-
     let (primary_tcp, primary_addr) = bind_free_tcp();
     let (replica_tcp, replica_addr) = bind_free_tcp();
     let (witness_tcp, witness_addr) = bind_free_tcp();
-
     let peers = vec![
         SupervisorPeer::data("node-primary", &primary_addr),
         SupervisorPeer::data("node-replica", &replica_addr),
@@ -228,12 +225,10 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         replica_tcp,
     )
     .await;
-
     primary.wait_for_quorum().await;
     primary
         .runtime
         .exec("CREATE TABLE ha_orders (id INT, payload TEXT)");
-
     let pre_failover_rows = 50i64;
     for i in 1..=pre_failover_rows {
         primary.runtime.exec(&format!(
@@ -255,7 +250,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     assert!(witness_wm_before > 0);
     let t_kill = Instant::now();
     primary.kill();
-
     let elect_deadline = Instant::now() + FAILOVER_DEADLINE;
     while !matches!(replica.runtime.replication_role(), ReplicationRole::Primary) {
         assert!(
@@ -270,7 +264,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         .runtime
         .exec("INSERT INTO ha_orders (id, payload) VALUES (51, 'post-failover-1')");
     let first_write_ms = t_kill.elapsed().as_millis();
-
     println!(
         "[BENCHMARK][2-Data+1-Witness] automatic_failover_election_ms={election_ms} first_post_failover_write_ms={first_write_ms} new_term={} witness_watermark_before={witness_wm_before}",
         replica.runtime.current_replication_term()
@@ -307,7 +300,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         .filter_map(Result::ok)
         .any(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("rdb"));
     assert!(!has_rdb);
-
     replica.kill();
     witness.stop();
 }
@@ -340,17 +332,14 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     let n1_path = dir.path().join("node1.rdb");
     let n2_path = dir.path().join("node2.rdb");
     let n3_path = dir.path().join("node3.rdb");
-
     let (n1_tcp, n1_addr) = bind_free_tcp();
     let (n2_tcp, n2_addr) = bind_free_tcp();
     let (n3_tcp, n3_addr) = bind_free_tcp();
-
     let peers = vec![
         SupervisorPeer::data("node-1", &n1_addr),
         SupervisorPeer::data("node-2", &n2_addr),
         SupervisorPeer::data("node-3", &n3_addr),
     ];
-
     let n1 = spawn_data_node(
         RedDBOptions::persistent(&n1_path).with_replication(ReplicationConfig::primary()),
         supervisor_config("node-1", &n1_addr, peers.clone()),
@@ -369,7 +358,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         n3_tcp,
     )
     .await;
-
     n1.wait_for_quorum().await;
     n1.runtime
         .exec("CREATE TABLE cluster_items (id INT, note TEXT)");
@@ -426,7 +414,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         revived_tcp,
     )
     .await;
-
     let demote_deadline = Instant::now() + Duration::from_secs(5);
     while !revived_n1.runtime.is_replica() {
         assert!(
@@ -448,7 +435,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         Duration::from_secs(6),
     )
     .await;
-
     revived_n1.kill();
     n2.kill();
     n3.kill();
@@ -465,21 +451,18 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
         SupervisorPeer::witness("dead-witness", "http://127.0.0.1:2"),
     ];
     let cfg = supervisor_config("node-primary", &primary_addr, peers);
-
     let primary = spawn_data_node(
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         cfg,
         primary_tcp,
     )
     .await;
-
     primary.runtime.exec("CREATE TABLE fence_test (id INT)");
     let fence_deadline = Instant::now() + FAILOVER_DEADLINE;
     while primary.supervisor.handle_status().lease_valid {
         assert!(Instant::now() < fence_deadline);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
     let err = primary
         .runtime
         .exec_err("INSERT INTO fence_test (id) VALUES (1)");
@@ -493,11 +476,9 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     let p_path = dir.path().join("p.rdb");
     let r_path = dir.path().join("r.rdb");
     let w_dir = dir.path().join("w");
-
     let (p_tcp, p_addr) = bind_free_tcp();
     let (r_tcp, r_addr) = bind_free_tcp();
     let (w_tcp, w_addr) = bind_free_tcp();
-
     let secret = "cluster-supervisor-secret-test-token";
     let peers = vec![
         SupervisorPeer::data("node-a", &p_addr),
@@ -522,7 +503,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         r_tcp,
     )
     .await;
-
     node_a.wait_for_quorum().await;
     let mut unauth_client = RedDbSupervisorClient::connect(w_addr.clone())
         .await
@@ -532,7 +512,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         .await
         .expect_err("unauthenticated supervisor RPC must be rejected");
     assert_eq!(unauth_err.code(), tonic::Code::PermissionDenied);
-
     fn auth_req<T>(secret: &str, msg: T) -> Request<T> {
         let mut req = Request::new(msg);
         req.metadata_mut()
@@ -601,7 +580,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
             .exec(&format!("INSERT INTO sw_items (id) VALUES ({i})"));
     }
     wait_for_row_count(&node_b.runtime, "sw_items", 5, Duration::from_secs(5)).await;
-
     let sw = leader_client
         .coordinated_switchover(auth_req(
             secret,
@@ -624,7 +602,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     ));
     node_b.runtime.exec("INSERT INTO sw_items (id) VALUES (6)");
     wait_for_row_count(&node_a.runtime, "sw_items", 6, Duration::from_secs(5)).await;
-
     node_a.kill();
     node_b.kill();
     witness.stop();

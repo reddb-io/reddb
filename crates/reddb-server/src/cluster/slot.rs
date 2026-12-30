@@ -33,11 +33,9 @@ impl HashSlot {
         }
         Ok(Self(value))
     }
-
     pub fn value(self) -> u16 {
         self.0
     }
-
     pub fn range_key(self) -> [u8; 2] {
         self.0.to_be_bytes()
     }
@@ -58,7 +56,6 @@ pub fn hash_shard_key_to_range_key(shard_key: &[u8]) -> [u8; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn hash_slots_are_bounded_by_the_production_slot_count() {
         assert_eq!(HashSlot::new(0).unwrap().value(), 0);
@@ -71,14 +68,12 @@ mod tests {
         let err = HashSlot::new(PRODUCTION_HASH_SLOT_COUNT).unwrap_err();
         assert_eq!(err.attempted(), PRODUCTION_HASH_SLOT_COUNT);
     }
-
     #[test]
     fn range_key_preserves_numeric_slot_order() {
         let before = HashSlot::new(255).unwrap().range_key();
         let after = HashSlot::new(256).unwrap().range_key();
         assert!(before < after);
     }
-
     #[test]
     fn shard_key_hashing_is_stable_and_in_range() {
         let first = hash_shard_key_to_slot(b"tenant:42");

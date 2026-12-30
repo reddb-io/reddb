@@ -76,7 +76,6 @@ mod powercut {
     use std::process::{Command, Stdio};
     const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
     const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_typed_workload");
-
     fn spawn_powercut(seed: u64, dir: &Path) -> std::process::ExitStatus {
         Command::new(WORKLOAD_BIN)
             .arg(seed.to_string())
@@ -91,18 +90,15 @@ mod powercut {
             .status()
             .unwrap_or_else(|e| panic!("{seed} {e}"))
     }
-
     #[test]
     fn power_cut_recovers_a_committed_value_prefix() {
         for seed in seeds() {
             let model_dir = tempfile::tempdir().unwrap();
             let model = run_typed_workload(model_dir.path(), seed).unwrap();
             let full = model.all_committed();
-
             let crashed = tempfile::tempdir().unwrap();
             let _status = spawn_powercut(seed, crashed.path());
             recover_and_check(crashed.path()).unwrap_or_else(|err| panic!("{seed} {err}"));
-
             let recovered = recover_committed_values(crashed.path()).unwrap();
             assert!(recovered.len() <= full.len());
             assert_eq!(recovered.as_slice(), &full[..recovered.len()]);

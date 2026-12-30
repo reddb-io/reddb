@@ -116,7 +116,6 @@ impl CatalogDigest {
     pub fn add_page(&mut self, bytes: &[u8; crate::PAGED_PAGE_SIZE]) {
         self.0.update(bytes);
     }
-
     pub fn finish(self) -> [u8; 32] {
         *self.0.finalize().as_bytes()
     }

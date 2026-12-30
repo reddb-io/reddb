@@ -46,14 +46,12 @@ impl Writer {
             validated: Mutex::new(None),
         }))
     }
-
     pub(super) fn invalidate(&self) {
         self.validated
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
     }
-
     pub(super) fn open_append(&self, path: &Path) -> std::io::Result<Option<ProtectedAppend>> {
         let cached = self
             .validated
@@ -82,7 +80,6 @@ impl Writer {
         };
         Ok(Some(ProtectedAppend::Fresh(file)))
     }
-
     pub(super) fn check_identity(&self, file: &File) -> std::io::Result<()> {
         if windows_file_id(file)? != self.identity {
             return Err(std::io::Error::new(
@@ -92,7 +89,6 @@ impl Writer {
         }
         Ok(())
     }
-
     pub(super) fn remember(&self, state: CachedProtectedState) {
         *self.validated.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
     }

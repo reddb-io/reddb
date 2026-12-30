@@ -20,11 +20,9 @@ fn wait_returns_immediately_when_message_already_present() {
     exec(&rt, "CREATE QUEUE qwait_imm");
     exec(&rt, "QUEUE GROUP CREATE qwait_imm workers");
     exec(&rt, "QUEUE PUSH qwait_imm 'ready'");
-
     let started = Instant::now();
     let read = rt.exec("QUEUE READ qwait_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
-
     assert_eq!(read.result.records.len(), 1);
     assert!(elapsed < Duration::from_millis(500));
 }
@@ -34,11 +32,9 @@ fn wait_returns_empty_after_budget_when_queue_stays_empty() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qwait_empty");
     exec(&rt, "QUEUE GROUP CREATE qwait_empty workers");
-
     let started = Instant::now();
     let read = rt.exec("QUEUE READ qwait_empty GROUP workers CONSUMER c1 COUNT 1 WAIT 200ms");
     let elapsed = started.elapsed();
-
     assert!(read.result.records.is_empty());
     assert!(elapsed >= Duration::from_millis(180));
     assert!(elapsed < Duration::from_secs(2));
@@ -82,7 +78,6 @@ fn concurrent_waiters_single_enqueue_lets_arbitration_pick_one_winner() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwait_arb");
     exec(&rt, "QUEUE GROUP CREATE qwait_arb workers");
-
     let mut handles = Vec::new();
     for i in 0..5 {
         let rt = rt.clone();
@@ -96,7 +91,6 @@ fn concurrent_waiters_single_enqueue_lets_arbitration_pick_one_winner() {
     thread::spawn(move || exec(&pusher, "QUEUE PUSH qwait_arb 'one'"))
         .join()
         .unwrap();
-
     let mut got = 0usize;
     for h in handles {
         let res = h.join().expect("");
@@ -110,17 +104,14 @@ fn shutdown_during_wait_returns_explicit_cancellation_error() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwait_cancel");
     exec(&rt, "QUEUE GROUP CREATE qwait_cancel workers");
-
     let canceler_rt = rt.clone();
     let registry = canceler_rt.queue_wait_registry();
     let canceler = thread::spawn(move || {
         thread::sleep(Duration::from_millis(60));
         registry.cancel_all();
     });
-
     let err = rt.exec_err("QUEUE READ qwait_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     canceler.join().unwrap();
-
     let msg = format!("{err}");
     assert!(msg.contains("WAIT cancelled") || msg.contains("shutting down"));
     rt.queue_wait_registry().reset_cancelled();

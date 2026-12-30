@@ -26,14 +26,12 @@ impl RedDB {
             }
         }
     }
-
     pub(crate) fn save_aggregate(&self, name: &str) -> crate::RedDBResult<()> {
         self.save_registration(AGGREGATES, "name", name, || {
             let spec = self.continuous_aggregates().spec(name);
             Ok(spec.as_ref().map(aggregate_to_json))
         })
     }
-
     pub(crate) fn save_model(&self, name: &str) -> crate::RedDBResult<()> {
         self.save_registration(MODELS, "model", name, || {
             let active = self.ml_runtime().registry().get_active(name).ok().flatten();
@@ -43,7 +41,6 @@ impl RedDB {
                 .map_err(|error| failed(MODELS, "saved", &error.to_string()))
         })
     }
-
     fn save_registration(
         &self,
         key: &str,
@@ -79,7 +76,6 @@ impl RedDB {
             .and_then(|_| self.store.sync_control_metadata())
             .map_err(|error| failed(key, "saved", &error.to_string()))
     }
-
     fn stored_registrations(&self, key: &str) -> crate::RedDBResult<Vec<Json>> {
         let stored = match self.store.try_get_storage_metadata(key) {
             Ok(None) => return Ok(Vec::new()),
@@ -148,7 +144,6 @@ fn aggregate_from_json(item: &Json) -> Option<ContinuousAggregateSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn an_aggregate_reads_back_as_it_was_stored() {
         for agg in ["avg", "min", "max", "sum", "count", "first", "last"] {
@@ -173,7 +168,6 @@ mod tests {
             assert_eq!(format!("{read:?}"), format!("{spec:?}"));
         }
     }
-
     #[test]
     fn an_unreadable_list_is_not_replaced() {
         let db = RedDB::new();

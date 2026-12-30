@@ -110,11 +110,9 @@ impl RedDBRuntime {
     pub fn execute(&self, input: ExecuteQueryInput) -> RedDBResult<RuntimeQueryResult> {
         self.execute_query(&input.query)
     }
-
     pub fn explain(&self, input: ExplainQueryInput) -> RedDBResult<RuntimeQueryExplain> {
         self.explain_query(&input.query)
     }
-
     pub fn scan(&self, input: ScanCollectionInput) -> RedDBResult<ScanPage> {
         self.scan_collection(
             &input.collection,
@@ -124,7 +122,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_similar_input(
         &self,
         mut input: SearchSimilarInput,
@@ -181,7 +178,6 @@ impl RedDBRuntime {
         }
         self.search_similar(&input.collection, &input.vector, input.k, input.min_score)
     }
-
     pub fn search_ivf_input(&self, input: SearchIvfInput) -> RedDBResult<RuntimeIvfSearchResult> {
         RedDBRuntime::search_ivf(
             self,
@@ -192,7 +188,6 @@ impl RedDBRuntime {
             input.n_probes,
         )
     }
-
     pub fn search_text_input(&self, input: SearchTextInput) -> RedDBResult<DslQueryResult> {
         RedDBRuntime::search_text(
             self,
@@ -205,7 +200,6 @@ impl RedDBRuntime {
             input.fuzzy,
         )
     }
-
     pub fn search_multimodal_input(
         &self,
         input: SearchMultimodalInput,
@@ -219,7 +213,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_index_input(&self, input: SearchIndexInput) -> RedDBResult<DslQueryResult> {
         RedDBRuntime::search_index(
             self,
@@ -232,7 +225,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_hybrid_input(&self, input: SearchHybridInput) -> RedDBResult<DslQueryResult> {
         RedDBRuntime::search_hybrid(
             self,
@@ -249,7 +241,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_context_input(
         &self,
         input: SearchContextInput,

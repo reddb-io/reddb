@@ -19,7 +19,6 @@ async fn bridge_runs_query_over_embedded_engine() {
         .await
         .expect("");
     let mut buf = Vec::new();
-
     anonymous_handshake(&mut ws, &mut buf).await;
     send_frame(
         &mut ws,
@@ -44,7 +43,6 @@ async fn bridge_runs_query_over_embedded_engine() {
     .await;
     let selected = next_frame(&mut ws, &mut buf).await;
     assert_eq!(selected.kind, MessageKind::Result);
-
     let _ = ws.close(None).await;
     bridge.shutdown().await;
 }
@@ -56,7 +54,6 @@ async fn bridge_serves_the_ui_bundle() {
         .await
         .expect("");
     let addr = bridge.local_addr();
-
     let response = http_get(addr, "/").await;
     assert!(
         response.starts_with("HTTP/1.1 200"),
@@ -64,7 +61,6 @@ async fn bridge_serves_the_ui_bundle() {
         response.lines().next().unwrap_or("")
     );
     assert!(response.contains("RedDB UI") && response.contains("/redwire"));
-
     bridge.shutdown().await;
 }
 
@@ -84,6 +80,5 @@ async fn bridge_rejects_cross_site_origin() {
     if let Ok((mut ws, _)) = allowed {
         let _ = ws.close(None).await;
     }
-
     bridge.shutdown().await;
 }

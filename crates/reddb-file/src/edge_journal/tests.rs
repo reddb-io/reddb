@@ -28,20 +28,17 @@ impl FaultyMemoryFile {
             cursor: 0,
         }
     }
-
     fn reopen_handle(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
             cursor: 0,
         }
     }
-
     fn power_cut(&self) {
         let mut state = self.state.lock().expect("");
         state.live = state.durable.clone();
         state.fail_after_sync_count = None;
     }
-
     fn corrupt_durable_range(&self, offset: usize, bytes: &[u8]) {
         let mut state = self.state.lock().expect("");
         let end = offset + bytes.len();
@@ -51,17 +48,14 @@ impl FaultyMemoryFile {
             state.live[offset..end].copy_from_slice(bytes);
         }
     }
-
     fn durable_slice(&self, offset: usize, len: usize) -> Vec<u8> {
         let state = self.state.lock().expect("");
         state.durable[offset..offset + len].to_vec()
     }
-
     fn fail_after_next_syncs(&self, additional_syncs: u64) {
         let mut state = self.state.lock().expect("");
         state.fail_after_sync_count = Some(state.sync_count + additional_syncs);
     }
-
     fn fail_if_triggered(state: &FaultyMemoryState) -> io::Result<()> {
         if state
             .fail_after_sync_count
@@ -83,13 +77,11 @@ impl VfsFile for FaultyMemoryFile {
             cursor: self.cursor,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
         let state = self.state.lock().expect("");
         u64::try_from(state.live.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "len overflow"))
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
@@ -104,7 +96,6 @@ impl VfsFile for FaultyMemoryFile {
         state.live.resize(len_usize, 0);
         Ok(())
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         let state = self.state.lock().expect("");
         let end = offset
@@ -120,7 +111,6 @@ impl VfsFile for FaultyMemoryFile {
         }
         Ok(())
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
@@ -143,7 +133,6 @@ impl VfsFile for FaultyMemoryFile {
             u64::try_from(end).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(())
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let state = self.state.lock().expect("");
         let start = usize::try_from(self.cursor)
@@ -158,7 +147,6 @@ impl VfsFile for FaultyMemoryFile {
             u64::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(count)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let len = self.file_len()?;
         let next = match pos {
@@ -170,7 +158,6 @@ impl VfsFile for FaultyMemoryFile {
         self.cursor = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
@@ -192,12 +179,10 @@ fn small_config() -> EdgeJournalConfig {
 fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
     let config = small_config();
     let disk = FaultyMemoryFile::new(24 * 1024);
-
     let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(journal.stats().generation, 1);
     assert_eq!(journal.stats().next_seq, 1);
     assert_eq!(journal.stats().total_segments, 4);
-
     for i in 1..=6u64 {
         let payload = format!("sample-{i:04}").into_bytes();
         let seq = journal
@@ -209,12 +194,10 @@ fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
     assert_eq!(batch_1.len(), 2);
     assert_eq!(batch_1[0].sequence, 1);
     assert_eq!(batch_1[1].sequence, 2);
-
     let batch_2 = journal.read_batch(2, 10, 24).expect("");
     assert_eq!(batch_2.len(), 2);
     assert_eq!(batch_2[0].sequence, 3);
     assert_eq!(batch_2[1].sequence, 4);
-
     drop(journal);
     let mut reopened = EdgeJournal::create_or_open(disk.reopen_handle(), config, 99).expect("");
     assert_eq!(reopened.stats().generation, 1);
@@ -223,7 +206,6 @@ fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
         .append_durable(2_000_000, b"sample-0007")
         .expect("");
     assert_eq!(seq7, 7);
-
     let all = reopened.read_batch(0, 16, 4096).expect("");
     assert_eq!(all.len(), 7);
     assert_eq!(all[6].payload, b"sample-0007");
@@ -232,12 +214,10 @@ fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
     assert_eq!(reopened.stats().next_seq, 1);
     assert_eq!(reopened.stats().durable_receipt_seq, 0);
     assert_eq!(reopened.stats().active_segments, 0);
-
     let new_seq1 = reopened
         .append_durable(3_000_000, b"gen2-sample-1")
         .expect("");
     assert_eq!(new_seq1, 1);
-
     let err = reopened
         .apply_custody_receipt(1, 1, true)
         .expect_err("stale generation 1 receipt must be rejected");
@@ -320,7 +300,6 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
         .expect("");
     assert_eq!(seq25, 25);
     drop(journal);
-
     let reopened = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(reopened.stats().dropped_samples_total, 3);
     assert_eq!(reopened.stats().durable_receipt_seq, 4);
@@ -336,7 +315,6 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
 fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_floor() {
     let config = small_config();
     let disk = FaultyMemoryFile::new(24 * 1024);
-
     let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let payload = vec![0x33; 1500];
     for seq in 1..=4u64 {
@@ -374,7 +352,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     let mut torn_sb = [0xeeu8; 128];
     torn_sb[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
     disk.corrupt_durable_range(torn_sb_offset, &torn_sb);
-
     let mut torn_tail_record = Vec::new();
     torn_tail_record.extend_from_slice(&RECORD_MAGIC);
     torn_tail_record.extend_from_slice(&64u32.to_le_bytes());
@@ -388,7 +365,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     );
     assert_eq!(recovered.stats().next_seq, pre_crash_stats.next_seq);
     assert_eq!(recovered.stats().unacked_sample_count, 3);
-
     let unacked = recovered.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(unacked.len(), 3);
     assert_eq!(unacked[0].sequence, 3);
@@ -400,7 +376,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
         .expect("");
     assert_eq!(seq6, 6);
     drop(recovered);
-
     let reopened_again = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let after = reopened_again.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(after.len(), 4);
@@ -412,7 +387,6 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
 fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent() {
     let config = small_config();
     let disk = FaultyMemoryFile::new(24 * 1024);
-
     let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let payload = vec![0x77; 1500];
     for seq in 1..=4u64 {
@@ -449,7 +423,6 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     assert!(!noop_outcome.receipt_advanced);
     assert_eq!(noop_outcome.reclaimed_segments, 0);
     assert_eq!(noop_outcome.reclaimed_bytes, 0);
-
     let unacked_after = recovered.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(unacked_after.len(), 2);
     assert_eq!(unacked_after[0].sequence, 3);
@@ -483,11 +456,9 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
     let layout = journal.layout();
     assert!(layout.reserved_budget_bytes >= (48 * 1024 * 20) / 100);
     assert_eq!(layout.data_start_offset, 12 * 1024);
-
     let payload = vec![0x11; 1200];
     let mut hit_buffer_full = false;
     let mut confirmed_seq = 0u64;
-
     for tick in 0..40u64 {
         for sub in 0..3u64 {
             match journal.append(i64::try_from(tick * 10 + sub).expect(""), &payload) {
@@ -509,7 +480,6 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
             .apply_custody_receipt(1, confirmed_seq, true)
             .expect("");
     }
-
     assert!(hit_buffer_full);
     assert!(journal.stats().dropped_samples_total >= 1);
     let headroom_bytes = layout.data_start_offset - EDGE_JOURNAL_CONTROL_REGION_BYTES;

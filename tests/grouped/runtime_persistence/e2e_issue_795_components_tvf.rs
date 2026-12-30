@@ -16,7 +16,6 @@ fn run_components(rt: &RedDBRuntime, graph: &str) -> BTreeMap<String, i64> {
         unified.columns,
         vec!["node_id".to_string(), "island_id".to_string()]
     );
-
     let mut map = BTreeMap::new();
     for rec in &unified.records {
         let node = match rec.get("node_id").expect("") {
@@ -41,11 +40,9 @@ fn components_tvf_two_disconnected_subgraphs() {
     let n3 = make_node(&rt, "g", "3");
     let n4 = make_node(&rt, "g", "4");
     let n5 = make_node(&rt, "g", "5");
-
     make_edge(&rt, "g", &n1, &n2);
     make_edge(&rt, "g", &n2, &n3);
     make_edge(&rt, "g", &n4, &n5);
-
     let map = run_components(&rt, "g");
     assert_eq!(map.len(), 5);
     let islands: BTreeSet<i64> = map.values().copied().collect();

@@ -16,7 +16,6 @@ pub(super) fn run(
         let shown = format!("the header {name}");
         add_option(&mut config, "header", &format!("{name}: {value}"), &shown)?;
     }
-
     let mut cmd = command();
     cmd.args(args).args(["--config", "-"]);
     let file = body.map(body_file).transpose()?;
@@ -96,18 +95,15 @@ pub(super) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::path::PathBuf;
-
     thread_local! {
         pub(super) static STAND_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
-
     #[cfg(unix)]
     pub(in crate::storage::backend) struct Seen {
         pub(in crate::storage::backend) args: String,
         pub(in crate::storage::backend) input: String,
         pub(in crate::storage::backend) body: String,
     }
-
     #[cfg(unix)]
     pub(in crate::storage::backend) fn with_stand_in<T>(
         answer: &str,
@@ -147,7 +143,6 @@ cat '{at}/answer'
         }
         (result, seen)
     }
-
     #[cfg(unix)]
     #[test]
     fn only_the_input_and_a_file_hold_the_secrets() {
@@ -167,7 +162,6 @@ header = "Authorization: Bearer to\"k\\en"
             assert!(!seen.args.contains(secret));
         }
     }
-
     #[test]
     fn a_line_break_is_refused_without_showing_the_value() {
         for value in ["made-up\noutput = x", "made-up\r", "made-up\0"] {
@@ -181,7 +175,6 @@ header = "Authorization: Bearer to\"k\\en"
             }
         }
     }
-
     #[test]
     fn a_server_gets_the_headers_and_the_body_unchanged() {
         use std::io::{BufRead, BufReader, Read};

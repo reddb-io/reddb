@@ -22,7 +22,6 @@ fn cleanup_once(dir: &std::path::Path, file_prefix: &str, keep_days: u16) {
             Some(t) => t,
             None => return,
         };
-
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) => {
@@ -30,7 +29,6 @@ fn cleanup_once(dir: &std::path::Path, file_prefix: &str, keep_days: u16) {
             return;
         }
     };
-
     let mut removed = 0usize;
     let mut skipped = 0usize;
     for entry in entries.flatten() {
@@ -57,7 +55,6 @@ fn cleanup_once(dir: &std::path::Path, file_prefix: &str, keep_days: u16) {
             }
         }
     }
-
     if removed > 0 {
         tracing::info!(
             dir = %dir.display(),

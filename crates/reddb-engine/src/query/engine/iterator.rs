@@ -36,15 +36,11 @@ impl std::error::Error for IterError {}
 
 pub trait BindingIterator: Debug + Send {
     fn next_binding(&mut self) -> IterResult;
-
     fn has_next(&self) -> bool {
         true
     }
-
     fn vars(&self) -> Vec<Var>;
-
     fn cancel(&mut self);
-
     fn reset(&mut self) -> bool {
         false
     }
@@ -66,7 +62,6 @@ impl QueryIterBase {
         } else {
             Vec::new()
         };
-
         Self {
             bindings,
             index: 0,
@@ -75,7 +70,6 @@ impl QueryIterBase {
             cancel: None,
         }
     }
-
     pub fn empty() -> Self {
         Self {
             bindings: Vec::new(),
@@ -85,7 +79,6 @@ impl QueryIterBase {
             cancel: None,
         }
     }
-
     pub fn single(binding: Binding) -> Self {
         let vars = binding.all_vars().into_iter().cloned().collect();
         Self {
@@ -96,7 +89,6 @@ impl QueryIterBase {
             cancel: None,
         }
     }
-
     pub fn with_cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self
@@ -107,7 +99,6 @@ impl BindingIterator for QueryIterBase {
     fn next_binding(&mut self) -> IterResult {
         crate::bail_if!(self.cancelled, IterError::Cancelled);
         check_shared_cancel(&self.cancel)?;
-
         if self.index < self.bindings.len() {
             let binding = std::mem::take(&mut self.bindings[self.index]);
             self.index += 1;
@@ -116,19 +107,15 @@ impl BindingIterator for QueryIterBase {
             Ok(None)
         }
     }
-
     fn has_next(&self) -> bool {
         !self.cancelled && self.index < self.bindings.len()
     }
-
     fn vars(&self) -> Vec<Var> {
         self.vars.clone()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
     }
-
     fn reset(&mut self) -> bool {
         self.index = 0;
         self.cancelled = false;
@@ -165,7 +152,6 @@ impl QueryIterFilter {
             cancel: None,
         }
     }
-
     pub fn with_cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self
@@ -175,7 +161,6 @@ impl QueryIterFilter {
 impl BindingIterator for QueryIterFilter {
     fn next_binding(&mut self) -> IterResult {
         crate::bail_if!(self.cancelled, IterError::Cancelled);
-
         loop {
             check_shared_cancel(&self.cancel)?;
             match self.upstream.next_binding()? {
@@ -188,11 +173,9 @@ impl BindingIterator for QueryIterFilter {
             }
         }
     }
-
     fn vars(&self) -> Vec<Var> {
         self.upstream.vars()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         self.upstream.cancel();
@@ -233,7 +216,6 @@ impl QueryIterJoin {
                 vars.push(v);
             }
         }
-
         Self {
             left,
             right_factory: Box::new(right_factory),
@@ -244,7 +226,6 @@ impl QueryIterJoin {
             cancel: None,
         }
     }
-
     pub fn with_cancel(mut self, token: CancelToken) -> Self {
         self.cancel = Some(token);
         self
@@ -254,7 +235,6 @@ impl QueryIterJoin {
 impl BindingIterator for QueryIterJoin {
     fn next_binding(&mut self) -> IterResult {
         crate::bail_if!(self.cancelled, IterError::Cancelled);
-
         loop {
             check_shared_cancel(&self.cancel)?;
             if let Some(ref mut right) = self.current_right {
@@ -276,11 +256,9 @@ impl BindingIterator for QueryIterJoin {
             }
         }
     }
-
     fn vars(&self) -> Vec<Var> {
         self.vars.clone()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         self.left.cancel();
@@ -308,7 +286,6 @@ impl QueryIterUnion {
                 }
             }
         }
-
         Self {
             iterators,
             current_index: 0,
@@ -321,7 +298,6 @@ impl QueryIterUnion {
 impl BindingIterator for QueryIterUnion {
     fn next_binding(&mut self) -> IterResult {
         crate::bail_if!(self.cancelled, IterError::Cancelled);
-
         while self.current_index < self.iterators.len() {
             match self.iterators[self.current_index].next_binding()? {
                 Some(binding) => return Ok(Some(binding)),
@@ -330,14 +306,11 @@ impl BindingIterator for QueryIterUnion {
                 }
             }
         }
-
         Ok(None)
     }
-
     fn vars(&self) -> Vec<Var> {
         self.vars.clone()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         for iter in &mut self.iterators {
@@ -371,11 +344,9 @@ impl BindingIterator for QueryIterProject {
             None => Ok(None),
         }
     }
-
     fn vars(&self) -> Vec<Var> {
         self.project_vars.clone()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         self.upstream.cancel();
@@ -403,11 +374,9 @@ impl QueryIterSlice {
             cancelled: false,
         }
     }
-
     pub fn limit(upstream: Box<dyn BindingIterator>, limit: u64) -> Self {
         Self::new(upstream, 0, Some(limit))
     }
-
     pub fn offset(upstream: Box<dyn BindingIterator>, offset: u64) -> Self {
         Self::new(upstream, offset, None)
     }
@@ -437,11 +406,9 @@ impl BindingIterator for QueryIterSlice {
             None => Ok(None),
         }
     }
-
     fn vars(&self) -> Vec<Var> {
         self.upstream.vars()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         self.upstream.cancel();
@@ -470,7 +437,6 @@ impl SortKey {
             ascending: true,
         }
     }
-
     pub fn desc(var: Var) -> Self {
         Self {
             var,
@@ -489,12 +455,10 @@ impl QueryIterSort {
             cancelled: false,
         }
     }
-
     fn materialize(&mut self) -> Result<(), IterError> {
         if self.sorted.is_some() {
             return Ok(());
         }
-
         let mut bindings = Vec::new();
         while let Some(b) = self.upstream.next_binding()? {
             bindings.push(b);
@@ -504,7 +468,6 @@ impl QueryIterSort {
             for key in &comparators {
                 let a_val = a.get(&key.var);
                 let b_val = b.get(&key.var);
-
                 let ordering = compare_values(a_val, b_val);
                 if ordering != std::cmp::Ordering::Equal {
                     return if key.ascending {
@@ -516,7 +479,6 @@ impl QueryIterSort {
             }
             std::cmp::Ordering::Equal
         });
-
         self.sorted = Some(bindings);
         Ok(())
     }
@@ -525,9 +487,7 @@ impl QueryIterSort {
 impl BindingIterator for QueryIterSort {
     fn next_binding(&mut self) -> IterResult {
         crate::bail_if!(self.cancelled, IterError::Cancelled);
-
         self.materialize()?;
-
         if let Some(ref sorted) = self.sorted {
             if self.index < sorted.len() {
                 let binding = sorted[self.index].clone();
@@ -535,14 +495,11 @@ impl BindingIterator for QueryIterSort {
                 return Ok(Some(binding));
             }
         }
-
         Ok(None)
     }
-
     fn vars(&self) -> Vec<Var> {
         self.upstream.vars()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         self.upstream.cancel();
@@ -601,7 +558,6 @@ impl QueryIterDistinct {
             cancelled: false,
         }
     }
-
     fn hash_binding(binding: &Binding) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -613,7 +569,6 @@ impl QueryIterDistinct {
 impl BindingIterator for QueryIterDistinct {
     fn next_binding(&mut self) -> IterResult {
         crate::bail_if!(self.cancelled, IterError::Cancelled);
-
         loop {
             match self.upstream.next_binding()? {
                 Some(binding) => {
@@ -626,11 +581,9 @@ impl BindingIterator for QueryIterDistinct {
             }
         }
     }
-
     fn vars(&self) -> Vec<Var> {
         self.upstream.vars()
     }
-
     fn cancel(&mut self) {
         self.cancelled = true;
         self.upstream.cancel();
@@ -645,11 +598,9 @@ impl QueryIter {
     pub fn new(inner: Box<dyn BindingIterator>) -> Self {
         Self { inner }
     }
-
     pub fn vars(&self) -> Vec<Var> {
         self.inner.vars()
     }
-
     pub fn cancel(&mut self) {
         self.inner.cancel();
     }
@@ -657,7 +608,6 @@ impl QueryIter {
 
 impl Iterator for QueryIter {
     type Item = Result<Binding, IterError>;
-
     fn next(&mut self) -> Option<Self::Item> {
         match self.inner.next_binding() {
             Ok(Some(binding)) => Some(Ok(binding)),
@@ -671,30 +621,25 @@ impl Iterator for QueryIter {
 mod tests {
     use super::*;
     use crate::query::engine::binding::BindingBuilder;
-
     fn make_binding(x: i64) -> Binding {
         BindingBuilder::new()
             .add_named("x", Value::Integer(x))
             .build()
     }
-
     #[test]
     fn test_base_iterator() {
         let bindings = vec![make_binding(1), make_binding(2), make_binding(3)];
         let mut iter = QueryIterBase::new(bindings);
-
         assert!(iter.has_next());
         assert!(iter.next_binding().unwrap().is_some());
         assert!(iter.next_binding().unwrap().is_some());
         assert!(iter.next_binding().unwrap().is_some());
         assert!(iter.next_binding().unwrap().is_none());
     }
-
     #[test]
     fn test_filter_iterator() {
         let bindings = vec![make_binding(1), make_binding(2), make_binding(3)];
         let base = Box::new(QueryIterBase::new(bindings));
-
         let mut iter = QueryIterFilter::new(base, |b| {
             b.get(&Var::new("x"))
                 .and_then(|v| v.as_integer())
@@ -703,31 +648,23 @@ mod tests {
         });
         let b1 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b1.get(&Var::new("x")), Some(&Value::Integer(2)));
-
         let b2 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b2.get(&Var::new("x")), Some(&Value::Integer(3)));
-
         assert!(iter.next_binding().unwrap().is_none());
     }
-
     #[test]
     fn test_slice_iterator() {
         let bindings: Vec<_> = (1..=10).map(make_binding).collect();
         let base = Box::new(QueryIterBase::new(bindings));
         let mut iter = QueryIterSlice::new(base, 2, Some(3));
-
         let b1 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b1.get(&Var::new("x")), Some(&Value::Integer(3)));
-
         let b2 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b2.get(&Var::new("x")), Some(&Value::Integer(4)));
-
         let b3 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b3.get(&Var::new("x")), Some(&Value::Integer(5)));
-
         assert!(iter.next_binding().unwrap().is_none());
     }
-
     #[test]
     fn test_project_iterator() {
         let binding = BindingBuilder::new()
@@ -735,46 +672,35 @@ mod tests {
             .add_named("y", Value::Integer(2))
             .add_named("z", Value::Integer(3))
             .build();
-
         let base = Box::new(QueryIterBase::single(binding));
         let mut iter = QueryIterProject::new(base, vec![Var::new("x"), Var::new("z")]);
-
         let result = iter.next_binding().unwrap().unwrap();
         assert!(result.contains(&Var::new("x")));
         assert!(!result.contains(&Var::new("y")));
         assert!(result.contains(&Var::new("z")));
     }
-
     #[test]
     fn test_union_iterator() {
         let iter1 = Box::new(QueryIterBase::new(vec![make_binding(1), make_binding(2)]));
         let iter2 = Box::new(QueryIterBase::new(vec![make_binding(3), make_binding(4)]));
-
         let mut union = QueryIterUnion::new(vec![iter1, iter2]);
-
         let mut results = Vec::new();
         while let Some(b) = union.next_binding().unwrap() {
             results.push(b.get(&Var::new("x")).unwrap().as_integer().unwrap());
         }
-
         assert_eq!(results, vec![1, 2, 3, 4]);
     }
-
     #[test]
     fn test_sort_iterator() {
         let bindings = vec![make_binding(3), make_binding(1), make_binding(2)];
         let base = Box::new(QueryIterBase::new(bindings));
-
         let mut iter = QueryIterSort::new(base, vec![SortKey::asc(Var::new("x"))]);
-
         let mut results = Vec::new();
         while let Some(b) = iter.next_binding().unwrap() {
             results.push(b.get(&Var::new("x")).unwrap().as_integer().unwrap());
         }
-
         assert_eq!(results, vec![1, 2, 3]);
     }
-
     #[test]
     fn test_distinct_iterator() {
         let bindings = vec![
@@ -785,17 +711,13 @@ mod tests {
             make_binding(2),
         ];
         let base = Box::new(QueryIterBase::new(bindings));
-
         let mut iter = QueryIterDistinct::new(base);
-
         let mut results = Vec::new();
         while let Some(b) = iter.next_binding().unwrap() {
             results.push(b.get(&Var::new("x")).unwrap().as_integer().unwrap());
         }
-
         assert_eq!(results, vec![1, 2, 3]);
     }
-
     #[test]
     fn test_cancel_iterator() {
         let bindings: Vec<_> = (1..=100).map(make_binding).collect();
@@ -805,15 +727,12 @@ mod tests {
         iter.cancel();
         assert!(matches!(iter.next_binding(), Err(IterError::Cancelled)));
     }
-
     #[test]
     fn test_query_iter_wrapper() {
         let bindings = vec![make_binding(1), make_binding(2)];
         let base = Box::new(QueryIterBase::new(bindings));
-
         let iter = QueryIter::new(base);
         let results: Vec<_> = iter.collect();
-
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.is_ok()));
     }
@@ -821,57 +740,45 @@ mod tests {
     struct InfiniteScan {
         n: i64,
     }
-
     impl BindingIterator for InfiniteScan {
         fn next_binding(&mut self) -> IterResult {
             self.n += 1;
             Ok(Some(make_binding(self.n)))
         }
-
         fn vars(&self) -> Vec<Var> {
             vec![Var::new("x")]
         }
-
         fn cancel(&mut self) {}
     }
-
     #[test]
     fn shared_token_cancels_scan() {
         let token = CancelToken::new();
         let bindings: Vec<_> = (1..=1000).map(make_binding).collect();
         let mut scan = QueryIterBase::new(bindings).with_cancel(token.clone());
-
         assert!(scan.next_binding().unwrap().is_some());
         token.cancel();
         assert!(matches!(scan.next_binding(), Err(IterError::Cancelled)));
     }
-
     #[test]
     fn shared_token_cancels_filter_within_budget() {
         use std::time::{Duration, Instant};
-
         let token = CancelToken::new();
         let upstream = Box::new(InfiniteScan { n: 0 });
         let mut filter = QueryIterFilter::new(upstream, |_| false).with_cancel(token.clone());
-
         let canceller = token.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             canceller.cancel();
         });
-
         let start = Instant::now();
         let result = filter.next_binding();
         let elapsed = start.elapsed();
-
         assert!(matches!(result, Err(IterError::Cancelled)));
         assert!(elapsed < Duration::from_secs(1));
     }
-
     #[test]
     fn shared_token_cancels_join_within_budget() {
         use std::time::{Duration, Instant};
-
         let token = CancelToken::new();
         let left = Box::new(
             QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false)
@@ -883,21 +790,17 @@ mod tests {
             vec![Var::new("y")],
         )
         .with_cancel(token.clone());
-
         let canceller = token.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             canceller.cancel();
         });
-
         let start = Instant::now();
         let result = join.next_binding();
         let elapsed = start.elapsed();
-
         assert!(matches!(result, Err(IterError::Cancelled)));
         assert!(elapsed < Duration::from_secs(1));
     }
-
     #[test]
     fn cancellation_propagates_through_aggregate_consumer() {
         let token = CancelToken::new();
@@ -905,7 +808,6 @@ mod tests {
             QueryIterFilter::new(Box::new(InfiniteScan { n: 0 }), |_| false)
                 .with_cancel(token.clone()),
         );
-
         fn count_all(mut it: Box<dyn BindingIterator>) -> Result<u64, IterError> {
             let mut n = 0;
             while it.next_binding()?.is_some() {
@@ -913,7 +815,6 @@ mod tests {
             }
             Ok(n)
         }
-
         token.cancel();
         assert!(matches!(count_all(upstream), Err(IterError::Cancelled)));
     }

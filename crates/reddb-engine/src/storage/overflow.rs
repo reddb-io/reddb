@@ -107,7 +107,6 @@ impl VisitedOverflowPages {
             spill: None,
         }
     }
-
     #[inline]
     fn insert(&mut self, page_id: u32) -> bool {
         if let Some(set) = self.spill.as_mut() {
@@ -136,7 +135,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
     pub fn new(pager: &'p P) -> Self {
         Self { pager }
     }
-
     pub fn store(&self, bytes: &[u8]) -> Result<(u32, u64), OverflowError> {
         let total_len = bytes.len() as u64;
         let n_pages = pages_needed(bytes.len());
@@ -159,7 +157,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         )?;
         Ok((page_ids[0], total_len))
     }
-
     pub fn store_batch_with_digests(
         &self,
         payloads: &[&[u8]],
@@ -228,14 +225,12 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         }
         Ok((results, all_digests))
     }
-
     pub fn read(&self, head_page_id: u32, total_len: u64) -> Result<Vec<u8>, OverflowError> {
         let expected = total_len as usize;
         let mut out = Vec::with_capacity(expected);
         let mut current = head_page_id;
         let mut collected: u64 = 0;
         let mut visited = VisitedOverflowPages::new();
-
         while current != 0 {
             if !visited.insert(current) {
                 return Err(OverflowError::CycleDetected { page_id: current });
@@ -246,14 +241,12 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
                     let (next, len) = read_chain_header(page)?;
                     let len_usize = len as usize;
                     let next_collected = collected + len as u64;
-
                     if next_collected > total_len {
                         return Err(OverflowError::LengthMismatch {
                             expected: total_len,
                             actual: next_collected,
                         });
                     }
-
                     let payload =
                         &page.content()[OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + len_usize];
                     out.extend_from_slice(payload);
@@ -263,17 +256,14 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
                 .map_err(OverflowError::from)??;
             current = next;
         }
-
         if collected != total_len {
             return Err(OverflowError::LengthMismatch {
                 expected: total_len,
                 actual: collected,
             });
         }
-
         Ok(out)
     }
-
     pub fn free(&self, head_page_id: u32) -> Result<(), OverflowError> {
         let mut current = head_page_id;
         let mut first = true;
@@ -312,9 +302,7 @@ mod tests {
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-
     struct TempRdbGuard(PathBuf);
-
     impl TempRdbGuard {
         fn new(label: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -327,13 +315,11 @@ mod tests {
             Self(path)
         }
     }
-
     impl Drop for TempRdbGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-
     fn make_pager(label: &str) -> (TempRdbGuard, Pager<<StdVfs as Vfs>::File, NoWal>) {
         let guard = TempRdbGuard::new(label);
         let file = StdVfs.open(&guard.0, OpenMode::create_keep()).expect("");
@@ -350,7 +336,6 @@ mod tests {
         .expect("");
         (guard, pager)
     }
-
     #[test]
     fn overflow_read_uses_borrowed_pages_with_zero_hot_clones_and_exact_payloads() {
         let (_guard, pager) = make_pager("borrowed-read");
@@ -380,11 +365,9 @@ mod tests {
                 chain.read(head, total_len + 1),
                 Err(OverflowError::LengthMismatch { .. })
             ));
-
             chain.free(head).expect("");
         }
     }
-
     #[test]
     fn overflow_read_and_free_preserve_cycle_and_type_validation() {
         let (_guard, pager) = make_pager("cycle-type");

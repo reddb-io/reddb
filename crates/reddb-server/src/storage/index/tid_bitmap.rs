@@ -30,20 +30,17 @@ impl TidBitmap {
             cap_bytes: 32 * 1024 * 1024,
         }
     }
-
     pub fn with_cap_bytes(cap_bytes: usize) -> Self {
         Self {
             inner: RoaringBitmap::new(),
             cap_bytes,
         }
     }
-
     pub fn insert(&mut self, tid: u32) -> Result<bool, BitmapError> {
         let added = self.inner.insert(tid);
         self.check_cap()?;
         Ok(added)
     }
-
     pub fn extend_from_iter(
         &mut self,
         iter: impl IntoIterator<Item = u32>,
@@ -59,7 +56,6 @@ impl TidBitmap {
         self.check_cap()?;
         Ok(count)
     }
-
     fn check_cap(&self) -> Result<(), BitmapError> {
         if self.cap_bytes == 0 {
             return Ok(());
@@ -73,39 +69,30 @@ impl TidBitmap {
         }
         Ok(())
     }
-
     pub fn contains(&self, tid: u32) -> bool {
         self.inner.contains(tid)
     }
-
     pub fn len(&self) -> u64 {
         self.inner.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
-
     pub fn intersect_with(&mut self, other: &TidBitmap) {
         self.inner &= &other.inner;
     }
-
     pub fn union_with(&mut self, other: &TidBitmap) {
         self.inner |= &other.inner;
     }
-
     pub fn difference_with(&mut self, other: &TidBitmap) {
         self.inner -= &other.inner;
     }
-
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.inner.iter()
     }
-
     pub fn into_sorted_vec(self) -> Vec<u32> {
         self.inner.into_iter().collect()
     }
-
     pub fn group_by_page(&self, rows_per_page: u32) -> Vec<(u32, Vec<u32>)> {
         if rows_per_page == 0 {
             return Vec::new();
@@ -132,11 +119,9 @@ impl TidBitmap {
         }
         groups
     }
-
     pub fn union_cardinality(&self, other: &TidBitmap) -> u64 {
         self.inner.union_len(&other.inner)
     }
-
     pub fn intersection_cardinality(&self, other: &TidBitmap) -> u64 {
         self.inner.intersection_len(&other.inner)
     }

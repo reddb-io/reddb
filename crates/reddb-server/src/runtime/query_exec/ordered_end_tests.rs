@@ -645,7 +645,6 @@ fn reverse_cursor_breaks_ties_by_scan_position_even_when_user_ids_decrease() {
         .join(", ");
     run(&db, &format!("INSERT INTO t (id, at) VALUES {padding}"));
     db.flush().expect("");
-
     for (suffix, expected) in [("LIMIT 1", 99), ("LIMIT 1 OFFSET 1", 2)] {
         let sql = format!("SELECT id, at FROM t WHERE at < 9 ORDER BY at DESC {suffix}");
         start(Trace::default());
@@ -1034,7 +1033,6 @@ fn id_range_read(
     trace: Trace,
 ) -> (Vec<(Option<Value>, Option<Value>)>, bool, Trace) {
     use crate::runtime::index_store::IndexMethodKind::{BTree, Hash};
-
     let indexes = db.index_store_ref();
     let registry = indexes.list_indices("t");
     let mut expected = vec![("t_at", "at", BTree)];
@@ -1047,7 +1045,6 @@ fn id_range_read(
             index.name == name && index.columns == [column] && index.method == method
         }));
     }
-
     let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query
     else {
         panic!("{sql}");
@@ -1078,7 +1075,6 @@ fn id_range_read(
 #[test]
 fn disjoint_late_hit_admits_ids_even_with_no_earlier_matches() {
     use crate::storage::memory_pools::MemoryPool;
-
     let sql = "SELECT id, at FROM t WHERE kind = 1 AND id >= 375 ORDER BY at ASC LIMIT 10";
     let control = {
         let dir = tempfile::tempdir().unwrap();
@@ -1104,14 +1100,12 @@ fn disjoint_late_hit_admits_ids_even_with_no_earlier_matches() {
     let db = without_id_index(&dir, 20_000);
     let charged = || db.memory_accounting().used_bytes(MemoryPool::QueryBuffers);
     let baseline = charged();
-
     start(Trace::default());
     assert!(same(&db, NEWEST, "one interval").1);
     let trace = finish();
     assert_disjoint(&trace, &[10]);
     assert!(trace.growth.is_empty());
     assert_eq!(charged(), baseline);
-
     let (expected, used, trace) = id_range_read(&db, sql, false, Trace::default());
     assert_eq!(expected, control);
     assert!(used);

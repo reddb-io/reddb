@@ -27,7 +27,6 @@ impl SnapshotContext {
             || self.branch.is_some()
             || self.writer_began_after(collection)
     }
-
     pub fn writer_began_after(&self, collection: &str) -> bool {
         if self.own_xids.is_empty() {
             self.manager
@@ -37,7 +36,6 @@ impl SnapshotContext {
                 .others_changed(&self.snapshot, &self.own_xids, collection)
         }
     }
-
     pub fn hides_contested_predecessor(&self, id: crate::storage::entity::EntityId) -> bool {
         self.manager.hides_contested_predecessor(
             id,
@@ -154,7 +152,6 @@ pub trait TableRowVersionStore {
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
     ) -> Vec<UnifiedEntity>;
-
     fn get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -183,20 +180,17 @@ pub fn resolve_logical_id(
 
 pub trait FallibleTableRowVersionStore {
     type Error;
-
     fn try_get_table_row_by_logical_id(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
     ) -> Result<Option<UnifiedEntity>, Self::Error>;
-
     fn try_for_each_table_row_version(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
         visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), Self::Error>;
-
     fn try_live_table_row_head(
         &self,
         _collection: &str,
@@ -239,7 +233,6 @@ mod branch_tests {
     use crate::storage::entity::{EntityId, UnifiedEntity};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use std::collections::{BTreeMap, HashSet};
-
     fn context(epoch: u64, inherited: u64) -> SnapshotContext {
         let mut epochs = BTreeMap::from([(
             0,
@@ -271,7 +264,6 @@ mod branch_tests {
             serializable_reader: None,
         }
     }
-
     #[test]
     fn sibling_updates_and_deletes_have_independent_visibility() {
         let mut base = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
@@ -297,7 +289,6 @@ mod branch_tests {
         assert!(!entity_visibility_check(&main, &replacement));
         assert!(!entity_visibility_check(&second, &replacement));
     }
-
     #[test]
     fn active_and_aborted_branch_deletes_remain_invisible() {
         let mut entity = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);

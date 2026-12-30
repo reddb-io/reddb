@@ -53,7 +53,6 @@ impl<D> SwapDb<D> {
     pub fn new(data: D) -> Self {
         Self::from_arc(Arc::new(data))
     }
-
     pub fn from_arc(data: Arc<D>) -> Self {
         let shards = std::array::from_fn(|_| SwapShard::new(Arc::clone(&data)));
         Self {
@@ -65,7 +64,6 @@ impl<D> SwapDb<D> {
     fn shard_index() -> usize {
         LOCAL_SWAP_SHARD.try_with(|idx| *idx).unwrap_or(0)
     }
-
     pub fn is_rebootstrapping(&self) -> bool {
         self.rebootstrapping.load(Ordering::Acquire)
     }
@@ -83,24 +81,19 @@ impl<D> SwapDb<D> {
     pub fn read_noncausal(&self) -> Arc<D> {
         self.snapshot()
     }
-
     pub fn read_causal(&self) -> Result<Arc<D>, RebootstrapInProgress> {
         crate::bail_if!(self.is_rebootstrapping(), RebootstrapInProgress);
         Ok(self.snapshot())
     }
-
     pub fn begin_rebootstrap(&self) {
         self.rebootstrapping.store(true, Ordering::Release);
     }
-
     pub fn cancel_rebootstrap(&self) {
         self.rebootstrapping.store(false, Ordering::Release);
     }
-
     pub fn complete_rebootstrap(&self, fresh: D) -> Arc<D> {
         self.complete_rebootstrap_arc(Arc::new(fresh))
     }
-
     pub fn install_rebootstrap_arc(&self, fresh: Arc<D>) -> Arc<D> {
         let mut guards = Vec::with_capacity(SWAP_SHARD_COUNT);
         for shard in &self.shards {
@@ -116,17 +109,14 @@ impl<D> SwapDb<D> {
         drop(guards);
         previous.expect("invariant: SwapDb previously held an installed dataset")
     }
-
     pub fn finish_rebootstrap(&self) {
         self.rebootstrapping.store(false, Ordering::Release);
     }
-
     pub fn complete_rebootstrap_arc(&self, fresh: Arc<D>) -> Arc<D> {
         let previous = self.install_rebootstrap_arc(fresh);
         self.finish_rebootstrap();
         previous
     }
-
     pub fn try_exclusive_swap<F, E>(&self, build_fresh: F) -> Result<(), ExclusiveSwapError<E>>
     where
         F: FnOnce(Arc<D>) -> Result<Arc<D>, (E, Option<Arc<D>>)>,
@@ -172,7 +162,6 @@ impl<D> SwapDb<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn serves_noncausal_reads_from_old_data_during_rebuild() {
         let db = SwapDb::new(vec![1, 2, 3]);
@@ -180,7 +169,6 @@ mod tests {
         assert!(db.is_rebootstrapping());
         assert_eq!(*db.read_noncausal(), vec![1, 2, 3]);
     }
-
     #[test]
     fn refuses_causal_reads_during_rebuild() {
         let db = SwapDb::new(vec![1, 2, 3]);
@@ -188,7 +176,6 @@ mod tests {
         db.begin_rebootstrap();
         assert_eq!(db.read_causal(), Err(RebootstrapInProgress));
     }
-
     #[test]
     fn swap_replaces_data_and_resumes_causal_reads() {
         let db = SwapDb::new(vec![1, 2, 3]);
@@ -199,7 +186,6 @@ mod tests {
         assert_eq!(*db.read_noncausal(), vec![9, 9, 9, 9]);
         assert_eq!(*db.read_causal().expect(""), vec![9, 9, 9, 9]);
     }
-
     #[test]
     fn swap_is_atomic_old_reader_keeps_complete_old_dataset() {
         let db = SwapDb::new(vec![1, 2, 3]);
@@ -209,7 +195,6 @@ mod tests {
         assert_eq!(*pre, vec![1, 2, 3]);
         assert_eq!(*db.read_noncausal(), vec![7, 8]);
     }
-
     #[test]
     fn begin_rebootstrap_is_idempotent() {
         let db = SwapDb::new(0u64);
@@ -220,7 +205,6 @@ mod tests {
         assert!(!db.is_rebootstrapping());
         assert_eq!(*db.snapshot(), 42);
     }
-
     #[test]
     fn rebuild_then_swap_cycle_can_repeat() {
         let db = SwapDb::new(1u32);

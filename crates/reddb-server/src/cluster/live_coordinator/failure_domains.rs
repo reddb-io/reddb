@@ -10,20 +10,17 @@ impl FailureDomains {
     pub(super) fn from_map(map: BTreeMap<String, FailureDomainMap>) -> Self {
         Self(map)
     }
-
     pub(super) fn from_env() -> Result<Self, String> {
         let Ok(raw) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") else {
             return Ok(Self::default());
         };
         Self::parse_strict(&raw)
     }
-
     pub(super) fn parse_strict(raw: &str) -> Result<Self, String> {
         FailureDomainMap::parse_cluster_env(raw)
             .map(Self)
             .map_err(|err| format!("invalid REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))
     }
-
     #[cfg(test)]
     pub(super) fn parse(raw: &str) -> Option<Self> {
         if raw.trim().is_empty() {
@@ -31,21 +28,17 @@ impl FailureDomains {
         }
         Self::parse_strict(raw).ok()
     }
-
     fn normalize_id(id: &str) -> &str {
         id.strip_prefix("CN=").unwrap_or(id)
     }
-
     pub(super) fn get(&self, id: &str) -> Option<&FailureDomainMap> {
         self.0.get(Self::normalize_id(id))
     }
-
     pub(super) fn labels_for(&self, id: &str) -> BTreeMap<String, String> {
         self.get(id)
             .map(|fd| fd.as_map().clone())
             .unwrap_or_default()
     }
-
     pub(super) fn upsert_labels(&mut self, id: &str, labels: &BTreeMap<String, String>) {
         if labels.is_empty() {
             return;
@@ -54,26 +47,21 @@ impl FailureDomains {
             self.0.insert(Self::normalize_id(id).to_owned(), fd);
         }
     }
-
     pub(super) fn host(&self, id: &str) -> Option<&str> {
         self.get(id)?.host()
     }
-
     pub(super) fn disk(&self, id: &str) -> Option<&str> {
         self.get(id)?.disk()
     }
-
     pub(super) fn domain_value(&self, id: &str, key: &str) -> Option<&str> {
         self.get(id)?.domain_value(key)
     }
-
     pub(super) fn shares_spread_domain(&self, left: &str, right: &str, spread_key: &str) -> bool {
         match (self.get(left), self.get(right)) {
             (Some(left_fd), Some(right_fd)) => left_fd.shares_domain(right_fd, spread_key),
             _ => false,
         }
     }
-
     pub(super) fn occupied<'a>(
         &self,
         id: &str,
@@ -92,7 +80,6 @@ impl FailureDomains {
             _ => false,
         })
     }
-
     pub(super) fn mirrors<'a>(
         &self,
         owner: &str,
@@ -123,7 +110,6 @@ impl FailureDomains {
         );
         chosen
     }
-
     pub(super) fn move_score_with_spread(
         &self,
         range: &RangeOwnership,
@@ -153,7 +139,6 @@ impl FailureDomains {
         }
         self.move_score(range, from, to)
     }
-
     pub(super) fn move_score(
         &self,
         range: &RangeOwnership,
@@ -180,7 +165,6 @@ impl FailureDomains {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn spread_over_hosts_before_reusing_a_host() {
         let hosts = FailureDomains::parse("a=1,b=1,c=2,d=2,e=3").unwrap();

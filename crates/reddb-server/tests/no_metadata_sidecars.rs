@@ -662,7 +662,6 @@ fn a_missing_stale_or_foreign_warmup_file_does_not_change_what_a_database_return
     let stale = std::fs::read(warmup("small")).expect("");
     let foreign = std::fs::read(warmup("large")).expect("");
     assert_ne!(stale, foreign);
-
     let mut expected = sum(&open("small"));
     assert_eq!(expected.len(), 20);
     for hint in [None, Some(&stale), Some(&foreign)] {

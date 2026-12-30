@@ -58,19 +58,15 @@ impl SqliteReader {
         } else {
             page_size_be as u32
         };
-
         Ok(Self { file, page_size })
     }
-
     fn read_page(&mut self, page_id: u32) -> Result<Vec<u8>, SqliteError> {
         let offset = (page_id as u64 - 1) * self.page_size as u64;
         self.file.seek(SeekFrom::Start(offset))?;
-
         let mut buf = vec![0u8; self.page_size as usize];
         self.file.read_exact(&mut buf)?;
         Ok(buf)
     }
-
     fn read_varint(data: &[u8], pos: &mut usize) -> u64 {
         let mut result = 0u64;
         for _i in 0..8 {
@@ -91,7 +87,6 @@ impl SqliteReader {
         }
         result
     }
-
     fn parse_record(data: &[u8]) -> Result<Vec<SqliteValue>, SqliteError> {
         let mut pos = 0;
         let _header_len = Self::read_varint(data, &mut pos);
@@ -99,14 +94,11 @@ impl SqliteReader {
         pos = 0;
         let header_len = Self::read_varint(data, &mut pos) as usize;
         let header_end = header_start + header_len;
-
         let mut serial_types = Vec::new();
         while pos < header_end {
             serial_types.push(Self::read_varint(data, &mut pos));
         }
-
         let mut values = Vec::new();
-
         for type_code in serial_types {
             let (len, type_enum) = match type_code {
                 0 => (0, SqliteType::Null),
@@ -123,7 +115,6 @@ impl SqliteReader {
                 n if n >= 13 && n % 2 == 1 => (((n - 13) / 2) as usize, SqliteType::Text),
                 _ => (0, SqliteType::Null),
             };
-
             let val_data = if len > 0 {
                 crate::bail_if!(pos + len > data.len(), SqliteError::InvalidFormat);
                 let d = data[pos..pos + len].to_vec();
@@ -132,33 +123,26 @@ impl SqliteReader {
             } else {
                 Vec::new()
             };
-
             values.push(SqliteValue {
                 data: val_data,
                 data_type: type_enum,
             });
         }
-
         Ok(values)
     }
-
     pub fn scan_table(&mut self, root_page: u32) -> Result<Vec<Vec<SqliteValue>>, SqliteError> {
         let mut records = Vec::new();
         let mut queue = vec![root_page];
-
         while let Some(page_id) = queue.pop() {
             let raw_page = self.read_page(page_id)?;
             let page = &raw_page;
             let header_offset = if page_id == 1 { 100 } else { 0 };
-
             if page.len() < header_offset + 8 {
                 continue;
             }
-
             let page_type = page[header_offset];
             let cell_count =
                 u16::from_be_bytes([page[header_offset + 3], page[header_offset + 4]]) as usize;
-
             let cell_arr_start = header_offset + 8;
             match page_type {
                 0x0D => {
@@ -184,7 +168,6 @@ impl SqliteReader {
                         let ptr_offset = cell_arr_start + (i * 2);
                         let cell_ptr =
                             u16::from_be_bytes([page[ptr_offset], page[ptr_offset + 1]]) as usize;
-
                         let pos = cell_ptr;
                         let left_child = u32::from_be_bytes([
                             page[pos],
@@ -205,13 +188,10 @@ impl SqliteReader {
                 _ => {}
             }
         }
-
         Ok(records)
     }
-
     pub fn find_table_root(&mut self, name: &str) -> Result<u32, SqliteError> {
         let rows = self.scan_table(1)?;
-
         for row in rows {
             if row.len() >= 4 {
                 if let Some(type_str) = row[0].as_string() {
@@ -227,10 +207,8 @@ impl SqliteReader {
                 }
             }
         }
-
         Err(SqliteError::TableNotFound(name.to_string()))
     }
-
     fn parse_int(data: &[u8]) -> i64 {
         let mut val = 0i64;
         for &b in data {

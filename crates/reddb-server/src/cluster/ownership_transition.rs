@@ -31,7 +31,6 @@ impl CatchUpEvidence {
             applied_lsn,
         }
     }
-
     pub fn covers(&self, watermark: CommitWatermark) -> bool {
         self.applied_term > watermark.term
             || (self.applied_term == watermark.term && self.applied_lsn >= watermark.lsn)
@@ -138,29 +137,23 @@ impl TransitionRequest {
             new_replicas: Vec::new(),
         }
     }
-
     pub fn with_evidence(mut self, evidence: CatchUpEvidence) -> Self {
         self.evidence = Some(evidence);
         self
     }
-
     pub fn with_replicas(mut self, replicas: impl IntoIterator<Item = NodeIdentity>) -> Self {
         self.new_replicas = replicas.into_iter().collect();
         self
     }
-
     pub fn kind(&self) -> TransitionKind {
         self.kind
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn target(&self) -> &NodeIdentity {
         &self.target
     }
@@ -332,11 +325,9 @@ impl PreparedTransition {
     pub fn next_entry(&self) -> &RangeOwnership {
         &self.next
     }
-
     pub fn new_epoch(&self) -> OwnershipEpoch {
         self.next.epoch()
     }
-
     pub fn activate(
         self,
         catalog: &mut ShardOwnershipCatalog,
@@ -580,15 +571,12 @@ mod tests {
     use crate::cluster::ownership::{
         OwnershipEpoch, PlacementMetadata, RangeBounds, RangeRole, RangeWriteReject, ShardKeyMode,
     };
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -605,7 +593,6 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn catalog_with_archive(
         owner: &str,
         replicas: &[&str],
@@ -620,7 +607,6 @@ mod tests {
         catalog.apply_update(archived).unwrap();
         (catalog, orders)
     }
-
     fn request(
         kind: TransitionKind,
         orders: &CollectionId,
@@ -639,14 +625,11 @@ mod tests {
         )
         .with_evidence(CatchUpEvidence::new(ident(target), 1, 10))
     }
-
     #[test]
     fn successful_promote_moves_authority_and_bumps_epoch() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
-
         let outcome = run_transition(&mut catalog, &req).expect("");
-
         assert_eq!(outcome.kind, TransitionKind::Promote);
         assert_eq!(outcome.previous_owner, ident("CN=node-a"));
         assert_eq!(outcome.new_owner, ident("CN=node-b"));
@@ -662,22 +645,18 @@ mod tests {
         assert!(audit.contains("CN=node-a"));
         assert!(audit.contains("CN=node-b"));
     }
-
     #[test]
     fn successful_handoff_demotes_old_owner_to_replica() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = request(TransitionKind::Handoff, &orders, "CN=node-a", "CN=node-b")
             .with_replicas([ident("CN=node-a")]);
-
         let outcome = run_transition(&mut catalog, &req).expect("");
         assert_eq!(outcome.kind, TransitionKind::Handoff);
-
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-b"));
         assert_eq!(range.role_of(&ident("CN=node-a")), RangeRole::Replica);
         assert_eq!(range.role_of(&ident("CN=node-b")), RangeRole::Owner);
     }
-
     #[test]
     fn old_owner_is_fenced_from_durable_writes_after_transition() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -689,7 +668,6 @@ mod tests {
                 OwnershipEpoch::initial()
             )
             .is_ok());
-
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b")
             .with_replicas([ident("CN=node-a")]);
         run_transition(&mut catalog, &req).unwrap();
@@ -711,7 +689,6 @@ mod tests {
             )
             .is_ok());
     }
-
     #[test]
     fn prepare_does_not_mutate_catalog() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -721,14 +698,12 @@ mod tests {
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.epoch(), OwnershipEpoch::initial());
     }
-
     fn bumped(catalog: &ShardOwnershipCatalog, orders: &CollectionId) -> RangeOwnership {
         catalog
             .range(orders, RangeId::new(1))
             .unwrap()
             .transfer_to(ident("CN=tmp"), [])
     }
-
     #[test]
     fn stale_catalog_version_is_rejected() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -737,7 +712,6 @@ mod tests {
             .unwrap()
             .update_replicas([ident("CN=node-b")]);
         catalog.apply_update(v2_entry).unwrap();
-
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
         let err = prepare(&catalog, &req).unwrap_err();
         match err {
@@ -750,7 +724,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn stale_expected_owner_is_rejected() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -766,7 +739,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn stale_expected_epoch_is_rejected() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -786,7 +758,6 @@ mod tests {
         let err = prepare(&catalog, &req).unwrap_err();
         assert!(matches!(err, TransitionRejection::StaleEpoch { .. }));
     }
-
     #[test]
     fn invalid_candidate_not_a_replica_is_rejected() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -799,7 +770,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn archive_replica_is_not_a_direct_promotion_candidate() {
         let (catalog, orders) =
@@ -816,7 +786,6 @@ mod tests {
             CommitWatermark::new(1, 10),
         )
         .with_evidence(CatchUpEvidence::new(ident("CN=archive-a"), 1, 10));
-
         let err = prepare(&catalog, &req).unwrap_err();
         match err {
             TransitionRejection::InvalidCandidate { reason, .. } => {
@@ -828,7 +797,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn archive_recovery_rejects_missing_restore_validation() {
         let (catalog, orders) = catalog_with_archive("CN=node-a", &[], &["CN=archive-a"]);
@@ -845,7 +813,6 @@ mod tests {
             ArchiveRecoveryRejection::MissingRestoreValidation { .. }
         ));
     }
-
     #[test]
     fn archive_recovery_rejects_missing_checksum_validation() {
         let (catalog, orders) = catalog_with_archive("CN=node-a", &[], &["CN=archive-a"]);
@@ -862,7 +829,6 @@ mod tests {
             ArchiveRecoveryRejection::MissingChecksumValidation { .. }
         ));
     }
-
     #[test]
     fn archive_recovery_rejects_missing_watermark_validation() {
         let (catalog, orders) = catalog_with_archive("CN=node-a", &[], &["CN=archive-a"]);
@@ -879,13 +845,11 @@ mod tests {
             ArchiveRecoveryRejection::MissingWatermarkValidation { .. }
         ));
     }
-
     #[test]
     fn archive_recovery_and_hot_mirror_promotion_use_different_paths() {
         let (mut catalog, orders) =
             catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
         let version = catalog.range(&orders, RangeId::new(1)).unwrap().version();
-
         let hot_mirror = TransitionRequest::new(
             TransitionKind::Promote,
             orders.clone(),
@@ -898,7 +862,6 @@ mod tests {
         )
         .with_evidence(CatchUpEvidence::new(ident("CN=node-b"), 1, 10));
         run_transition(&mut catalog, &hot_mirror).expect("");
-
         let (catalog, orders) =
             catalog_with_archive("CN=node-a", &["CN=node-b"], &["CN=archive-a"]);
         validate_archive_recovery_source(
@@ -910,7 +873,6 @@ mod tests {
         )
         .expect("");
     }
-
     #[test]
     fn invalid_candidate_already_owner_is_rejected() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -924,7 +886,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn missing_safety_evidence_fails_closed() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -944,7 +905,6 @@ mod tests {
             TransitionRejection::MissingSafetyEvidence { .. }
         ));
     }
-
     #[test]
     fn evidence_for_a_different_candidate_is_rejected() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -956,7 +916,6 @@ mod tests {
             TransitionRejection::EvidenceForWrongCandidate { .. }
         ));
     }
-
     #[test]
     fn candidate_behind_commit_watermark_fails_safety_check() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -984,7 +943,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn candidate_on_older_term_fails_even_with_higher_lsn() {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -1002,13 +960,11 @@ mod tests {
         let err = prepare(&catalog, &req).unwrap_err();
         assert!(matches!(err, TransitionRejection::SafetyCheckFailed { .. }));
     }
-
     #[test]
     fn evidence_on_newer_term_covers_watermark() {
         let evidence = CatchUpEvidence::new(ident("CN=node-b"), 5, 0);
         assert!(evidence.covers(CommitWatermark::new(4, 9999)));
     }
-
     #[test]
     fn rejected_transition_leaves_catalog_unchanged() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -1019,7 +975,6 @@ mod tests {
         assert_eq!(range.epoch(), OwnershipEpoch::initial());
         assert_eq!(range.version(), CatalogVersion::initial());
     }
-
     #[test]
     fn second_transition_with_stale_cas_loses() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);

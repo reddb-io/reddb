@@ -14,7 +14,6 @@ pub fn page_layout_and_corruption() {
     assert_eq!(header.page_id, 73);
     assert_eq!(header.cell_count, 1);
     assert_eq!(header.lsn, 0x001f_ffff_ffff_ffff);
-
     let restored = Page::from_slice(page.as_bytes()).expect("");
     restored.verify_checksum().expect("");
     assert_eq!(
@@ -61,7 +60,6 @@ pub fn freelist_trunk_recovery() {
     assert_eq!(ids, (100..100 + count).collect::<Vec<_>>());
     assert!(recovered.is_empty());
     assert_eq!(recovered.total_free(), 0);
-
     let wrong_type = Page::new(PageType::BTreeLeaf, 99);
     assert!(recovered.load_from_trunk(&wrong_type).is_err());
 }
@@ -83,7 +81,6 @@ pub fn cache_eviction_and_writeback() {
     written.extend(shard.flush_dirty().iter().map(|(id, _)| *id));
     assert_eq!(written, vec![2]);
     assert!(shard.unpin(1));
-
     let cache = PageCache::new(16);
     for id in 1..=8 {
         cache.insert(id, Page::new(PageType::BTreeLeaf, id));

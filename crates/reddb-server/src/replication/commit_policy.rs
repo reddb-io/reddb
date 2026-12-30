@@ -16,7 +16,6 @@ impl CommitPolicy {
             Err(_) => Err("RED_PRIMARY_COMMIT_POLICY must be valid UTF-8".into()),
         }
     }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "local",
@@ -25,14 +24,12 @@ impl CommitPolicy {
             Self::Quorum => "quorum",
         }
     }
-
     pub fn detail_label(self) -> String {
         match self {
             Self::AckN(n) => format!("ack_n={n}"),
             _ => self.label().to_string(),
         }
     }
-
     pub fn parse_strict(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         if lower == "local" {
@@ -77,12 +74,10 @@ impl CommitSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn default_is_local() {
         assert_eq!(CommitPolicy::default(), CommitPolicy::Local);
     }
-
     #[test]
     fn parse_known_values() {
         for (raw, policy) in [
@@ -96,7 +91,6 @@ mod tests {
             assert_eq!(CommitPolicy::parse_strict(raw), Some(policy));
         }
     }
-
     #[test]
     fn label_round_trips_known_values() {
         assert_eq!(CommitPolicy::Local.label(), "local");
@@ -104,7 +98,6 @@ mod tests {
         assert_eq!(CommitPolicy::AckN(5).label(), "ack_n");
         assert_eq!(CommitPolicy::Quorum.label(), "quorum");
     }
-
     #[test]
     fn strict_parse_rejects_unknown_values() {
         assert_eq!(

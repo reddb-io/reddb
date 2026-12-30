@@ -22,7 +22,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_ask_full_shape_roundtrips(s in ask_grammar::ask_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -31,7 +30,6 @@ proptest! {
             "ask full shape did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_ask_using_provider_roundtrips(
         s in ask_grammar::ask_using_provider_stmt(),
@@ -42,7 +40,6 @@ proptest! {
             "ask USING <provider> did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_ask_model_ident_roundtrips(s in ask_grammar::ask_model_ident_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -51,7 +48,6 @@ proptest! {
             "ask MODEL '<name>' did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_search_context_roundtrips(s in ask_grammar::search_context_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -60,7 +56,6 @@ proptest! {
             "search context did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_ask_depth_scope_roundtrips(s in ask_grammar::ask_depth_scope_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -69,7 +64,6 @@ proptest! {
             "ask DEPTH/LIMIT did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_ask_removed_clauses_reject(s in ask_grammar::ask_removed_clause_stmt()) {
         harness::roundtrip_property::<AskParser>(&s);
@@ -78,7 +72,6 @@ proptest! {
             "removed AS RQL / EXECUTE clause must not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_ask_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -92,7 +85,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<AskParser>(&s);
     }
-
     #[test]
     fn proptest_ask_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -267,13 +259,11 @@ fn ask_execute_clause_is_removed_with_didactic_error() {
 
 mod candidate_validation {
     use reddb_server::runtime::ai::ask_rql_planner::{validate_candidate, CandidateDisposition};
-
     #[test]
     fn invalid_candidate_is_rejected_by_parser() {
         let err = validate_candidate("not valid rql at all").unwrap_err();
         assert!(err.to_string().contains("invalid RQL candidate"));
     }
-
     #[test]
     fn read_only_select_is_classified_read_only() {
         let out =
@@ -281,7 +271,6 @@ mod candidate_validation {
         assert_eq!(out.disposition, CandidateDisposition::ReadOnly);
         assert!(out.is_read_only());
     }
-
     #[test]
     fn mutating_delete_is_classified_mutating() {
         let out = validate_candidate("DELETE FROM travelers WHERE passport = 'FDD-12313'").unwrap();

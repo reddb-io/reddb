@@ -67,7 +67,6 @@ impl AskThreads {
             "ASK conversation unavailable for this session; start a new conversation",
         ))
     }
-
     pub(super) fn finish(&self, mut history: History, question: &str) -> String {
         if history.questions.len() == MAX_TURNS {
             history.questions.remove(0);
@@ -105,7 +104,6 @@ impl History {
 mod tests {
     use super::*;
     use crate::storage::transaction::snapshot::Snapshot;
-
     fn alice() -> EffectiveScope {
         EffectiveScope {
             tenant: Some("acme".into()),
@@ -119,7 +117,6 @@ mod tests {
             visible_collections: None,
         }
     }
-
     #[test]
     fn continuation_requires_the_credential_principal_effective_tenant_and_sql_identity() {
         let threads = AskThreads::default();

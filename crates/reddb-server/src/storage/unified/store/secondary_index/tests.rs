@@ -81,7 +81,6 @@ fn cold_versioned_update_projects_only_changed_rows_and_recovers_count() {
     }
     store.persist().unwrap();
     drop(store);
-
     let store = UnifiedStore::open_with_config(&path, config()).unwrap();
     register(&store, &visits, usize::MAX);
     store.register_count_index("rows").unwrap();
@@ -99,7 +98,6 @@ fn cold_versioned_update_projects_only_changed_rows_and_recovers_count() {
     store.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 3);
     drop(store);
-
     let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
     assert_eq!(
         reopened.try_count_from_index("rows", None).unwrap(),
@@ -127,7 +125,6 @@ fn cold_versioned_update_projects_only_changed_rows_and_recovers_count() {
     reopened.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 1);
     drop(reopened);
-
     let collected = UnifiedStore::open_with_config(&path, config()).unwrap();
     assert_eq!(
         collected.try_count_from_index("rows", None).unwrap(),
@@ -158,7 +155,6 @@ fn cold_logged_removal_batch_projects_only_the_removed_keys() {
         insert(&store, id);
     }
     store.persist().unwrap();
-
     let removed: Vec<_> = (1..=256).map(EntityId::new).collect();
     assert_eq!(
         store
@@ -171,7 +167,6 @@ fn cold_logged_removal_batch_projects_only_the_removed_keys() {
     store.persist().unwrap();
     assert_eq!(visits.load(Ordering::SeqCst) - before, 256);
     drop(store);
-
     let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
     register(&reopened, &visits, usize::MAX);
     reopened.register_count_index("rows").unwrap();
@@ -288,7 +283,6 @@ fn sparse_keyed_checkpoint_reuses_trees_and_replaces_physical_candidates() {
     register_index(&store);
     store.persist().unwrap();
     drop(store);
-
     let store = UnifiedStore::open_with_config(&path, config()).unwrap();
     register_index(&store);
     let old = store.try_get_config_entity(key).unwrap().unwrap().id;
@@ -307,7 +301,6 @@ fn sparse_keyed_checkpoint_reuses_trees_and_replaces_physical_candidates() {
         &store.key_indices.read()["red.config"].tree
     )));
     drop(store);
-
     let store = UnifiedStore::open_with_config(&path, config()).unwrap();
     assert_eq!(
         store.try_get_config(key).unwrap(),
@@ -730,7 +723,6 @@ fn secondary_cursor_pins_pages_and_corruption_is_not_an_empty_lookup() {
     assert_eq!(cursor.next_id().expect(""), Some(EntityId::new(1)));
     assert_eq!(cursor.next_id().expect(""), None);
     drop(cursor);
-
     let current = store
         .secondary_index("rows", "by_remainder", &identity())
         .expect("");

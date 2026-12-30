@@ -80,7 +80,6 @@ impl IpCidr {
             prefix,
         })
     }
-
     pub fn contains(&self, ip: IpAddr) -> bool {
         let ip = fold_mapped(ip);
         ip.is_ipv4() == self.network.is_ipv4() && mask(ip, self.prefix) == self.network
@@ -137,11 +136,9 @@ impl SourceBanConfig {
     pub fn is_enabled(&self) -> bool {
         self.enabled && self.max_retry > 0 && !self.ban_time.is_zero()
     }
-
     fn is_ignored(&self, ip: IpAddr) -> bool {
         self.ignore.iter().any(|cidr| cidr.contains(ip))
     }
-
     fn max_time(&self) -> Duration {
         if self.max_time.is_zero() {
             MAX_DURATION
@@ -149,7 +146,6 @@ impl SourceBanConfig {
             self.max_time.min(MAX_DURATION)
         }
     }
-
     fn ban_duration(&self, n: u32) -> (Duration, bool) {
         let doubling = 2f64.powi(n.saturating_sub(1).min(20) as i32);
         let secs = self.ban_time.as_secs_f64() * self.factor * doubling;
@@ -205,7 +201,6 @@ impl AccountGuardConfig {
     fn lock_enabled(&self) -> bool {
         self.lock_failures > 0 && !self.lock_time.is_zero()
     }
-
     fn delay_after(&self, threshold: u32, failures: u32) -> Duration {
         if threshold == 0 || self.min_delay.is_zero() || failures < threshold {
             return Duration::ZERO;
@@ -216,7 +211,6 @@ impl AccountGuardConfig {
             .min(self.max_delay.max(self.min_delay))
             .min(MAX_DURATION)
     }
-
     fn effective_reset(&self) -> Duration {
         self.failure_reset.max(self.max_delay).min(MAX_DURATION)
     }
@@ -259,7 +253,6 @@ impl LoginGuardConfig {
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
-
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let mut config = Self::default();
         let read = |name: &str| lookup(name).map(|v| v.trim().to_string());
@@ -299,7 +292,6 @@ impl LoginGuardConfig {
         if let Some(value) = read(ENV_IGNORE_CIDRS) {
             source.ignore = parse_cidrs(&value);
         }
-
         let account = &mut config.account;
         if let Some(value) = read(ENV_ACCOUNT_DELAY) {
             match value.to_ascii_lowercase().as_str() {
@@ -345,7 +337,6 @@ impl LoginGuardConfig {
             );
         }
         read_secs(&read, ENV_ACCOUNT_LOCK_SECS, &mut account.lock_time);
-
         if let Some(value) = read(ENV_MAX_TRACKED_KEYS) {
             parse_into(&mut config.max_tracked_keys, ENV_MAX_TRACKED_KEYS, &value);
             config.max_tracked_keys = config.max_tracked_keys.max(1);
@@ -440,11 +431,9 @@ impl SourceEntry {
             last_activity: now,
         }
     }
-
     fn is_banned(&self, now: Instant) -> bool {
         self.banned_until.is_some_and(|until| until > now)
     }
-
     fn is_idle(&self, config: &SourceBanConfig, now: Instant) -> bool {
         !self.is_banned(now)
             && self
@@ -482,15 +471,12 @@ impl DelayEntry {
             locked_until: None,
         }
     }
-
     fn is_delayed(&self, now: Instant) -> bool {
         self.not_before.is_some_and(|t| t > now)
     }
-
     fn is_locked(&self, now: Instant) -> bool {
         self.locked_until.is_some_and(|until| until > now)
     }
-
     fn expire(&mut self, config: &AccountGuardConfig, now: Instant) {
         let lock_served = self.locked_until.is_some_and(|until| until <= now);
         let stale = now.saturating_duration_since(self.last_failure) >= config.effective_reset();
@@ -500,13 +486,11 @@ impl DelayEntry {
             self.locked_until = None;
         }
     }
-
     fn is_idle(&self, config: &AccountGuardConfig, now: Instant) -> bool {
         let mut probe = self.clone();
         probe.expire(config, now);
         probe.consecutive == 0 && probe.pending == 0 && !probe.is_locked(now)
     }
-
     fn delay_from(
         &self,
         config: &AccountGuardConfig,
@@ -517,7 +501,6 @@ impl DelayEntry {
         let delay = config.delay_after(threshold, presumed);
         (!delay.is_zero()).then(|| deadline(base, delay))
     }
-
     fn admit(
         &mut self,
         config: &AccountGuardConfig,
@@ -536,7 +519,6 @@ impl DelayEntry {
         }
         Ok(true)
     }
-
     fn fail(&mut self, config: &AccountGuardConfig, threshold: u32, counted: bool, now: Instant) {
         if counted {
             self.pending = self.pending.saturating_sub(1);
@@ -547,7 +529,6 @@ impl DelayEntry {
             self.not_before = Some(self.not_before.map_or(next, |t| t.max(next)));
         }
     }
-
     fn release(&mut self, config: &AccountGuardConfig, threshold: u32) {
         self.pending = self.pending.saturating_sub(1);
         self.not_before = self.delay_from(config, threshold, self.last_failure);
@@ -646,7 +627,6 @@ impl Counters {
             LoginGuardCounter::BanAuditsSuppressed => &self.ban_audits_suppressed,
         }
     }
-
     fn bump(&self, counter: LoginGuardCounter) {
         self.get(counter).fetch_add(1, Ordering::Relaxed);
     }
@@ -688,7 +668,6 @@ impl LoginGuard {
     pub fn new(config: LoginGuardConfig) -> Self {
         Self::with_clock(config, Arc::new(SystemLoginClock))
     }
-
     pub fn with_clock(config: LoginGuardConfig, clock: Arc<dyn LoginClock>) -> Self {
         let now = clock.now();
         Self {
@@ -707,28 +686,22 @@ impl LoginGuard {
             counters: Counters::default(),
         }
     }
-
     pub fn config(&self) -> Arc<LoginGuardConfig> {
         Arc::clone(&self.config.read())
     }
-
     pub fn reconfigure(&self, config: LoginGuardConfig) {
         *self.config.write() = Arc::new(config);
     }
-
     pub fn counter(&self, counter: LoginGuardCounter) -> u64 {
         self.counters.get(counter).load(Ordering::Relaxed)
     }
-
     fn trusted_sources(cfg: &LoginGuardConfig) -> bool {
         cfg.source.is_enabled()
     }
-
     fn tracked_source(cfg: &LoginGuardConfig, source: Option<IpAddr>) -> Option<IpAddr> {
         let ip = source?;
         (Self::trusted_sources(cfg) && !cfg.source.is_ignored(ip)).then(|| source_key(ip))
     }
-
     fn subject(cfg: &LoginGuardConfig, principal: &str, source: Option<IpAddr>) -> Option<Subject> {
         let config = &cfg.account;
         let trusted = Self::trusted_sources(cfg);
@@ -746,7 +719,6 @@ impl LoginGuard {
             account_wide,
         })
     }
-
     fn all_sources_threshold(cfg: &LoginGuardConfig) -> u32 {
         let config = &cfg.account;
         let delay_on = config.delay_threshold > 0 && config.delay_mode != AccountDelayMode::Off;
@@ -756,7 +728,6 @@ impl LoginGuard {
             0
         }
     }
-
     fn is_known(
         state: &State,
         subject: &Subject,
@@ -772,7 +743,6 @@ impl LoginGuard {
             })
         })
     }
-
     pub fn check(
         &self,
         principal: &str,
@@ -857,7 +827,6 @@ impl LoginGuard {
         }
         Ok(reservation)
     }
-
     pub fn record_failure(
         &self,
         principal: &str,
@@ -908,7 +877,6 @@ impl LoginGuard {
         }
         bans
     }
-
     pub fn record_success(
         &self,
         principal: &str,
@@ -969,7 +937,6 @@ impl LoginGuard {
         }
         known.push((ip, now));
     }
-
     pub fn release(&self, reservation: Reservation) {
         if reservation == Reservation::NONE {
             return;
@@ -988,7 +955,6 @@ impl LoginGuard {
             entry.release(config, threshold);
         }
     }
-
     fn source_failure(
         &self,
         cfg: &LoginGuardConfig,
@@ -1056,7 +1022,6 @@ impl LoginGuard {
             audit_suppressed: 0,
         })
     }
-
     fn account_failure(
         &self,
         cfg: &LoginGuardConfig,
@@ -1088,7 +1053,6 @@ impl LoginGuard {
             audit_suppressed: 0,
         })
     }
-
     fn gate_audit(&self, state: &mut State, ban: &mut LoginBan, now: Instant) {
         let elapsed = now
             .saturating_duration_since(state.audit_updated)
@@ -1105,7 +1069,6 @@ impl LoginGuard {
             self.counters.bump(LoginGuardCounter::BanAuditsSuppressed);
         }
     }
-
     fn sweep(&self, cfg: &LoginGuardConfig, state: &mut State, now: Instant) {
         let source = &cfg.source;
         let account = &cfg.account;
@@ -1119,7 +1082,6 @@ impl LoginGuard {
         });
         state.last_sweep = now;
     }
-
     pub fn tracked_keys(&self) -> (usize, usize) {
         let state = self.state.lock();
         (
@@ -1127,7 +1089,6 @@ impl LoginGuard {
             state.pairs.len() + state.accounts.len(),
         )
     }
-
     pub fn active_bans(&self) -> (usize, usize) {
         let now = self.clock.now();
         let state = self.state.lock();
@@ -1136,7 +1097,6 @@ impl LoginGuard {
             state.accounts.values().filter(|e| e.is_locked(now)).count(),
         )
     }
-
     pub fn snapshot(&self) -> (Vec<SourceView>, Vec<AccountView>) {
         let cfg = self.config();
         let now = self.clock.now();
@@ -1182,11 +1142,9 @@ impl LoginGuard {
         accounts.sort_by_key(|v| std::cmp::Reverse((v.locked_for_secs, v.consecutive_failures)));
         (sources, accounts)
     }
-
     pub fn release_source(&self, ip: IpAddr) -> bool {
         self.state.lock().sources.remove(&source_key(ip)).is_some()
     }
-
     pub fn release_account(&self, principal: &str) -> usize {
         let key = principal_key(principal);
         let mut state = self.state.lock();
@@ -1195,7 +1153,6 @@ impl LoginGuard {
         let released = before - state.pairs.len();
         released + usize::from(state.accounts.remove(&key).is_some())
     }
-
     pub fn release_all(&self) -> usize {
         let mut state = self.state.lock();
         let dropped = state.sources.len() + state.pairs.len() + state.accounts.len();
@@ -1259,11 +1216,9 @@ mod tests {
     use crate::auth::login_rate_limit::login_principal;
     use crate::auth::login_rate_limit::tests::ManualClock;
     use std::net::Ipv4Addr;
-
     fn ip(last: u8) -> Option<IpAddr> {
         Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)))
     }
-
     fn source_config(max_retry: u32) -> LoginGuardConfig {
         LoginGuardConfig {
             source: SourceBanConfig {
@@ -1286,7 +1241,6 @@ mod tests {
             max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
         }
     }
-
     fn account_config(threshold: u32, lock: u32) -> LoginGuardConfig {
         LoginGuardConfig {
             source: SourceBanConfig::default(),
@@ -1303,24 +1257,20 @@ mod tests {
             max_tracked_keys: DEFAULT_MAX_TRACKED_KEYS,
         }
     }
-
     fn trusted_config() -> LoginGuardConfig {
         let mut cfg = LoginGuardConfig::default();
         cfg.source.enabled = true;
         cfg.source.max_retry = 1_000;
         cfg
     }
-
     fn fail(guard: &LoginGuard, principal: &str, source: Option<IpAddr>) -> Vec<LoginBan> {
         let reservation = guard.check(principal, source).expect("");
         guard.record_failure(principal, source, reservation)
     }
-
     fn succeed(guard: &LoginGuard, principal: &str, source: Option<IpAddr>) {
         let reservation = guard.check(principal, source).expect("");
         guard.record_success(principal, source, reservation);
     }
-
     #[test]
     fn defaults_keep_everything_off_without_trusted_sources() {
         let cfg = LoginGuardConfig::default();
@@ -1337,7 +1287,6 @@ mod tests {
         guard.check("svc", ip(1)).expect("");
         assert_eq!(guard.tracked_keys(), (0, 0));
     }
-
     #[test]
     fn max_retry_failures_within_find_time_ban_the_source() {
         let clock = ManualClock::new();
@@ -1358,7 +1307,6 @@ mod tests {
         assert_eq!(guard.counter(LoginGuardCounter::SourceBans), 1);
         assert_eq!(guard.counter(LoginGuardCounter::RefusedSourceBan), 1);
     }
-
     #[test]
     fn failures_outside_find_time_do_not_add_up() {
         let clock = ManualClock::new();
@@ -1371,7 +1319,6 @@ mod tests {
         guard.check("a", ip(1)).expect("");
         assert_eq!(guard.counter(LoginGuardCounter::SourceBans), 0);
     }
-
     #[test]
     fn successes_are_never_punished_and_do_not_launder_failures() {
         let clock = ManualClock::new();
@@ -1385,7 +1332,6 @@ mod tests {
         assert_eq!(fail(&guard, "victim", ip(1)).len(), 1);
         assert!(guard.check("mine", ip(1)).is_err());
     }
-
     #[test]
     fn repeated_bans_double_up_to_max_time_then_recidive() {
         let clock = ManualClock::new();
@@ -1408,7 +1354,6 @@ mod tests {
         );
         assert_eq!(guard.counter(LoginGuardCounter::RecidiveBans), 1);
     }
-
     #[test]
     fn ban_time_is_capped_and_history_expires() {
         let clock = ManualClock::new();
@@ -1424,7 +1369,6 @@ mod tests {
         let fresh = fail(&guard, "x", ip(1)).pop().unwrap();
         assert_eq!((fresh.duration.as_secs(), fresh.ban_number), (600, 1));
     }
-
     #[test]
     fn extreme_durations_never_overflow() {
         let clock = ManualClock::new();
@@ -1452,7 +1396,6 @@ mod tests {
         });
         assert_eq!(cfg.source.ban_time, MAX_DURATION);
     }
-
     #[test]
     fn ignored_and_unknown_sources_are_never_banned() {
         let guard = LoginGuard::new(source_config(1));
@@ -1464,7 +1407,6 @@ mod tests {
         assert_eq!(guard.counter(LoginGuardCounter::SourceBans), 0);
         assert_eq!(guard.tracked_keys().0, 0);
     }
-
     #[test]
     fn ipv6_bans_cover_the_whole_64() {
         let guard = LoginGuard::new(source_config(2));
@@ -1478,7 +1420,6 @@ mod tests {
             .check("x", Some(IpAddr::V6(Ipv6Addr::from(base + (1 << 64)))))
             .expect("");
     }
-
     #[test]
     fn account_delay_grows_linearly_is_capped_and_reset_by_success() {
         let clock = ManualClock::new();
@@ -1502,7 +1443,6 @@ mod tests {
         succeed(&guard, "alice", None);
         guard.check("alice", None).expect("");
     }
-
     #[test]
     fn an_active_delay_admits_one_attempt_per_window() {
         let clock = ManualClock::new();
@@ -1517,7 +1457,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn released_attempts_stop_counting_as_in_flight() {
         let clock = ManualClock::new();
@@ -1530,7 +1469,6 @@ mod tests {
         guard.release(second);
         guard.check("alice", None).expect("");
     }
-
     #[test]
     fn a_reservation_is_released_on_the_entry_it_was_taken_from() {
         let mut trusted = trusted_config();
@@ -1547,7 +1485,6 @@ mod tests {
         guard.reconfigure(trusted);
         guard.check("alice", ip(66)).expect("");
     }
-
     #[test]
     fn attempts_before_any_failure_are_not_in_flight() {
         let guard = LoginGuard::new(trusted_config());
@@ -1556,7 +1493,6 @@ mod tests {
         }
         assert_eq!(guard.tracked_keys(), (0, 0));
     }
-
     #[test]
     fn failures_are_forgotten_after_the_reset_window() {
         let clock = ManualClock::new();
@@ -1567,7 +1503,6 @@ mod tests {
         fail(&guard, "alice", None);
         guard.check("alice", None).expect("");
     }
-
     #[test]
     fn opt_in_lock_refuses_even_the_right_password_until_it_expires() {
         let clock = ManualClock::new();
@@ -1588,7 +1523,6 @@ mod tests {
         guard.check("alice", None).expect("");
         assert_eq!(guard.counter(LoginGuardCounter::AccountLocks), 1);
     }
-
     #[test]
     fn unknown_and_existing_accounts_behave_the_same() {
         let clock = ManualClock::new();
@@ -1610,7 +1544,6 @@ mod tests {
         }
         assert_eq!(seen[0], seen[1]);
     }
-
     #[test]
     fn trusted_sources_key_the_delay_by_account_and_source() {
         let clock = ManualClock::new();
@@ -1625,7 +1558,6 @@ mod tests {
         succeed(&guard, "alice", ip(7));
         succeed(&guard, "bob", ip(66));
     }
-
     #[test]
     fn all_sources_tier_delays_unknown_sources_but_not_known_ones() {
         let clock = ManualClock::new();
@@ -1642,7 +1574,6 @@ mod tests {
         succeed(&guard, "alice", ip(7));
         guard.check("alice", ip(99)).expect("");
     }
-
     #[test]
     fn refused_attempts_create_no_entries() {
         let guard = LoginGuard::new(source_config(1));
@@ -1652,7 +1583,6 @@ mod tests {
         }
         assert_eq!(guard.tracked_keys(), (1, 0));
     }
-
     #[test]
     fn memory_stays_bounded_and_a_refused_flood_evicts_nobody() {
         let clock = ManualClock::new();
@@ -1676,7 +1606,6 @@ mod tests {
         }
         assert!(guard.check("victim", ip(200)).is_err());
     }
-
     #[test]
     fn eviction_prefers_inactive_entries() {
         let clock = ManualClock::new();
@@ -1696,7 +1625,6 @@ mod tests {
         assert!(guard.tracked_keys().0 <= 64);
         assert!(guard.check("x", ip(200)).is_err());
     }
-
     #[test]
     fn ban_audits_are_rate_limited_globally() {
         let clock = ManualClock::new();
@@ -1726,7 +1654,6 @@ mod tests {
         assert!(next.audit);
         assert_eq!(next.audit_suppressed, 70);
     }
-
     #[test]
     fn admin_release_and_snapshot() {
         let mut cfg = trusted_config();
@@ -1745,7 +1672,6 @@ mod tests {
         fail(&guard, "bob", ip(10));
         assert!(guard.release_all() >= 2);
     }
-
     #[test]
     fn reconfigure_keeps_bans_and_failures() {
         let clock = ManualClock::new();
@@ -1764,7 +1690,6 @@ mod tests {
         assert!(guard.check("x", ip(1)).is_err());
         assert_eq!(guard.tracked_keys().0, 1);
     }
-
     #[test]
     fn config_reads_overrides_and_ignores_garbage() {
         let env: HashMap<&str, &str> = [
@@ -1805,7 +1730,6 @@ mod tests {
         assert_eq!(cfg.account.lock_failures, 10);
         assert_eq!(cfg.max_tracked_keys, 1);
     }
-
     #[test]
     fn cidr_matching() {
         let v4 = IpCidr::parse("192.168.1.77/24").unwrap();
@@ -1823,10 +1747,8 @@ mod tests {
         assert!(IpCidr::parse("10.0.0.0/33").is_none());
         assert!(IpCidr::parse("nope").is_none());
     }
-
     mod review_adversarial {
         use super::*;
-
         #[test]
         fn adv_parallel_burst_after_a_failure_is_bounded() {
             let clock = ManualClock::new();
@@ -1848,7 +1770,6 @@ mod tests {
             }
             assert_eq!(guesses, 4 * u64::from(DEFAULT_ACCOUNT_DELAY_THRESHOLD));
         }
-
         #[test]
         fn adv_slot_racing_locks_owner_out() {
             let clock = ManualClock::new();
@@ -1871,7 +1792,6 @@ mod tests {
             }
             assert_eq!(owner_ok, 120);
         }
-
         #[test]
         fn adv_slot_racing_with_trusted_sources_spares_the_owner() {
             let clock = ManualClock::new();
@@ -1901,7 +1821,6 @@ mod tests {
             assert_eq!(owner_ok, 120);
             assert!(attacker_admitted <= 120);
         }
-
         #[test]
         fn adv_eviction_resets_victim_delay() {
             let clock = ManualClock::new();
@@ -1921,7 +1840,6 @@ mod tests {
             }
             assert!(g.check("victim", None).is_err());
         }
-
         #[test]
         fn adv_tenant_separator_collision_shares_state() {
             let clock = ManualClock::new();
@@ -1938,7 +1856,6 @@ mod tests {
             g.record_success(&platform, None, Reservation::NONE);
             assert!(g.check(&tenant, None).is_err());
         }
-
         #[test]
         fn adv_shared_address_recidive_week() {
             let clock = ManualClock::new();
@@ -1958,14 +1875,11 @@ mod tests {
             assert_eq!(longest, DEFAULT_SOURCE_MAX_TIME);
         }
     }
-
     mod review_delta_known_source {
         use super::*;
-
         fn nth(n: u32) -> Option<IpAddr> {
             Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)))
         }
-
         #[test]
         fn review_known_source_evicted_then_owner_delayed() {
             let clock = ManualClock::new();
@@ -1996,7 +1910,6 @@ mod tests {
             assert!(g.check("p:victim", nth(n + 1)).is_err());
             g.check("p:victim", victim_ip).expect("");
         }
-
         #[test]
         fn review_all_sources_tier_parallel_at_window_open() {
             let clock = ManualClock::new();

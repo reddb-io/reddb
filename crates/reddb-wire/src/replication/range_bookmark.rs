@@ -202,22 +202,18 @@ impl RangeCausalBookmark {
             entries,
         })
     }
-
     pub fn single(
         catalog_version: u64,
         entry: RangeBookmarkEntry,
     ) -> Result<Self, RangeBookmarkError> {
         Self::new(catalog_version, vec![entry])
     }
-
     pub fn validate(&self) -> Result<(), RangeBookmarkError> {
         validate_entries(&self.entries)
     }
-
     pub fn entry_for(&self, collection: &str, range_id: u64) -> Option<&RangeBookmarkEntry> {
         self.entry_for_hash(collection_bookmark_hash(collection), range_id)
     }
-
     pub fn entry_for_hash(
         &self,
         collection_hash: [u8; 8],
@@ -227,11 +223,9 @@ impl RangeCausalBookmark {
             .iter()
             .find(|entry| entry.collection_hash == collection_hash && entry.range_id == range_id)
     }
-
     pub fn merge_frontier(&mut self, other: &Self) -> Result<(), RangeBookmarkError> {
         self.validate()?;
         other.validate()?;
-
         let mut merged: BTreeMap<([u8; 8], u64), (u64, u64)> = BTreeMap::new();
         for entry in &self.entries {
             merged.insert(entry.key(), entry.position());
@@ -247,7 +241,6 @@ impl RangeCausalBookmark {
                 })
                 .or_insert(incoming);
         }
-
         let entries: Vec<RangeBookmarkEntry> = merged
             .into_iter()
             .map(
@@ -264,7 +257,6 @@ impl RangeCausalBookmark {
         *self = validated;
         Ok(())
     }
-
     pub fn encode_token(&self) -> String {
         assert!(
             self.validate().is_ok(),
@@ -294,7 +286,6 @@ impl RangeCausalBookmark {
         }
         out
     }
-
     pub fn decode_token(raw: &str) -> Result<Self, RangeBookmarkError> {
         let Some(rest) = raw.strip_prefix(RANGE_BOOKMARK_PREFIX) else {
             return Err(RangeBookmarkError::InvalidPrefix);
@@ -310,7 +301,6 @@ impl RangeCausalBookmark {
         if entries_csv.is_empty() {
             return Err(RangeBookmarkError::EmptyEntries);
         }
-
         let mut entries = Vec::new();
         for entry_hex in entries_csv.split(',') {
             if entries.len() >= RANGE_BOOKMARK_ENTRIES_MAX {
@@ -323,7 +313,6 @@ impl RangeCausalBookmark {
         }
         Self::new(catalog_version, entries)
     }
-
     pub fn encode_binary(&self) -> Vec<u8> {
         assert!(
             self.validate().is_ok(),
@@ -347,7 +336,6 @@ impl RangeCausalBookmark {
         assert_eq!(out.len(), total_len);
         out
     }
-
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, RangeBookmarkError> {
         if bytes.len() < RANGE_BOOKMARK_BINARY_HEADER_LEN {
             return Err(RangeBookmarkError::TruncatedBinary);
@@ -388,7 +376,6 @@ impl RangeCausalBookmark {
                 bytes.len() - expected_len,
             ));
         }
-
         let mut entries = Vec::with_capacity(entry_count);
         let mut cursor = RANGE_BOOKMARK_BINARY_HEADER_LEN;
         for _ in 0..entry_count {
@@ -427,7 +414,6 @@ pub fn merge_bookmarks(
 ) -> Result<RangeCausalBookmark, RangeBookmarkError> {
     a.validate()?;
     b.validate()?;
-
     let mut merged: BTreeMap<([u8; 8], u64), (u64, u64)> = BTreeMap::new();
     for entry in &a.entries {
         merged.insert(entry.key(), entry.position());
@@ -450,7 +436,6 @@ pub fn merge_bookmarks(
             merged.insert(key, entry.position());
         }
     }
-
     let entries: Vec<RangeBookmarkEntry> = merged
         .into_iter()
         .map(
@@ -613,7 +598,6 @@ fn decode_hex_u64(raw: &[u8]) -> Result<u64, RangeBookmarkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn fixed_entry(tag: u8, range_id: u64, epoch: u64, lsn: u64) -> RangeBookmarkEntry {
         RangeBookmarkEntry {
             collection_hash: [tag, 0, 0, 0, 0, 0, 0, tag],
@@ -622,7 +606,6 @@ mod tests {
             range_lsn: lsn,
         }
     }
-
     #[test]
     fn golden_string_and_binary_round_trip() {
         let first = RangeBookmarkEntry {
@@ -638,7 +621,6 @@ mod tests {
             range_lsn: 0x5678,
         };
         let bookmark = RangeCausalBookmark::new(0x2a, vec![first, second]).expect("");
-
         let token = bookmark.encode_token();
         let expected_token = concat!(
             "rbm2.000000000000002a.",
@@ -650,7 +632,6 @@ mod tests {
             RangeCausalBookmark::decode_token(&token).expect(""),
             bookmark
         );
-
         let binary = bookmark.encode_binary();
         assert_eq!(binary.len(), 15 + 2 * 32);
         assert_eq!(&binary[0..4], b"RBM2");
@@ -660,20 +641,17 @@ mod tests {
             bookmark
         );
     }
-
     #[test]
     fn collection_hash_matches_blake3_prefix_and_lookup_finds_entry() {
         let digest = blake3::hash(b"agent_memories");
         let expected: [u8; 8] = digest.as_bytes()[..8].try_into().expect("");
         assert_eq!(collection_bookmark_hash("agent_memories"), expected);
-
         let entry = RangeBookmarkEntry::for_collection("agent_memories", 42, 2, 900);
         let bookmark = RangeCausalBookmark::single(11, entry).expect("");
         assert_eq!(bookmark.entry_for("agent_memories", 42), Some(&entry));
         assert_eq!(bookmark.entry_for("agent_memories", 43), None);
         assert_eq!(bookmark.entry_for("other_collection", 42), None);
     }
-
     #[test]
     fn merge_frontier_is_monotonic_and_respects_entry_cap() {
         let mut session = RangeCausalBookmark::new(
@@ -690,7 +668,6 @@ mod tests {
             ],
         )
         .expect("");
-
         session.merge_frontier(&incoming).expect("");
         assert_eq!(session.catalog_version, 14);
         assert_eq!(
@@ -720,7 +697,6 @@ mod tests {
         );
         assert_eq!(session, before_overflow);
     }
-
     #[test]
     fn rejects_rbm1_malformed_unsorted_duplicate_zero_and_oversized_inputs() {
         assert_eq!(
@@ -792,7 +768,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn binary_codec_rejects_truncation_trailing_bytes_and_bad_headers() {
         let bookmark = RangeCausalBookmark::single(5, fixed_entry(4, 11, 2, 99)).expect("");
@@ -825,7 +800,6 @@ mod tests {
             RangeBookmarkError::UnsupportedBinaryVersion(99)
         );
     }
-
     #[test]
     fn encode_single_range_bookmark_roundtrips_and_rejects_zero_bounds() {
         let token = encode_single_range_bookmark(9, "orders", 42, 3, 120).expect("");
@@ -850,7 +824,6 @@ mod tests {
             RangeBookmarkError::ZeroRangeLsn { range_id: 42 }
         );
     }
-
     #[test]
     fn merge_bookmarks_takes_max_lsn_and_fails_closed_on_conflicting_epoch() {
         let left = RangeCausalBookmark::new(
@@ -863,7 +836,6 @@ mod tests {
             vec![fixed_entry(1, 5, 2, 140), fixed_entry(3, 9, 1, 33)],
         )
         .expect("");
-
         let merged = merge_bookmarks(&left, &right).expect("");
         assert_eq!(merged.catalog_version, 15);
         assert_eq!(
@@ -901,7 +873,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn decode_bookmark_compat_handles_sharded_rbm1_numeric_and_rejects_corrupt_or_oversized() {
         let sharded_token = encode_single_range_bookmark(7, "agent_memories", 3, 2, 55).expect("");

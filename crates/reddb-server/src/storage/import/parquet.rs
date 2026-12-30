@@ -86,11 +86,9 @@ impl ParquetReader {
     pub fn new(config: ParquetConfig) -> Self {
         Self { config }
     }
-
     pub fn with_defaults() -> Self {
         Self::new(ParquetConfig::default())
     }
-
     pub fn import_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -98,7 +96,6 @@ impl ParquetReader {
     ) -> Result<ParquetImportStats, ParquetError> {
         let start = std::time::Instant::now();
         let mut file = File::open(path.as_ref()).map_err(|e| ParquetError::Io(e.to_string()))?;
-
         let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut magic_start = [0u8; 4];
         file.read_exact(&mut magic_start)
@@ -125,54 +122,43 @@ impl ParquetReader {
         let footer_start = file_size - 8 - footer_len;
         file.seek(SeekFrom::Start(footer_start))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
-
         let mut footer = vec![0u8; footer_len as usize];
         file.read_exact(&mut footer)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let (columns, num_rows) = self.parse_footer(&footer)?;
-
         let columns_read = columns.len();
         let mut rows_imported = 0;
         let max_rows = self.config.max_rows.unwrap_or(num_rows);
         let rows_to_read = max_rows.min(num_rows);
-
         if rows_to_read > 0 && !columns.is_empty() {
             let mut column_data: HashMap<String, Vec<Value>> = HashMap::new();
-
             for col in &columns {
                 if let Some(ref wanted) = self.config.columns {
                     if !wanted.contains(&col.name) {
                         continue;
                     }
                 }
-
                 file.seek(SeekFrom::Start(col.offset))
                     .map_err(|e| ParquetError::Io(e.to_string()))?;
-
                 let mut data = vec![0u8; col.size as usize];
                 file.read_exact(&mut data)
                     .map_err(|e| ParquetError::Io(e.to_string()))?;
-
                 let values = self.decode_column(&data, col, rows_to_read)?;
                 column_data.insert(col.name.clone(), values);
             }
             for row_idx in 0..rows_to_read {
                 let mut named: HashMap<String, Value> = HashMap::new();
-
                 for (col_name, values) in &column_data {
                     if row_idx < values.len() {
                         named.insert(col_name.clone(), values[row_idx].clone());
                     }
                 }
-
                 let entity_id = store.next_entity_id();
                 let row_id = entity_id.0;
-
                 let row_data = RowData {
                     named: Some(Box::new(named)),
                     ..Default::default()
                 };
-
                 let entity = UnifiedEntity::new(
                     entity_id,
                     EntityKind::TableRow {
@@ -181,15 +167,12 @@ impl ParquetReader {
                     },
                     EntityData::Row(row_data),
                 );
-
                 store
                     .insert(&self.config.collection, entity)
                     .map_err(|e| ParquetError::Import(format!("{:?}", e)))?;
-
                 rows_imported += 1;
             }
         }
-
         Ok(ParquetImportStats {
             rows_imported,
             columns_read,
@@ -197,7 +180,6 @@ impl ParquetReader {
             file_size_bytes: file_size,
         })
     }
-
     fn parse_footer(&self, data: &[u8]) -> Result<(Vec<ColumnMeta>, usize), ParquetError> {
         let mut columns = Vec::new();
         let mut num_rows = 0;
@@ -213,7 +195,6 @@ impl ParquetReader {
                     num_rows = val as usize;
                 }
             }
-
             i += 1;
         }
         if columns.is_empty() {
@@ -247,10 +228,8 @@ impl ParquetReader {
         if num_rows == 0 {
             num_rows = 1000;
         }
-
         Ok((columns, num_rows))
     }
-
     fn decode_column(
         &self,
         data: &[u8],
@@ -259,7 +238,6 @@ impl ParquetReader {
     ) -> Result<Vec<Value>, ParquetError> {
         let num_values = col.num_values.min(max_values);
         let mut values = Vec::with_capacity(num_values);
-
         match col.ptype {
             ParquetType::Boolean => {
                 for i in 0..num_values {
@@ -381,7 +359,6 @@ impl ParquetReader {
                 }
             }
         }
-
         Ok(values)
     }
 }
@@ -418,12 +395,10 @@ impl std::error::Error for ParquetError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_parquet_magic() {
         assert_eq!(PARQUET_MAGIC, [b'P', b'A', b'R', b'1']);
     }
-
     #[test]
     fn test_parquet_type_from_u8() {
         assert_eq!(ParquetType::from_u8(0), Some(ParquetType::Boolean));
@@ -431,7 +406,6 @@ mod tests {
         assert_eq!(ParquetType::from_u8(5), Some(ParquetType::Double));
         assert_eq!(ParquetType::from_u8(99), None);
     }
-
     #[test]
     fn test_decode_int32() {
         let reader = ParquetReader::with_defaults();
@@ -445,14 +419,12 @@ mod tests {
             size: 12,
             num_values: 3,
         };
-
         let values = reader.decode_column(&data, &col, 3).unwrap();
         assert_eq!(values.len(), 3);
         assert_eq!(values[0], Value::Integer(1));
         assert_eq!(values[1], Value::Integer(2));
         assert_eq!(values[2], Value::Integer(-1));
     }
-
     #[test]
     fn test_decode_float() {
         let reader = ParquetReader::with_defaults();
@@ -465,7 +437,6 @@ mod tests {
             size: 4,
             num_values: 1,
         };
-
         let values = reader.decode_column(&data, &col, 1).unwrap();
         assert_eq!(values.len(), 1);
         if let Value::Float(f) = values[0] {
@@ -474,7 +445,6 @@ mod tests {
             panic!();
         }
     }
-
     #[test]
     fn test_config_default() {
         let config = ParquetConfig::default();

@@ -107,7 +107,6 @@ fn columns_and_options_survive() {
     assert!(!ddl.contains("__pk_idx_"));
     let ddl = ddl.replace(";\n", "; ");
     assert!(!ddl.contains("created_at"));
-
     let copy = copy(&rt, "t");
     run(&copy, "INSERT INTO t (short, checked) VALUES ('a', 1)");
     for (column, expected) in [
@@ -311,7 +310,6 @@ fn protections_survive_and_only_an_administrator_sees_them() {
         "INSERT INTO t (id, org, email, card) VALUES (1, 'acme', 'ana@x.io', '12345678'), \
          (2, 'other', 'bob@x.io', '12345678'), (20, 'acme', 'eva@x.io', '12345678')",
     );
-
     let as_reader = |rt: &RedDBRuntime, sql: &str| {
         set_current_tenant("acme".to_string());
         set_current_auth_identity("ana".to_string(), Role::Read);
@@ -323,7 +321,6 @@ fn protections_survive_and_only_an_administrator_sees_them() {
     let rows = as_reader(&copy, "SELECT id, email FROM t").expect("");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(plain(rows.result.records[0].get("email")), "a***@x.io");
-
     let ddl = as_reader(&copy, "SHOW CREATE TABLE t").expect("");
     let ddl = plain(ddl.result.records[0].get("ddl"));
     let (notice, statement) = ddl.split_once('\n').expect("");

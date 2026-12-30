@@ -108,13 +108,11 @@ impl LeaseStore {
             prefix: "leases/".to_string(),
         }
     }
-
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         let p = prefix.into();
         self.prefix = if p.ends_with('/') { p } else { format!("{p}/") };
         self
     }
-
     pub fn from_env(backend: Arc<dyn AtomicRemoteBackend>) -> Self {
         let store = Self::new(backend);
         match std::env::var("RED_LEASE_PREFIX") {
@@ -122,7 +120,6 @@ impl LeaseStore {
             _ => store,
         }
     }
-
     pub(crate) fn with_request_limit(self: Arc<Self>, limit: std::time::Duration) -> Arc<Self> {
         match self.backend.with_request_limit(limit) {
             Some(backend) => Arc::new(Self {
@@ -132,7 +129,6 @@ impl LeaseStore {
             None => self,
         }
     }
-
     fn key_for(&self, database_key: &str) -> String {
         if Path::new(database_key).has_root()
             && !Path::new(&self.prefix).has_root()
@@ -146,7 +142,6 @@ impl LeaseStore {
         }
         reddb_file::serverless_writer_lease_key(&self.prefix, database_key)
     }
-
     pub(crate) fn probe_key(&self, database_key: &str) -> String {
         let key = self.key_for(database_key);
         format!(
@@ -154,11 +149,9 @@ impl LeaseStore {
             key.strip_suffix(".lease.json").unwrap_or(&key)
         )
     }
-
     pub fn current(&self, database_key: &str) -> Result<Option<WriterLease>, LeaseError> {
         self.read_lease(database_key)
     }
-
     fn read_lease(&self, database_key: &str) -> Result<Option<WriterLease>, LeaseError> {
         let key = self.key_for(database_key);
         let temp = reddb_file::ServerlessWriterLeaseTempFile::new("read");
@@ -171,7 +164,6 @@ impl LeaseStore {
             .map_err(|err| LeaseError::Backend(BackendError::Transport(err.to_string())))?;
         decode_writer_lease(&bytes).map(Some)
     }
-
     fn current_versioned(&self, database_key: &str) -> Result<Option<VersionedLease>, LeaseError> {
         let key = self.key_for(database_key);
         let before = match self.backend.object_version(&key)? {
@@ -197,7 +189,6 @@ impl LeaseStore {
             version: before,
         }))
     }
-
     pub fn try_acquire(
         &self,
         database_key: &str,
@@ -211,7 +202,6 @@ impl LeaseStore {
             crate::replication::DEFAULT_REPLICATION_TERM,
         )
     }
-
     pub fn try_acquire_for_term(
         &self,
         database_key: &str,
@@ -220,7 +210,6 @@ impl LeaseStore {
         term: u64,
     ) -> Result<WriterLease, LeaseError> {
         let now_ms = crate::utils::now_unix_millis();
-
         let current = self.current_versioned(database_key)?;
         if let Some(c) = &current {
             if term < c.lease.term {
@@ -241,7 +230,6 @@ impl LeaseStore {
             Some(c) => c.lease.generation.saturating_add(1),
             None => 1,
         };
-
         let new_lease = WriterLease {
             database_key: database_key.to_string(),
             holder_id: holder_id.to_string(),
@@ -287,7 +275,6 @@ impl LeaseStore {
             }),
         }
     }
-
     fn acquire_race_error(
         &self,
         database_key: &str,
@@ -318,7 +305,6 @@ impl LeaseStore {
             }),
         }
     }
-
     pub fn refresh(&self, lease: &WriterLease, ttl_ms: u64) -> Result<WriterLease, LeaseError> {
         let now_ms = crate::utils::now_unix_millis();
         let observed = self.current_versioned(&lease.database_key)?;
@@ -359,7 +345,6 @@ impl LeaseStore {
             }),
         }
     }
-
     pub fn refresh_for_term(
         &self,
         lease: &WriterLease,
@@ -375,7 +360,6 @@ impl LeaseStore {
         }
         self.refresh(lease, ttl_ms)
     }
-
     pub fn release(&self, lease: &WriterLease) -> Result<(), LeaseError> {
         let observed = self.current_versioned(&lease.database_key)?;
         match observed {
@@ -406,7 +390,6 @@ impl LeaseStore {
             }),
         }
     }
-
     fn publish_conditional(
         &self,
         lease: &WriterLease,
@@ -433,7 +416,6 @@ fn decode_writer_lease(bytes: &[u8]) -> Result<WriterLease, LeaseError> {
 mod tests {
     use super::*;
     use crate::storage::backend::{AtomicHttpBackend, HttpBackendConfig, LocalBackend, NfsBackend};
-
     fn store() -> LeaseStore {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         LeaseStore::new(Arc::new(LocalBackend)).with_prefix(format!(
@@ -444,7 +426,6 @@ mod tests {
             crate::utils::now_unix_nanos()
         ))
     }
-
     #[test]
     fn the_lease_of_a_file_store_does_not_depend_on_the_start_folder() {
         let shared = "/mnt/b/clusters/dev/data.rdb";
@@ -470,7 +451,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn the_lease_of_an_object_store_keeps_its_place() {
         let config = HttpBackendConfig::new("https://store.example/").with_conditional_writes(true);
@@ -479,7 +459,6 @@ mod tests {
             assert_eq!(store.key_for(key), format!("leases/{key}.lease.json"));
         }
     }
-
     #[test]
     fn first_acquire_assigns_generation_one() {
         let s = store();
@@ -487,7 +466,6 @@ mod tests {
         assert_eq!(lease.generation, 1);
         assert_eq!(lease.holder_id, "writer-a");
     }
-
     #[test]
     fn second_holder_rejected_while_first_alive() {
         let s = store();
@@ -501,7 +479,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn expired_lease_is_poachable() {
         let s = store();
@@ -511,7 +488,6 @@ mod tests {
         assert_eq!(lease.holder_id, "writer-b");
         assert_eq!(lease.generation, 2);
     }
-
     #[test]
     fn release_clears_so_anyone_can_take_again() {
         let s = store();
@@ -521,7 +497,6 @@ mod tests {
         assert_eq!(next.holder_id, "writer-b");
         assert_eq!(next.generation, 1);
     }
-
     #[test]
     fn refresh_extends_expiration_for_same_holder() {
         let s = store();
@@ -531,7 +506,6 @@ mod tests {
         assert_eq!(refreshed.generation, lease.generation);
         assert!(refreshed.expires_at_ms > lease.expires_at_ms);
     }
-
     #[test]
     fn refresh_fails_when_someone_else_owns() {
         let s = store();
@@ -541,7 +515,6 @@ mod tests {
         let err = s.refresh(&lease, 60_000).unwrap_err();
         assert!(matches!(err, LeaseError::Stale { .. }));
     }
-
     #[test]
     fn acquire_stamps_term_onto_lease() {
         let s = store();
@@ -549,7 +522,6 @@ mod tests {
         assert_eq!(lease.term, 7);
         assert_eq!(lease.fencing_token(), (7, 1));
     }
-
     #[test]
     fn legacy_lease_defaults_to_base_term() {
         let s = store();
@@ -557,7 +529,6 @@ mod tests {
         assert_eq!(lease.term, crate::replication::DEFAULT_REPLICATION_TERM);
         assert!(!lease.fenced_by_term(crate::replication::DEFAULT_REPLICATION_TERM));
     }
-
     #[test]
     fn stale_term_contender_is_fenced_even_when_lease_expired() {
         let s = store();
@@ -578,7 +549,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn same_or_higher_term_contender_may_poach_expired_lease() {
         let s = store();
@@ -589,7 +559,6 @@ mod tests {
         assert_eq!(lease.term, 6);
         assert_eq!(lease.generation, 2);
     }
-
     #[test]
     fn refresh_for_term_fails_closed_once_term_advances() {
         let s = store();
@@ -608,7 +577,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn refresh_for_term_succeeds_while_term_holds() {
         let s = store();

@@ -17,13 +17,11 @@ impl IndexScope {
             column: column.into(),
         }
     }
-
     pub fn graph(collection: impl Into<String>) -> Self {
         Self::Graph {
             collection: collection.into(),
         }
     }
-
     pub fn timeseries(series: impl Into<String>) -> Self {
         Self::Timeseries {
             series: series.into(),
@@ -43,51 +41,42 @@ impl IndexRegistry {
             entries: RwLock::new(HashMap::new()),
         }
     }
-
     pub fn register(&self, scope: IndexScope, index: SharedIndex) -> Option<SharedIndex> {
         self.entries
             .write()
             .ok()
             .and_then(|mut map| map.insert(scope, index))
     }
-
     pub fn unregister(&self, scope: &IndexScope) -> Option<SharedIndex> {
         self.entries
             .write()
             .ok()
             .and_then(|mut map| map.remove(scope))
     }
-
     pub fn get(&self, scope: &IndexScope) -> Option<SharedIndex> {
         self.entries
             .read()
             .ok()
             .and_then(|map| map.get(scope).cloned())
     }
-
     pub fn table_index_stats(&self, table: &str, column: &str) -> Option<IndexStats> {
         self.get(&IndexScope::table(table, column))
             .map(|idx| idx.stats())
     }
-
     pub fn graph_index_stats(&self, collection: &str) -> Option<IndexStats> {
         self.get(&IndexScope::graph(collection))
             .map(|idx| idx.stats())
     }
-
     pub fn timeseries_index_stats(&self, series: &str) -> Option<IndexStats> {
         self.get(&IndexScope::timeseries(series))
             .map(|idx| idx.stats())
     }
-
     pub fn len(&self) -> usize {
         self.entries.read().map(|m| m.len()).unwrap_or(0)
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     pub fn snapshot(&self) -> Vec<(IndexScope, IndexStats)> {
         self.entries
             .read()
@@ -98,7 +87,6 @@ impl IndexRegistry {
             })
             .unwrap_or_default()
     }
-
     pub fn clear(&self) {
         if let Ok(mut map) = self.entries.write() {
             map.clear();
@@ -116,13 +104,11 @@ impl Default for IndexRegistry {
 mod tests {
     use super::*;
     use crate::storage::index::{IndexBase, IndexKind, IndexStats};
-
     struct FakeIndex {
         name: String,
         kind: IndexKind,
         stats: IndexStats,
     }
-
     impl FakeIndex {
         fn new(name: &str, kind: IndexKind, distinct: usize) -> Self {
             Self {
@@ -139,7 +125,6 @@ mod tests {
             }
         }
     }
-
     impl IndexBase for FakeIndex {
         fn name(&self) -> &str {
             &self.name
@@ -151,11 +136,9 @@ mod tests {
             self.stats.clone()
         }
     }
-
     fn shared(name: &str, kind: IndexKind, distinct: usize) -> SharedIndex {
         Arc::new(FakeIndex::new(name, kind, distinct))
     }
-
     #[test]
     fn register_and_lookup_table_scope() {
         let reg = IndexRegistry::new();
@@ -164,12 +147,10 @@ mod tests {
             shared("users.email", IndexKind::Hash, 1_000_000),
         );
         assert!(prev.is_none());
-
         let stats = reg.table_index_stats("users", "email").unwrap();
         assert_eq!(stats.distinct_keys, 1_000_000);
         assert_eq!(stats.kind, IndexKind::Hash);
     }
-
     #[test]
     fn register_replaces_existing() {
         let reg = IndexRegistry::new();
@@ -186,7 +167,6 @@ mod tests {
         assert_eq!(stats.distinct_keys, 100);
         assert_eq!(stats.kind, IndexKind::Hash);
     }
-
     #[test]
     fn unregister_removes_entry() {
         let reg = IndexRegistry::new();
@@ -195,13 +175,11 @@ mod tests {
             shared("adjacency", IndexKind::GraphAdjacency, 50),
         );
         assert_eq!(reg.len(), 1);
-
         let removed = reg.unregister(&IndexScope::graph("hosts"));
         assert!(removed.is_some());
         assert_eq!(reg.len(), 0);
         assert!(reg.graph_index_stats("hosts").is_none());
     }
-
     #[test]
     fn multi_scope_registration() {
         let reg = IndexRegistry::new();
@@ -213,12 +191,10 @@ mod tests {
             IndexScope::graph("social"),
             shared("social.adj", IndexKind::GraphAdjacency, 5_000),
         );
-
         assert_eq!(reg.len(), 2);
         assert!(reg.table_index_stats("users", "id").is_some());
         assert!(reg.graph_index_stats("social").is_some());
     }
-
     #[test]
     fn snapshot_returns_all_entries() {
         let reg = IndexRegistry::new();
@@ -230,13 +206,11 @@ mod tests {
             IndexScope::table("a", "y"),
             shared("a.y", IndexKind::Hash, 6),
         );
-
         let snap = reg.snapshot();
         assert_eq!(snap.len(), 2);
         let kinds: Vec<IndexKind> = snap.iter().map(|(_, s)| s.kind).collect();
         assert!(kinds.iter().all(|k| *k == IndexKind::Hash));
     }
-
     #[test]
     fn clear_drops_everything() {
         let reg = IndexRegistry::new();
@@ -247,11 +221,9 @@ mod tests {
         reg.clear();
         assert!(reg.is_empty());
     }
-
     #[test]
     fn concurrent_registration_is_safe() {
         use std::thread;
-
         let reg = Arc::new(IndexRegistry::new());
         let mut handles = vec![];
         for t in 0..4u32 {

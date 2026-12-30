@@ -139,7 +139,6 @@ fn http_request(addr: &str, request: Vec<u8>) -> (u16, String) {
         .expect("");
     stream.write_all(&request).expect("");
     stream.flush().expect("");
-
     let mut response = Vec::new();
     stream.read_to_end(&mut response).expect("");
     let response = String::from_utf8_lossy(&response).into_owned();

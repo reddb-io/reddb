@@ -75,7 +75,6 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     exec(&rt, "QUEUE GROUP CREATE q_tuple workers");
     let (message_id, _delivery_id) =
         enqueue_and_deliver(&rt, "q_tuple", "workers", "worker1", "job-1");
-
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     let res = rt.exec(&format!("QUEUE ACK q_tuple GROUP workers '{message_id}'"));
@@ -86,7 +85,6 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     rt.exec(&format!("QUEUE ACK q_tuple GROUP workers '{message_id_2}'"));
     let after_2 = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(after_2 - after, 0);
-
     clear_current_connection_id();
 }
 
@@ -99,7 +97,6 @@ fn ack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
     exec(&rt, "QUEUE GROUP CREATE q_did workers");
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_did", "workers", "worker1", "job-1");
-
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     rt.exec(&format!(
@@ -107,7 +104,6 @@ fn ack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
     ));
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(after - before, 0);
-
     clear_current_connection_id();
 }
 
@@ -128,7 +124,6 @@ fn ack_with_both_handles_resolves_via_delivery_id_and_ignores_tuple() {
         matches!(row.get("delivery_id"), Some(Value::Text(d)) if d.as_ref() == delivery_id.as_str())
     });
     assert!(!still_pending);
-
     clear_current_connection_id();
 }
 
@@ -149,7 +144,6 @@ fn ack_stale_delivery_id_errors_instead_of_falling_back_to_tuple() {
     ));
     let msg = err.to_string();
     assert!(msg.contains("delivery") && msg.contains(&delivery_id));
-
     clear_current_connection_id();
 }
 
@@ -161,7 +155,6 @@ fn nack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     exec(&rt, "CREATE QUEUE q_nack_tuple MAX_ATTEMPTS 5");
     exec(&rt, "QUEUE GROUP CREATE q_nack_tuple workers");
     let (message_id, _) = enqueue_and_deliver(&rt, "q_nack_tuple", "workers", "worker1", "job-1");
-
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     rt.exec(&format!(
@@ -169,7 +162,6 @@ fn nack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     ));
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(after - before, 1);
-
     clear_current_connection_id();
 }
 
@@ -182,7 +174,6 @@ fn nack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
     exec(&rt, "QUEUE GROUP CREATE q_nack_did workers");
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_nack_did", "workers", "worker1", "job-1");
-
     let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     rt.exec(&format!(
@@ -190,7 +181,6 @@ fn nack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
     ));
     let after = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     assert_eq!(after - before, 0);
-
     clear_current_connection_id();
 }
 
@@ -210,7 +200,6 @@ fn nack_stale_delivery_id_errors() {
         "QUEUE NACK q_nack_stale WITH delivery_id = '{delivery_id}'"
     ));
     assert!(err.to_string().contains("delivery"));
-
     clear_current_connection_id();
 }
 
@@ -221,9 +210,7 @@ fn ack_nack_refuses_when_neither_handle_supplied() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE q_refuse");
     exec(&rt, "QUEUE GROUP CREATE q_refuse workers");
-
     assert!(rt.execute_query("QUEUE ACK q_refuse").is_err());
     assert!(rt.execute_query("QUEUE NACK q_refuse").is_err());
-
     clear_current_connection_id();
 }

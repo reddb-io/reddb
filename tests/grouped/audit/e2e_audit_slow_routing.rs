@@ -21,7 +21,6 @@ fn embedded_databases_with_the_same_file_name_have_separate_audit_logs() {
     let a = open(first.path());
     let b = open(second.path());
     assert_ne!(a.audit_log().path(), b.audit_log().path());
-
     for (rt, action) in [(&a, "test/first"), (&b, "test/second")] {
         rt.audit_log()
             .record(action, "operator", "db", "ok", reddb::json::Value::Null);
@@ -46,7 +45,6 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
     let options = RedDBOptions::persistent(data.path()).with_layout(StorageLayout::Performance);
     let (_, paths) = options.resolve_tiered_layout().unwrap();
     let rt = RedDBRuntime::with_options(options).expect("");
-
     let audit_path = paths
         .audit_log_destination
         .file_path()
@@ -60,7 +58,6 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
         .to_path_buf();
     assert!(slow_path.exists());
     assert!(slow_path.ends_with("logs/slow.log"));
-
     assert!(rt.audit_log().wait_idle(Duration::from_secs(2)));
     assert!(audit_path.exists());
     assert!(audit_path.ends_with("logs/audit.log"));

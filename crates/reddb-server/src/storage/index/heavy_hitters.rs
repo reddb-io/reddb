@@ -18,7 +18,6 @@ impl HeavyHitters {
     pub fn new(name: impl Into<String>) -> Self {
         Self::with_params(name, DEFAULT_K, 1000, 5)
     }
-
     pub fn with_params(
         name: impl Into<String>,
         k: usize,
@@ -33,18 +32,15 @@ impl HeavyHitters {
             total_observed: 0,
         }
     }
-
     pub fn observe(&mut self, key: &[u8]) {
         self.observe_n(key, 1);
     }
-
     pub fn observe_n(&mut self, key: &[u8], count: u64) {
         if count == 0 {
             return;
         }
         self.cms.add(key, count);
         self.total_observed = self.total_observed.saturating_add(count);
-
         let estimate = self.cms.estimate(key);
         let mut kept: Vec<(u64, Vec<u8>)> = self
             .top
@@ -57,7 +53,6 @@ impl HeavyHitters {
         kept.truncate(self.k);
         self.top = kept.into_iter().map(Reverse).collect();
     }
-
     pub fn top_k(&self) -> Vec<(Vec<u8>, u64)> {
         let mut out: Vec<(u64, Vec<u8>)> = self
             .top
@@ -67,26 +62,21 @@ impl HeavyHitters {
         out.sort_by_key(|b| std::cmp::Reverse(b.0));
         out.into_iter().map(|(c, k)| (k, c)).collect()
     }
-
     pub fn estimate(&self, key: &[u8]) -> u64 {
         self.cms.estimate(key)
     }
-
     pub fn total_observed(&self) -> u64 {
         self.total_observed
     }
-
     pub fn relative_frequency(&self, key: &[u8]) -> f64 {
         if self.total_observed == 0 {
             return 0.0;
         }
         self.estimate(key) as f64 / self.total_observed as f64
     }
-
     pub fn k(&self) -> usize {
         self.k
     }
-
     pub fn clear(&mut self) {
         self.cms.clear();
         self.top.clear();
@@ -98,11 +88,9 @@ impl IndexBase for HeavyHitters {
     fn name(&self) -> &str {
         &self.name
     }
-
     fn kind(&self) -> IndexKind {
         IndexKind::HeavyHitters
     }
-
     fn stats(&self) -> IndexStats {
         IndexStats {
             entries: self.total_observed as usize,
@@ -118,7 +106,6 @@ impl IndexBase for HeavyHitters {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn observes_and_tracks_top_k() {
         let mut hh = HeavyHitters::with_params("test", 3, 256, 4);
@@ -134,7 +121,6 @@ mod tests {
         for _ in 0..1 {
             hh.observe(b"delta");
         }
-
         let top = hh.top_k();
         assert_eq!(top.len(), 3);
         assert_eq!(top[0].0, b"alpha".to_vec());
@@ -143,7 +129,6 @@ mod tests {
         assert!(top[1].1 >= 50);
         assert_eq!(top[2].0, b"charlie".to_vec());
     }
-
     #[test]
     fn estimate_never_underestimates() {
         let mut hh = HeavyHitters::with_params("test", 8, 1024, 4);
@@ -154,7 +139,6 @@ mod tests {
             assert!(hh.estimate(&i.to_be_bytes()) >= 1);
         }
     }
-
     #[test]
     fn relative_frequency_scales_with_total() {
         let mut hh = HeavyHitters::new("t");
@@ -169,7 +153,6 @@ mod tests {
         assert!(hot > cold);
         assert!(hot >= 0.75);
     }
-
     #[test]
     fn skewed_distribution_surfaces_hot_keys() {
         let mut hh = HeavyHitters::with_params("t", 5, 4096, 5);
@@ -191,7 +174,6 @@ mod tests {
         assert!(top_keys.contains(&b"hotB".as_ref()));
         assert!(top_keys.contains(&b"hotC".as_ref()));
     }
-
     #[test]
     fn observe_n_is_equivalent_to_looped_observe() {
         let mut a = HeavyHitters::with_params("a", 4, 512, 4);
@@ -203,7 +185,6 @@ mod tests {
         assert_eq!(a.estimate(b"bulk"), b.estimate(b"bulk"));
         assert_eq!(a.total_observed(), b.total_observed());
     }
-
     #[test]
     fn clear_resets_state() {
         let mut hh = HeavyHitters::new("t");
@@ -213,7 +194,6 @@ mod tests {
         assert!(hh.top_k().is_empty());
         assert_eq!(hh.estimate(b"x"), 0);
     }
-
     #[test]
     fn stats_surface_totals_and_kind() {
         let mut hh = HeavyHitters::with_params("t", 4, 256, 3);
@@ -225,7 +205,6 @@ mod tests {
         assert_eq!(s.kind, IndexKind::HeavyHitters);
         assert!(s.distinct_keys <= 4);
     }
-
     #[test]
     fn zero_count_observation_is_noop() {
         let mut hh = HeavyHitters::new("t");

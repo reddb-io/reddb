@@ -77,7 +77,6 @@ impl SignerRegistry {
         }
         reg
     }
-
     pub fn from_persisted_parts(
         allowed: Vec<[u8; SIGNER_PUBKEY_LEN]>,
         history: Vec<SignerHistoryEntry>,
@@ -87,29 +86,23 @@ impl SignerRegistry {
             history,
         }
     }
-
     pub fn allowed(&self) -> impl Iterator<Item = &[u8; SIGNER_PUBKEY_LEN]> {
         self.allowed.iter()
     }
-
     pub fn allowed_len(&self) -> usize {
         self.allowed.len()
     }
-
     pub fn history(&self) -> &[SignerHistoryEntry] {
         &self.history
     }
-
     pub fn is_allowed(&self, pubkey: &[u8; SIGNER_PUBKEY_LEN]) -> bool {
         self.allowed.contains(pubkey)
     }
-
     pub fn ever_added(&self, pubkey: &[u8; SIGNER_PUBKEY_LEN]) -> bool {
         self.history
             .iter()
             .any(|e| e.action == SignerHistoryAction::Add && &e.pubkey == pubkey)
     }
-
     pub fn add_signer(
         &mut self,
         pubkey: [u8; SIGNER_PUBKEY_LEN],
@@ -127,7 +120,6 @@ impl SignerRegistry {
         });
         true
     }
-
     pub fn revoke_signer(
         &mut self,
         pubkey: &[u8; SIGNER_PUBKEY_LEN],
@@ -170,7 +162,6 @@ pub fn verify_insert(
     }
     let pubkey_bytes = fields.signer_pubkey.unwrap();
     let sig_bytes = fields.signature.unwrap();
-
     let pubkey_arr: [u8; SIGNER_PUBKEY_LEN] = pubkey_bytes
         .try_into()
         .map_err(|_| SignedWriteError::MalformedSignerPubkey)?;
@@ -180,7 +171,6 @@ pub fn verify_insert(
     let sig_arr: [u8; SIGNATURE_LEN] = sig_bytes
         .try_into()
         .map_err(|_| SignedWriteError::MalformedSignature)?;
-
     if !registry.is_allowed(&pubkey_arr) {
         return Err(if registry.ever_added(&pubkey_arr) {
             SignedWriteError::RevokedSigner { pubkey: pubkey_arr }
@@ -191,7 +181,6 @@ pub fn verify_insert(
     let vk = VerifyingKey::from_bytes(&pubkey_arr)
         .map_err(|_| SignedWriteError::MalformedSignerPubkey)?;
     let signature = Signature::from_bytes(&sig_arr);
-
     vk.verify(canonical_payload, &signature)
         .map_err(|_| SignedWriteError::InvalidSignature)
 }
@@ -212,15 +201,12 @@ pub fn reverify_row(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-
     fn fixed_signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
-
     fn pubkey_bytes(sk: &SigningKey) -> [u8; SIGNER_PUBKEY_LEN] {
         sk.verifying_key().to_bytes()
     }
-
     #[test]
     fn from_initial_seeds_history_and_allowed_set() {
         let sk_a = fixed_signing_key(1);
@@ -239,7 +225,6 @@ mod tests {
                 && h.actor == "@system/create-collection"
                 && h.ts_unix_ms == 10));
     }
-
     #[test]
     fn add_signer_is_idempotent() {
         let sk = fixed_signing_key(7);
@@ -249,7 +234,6 @@ mod tests {
         assert!(!reg.add_signer(pk, "alice-again", 2));
         assert_eq!(reg.history().len(), 1);
     }
-
     #[test]
     fn revoke_signer_records_history_and_blocks_future_inserts() {
         let sk = fixed_signing_key(3);
@@ -263,7 +247,6 @@ mod tests {
         assert_eq!(reg.history()[1].action, SignerHistoryAction::Revoke);
         assert!(!reg.revoke_signer(&pk, "bob-admin", 200));
     }
-
     #[test]
     fn missing_fields_lists_both_missing() {
         let reg = SignerRegistry::default();
@@ -276,7 +259,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn missing_signature_only_is_reported() {
         let sk = fixed_signing_key(5);
@@ -297,7 +279,6 @@ mod tests {
                 if fields == &vec![RESERVED_SIGNATURE_COL]
         ));
     }
-
     #[test]
     fn unknown_signer_rejected() {
         let sk_allowed = fixed_signing_key(1);
@@ -317,7 +298,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SignedWriteError::UnknownSigner { pubkey: pk });
     }
-
     #[test]
     fn revoked_signer_distinguished_from_unknown() {
         let sk = fixed_signing_key(9);
@@ -337,7 +317,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SignedWriteError::RevokedSigner { pubkey: pk });
     }
-
     #[test]
     fn valid_signature_accepted() {
         let sk = fixed_signing_key(4);
@@ -355,7 +334,6 @@ mod tests {
         )
         .unwrap();
     }
-
     #[test]
     fn tampered_payload_rejected_as_invalid_signature() {
         let sk = fixed_signing_key(6);
@@ -374,7 +352,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SignedWriteError::InvalidSignature);
     }
-
     #[test]
     fn malformed_signature_length() {
         let sk = fixed_signing_key(8);
@@ -391,7 +368,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SignedWriteError::MalformedSignature);
     }
-
     #[test]
     fn malformed_signer_pubkey_length() {
         let reg = SignerRegistry::default();
@@ -406,14 +382,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, SignedWriteError::MalformedSignerPubkey);
     }
-
     #[test]
     fn past_record_re_verifies_after_signer_revoked() {
         let sk = fixed_signing_key(11);
         let pk = pubkey_bytes(&sk);
         let payload = b"committed-row";
         let sig = sk.sign(payload).to_bytes();
-
         let mut reg = SignerRegistry::from_initial(&[pk], "@system", 0);
         verify_insert(
             &reg,
@@ -437,7 +411,6 @@ mod tests {
         assert_eq!(blocked, SignedWriteError::RevokedSigner { pubkey: pk });
         reverify_row(&pk, &sig, payload).unwrap();
     }
-
     #[test]
     fn error_display_strings_are_stable() {
         assert_eq!(

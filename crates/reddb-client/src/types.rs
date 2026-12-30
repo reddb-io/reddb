@@ -14,19 +14,15 @@ impl JsonValue {
     pub fn null() -> Self {
         JsonValue::Null
     }
-
     pub fn bool(b: bool) -> Self {
         JsonValue::Bool(b)
     }
-
     pub fn number(n: impl Into<f64>) -> Self {
         JsonValue::Number(n.into())
     }
-
     pub fn string(s: impl Into<String>) -> Self {
         JsonValue::String(s.into())
     }
-
     pub fn object<I, K>(entries: I) -> Self
     where
         I: IntoIterator<Item = (K, JsonValue)>,
@@ -34,21 +30,18 @@ impl JsonValue {
     {
         JsonValue::Object(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
-
     pub fn array<I>(items: I) -> Self
     where
         I: IntoIterator<Item = JsonValue>,
     {
         JsonValue::Array(items.into_iter().collect())
     }
-
     pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
         match self {
             JsonValue::Object(entries) => Some(entries.as_slice()),
             _ => None,
         }
     }
-
     pub fn to_json_string(&self) -> String {
         let mut out = String::new();
         write_json(self, &mut out);
@@ -137,17 +130,14 @@ impl<'a> ListOptions<'a> {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn filter(mut self, filter: &'a str) -> Self {
         self.filter = Some(filter);
         self
     }
-
     pub fn order_by(mut self, order_by: &'a str) -> Self {
         self.order_by = Some(order_by);
         self
     }
-
     pub fn limit(mut self, limit: u64) -> Self {
         self.limit = Some(limit);
         self
@@ -371,7 +361,6 @@ pub struct BulkInsertResult {
 mod query_envelope_tests {
     use super::{json_to_value_out, QueryResult, ValueOut};
     use serde_json::json;
-
     #[test]
     fn numbers_that_json_cannot_hold_are_numbers() {
         let text = |text: &str| ValueOut::String(text.to_string());
@@ -408,7 +397,6 @@ mod query_envelope_tests {
         let nan = json_to_value_out(&json!({"$float": "NaN"}));
         assert!(matches!(nan, ValueOut::Float(number) if number.is_nan()));
     }
-
     #[test]
     fn a_document_that_looks_like_a_number_stays_a_document() {
         for json in [
@@ -423,7 +411,6 @@ mod query_envelope_tests {
             assert_eq!(json_to_value_out(&json), ValueOut::String(json.to_string()));
         }
     }
-
     #[test]
     fn canonical_dml_retains_verb_and_affected_count() {
         let result = QueryResult::from_envelope(json!({
@@ -434,7 +421,6 @@ mod query_envelope_tests {
         assert_eq!(result.statement, "insert");
         assert_eq!(result.affected, 1);
     }
-
     #[test]
     fn canonical_select_uses_verb_instead_of_result_model() {
         let result = QueryResult::from_envelope(json!({
@@ -445,7 +431,6 @@ mod query_envelope_tests {
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.affected, 0);
     }
-
     #[test]
     fn legacy_summary_keeps_its_verb_and_affected_count() {
         let result = QueryResult::from_envelope(json!({"statement": "delete", "affected": 2}));

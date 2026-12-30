@@ -91,7 +91,6 @@ fn user_lifecycle_paths_emit_allowed_and_denied_events() {
     let actor = UserId::platform("admin");
     let ctx = actor_ctx(&actor);
     let ledger = CapturingLedger::default();
-
     store
         .create_user_with_control_events(
             "alice",
@@ -149,7 +148,6 @@ fn user_lifecycle_paths_emit_allowed_and_denied_events() {
     store
         .delete_user_with_control_events("alice", &ctx, &ledger, ControlEventConfig::default())
         .expect("");
-
     let events = ledger.events();
     assert!(events
         .iter()
@@ -182,9 +180,7 @@ fn bootstrap_emits_single_system_user_create_event() {
     let store = store();
     let ledger = Arc::new(CapturingLedger::default());
     store.configure_control_events(ledger.clone(), ControlEventConfig::default());
-
     store.bootstrap("root", "secret").expect("");
-
     let events = ledger.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].actor_kind, "system");
@@ -202,7 +198,6 @@ fn emitted_user_events_never_store_raw_password_or_plaintext_api_key() {
     let actor = UserId::platform("admin");
     let ctx = actor_ctx(&actor);
     let ledger = CapturingLedger::default();
-
     store
         .create_user_with_control_events(
             "alice",
@@ -233,7 +228,6 @@ fn emitted_user_events_never_store_raw_password_or_plaintext_api_key() {
             ControlEventConfig::default(),
         )
         .expect("");
-
     for event in ledger.events() {
         if let Some(password) = event.fields.get("password") {
             assert!(!matches!(password, Sensitivity::Raw(_)));
@@ -249,7 +243,6 @@ fn emitted_user_events_never_store_raw_password_or_plaintext_api_key() {
             }
         }
     }
-
     let events = ledger.events();
     let api_event = events
         .iter()
@@ -266,7 +259,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
     let actor = UserId::platform("admin");
     let ctx = actor_ctx(&actor);
     let ledger = FailingLedger;
-
     let create_store = store();
     create_store
         .create_user_with_control_events(
@@ -279,7 +271,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         )
         .expect_err("failing ledger rejects create");
     assert!(create_store.get_user(None, "alice").is_none());
-
     let update_store = store();
     update_store
         .create_user("alice", "secret", Role::Admin)
@@ -298,7 +289,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         update_store.get_user(None, "alice").expect("").role,
         Role::Admin
     );
-
     let disable_store = store();
     disable_store
         .create_user("alice", "secret", Role::Admin)
@@ -307,7 +297,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         .disable_user("alice", &ctx, &ledger, compliance_config())
         .expect_err("failing ledger rejects disable");
     assert!(disable_store.get_user(None, "alice").expect("").enabled);
-
     let delete_store = store();
     delete_store
         .create_user("alice", "secret", Role::Admin)
@@ -319,7 +308,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         .expect_err("failing ledger rejects delete");
     assert!(delete_store.get_user(None, "alice").is_some());
     assert_eq!(delete_store.user_attributes(&alice).groups, ["staff"]);
-
     let api_create_store = store();
     api_create_store
         .create_user("alice", "secret", Role::Admin)
@@ -339,7 +327,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         .expect("")
         .api_keys
         .is_empty());
-
     let api_revoke_store = store();
     api_revoke_store
         .create_user("alice", "secret", Role::Admin)
@@ -351,7 +338,6 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         .revoke_api_key_with_control_events(&key.key, &ctx, &ledger, compliance_config())
         .expect_err("failing ledger rejects api key revoke");
     assert!(api_revoke_store.validate_token_full(&key.key).is_some());
-
     let bootstrap_store = store();
     bootstrap_store
         .bootstrap_with_control_events("root", "secret", &ctx, &ledger, compliance_config())

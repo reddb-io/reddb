@@ -23,12 +23,10 @@ fn minimal_tier_defaults_all_toggles_off() {
         return;
     }
     let (_rt, _path) = open_at_layout("minimal", StorageLayout::Minimal);
-
     assert!(!meta_json_sidecar_enabled());
     assert!(!seqn_journal_enabled());
     assert!(!shm_provisioning_enabled());
     assert!(!fold_dwb_into_wal_enabled());
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     assert_eq!(audit, LogDestination::Stderr);
     assert_eq!(slow, LogDestination::Stderr);
@@ -40,13 +38,11 @@ fn standard_tier_provisions_shm_only() {
         return;
     }
     let (_rt, _path) = open_at_layout("standard", StorageLayout::Standard);
-
     assert!(!meta_json_sidecar_enabled());
     assert!(!seqn_journal_enabled());
     assert!(shm_provisioning_enabled());
     assert!(!fold_dwb_into_wal_enabled());
     assert_eq!(seqn_journal_retention(), OPT_IN_METADATA_JOURNAL_RETENTION);
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     assert_eq!(audit, LogDestination::Stderr);
     assert_eq!(slow, LogDestination::Stderr);
@@ -58,11 +54,9 @@ fn performance_tier_routes_logs_to_file() {
         return;
     }
     let (_rt, _path) = open_at_layout("performance", StorageLayout::Performance);
-
     assert!(shm_provisioning_enabled());
     assert!(!meta_json_sidecar_enabled());
     assert!(!seqn_journal_enabled());
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     let audit_path = audit.file_path().expect("");
     let slow_path = slow.file_path().expect("");
@@ -78,13 +72,11 @@ fn max_tier_enables_all_toggles() {
         return;
     }
     let (_rt, _path) = open_at_layout("max", StorageLayout::Max);
-
     assert!(meta_json_sidecar_enabled());
     assert!(seqn_journal_enabled());
     assert!(shm_provisioning_enabled());
     assert!(fold_dwb_into_wal_enabled());
     assert_eq!(seqn_journal_retention(), DEFAULT_METADATA_JOURNAL_RETENTION);
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     assert!(matches!(audit, LogDestination::File(_)));
     assert!(matches!(slow, LogDestination::File(_)));
@@ -109,7 +101,6 @@ fn layout_overrides_win_over_tier_default() {
         .with_layout(StorageLayout::Performance)
         .with_layout_overrides(overrides);
     let _rt = RedDBRuntime::with_options(options).expect("");
-
     let (audit, slow) = tier_wiring::current_log_destinations();
     assert_eq!(audit, LogDestination::Syslog);
     assert_eq!(slow, LogDestination::Syslog);

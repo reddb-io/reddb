@@ -104,7 +104,6 @@ fn post_query_once_with_commit_policy(
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -113,7 +112,6 @@ fn post_query_once_with_commit_policy(
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     handle.join().expect("").expect("");
-
     let (head, body) = response.split_once("\r\n\r\n").expect("");
     let status = head
         .lines()
@@ -129,7 +127,6 @@ fn scrape_metrics(runtime: &RedDBRuntime) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     let handle = thread::spawn(move || server.serve_one_on(listener));
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -187,14 +184,12 @@ fn legacy_slot_registrations_survive_restart_with_a_timeline_file() {
 #[test]
 fn primary_persists_reddb_file_replication_slot_catalog() {
     let data_path = temp_data_path("primary_replica_slot_catalog");
-
     {
         let primary = PrimaryReplication::new(Some(&data_path));
         primary.register_replica("replica-a".to_string());
         primary.note_replica_pull("replica-a", 12);
         primary.ack_replica_lsn("replica-a", 10, 8);
     }
-
     let catalog_path = PrimaryReplication::slot_catalog_path_for(&data_path);
     let catalog = reddb_file::ReplicationSlotCatalog::read_from_path(&catalog_path).expect("");
     let slot = catalog
@@ -214,7 +209,6 @@ fn primary_runtime_slot_catalog_write_survives_atomic_crash_points() {
     if std::env::var(SLOT_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -222,7 +216,6 @@ fn primary_runtime_slot_catalog_write_survives_atomic_crash_points() {
         "atomic_after_dir_sync",
     ] {
         let data_path = temp_data_path(&format!("primary_replica_slot_runtime_crash_{point}"));
-
         {
             let primary = PrimaryReplication::new(Some(&data_path));
             primary.register_replica("replica-a".to_string());
@@ -230,7 +223,6 @@ fn primary_runtime_slot_catalog_write_survives_atomic_crash_points() {
         }
         let catalog_path = PrimaryReplication::slot_catalog_path_for(&data_path);
         let initial = reddb_file::ReplicationSlotCatalog::read_from_path(&catalog_path).expect("");
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("primary_runtime_slot_catalog_crash_child")
@@ -241,7 +233,6 @@ fn primary_runtime_slot_catalog_write_survives_atomic_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let catalog = reddb_file::ReplicationSlotCatalog::read_from_path(&catalog_path).expect("");
         let slot = catalog
             .slots
@@ -253,7 +244,6 @@ fn primary_runtime_slot_catalog_write_survives_atomic_crash_points() {
         if slot.confirmed_flush_lsn == 8 {
             assert_eq!(catalog, initial);
         }
-
         let reopened = PrimaryReplication::new(Some(&data_path));
         let resume = reopened.register_replica("replica-a".to_string());
         assert!(resume == 8 || resume == 80);
@@ -274,14 +264,12 @@ fn primary_runtime_slot_catalog_crash_child() -> ExitCode {
 #[test]
 fn primary_can_reopen_slots_from_binary_catalog_without_legacy_json() {
     let data_path = temp_data_path("primary_replica_slot_catalog_binary_only");
-
     {
         let primary = PrimaryReplication::new(Some(&data_path));
         primary.register_replica("replica-a".to_string());
         primary.ack_replica_lsn("replica-a", 17, 13);
     }
     fs::remove_file(PrimaryReplication::slot_path_for(&data_path)).expect("");
-
     let reopened = PrimaryReplication::new(Some(&data_path));
     let slot = reopened
         .slot_snapshots()
@@ -296,7 +284,6 @@ fn primary_can_reopen_slots_from_binary_catalog_without_legacy_json() {
 #[test]
 fn primary_falls_back_to_legacy_slots_when_binary_catalog_is_corrupt() {
     let data_path = temp_data_path("primary_replica_slot_catalog_corrupt_binary");
-
     {
         let primary = PrimaryReplication::new(Some(&data_path));
         primary.register_replica("replica-a".to_string());
@@ -307,7 +294,6 @@ fn primary_falls_back_to_legacy_slots_when_binary_catalog_is_corrupt() {
         b"corrupt redslots",
     )
     .expect("");
-
     let reopened = PrimaryReplication::new(Some(&data_path));
     let slot = reopened
         .slot_snapshots()
@@ -322,14 +308,12 @@ fn primary_falls_back_to_legacy_slots_when_binary_catalog_is_corrupt() {
 #[test]
 fn primary_runtime_materializes_reddb_file_wal_segments_for_commits() {
     let data_path = temp_data_path("primary_replica_redwal_runtime");
-
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("");
     runtime.exec("INSERT INTO redwal_items (id, name) VALUES (1, 'alpha')");
     runtime.exec("INSERT INTO redwal_items (id, name) VALUES (2, 'beta')");
-
     let head_lsn = runtime.primary_logical_head_lsn();
     assert!(head_lsn >= 2);
     runtime
@@ -355,12 +339,10 @@ fn http_mutation_ack_n_commit_policy_fails_closed_without_replica_ack() {
         ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
     ]);
     let data_path = temp_data_path("primary_replica_http_ack_n_timeout");
-
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("");
-
     let (status, body) = post_query_once(
         &runtime,
         "INSERT INTO ack_items (id, name) VALUES (1, 'alpha')",
@@ -379,12 +361,10 @@ fn http_request_commit_policy_can_strengthen_and_wait_for_ack() {
         ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
     ]);
     let data_path = temp_data_path("primary_replica_http_request_ack_n_timeout");
-
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("");
-
     let (status, body) = post_query_once_with_commit_policy(
         &runtime,
         "INSERT INTO request_ack_items (id, name) VALUES (1, 'alpha')",
@@ -399,7 +379,6 @@ fn http_request_commit_policy_rejects_weaker_than_floor() {
     let _env_lock = env_lock().lock().expect("");
     let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
     let runtime = RedDBRuntime::in_memory().expect("");
-
     let (status, body) = post_query_once_with_commit_policy(
         &runtime,
         "INSERT INTO request_floor_items (id, name) VALUES (1, 'alpha')",
@@ -412,7 +391,6 @@ fn http_request_commit_policy_rejects_weaker_than_floor() {
 #[test]
 fn primary_runtime_writes_redwal_to_promoted_timeline() {
     let data_path = temp_data_path("primary_replica_redwal_promoted_timeline");
-
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
@@ -426,10 +404,8 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("");
-
     let promoted_plan = runtime.primary_replica_file_plan().expect("");
     assert_eq!(promoted_plan.timeline, reddb_file::TimelineId(2));
-
     runtime.exec("INSERT INTO promoted_wal_items (id, name) VALUES (2, 'after')");
     let head_lsn = runtime.primary_logical_head_lsn();
     runtime
@@ -446,7 +422,6 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         .records
         .iter()
         .any(|record| record.lsn == head_lsn));
-
     let initial_plan = reddb_file::PrimaryReplicaFilePlan::new(
         reddb_server::replication::primary::PrimaryReplication::primary_replica_root_for(
             &data_path,
@@ -466,10 +441,8 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
 #[test]
 fn runtime_reports_primary_replica_wal_retention_plan_from_slot_catalog() {
     let data_path = temp_data_path("primary_replica_wal_retention_plan");
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let plan = runtime.primary_replica_file_plan().expect("");
-
     let mut catalog = reddb_file::ReplicationSlotCatalog::new(reddb_file::TimelineId::initial());
     catalog
         .upsert(reddb_file::ReplicationSlot::new(
@@ -479,11 +452,9 @@ fn runtime_reports_primary_replica_wal_retention_plan_from_slot_catalog() {
         ))
         .expect("");
     catalog.write_to_path(plan.slots_path()).expect("");
-
     let wal_path = plan.wal_segment_path(0);
     fs::create_dir_all(wal_path.parent().expect("")).expect("");
     fs::write(&wal_path, b"segment").expect("");
-
     let retention = runtime
         .primary_replica_wal_retention_plan()
         .expect("")
@@ -492,7 +463,6 @@ fn runtime_reports_primary_replica_wal_retention_plan_from_slot_catalog() {
     assert_eq!(retention.retained_bytes_before_prune, 7);
     assert_eq!(retention.retained_bytes_after_prune, 7);
     assert!(retention.removable_segments.is_empty());
-
     let pruned = runtime
         .prune_primary_replica_wal_segments()
         .expect("")
@@ -506,7 +476,6 @@ fn runtime_reports_primary_replica_wal_retention_plan_from_slot_catalog() {
 #[test]
 fn metrics_exports_primary_replica_wal_retention_plan() {
     let data_path = temp_data_path("primary_replica_wal_retention_metrics");
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let plan = runtime.primary_replica_file_plan().expect("");
     let mut catalog = reddb_file::ReplicationSlotCatalog::new(reddb_file::TimelineId::initial());
@@ -521,7 +490,6 @@ fn metrics_exports_primary_replica_wal_retention_plan() {
     let wal_path = plan.wal_segment_path(0);
     fs::create_dir_all(wal_path.parent().expect("")).expect("");
     fs::write(&wal_path, b"segment").expect("");
-
     let metrics = scrape_metrics(&runtime);
     assert!(metrics.contains("reddb_primary_replica_wal_retained_bytes 7"));
     assert!(metrics.contains("reddb_primary_replica_wal_retained_after_prune_bytes 7"));
@@ -533,14 +501,12 @@ fn metrics_exports_primary_replica_wal_retention_plan() {
 #[test]
 fn metrics_surfaces_primary_replica_wal_retention_errors() {
     let data_path = temp_data_path("primary_replica_wal_retention_metrics_error");
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let path = runtime.primary_replica_timeline_history_path().expect("");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("");
     }
     fs::write(&path, b"corrupt timeline history").expect("");
-
     let metrics = scrape_metrics(&runtime);
     assert!(metrics.contains("reddb_primary_replica_wal_retention_error 1"));
 }
@@ -548,7 +514,6 @@ fn metrics_surfaces_primary_replica_wal_retention_errors() {
 #[test]
 fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
     let data_path = temp_data_path("primary_replica_wal_prune_on_ack");
-
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
@@ -563,7 +528,6 @@ fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
         segment_bytes.push(fs::metadata(path).expect("").len());
     }
     let retained_before: u64 = segment_bytes.iter().sum();
-
     let pinned = runtime
         .ack_primary_replica_lsn_and_prune("replica-a", 0, 0, 0, 0)
         .expect("")
@@ -572,13 +536,11 @@ fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
     assert_eq!(pinned.retained_bytes_before_prune, retained_before);
     assert_eq!(pinned.retained_bytes_after_prune, retained_before);
     assert!(pinned.removed_segments.is_empty());
-
     let ack_lsn = 18 * plan.segment_bytes;
     let pruned = runtime
         .ack_primary_replica_lsn_and_prune("replica-a", ack_lsn, ack_lsn, 0, 0)
         .expect("")
         .expect("");
-
     assert_eq!(pruned.oldest_required_lsn, Some(ack_lsn));
     assert_eq!(pruned.retained_bytes_before_prune, retained_before);
     assert_eq!(

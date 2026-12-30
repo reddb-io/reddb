@@ -494,7 +494,6 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
             );
             let expected = usize::from(admits_ana);
             let writer = |work: &dyn Fn()| as_user("writer", Role::Write, work);
-
             let rows = ok(&runtime, "writer", "SELECT name FROM t");
             assert!(!rows.contains("Boss"));
             assert_eq!(rows.contains("Ana"), admits_ana);
@@ -523,7 +522,6 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
             assert!(run(&runtime, "writer", &insert).is_err());
             let all = without_policies(&runtime, "SELECT * FROM t");
             assert!(all.contains("Boss") && !all.contains("Copy"));
-
             ok(&runtime, "admin", "ALTER TABLE t ENABLE EVENTS TO changes");
             let sent = as_user("admin", Role::Admin, || {
                 runtime.execute_query("EVENTS BACKFILL t TO changes")
@@ -558,7 +556,6 @@ fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
 fn b846_no_policy_admits_a_document_that_cannot_be_read() {
     use crate::runtime::rls_injection::entity_passes_rls_action;
     use crate::storage::EntityData;
-
     let runtime = setup_documents(false);
     let manager = runtime.db().store().get_collection("t").expect("");
     let mut document = None;
@@ -710,7 +707,6 @@ fn b911_a_policy_that_joins_a_view_admits_only_its_rows() {
         ids.sort_unstable();
         ids
     };
-
     let (runtime, _auth) = setup_auth_runtime();
     for statement in [
         "CREATE TABLE base (o_id INT, n INT)",

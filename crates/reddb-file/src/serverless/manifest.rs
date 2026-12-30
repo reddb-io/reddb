@@ -24,7 +24,6 @@ impl ServerlessManifestEntry {
             content_hash: ServerlessContentHash::ZERO,
         }
     }
-
     pub fn from_bytes(
         kind: ServerlessPackKind,
         relative_path: impl Into<PathBuf>,
@@ -38,7 +37,6 @@ impl ServerlessManifestEntry {
             content_hash: ServerlessContentHash::from_bytes(payload),
         }
     }
-
     pub fn with_content_hash(mut self, content_hash: ServerlessContentHash) -> Self {
         self.content_hash = content_hash;
         self
@@ -60,7 +58,6 @@ impl ServerlessManifest {
             entries: Vec::new(),
         }
     }
-
     pub fn push(&mut self, entry: ServerlessManifestEntry) {
         self.entries.push(entry);
         self.entries.sort_by_key(|entry| {
@@ -70,15 +67,12 @@ impl ServerlessManifest {
             )
         });
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes(path, &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SERVERLESS_MANIFEST_MAGIC);
@@ -97,7 +91,6 @@ impl ServerlessManifest {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes)?;
         let mut cursor = 0usize;

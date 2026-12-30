@@ -34,11 +34,9 @@ impl SegmentState {
     pub fn is_writable(&self) -> bool {
         matches!(self, Self::Growing)
     }
-
     pub fn is_queryable(&self) -> bool {
         !matches!(self, Self::Sealing)
     }
-
     pub fn is_immutable(&self) -> bool {
         matches!(self, Self::Sealed | Self::Flushed | Self::Archived)
     }
@@ -195,25 +193,15 @@ enum SegmentKindIndex {
 
 pub trait UnifiedSegment: Send + Sync {
     fn id(&self) -> SegmentId;
-
     fn state(&self) -> SegmentState;
-
     fn collection(&self) -> &str;
-
     fn stats(&self) -> SegmentStats;
-
     fn entity_count(&self) -> usize;
-
     fn contains(&self, id: EntityId) -> bool;
-
     fn get(&self, id: EntityId) -> Option<&UnifiedEntity>;
-
     fn get_mut(&mut self, id: EntityId) -> Option<&mut UnifiedEntity>;
-
     fn insert(&mut self, entity: UnifiedEntity) -> Result<EntityId, SegmentError>;
-
     fn update(&mut self, entity: UnifiedEntity) -> Result<(), SegmentError>;
-
     fn update_hot(
         &mut self,
         entity: UnifiedEntity,
@@ -222,21 +210,13 @@ pub trait UnifiedSegment: Send + Sync {
         let _ = modified_columns;
         self.update(entity)
     }
-
     fn delete(&mut self, id: EntityId) -> Result<bool, SegmentError>;
-
     fn get_metadata(&self, id: EntityId) -> Option<Metadata>;
-
     fn set_metadata(&mut self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError>;
-
     fn seal(&mut self) -> Result<(), SegmentError>;
-
     fn should_seal(&self, config: &SegmentConfig) -> bool;
-
     fn iter(&self) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_>;
-
     fn iter_kind(&self, kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_>;
-
     fn filter_metadata(
         &self,
         filters: &[(String, super::metadata::MetadataFilter)],
@@ -258,7 +238,6 @@ impl ColZone {
             .saturating_add(self.min_key.as_ref().map_or(0, canonical_heap_bytes))
             .saturating_add(self.max_key.as_ref().map_or(0, canonical_heap_bytes))
     }
-
     fn new(v: Value) -> Self {
         let key = value_to_canonical_key(&v);
         Self {
@@ -268,7 +247,6 @@ impl ColZone {
             max: v,
         }
     }
-
     fn update(&mut self, v: &Value) {
         if compare_zone_values(v, None, &self.min, self.min_key.as_ref()) == Some(CmpOrd::Less) {
             self.min = v.clone();
@@ -290,7 +268,6 @@ impl MultiColZone {
     fn can_skip(&self, pred: &ZoneColPred<'_>) -> bool {
         !self.intervals.is_empty() && self.intervals.iter().all(|zone| pred.can_skip(zone))
     }
-
     fn payload_bytes(&self) -> usize {
         self.intervals
             .iter()
@@ -365,7 +342,6 @@ impl GraphEntityKind {
             Self::Edge => 2,
         }
     }
-
     pub fn matches(self, kind: &EntityKind) -> bool {
         matches!(
             (self, kind),
@@ -419,7 +395,6 @@ impl SegmentScanCursor {
     pub fn remaining(&self) -> usize {
         self.flat_end + self.hash_end - self.position
     }
-
     pub fn finished(&self) -> bool {
         self.remaining() == 0
     }
@@ -449,11 +424,9 @@ impl RowCount {
     fn includes(entity: &UnifiedEntity) -> bool {
         entity.xmax == 0 && !super::visibility::entity_moderation_hidden(entity)
     }
-
     fn add(&mut self, entity: &UnifiedEntity) {
         self.add_with_moderation(entity, true);
     }
-
     fn add_with_moderation(&mut self, entity: &UnifiedEntity, check_moderation: bool) {
         if self.unavailable {
             return;
@@ -475,14 +448,12 @@ impl RowCount {
             }
         }
     }
-
     fn replace(&mut self, old_included: bool, entity: &UnifiedEntity) {
         if !self.unavailable {
             self.rows -= u64::from(old_included);
             self.add(entity);
         }
     }
-
     fn remove(&mut self, entity: &UnifiedEntity) {
         if !self.unavailable && Self::includes(entity) {
             self.rows -= 1;
@@ -588,12 +559,10 @@ impl GrowingSegment {
         scan.matched += self.row_count.rows;
         Some(())
     }
-
     pub(super) fn attach_count(&mut self, owner: &Arc<Mutex<SealedRowCount>>) {
         self.count_owner = Some(owner.clone());
         self.publish_count();
     }
-
     pub(super) fn detach_count(&mut self) {
         if let Some(owner) = self.count_owner.take() {
             let mut total = owner.lock();
@@ -602,7 +571,6 @@ impl GrowingSegment {
             self.published_count = (0, false);
         }
     }
-
     fn publish_count(&mut self) {
         let Some(owner) = &self.count_owner else {
             return;
@@ -622,19 +590,15 @@ impl GrowingSegment {
         }
         self.published_count = (self.row_count.rows, blocked);
     }
-
     pub(crate) fn metadata_fields(&self, id: EntityId) -> Option<&MetadataFields> {
         self.metadata.fields(id)
     }
-
     pub(crate) fn has_entity_metadata(&self) -> bool {
         self.metadata.entity_count() != 0
     }
-
     pub fn may_contain_graph_kind(&self, kind: GraphEntityKind) -> bool {
         self.graph_kind_mask & kind.mask() != 0
     }
-
     fn observe_kind(&mut self, entities: &[UnifiedEntity]) {
         let kind = &entities[0].kind;
         self.graph_kind_mask |= match kind {
@@ -647,7 +611,6 @@ impl GrowingSegment {
             .iter()
             .any(|entity| !entity.cross_refs().is_empty());
     }
-
     pub(crate) fn add_to_summary(&self, summary: &mut ResidentSummary) {
         if self.live_entity_count() == 0 {
             return;
@@ -663,7 +626,6 @@ impl GrowingSegment {
             true
         });
     }
-
     pub fn scan_cursor(&self) -> SegmentScanCursor {
         SegmentScanCursor {
             layout: self.layout,
@@ -673,7 +635,6 @@ impl GrowingSegment {
             position: 0,
         }
     }
-
     pub fn scan_batch(
         &self,
         cursor: &mut SegmentScanCursor,
@@ -746,11 +707,9 @@ impl GrowingSegment {
         (!self.use_flat || self.flat_entities.iter().filter(live).all(&mut f))
             && self.entities.values().filter(live).all(f)
     }
-
     fn resident_iter(&self) -> impl Iterator<Item = &UnifiedEntity> {
         self.flat_entities.iter().chain(self.entities.values())
     }
-
     fn init_flat(&mut self, base_id: u64) {
         self.use_flat = true;
         self.base_entity_id = base_id;
@@ -758,12 +717,10 @@ impl GrowingSegment {
         self.flat_runs.clear();
         self.flat_tail_run_idx = None;
     }
-
     fn push_flat(&mut self, entity: UnifiedEntity) {
         self.flat_headers.push(FlatRowHeader::from_entity(&entity));
         self.flat_entities.push(entity);
     }
-
     fn push_flat_run(&mut self, in_main: &mut bool, base: u64, off: usize, len: usize) {
         if std::mem::replace(in_main, false) {
             self.flat_main_len = len;
@@ -775,7 +732,6 @@ impl GrowingSegment {
             });
         }
     }
-
     fn plan_flat_range(&self, first: u64, len: usize, allow_new_run: bool) -> FlatBatchPlan {
         let Some(end_id) = first.checked_add(len as u64).filter(|_| self.use_flat) else {
             return FlatBatchPlan::PerEntityFallback;
@@ -814,7 +770,6 @@ impl GrowingSegment {
         }
         FlatBatchPlan::PerEntityFallback
     }
-
     fn commit_flat_plan(&mut self, plan: FlatBatchPlan, first: u64, offset: usize, len: usize) {
         match plan {
             FlatBatchPlan::PrimaryAppend => self.flat_main_len = self.flat_entities.len(),
@@ -838,10 +793,8 @@ impl GrowingSegment {
                 .store(self.flat_entities.len(), Ordering::Release);
         }
     }
-
     pub fn new(id: SegmentId, collection: impl Into<String>) -> Self {
         let now = current_unix_secs();
-
         Self {
             id,
             collection: collection.into(),
@@ -891,7 +844,6 @@ impl GrowingSegment {
             published_flat_len: AtomicUsize::new(0),
         }
     }
-
     pub(super) fn count_walks_in(&mut self, rows_walked: &Arc<AtomicU64>) {
         self.rows_walked = Arc::clone(rows_walked);
     }
@@ -913,30 +865,24 @@ impl GrowingSegment {
     fn observe_entity_xid(&mut self, entity: &UnifiedEntity) {
         self.max_observed_xid = self.max_observed_xid.max(entity.xmin).max(entity.xmax);
     }
-
     pub(super) fn sequence_id_next(&self) -> u64 {
         self.sequence.load(Ordering::SeqCst)
     }
-
     pub(super) fn restore_sequence_id_next(&self, next: u64) {
         self.sequence.fetch_max(next, Ordering::SeqCst);
     }
-
     pub fn reserve_sequence_range(&self, n: u64) -> u64 {
         self.sequence.fetch_add(n, Ordering::Relaxed)
     }
-
     pub fn set_track_checkpoint_mutations(&mut self, enabled: bool) {
         self.track_checkpoint_mutations = enabled;
         if !enabled {
             self.forget_checkpoint_mutations();
         }
     }
-
     pub fn checkpoint_revision(&self) -> u64 {
         self.checkpoint_revision
     }
-
     fn bump_checkpoint_revision(&mut self, delta: u64) -> u64 {
         self.checkpoint_revision = self
             .checkpoint_revision
@@ -944,7 +890,6 @@ impl GrowingSegment {
             .expect("segment mutation counter must not overflow");
         self.checkpoint_revision
     }
-
     fn mark_checkpoint_entity_dirty(&mut self, id: EntityId) {
         const MAX: usize = CHECKPOINT_MUTATIONS_MAX;
         let rev = self.bump_checkpoint_revision(1);
@@ -969,7 +914,6 @@ impl GrowingSegment {
         }
         self.checkpoint_mutations.push_back((rev, id));
     }
-
     fn mark_checkpoint_batch_dirty(&mut self, entities: &[UnifiedEntity]) {
         const MAX: usize = CHECKPOINT_MUTATIONS_MAX;
         let n = entities.len();
@@ -993,7 +937,6 @@ impl GrowingSegment {
             }
         }
     }
-
     pub(crate) fn checkpoint_row_bound(&self, revision: u64) -> Option<usize> {
         if revision < self.checkpoint_mutation_floor || revision > self.checkpoint_revision {
             return None;
@@ -1001,7 +944,6 @@ impl GrowingSegment {
         let changes = usize::try_from(self.checkpoint_revision - revision).unwrap_or(usize::MAX);
         Some(changes.min(self.checkpoint_latest_mutations.len()))
     }
-
     pub fn checkpoint_mutations_since(&self, revision: u64) -> Option<Vec<EntityId>> {
         if revision == self.checkpoint_revision {
             return Some(Vec::new());
@@ -1023,7 +965,6 @@ impl GrowingSegment {
             .collect();
         Some(ids)
     }
-
     pub fn checkpoint_tracking_bytes(&self) -> usize {
         self.checkpoint_mutations.capacity() * std::mem::size_of::<(u64, EntityId)>()
             + self.checkpoint_latest_mutations.capacity()
@@ -1055,12 +996,10 @@ impl GrowingSegment {
             .is_some_and(|e| e.id == id)
             .then_some(idx)
     }
-
     fn has_live_entity(&self, id: EntityId) -> bool {
         !self.deleted.contains_key(&id)
             && (self.flat_index(id).is_some() || self.entities.contains_key(&id))
     }
-
     fn apply_update_with_metadata(
         &mut self,
         entity: &UnifiedEntity,
@@ -1138,7 +1077,6 @@ impl GrowingSegment {
         self.publish_count();
         Ok(())
     }
-
     pub fn update_hot_batch_with_metadata<'a, I>(&mut self, items: I) -> Result<(), SegmentError>
     where
         I: IntoIterator<Item = (&'a UnifiedEntity, &'a [String], Option<&'a Metadata>)>,
@@ -1160,7 +1098,6 @@ impl GrowingSegment {
         self.last_write_at = current_unix_secs();
         Ok(())
     }
-
     fn apply_xmax(
         &mut self,
         id: EntityId,
@@ -1197,7 +1134,6 @@ impl GrowingSegment {
         }
         (true, postimage)
     }
-
     pub fn set_xmax_in_place(
         &mut self,
         id: EntityId,
@@ -1206,7 +1142,6 @@ impl GrowingSegment {
     ) -> Option<UnifiedEntity> {
         self.apply_xmax(id, stamp, branch_epoch, true, true).1
     }
-
     pub fn set_xmax_in_place_no_clone(
         &mut self,
         id: EntityId,
@@ -1217,7 +1152,6 @@ impl GrowingSegment {
         self.apply_xmax(id, stamp, branch_epoch, record_dirty, false)
             .0
     }
-
     pub fn mark_checkpoint_mutations_overflow(&mut self) {
         self.checkpoint_mutation_floor = self.bump_checkpoint_revision(1);
         self.checkpoint_latest_mutations.clear();
@@ -1227,12 +1161,10 @@ impl GrowingSegment {
     pub fn get_ref(&self, id: EntityId) -> Option<&UnifiedEntity> {
         <Self as UnifiedSegment>::get(self, id)
     }
-
     pub fn finish_xmax_batch(&mut self) {
         self.publish_count();
         self.last_write_at = current_unix_secs();
     }
-
     fn record_tombstone(&mut self, id: EntityId) -> bool {
         self.mark_checkpoint_entity_dirty(id);
         let ordinal = self.deleted.len();
@@ -1244,7 +1176,6 @@ impl GrowingSegment {
             Entry::Occupied(_) => false,
         }
     }
-
     fn tombstone_flat_entity_deferred(&mut self, idx: usize, id: EntityId) -> bool {
         if !self.record_tombstone(id) {
             return false;
@@ -1264,7 +1195,6 @@ impl GrowingSegment {
         self.metadata.remove_all(id);
         true
     }
-
     fn remove_hashmap_entity_deferred(&mut self, id: EntityId) -> bool {
         let Some(entity) = self.entities.remove(&id) else {
             return false;
@@ -1275,12 +1205,10 @@ impl GrowingSegment {
         self.record_tombstone(id);
         true
     }
-
     pub fn delete_batch(&mut self, ids: &[EntityId]) -> Result<Vec<EntityId>, SegmentError> {
         crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
         Ok(self.force_delete_batch(ids))
     }
-
     pub fn force_delete_batch(&mut self, ids: &[EntityId]) -> Vec<EntityId> {
         if ids.is_empty() {
             return Vec::new();
@@ -1302,11 +1230,9 @@ impl GrowingSegment {
         }
         deleted_ids
     }
-
     fn add_memory(&self, bytes: usize) {
         self.memory_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
-
     fn replace_entity_memory(&self, previous: usize, current: usize) {
         if current >= previous {
             self.add_memory(current - previous);
@@ -1314,7 +1240,6 @@ impl GrowingSegment {
             self.release_memory(previous - current);
         }
     }
-
     pub(crate) fn compact_recovered_rows(&mut self, schema: &Arc<Vec<String>>) -> usize {
         enum Align {
             Same,
@@ -1371,7 +1296,6 @@ impl GrowingSegment {
         self.add_memory(added);
         compacted
     }
-
     pub(crate) fn positional_rows(&self) -> (usize, usize) {
         self.resident_iter()
             .filter_map(|e| e.data.as_row().filter(|r| r.is_positional()))
@@ -1379,7 +1303,6 @@ impl GrowingSegment {
                 (rows + 1, widest.max(r.columns.len()))
             })
     }
-
     pub(crate) fn name_positional_rows(&mut self, schema: &Arc<Vec<String>>) {
         let mut flat = std::mem::take(&mut self.flat_entities);
         let mut hashed = std::mem::take(&mut self.entities);
@@ -1402,7 +1325,6 @@ impl GrowingSegment {
             self.rebuild_sealed_col_zones();
         }
     }
-
     pub fn memory_bytes(&self) -> u64 {
         self.memory_bytes.load(Ordering::Relaxed)
             + self.zone_payload_bytes as u64
@@ -1414,7 +1336,6 @@ impl GrowingSegment {
             + self.graph_read_index_bytes.load(Ordering::Relaxed)
             + (self.hash_scan_ids.capacity() * std::mem::size_of::<EntityId>()) as u64
     }
-
     fn release_memory(&self, bytes: usize) {
         let _ = self
             .memory_bytes
@@ -1422,32 +1343,25 @@ impl GrowingSegment {
                 Some(cur.saturating_sub(bytes as u64))
             });
     }
-
     pub fn resident_entity_count(&self) -> usize {
         self.flat_entities.len() + self.entities.len()
     }
-
     pub fn live_entity_count(&self) -> usize {
         self.resident_entity_count()
             .saturating_sub(self.dead_resident_count)
     }
-
     pub(crate) fn is_tombstoned(&self, id: EntityId) -> bool {
         self.deleted.contains_key(&id)
     }
-
     pub fn tombstone_count(&self) -> usize {
         self.deleted.len()
     }
-
     pub fn resident_bytes(&self) -> u64 {
         self.memory_bytes() + self.deleted.len() as u64 * TOMBSTONE_ENTRY_BYTES
     }
-
     pub fn reclaimable_bytes(&self) -> u64 {
         self.dead_entity_bytes + self.deleted.len() as u64 * TOMBSTONE_ENTRY_BYTES
     }
-
     pub fn live_entity_ids(&self) -> Vec<EntityId> {
         let mut ids = Vec::with_capacity(self.live_entity_count());
         self.for_each_fast(|entity| {
@@ -1456,7 +1370,6 @@ impl GrowingSegment {
         });
         ids
     }
-
     pub fn insert_preserving_sequence(
         &mut self,
         entity: UnifiedEntity,
@@ -1471,12 +1384,10 @@ impl GrowingSegment {
         self.last_write_at = current_unix_secs();
         Ok(id)
     }
-
     fn advance_sequence_past(&self, seq: u64) {
         self.sequence
             .fetch_max(seq.saturating_add(1), Ordering::Relaxed);
     }
-
     fn index_unique_keys(&mut self, entities: &[UnifiedEntity]) {
         let indexes = self.unique_key_lookup.get_mut();
         if indexes.is_empty() {
@@ -1492,7 +1403,6 @@ impl GrowingSegment {
             Ordering::Relaxed,
         );
     }
-
     fn index_kind_and_graph_batch(&mut self, entities: &[UnifiedEntity]) {
         let mut indexed = 0usize;
         for run in entities.chunk_by(|l, r| l.kind.storage_type() == r.kind.storage_type()) {
@@ -1517,7 +1427,6 @@ impl GrowingSegment {
             indexed += run.len();
         }
     }
-
     fn merge_col_zone(&mut self, col_name: String, batch_zone: ColZone) {
         let previous = self
             .col_zones
@@ -1536,7 +1445,6 @@ impl GrowingSegment {
             .saturating_sub(previous)
             .saturating_add(zone.payload_bytes());
     }
-
     fn merge_batch_zones(&mut self, zones: BatchZones) {
         if let Some(schema) = &zones.schema {
             for (ci, maybe_zone) in zones.columnar.into_iter().enumerate() {
@@ -1549,7 +1457,6 @@ impl GrowingSegment {
             self.merge_col_zone(col_name, batch_zone);
         }
     }
-
     pub(crate) fn adopt_snapshot_batch(
         &mut self,
         entities: Vec<UnifiedEntity>,
@@ -1573,7 +1480,6 @@ impl GrowingSegment {
             s.iter()
                 .any(|c| c == super::visibility::MODERATION_STATUS_FIELD)
         });
-
         self.mark_checkpoint_batch_dirty(&entities);
         self.index_unique_keys(&entities);
         self.index_kind_and_graph_batch(&entities);
@@ -1587,7 +1493,6 @@ impl GrowingSegment {
                 gaps += usize::from(cur != prev.wrapping_add(1));
                 gaps <= FLAT_ID_RUNS_MAX
             });
-
         let columnar = primary_schema
             .as_ref()
             .map_or_else(Vec::new, |s| vec![None; s.len()]);
@@ -1650,7 +1555,6 @@ impl GrowingSegment {
             self.published_flat_len
                 .store(self.flat_entities.len(), Ordering::Release);
         }
-
         self.max_observed_xid = max_xid;
         self.advance_sequence_past(max_seq);
         self.merge_batch_zones(zones);
@@ -1662,7 +1566,6 @@ impl GrowingSegment {
         self.add_memory(batch_bytes);
         self.publish_count();
     }
-
     pub fn adopt_entity(&mut self, entity: UnifiedEntity, metadata: Option<Metadata>) {
         let id = entity.id;
         self.advance_sequence_past(entity.sequence_id);
@@ -1679,13 +1582,11 @@ impl GrowingSegment {
         }
         self.publish_count();
     }
-
     pub fn adopt_dirty_entity(&mut self, entity: UnifiedEntity, metadata: Option<Metadata>) {
         self.mark_checkpoint_entity_dirty(entity.id);
         self.adopt_entity(entity, metadata);
         self.last_write_at = current_unix_secs();
     }
-
     pub fn evict_entity(&mut self, id: EntityId) -> bool {
         self.mark_checkpoint_entity_dirty(id);
         self.invalidate_unique_key_lookup();
@@ -1699,7 +1600,6 @@ impl GrowingSegment {
         self.publish_count();
         true
     }
-
     fn reserve_flat_entities(&mut self, additional: usize) {
         let needed = self.flat_entities.len().saturating_add(additional);
         let cap = self.flat_entities.capacity();
@@ -1717,7 +1617,6 @@ impl GrowingSegment {
             self.flat_headers.reserve(additional);
         }
     }
-
     fn update_column_zone(&mut self, column: &str, value: &Value) {
         if matches!(value, Value::Null) {
             return;
@@ -1735,7 +1634,6 @@ impl GrowingSegment {
         self.zone_payload_bytes = self.zone_payload_bytes.saturating_add(zone.payload_bytes());
         self.col_zones.insert(column.to_owned(), zone);
     }
-
     fn update_col_zones_from_entity(&mut self, entity: &UnifiedEntity) {
         if let EntityData::Row(row) = &entity.data {
             if let Some(named) = &row.named {
@@ -1749,7 +1647,6 @@ impl GrowingSegment {
             }
         }
     }
-
     fn rebuild_sealed_col_zones(&mut self) {
         let mut by_col: HashMap<&str, Option<Vec<(CanonicalKey, &Value)>>> = HashMap::new();
         for entity in self.iter() {
@@ -1795,7 +1692,6 @@ impl GrowingSegment {
             .saturating_add(sz(&next));
         self.sealed_col_zones = next;
     }
-
     pub fn can_skip_zone_preds(&self, preds: &[(&str, ZoneColPred<'_>)]) -> bool {
         preds.iter().any(|(col, pred)| {
             if let Some(zone) = self.sealed_col_zones.get(*col) {
@@ -1805,7 +1701,6 @@ impl GrowingSegment {
             }
         })
     }
-
     fn record_kind_ids(
         &mut self,
         kind: &'static str,
@@ -1838,7 +1733,6 @@ impl GrowingSegment {
         set.reserve(ids.len());
         set.extend(ids);
     }
-
     fn index_entity(&mut self, entity: &UnifiedEntity, in_hash_map: bool) {
         self.observe_entity_xid(entity);
         if self.deleted.contains_key(&entity.id) || self.flat_index(entity.id).is_some() {
@@ -1866,12 +1760,10 @@ impl GrowingSegment {
             entity.cross_refs(),
         );
     }
-
     fn invalidate_graph_read_index(&mut self) {
         *self.graph_read_index.get_mut() = None;
         self.graph_read_index_bytes.store(0, Ordering::Relaxed);
     }
-
     #[cfg(test)]
     pub fn visit_graph_index_candidates(
         &self,
@@ -1896,7 +1788,6 @@ impl GrowingSegment {
         }
         true
     }
-
     fn graph_read_index_for_query(
         &self,
         before_work: &mut impl FnMut() -> bool,
@@ -1924,7 +1815,6 @@ impl GrowingSegment {
         }
         Some(cached)
     }
-
     pub fn graph_index_cursor(
         &self,
         kind: GraphEntityKind,
@@ -1948,7 +1838,6 @@ impl GrowingSegment {
             upper,
         })
     }
-
     pub fn graph_index_batch(
         &self,
         kind: GraphEntityKind,
@@ -1959,7 +1848,6 @@ impl GrowingSegment {
     ) -> bool {
         self.graph_index_batch_with_limit(kind, keys, cursor, before_work, visit, SCAN_BATCH_SIZE)
     }
-
     pub fn graph_index_batch_with_limit(
         &self,
         kind: GraphEntityKind,
@@ -2002,7 +1890,6 @@ impl GrowingSegment {
         }
         true
     }
-
     pub fn find_unique_key_conflict(
         &self,
         columns: &[Vec<String>],
@@ -2045,18 +1932,15 @@ impl GrowingSegment {
                 })
         })
     }
-
     fn invalidate_unique_key_lookup(&mut self) {
         *self.unique_key_lookup.get_mut() = Vec::new();
         self.unique_key_lookup_bytes.store(0, Ordering::Relaxed);
     }
-
     fn key_index(&self) -> &SegmentKeyLookup {
         self.key_lookup
             .as_ref()
             .expect("segment owns its key index")
     }
-
     pub fn find_key_entity(
         &self,
         key: &str,
@@ -2065,7 +1949,6 @@ impl GrowingSegment {
     ) -> Option<&UnifiedEntity> {
         self.find_key_candidate(self.key_index(), key, newest, visible)
     }
-
     pub(crate) fn for_each_key_entity(
         &self,
         key: &str,
@@ -2088,7 +1971,6 @@ impl GrowingSegment {
             false
         });
     }
-
     fn find_key_candidate(
         &self,
         index: &SegmentKeyLookup,
@@ -2118,7 +2000,6 @@ impl GrowingSegment {
         }
         best
     }
-
     pub fn visit_queue_dedup(
         &self,
         queue: &str,
@@ -2150,7 +2031,6 @@ impl GrowingSegment {
         };
         ok && index.mutated_candidates().copied().all(inspect)
     }
-
     pub fn may_contain_exact_key(&self, key: &[u8]) -> bool {
         let raw = std::str::from_utf8(key)
             .ok()
@@ -2158,7 +2038,6 @@ impl GrowingSegment {
             .or_else(|| key.try_into().ok().map(u64::from_le_bytes));
         raw.is_none_or(|id| self.has_live_entity(EntityId::new(id)))
     }
-
     fn unindex_entity(&mut self, entity: &UnifiedEntity) {
         self.row_count.remove(entity);
         if let Some(index) = self.key_lookup.as_mut() {
@@ -2176,7 +2055,6 @@ impl GrowingSegment {
         }
         self.cross_ref_forward.remove(&entity.id);
     }
-
     fn remove_reverse_refs(&mut self, id: EntityId, refs: &[CrossRef]) {
         for cr in refs {
             if let Some(rev) = self.cross_ref_reverse.get_mut(&cr.target) {
@@ -2184,23 +2062,18 @@ impl GrowingSegment {
             }
         }
     }
-
     pub fn get_references_to(&self, id: EntityId) -> Vec<(EntityId, RefType)> {
         self.cross_ref_reverse.get(&id).cloned().unwrap_or_default()
     }
-
     pub fn get_references_from(&self, id: EntityId) -> Vec<(EntityId, RefType)> {
         self.cross_ref_forward.get(&id).cloned().unwrap_or_default()
     }
-
     pub fn age_secs(&self) -> u64 {
         current_unix_secs().saturating_sub(self.created_at)
     }
-
     pub fn idle_secs(&self) -> u64 {
         current_unix_secs().saturating_sub(self.last_write_at)
     }
-
     pub fn flat_slice_for_contiguous_ids(&self, ids: &[EntityId]) -> Option<&[UnifiedEntity]> {
         if !self.use_flat || ids.is_empty() {
             return None;
@@ -2220,21 +2093,18 @@ impl GrowingSegment {
             .all(|(expected, stored)| stored.id == *expected)
             .then_some(slice)
     }
-
     pub fn bulk_insert(
         &mut self,
         entities: Vec<UnifiedEntity>,
     ) -> Result<Vec<EntityId>, SegmentError> {
         self.bulk_insert_inner(entities, false)
     }
-
     pub fn bulk_insert_preserving_sequence(
         &mut self,
         entities: Vec<UnifiedEntity>,
     ) -> Result<Vec<EntityId>, SegmentError> {
         self.bulk_insert_inner(entities, true)
     }
-
     fn bulk_insert_inner(
         &mut self,
         entities: Vec<UnifiedEntity>,
@@ -2250,7 +2120,6 @@ impl GrowingSegment {
         self.mark_checkpoint_batch_dirty(&entities);
         self.index_unique_keys(&entities);
         self.index_kind_and_graph_batch(&entities);
-
         let now = current_unix_secs();
         let base_seq = if preserve_sequence {
             if let Some(max_seq) = entities.iter().map(|e| e.sequence_id).max() {
@@ -2260,7 +2129,6 @@ impl GrowingSegment {
         } else {
             self.sequence.fetch_add(n as u64, Ordering::Relaxed)
         };
-
         let mut ids = Vec::with_capacity(n);
         let batch_first = entities[0].id.raw();
         if self.flat_entities.is_empty() && self.entities.is_empty() {
@@ -2280,7 +2148,6 @@ impl GrowingSegment {
         } else {
             FlatBatchPlan::PerEntityFallback
         };
-
         let direct_flat = !matches!(flat_plan, FlatBatchPlan::PerEntityFallback);
         let run_flat_offset = self.flat_entities.len();
         if direct_flat {
@@ -2332,7 +2199,6 @@ impl GrowingSegment {
         self.publish_count();
         Ok(ids)
     }
-
     pub fn force_delete(&mut self, id: EntityId) -> bool {
         self.invalidate_unique_key_lookup();
         if let Some(idx) = self.flat_index(id) {
@@ -2347,21 +2213,17 @@ impl GrowingSegment {
         }
         deleted
     }
-
     pub(crate) fn has_deleted_rows(&self) -> bool {
         self.dead_resident_count > 0 || !self.deleted.is_empty()
     }
-
     #[cfg(test)]
     pub(crate) fn all_rows_flat(&self) -> bool {
         self.use_flat && self.entities.is_empty() && self.hash_scan_ids.is_empty()
     }
-
     pub(crate) fn many_rows_deleted(&self) -> bool {
         self.dead_resident_count >= 1_000
             && self.dead_resident_count >= self.resident_entity_count() / 4
     }
-
     fn flat_layout(&self, ids: &[EntityId]) -> Option<(usize, Vec<FlatIdRun>)> {
         let mut main_len = 0;
         let mut runs: Vec<FlatIdRun> = Vec::new();
@@ -2386,7 +2248,6 @@ impl GrowingSegment {
         runs.shrink_to_fit();
         (main_len > 0).then_some((main_len, runs))
     }
-
     fn store_flat(
         &mut self,
         mut rows: Vec<UnifiedEntity>,
@@ -2404,7 +2265,6 @@ impl GrowingSegment {
         self.published_flat_len
             .store(self.flat_entities.len(), Ordering::Release);
     }
-
     pub(crate) fn move_rows_to_flat(&mut self) {
         if self.has_deleted_rows() {
             self.compact_dead_tombstones(false);
@@ -2423,7 +2283,6 @@ impl GrowingSegment {
             self.store_flat(rows, layout);
         }
     }
-
     pub fn compact_dead_tombstones(&mut self, clear_checkpoint_mutations: bool) {
         if clear_checkpoint_mutations || !self.track_checkpoint_mutations {
             self.forget_checkpoint_mutations();
@@ -2445,7 +2304,6 @@ impl GrowingSegment {
         self.flat_headers = Vec::new();
         self.dead_entity_bytes = 0;
         self.dead_resident_count = 0;
-
         let mut ids = sorted_ids(&live, &self.entities);
         let total: usize = live
             .iter()
@@ -2498,13 +2356,11 @@ impl GrowingSegment {
         self.kind_index = kind_index;
         self.publish_count();
     }
-
     pub(crate) fn forget_checkpoint_mutations(&mut self) {
         self.checkpoint_mutations = VecDeque::new();
         self.checkpoint_latest_mutations = HashMap::new();
         self.checkpoint_mutation_floor = self.checkpoint_revision;
     }
-
     pub fn force_update_with_metadata(
         &mut self,
         entity: &UnifiedEntity,
@@ -2545,15 +2401,12 @@ impl UnifiedSegment for GrowingSegment {
     fn id(&self) -> SegmentId {
         self.id
     }
-
     fn state(&self) -> SegmentState {
         self.state
     }
-
     fn collection(&self) -> &str {
         &self.collection
     }
-
     fn stats(&self) -> SegmentStats {
         let mut stats = SegmentStats {
             entity_count: self.live_entity_count(),
@@ -2577,15 +2430,12 @@ impl UnifiedSegment for GrowingSegment {
         }
         stats
     }
-
     fn entity_count(&self) -> usize {
         self.live_entity_count()
     }
-
     fn contains(&self, id: EntityId) -> bool {
         self.has_live_entity(id)
     }
-
     fn get(&self, id: EntityId) -> Option<&UnifiedEntity> {
         if self.deleted.contains_key(&id) {
             return None;
@@ -2595,7 +2445,6 @@ impl UnifiedSegment for GrowingSegment {
         }
         self.entities.get(&id)
     }
-
     fn get_mut(&mut self, id: EntityId) -> Option<&mut UnifiedEntity> {
         self.row_count.unavailable = true;
         self.publish_count();
@@ -2619,7 +2468,6 @@ impl UnifiedSegment for GrowingSegment {
         }
         self.entities.get_mut(&id)
     }
-
     fn insert(&mut self, mut entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
         crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
         let id = entity.id;
@@ -2662,14 +2510,12 @@ impl UnifiedSegment for GrowingSegment {
         self.last_write_at = current_unix_secs();
         Ok(id)
     }
-
     fn update(&mut self, entity: UnifiedEntity) -> Result<(), SegmentError> {
         crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
         self.apply_update_with_metadata(&entity, None)?;
         self.last_write_at = current_unix_secs();
         Ok(())
     }
-
     fn update_hot(
         &mut self,
         entity: UnifiedEntity,
@@ -2678,16 +2524,13 @@ impl UnifiedSegment for GrowingSegment {
         let _ = modified_columns;
         self.update(entity)
     }
-
     fn delete(&mut self, id: EntityId) -> Result<bool, SegmentError> {
         crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
         Ok(self.force_delete(id))
     }
-
     fn get_metadata(&self, id: EntityId) -> Option<Metadata> {
         self.has_live_entity(id).then(|| self.metadata.get_all(id))
     }
-
     fn set_metadata(&mut self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
         self.mark_checkpoint_entity_dirty(id);
         crate::bail_if!(!self.state.is_writable(), SegmentError::NotWritable);
@@ -2696,7 +2539,6 @@ impl UnifiedSegment for GrowingSegment {
         self.publish_count();
         Ok(())
     }
-
     fn seal(&mut self) -> Result<(), SegmentError> {
         crate::bail_if!(
             self.state != SegmentState::Growing,
@@ -2707,13 +2549,11 @@ impl UnifiedSegment for GrowingSegment {
         self.state = SegmentState::Sealed;
         Ok(())
     }
-
     fn should_seal(&self, config: &SegmentConfig) -> bool {
         self.live_entity_count() >= config.max_entities
             || self.memory_bytes.load(Ordering::Relaxed) as usize >= config.max_bytes
             || self.age_secs() >= config.max_age_secs
     }
-
     fn iter(&self) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
         self.note_full_walk();
         let base: Box<dyn Iterator<Item = &UnifiedEntity>> = if self.use_flat {
@@ -2727,7 +2567,6 @@ impl UnifiedSegment for GrowingSegment {
             Box::new(base.filter(|e| !self.deleted.contains_key(&e.id)))
         }
     }
-
     fn iter_kind(&self, kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
         match &self.kind_index {
             SegmentKindIndex::Empty => {
@@ -2748,7 +2587,6 @@ impl UnifiedSegment for GrowingSegment {
             }
         }
     }
-
     fn filter_metadata(&self, filters: &[(String, MetadataFilter)]) -> Vec<EntityId> {
         self.iter()
             .filter(|e| self.metadata.get_all(e.id).matches_all(filters))
@@ -2832,43 +2670,33 @@ impl UnifiedSegment for Arc<RwLock<GrowingSegment>> {
     fn id(&self) -> SegmentId {
         self.read().id()
     }
-
     fn state(&self) -> SegmentState {
         self.read().state()
     }
-
     fn collection(&self) -> &str {
         "unknown"
     }
-
     fn stats(&self) -> SegmentStats {
         self.read().stats()
     }
-
     fn entity_count(&self) -> usize {
         self.read().entity_count()
     }
-
     fn contains(&self, id: EntityId) -> bool {
         self.read().contains(id)
     }
-
     fn get(&self, _id: EntityId) -> Option<&UnifiedEntity> {
         None
     }
-
     fn get_mut(&mut self, _id: EntityId) -> Option<&mut UnifiedEntity> {
         None
     }
-
     fn insert(&mut self, entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
         self.write().insert(entity)
     }
-
     fn update(&mut self, entity: UnifiedEntity) -> Result<(), SegmentError> {
         self.write().update(entity)
     }
-
     fn update_hot(
         &mut self,
         entity: UnifiedEntity,
@@ -2876,35 +2704,27 @@ impl UnifiedSegment for Arc<RwLock<GrowingSegment>> {
     ) -> Result<(), SegmentError> {
         self.write().update_hot(entity, modified_columns)
     }
-
     fn delete(&mut self, id: EntityId) -> Result<bool, SegmentError> {
         self.write().delete(id)
     }
-
     fn get_metadata(&self, id: EntityId) -> Option<Metadata> {
         self.read().get_metadata(id)
     }
-
     fn set_metadata(&mut self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
         self.write().set_metadata(id, metadata)
     }
-
     fn seal(&mut self) -> Result<(), SegmentError> {
         self.write().seal()
     }
-
     fn should_seal(&self, config: &SegmentConfig) -> bool {
         self.read().should_seal(config)
     }
-
     fn iter(&self) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
         Box::new(std::iter::empty())
     }
-
     fn iter_kind(&self, _kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
         Box::new(std::iter::empty())
     }
-
     fn filter_metadata(&self, filters: &[(String, MetadataFilter)]) -> Vec<EntityId> {
         self.read().filter_metadata(filters)
     }
@@ -2916,19 +2736,15 @@ mod tests {
     use crate::storage::entity::RowData;
     use crate::storage::metadata::MetadataValue;
     use std::collections::BTreeSet;
-
     fn eid(id: u64) -> EntityId {
         EntityId::new(id)
     }
-
     fn kseg() -> GrowingSegment {
         GrowingSegment::new(1, "keys")
     }
-
     fn tseg() -> GrowingSegment {
         GrowingSegment::new(1, "test")
     }
-
     fn named_row(id: u64, table: &str, cols: &[(&str, Value)]) -> UnifiedEntity {
         let (names, vals): (Vec<String>, Vec<Value>) =
             cols.iter().map(|(k, v)| ((*k).into(), v.clone())).unzip();
@@ -2941,7 +2757,6 @@ mod tests {
             EntityData::Row(RowData::with_names(vals, names)),
         )
     }
-
     fn krow(id: u64, key: &str, xmin: u64, xmax: u64) -> UnifiedEntity {
         let mut e = named_row(
             id,
@@ -2955,40 +2770,32 @@ mod tests {
         e.set_xmax(xmax);
         e
     }
-
     fn kprobe(seg: &GrowingSegment, key: &str) -> Option<u64> {
         seg.find_key_entity(key, true, &mut |_| true)
             .map(|e| e.id.raw())
     }
-
     fn cp_set(seg: &GrowingSegment, rev: u64) -> BTreeSet<EntityId> {
         seg.checkpoint_mutations_since(rev)
             .unwrap()
             .into_iter()
             .collect()
     }
-
     fn fupd(seg: &mut GrowingSegment, e: &UnifiedEntity, cols: &[&str]) {
         let cols: Vec<String> = cols.iter().map(|c| (*c).into()).collect();
         seg.force_update_with_metadata(e, &cols, None).unwrap();
     }
-
     fn ubytes(seg: &GrowingSegment) -> u64 {
         seg.unique_key_lookup_bytes.load(Ordering::Relaxed)
     }
-
     fn trow(id: u64, table: &str, v: Value) -> UnifiedEntity {
         UnifiedEntity::table_row(eid(id), table, id, vec![v])
     }
-
     fn vec_e(id: u64, col: &str, v: Vec<f32>) -> UnifiedEntity {
         UnifiedEntity::vector(eid(id), col, v)
     }
-
     fn can_skip_int(seg: &GrowingSegment, col: &str, v: i64) -> bool {
         seg.can_skip_zone_preds(&[(col, ZoneColPred::Eq(&Value::Integer(v)))])
     }
-
     #[test]
     fn bulk_checkpoint_journal_preserves_prior_changes_and_ignores_rejected_batches() {
         let mut seg = kseg();
@@ -3015,7 +2822,6 @@ mod tests {
             (rev, Some(vec![]))
         );
     }
-
     #[test]
     fn checkpoint_journal_retains_bounded_row_versions_through_repeated_updates_and_gc() {
         const ROWS: u64 = 1700;
@@ -3034,7 +2840,6 @@ mod tests {
         }
         assert_eq!(cp_set(&seg, baseline), (1..=3 * ROWS).map(eid).collect());
     }
-
     #[test]
     fn b129_checkpoint_bound_rejects_incomplete_history() {
         const MAX: usize = CHECKPOINT_MUTATIONS_MAX;
@@ -3056,7 +2861,6 @@ mod tests {
         seg.set_track_checkpoint_mutations(false);
         assert_eq!(seg.checkpoint_row_bound(prev), None);
     }
-
     #[test]
     fn checkpoint_journal_preserves_cold_changes_during_hot_row_churn() {
         let mut seg = kseg();
@@ -3068,7 +2872,6 @@ mod tests {
         assert_eq!(cp_set(&seg, 0), [eid(1), eid(2)].into_iter().collect());
         assert!(seg.checkpoint_tracking_bytes() <= 1024 * 1024);
     }
-
     #[test]
     fn checkpoint_journal_complete_suffix_matches_uncompressed_mutation_history() {
         const MAX: usize = CHECKPOINT_MUTATIONS_MAX;
@@ -3104,7 +2907,6 @@ mod tests {
         assert!(seg.checkpoint_mutations_since(now + 1).is_none());
         assert!(seg.checkpoint_tracking_bytes() <= MAX * 96);
     }
-
     #[test]
     fn bulk_checkpoint_journal_exhaustion_keeps_a_bounded_complete_suffix() {
         const MAX: usize = CHECKPOINT_MUTATIONS_MAX;
@@ -3121,7 +2923,6 @@ mod tests {
         assert_eq!(seg.checkpoint_mutations_since(rev), Some(vec![id]));
         assert_eq!(seg.checkpoint_mutations.len(), MAX);
     }
-
     fn dedup_row(id: u64, queue: &str, key: &str, expires: u64) -> UnifiedEntity {
         let mut e = named_row(
             id,
@@ -3136,7 +2937,6 @@ mod tests {
         e.set_xmin(1);
         e
     }
-
     #[test]
     fn queue_dedup_candidates_exclude_unrelated_history_and_track_mutations() {
         let mut seg = GrowingSegment::new(1, "meta");
@@ -3168,7 +2968,6 @@ mod tests {
         seg.force_delete(eid(5001));
         assert!(cands(&seg, None, 100).is_empty());
     }
-
     #[test]
     fn key_lookup_visits_only_requested_key_versions() {
         let mut seg = kseg();
@@ -3197,7 +2996,6 @@ mod tests {
             .find_key_candidate(&collision, "wanted", true, &mut |_| true)
             .is_none());
     }
-
     #[test]
     fn raw_mutation_does_not_disable_unrelated_key_candidates() {
         let mut seg = kseg();
@@ -3225,7 +3023,6 @@ mod tests {
             .count();
         assert_eq!((mut_cnt, kprobe(&seg, "renamed")), (0, None));
     }
-
     #[test]
     fn key_lookup_tracks_mutations_sealing_and_adoption() {
         let mut seg = kseg();
@@ -3263,15 +3060,12 @@ mod tests {
         assert!(adopted.evict_entity(eid(5)));
         assert_eq!(kprobe(&adopted, "sealed"), None);
     }
-
     fn pruning_node(id: u64) -> UnifiedEntity {
         UnifiedEntity::graph_node(eid(id), "mixed", "person", Default::default())
     }
-
     fn pruning_edge(id: u64) -> UnifiedEntity {
         UnifiedEntity::graph_edge(eid(id), "mixed", "a", "b", 1.0, Default::default())
     }
-
     #[test]
     fn graph_presence_covers_bulk_gaps_inserts_and_adoption() {
         let (node, edge) = (GraphEntityKind::Node, GraphEntityKind::Edge);
@@ -3297,7 +3091,6 @@ mod tests {
         rebuilt.insert(pruning_edge(6)).unwrap();
         assert!(rebuilt.may_contain_graph_kind(edge));
     }
-
     #[test]
     fn graph_presence_covers_replacement_and_unrestricted_mutation() {
         let (node, edge) = (GraphEntityKind::Node, GraphEntityKind::Edge);
@@ -3332,7 +3125,6 @@ mod tests {
             }
         }
     }
-
     fn pk_row(id: u64, key: Value) -> UnifiedEntity {
         named_row(
             id,
@@ -3340,11 +3132,9 @@ mod tests {
             &[("payload", Value::text("payload")), ("primary", key)],
         )
     }
-
     fn pk(id: u64, v: i64) -> UnifiedEntity {
         pk_row(id, Value::Integer(v))
     }
-
     fn pk_probe(seg: &GrowingSegment, key: Value, exclude: Option<u64>) -> Option<u64> {
         seg.find_unique_key_conflict(
             &[vec!["primary".into()]],
@@ -3355,11 +3145,9 @@ mod tests {
         )
         .map(|id| id.raw())
     }
-
     fn pk_int(seg: &GrowingSegment, v: i64) -> Option<u64> {
         pk_probe(seg, Value::Integer(v), None)
     }
-
     #[test]
     fn unique_key_lookup_follows_segment_mutations_and_sealing() {
         let mut seg = kseg();
@@ -3382,7 +3170,6 @@ mod tests {
         assert!(seg.force_delete(eid(4)));
         assert_eq!(pk_int(&seg, 41), None);
     }
-
     #[test]
     fn unique_key_lookup_survives_mvcc_xmax_update() {
         let mut seg = kseg();
@@ -3401,7 +3188,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn unique_lookup_retains_all_current_definitions_and_rechecks_candidates() {
         let mut seg = kseg();
@@ -3431,7 +3217,6 @@ mod tests {
         assert_eq!((hit, seg.unique_key_lookup.read().len()), (Some(eid(1)), 1));
         assert!(ubytes(&seg) < bytes);
     }
-
     #[test]
     fn unique_key_lookup_preserves_signature_semantics_and_exclusion() {
         let mut seg = kseg();
@@ -3456,7 +3241,6 @@ mod tests {
         *seg.get_mut(eid(4)).unwrap() = pk(4, 100);
         assert_eq!(pk_int(&seg, 100), Some(4));
     }
-
     #[test]
     fn test_growing_segment_basic() {
         let mut seg = tseg();
@@ -3465,7 +3249,6 @@ mod tests {
         let stats = seg.stats();
         assert_eq!((stats.entity_count, stats.row_count), (1, 1));
     }
-
     #[test]
     fn test_segment_metadata() {
         let mut seg = tseg();
@@ -3477,7 +3260,6 @@ mod tests {
         let role = seg.get_metadata(eid(1)).unwrap().get("role").cloned();
         assert_eq!(role, Some(MetadataValue::String("admin".into())));
     }
-
     #[test]
     fn test_segment_seal() {
         let mut seg = tseg();
@@ -3490,7 +3272,6 @@ mod tests {
             .insert(vec_e(2, "embeddings", vec![0.4, 0.5, 0.6]))
             .is_err());
     }
-
     #[test]
     fn test_should_seal() {
         let mut seg = tseg();
@@ -3504,7 +3285,6 @@ mod tests {
         seg.insert(vec_e(2, "v", vec![0.2])).unwrap();
         assert!(seg.should_seal(&cfg));
     }
-
     #[test]
     fn test_cross_references() {
         let mut seg = tseg();
@@ -3520,7 +3300,6 @@ mod tests {
             [(eid(1), RefType::RowToNode)]
         );
     }
-
     #[test]
     fn test_zone_predicate_uses_canonical_fallback_for_email_values() {
         let mut zone = ColZone::new(Value::Email("bravo@example.com".into()));
@@ -3528,7 +3307,6 @@ mod tests {
         assert!(ZoneColPred::Eq(&Value::Email("alpha@example.com".into())).can_skip(&zone));
         assert!(!ZoneColPred::Eq(&Value::Email("charlie@example.com".into())).can_skip(&zone));
     }
-
     #[test]
     fn sealed_zone_includes_individual_inserts_after_bulk_load() {
         let mut seg = kseg();
@@ -3538,7 +3316,6 @@ mod tests {
         seg.seal().unwrap();
         assert!(!can_skip_int(&seg, "value", 9));
     }
-
     #[test]
     fn test_sealed_multi_zone_prunes_numeric_gap_outlier() {
         let mut seg = tseg();
@@ -3560,7 +3337,6 @@ mod tests {
         assert!(seg.force_delete(eid(2)));
         assert!(seg.force_update_with_metadata(&row, &[], None).is_err());
     }
-
     #[test]
     fn reinsert_same_entity_id_after_delete_clears_tombstone_in_hashmap_and_flat_modes() {
         let state = |s: &GrowingSegment, id| (s.entity_count(), s.get(eid(id)).is_some());
@@ -3575,7 +3351,6 @@ mod tests {
         assert!(hm.delete(eid(100)).unwrap());
         hm.insert(krow(100, "v3", 4, 0)).unwrap();
         assert_eq!(state(&hm, 100), (1, true));
-
         let mut flat = GrowingSegment::new(2, "events");
         let init = vec![
             krow(50, "a", 1, 0),
@@ -3596,7 +3371,6 @@ mod tests {
         assert_eq!(scanned, 3);
         assert!(dup_err(&mut flat, krow(51, "dup", 2, 0), 51));
     }
-
     #[test]
     fn flat_soa_headers_stay_in_lockstep_and_filter_in_l2_chunks() {
         let sz = std::mem::size_of::<FlatRowHeader>();

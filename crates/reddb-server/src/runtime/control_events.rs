@@ -122,7 +122,6 @@ impl<'a> ActorRef<'a> {
             _ => None,
         }
     }
-
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::User(_) => "user",
@@ -160,7 +159,6 @@ impl Sensitivity {
     pub fn raw<S: Into<String>>(s: S) -> Self {
         Self::Raw(s.into())
     }
-
     pub fn hashed(value: &[u8]) -> Self {
         let hex = blake3::hash(value).to_hex().to_string();
         Self::Hashed {
@@ -168,7 +166,6 @@ impl Sensitivity {
             hex,
         }
     }
-
     pub fn redacted() -> Self {
         Self::Redacted
     }
@@ -222,11 +219,9 @@ impl RuntimeLedger {
             store: parking_lot::RwLock::new(Some(store)),
         }
     }
-
     pub fn detach_store(&self) {
         *self.store.write() = None;
     }
-
     pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
         let _ = store.get_or_create_collection(CONTROL_EVENTS_COLLECTION);
         *self.store.write() = Some(store);
@@ -244,7 +239,6 @@ impl ControlEventLedger for RuntimeLedger {
             .saturating_mul(1_000_000)
             .min(i64::MAX as i128) as i64;
         let id = Uuid::new_v7().to_string();
-
         let mut named: HashMap<String, Value> = HashMap::with_capacity(14);
         named.insert("id".into(), Value::text(id.clone()));
         named.insert("ts".into(), Value::Integer(ts_ns));
@@ -299,7 +293,6 @@ impl ControlEventLedger for RuntimeLedger {
             "fields_json".into(),
             Value::text(serialise_fields(&event.fields)),
         );
-
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -359,7 +352,6 @@ fn serialise_fields(fields: &HashMap<String, Sensitivity>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn anon_ctx<'a>() -> ControlEventCtx<'a> {
         ControlEventCtx {
             actor: ActorRef::Anonymous,
@@ -368,7 +360,6 @@ mod tests {
             trace_id: None,
         }
     }
-
     fn sample_event() -> ControlEvent {
         ControlEvent {
             kind: EventKind::PolicyCreate,
@@ -380,7 +371,6 @@ mod tests {
             fields: HashMap::new(),
         }
     }
-
     #[test]
     fn collection_is_created_on_first_open_and_reopen_is_idempotent() {
         let store = Arc::new(UnifiedStore::new());
@@ -389,18 +379,15 @@ mod tests {
         let _l2 = RuntimeLedger::new(store.clone());
         assert!(store.get_collection(CONTROL_EVENTS_COLLECTION).is_some());
     }
-
     #[test]
     fn runtime_ledger_emit_persists_row_with_every_schema_column() {
         let store = Arc::new(UnifiedStore::new());
         let ledger = RuntimeLedger::new(store.clone());
         let id = ledger.emit(&anon_ctx(), sample_event()).expect("");
         assert!(!id.0.is_empty());
-
         let manager = store.get_collection(CONTROL_EVENTS_COLLECTION).expect("");
         let rows = manager.query_all(|_| true);
         assert_eq!(rows.len(), 1);
-
         match &rows[0].data {
             EntityData::Row(row) => {
                 let named = row.named.as_ref().expect("");
@@ -433,7 +420,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn emit_with_user_actor_records_kind_and_label() {
         let store = Arc::new(UnifiedStore::new());
@@ -458,7 +444,6 @@ mod tests {
         assert_eq!(named["request_id"], Value::text("req-42"));
         assert_eq!(named["trace_id"], Value::Null);
     }
-
     #[test]
     fn sensitivity_hashed_is_stable_blake3() {
         let a = Sensitivity::hashed(b"hunter2");
@@ -473,7 +458,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn sensitivity_redacted_serialises_without_value() {
         let mut fields = HashMap::new();
@@ -481,7 +465,6 @@ mod tests {
         let s = serialise_fields(&fields);
         assert_eq!(s, r#"{"password":{"kind":"redacted"}}"#);
     }
-
     struct FailingLedger;
     impl ControlEventLedger for FailingLedger {
         fn emit(
@@ -492,7 +475,6 @@ mod tests {
             Err(ControlEventError::Persistence("simulated".into()))
         }
     }
-
     fn caller_decides(
         cfg: ControlEventConfig,
         ledger: &dyn ControlEventLedger,
@@ -503,7 +485,6 @@ mod tests {
             Err(_) => Ok(()),
         }
     }
-
     #[test]
     fn compliance_mode_makes_callers_fail_closed_on_persistence_failure() {
         let cfg = ControlEventConfig {
@@ -512,7 +493,6 @@ mod tests {
         assert!(cfg.require_persistence());
         assert_eq!(caller_decides(cfg, &FailingLedger), Err("aborted"));
     }
-
     #[test]
     fn default_mode_lets_callers_continue_on_persistence_failure() {
         let cfg = ControlEventConfig::default();

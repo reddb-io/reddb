@@ -40,17 +40,14 @@ impl HnswConfig {
             ..Default::default()
         }
     }
-
     pub fn with_metric(mut self, metric: DistanceMetric) -> Self {
         self.metric = metric;
         self
     }
-
     pub fn with_ef_construction(mut self, ef: usize) -> Self {
         self.ef_construction = ef;
         self
     }
-
     pub fn with_ef_search(mut self, ef: usize) -> Self {
         self.ef_search = ef;
         self
@@ -102,29 +99,23 @@ impl HnswIndex {
             rng_state: 0x853c49e6748fea9b,
         }
     }
-
     pub fn with_dimension(dimension: usize) -> Self {
         Self::new(dimension, HnswConfig::default())
     }
-
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
-
     pub fn get_vector(&self, id: NodeId) -> Option<&[f32]> {
         self.nodes.get(&id).map(|n| n.vector.as_slice())
     }
-
     pub fn insert(&mut self, vector: Vec<f32>) -> NodeId {
         let id = self.next_id.fetch_add(1, AtomicOrdering::SeqCst);
         self.insert_with_id(id, vector);
         id
     }
-
     pub fn insert_with_id(&mut self, id: NodeId, vector: Vec<f32>) {
         assert_eq!(
             vector.len(),
@@ -135,14 +126,12 @@ impl HnswIndex {
         );
         let node_layer = self.random_layer();
         let node = HnswNode::new(id, vector, node_layer);
-
         if self.entry_point.is_none() {
             self.nodes.insert(id, node);
             self.entry_point = Some(id);
             self.max_layer = node_layer;
             return;
         }
-
         let entry_point = self.entry_point.unwrap();
         let vector = node.vector.clone();
         self.nodes.insert(id, node);
@@ -174,16 +163,13 @@ impl HnswIndex {
             self.max_layer = node_layer;
         }
     }
-
     pub fn search(&self, query: &[f32], k: usize) -> Vec<DistanceResult> {
         self.search_with_ef(query, k, self.config.ef_search)
     }
-
     pub fn search_with_ef(&self, query: &[f32], k: usize, ef: usize) -> Vec<DistanceResult> {
         if self.entry_point.is_none() {
             return Vec::new();
         }
-
         let query = PreparedQuery::new(query, self.config.metric);
         let entry_point = self.entry_point.unwrap();
         let mut current = entry_point;
@@ -193,7 +179,6 @@ impl HnswIndex {
         let candidates = self.search_layer(&query, current, ef.max(k), 0);
         candidates.into_iter().take(k).collect()
     }
-
     pub fn search_filtered(
         &self,
         query: &[f32],
@@ -202,7 +187,6 @@ impl HnswIndex {
     ) -> Vec<DistanceResult> {
         self.search_filtered_with_ef(query, k, filter, self.config.ef_search)
     }
-
     pub fn search_filtered_with_ef(
         &self,
         query: &[f32],
@@ -213,7 +197,6 @@ impl HnswIndex {
         if self.entry_point.is_none() || filter.is_empty() {
             return Vec::new();
         }
-
         let query = PreparedQuery::new(query, self.config.metric);
         let entry_point = self.entry_point.unwrap();
         let mut current = entry_point;
@@ -228,7 +211,6 @@ impl HnswIndex {
             .take(k)
             .collect()
     }
-
     fn random_layer(&mut self) -> usize {
         self.rng_state ^= self.rng_state << 13;
         self.rng_state ^= self.rng_state >> 7;
@@ -236,7 +218,6 @@ impl HnswIndex {
         let uniform = (self.rng_state as f64) / (u64::MAX as f64);
         (-uniform.ln() * self.config.ml).floor() as usize
     }
-
     fn search_layer_single(
         &self,
         query: &PreparedQuery<'_>,
@@ -245,10 +226,8 @@ impl HnswIndex {
     ) -> NodeId {
         let mut current = entry;
         let mut current_dist = self.compute_distance(query, current);
-
         loop {
             let mut changed = false;
-
             if let Some(node) = self.nodes.get(&current) {
                 if layer < node.connections.len() {
                     for &neighbor in &node.connections[layer] {
@@ -261,15 +240,12 @@ impl HnswIndex {
                     }
                 }
             }
-
             if !changed {
                 break;
             }
         }
-
         current
     }
-
     fn search_layer(
         &self,
         query: &PreparedQuery<'_>,
@@ -286,7 +262,6 @@ impl HnswIndex {
         )));
         let mut visited: HashSet<NodeId> = HashSet::new();
         visited.insert(entry);
-
         while let Some(Reverse(current)) = candidates.pop() {
             let furthest_dist = results.peek().map(|r| r.0.distance).unwrap_or(f32::MAX);
             if current.distance > furthest_dist {
@@ -299,7 +274,6 @@ impl HnswIndex {
                             continue;
                         }
                         visited.insert(neighbor_id);
-
                         let dist = self.compute_distance(query, neighbor_id);
                         let furthest_dist =
                             results.peek().map(|r| r.0.distance).unwrap_or(f32::MAX);
@@ -321,14 +295,12 @@ impl HnswIndex {
         result_vec.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
         result_vec
     }
-
     fn add_connection(&mut self, from: NodeId, to: NodeId, layer: usize) {
         let max_connections = if layer == 0 {
             self.config.m_max0
         } else {
             self.config.m
         };
-
         if let Some(node) = self.nodes.get_mut(&from) {
             while node.connections.len() <= layer {
                 node.connections.push(Vec::new());
@@ -341,7 +313,6 @@ impl HnswIndex {
             }
         }
     }
-
     fn prune_connections(&mut self, node_id: NodeId, layer: usize, max_connections: usize) {
         let Some(node) = self.nodes.get(&node_id) else {
             return;
@@ -360,29 +331,24 @@ impl HnswIndex {
             .take(max_connections)
             .map(|r| r.id)
             .collect();
-
         if let Some(node) = self.nodes.get_mut(&node_id) {
             node.connections[layer] = kept;
         }
     }
-
     fn compute_distance(&self, query: &PreparedQuery<'_>, node_id: NodeId) -> f32 {
         match self.nodes.get(&node_id) {
             Some(node) => query.distance(&node.vector),
             None => f32::MAX,
         }
     }
-
     pub fn insert_batch(&mut self, vectors: Vec<Vec<f32>>) -> Vec<NodeId> {
         vectors.into_iter().map(|v| self.insert(v)).collect()
     }
-
     pub fn insert_batch_with_ids(&mut self, items: Vec<(NodeId, Vec<f32>)>) {
         for (id, vector) in items {
             self.insert_with_id(id, vector);
         }
     }
-
     pub fn delete(&mut self, id: NodeId) -> bool {
         if self.nodes.remove(&id).is_none() {
             return false;
@@ -400,14 +366,11 @@ impl HnswIndex {
                 layer_connections.retain(|&neighbor| neighbor != id);
             }
         }
-
         true
     }
-
     pub fn contains(&self, id: NodeId) -> bool {
         self.nodes.contains_key(&id)
     }
-
     pub fn search_adaptive(&self, query: &[f32], k: usize) -> Vec<DistanceResult> {
         let n = self.nodes.len();
         let adaptive_ef = if n < 100 {
@@ -419,16 +382,13 @@ impl HnswIndex {
         } else {
             k.max(200)
         };
-
         self.search_with_ef(query, k, adaptive_ef)
     }
-
     pub fn stats(&self) -> HnswStats {
         let mut layer_counts = vec![0usize; self.max_layer + 1];
         let mut total_connections = 0usize;
         let mut max_connections = 0usize;
         let mut min_connections = usize::MAX;
-
         for node in self.nodes.values() {
             for (layer, layer_count) in layer_counts.iter_mut().enumerate().take(node.max_layer + 1)
             {
@@ -441,11 +401,9 @@ impl HnswIndex {
                 }
             }
         }
-
         if self.nodes.is_empty() {
             min_connections = 0;
         }
-
         HnswStats {
             node_count: self.nodes.len(),
             dimension: self.dimension,
@@ -462,7 +420,6 @@ impl HnswIndex {
             entry_point: self.entry_point,
         }
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let metric = match self.config.metric {
             DistanceMetric::L2 => 0,
@@ -493,17 +450,14 @@ impl HnswIndex {
         };
         reddb_file::encode_hnsw_index_frame(&frame)
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let frame = reddb_file::decode_hnsw_index_frame(bytes).map_err(|e| e.to_string())?;
-
         let metric = match frame.metric {
             0 => DistanceMetric::L2,
             1 => DistanceMetric::Cosine,
             2 => DistanceMetric::InnerProduct,
             _ => return Err("Invalid distance metric".to_string()),
         };
-
         let config = HnswConfig {
             m: frame.m as usize,
             m_max0: frame.m_max0 as usize,
@@ -512,7 +466,6 @@ impl HnswIndex {
             ml: frame.ml,
             metric,
         };
-
         let mut nodes = HashMap::new();
         let mut max_id = 0u64;
         for node in frame.nodes {
@@ -527,7 +480,6 @@ impl HnswIndex {
                 },
             );
         }
-
         Ok(Self {
             config,
             nodes,
@@ -567,7 +519,6 @@ impl Bitset {
             len: n,
         }
     }
-
     pub fn all(n: usize) -> Self {
         let num_words = n.div_ceil(64);
         let mut bits = vec![u64::MAX; num_words];
@@ -576,10 +527,8 @@ impl Bitset {
             let valid_bits = n % 64;
             bits[last_idx] = (1u64 << valid_bits) - 1;
         }
-
         Self { bits, len: n }
     }
-
     pub fn set(&mut self, idx: usize) {
         if idx < self.len {
             let word = idx / 64;
@@ -587,7 +536,6 @@ impl Bitset {
             self.bits[word] |= 1u64 << bit;
         }
     }
-
     pub fn clear(&mut self, idx: usize) {
         if idx < self.len {
             let word = idx / 64;
@@ -595,7 +543,6 @@ impl Bitset {
             self.bits[word] &= !(1u64 << bit);
         }
     }
-
     pub fn is_set(&self, idx: usize) -> bool {
         if idx >= self.len {
             return false;
@@ -604,7 +551,6 @@ impl Bitset {
         let bit = idx % 64;
         (self.bits[word] & (1u64 << bit)) != 0
     }
-
     pub fn to_hashset(&self) -> HashSet<NodeId> {
         let mut set = HashSet::new();
         for i in 0..self.len {
@@ -619,7 +565,6 @@ impl Bitset {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn random_vector(dim: usize, seed: u64) -> Vec<f32> {
         let mut state = seed;
         (0..dim)
@@ -631,27 +576,22 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn test_empty_index() {
         let index = HnswIndex::with_dimension(128);
         assert!(index.is_empty());
         assert_eq!(index.len(), 0);
-
         let results = index.search(&vec![0.0; 128], 10);
         assert!(results.is_empty());
     }
-
     #[test]
     fn test_single_insert() {
         let mut index = HnswIndex::with_dimension(3);
         let id = index.insert(vec![1.0, 2.0, 3.0]);
-
         assert_eq!(index.len(), 1);
         assert!(!index.is_empty());
         assert!(index.get_vector(id).is_some());
     }
-
     #[test]
     fn test_exact_match() {
         let mut index = HnswIndex::with_dimension(3);
@@ -662,7 +602,6 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].distance, 0.0);
     }
-
     #[test]
     fn test_nearest_neighbor() {
         let mut index = HnswIndex::with_dimension(2);
@@ -674,7 +613,6 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, 1);
     }
-
     #[test]
     fn test_k_nearest() {
         let mut index = HnswIndex::with_dimension(2);
@@ -687,7 +625,6 @@ mod tests {
         assert!(ids.contains(&4));
         assert!(ids.contains(&5));
     }
-
     #[test]
     fn test_filtered_search() {
         let mut index = HnswIndex::with_dimension(2);
@@ -701,7 +638,6 @@ mod tests {
         assert!(ids.contains(&4));
         assert!(ids.contains(&6));
     }
-
     #[test]
     fn test_cosine_distance() {
         let config = HnswConfig::default().with_metric(DistanceMetric::Cosine);
@@ -712,7 +648,6 @@ mod tests {
         let results = index.search(&[0.707, 0.707, 0.0], 1);
         assert_eq!(results[0].id, 2);
     }
-
     #[test]
     fn cosine_search_keeps_scores_across_filters_and_reload() {
         let mut index = HnswIndex::new(
@@ -740,18 +675,15 @@ mod tests {
         let restored = HnswIndex::from_bytes(&index.to_bytes()).expect("");
         assert_eq!(scores(&index), scores(&restored));
     }
-
     #[test]
     fn test_many_vectors() {
         let dim = 64;
         let n: usize = 1000;
-
         let mut index = HnswIndex::with_dimension(dim);
         for i in 0..n {
             let vector = random_vector(dim, i as u64);
             index.insert_with_id(i as u64, vector);
         }
-
         assert_eq!(index.len(), n);
         let query = random_vector(dim, 12345);
         let results = index.search(&query, 10);
@@ -760,29 +692,23 @@ mod tests {
             assert!(results[i].distance >= results[i - 1].distance);
         }
     }
-
     #[test]
     fn test_bitset() {
         let mut bs = Bitset::with_capacity(100);
-
         bs.set(0);
         bs.set(50);
         bs.set(99);
-
         assert!(bs.is_set(0));
         assert!(bs.is_set(50));
         assert!(bs.is_set(99));
         assert!(!bs.is_set(1));
         assert!(!bs.is_set(64));
-
         bs.clear(50);
         assert!(!bs.is_set(50));
     }
-
     #[test]
     fn test_bitset_all() {
         let bs = Bitset::all(100);
-
         for i in 0..100 {
             assert!(bs.is_set(i));
         }

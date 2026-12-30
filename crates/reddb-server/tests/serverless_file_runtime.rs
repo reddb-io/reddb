@@ -18,11 +18,9 @@ const SERVERLESS_CRASH_AT_ENV: &str = "REDDB_SERVERLESS_CRASH_AT";
 fn runtime_publishes_serverless_generation_with_complete_packs() {
     let data_path = primary_replica_file::temp_data_path("serverless_generation");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
     runtime.exec("INSERT INTO serverless_other (id, name) VALUES (2, 'beta')");
-
     let pointer = runtime
         .publish_serverless_generation()
         .expect("")
@@ -39,7 +37,6 @@ fn runtime_publishes_serverless_generation_with_complete_packs() {
     assert!(plan.extent_index_path().exists());
     assert!(plan.collection_data_path().exists());
     assert!(plan.secondary_index_path().exists());
-
     let manifest = reddb_file::ServerlessManifest::read_from_path(plan.manifest_path()).expect("");
     plan.validate_complete_generation(&manifest).expect("");
     let extent_index =
@@ -59,7 +56,6 @@ fn runtime_publishes_serverless_generation_with_complete_packs() {
     let collection_data_len = fs::metadata(plan.collection_data_path()).expect("").len();
     assert!(item_extent.bytes < collection_data_len);
     assert!(other_extent.bytes < collection_data_len);
-
     let secondary =
         reddb_file::ServerlessSecondaryIndex::read_from_path(plan.secondary_index_path())
             .expect("");
@@ -76,7 +72,6 @@ fn runtime_publishes_serverless_generation_with_complete_packs() {
     assert_eq!(secondary_hydration.requests.len(), 1);
     assert_eq!(secondary_hydration.requests[0].offset, item_extent.offset);
     assert_eq!(secondary_hydration.requests[0].bytes, item_extent.bytes);
-
     let hydration = extent_index.hydration_plan_for_key("serverless_items", b"1");
     assert!(!hydration.is_empty());
     let hydrated = plan.hydrate_local_plan(&hydration).expect("");
@@ -100,7 +95,6 @@ fn runtime_publishes_serverless_generation_with_complete_packs() {
     assert!(hydrated_runtime
         .execute_query("SELECT id, name FROM serverless_other WHERE id = 2")
         .is_err());
-
     let _ = fs::remove_file(&hydrated_path);
     primary_replica_file::cleanup(&data_path);
 }
@@ -110,7 +104,6 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
     if std::env::var(SERVERLESS_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "serverless_pack_after_tmp_write",
         "serverless_pack_after_tmp_sync",
@@ -141,7 +134,6 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
             );
             (first_pointer, current_plan)
         };
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("serverless_runtime_publish_crash_child")
@@ -152,7 +144,6 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let current = current_plan.read_current_pointer_verified().expect("");
         if point.starts_with("serverless_pack_") {
             assert_eq!(current, first_pointer);
@@ -171,7 +162,6 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
                 .validate_complete_generation(&manifest)
                 .expect("");
         }
-
         let selected_plan = reddb_file::ServerlessFilePlan::new(
             current_plan.root.clone(),
             current_plan.namespace.clone(),
@@ -208,7 +198,6 @@ fn runtime_serverless_publish_survives_pack_and_current_crash_points() {
             usize::from(current.generation != first_pointer.generation)
         );
         drop(recovered);
-
         primary_replica_file::cleanup(&data_path);
     }
 }
@@ -229,7 +218,6 @@ fn serverless_runtime_publish_crash_child() -> ExitCode {
 fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
     let data_path = primary_replica_file::temp_data_path("serverless_generation_current_hydrate");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
     runtime.exec("INSERT INTO serverless_other (id, name) VALUES (2, 'beta')");
@@ -237,7 +225,6 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
         .publish_serverless_generation()
         .expect("")
         .expect("");
-
     let collection_ranges = runtime
         .hydrate_current_serverless_collection("serverless_items")
         .expect("")
@@ -261,7 +248,6 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
     assert_eq!(collection_ranges[0].payload, key_ranges[0].payload);
     assert_eq!(range_ranges[0].payload, key_ranges[0].payload);
     assert_eq!(cached_ranges[0].payload, key_ranges[0].payload);
-
     let pointer = runtime
         .read_current_serverless_generation_verified()
         .expect("")
@@ -311,13 +297,11 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
         .expect("")
         .expect("");
     assert_eq!(healed_cached_ranges[0].payload, key_ranges[0].payload);
-
     let hot_ranges = runtime
         .prefetch_current_serverless_hot_extents_cached()
         .expect("")
         .expect("");
     assert!(hot_ranges.len() >= 2);
-
     let hydrated_path = data_path.with_extension("serverless-current-hydrated.rdb");
     reddb_server::storage::EmbeddedRdbArtifact::create_with_snapshot(
         &hydrated_path,
@@ -336,7 +320,6 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
     assert!(hydrated_runtime
         .execute_query("SELECT id, name FROM serverless_other WHERE id = 2")
         .is_err());
-
     let _ = fs::remove_file(&hydrated_path);
     primary_replica_file::cleanup(&data_path);
 }
@@ -345,13 +328,11 @@ fn runtime_hydrates_current_serverless_collection_from_verified_pointer() {
 fn runtime_allows_missing_serverless_current_generation() {
     let data_path = primary_replica_file::temp_data_path("serverless_generation_missing_current");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     assert!(runtime
         .read_current_serverless_generation_verified()
         .expect("")
         .is_none());
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -359,7 +340,6 @@ fn runtime_allows_missing_serverless_current_generation() {
 fn runtime_rejects_corrupt_serverless_current_generation() {
     let data_path = primary_replica_file::temp_data_path("serverless_generation_corrupt");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
     runtime
@@ -370,10 +350,8 @@ fn runtime_rejects_corrupt_serverless_current_generation() {
         .read_current_serverless_generation_verified()
         .expect("")
         .expect("");
-
     let plan = runtime.serverless_file_plan().expect("");
     fs::write(plan.collection_data_path(), b"corrupt collection data").expect("");
-
     let err = runtime
         .read_current_serverless_generation_verified()
         .expect_err("corrupt serverless generation must fail closed");
@@ -389,7 +367,6 @@ fn runtime_rejects_corrupt_serverless_current_generation() {
     assert!(hydrate_err
         .to_string()
         .contains("corrupt serverless generation"));
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -397,21 +374,17 @@ fn runtime_rejects_corrupt_serverless_current_generation() {
 fn native_use_cases_reject_corrupt_serverless_current_generation() {
     let data_path = primary_replica_file::temp_data_path("serverless_generation_native_corrupt");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime.exec("INSERT INTO serverless_items (id, name) VALUES (1, 'alpha')");
     runtime
         .publish_serverless_generation()
         .expect("")
         .expect("");
-
     let plan = runtime.serverless_file_plan().expect("");
     fs::write(plan.collection_data_path(), b"corrupt collection data").expect("");
-
     let err = reddb_server::application::NativeUseCases::new(&runtime)
         .validate_current_serverless_generation()
         .expect_err("native use case must fail closed on corrupt serverless generation");
     assert!(err.to_string().contains("corrupt serverless generation"));
-
     primary_replica_file::cleanup(&data_path);
 }

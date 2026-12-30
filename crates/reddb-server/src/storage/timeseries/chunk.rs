@@ -63,7 +63,6 @@ impl TimeSeriesChunk {
             value_zone: ZoneMap::with_capacity(1024),
         }
     }
-
     pub fn with_max_points(
         metric: impl Into<String>,
         tags: HashMap<String, String>,
@@ -74,7 +73,6 @@ impl TimeSeriesChunk {
         chunk.timestamp_zone = ZoneMap::with_capacity(max_points);
         chunk
     }
-
     pub fn append(&mut self, timestamp_ns: u64, value: f64) -> bool {
         if self.sealed || self.timestamps.len() >= self.max_points {
             return false;
@@ -86,11 +84,9 @@ impl TimeSeriesChunk {
         self.values.push(value);
         true
     }
-
     pub fn may_contain_timestamp(&self, timestamp_ns: u64) -> bool {
         !self.bloom.definitely_absent(&timestamp_ns.to_le_bytes())
     }
-
     pub fn timestamp_range_skip(&self, start_ns: u64, end_ns: u64) -> bool {
         let start_b = start_ns.to_be_bytes();
         let end_b = end_ns.to_be_bytes();
@@ -102,7 +98,6 @@ impl TimeSeriesChunk {
             ZoneDecision::Skip
         )
     }
-
     pub fn value_range_skip(&self, lo: f64, hi: f64) -> bool {
         let lo_b = lo.to_le_bytes();
         let hi_b = hi.to_le_bytes();
@@ -114,39 +109,30 @@ impl TimeSeriesChunk {
             ZoneDecision::Skip
         )
     }
-
     pub fn distinct_value_estimate(&self) -> u64 {
         self.value_zone.distinct_estimate()
     }
-
     pub fn len(&self) -> usize {
         self.timestamps.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.timestamps.is_empty()
     }
-
     pub fn is_full(&self) -> bool {
         self.timestamps.len() >= self.max_points
     }
-
     pub fn is_sealed(&self) -> bool {
         self.sealed
     }
-
     pub fn min_timestamp(&self) -> Option<u64> {
         self.timestamps.first().copied()
     }
-
     pub fn max_timestamp(&self) -> Option<u64> {
         self.timestamps.last().copied()
     }
-
     pub(crate) fn sorted_timestamps(&self) -> Option<&[u64]> {
         self.sealed.then_some(self.timestamps.as_slice())
     }
-
     pub fn seal(&mut self) {
         if self.sealed {
             return;
@@ -163,7 +149,6 @@ impl TimeSeriesChunk {
         self.compressed_values = Some(xor_encode_values(&self.values));
         self.sealed = true;
     }
-
     pub fn seal_columnar(
         &mut self,
         chunk_id: u64,
@@ -171,7 +156,6 @@ impl TimeSeriesChunk {
     ) -> Result<Vec<u8>, ColumnBlockError> {
         self.seal_columnar_with_granule_size(chunk_id, schema_ref, DEFAULT_GRANULE_SIZE)
     }
-
     pub fn seal_columnar_with_granule_size(
         &mut self,
         chunk_id: u64,
@@ -185,7 +169,6 @@ impl TimeSeriesChunk {
             GaugeEncoding::Adaptive,
         )
     }
-
     pub(crate) fn matches_columnar(
         &mut self,
         chunk_id: u64,
@@ -208,7 +191,6 @@ impl TimeSeriesChunk {
             encoding,
         )? == bytes)
     }
-
     fn seal_columnar_with_encoding(
         &mut self,
         chunk_id: u64,
@@ -251,7 +233,6 @@ impl TimeSeriesChunk {
             encoding,
         )
     }
-
     pub fn query_range(&self, start_ns: u64, end_ns: u64) -> Vec<TimeSeriesPoint> {
         if self.timestamp_range_skip(start_ns, end_ns) {
             return Vec::new();
@@ -279,7 +260,6 @@ impl TimeSeriesChunk {
                 .collect()
         }
     }
-
     pub fn points(&self) -> Vec<TimeSeriesPoint> {
         self.timestamps
             .iter()
@@ -290,7 +270,6 @@ impl TimeSeriesChunk {
             })
             .collect()
     }
-
     pub fn memory_bytes(&self) -> usize {
         let mut size = std::mem::size_of::<Self>();
         size += self.timestamps.len() * 8;
@@ -307,7 +286,6 @@ impl TimeSeriesChunk {
         size += self.metric.len();
         size
     }
-
     pub fn compression_ratio(&self) -> Option<f64> {
         if !self.sealed {
             return None;
@@ -324,7 +302,6 @@ impl TimeSeriesChunk {
             None
         }
     }
-
     pub fn verify(&self) -> bool {
         if !self.sealed {
             return true;
@@ -426,7 +403,6 @@ pub fn query_column_block_range(
     if val_col.data.len() / 8 != n {
         return Err(ColumnBlockError::BadDirectory);
     }
-
     let ts_at =
         |i: usize| -> u64 { u64::from_le_bytes(ts_col.data[i * 8..i * 8 + 8].try_into().unwrap()) };
     let val_at = |i: usize| -> f64 {
@@ -441,7 +417,6 @@ pub fn query_column_block_range(
             });
         }
     };
-
     let mut points = Vec::new();
     let (granules_total, granules_scanned) = match &ts_col.granule_index {
         Some(gi) if gi.granule_count() > 0 => {
@@ -468,7 +443,6 @@ pub fn query_column_block_range(
             (1, 1)
         }
     };
-
     Ok(PrunedColumnScan {
         points,
         granules_total,
@@ -587,7 +561,6 @@ impl ClockScheduleProof {
     pub fn build_with_schedule(ts: &[u64], origin: u64, period: u64) -> Option<Self> {
         Self::build_with_multiplicity(ts, 1, origin, period)
     }
-
     fn build_with_multiplicity(
         distinct_ts: &[u64],
         multiplicity: usize,
@@ -632,7 +605,6 @@ impl ClockScheduleProof {
             early_bits,
         })
     }
-
     pub fn infer_from_sorted(ts: &[u64]) -> Option<Self> {
         let len = ts.len();
         if len == 0 {
@@ -661,7 +633,6 @@ impl ClockScheduleProof {
         }
         Self::infer_from_sorted_strict(&distinct, k)
     }
-
     fn infer_from_sorted_strict(ts: &[u64], multiplicity: usize) -> Option<Self> {
         let len = ts.len();
         if len == 0 {
@@ -673,7 +644,6 @@ impl ClockScheduleProof {
         if !ts.windows(2).all(|w| w[0] < w[1]) {
             return None;
         }
-
         let steps = (len - 1) as u128;
         let span = (ts[len - 1] as u128) - (ts[0] as u128);
         let span_period_u128 = (span + steps / 2) / steps;
@@ -694,7 +664,6 @@ impl ClockScheduleProof {
             let rounded = (num + den / 2) / den;
             u64::try_from(rounded).ok().filter(|&p| p > 0)
         })();
-
         let mut candidates = [0u64; 2];
         let mut candidate_count = 0usize;
         if let Some(p) = ols_period {
@@ -707,7 +676,6 @@ impl ClockScheduleProof {
                 candidate_count += 1;
             }
         }
-
         let mut best: Option<Self> = None;
         for &period in &candidates[..candidate_count] {
             if let Some(origin) = Self::infer_origin_for_period(ts, period) {
@@ -759,7 +727,6 @@ impl ClockScheduleProof {
         }
         best
     }
-
     fn infer_origin_for_period(ts: &[u64], period: u64) -> Option<u64> {
         let p = period as i128;
         let half_ceil = (period / 2 + period % 2) as i128;
@@ -902,7 +869,6 @@ pub(crate) fn count_column_block_range_with_clock_eval(
                 && col.logical_type == DataType::Float.to_byte()
         })
         .ok_or(ColumnBlockError::BadDirectory)?;
-
     let count = usize::try_from(frame.row_count).map_err(|_| ColumnBlockError::BadDirectory)?;
     if ts_clock_count_enabled() {
         if let Some(eval) = eval_proof(count) {
@@ -964,7 +930,6 @@ pub(crate) fn aggregate_column_block_range(
                 && col.logical_type == DataType::Float.to_byte()
         })
         .ok_or(ColumnBlockError::BadDirectory)?;
-
     let count = usize::try_from(frame.row_count).map_err(|_| ColumnBlockError::BadDirectory)?;
     let rows = timestamp_rows(timestamps.stream, count, start_ns, end_ns)?;
     if rows.is_empty() || !need_sum {
@@ -1141,7 +1106,6 @@ pub fn query_column_block_value_eq(
     if ts_col.data.len() / 8 != n {
         return Err(ColumnBlockError::BadDirectory);
     }
-
     let ts_at =
         |i: usize| -> u64 { u64::from_le_bytes(ts_col.data[i * 8..i * 8 + 8].try_into().unwrap()) };
     let val_bytes = |i: usize| -> [u8; 8] { val_col.data[i * 8..i * 8 + 8].try_into().unwrap() };
@@ -1154,7 +1118,6 @@ pub fn query_column_block_value_eq(
             });
         }
     };
-
     let mut points = Vec::new();
     let (granules_total, granules_scanned) = match &val_col.granule_bloom {
         Some(gb) if gb.granule_count() > 0 => {
@@ -1174,7 +1137,6 @@ pub fn query_column_block_value_eq(
             (1, 1)
         }
     };
-
     Ok(PrunedColumnScan {
         points,
         granules_total,
@@ -1186,52 +1148,44 @@ pub fn query_column_block_value_eq(
 mod tests {
     use super::*;
     use proptest::prelude::*;
-
     fn make_tags(host: &str) -> HashMap<String, String> {
         let mut tags = HashMap::new();
         tags.insert("host".to_string(), host.to_string());
         tags
     }
-
     #[test]
     fn test_chunk_basic() {
         let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
         assert!(chunk.append(1000, 95.2));
         assert!(chunk.append(2000, 94.8));
         assert!(chunk.append(3000, 96.1));
-
         assert_eq!(chunk.len(), 3);
         assert_eq!(chunk.min_timestamp(), Some(1000));
         assert_eq!(chunk.max_timestamp(), Some(3000));
     }
-
     #[test]
     fn test_chunk_range_query() {
         let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
         for i in 0..10 {
             chunk.append(i * 1000, 90.0 + i as f64);
         }
-
         let results = chunk.query_range(3000, 6000);
         assert_eq!(results.len(), 4);
         assert_eq!(results[0].timestamp_ns, 3000);
         assert_eq!(results[3].timestamp_ns, 6000);
     }
-
     #[test]
     fn test_chunk_seal_and_verify() {
         let mut chunk = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
         for i in 0..100 {
             chunk.append(1_000_000 + i * 60_000, 72.5 + (i as f64) * 0.1);
         }
-
         assert!(!chunk.is_sealed());
         chunk.seal();
         assert!(chunk.is_sealed());
         assert!(chunk.verify());
         assert!(!chunk.append(9_999_999, 99.0));
     }
-
     #[test]
     fn test_chunk_max_points() {
         let mut chunk = TimeSeriesChunk::with_max_points("test", HashMap::new(), 5);
@@ -1241,7 +1195,6 @@ mod tests {
         assert!(chunk.is_full());
         assert!(!chunk.append(5, 5.0));
     }
-
     #[test]
     fn test_chunk_bloom_point_lookup() {
         let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
@@ -1253,7 +1206,6 @@ mod tests {
         let _ = chunk.may_contain_timestamp(9999);
         assert!(chunk.query_range(9999, 9999).is_empty());
     }
-
     #[test]
     fn seal_columnar_round_trips_points_value_for_value() {
         let mut chunk = TimeSeriesChunk::new("cpu.idle", make_tags("srv1"));
@@ -1266,21 +1218,17 @@ mod tests {
         for p in &expected {
             assert!(chunk.append(p.timestamp_ns, p.value));
         }
-
         let block = chunk.seal_columnar(7, 42).expect("");
         assert!(chunk.is_sealed());
-
         let decoded = points_from_column_block(&block).expect("");
         assert_eq!(decoded.len(), expected.len());
         assert_eq!(decoded, expected);
     }
-
     #[test]
     fn gauge_blocks_preserve_bits_and_projection_identity() -> Result<(), ColumnBlockError> {
         use crate::storage::unified::column_block::{
             read_column_block_projected_typed, ProjectedColumnData,
         };
-
         let mut state = 0x62b7_daf8_57a0_4297u64;
         let mut random = || {
             state ^= state << 13;
@@ -1365,7 +1313,6 @@ mod tests {
         }
         Ok(())
     }
-
     #[test]
     fn seal_chunk_with_config_routes_columnar_vs_row() {
         let mut columnar = TimeSeriesChunk::new("m", HashMap::new());
@@ -1393,7 +1340,6 @@ mod tests {
             SealedChunkStorage::Row
         ));
         assert!(row.is_sealed());
-
         let mut row_off = TimeSeriesChunk::new("m", HashMap::new());
         row_off.append(1, 1.0);
         let off = AnalyticalStorageConfig {
@@ -1406,7 +1352,6 @@ mod tests {
             SealedChunkStorage::Row
         ));
     }
-
     #[test]
     fn columnar_chunk_round_trips_through_durable_column_block_page() {
         use crate::storage::engine::{PageLocation, PageType, Pager};
@@ -1445,11 +1390,9 @@ mod tests {
             reconstructed.query_range(1_000_000, 1_000_000 + 50 * 60_000),
             chunk.query_range(1_000_000, 1_000_000 + 50 * 60_000)
         );
-
         drop(pager);
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn sealed_columnar_chunk_carries_granule_index_in_footer() {
         let mut chunk = TimeSeriesChunk::with_max_points("cpu.idle", make_tags("srv1"), 1000);
@@ -1457,7 +1400,6 @@ mod tests {
             chunk.append(1_000 + i, 50.0 + (i % 7) as f64);
         }
         let block = chunk.seal_columnar_with_granule_size(1, 0, 100).expect("");
-
         let decoded = read_column_block(&block).expect("");
         for col in &decoded.columns {
             let gi = col.granule_index.as_ref().expect("");
@@ -1470,7 +1412,6 @@ mod tests {
                 .all(|g| g.min.len() == 8 && g.max.len() == 8));
         }
     }
-
     #[test]
     fn range_query_prunes_non_matching_granules() {
         let mut chunk = TimeSeriesChunk::with_max_points("mem.used", make_tags("srv1"), 1000);
@@ -1495,7 +1436,6 @@ mod tests {
         assert_eq!(empty.granules_scanned, 0);
         assert!(empty.points.is_empty());
     }
-
     #[test]
     fn range_query_skips_decoding_when_all_granules_are_outside_window() {
         let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 200);
@@ -1546,7 +1486,6 @@ mod tests {
             &parts,
         );
         assert!(query_column_block_range(&incomplete, 1_000, 9_000).is_err());
-
         let mut corrupted = block;
         corrupted[50] ^= 1;
         assert!(matches!(
@@ -1554,7 +1493,6 @@ mod tests {
             Err(ColumnBlockError::ChecksumMismatch { .. })
         ));
     }
-
     #[test]
     fn column_block_aggregates_match_range_scan() {
         for granule_size in [0, 3] {
@@ -1573,7 +1511,6 @@ mod tests {
             let block = chunk
                 .seal_columnar_with_granule_size(1, 0, granule_size)
                 .unwrap();
-
             for (start, end, expected_count) in [
                 (0, 9, 0),
                 (11, 19, 0),
@@ -1597,7 +1534,6 @@ mod tests {
             }
         }
     }
-
     fn sort_points(mut v: Vec<TimeSeriesPoint>) -> Vec<TimeSeriesPoint> {
         v.sort_by(|a, b| {
             a.timestamp_ns
@@ -1606,10 +1542,8 @@ mod tests {
         });
         v
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
-
         #[test]
         fn granule_pruning_never_drops_a_matching_row(
             rows in prop::collection::vec(
@@ -1621,7 +1555,6 @@ mod tests {
             b in 0u64..5_000,
         ) {
             let (start, end) = (a.min(b), a.max(b));
-
             let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 512);
             for (ts, v) in &rows {
                 chunk.append(*ts, *v);
@@ -1629,14 +1562,12 @@ mod tests {
             let block = chunk
                 .seal_columnar_with_granule_size(1, 0, granule_size)
                 .expect("");
-
             let scan = query_column_block_range(&block, start, end).expect("");
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
                 .expect("")
                 .into_iter()
                 .filter(|p| p.timestamp_ns >= start && p.timestamp_ns <= end)
                 .collect();
-
             prop_assert_eq!(
                 sort_points(scan.points.clone()),
                 sort_points(expected),
@@ -1646,7 +1577,6 @@ mod tests {
             prop_assert!(scan.granules_scanned <= scan.granules_total);
         }
     }
-
     #[test]
     fn value_eq_pruning_skips_granules_via_bloom() {
         let mut chunk = TimeSeriesChunk::with_max_points("m", HashMap::new(), 512);
@@ -1662,10 +1592,8 @@ mod tests {
         assert!(miss.points.is_empty());
         assert!(miss.granules_scanned <= miss.granules_total);
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
-
         #[test]
         fn value_eq_pruning_never_drops_a_matching_row(
             rows in prop::collection::vec(
@@ -1682,14 +1610,12 @@ mod tests {
             let block = chunk
                 .seal_columnar_with_granule_size(1, 0, granule_size)
                 .expect("");
-
             let scan = query_column_block_value_eq(&block, target).expect("");
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
                 .expect("")
                 .into_iter()
                 .filter(|p| p.value == target)
                 .collect();
-
             prop_assert_eq!(
                 sort_points(scan.points.clone()),
                 sort_points(expected),
@@ -1699,7 +1625,6 @@ mod tests {
             prop_assert!(scan.granules_scanned <= scan.granules_total);
         }
     }
-
     #[test]
     fn test_chunk_compression_ratio() {
         let mut chunk = TimeSeriesChunk::new("regular", HashMap::new());
@@ -1710,12 +1635,10 @@ mod tests {
             );
         }
         chunk.seal();
-
         let ratio = chunk.compression_ratio().unwrap();
         assert!(ratio > 0.0);
         assert!(ratio <= 1.0);
     }
-
     #[test]
     fn clock_schedule_proof_exhaustive_small_domain_rank_oracle() {
         let mut checked = 0usize;
@@ -1741,7 +1664,6 @@ mod tests {
         }
         assert_eq!(checked, 149_450);
     }
-
     #[test]
     fn clock_schedule_proof_oracle_fixtures_and_frame_corruption_parity() {
         let mut seed = 65_723u64;
@@ -1751,7 +1673,6 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-
         for (n, mode) in [
             (1024usize, "aligned"),
             (8192, "aligned"),
@@ -1786,7 +1707,6 @@ mod tests {
             if mode == "duplicate" {
                 ts[n / 2] = ts[n / 2 - 1];
             }
-
             let mut chunk = TimeSeriesChunk::with_max_points("clock.fixture", HashMap::new(), n);
             for (idx, &t) in ts.iter().enumerate() {
                 assert!(chunk.append(t, (idx % 21) as f64 * 0.125));
@@ -1794,7 +1714,6 @@ mod tests {
             let mut block_bytes = chunk
                 .seal_columnar_with_granule_size(5, 12, DEFAULT_GRANULE_SIZE)
                 .expect("");
-
             let inferred = ClockScheduleProof::infer_from_sorted(&ts);
             match mode {
                 "missing" | "duplicate" => {
@@ -1820,7 +1739,6 @@ mod tests {
                     assert_eq!(p.early_bits_bytes(), n.div_ceil(64) * 8);
                 }
             }
-
             let mut queries = vec![
                 (0u64, 0u64),
                 (0, u64::MAX),
@@ -1838,7 +1756,6 @@ mod tests {
                 let a = origin + i * period + shift;
                 queries.push((a, a + period * 63 - 1));
             }
-
             let mut resolved_by_proof = 0usize;
             for &(a, b) in &queries {
                 let expected = if a > b {
@@ -1848,7 +1765,6 @@ mod tests {
                 };
                 let stock = count_column_block_range(&block_bytes, a, b).expect("");
                 assert_eq!(stock, expected);
-
                 let (fast, outcome) =
                     count_column_block_range_with_clock_eval(&block_bytes, a, b, false, |rows| {
                         inferred.as_ref().map(|p| {
@@ -1865,7 +1781,6 @@ mod tests {
                     resolved_by_proof += 1;
                 }
             }
-
             match mode {
                 "aligned" => assert!(resolved_by_proof >= 510),
                 "regular" => assert!(resolved_by_proof >= 512),
@@ -1896,7 +1811,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn clock_schedule_proof_extreme_edges_and_sparse_rejection() {
         assert!(ClockScheduleProof::infer_from_sorted(&[]).is_none());
@@ -1905,7 +1819,6 @@ mod tests {
         assert_eq!(p0.early_bits_bytes(), 0);
         assert_eq!(p0.count_inclusive(0, 0), Some(1));
         assert_eq!(p0.count_inclusive(1, u64::MAX), Some(0));
-
         let pmax = ClockScheduleProof::infer_from_sorted(&[u64::MAX]).expect("");
         assert_eq!(pmax.count_inclusive(u64::MAX, u64::MAX), Some(1));
         assert_eq!(pmax.count_inclusive(0, u64::MAX - 1), Some(0));
@@ -1917,21 +1830,18 @@ mod tests {
         let sparse = [1u64, 10, 100, 1_000, 10_000, 100_000];
         assert!(ClockScheduleProof::infer_from_sorted(&sparse).is_none());
     }
-
     #[test]
     fn clock_schedule_proof_multi_device_constant_multiplicity_and_irregular_rejection() {
         let origin = 1_700_000_000_000_000_000u64;
         let period = 100_000_000u64;
         let ticks = 100usize;
         let devices = 10usize;
-
         for (mode, jitter_max) in [("regular_multi", 0i64), ("jittered_multi", 120_000i64)] {
             let mut state = 0x51a7_c0de_1234_9876u64;
             let mut next_rand = || {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 state >> 16
             };
-
             let mut ts = Vec::with_capacity(ticks * devices);
             for i in 0..ticks {
                 let tick = origin + (i as u64) * period;
@@ -1946,7 +1856,6 @@ mod tests {
                     ts.push(sample);
                 }
             }
-
             let mut chunk =
                 TimeSeriesChunk::with_max_points("clock.multi", HashMap::new(), ts.len());
             for (idx, &t) in ts.iter().enumerate() {
@@ -1955,7 +1864,6 @@ mod tests {
             let mut block_bytes = chunk
                 .seal_columnar_with_granule_size(9, 0, DEFAULT_GRANULE_SIZE)
                 .expect("");
-
             let proof = ClockScheduleProof::infer_from_sorted(&ts).expect("");
             assert_eq!(proof.multiplicity(), devices);
             assert_eq!(proof.row_count(), ticks * devices);
@@ -1970,7 +1878,6 @@ mod tests {
                 );
                 assert_eq!(proof.early_bits_bytes(), ticks.div_ceil(64) * 8);
             }
-
             let mut resolved = 0usize;
             for i in 0..80u64 {
                 let lo = origin + i * period;

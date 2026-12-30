@@ -12,20 +12,16 @@ pub fn restrict_new_file_permissions() -> u32 {
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-
     #[test]
     fn new_files_are_owner_only_after_restricting_the_umask() {
         let previous = super::restrict_new_file_permissions();
-
         let dir = std::env::temp_dir().join(format!("reddb-umask-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("");
         let path = dir.join("durable.rdb");
         std::fs::write(&path, b"rows").expect("");
-
         let mode = std::fs::metadata(&path).expect("").permissions().mode() & 0o777;
         unsafe { libc::umask(previous as libc::mode_t) };
         let _ = std::fs::remove_dir_all(&dir);
-
         assert_eq!(mode, 0o600);
     }
 }

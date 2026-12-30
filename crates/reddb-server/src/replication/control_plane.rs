@@ -55,17 +55,12 @@ pub enum ProposeRefusal {
 
 pub trait ControlPlaneConsensus {
     fn role(&self) -> ControlPlaneRole;
-
     fn term(&self) -> u64;
-
     fn leader(&self) -> Option<MemberId>;
-
     fn committed_index(&self) -> ControlPlaneLogIndex;
-
     fn is_leader(&self) -> bool {
         self.role() == ControlPlaneRole::Leader
     }
-
     fn propose(&mut self, entry: ControlPlaneEntry)
         -> Result<ControlPlaneLogIndex, ProposeRefusal>;
 }
@@ -93,17 +88,14 @@ impl DurableControlPlane {
             has_quorum: true,
         }
     }
-
     pub fn set_role(&mut self, role: ControlPlaneRole, term: u64, leader: Option<MemberId>) {
         self.role = role;
         self.term = term;
         self.leader = leader;
     }
-
     pub fn set_quorum(&mut self, has_quorum: bool) {
         self.has_quorum = has_quorum;
     }
-
     pub fn commit_up_to(
         &self,
         index: ControlPlaneLogIndex,
@@ -112,7 +104,6 @@ impl DurableControlPlane {
             .advance_commit_index(index)
             .map_err(|err| err.to_string())
     }
-
     pub fn load_state(&self) -> Result<reddb_file::DurableControlPlaneLogState, String> {
         self.log.load_state().map_err(|err| err.to_string())
     }
@@ -122,19 +113,15 @@ impl ControlPlaneConsensus for DurableControlPlane {
     fn role(&self) -> ControlPlaneRole {
         self.role
     }
-
     fn term(&self) -> u64 {
         self.term
     }
-
     fn leader(&self) -> Option<MemberId> {
         self.leader.clone()
     }
-
     fn committed_index(&self) -> ControlPlaneLogIndex {
         self.log.load_state().map(|s| s.commit_index).unwrap_or(0)
     }
-
     fn propose(
         &mut self,
         entry: ControlPlaneEntry,
@@ -165,11 +152,9 @@ impl ControlPlaneConsensus for DurableControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn payload() -> ControlPlanePayload {
         ControlPlanePayload(vec![1, 2, 3])
     }
-
     #[test]
     fn entry_kind_maps_each_variant() {
         assert_eq!(
@@ -181,7 +166,6 @@ mod tests {
             ControlPlaneEntryKind::OwnershipTransition,
         );
     }
-
     #[test]
     fn entry_payload_is_accessible_for_both_kinds() {
         let m = ControlPlaneEntry::MembershipChange(payload());
@@ -189,7 +173,6 @@ mod tests {
         assert_eq!(m.payload().as_bytes(), &[1, 2, 3]);
         assert_eq!(o.payload().as_bytes(), &[1, 2, 3]);
     }
-
     #[test]
     fn entry_set_is_closed_over_control_plane_only() {
         let kinds = [
@@ -203,7 +186,6 @@ mod tests {
             }
         }
     }
-
     struct FakeConsensus {
         role: ControlPlaneRole,
         term: u64,
@@ -212,7 +194,6 @@ mod tests {
         next_index: ControlPlaneLogIndex,
         has_quorum: bool,
     }
-
     impl ControlPlaneConsensus for FakeConsensus {
         fn role(&self) -> ControlPlaneRole {
             self.role
@@ -242,7 +223,6 @@ mod tests {
             Ok(idx)
         }
     }
-
     #[test]
     fn follower_propose_is_refused_with_leader_hint() {
         let mut node = FakeConsensus {
@@ -266,7 +246,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn leader_propose_assigns_increasing_indexes() {
         let mut node = FakeConsensus {
@@ -287,7 +266,6 @@ mod tests {
         assert_eq!(a, 11);
         assert_eq!(b, 12);
     }
-
     #[test]
     fn leader_without_quorum_self_fences() {
         let mut node = FakeConsensus {

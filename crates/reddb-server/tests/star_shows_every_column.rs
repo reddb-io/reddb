@@ -234,7 +234,6 @@ async fn every_interface_lists_the_column() {
             ["", " WHERE 1 = 1"].map(|condition| format!("SELECT * FROM t{number}{condition}"))
         })
         .collect();
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("");
     let _http = RedDBServer::new(runtime.clone()).serve_in_background_on(listener);
@@ -246,7 +245,6 @@ async fn every_interface_lists_the_column() {
     })
     .await
     .expect("");
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("");
     let server = RedDBGrpcServer::with_options(
@@ -270,7 +268,6 @@ async fn every_interface_lists_the_column() {
         }
         assert_rare_columns("gRPC", sql, &answer.result_json);
     }
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("");
@@ -410,7 +407,6 @@ fn a_join_of_more_tables_has_the_values_of_each() {
             .map(|id| [Some(100 + id), Some(100 + id), Some(100 + id), None])
             .collect();
         assert_eq!(joined(&runtime, sql), same);
-
         let sql = format!("SELECT * {three} JOIN e ON e.c_id = c.id");
         let answer = runtime.execute_query(&sql).expect(&sql).result;
         assert_eq!(answer.records.len() as i64, matching);

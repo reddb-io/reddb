@@ -17,7 +17,6 @@ impl UniqueKeyPostings {
             Self::Many(ids) => ids.as_slice(),
         }
     }
-
     #[inline]
     fn push(&mut self, id: EntityId) -> usize {
         match self {
@@ -52,7 +51,6 @@ impl SegmentUniqueKey {
             ids_bytes: 0,
         }
     }
-
     pub fn insert(&mut self, entity: &UnifiedEntity) {
         let EntityData::Row(row) = &entity.data else {
             return;
@@ -74,7 +72,6 @@ impl SegmentUniqueKey {
             }
         }
     }
-
     pub fn same_values(&self, left: &UnifiedEntity, right: &UnifiedEntity) -> bool {
         match (&left.data, &right.data) {
             (EntityData::Row(l), EntityData::Row(r)) => {
@@ -90,14 +87,12 @@ impl SegmentUniqueKey {
             _ => true,
         }
     }
-
     pub fn candidates(&self, signatures: &[String]) -> &[EntityId] {
         self.entries
             .get(&fingerprint(signatures))
             .map(UniqueKeyPostings::as_slice)
             .unwrap_or_default()
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.columns.capacity() * std::mem::size_of::<String>()

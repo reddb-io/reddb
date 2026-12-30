@@ -277,7 +277,6 @@ fn a_patch_with_ttl_has_one_answer_for_every_document() {
             .map(|_| ())
             .map_err(|error| error.to_string())
         };
-
         let before = shown(&stored());
         for payload in [r#"{"a":1,"ttl":"gold"}"#, r#"{"a":1,"ttl":"30m"}"#] {
             let answers = ids.map(|id| patch("no_ttl", id, payload));
@@ -285,7 +284,6 @@ fn a_patch_with_ttl_has_one_answer_for_every_document() {
             assert_eq!(answers[0], answers[1]);
         }
         assert_eq!(shown(&stored()), before);
-
         for id in ids {
             for payload in [r#"{"ttl":"30m"}"#, r#"{"body":{"a":1},"ttl":"30m"}"#] {
                 let answer = patch("no_ttl", id, payload);
@@ -317,7 +315,6 @@ fn a_statement_reads_the_field_it_names() {
     ];
     let policy = [statement("allow", &["*"]), statement("deny", &denied)];
     attach(&auth, "clerk", &policy);
-
     let refused = |user: &str, collection: &str, names: &[&str]| {
         as_writer(user, || runtime.check_columns_read(collection, names))
             .err()

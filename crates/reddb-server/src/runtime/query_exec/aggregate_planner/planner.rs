@@ -25,11 +25,9 @@ impl<'a> AggregateQueryPlanner<'a> {
             groups_max,
         })
     }
-
     pub fn push(&mut self, row: ScanRow) -> Result<(), PlanError> {
         self.push_inputs(row.group_key, &row.agg_inputs)
     }
-
     pub fn push_inputs(&mut self, group_key: Value, inputs: &[Value]) -> Result<(), PlanError> {
         if let Some(counts) = &mut self.integer_counts {
             if let Value::Integer(key) = group_key {
@@ -44,18 +42,15 @@ impl<'a> AggregateQueryPlanner<'a> {
         state.accumulate(&self.ast.aggregates, inputs);
         Ok(())
     }
-
     fn group_count(&self) -> usize {
         self.groups.len() + self.integer_counts.as_ref().map_or(0, IntegerCounts::len)
     }
-
     pub fn finish(self) -> AggregateRowStream {
         AggregateRowStream::from_rows(self.finish_with(|group_key, values| AggregateRow {
             group_key,
             aggregate_values: values.collect(),
         }))
     }
-
     pub(in crate::runtime::query_exec) fn finish_with<T>(
         mut self,
         mut project: impl FnMut(Value, &mut dyn ExactSizeIterator<Item = Value>) -> T,
@@ -78,7 +73,6 @@ impl<'a> AggregateQueryPlanner<'a> {
         }
         emitted
     }
-
     pub fn plan<S: ScanIterator>(
         ast: &'a AggregateQueryAst,
         mut scan: S,

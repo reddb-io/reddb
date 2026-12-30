@@ -71,10 +71,8 @@ fn test_queue_group_pending_claim_and_ack_flow() {
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 1",
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
-
     let pushed = exec(&rt, "QUEUE PUSH tasks 'job-1'");
     let message_id = text(&pushed.result.records[0], "message_id");
-
     let read = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -83,11 +81,9 @@ fn test_queue_group_pending_claim_and_ack_flow() {
     assert_eq!(text(&read.result.records[0], "message_id"), message_id);
     assert_eq!(text(&read.result.records[0], "payload"), "job-1");
     assert_eq!(text(&read.result.records[0], "consumer"), "worker1");
-
     let pending = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert_eq!(pending.result.records.len(), 1);
     assert_eq!(text(&pending.result.records[0], "consumer"), "worker1");
-
     sleep(Duration::from_millis(5));
     let claimed = exec(
         &rt,
@@ -98,7 +94,6 @@ fn test_queue_group_pending_claim_and_ack_flow() {
     assert_eq!(text(&claimed.result.records[0], "consumer"), "worker2");
     let claimed_delivery_id = text(&claimed.result.records[0], "delivery_id");
     assert!(!claimed_delivery_id.is_empty());
-
     let pending_after_claim = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert_eq!(pending_after_claim.result.records.len(), 1);
     assert_eq!(
@@ -109,10 +104,8 @@ fn test_queue_group_pending_claim_and_ack_flow() {
         &rt,
         &format!("QUEUE ACK tasks WITH delivery_id = '{claimed_delivery_id}'"),
     );
-
     let pending_after_ack = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert!(pending_after_ack.result.records.is_empty());
-
     let len = exec(&rt, "QUEUE LEN tasks");
     assert_eq!(uint(&len.result.records[0], "len"), 0);
 }
@@ -126,13 +119,11 @@ fn test_queue_claim_delivery_id_nack_routes_retry_budget_to_dlq() {
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-claim-dlq'");
-
     let read = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
     );
     assert_eq!(read.result.records.len(), 1);
-
     sleep(Duration::from_millis(5));
     let claimed = exec(
         &rt,
@@ -141,12 +132,10 @@ fn test_queue_claim_delivery_id_nack_routes_retry_budget_to_dlq() {
     assert_eq!(claimed.result.records.len(), 1);
     assert_eq!(uint(&claimed.result.records[0], "delivery_count"), 2);
     let delivery_id = text(&claimed.result.records[0], "delivery_id");
-
     exec(
         &rt,
         &format!("QUEUE NACK tasks WITH delivery_id = '{delivery_id}'"),
     );
-
     let pending_after_nack = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert!(pending_after_nack.result.records.is_empty());
     assert_eq!(
@@ -167,13 +156,10 @@ fn test_queue_claim_delivery_id_nack_routes_retry_budget_to_dlq() {
         &rt,
         &format!("QUEUE NACK tasks WITH delivery_id = '{delivery_id}'"),
     );
-
     let main_len = exec(&rt, "QUEUE LEN tasks");
     assert_eq!(uint(&main_len.result.records[0], "len"), 0);
-
     let dlq_len = exec(&rt, "QUEUE LEN failed_tasks");
     assert_eq!(uint(&dlq_len.result.records[0], "len"), 1);
-
     let dlq_peek = exec(&rt, "QUEUE PEEK failed_tasks");
     assert_eq!(
         text(&dlq_peek.result.records[0], "payload"),
@@ -190,7 +176,6 @@ fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-dlq'");
-
     let first_read = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -200,7 +185,6 @@ fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
         &rt,
         &format!("QUEUE NACK tasks GROUP workers '{}'", message_id),
     );
-
     let second_read = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -215,13 +199,10 @@ fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
         &format!("QUEUE NACK tasks GROUP workers '{}'", message_id),
     );
     assert!(moved.query.contains("QUEUE NACK"));
-
     let main_len = exec(&rt, "QUEUE LEN tasks");
     assert_eq!(uint(&main_len.result.records[0], "len"), 0);
-
     let dlq_len = exec(&rt, "QUEUE LEN failed_tasks");
     assert_eq!(uint(&dlq_len.result.records[0], "len"), 1);
-
     let dlq_peek = exec(&rt, "QUEUE PEEK failed_tasks");
     assert_eq!(dlq_peek.result.records.len(), 1);
     assert_eq!(text(&dlq_peek.result.records[0], "payload"), "job-dlq");
@@ -230,7 +211,6 @@ fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
 #[test]
 fn test_select_from_queue_projects_without_consuming_or_leasing() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE failed_jobs");
     exec(&rt, "QUEUE PUSH failed_jobs 'fresh'");
     exec(&rt, "QUEUE PUSH failed_jobs 'retried'");
@@ -240,7 +220,6 @@ fn test_select_from_queue_projects_without_consuming_or_leasing() {
         &rt,
         &format!("QUEUE NACK failed_jobs GROUP _work_default '{}'", leased_id),
     );
-
     let projection = exec(
         &rt,
         "SELECT id, payload, attempts, last_error, enqueued_at FROM QUEUE failed_jobs WHERE attempts >= 1 LIMIT 50",
@@ -250,10 +229,8 @@ fn test_select_from_queue_projects_without_consuming_or_leasing() {
     assert_eq!(uint(&projection.result.records[0], "attempts"), 1);
     assert!(projection.result.records[0].contains_column("last_error"));
     assert!(uint(&projection.result.records[0], "enqueued_at") > 0);
-
     let pending = exec(&rt, "QUEUE PENDING failed_jobs GROUP _work_default");
     assert!(pending.result.records.is_empty());
-
     let len = exec(&rt, "QUEUE LEN failed_jobs");
     assert_eq!(uint(&len.result.records[0], "len"), 2);
 }
@@ -261,20 +238,17 @@ fn test_select_from_queue_projects_without_consuming_or_leasing() {
 #[test]
 fn test_queue_move_filters_limits_and_keeps_peek_compatible() {
     let rt = support::persistent_test_runtime("queue-move-audit");
-
     exec(&rt, "CREATE QUEUE failed_jobs");
     exec(&rt, "CREATE QUEUE jobs");
     exec(&rt, "QUEUE PUSH failed_jobs 'first'");
     exec(&rt, "QUEUE PUSH failed_jobs 'second'");
     exec(&rt, "QUEUE PUSH failed_jobs 'third'");
-
     let read_first = exec(&rt, "QUEUE READ failed_jobs CONSUMER worker1 COUNT 1");
     let first_id = text(&read_first.result.records[0], "message_id");
     exec(
         &rt,
         &format!("QUEUE NACK failed_jobs GROUP _work_default '{}'", first_id),
     );
-
     let moved = exec(
         &rt,
         "QUEUE MOVE FROM failed_jobs TO jobs WHERE attempts >= 1 LIMIT 1",
@@ -289,10 +263,8 @@ fn test_queue_move_filters_limits_and_keeps_peek_compatible() {
     assert!(audit_body.contains("\"destination\":\"jobs\""));
     assert!(audit_body.contains("\"selected\":1"));
     assert!(audit_body.contains("\"committed\":1"));
-
     let src = exec(&rt, "QUEUE PEEK failed_jobs 10");
     assert_eq!(payloads(&src), vec!["second", "third"]);
-
     let dst = exec(&rt, "QUEUE PEEK jobs 10");
     assert_eq!(payloads(&dst), vec!["first"]);
 }
@@ -300,13 +272,11 @@ fn test_queue_move_filters_limits_and_keeps_peek_compatible() {
 #[test]
 fn test_queue_move_limit_rules_and_destination_append_atomicity() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE failed_jobs");
     exec(&rt, "CREATE QUEUE jobs MAX_SIZE 1");
     exec(&rt, "QUEUE PUSH failed_jobs 'first'");
     exec(&rt, "QUEUE PUSH failed_jobs 'second'");
     exec(&rt, "QUEUE PUSH jobs 'already-full'");
-
     let err = exec_err(
         &rt,
         "QUEUE MOVE FROM failed_jobs TO jobs WHERE attempts >= 0",
@@ -316,10 +286,8 @@ fn test_queue_move_limit_rules_and_destination_append_atomicity() {
     let default_one = exec(&rt, "QUEUE MOVE FROM failed_jobs TO failed_jobs_copy");
     assert!(default_one.query.contains("QUEUE MOVE"));
     exec(&rt, "QUEUE PUSH failed_jobs 'third'");
-
     let err = exec_err(&rt, "QUEUE MOVE FROM failed_jobs TO jobs LIMIT 2");
     assert!(err.contains("full"));
-
     let src = exec(&rt, "QUEUE PEEK failed_jobs 10");
     assert_eq!(payloads(&src), vec!["second", "third"]);
     let dst = exec(&rt, "QUEUE PEEK jobs 10");
@@ -329,18 +297,14 @@ fn test_queue_move_limit_rules_and_destination_append_atomicity() {
 #[test]
 fn test_queue_aliases_preserve_deque_sides() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE tasks");
     exec(&rt, "QUEUE RPUSH tasks 'tail-a'");
     exec(&rt, "QUEUE LPUSH tasks 'head'");
     exec(&rt, "QUEUE RPUSH tasks 'tail-b'");
-
     let peek = exec(&rt, "QUEUE PEEK tasks 3");
     assert_eq!(payloads(&peek), vec!["head", "tail-a", "tail-b"]);
-
     let left = exec(&rt, "QUEUE LPOP tasks");
     assert_eq!(payloads(&left), vec!["head"]);
-
     let right = exec(&rt, "QUEUE RPOP tasks");
     assert_eq!(payloads(&right), vec!["tail-b"]);
 }
@@ -348,10 +312,8 @@ fn test_queue_aliases_preserve_deque_sides() {
 #[test]
 fn test_queue_push_accepts_inline_json_literal() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE tasks");
     exec(&rt, "QUEUE PUSH tasks {job: 'process', retries: 3}");
-
     let peek = exec(&rt, "QUEUE PEEK tasks");
     match peek.result.records[0].get("payload") {
         Some(Value::Json(bytes)) => {
@@ -372,13 +334,10 @@ fn test_queue_push_accepts_inline_json_literal() {
 #[test]
 fn test_queue_ttl_expires_messages_after_retention() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE tasks WITH TTL 1 ms");
     exec(&rt, "QUEUE PUSH tasks 'ttl-test'");
     sleep(Duration::from_millis(10));
-
     rt.apply_retention_policy().expect("");
-
     let len = exec(&rt, "QUEUE LEN tasks");
     assert_eq!(uint(&len.result.records[0], "len"), 0);
 }
@@ -387,14 +346,12 @@ fn test_queue_ttl_expires_messages_after_retention() {
 fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
     let path = PersistentDbPath::new("queue_reopen");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE QUEUE tasks PRIORITY WITH DLQ failed_tasks MAX_ATTEMPTS 5 LOCK_DEADLINE_MS 600000",
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-1' PRIORITY 10");
-
     let first_read = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -402,9 +359,7 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
     assert_eq!(payloads(&first_read), vec!["job-1"]);
     let pending_before = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert_eq!(pending_before.result.len(), 1);
-
     let rt = checkpoint_and_reopen(&path, rt);
-
     let store = rt.db().store();
     let tasks = store.get_collection("tasks").expect("");
     let messages = tasks.query_all(|entity| matches!(entity.kind, EntityKind::QueueMessage { .. }));
@@ -416,7 +371,6 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
         }
         other => panic!("{other:?}"),
     }
-
     let len = exec(&rt, "QUEUE LEN tasks");
     assert_eq!(uint(&len.result.records[0], "len"), 1);
     let pending_after = exec(&rt, "QUEUE PENDING tasks GROUP workers");
@@ -432,7 +386,6 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
         assert!(expected.is_some());
         assert_eq!(pending_after.result.records[0].get(field), expected);
     }
-
     let still_locked = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker2 COUNT 1",
@@ -455,16 +408,13 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
 #[test]
 fn test_queue_push_dedup_suppresses_retry_until_window_expires() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE dedup_jobs DEDUP_WINDOW 300 s");
     let first = exec(&rt, "QUEUE PUSH dedup_jobs 'first' DEDUP 'retry-1'");
     let first_id = text(&first.result.records[0], "message_id");
-
     let duplicate = exec(&rt, "QUEUE PUSH dedup_jobs 'duplicate' DEDUP 'retry-1'");
     assert_eq!(text(&duplicate.result.records[0], "message_id"), first_id);
     let len = exec(&rt, "QUEUE LEN dedup_jobs");
     assert_eq!(uint(&len.result.records[0], "len"), 1);
-
     let popped = exec(&rt, "QUEUE POP dedup_jobs COUNT 1");
     assert_eq!(payloads(&popped), vec!["first"]);
     let duplicate_after_consume = exec(&rt, "QUEUE PUSH dedup_jobs 'after' DEDUP 'retry-1'");
@@ -474,7 +424,6 @@ fn test_queue_push_dedup_suppresses_retry_until_window_expires() {
     );
     let len = exec(&rt, "QUEUE LEN dedup_jobs");
     assert_eq!(uint(&len.result.records[0], "len"), 0);
-
     exec(&rt, "ALTER QUEUE dedup_jobs SET DEDUP_WINDOW 50 ms");
     let second = exec(&rt, "QUEUE PUSH dedup_jobs 'second' DEDUP 'retry-2'");
     let second_id = text(&second.result.records[0], "message_id");
@@ -499,11 +448,9 @@ fn test_queue_push_dedup_suppresses_retry_until_window_expires() {
 fn test_queue_push_dedup_survives_persistent_reopen() {
     let path = PersistentDbPath::new("queue_dedup_reopen");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE QUEUE durable_dedup DEDUP_WINDOW 300 s");
     let first = exec(&rt, "QUEUE PUSH durable_dedup 'first' DEDUP 'retry-1'");
     let first_id = text(&first.result.records[0], "message_id");
-
     let rt = checkpoint_and_reopen(&path, rt);
     let duplicate = exec(&rt, "QUEUE PUSH durable_dedup 'duplicate' DEDUP 'retry-1'");
     assert_eq!(text(&duplicate.result.records[0], "message_id"), first_id);
@@ -520,7 +467,6 @@ fn test_queue_move_bypasses_push_dedup_but_preserves_producer_guard() {
     );
     let pushed = exec(&rt, "QUEUE PUSH jobs 'first' DEDUP 'push-key'");
     let original_id = text(&pushed.result.records[0], "message_id");
-
     let read = exec(&rt, "QUEUE READ jobs CONSUMER worker1 COUNT 1");
     let delivery_id = text(&read.result.records[0], "message_id");
     exec(
@@ -531,11 +477,9 @@ fn test_queue_move_bypasses_push_dedup_but_preserves_producer_guard() {
         payloads(&exec(&rt, "QUEUE PEEK failed_jobs 10")),
         vec!["first"]
     );
-
     let moved = exec(&rt, "QUEUE MOVE FROM failed_jobs TO jobs LIMIT 1");
     assert_eq!(uint(&moved.result.records[0], "committed"), 1);
     assert_eq!(payloads(&exec(&rt, "QUEUE PEEK jobs 10")), vec!["first"]);
-
     let duplicate = exec(&rt, "QUEUE PUSH jobs 'duplicate' DEDUP 'push-key'");
     assert_eq!(
         text(&duplicate.result.records[0], "message_id"),
@@ -547,29 +491,24 @@ fn test_queue_move_bypasses_push_dedup_but_preserves_producer_guard() {
 #[test]
 fn test_queue_move_preserves_ordering_key_and_replays_tail_of_key() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1");
     exec(&rt, "QUEUE GROUP CREATE jobs workers");
     exec(&rt, "QUEUE PUSH jobs 'a-dead' KEY 'account-a'");
     exec(&rt, "QUEUE PUSH jobs 'b-dead' KEY 'account-b'");
-
     let failed = exec(&rt, "QUEUE READ jobs GROUP workers CONSUMER reaper COUNT 2");
     assert_eq!(payloads(&failed), vec!["a-dead", "b-dead"]);
     for row in &failed.result.records {
         let id = text(row, "message_id");
         exec(&rt, &format!("QUEUE NACK jobs GROUP workers '{id}'"));
     }
-
     let dlq_a = exec(
         &rt,
         "SELECT payload, key FROM QUEUE failed_jobs WHERE key = 'account-a' LIMIT 10",
     );
     assert_eq!(payloads(&dlq_a), vec!["a-dead"]);
     assert_eq!(text(&dlq_a.result.records[0], "key"), "account-a");
-
     exec(&rt, "QUEUE PUSH jobs 'a-live' KEY 'account-a'");
     exec(&rt, "QUEUE PUSH jobs 'b-live' KEY 'account-b'");
-
     let moved = exec(
         &rt,
         "QUEUE MOVE FROM failed_jobs TO jobs WHERE key = 'account-a' LIMIT 10",
@@ -579,7 +518,6 @@ fn test_queue_move_preserves_ordering_key_and_replays_tail_of_key() {
         payloads(&exec(&rt, "SELECT payload FROM QUEUE failed_jobs")),
         vec!["b-dead"]
     );
-
     let jobs_a = exec(
         &rt,
         "SELECT payload, key FROM QUEUE jobs WHERE key = 'account-a' LIMIT 10",
@@ -590,14 +528,12 @@ fn test_queue_move_preserves_ordering_key_and_replays_tail_of_key() {
         .records
         .iter()
         .all(|row| text(row, "key") == "account-a"));
-
     let first_redelivery = exec(
         &rt,
         "QUEUE READ jobs GROUP workers CONSUMER worker1 COUNT 3",
     );
     assert_eq!(payloads(&first_redelivery), vec!["a-live", "b-live"]);
     let live_a_id = text(&first_redelivery.result.records[0], "message_id");
-
     exec(&rt, &format!("QUEUE ACK jobs GROUP workers '{live_a_id}'"));
     let replayed = exec(
         &rt,
@@ -609,7 +545,6 @@ fn test_queue_move_preserves_ordering_key_and_replays_tail_of_key() {
 #[test]
 fn test_dlq_promotion_bypasses_target_push_dedup_index() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE failed_consult DEDUP_WINDOW 300 s");
     exec(
         &rt,
@@ -623,7 +558,6 @@ fn test_dlq_promotion_bypasses_target_push_dedup_index() {
         &rt,
         "QUEUE PUSH source_consult 'source-job' DEDUP 'shared-key'",
     );
-
     let read = exec(&rt, "QUEUE READ source_consult CONSUMER worker1 COUNT 1");
     let delivery_id = text(&read.result.records[0], "message_id");
     exec(
@@ -675,7 +609,6 @@ fn test_retry_retiming_does_not_rearm_push_dedup() {
     exec(&rt, "QUEUE GROUP CREATE retry_dedup workers");
     let pushed = exec(&rt, "QUEUE PUSH retry_dedup 'original' DEDUP 'retry-key'");
     let original_id = text(&pushed.result.records[0], "message_id");
-
     let read = exec(
         &rt,
         "QUEUE READ retry_dedup GROUP workers CONSUMER worker1 COUNT 1",
@@ -686,7 +619,6 @@ fn test_retry_retiming_does_not_rearm_push_dedup() {
         &rt,
         &format!("QUEUE NACK retry_dedup GROUP workers '{}'", delivery_id),
     );
-
     let producer_retry = exec(
         &rt,
         "QUEUE PUSH retry_dedup 'after-window' DEDUP 'retry-key'",
@@ -701,15 +633,12 @@ fn test_retry_retiming_does_not_rearm_push_dedup() {
 fn test_queue_mode_persists_and_defaults_to_work() {
     let path = PersistentDbPath::new("queue_mode_catalog");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE QUEUE fanout_tasks FANOUT");
     exec(&rt, "CREATE QUEUE work_tasks WORK");
     exec(&rt, "CREATE QUEUE default_tasks");
     exec(&rt, "ALTER QUEUE default_tasks SET MODE FANOUT");
-
     let rt = checkpoint_and_reopen(&path, rt);
     let catalog = rt.catalog();
-
     let mode = |name: &str| {
         catalog
             .collections
@@ -725,7 +654,6 @@ fn test_queue_mode_persists_and_defaults_to_work() {
 #[test]
 fn test_alter_queue_work_to_fanout_transition() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE alerts WORK");
     exec(&rt, "QUEUE PUSH alerts 'pre-1'");
     exec(&rt, "QUEUE PUSH alerts 'pre-2'");
@@ -759,16 +687,13 @@ fn test_alter_queue_work_to_fanout_transition() {
 #[test]
 fn test_work_queue_implicit_consumers_share_default_group() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE work_tasks WORK");
     for i in 0..100 {
         exec(&rt, &format!("QUEUE PUSH work_tasks 'job-{i}'"));
     }
-
     let consumers = ["alice", "bob", "carol"];
     let mut counts = HashMap::new();
     let mut seen = HashSet::new();
-
     for i in 0.. {
         let consumer = consumers[i % consumers.len()];
         let read = exec(
@@ -778,19 +703,16 @@ fn test_work_queue_implicit_consumers_share_default_group() {
         if read.result.records.is_empty() {
             break;
         }
-
         assert_eq!(read.result.records.len(), 1);
         assert_eq!(text(&read.result.records[0], "consumer"), consumer);
         let message_id = text(&read.result.records[0], "message_id");
         assert!(seen.insert(message_id));
         *counts.entry(consumer.to_string()).or_insert(0usize) += 1;
     }
-
     assert_eq!(seen.len(), 100);
     assert_eq!(counts.get("alice"), Some(&34));
     assert_eq!(counts.get("bob"), Some(&33));
     assert_eq!(counts.get("carol"), Some(&33));
-
     let pending = exec(&rt, "QUEUE PENDING work_tasks GROUP _work_default");
     assert_eq!(pending.result.records.len(), 100);
 }
@@ -798,15 +720,12 @@ fn test_work_queue_implicit_consumers_share_default_group() {
 #[test]
 fn test_fanout_queue_broadcast_all_consumers_get_all_messages() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE notifications FANOUT");
     for i in 0..100 {
         exec(&rt, &format!("QUEUE PUSH notifications 'msg-{i}'"));
     }
-
     let consumers = ["alice", "bob", "carol"];
     let mut per_consumer_ids: HashMap<&str, HashSet<String>> = HashMap::new();
-
     for consumer in &consumers {
         let mut seen = HashSet::new();
         loop {
@@ -837,7 +756,6 @@ fn test_fanout_queue_broadcast_all_consumers_get_all_messages() {
 #[test]
 fn test_fanout_queue_ack_isolation() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE events FANOUT");
     exec(&rt, "QUEUE PUSH events 'hello'");
     let read_alice = exec(&rt, "QUEUE READ events CONSUMER alice COUNT 1");
@@ -856,22 +774,18 @@ fn test_fanout_queue_ack_isolation() {
 #[test]
 fn test_ordering_key_serializes_grouped_delivery_and_exposes_key() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE keyed WORK");
     exec(&rt, "QUEUE GROUP CREATE keyed workers");
     exec(&rt, "QUEUE PUSH keyed 'a1' KEY 'account-a'");
     exec(&rt, "QUEUE PUSH keyed 'a2' KEY 'account-a'");
     exec(&rt, "QUEUE PUSH keyed 'b1' KEY 'account-b'");
-
     let first = exec(&rt, "QUEUE READ keyed GROUP workers CONSUMER alice COUNT 1");
     assert_eq!(first.result.records.len(), 1);
     assert_eq!(text(&first.result.records[0], "payload"), "a1");
     let first_id = text(&first.result.records[0], "message_id");
-
     let second = exec(&rt, "QUEUE READ keyed GROUP workers CONSUMER bob COUNT 2");
     assert_eq!(second.result.records.len(), 1);
     assert_eq!(text(&second.result.records[0], "payload"), "b1");
-
     let projection = exec(&rt, "SELECT id, payload, key FROM QUEUE keyed");
     let rows: Vec<_> = projection
         .result
@@ -887,7 +801,6 @@ fn test_ordering_key_serializes_grouped_delivery_and_exposes_key() {
             ("b1".to_string(), "account-b".to_string()),
         ]
     );
-
     exec(&rt, &format!("QUEUE ACK keyed GROUP workers '{first_id}'"));
     let unblocked = exec(&rt, "QUEUE READ keyed GROUP workers CONSUMER carol COUNT 1");
     assert_eq!(unblocked.result.records.len(), 1);
@@ -897,19 +810,15 @@ fn test_ordering_key_serializes_grouped_delivery_and_exposes_key() {
 #[test]
 fn test_fanout_ordering_key_is_independent_per_consumer_group() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE fanout_keyed FANOUT");
     exec(&rt, "QUEUE PUSH fanout_keyed 'first' KEY 'tenant-1'");
     exec(&rt, "QUEUE PUSH fanout_keyed 'second' KEY 'tenant-1'");
-
     let alice = exec(&rt, "QUEUE READ fanout_keyed CONSUMER alice COUNT 1");
     assert_eq!(alice.result.records.len(), 1);
     assert_eq!(text(&alice.result.records[0], "payload"), "first");
-
     let bob = exec(&rt, "QUEUE READ fanout_keyed CONSUMER bob COUNT 1");
     assert_eq!(bob.result.records.len(), 1);
     assert_eq!(text(&bob.result.records[0], "payload"), "first");
-
     let alice_blocked = exec(&rt, "QUEUE READ fanout_keyed CONSUMER alice COUNT 1");
     assert!(alice_blocked.result.records.is_empty());
 }
@@ -917,7 +826,6 @@ fn test_fanout_ordering_key_is_independent_per_consumer_group() {
 #[test]
 fn test_ordering_key_rejects_priority_queue_push() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE urgent_keyed PRIORITY");
     let err = rt.exec_err("QUEUE PUSH urgent_keyed 'job' KEY 'account-a'");
     assert!(format!("{err:?}").contains("ordering key"));
@@ -946,15 +854,12 @@ fn test_fanout_queue_dlq_per_consumer() {
 fn test_timeseries_persistent_reopen_retains_tags() {
     let path = PersistentDbPath::new("timeseries_reopen_tags");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
     exec(
         &rt,
         "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 94.8, {host: 'srv1', region: 'us-east'}, 1704067200000000000)",
     );
-
     let rt = checkpoint_and_reopen(&path, rt);
-
     let selected = exec(
         &rt,
         "SELECT metric, value, timestamp, tags FROM cpu_metrics WHERE metric = 'cpu.idle'",
@@ -979,7 +884,6 @@ fn test_timeseries_persistent_reopen_retains_tags() {
         }
         other => panic!("{other:?}"),
     }
-
     let store = rt.db().store();
     let manager = store.get_collection("cpu_metrics").expect("");
     let entities = manager.query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
@@ -1000,11 +904,9 @@ fn test_create_timeseries_persists_contract_and_downsample_metadata() {
         &rt,
         "CREATE TIMESERIES cpu_metrics RETENTION 90 d DOWNSAMPLE 1h:5m:avg, 1d:1h:max",
     );
-
     let contract = rt.db().collection_contract("cpu_metrics").expect("");
     assert_eq!(contract.declared_model, CollectionModel::TIME_SERIES);
     assert_eq!(contract.default_ttl_ms, Some(90 * 86_400_000));
-
     let store = rt.db().store();
     let meta = store.get_collection("red.timeseries.meta").expect("");
     let rows = meta.query_all(|entity| {
@@ -1017,7 +919,6 @@ fn test_create_timeseries_persists_contract_and_downsample_metadata() {
             })
     });
     assert_eq!(rows.len(), 1);
-
     let row = rows[0].data.as_row().expect("");
     match row.get_field("downsample_policies") {
         Some(Value::Array(values)) => {
@@ -1040,9 +941,7 @@ fn test_create_timeseries_persists_contract_and_downsample_metadata() {
 #[test]
 fn test_insert_into_timeseries_uses_native_point_entities() {
     let rt = rt();
-
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
-
     let explicit_timestamp = 1_704_067_200_000_000_000u64;
     exec(
         &rt,
@@ -1052,7 +951,6 @@ fn test_insert_into_timeseries_uses_native_point_entities() {
         &rt,
         "INSERT INTO cpu_metrics (metric, value, tags) VALUES ('cpu.idle', 95.2, '{\"host\":\"srv2\"}')",
     );
-
     let selected = exec(
         &rt,
         "SELECT metric, value, timestamp, tags FROM cpu_metrics WHERE metric = 'cpu.idle' ORDER BY timestamp ASC",
@@ -1078,7 +976,6 @@ fn test_insert_into_timeseries_uses_native_point_entities() {
         other => panic!("{other:?}"),
     }
     assert!(uint(&selected.result.records[1], "timestamp") > explicit_timestamp);
-
     let tag_filtered = exec(
         &rt,
         "SELECT metric, value, tags FROM cpu_metrics WHERE tags.host = 'srv1' ORDER BY timestamp ASC",
@@ -1086,7 +983,6 @@ fn test_insert_into_timeseries_uses_native_point_entities() {
     assert_eq!(tag_filtered.result.records.len(), 1);
     assert_eq!(text(&tag_filtered.result.records[0], "metric"), "cpu.idle");
     assert!((float(&tag_filtered.result.records[0], "value") - 94.8).abs() < 0.0001);
-
     let store = rt.db().store();
     let manager = store.get_collection("cpu_metrics").expect("");
     let mut entities = manager.query_all(|_| true);
@@ -1095,7 +991,6 @@ fn test_insert_into_timeseries_uses_native_point_entities() {
     assert!(entities
         .iter()
         .all(|entity| matches!(entity.data, EntityData::TimeSeries(_))));
-
     match &entities[0].data {
         EntityData::TimeSeries(ts) => {
             assert_eq!(ts.metric, "cpu.idle");
@@ -1112,7 +1007,6 @@ fn test_insert_into_timeseries_uses_native_point_entities() {
 fn test_timeseries_series_dictionary_interns_canonical_tags() {
     let path = PersistentDbPath::new("timeseries_series_dictionary");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
     exec(
         &rt,
@@ -1126,7 +1020,6 @@ fn test_timeseries_series_dictionary_interns_canonical_tags() {
         &rt,
         "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 96.0, '{\"host\":\"old\",\"host\":\"srv1\",\"region\":\"us-east\"}', 3)",
     );
-
     let selected = exec(
         &rt,
         "SELECT metric, value, timestamp, tags FROM cpu_metrics WHERE tags.host = 'srv1' ORDER BY timestamp ASC",
@@ -1151,7 +1044,6 @@ fn test_timeseries_series_dictionary_interns_canonical_tags() {
         }
         other => panic!("{other:?}"),
     }
-
     {
         let store = rt.db().store();
         let dictionary = store.get_collection("red.timeseries.series").expect("");
@@ -1163,7 +1055,6 @@ fn test_timeseries_series_dictionary_interns_canonical_tags() {
             })
         });
         assert_eq!(rows.len(), 1);
-
         let manager = store.get_collection("cpu_metrics").expect("");
         let points = manager.query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
         assert_eq!(points.len(), 3);
@@ -1177,7 +1068,6 @@ fn test_timeseries_series_dictionary_interns_canonical_tags() {
             }
         }
     }
-
     let rt = checkpoint_and_reopen(&path, rt);
     let reopened = exec(
         &rt,
@@ -1190,7 +1080,6 @@ fn test_timeseries_series_dictionary_interns_canonical_tags() {
 fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
     let path = PersistentDbPath::new("timeseries_tag_index");
     let rt = path.open_runtime();
-
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
     exec(
         &rt,
@@ -1208,7 +1097,6 @@ fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
         &rt,
         "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 97.0, {host: 'srv1', region: 'us-east'}, 4)",
     );
-
     {
         let store = rt.db().store();
         let tag_index = store.get_collection("red.timeseries.tag_index").expect("");
@@ -1220,7 +1108,6 @@ fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
         });
         assert_eq!(host_rows.len(), 3);
     }
-
     let equal = exec(
         &rt,
         "SELECT timestamp FROM cpu_metrics WHERE tags.host = 'srv1' ORDER BY timestamp ASC",
@@ -1234,7 +1121,6 @@ fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
             .collect::<Vec<_>>(),
         vec![1, 4]
     );
-
     reddb::runtime::reset_timeseries_tag_index_observability();
     let in_filter = exec(
         &rt,
@@ -1250,7 +1136,6 @@ fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
         vec![1, 3, 4]
     );
     assert_eq!(reddb::runtime::timeseries_tag_index_observed_points(), 3);
-
     let rt = checkpoint_and_reopen(&path, rt);
     let reopened = exec(
         &rt,
@@ -1270,13 +1155,10 @@ fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
 #[test]
 fn test_timeseries_time_bucket_aggregate_query() {
     let rt = rt();
-
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
-
     let store = rt.db().store();
     let five_minutes_ns = 300_000_000_000u64;
     let samples = [(0, 10.0), (60_000_000_000, 20.0), (five_minutes_ns, 30.0)];
-
     for (timestamp_ns, value) in samples {
         let entity = UnifiedEntity::new(
             EntityId::new(0),
@@ -1293,20 +1175,16 @@ fn test_timeseries_time_bucket_aggregate_query() {
         );
         store.insert_auto("cpu_metrics", entity).expect("");
     }
-
     let filtered = exec(
         &rt,
         "SELECT metric, value FROM cpu_metrics WHERE metric = 'cpu.usage'",
     );
     assert_eq!(filtered.result.records.len(), 3);
-
     let result = exec(
         &rt,
         "SELECT time_bucket(5m) AS bucket, avg(value) AS avg_value, count(*) AS samples FROM cpu_metrics WHERE metric = 'cpu.usage' GROUP BY time_bucket(5m)",
     );
-
     assert_eq!(result.result.records.len(), 2);
-
     let mut rows: Vec<(u64, f64, u64)> = result
         .result
         .records
@@ -1320,7 +1198,6 @@ fn test_timeseries_time_bucket_aggregate_query() {
         })
         .collect();
     rows.sort_by_key(|(bucket, _, _)| *bucket);
-
     assert_eq!(rows[0], (0, 15.0, 2));
     assert_eq!(rows[1], (five_minutes_ns, 30.0, 1));
 }
@@ -1328,17 +1205,14 @@ fn test_timeseries_time_bucket_aggregate_query() {
 #[test]
 fn test_queue_mode_visible_in_red_collections() {
     let rt = rt();
-
     exec(&rt, "CREATE QUEUE notifications FANOUT");
     exec(&rt, "CREATE QUEUE tasks WORK");
     exec(&rt, "CREATE QUEUE standard_tasks STANDARD");
     exec(&rt, "CREATE QUEUE fifo_tasks FIFO");
-
     let result = exec(
         &rt,
         "SELECT name, queue_mode FROM red.collections WHERE model = 'queue'",
     );
-
     let queue_modes: std::collections::HashMap<String, String> = result
         .result
         .records
@@ -1346,7 +1220,6 @@ fn test_queue_mode_visible_in_red_collections() {
         .filter(|r| r.get("queue_mode") != Some(&Value::Null))
         .map(|r| (text(r, "name"), text(r, "queue_mode")))
         .collect();
-
     assert_eq!(
         queue_modes.get("notifications").map(String::as_str),
         Some("fanout")
@@ -1369,12 +1242,10 @@ fn test_non_queue_collections_have_null_queue_mode() {
         &rt,
         "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
     );
-
     let result = exec(
         &rt,
         "SELECT name, queue_mode FROM red.collections WHERE name = 'users'",
     );
-
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("queue_mode"),

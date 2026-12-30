@@ -18,7 +18,6 @@ impl ClusterConfig {
         };
         self.validate_inventory(sup, &voters, &domains)
     }
-
     fn validate_inventory(
         &self,
         sup: &mut SupervisorConfig,
@@ -29,7 +28,6 @@ impl ClusterConfig {
             validate_cluster_layout, LayoutConstraint, MemberLayoutView, SpreadLevel,
             FAILURE_DOMAIN_KEY_HOST,
         };
-
         let mut ids = BTreeSet::new();
         crate::bail_if!(
             !voters
@@ -132,12 +130,10 @@ impl Reconciliation {
         self.stable_since.store(0, Ordering::Relaxed);
         self.next_balance.store(0, Ordering::Relaxed);
     }
-
     pub(super) fn note_displacement(&self, collection: &str) {
         self.displaced.lock().insert(collection.to_owned());
         self.reset_stability();
     }
-
     fn balance_due(&self, now: u64, window: u64, term: u64) -> bool {
         let since = self.stable_since.load(Ordering::Relaxed);
         if since == 0 || self.stable_term.load(Ordering::Relaxed) != term {
@@ -156,7 +152,6 @@ impl LiveClusterCoordinator {
                 && self.supervisor.has_valid_cluster_lease()
                 && self.peers.read().contains_key(&self.config.node_id))
     }
-
     pub(super) fn wait_for_admission(&self, deadline: Option<Instant>) -> RedDBResult<()> {
         while !self.ready_to_route() {
             crate::bail_if!(
@@ -168,7 +163,6 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
-
     pub(super) fn check_inventory_peer(&self, peer: &ClusterPeerInfo) -> Result<(), String> {
         crate::bail_if!(
             self.supervisor.is_voter(&peer.node_id) || !self.config.peers.contains(peer),
@@ -176,7 +170,6 @@ impl LiveClusterCoordinator {
         );
         Ok(())
     }
-
     pub(super) fn describe_placement(&self, id: &str, object: &mut Object) {
         use crate::json::Value;
         object.insert(
@@ -199,7 +192,6 @@ impl LiveClusterCoordinator {
             object.insert("failure_domains".into(), Value::Object(map));
         }
     }
-
     pub(super) fn describe_membership(&self, object: &mut Object) {
         use crate::json::Value;
         let peers = self.peers.read();
@@ -220,7 +212,6 @@ impl LiveClusterCoordinator {
             Value::Bool(self.supervisor.has_valid_cluster_lease()),
         );
     }
-
     pub(super) async fn reconcile_membership(self: &Arc<Self>, live: &BTreeSet<String>) {
         if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
             return;
@@ -267,7 +258,6 @@ impl LiveClusterCoordinator {
             tracing::warn!(%error, "automatic cluster rebalance deferred");
         }
     }
-
     pub(super) async fn reconcile_return(self: &Arc<Self>, peers: &[String], term: u64) {
         let state = &self.managed;
         if state.displaced.lock().is_empty() {
@@ -333,9 +323,7 @@ impl LiveClusterCoordinator {
 mod tests {
     use super::*;
     use crate::replication::FailoverProfile;
-
     const PLACEMENT: &str = "a=h1/d1,b=h2/d2,c=h3/d3,d=h1/d4";
-
     #[test]
     fn returning_member_must_stay_live_in_one_leader_term() {
         let state = Reconciliation::default();
@@ -348,7 +336,6 @@ mod tests {
         assert!(state.balance_due(1450, 450, 4));
         assert_eq!(state.displaced.lock().len(), 1);
     }
-
     #[tokio::test]
     async fn interrupted_auto_join_leaves_a_recheck_but_opt_out_does_not() {
         let (peer, _, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
@@ -366,7 +353,6 @@ mod tests {
             BTreeSet::from(["kv".into()])
         );
     }
-
     fn config() -> (ClusterConfig, SupervisorConfig) {
         let peers = ["a", "b", "c", "d"]
             .map(|id| ClusterPeerInfo::data(id, format!("http://{id}:55055"), "", ""));
@@ -385,7 +371,6 @@ mod tests {
         cfg.failover_unreachable_ms = 2000;
         (cfg, supervisor)
     }
-
     #[test]
     fn peers_agree_independent_of_order_and_local_identity() {
         let (mut cfg, mut sup) = config();
@@ -409,7 +394,6 @@ mod tests {
                 .unwrap()
         );
     }
-
     #[test]
     fn refuse_ambiguous_voters_endpoints_disks_and_unsafe_leases() {
         let (mut cfg, mut sup) = config();

@@ -894,7 +894,6 @@ fn an_object_with_a_denied_field_inside_is_refused() {
         }
     }
     assert!(wrong.is_empty());
-
     let error = run(&runtime, "any", "SELECT payload FROM staff").expect_err("denied");
     assert!(error.contains("column `payload` of `staff`") && !error.contains("salary"));
     for (sql, rows) in [

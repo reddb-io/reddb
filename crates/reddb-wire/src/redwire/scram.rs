@@ -106,7 +106,6 @@ impl ScramClientHandshake {
             },
         })
     }
-
     pub fn start(&mut self) -> Result<ScramClientOutput, ScramClientError> {
         let state = std::mem::replace(&mut self.state, ScramClientState::Complete);
         let ScramClientState::Ready {
@@ -126,7 +125,6 @@ impl ScramClientHandshake {
         };
         Ok(ScramClientOutput::Response(response))
     }
-
     pub fn step(
         &mut self,
         kind: MessageKind,
@@ -149,7 +147,6 @@ impl ScramClientHandshake {
             }
         }
     }
-
     fn receive_server_first(
         &mut self,
         kind: MessageKind,
@@ -183,7 +180,6 @@ impl ScramClientHandshake {
         };
         Ok(ScramClientOutput::Response(response))
     }
-
     fn receive_server_final(
         kind: MessageKind,
         payload: &[u8],
@@ -228,7 +224,6 @@ fn parse_server_first(
             set_once(&mut iterations, value, "i")?;
         }
     }
-
     let combined_nonce = combined_nonce.ok_or_else(|| {
         ScramClientError::Protocol("SCRAM server-first omitted r=<nonce>".to_string())
     })?;
@@ -353,7 +348,6 @@ impl ScramServerHandshake {
             state: ScramServerState::AwaitClientFirst,
         }
     }
-
     pub fn step(&mut self, input: ScramServerInput) -> ScramServerOutput {
         let state = std::mem::replace(&mut self.state, ScramServerState::Complete);
         match (state, input) {
@@ -400,7 +394,6 @@ impl ScramServerHandshake {
             },
         }
     }
-
     fn step_receive_client_first(
         &mut self,
         correlation_id: u64,
@@ -425,7 +418,6 @@ impl ScramServerHandshake {
         };
         ScramServerOutput::NeedVerifier { username }
     }
-
     fn step_receive_verifier(
         &mut self,
         correlation_id: u64,
@@ -461,7 +453,6 @@ impl ScramServerHandshake {
             payload: server_first.into_bytes(),
         }
     }
-
     fn step_receive_client_final(
         correlation_id: u64,
         kind: MessageKind,
@@ -516,7 +507,6 @@ pub fn salted_password(password: &[u8], salt: &[u8], iter: u32) -> [u8; 32] {
     let mut salt_with_block = Vec::with_capacity(salt.len() + 4);
     salt_with_block.extend_from_slice(salt);
     salt_with_block.extend_from_slice(&1u32.to_be_bytes());
-
     let mut round = hmac_sha256(password, &salt_with_block);
     let mut result = round;
     for _ in 1..iter {

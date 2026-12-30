@@ -59,7 +59,6 @@ fn properties_allowed_with_graph_read_grant() {
             {"effect":"allow","actions":["graph:read"],"resources":["graph:*"]}
         ]"#,
     );
-
     as_user("alice", Role::Read, || rt.execute_query("GRAPH PROPERTIES")).expect("");
 }
 
@@ -74,7 +73,6 @@ fn properties_denied_returns_structured_reason() {
             {"effect":"allow","actions":["graph:traverse"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH PROPERTIES")
     }));
@@ -94,7 +92,6 @@ fn neighborhood_allowed_with_graph_traverse_grant() {
             {"effect":"allow","actions":["graph:traverse"],"resources":["graph:*"]}
         ]"#,
     );
-
     as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH NEIGHBORHOOD 'alice'")
     })
@@ -112,7 +109,6 @@ fn match_pattern_query_uses_graph_traverse() {
             {"effect":"allow","actions":["graph:read"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("MATCH (a) RETURN a")
     }));
@@ -131,7 +127,6 @@ fn neighborhood_denied_without_traverse_grant() {
             {"effect":"allow","actions":["graph:read"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH NEIGHBORHOOD 'alice'")
     }));
@@ -150,7 +145,6 @@ fn algorithm_run_requires_dedicated_grant() {
             {"effect":"allow","actions":["graph:read","graph:traverse"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH CENTRALITY")
     }));
@@ -177,7 +171,6 @@ fn graph_wildcard_grants_every_operation() {
             {"effect":"allow","actions":["graph:*"],"resources":["graph:*"]}
         ]"#,
     );
-
     as_user("alice", Role::Read, || {
         rt.exec("GRAPH PROPERTIES");
         rt.exec("GRAPH NEIGHBORHOOD 'alice'");

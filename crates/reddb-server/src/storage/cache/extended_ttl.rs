@@ -13,7 +13,6 @@ impl ExtendedTtlPolicy {
             jitter_pct: 0,
         }
     }
-
     pub fn is_active(&self) -> bool {
         self.idle_ttl_ms.is_some() || self.stale_serve_ms.is_some() || self.jitter_pct > 0
     }
@@ -28,9 +27,7 @@ impl Default for ExtendedTtlPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpiryDecision {
     Fresh,
-
     Stale { window_remaining_ms: u64 },
-
     Expired,
 }
 
@@ -68,7 +65,6 @@ impl EffectiveExpiry {
             ExpiryDecision::Expired
         }
     }
-
     pub fn jittered_ttl_ms(base_ttl_ms: u64, jitter_pct: u8, seed: u64) -> u64 {
         let pct = jitter_pct.min(100) as u64;
         if pct == 0 || base_ttl_ms == 0 {
@@ -84,7 +80,6 @@ impl EffectiveExpiry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn off_is_inactive() {
         let p = ExtendedTtlPolicy::off();
@@ -93,12 +88,10 @@ mod tests {
         assert_eq!(p.jitter_pct, 0);
         assert!(!p.is_active());
     }
-
     #[test]
     fn default_matches_off() {
         assert_eq!(ExtendedTtlPolicy::default(), ExtendedTtlPolicy::off());
     }
-
     #[test]
     fn any_field_set_makes_active() {
         assert!(ExtendedTtlPolicy {
@@ -120,14 +113,12 @@ mod tests {
         }
         .is_active());
     }
-
     #[test]
     fn hard_expiry_always_wins_proptest_style() {
         let hards = [10u64, 100, 1_000, 10_000, u64::MAX / 2];
         let stales = [0u64, 1, 50, 1_000, 1_000_000];
         let idles = [None, Some(1u64), Some(10_000), Some(u64::MAX)];
         let jitters = [0u8, 25, 50, 100, 250];
-
         for &hard in &hards {
             for &stale in &stales {
                 for &idle in &idles {
@@ -145,7 +136,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn idle_ttl_kills_entry() {
         let ext = ExtendedTtlPolicy {
@@ -156,7 +146,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(10_000), 101, 0, &ext);
         assert_eq!(d, ExpiryDecision::Expired);
     }
-
     #[test]
     fn idle_ttl_resets_on_access() {
         let ext = ExtendedTtlPolicy {
@@ -167,7 +156,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(10_000), 1_000, 950, &ext);
         assert_eq!(d, ExpiryDecision::Fresh);
     }
-
     #[test]
     fn idle_ttl_at_boundary_is_fresh() {
         let ext = ExtendedTtlPolicy {
@@ -178,7 +166,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(10_000), 100, 0, &ext);
         assert_eq!(d, ExpiryDecision::Fresh);
     }
-
     #[test]
     fn idle_ttl_handles_clock_skew() {
         let ext = ExtendedTtlPolicy {
@@ -189,7 +176,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(10_000), 500, 510, &ext);
         assert_eq!(d, ExpiryDecision::Fresh);
     }
-
     #[test]
     fn stale_window_fires_after_hard() {
         let ext = ExtendedTtlPolicy {
@@ -205,7 +191,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn stale_window_at_exact_boundary() {
         let ext = ExtendedTtlPolicy {
@@ -221,7 +206,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn stale_window_expires() {
         let ext = ExtendedTtlPolicy {
@@ -232,7 +216,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(100), 151, 151, &ext);
         assert_eq!(d, ExpiryDecision::Expired);
     }
-
     #[test]
     fn no_stale_config_immediate_expired() {
         let ext = ExtendedTtlPolicy {
@@ -243,7 +226,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(100), 101, 101, &ext);
         assert_eq!(d, ExpiryDecision::Expired);
     }
-
     #[test]
     fn stale_zero_acts_like_no_stale() {
         let ext = ExtendedTtlPolicy {
@@ -254,7 +236,6 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(100), 101, 101, &ext);
         assert_eq!(d, ExpiryDecision::Expired);
     }
-
     #[test]
     fn within_hard_is_fresh_even_with_stale_configured() {
         let ext = ExtendedTtlPolicy {
@@ -265,21 +246,18 @@ mod tests {
         let d = EffectiveExpiry::compute(Some(100), 50, 50, &ext);
         assert_eq!(d, ExpiryDecision::Fresh);
     }
-
     #[test]
     fn hard_at_exact_boundary_is_fresh() {
         let ext = ExtendedTtlPolicy::off();
         let d = EffectiveExpiry::compute(Some(100), 100, 100, &ext);
         assert_eq!(d, ExpiryDecision::Fresh);
     }
-
     #[test]
     fn no_hard_expiry_is_fresh() {
         let ext = ExtendedTtlPolicy::off();
         let d = EffectiveExpiry::compute(None, u64::MAX, 0, &ext);
         assert_eq!(d, ExpiryDecision::Fresh);
     }
-
     #[test]
     fn no_hard_but_idle_still_kills() {
         let ext = ExtendedTtlPolicy {
@@ -290,7 +268,6 @@ mod tests {
         let d = EffectiveExpiry::compute(None, 100, 0, &ext);
         assert_eq!(d, ExpiryDecision::Expired);
     }
-
     #[test]
     fn off_compute_never_returns_stale() {
         let ext = ExtendedTtlPolicy::off();
@@ -301,7 +278,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn jitter_zero_is_identity() {
         for base in [0u64, 1, 100, 1_000, 10_000_000] {
@@ -310,14 +286,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn jitter_zero_base_is_zero() {
         for pct in [0u8, 25, 100] {
             assert_eq!(EffectiveExpiry::jittered_ttl_ms(0, pct, 12345), 0);
         }
     }
-
     #[test]
     fn jitter_bound_1000_calls() {
         let base = 1_000u64;
@@ -327,7 +301,6 @@ mod tests {
             assert!((1_000..=1_200).contains(&v));
         }
     }
-
     #[test]
     fn jitter_deterministic() {
         let base = 5_000u64;
@@ -338,7 +311,6 @@ mod tests {
             assert_eq!(a, b);
         }
     }
-
     #[test]
     fn jitter_pct_clamps_above_100() {
         let base = 1_000u64;
@@ -347,7 +319,6 @@ mod tests {
             assert!((1_000..=2_000).contains(&v));
         }
     }
-
     #[test]
     fn jitter_distribution_covers_range() {
         let base = 1_000u64;
@@ -361,13 +332,11 @@ mod tests {
         assert!(min_seen <= 1_100);
         assert!(max_seen >= 1_900);
     }
-
     #[test]
     fn jitter_saturates_on_overflow() {
         let v = EffectiveExpiry::jittered_ttl_ms(u64::MAX, 100, 1);
         assert_eq!(v, u64::MAX);
     }
-
     fn reference_decision(
         hard: Option<u64>,
         now: u64,
@@ -403,7 +372,6 @@ mod tests {
             ExpiryDecision::Expired
         }
     }
-
     #[test]
     fn combinatorial_matches_reference() {
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
@@ -444,13 +412,11 @@ mod tests {
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
             let jitter = (state % 256) as u8;
-
             let ext = ExtendedTtlPolicy {
                 idle_ttl_ms: idle,
                 stale_serve_ms: stale,
                 jitter_pct: jitter,
             };
-
             let actual = EffectiveExpiry::compute(hard, now, last_access, &ext);
             let expected = reference_decision(hard, now, last_access, &ext);
             assert_eq!(actual, expected);

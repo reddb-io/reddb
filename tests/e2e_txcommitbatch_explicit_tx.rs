@@ -84,7 +84,6 @@ fn wal_records(path: &Path) -> Vec<WalRecord> {
 #[test]
 fn committed_explicit_transaction_recovers_all_mutations_idempotently() {
     let db = support::temp_db_file("txcommitbatch-explicit-recover");
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44101);
@@ -106,7 +105,6 @@ fn committed_explicit_transaction_recovers_all_mutations_idempotently() {
         exec(&rt, "COMMIT");
         clear_current_connection_id();
     }
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44102);
@@ -117,7 +115,6 @@ fn committed_explicit_transaction_recovers_all_mutations_idempotently() {
         assert!(!has_user_id(&rt, "txb_explicit", 2));
         clear_current_connection_id();
     }
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44103);
@@ -134,7 +131,6 @@ fn committed_explicit_transaction_recovers_all_mutations_idempotently() {
 fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
     let db = support::temp_db_file("txcommitbatch-explicit-torn");
     let stable_db_image = db.path().with_extension("stable-copy");
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44111);
@@ -163,11 +159,9 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
         exec(&rt, "COMMIT");
         clear_current_connection_id();
     }
-
     std::fs::copy(&stable_db_image, db.path()).expect("");
     let _ = std::fs::remove_file(&stable_db_image);
     truncate_wal_tail(&db_wal_path(&db), 1);
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44112);
@@ -188,7 +182,6 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
 fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() {
     let db = support::temp_db_file("txcommitbatch-explicit-shape");
     let before;
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44121);
@@ -211,7 +204,6 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
         exec(&rt, "COMMIT");
         clear_current_connection_id();
     }
-
     let records = wal_records(&db_wal_path(&db));
     let records = &records[before..];
     let transaction_batches = records
@@ -225,7 +217,6 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
         .iter()
         .filter(|record| matches!(record, WalRecord::PageWrite { .. }))
         .count();
-
     assert_eq!(transaction_batches, 1);
     assert_eq!(page_writes, 0);
 }

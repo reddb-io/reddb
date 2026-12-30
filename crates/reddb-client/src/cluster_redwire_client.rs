@@ -58,7 +58,6 @@ impl ClusterRedWireClient {
             replica_rr: Arc::new(AtomicUsize::new(0)),
         }
     }
-
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         if read_only {
@@ -66,21 +65,17 @@ impl ClusterRedWireClient {
         }
         self
     }
-
     pub fn with_allow_primary_fallback(mut self, allow: bool) -> Self {
         self.allow_primary_fallback = allow;
         self
     }
-
     pub fn with_failover_retry_budget(mut self, budget: Duration) -> Self {
         self.failover_retry_budget = budget;
         self
     }
-
     pub fn routing_cache(&self) -> RoutingCache {
         self.cache.read().expect("routing cache lock").clone()
     }
-
     pub async fn refresh_topology(&self) -> Result<usize> {
         let seeds = self.http_seeds.read().expect("seeds lock").clone();
         let agent = self.http_agent.clone();
@@ -181,7 +176,6 @@ impl ClusterRedWireClient {
         })
         .await
         .map_err(|e| ClientError::new(ErrorCode::Network, format!("topology join: {e}")))??;
-
         if !discovered_http.is_empty() {
             let mut known = self.http_seeds.write().expect("seeds lock");
             for addr in discovered_http {
@@ -197,7 +191,6 @@ impl ClusterRedWireClient {
             .apply_topology_ranges(routes);
         Ok(count)
     }
-
     pub fn target_redwire_owner_for(&self, collection: &str, shard_key: &[u8]) -> Option<String> {
         self.cache
             .read()
@@ -205,7 +198,6 @@ impl ClusterRedWireClient {
             .route_key(collection, shard_key)
             .map(|r| r.owner_addr.clone())
     }
-
     pub fn target_redwire_read_replica_for(
         &self,
         collection: &str,
@@ -220,7 +212,6 @@ impl ClusterRedWireClient {
             self.replica_rr.fetch_add(1, Ordering::Relaxed) % route.hot_mirror_replica_addrs.len();
         Some(route.hot_mirror_replica_addrs[idx].clone())
     }
-
     fn target_for_query(&self, collection: &str, shard_key: &[u8]) -> Result<String> {
         if self.read_only {
             if let Some(replica) = self.target_redwire_read_replica_for(collection, shard_key) {
@@ -243,7 +234,6 @@ impl ClusterRedWireClient {
                 )
             })
     }
-
     pub async fn query_for_key(
         &self,
         collection: &str,
@@ -263,7 +253,6 @@ impl ClusterRedWireClient {
         let deadline = Instant::now() + self.failover_retry_budget;
         let mut target = self.target_for_query(collection, shard_key)?;
         let mut attempts = 0usize;
-
         loop {
             attempts += 1;
             match self.send_on(&target, sql, params, commit_policy).await {
@@ -345,7 +334,6 @@ impl ClusterRedWireClient {
             }
         }
     }
-
     async fn get_or_connect(&self, addr: &str) -> Result<Arc<AsyncMutex<RedWireClient>>> {
         {
             let map = self.conns.lock().await;
@@ -369,11 +357,9 @@ impl ClusterRedWireClient {
         map.insert(addr.to_string(), Arc::clone(&wrapped));
         Ok(wrapped)
     }
-
     async fn drop_connection(&self, addr: &str) {
         self.conns.lock().await.remove(addr);
     }
-
     async fn send_on(
         &self,
         addr: &str,
@@ -464,7 +450,6 @@ fn parse_host_port(addr: &str) -> Result<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn normalizes_redwire_and_parses_host_port() {
         assert_eq!(
@@ -476,7 +461,6 @@ mod tests {
             ("127.0.0.1".to_string(), 5050)
         );
     }
-
     #[test]
     fn redwire_retry_predicate_distinguishes_failover_from_sql_errors() {
         assert!(is_retryable_redwire_failover_error(&ClientError::new(
@@ -496,7 +480,6 @@ mod tests {
             "invalid credentials",
         )));
     }
-
     async fn spawn_mock_redwire_peer(
         moved_reason: Option<String>,
         moved_owner: String,
@@ -508,7 +491,6 @@ mod tests {
         };
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
         let addr = listener.local_addr().expect("").to_string();
         let queries = Arc::new(AtomicUsize::new(0));
@@ -559,13 +541,11 @@ mod tests {
         });
         (addr, queries)
     }
-
     #[tokio::test]
     async fn b118e_cluster_redwire_moved_transaction_reason_is_non_retryable() {
         let (owner2_addr, owner2_queries) = spawn_mock_redwire_peer(None, String::new()).await;
         let (owner1_addr, owner1_queries) =
             spawn_mock_redwire_peer(Some("transaction".to_string()), owner2_addr.clone()).await;
-
         let client = ClusterRedWireClient::new(Vec::<String>::new(), Auth::Anonymous)
             .with_failover_retry_budget(Duration::from_millis(50));
         client
@@ -588,7 +568,6 @@ mod tests {
                 catalog_version: 1,
                 shard_column: "id".into(),
             }]);
-
         let err = client
             .query_for_key("orders", b"orders:1001", "SELECT 1", &[], None)
             .await

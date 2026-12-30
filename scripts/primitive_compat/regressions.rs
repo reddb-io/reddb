@@ -394,13 +394,11 @@ fn invalid_decimal_in_a_late_field_cannot_publish_a_partial_object() {
     let mut doc = Value::Null;
     doc["a"] = Value::Decimal("9007199254740993".into());
     doc["键\n"] = Value::Decimal("1e+".into());
-
     assert_eq!(doc["键\n"].as_f64(), None);
     assert_eq!(JsonValue::Decimal("1e+".into()).as_f64(), None);
     assert!(json::to_string_pretty(&doc).is_err());
     assert_eq!(doc.to_string_pretty(), "null");
     assert_eq!(doc.to_string_compact_limited(1024), None);
-
     doc["键\n"] = Value::Decimal("1e+2".into());
     let pretty = doc.to_string_pretty();
     assert_eq!(

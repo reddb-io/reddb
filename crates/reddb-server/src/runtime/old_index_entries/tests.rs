@@ -41,7 +41,6 @@ impl Store {
             options,
         }
     }
-
     fn open(&self) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(self.options.clone())
@@ -399,7 +398,6 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
         assert_eq!(found(&runtime, table, &prefix(table)), None);
     }
     let root = root_page(&runtime, "whole", "whole_a_n");
-
     check_old_indexes(&runtime);
     assert!(is_old(&runtime, "gaps", "gaps_n"));
     assert!(!is_old(&runtime, "gaps", "gaps_id"));

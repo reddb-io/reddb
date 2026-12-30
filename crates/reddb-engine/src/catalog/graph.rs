@@ -37,12 +37,10 @@ impl GraphContract {
             .map_err(|error| invalid(error.to_string()))?;
         from_persisted(persisted)
     }
-
     pub fn to_json(&self) -> Result<String, ContractError> {
         reddb_file::encode_physical_graph_contract_json(&to_persisted(self))
             .map_err(|error| invalid(error.to_string()))
     }
-
     pub fn validate(&self) -> Result<(), ContractError> {
         if self.vertex_types.is_empty() || self.vertex_types.len() + self.edge_types.len() > 1024 {
             return Err(invalid(
@@ -89,7 +87,6 @@ impl GraphContract {
         }
         Ok(())
     }
-
     pub fn validate_entities(&self, entities: &[&UnifiedEntity]) -> Result<(), ContractError> {
         self.validate()?;
         let mut vertices: HashMap<String, Vec<&str>> = HashMap::new();

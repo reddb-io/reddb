@@ -39,7 +39,6 @@ impl S3Config {
             path_style: true,
         }
     }
-
     pub fn r2(account_id: &str, bucket: &str, access_key: &str, secret_key: &str) -> Self {
         Self {
             endpoint: format!("https://{account_id}.r2.cloudflarestorage.com"),
@@ -51,7 +50,6 @@ impl S3Config {
             path_style: true,
         }
     }
-
     pub fn digitalocean(region: &str, bucket: &str, access_key: &str, secret_key: &str) -> Self {
         Self {
             endpoint: format!("https://{region}.digitaloceanspaces.com"),
@@ -63,7 +61,6 @@ impl S3Config {
             path_style: true,
         }
     }
-
     pub fn gcs(bucket: &str, access_key: &str, secret_key: &str) -> Self {
         Self {
             endpoint: "https://storage.googleapis.com".into(),
@@ -75,7 +72,6 @@ impl S3Config {
             path_style: true,
         }
     }
-
     pub fn generic(endpoint: &str, bucket: &str, access_key: &str, secret_key: &str) -> Self {
         Self {
             endpoint: endpoint.trim_end_matches('/').into(),
@@ -87,17 +83,14 @@ impl S3Config {
             path_style: true,
         }
     }
-
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.key_prefix = prefix.into();
         self
     }
-
     pub fn with_path_style(mut self, path_style: bool) -> Self {
         self.path_style = path_style;
         self
     }
-
     pub fn with_region(mut self, region: &str) -> Self {
         self.region = region.into();
         self
@@ -167,7 +160,6 @@ impl S3Backend {
             .build()
             .into()
     }
-
     fn call_read<T>(mut call: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
         for _ in 0..INTERRUPTED_READS {
             match call() {
@@ -177,7 +169,6 @@ impl S3Backend {
         }
         call()
     }
-
     pub fn new(config: S3Config) -> Self {
         Self {
             config,
@@ -185,12 +176,10 @@ impl S3Backend {
             agent: Self::build_http_agent(),
         }
     }
-
     pub fn with_credentials_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.credentials_file = Some(path.into());
         self
     }
-
     fn temporary_credentials(
         &self,
         now: u64,
@@ -234,7 +223,6 @@ impl S3Backend {
         );
         Ok(Some(credentials))
     }
-
     fn build_signed_request(
         &self,
         method: &str,
@@ -243,7 +231,6 @@ impl S3Backend {
     ) -> Result<BTreeMap<String, String>, BackendError> {
         self.build_signed_request_with_query(method, object_key, "", body)
     }
-
     fn build_signed_request_with_query(
         &self,
         method: &str,
@@ -259,7 +246,6 @@ impl S3Backend {
             &[],
         )
     }
-
     fn build_signed_request_with_query_and_headers(
         &self,
         method: &str,
@@ -276,7 +262,6 @@ impl S3Backend {
             extra_headers,
         )
     }
-
     fn build_signed_request_with_body_hash(
         &self,
         method: &str,
@@ -288,7 +273,6 @@ impl S3Backend {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| BackendError::Internal(format!("clock error: {e}")))?;
-
         let secs = now.as_secs();
         let credentials = self.temporary_credentials(secs)?;
         let (timestamp, datestamp) = format_iso8601(secs);
@@ -298,7 +282,6 @@ impl S3Backend {
             .endpoint
             .trim_start_matches("https://")
             .trim_start_matches("http://");
-
         let mut headers = BTreeMap::new();
         headers.insert("host".into(), host.into());
         headers.insert("x-amz-content-sha256".into(), body_hash.clone());
@@ -309,7 +292,6 @@ impl S3Backend {
         for (name, value) in extra_headers {
             headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
         }
-
         let mut request_config = self.config.clone();
         if let Some(credentials) = credentials {
             request_config.access_key = credentials.access_key_id;
@@ -326,12 +308,9 @@ impl S3Backend {
             &timestamp,
             &datestamp,
         );
-
         headers.insert("Authorization".into(), auth);
-
         Ok(headers)
     }
-
     #[cfg(test)]
     fn split_status(stdout: &[u8]) -> (u16, Vec<u8>) {
         const MARKER: &[u8] = b"HTTPSTATUS:";
@@ -349,7 +328,6 @@ impl S3Backend {
             None => (0, stdout.to_vec()),
         }
     }
-
     #[cfg(test)]
     fn header_value(headers: &[u8], name: &str) -> Option<String> {
         let needle = format!("{}:", name.to_ascii_lowercase());
@@ -365,7 +343,6 @@ impl S3Backend {
             .last()
             .filter(|value| !value.is_empty())
     }
-
     fn object_url(&self, object_key: &str) -> String {
         if self.config.path_style {
             return format!(
@@ -382,11 +359,9 @@ impl S3Backend {
         }
         format!("{}/{}/{}", trimmed, self.config.bucket, object_key)
     }
-
     fn full_key(&self, remote_key: &str) -> String {
         format!("{}{}", self.config.key_prefix, remote_key)
     }
-
     fn upload_body_hash_and_size(local_path: &Path) -> Result<(String, u64), BackendError> {
         let size = fs::metadata(local_path)
             .map_err(|e| BackendError::Transport(format!("stat local file: {e}")))?
@@ -403,7 +378,6 @@ impl S3Backend {
             .map_err(|e| BackendError::Transport(format!("hash local file: {e}")))?;
         Ok((hash, size))
     }
-
     fn apply_signed_headers<B>(
         mut req: ureq::RequestBuilder<B>,
         headers: &BTreeMap<String, String>,
@@ -416,7 +390,6 @@ impl S3Backend {
         }
         req
     }
-
     fn response_etag(resp: &ureq::http::Response<ureq::Body>) -> Option<String> {
         resp.headers()
             .get("etag")
@@ -424,7 +397,6 @@ impl S3Backend {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     }
-
     fn send_put_file(
         &self,
         url: &str,
@@ -444,7 +416,6 @@ impl S3Backend {
                 .map_err(|e| BackendError::Transport(format!("s3 PUT {url} failed: {e}")))
         }
     }
-
     fn download_temp_path(local_path: &Path) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = local_path
@@ -463,12 +434,10 @@ impl RemoteBackend for S3Backend {
     fn name(&self) -> &str {
         "s3"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("GET", &object_key, &[])?;
-
         let temp = Self::download_temp_path(local_path);
         let result = (|| {
             let mut resp = Self::call_read(|| {
@@ -493,7 +462,6 @@ impl RemoteBackend for S3Backend {
         let _ = fs::remove_file(&temp);
         result
     }
-
     fn download_range(
         &self,
         remote_key: &str,
@@ -557,14 +525,12 @@ impl RemoteBackend for S3Backend {
             ))),
         }
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let (body_hash, size) = Self::upload_body_hash_and_size(local_path)?;
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let headers =
             self.build_signed_request_with_body_hash("PUT", &object_key, "", &body_hash, &[])?;
-
         let resp = self.send_put_file(&url, &headers, local_path, size)?;
         let code = resp.status().as_u16();
         match code {
@@ -577,23 +543,19 @@ impl RemoteBackend for S3Backend {
             ))),
         }
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
-
         let resp =
             Self::call_read(|| Self::apply_signed_headers(self.agent.head(&url), &headers).call())
                 .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
         Self::read_status("HEAD", &url, resp.status().as_u16())
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("DELETE", &object_key, &[])?;
-
         let resp = Self::apply_signed_headers(self.agent.delete(&url), &headers)
             .call()
             .map_err(|e| BackendError::Transport(format!("s3 DELETE {url} failed: {e}")))?;
@@ -608,7 +570,6 @@ impl RemoteBackend for S3Backend {
             ))),
         }
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         let object_prefix = self.full_key(prefix);
         let mut keys = Vec::new();
@@ -628,7 +589,6 @@ impl RemoteBackend for S3Backend {
             );
             let headers =
                 self.build_signed_request_with_query("GET", "", &canonical_querystring, &[])?;
-
             let mut resp = Self::call_read(|| {
                 Self::apply_signed_headers(self.agent.get(&url), &headers).call()
             })
@@ -682,7 +642,6 @@ impl AtomicRemoteBackend for S3Backend {
             agent,
         }))
     }
-
     fn object_version(
         &self,
         remote_key: &str,
@@ -690,7 +649,6 @@ impl AtomicRemoteBackend for S3Backend {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
-
         let resp =
             Self::call_read(|| Self::apply_signed_headers(self.agent.head(&url), &headers).call())
                 .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
@@ -709,7 +667,6 @@ impl AtomicRemoteBackend for S3Backend {
             ))),
         }
     }
-
     fn upload_conditional(
         &self,
         local_path: &Path,
@@ -730,7 +687,6 @@ impl AtomicRemoteBackend for S3Backend {
             &body_hash,
             &[condition_header],
         )?;
-
         let resp = self.send_put_file(&url, &headers, local_path, size)?;
         let code = resp.status().as_u16();
         match code {
@@ -752,7 +708,6 @@ impl AtomicRemoteBackend for S3Backend {
             ))),
         }
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,
@@ -768,7 +723,6 @@ impl AtomicRemoteBackend for S3Backend {
             &[],
             &[("if-match", version.token.as_str())],
         )?;
-
         let resp = Self::apply_signed_headers(self.agent.delete(&url), &headers)
             .call()
             .map_err(|e| {
@@ -803,7 +757,6 @@ impl S3Backend {
             ))),
         }
     }
-
     #[cfg(test)]
     fn conditional_put_version(
         url: &str,
@@ -862,13 +815,11 @@ fn sign_s3v4(
         .map(|s| s.to_lowercase())
         .collect::<Vec<_>>()
         .join(";");
-
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         method, canonical_uri, canonical_querystring, canonical_headers, signed_headers, body_hash
     );
     let credential_scope = format!("{datestamp}/{}/{service}/aws4_request", config.region);
-
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{}\n{}",
         timestamp,
@@ -883,7 +834,6 @@ fn sign_s3v4(
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
         config.access_key, credential_scope, signed_headers, signature
@@ -969,18 +919,15 @@ fn format_iso8601(epoch_secs: u64) -> (String, String) {
     let secs_per_day: u64 = 86400;
     let days = epoch_secs / secs_per_day;
     let day_secs = epoch_secs % secs_per_day;
-
     let hours = day_secs / 3600;
     let minutes = (day_secs % 3600) / 60;
     let seconds = day_secs % 60;
     let (year, month, day) = civil_from_days(days as i64);
-
     let timestamp = format!(
         "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
         year, month, day, hours, minutes, seconds
     );
     let datestamp = format!("{:04}{:02}{:02}", year, month, day);
-
     (timestamp, datestamp)
 }
 
@@ -1005,14 +952,12 @@ fn civil_from_days(mut days: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn scoped_credentials() -> serde_json::Value {
         serde_json::json!({"schema_version": 1, "bucket": "synthetic-bucket", "prefix": "org/db/",
             "access_key_id": "temporary-access", "secret_access_key": "temporary-secret",
             "session_token": "temporary-session", "expires_at_unix_seconds":
                 SystemTime::now().duration_since(UNIX_EPOCH).expect("").as_secs() + 3600})
     }
-
     #[test]
     fn a_read_that_a_signal_interrupted_is_sent_again() {
         let interrupted = || ureq::Error::Io(std::io::ErrorKind::Interrupted.into());
@@ -1026,7 +971,6 @@ mod tests {
             }
         });
         assert_eq!((answer.expect(""), calls), ("answer", 3));
-
         let mut calls = 0;
         let refused = S3Backend::call_read(|| {
             calls += 1;
@@ -1034,7 +978,6 @@ mod tests {
         });
         assert!(refused.is_err());
         assert_eq!(calls, 1);
-
         let mut calls = 0;
         let endless = S3Backend::call_read(|| {
             calls += 1;
@@ -1043,7 +986,6 @@ mod tests {
         assert!(endless.is_err());
         assert_eq!(calls, INTERRUPTED_READS + 1);
     }
-
     #[test]
     fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("");
@@ -1056,7 +998,6 @@ mod tests {
         assert!(matches!(error, BackendError::Transport(_)));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
-
     #[test]
     fn temporary_file_rotates_all_signing_material_without_restart() {
         let directory = tempfile::tempdir().expect("");
@@ -1095,7 +1036,6 @@ mod tests {
             .build_signed_request("GET", "org/db/example", b"")
             .is_err());
     }
-
     #[test]
     fn invalid_temporary_file_never_falls_back_or_exposes_material() {
         let directory = tempfile::tempdir().expect("");
@@ -1155,7 +1095,6 @@ mod tests {
             .build_signed_request("GET", "org/db/example", b"")
             .is_err());
     }
-
     #[test]
     fn test_sha256_hex_empty() {
         let hash = sha256_hex(b"");
@@ -1164,7 +1103,6 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }
-
     #[test]
     fn test_hmac_sha256_rfc4231_case1() {
         let key = hex::decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap();
@@ -1172,41 +1110,35 @@ mod tests {
         let expected = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
         assert_eq!(hex::encode(hmac_sha256(&key, data)), expected);
     }
-
     #[test]
     fn test_format_iso8601() {
         let (ts, ds) = format_iso8601(1_673_785_845);
         assert_eq!(ts, "20230115T123045Z");
         assert_eq!(ds, "20230115");
     }
-
     #[test]
     fn test_format_iso8601_epoch() {
         let (ts, ds) = format_iso8601(0);
         assert_eq!(ts, "19700101T000000Z");
         assert_eq!(ds, "19700101");
     }
-
     #[test]
     fn test_uri_encode_simple() {
         assert_eq!(uri_encode("hello world", true), "hello%20world");
         assert_eq!(uri_encode("foo/bar", true), "foo%2Fbar");
         assert_eq!(uri_encode("foo/bar", false), "foo/bar");
     }
-
     #[test]
     fn test_uri_encode_unreserved() {
         let unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
         assert_eq!(uri_encode(unreserved, true), unreserved);
     }
-
     #[test]
     fn test_civil_from_days() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(10957), (2000, 1, 1));
         assert_eq!(civil_from_days(19782), (2024, 2, 29));
     }
-
     #[test]
     fn test_s3v4_signature_known_vector() {
         let config = S3Config {
@@ -1218,7 +1150,6 @@ mod tests {
             region: "us-east-1".into(),
             path_style: true,
         };
-
         let mut headers = BTreeMap::new();
         headers.insert("host".into(), "s3.us-east-1.amazonaws.com".into());
         headers.insert(
@@ -1226,7 +1157,6 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         );
         headers.insert("x-amz-date".into(), "20130524T000000Z".into());
-
         let auth = sign_s3v4(
             "GET",
             "test.txt",
@@ -1245,7 +1175,6 @@ mod tests {
         assert_eq!(sig.len(), 64);
         assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
     }
-
     #[test]
     fn test_config_constructors() {
         let aws = S3Config::aws("mybucket", "eu-west-1", "AK", "SK");
@@ -1253,63 +1182,52 @@ mod tests {
         assert_eq!(aws.region, "eu-west-1");
         assert_eq!(aws.bucket, "mybucket");
         assert!(aws.key_prefix.is_empty());
-
         let r2 = S3Config::r2("abc123", "mybucket", "AK", "SK");
         assert_eq!(r2.endpoint, "https://abc123.r2.cloudflarestorage.com");
         assert_eq!(r2.region, "auto");
-
         let do_spaces = S3Config::digitalocean("nyc3", "mybucket", "AK", "SK");
         assert_eq!(do_spaces.endpoint, "https://nyc3.digitaloceanspaces.com");
         assert_eq!(do_spaces.region, "nyc3");
-
         let gcs = S3Config::gcs("mybucket", "AK", "SK");
         assert_eq!(gcs.endpoint, "https://storage.googleapis.com");
         assert_eq!(gcs.region, "us");
     }
-
     #[test]
     fn test_config_with_prefix() {
         let config = S3Config::aws("b", "us-east-1", "AK", "SK").with_prefix("databases/prod/");
         assert_eq!(config.key_prefix, "databases/prod/");
     }
-
     #[test]
     fn test_build_signed_request_structure() {
         let backend = S3Backend::new(S3Config::aws("mybucket", "us-east-1", "AK", "SK"));
         let headers = backend
             .build_signed_request("GET", "test.rdb", &[])
             .unwrap();
-
         assert!(headers.contains_key("host"));
         assert!(headers.contains_key("x-amz-date"));
         assert!(headers.contains_key("x-amz-content-sha256"));
         assert!(headers.contains_key("Authorization"));
-
         let auth = &headers["Authorization"];
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AK/"));
         assert!(auth.contains("/us-east-1/s3/aws4_request"));
     }
-
     #[test]
     fn test_build_signed_request_put_has_content_type() {
         let backend = S3Backend::new(S3Config::aws("mybucket", "us-east-1", "AK", "SK"));
         let headers = backend
             .build_signed_request("PUT", "test.rdb", b"hello")
             .unwrap();
-
         assert_eq!(
             headers.get("content-type").unwrap(),
             "application/octet-stream"
         );
     }
-
     #[test]
     fn test_full_key() {
         let backend =
             S3Backend::new(S3Config::aws("b", "us-east-1", "AK", "SK").with_prefix("db/"));
         assert_eq!(backend.full_key("mydb.rdb"), "db/mydb.rdb");
     }
-
     #[test]
     fn test_object_url() {
         let backend = S3Backend::new(S3Config::aws("mybucket", "us-east-1", "AK", "SK"));
@@ -1318,7 +1236,6 @@ mod tests {
             "https://s3.us-east-1.amazonaws.com/mybucket/data/test.rdb"
         );
     }
-
     #[test]
     fn test_object_url_virtual_host_style() {
         let backend = S3Backend::new(
@@ -1329,7 +1246,6 @@ mod tests {
             "https://mybucket.s3.us-east-1.amazonaws.com/data/test.rdb"
         );
     }
-
     #[test]
     fn test_object_url_path_style_minio() {
         let backend = S3Backend::new(S3Config::generic(
@@ -1343,7 +1259,6 @@ mod tests {
             "http://minio:9000/bench/snapshots/1.snap"
         );
     }
-
     fn canned_server(responses: Vec<(u16, &'static [u8])>) -> String {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
@@ -1371,7 +1286,6 @@ mod tests {
         });
         endpoint
     }
-
     #[test]
     fn failed_download_never_touches_the_existing_target() {
         let dir = tempfile::tempdir().expect("");
@@ -1406,7 +1320,6 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
     }
-
     #[test]
     fn split_status_finds_the_marker_in_raw_bytes() {
         let mut stdout = vec![0xff, 0xfe, b'x'];
@@ -1416,7 +1329,6 @@ mod tests {
         assert_eq!(body, vec![0xff, 0xfe, b'x']);
         assert_eq!(S3Backend::split_status(b"no marker").0, 0);
     }
-
     #[test]
     fn read_status_reports_denied_access_instead_of_absence() {
         assert!(matches!(S3Backend::read_status("GET", "u", 200), Ok(true)));
@@ -1432,7 +1344,6 @@ mod tests {
             Err(BackendError::Transport(_))
         ));
     }
-
     #[test]
     fn conditional_put_version_comes_from_the_put_response() {
         let headers = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\
@@ -1440,7 +1351,6 @@ mod tests {
         let version = S3Backend::conditional_put_version("https://s3/b/k", 200, headers).expect("");
         assert_eq!(version.token, "\"put-etag\"");
     }
-
     #[test]
     fn conditional_put_without_response_etag_fails_closed() {
         let missing =
@@ -1453,7 +1363,6 @@ mod tests {
         let denied = S3Backend::conditional_put_version("https://s3/b/k", 403, b"");
         assert!(matches!(denied, Err(BackendError::Auth(_))));
     }
-
     #[test]
     fn download_range_sends_signed_range_header_and_reads_partial_extent() {
         use std::io::{BufRead, BufReader, Write};
@@ -1507,20 +1416,16 @@ mod tests {
                 }
             }
         });
-
         let backend = S3Backend::new(S3Config::generic(&endpoint, "b", "k", "s"));
         let slice = backend
             .download_range("extents/g1.redpack", 10, 6)
             .expect("")
             .expect("");
         assert_eq!(slice, b"abcdef");
-
         let missing = backend.download_range("missing.redpack", 0, 4).expect("");
         assert!(missing.is_none());
-
         let oob = backend.download_range("extents/g1.redpack", 999, 8);
         assert!(matches!(oob, Err(BackendError::Transport(_))));
-
         server.join().expect("");
     }
 }

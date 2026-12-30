@@ -80,7 +80,6 @@ impl RedDb for MockServer {
     type StreamWalBidiStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
-
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -89,7 +88,6 @@ impl RedDb for MockServer {
             std::iter::empty::<Result<KvWatchEvent, Status>>(),
         ))))
     }
-
     async fn ask_stream(
         &self,
         _request: Request<AskRequest>,
@@ -98,7 +96,6 @@ impl RedDb for MockServer {
             std::iter::empty::<Result<AskStreamEvent, Status>>(),
         ))))
     }
-
     async fn stream_wal_records(
         &self,
         _request: Request<WalStreamRequest>,
@@ -107,7 +104,6 @@ impl RedDb for MockServer {
             "topology mock does not serve WAL records",
         ))
     }
-
     async fn stream_wal_bidi(
         &self,
         _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
@@ -116,7 +112,6 @@ impl RedDb for MockServer {
             "topology mock does not serve bidi WAL records",
         ))
     }
-
     async fn query(&self, request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
         if request
             .metadata()
@@ -148,21 +143,18 @@ impl RedDb for MockServer {
             affected_rows: 0,
         }))
     }
-
     async fn query_causal(
         &self,
         _request: Request<CausalQueryRequest>,
     ) -> Result<Response<CausalQueryReply>, Status> {
         Err(Status::unimplemented("mock legacy gRPC server"))
     }
-
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
     async fn topology(
         &self,
         _request: Request<TopologyRequest>,
@@ -178,7 +170,6 @@ impl RedDb for MockServer {
             topology_bytes: bytes,
         }))
     }
-
     async fn create_row(
         &self,
         _request: Request<JsonCreateRequest>,
@@ -186,7 +177,6 @@ impl RedDb for MockServer {
         self.counters.insert.fetch_add(1, Ordering::Relaxed);
         Ok(Response::new(ok_entity_reply(1)))
     }
-
     stub_rpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
     stub_rpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
     stub_rpc!(health, Empty, HealthReply);
@@ -538,7 +528,6 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
     let (replica_b_addr, replica_b_counters, replica_b_shutdown) =
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
-
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
     let primary_url = format!("http://{primary_addr}");
@@ -594,7 +583,6 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
     let (replica_b_addr, replica_b_counters, replica_b_shutdown) =
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
-
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
     let primary_url = format!("http://{primary_addr}");
@@ -674,7 +662,6 @@ async fn topology_e2e_force_primary_preserves_pre_prd_baseline() {
         .await
         .expect("");
     client.refresh_topology().await.expect("");
-
     for _ in 0..N_READS {
         client
             .query_with_options("select 1", QueryOptions::local())
@@ -687,7 +674,6 @@ async fn topology_e2e_force_primary_preserves_pre_prd_baseline() {
     );
     assert_eq!(replica_a_counters.query.load(Ordering::Relaxed), 0);
     assert_eq!(replica_b_counters.query.load(Ordering::Relaxed), 0);
-
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());

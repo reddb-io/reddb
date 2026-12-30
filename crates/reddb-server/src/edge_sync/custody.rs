@@ -152,7 +152,6 @@ impl CustodyAuthority {
             signing_key,
         })
     }
-
     pub fn from_seed(
         authority_id: impl Into<String>,
         key_id: impl Into<String>,
@@ -166,23 +165,18 @@ impl CustodyAuthority {
             SigningKey::from_bytes(&seed),
         )
     }
-
     pub fn authority_id(&self) -> &str {
         &self.authority_id
     }
-
     pub fn key_id(&self) -> &str {
         &self.key_id
     }
-
     pub const fn custody_tier(&self) -> CustodyTier {
         self.custody_tier
     }
-
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }
-
     pub fn sign_receipt(
         &self,
         stream: StreamIdentity,
@@ -227,7 +221,6 @@ impl CustodyTrustPolicy {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn add_cloud_key(
         &mut self,
         key_id: impl Into<String>,
@@ -238,7 +231,6 @@ impl CustodyTrustPolicy {
         self.cloud_keys.insert(key_id, verifying_key);
         Ok(())
     }
-
     pub fn with_cloud_key(
         mut self,
         key_id: impl Into<String>,
@@ -247,7 +239,6 @@ impl CustodyTrustPolicy {
         self.add_cloud_key(key_id, verifying_key)?;
         Ok(self)
     }
-
     pub fn add_gateway_key(
         &mut self,
         key_id: impl Into<String>,
@@ -258,7 +249,6 @@ impl CustodyTrustPolicy {
         self.gateway_keys.insert(key_id, verifying_key);
         Ok(())
     }
-
     pub fn with_gateway_key(
         mut self,
         key_id: impl Into<String>,
@@ -267,20 +257,16 @@ impl CustodyTrustPolicy {
         self.add_gateway_key(key_id, verifying_key)?;
         Ok(self)
     }
-
     pub fn set_allow_gateway_custody(&mut self, allow: bool) {
         self.allow_gateway_custody = allow;
     }
-
     pub fn with_allow_gateway_custody(mut self, allow: bool) -> Self {
         self.allow_gateway_custody = allow;
         self
     }
-
     pub const fn allow_gateway_custody(&self) -> bool {
         self.allow_gateway_custody
     }
-
     pub fn verify_for_eviction(
         &self,
         receipt: &CustodyReceipt,
@@ -288,7 +274,6 @@ impl CustodyTrustPolicy {
     ) -> Result<(), EdgeCustodyError> {
         expected_stream.validate()?;
         receipt.validate()?;
-
         let actual_stream = &receipt.payload.stream;
         if actual_stream.tenant != expected_stream.tenant
             || actual_stream.device != expected_stream.device
@@ -309,12 +294,10 @@ impl CustodyTrustPolicy {
             actual_stream, expected_stream,
             "invariant: verified stream identity matches expected stream exactly"
         );
-
         let tier = receipt.payload.custody_tier;
         if !tier.authorizes_eviction(self.allow_gateway_custody) {
             return Err(EdgeCustodyError::TierNotAuthorizedForEviction { custody_tier: tier });
         }
-
         let min_required = tier.min_durable_replica_count();
         if receipt.payload.durable_replica_count < min_required {
             return Err(EdgeCustodyError::Wire(EdgeSyncError::InvalidReplicaCount {
@@ -323,7 +306,6 @@ impl CustodyTrustPolicy {
                 min_required,
             }));
         }
-
         let allowlist = match tier {
             CustodyTier::Cloud => &self.cloud_keys,
             CustodyTier::RedundantGateway => &self.gateway_keys,
@@ -334,7 +316,6 @@ impl CustodyTrustPolicy {
                 key_id: receipt.payload.key_id.clone(),
             }
         })?;
-
         let sig_bytes: [u8; ED25519_SIGNATURE_BYTES] =
             receipt.signature.as_slice().try_into().map_err(|_| {
                 EdgeCustodyError::MalformedSignature {

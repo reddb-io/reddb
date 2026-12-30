@@ -39,7 +39,6 @@ impl PgOid {
     pub fn as_u32(self) -> u32 {
         self as u32
     }
-
     pub fn from_u32(oid: u32) -> Self {
         match oid {
             16 => PgOid::Bool,
@@ -71,7 +70,6 @@ impl PgOid {
             _ => PgOid::Unknown,
         }
     }
-
     pub fn from_value(value: &Value) -> Self {
         match value {
             Value::Null => PgOid::Text,
@@ -397,7 +395,6 @@ pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn timestamps_preserve_milliseconds_and_use_postgres_text() {
         let binary = (-1_i64).to_be_bytes();
@@ -423,7 +420,6 @@ mod tests {
         );
         assert!(pg_param_to_param_value(oid, 1, Some(&i64::MAX.to_be_bytes())).is_err());
     }
-
     #[test]
     fn pg_text_params_decode_common_oids() {
         assert_eq!(
@@ -462,7 +458,6 @@ mod tests {
             ])
         );
     }
-
     #[test]
     fn pg_binary_params_decode_numeric_and_uuid_oids() {
         assert_eq!(
@@ -492,7 +487,6 @@ mod tests {
             ParamValue::Vector(vec![1.0, -0.5])
         );
     }
-
     #[test]
     fn pg_binary_text_parameters_validate_utf8() {
         for oid in [PgOid::Text, PgOid::Varchar] {
@@ -503,7 +497,6 @@ mod tests {
             assert!(pg_param_to_param_value(oid.as_u32(), 1, Some(&[0xff])).is_err());
         }
     }
-
     #[test]
     fn pg_null_param_decodes_to_value_null() {
         assert_eq!(
@@ -511,7 +504,6 @@ mod tests {
             ParamValue::Null
         );
     }
-
     #[test]
     fn pg_vector_text_param_decodes_json_array() {
         assert_eq!(
@@ -519,7 +511,6 @@ mod tests {
             ParamValue::Vector(vec![1.0, -0.5])
         );
     }
-
     #[test]
     fn pg_binary_jsonb_date_time_and_typed_array_vector_float_wire_codecs() {
         let binary_jsonb = [b"\x01".as_slice(), br#"{"ok":true}"#].concat();

@@ -362,7 +362,6 @@ fn admin_cluster_drain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
         .get("remove_on_complete")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-
     match coord.drain_member_blocking(node_id) {
         Ok(report) => {
             let mut removed = false;
@@ -427,7 +426,6 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
         .get("reason")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-
     if force {
         if reason.trim().is_empty() {
             return Some(json_error(
@@ -457,7 +455,6 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
             Err(err) => Some(json_error(500, err.to_string())),
         };
     }
-
     match coord.remove_drained_member_blocking(node_id) {
         Ok(()) => {
             let payload = serde_json::json!({
@@ -541,7 +538,6 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     let collection = body.get("collection").and_then(serde_json::Value::as_str);
     let range_id = body.get("range_id").and_then(serde_json::Value::as_u64);
     let new_owner_id = body.get("new_owner_id").and_then(serde_json::Value::as_str);
-
     if let (Some(coll), Some(rid), Some(owner)) = (collection, range_id, new_owner_id) {
         return match coord.rebalance_range_online_blocking(coll, rid, owner) {
             Ok(moved) => {
@@ -557,7 +553,6 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
             Err(err) => Some(json_error(400, err.to_string())),
         };
     }
-
     match coord.rebalance_cluster_online_blocking(collection) {
         Ok(moved_ranges) => {
             let payload = serde_json::json!({
@@ -616,7 +611,6 @@ fn admin_cluster_range_backup(
         } else {
             "erasure"
         });
-
     if mode.eq_ignore_ascii_case("file") {
         let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
             return Some(json_error(
@@ -644,7 +638,6 @@ fn admin_cluster_range_backup(
             Err(err) => Some(json_error(400, err.to_string())),
         };
     }
-
     let data_shards = body
         .get("data_shards")
         .and_then(serde_json::Value::as_u64)
@@ -715,7 +708,6 @@ fn admin_cluster_range_restore(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let reason = body.get("reason").and_then(serde_json::Value::as_str);
-
     let outcome = if let Some(path) = body
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -748,7 +740,6 @@ fn admin_cluster_range_restore(
             "cluster range restore requires either `archive_id` (erasure archive) or `path` (physical range backup file)",
         ));
     };
-
     match outcome {
         Ok(restored) => {
             let payload = serde_json::json!({
@@ -817,7 +808,6 @@ fn ec_collection_deny(
     {
         return Some(json_error(403, error.to_string()));
     }
-
     if crate::server::routes::common::collection_restricts_rows(server, collection) {
         return Some(json_error(
             403,
@@ -897,7 +887,6 @@ fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
             crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
         ));
     }
-
     let draining: Vec<String> = coord.draining_peer_ids().into_iter().collect();
     let statuses: Vec<serde_json::Value> = draining
         .iter()

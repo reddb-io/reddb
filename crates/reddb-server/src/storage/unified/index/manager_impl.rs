@@ -4,13 +4,11 @@ impl IntegratedIndexManager {
     pub fn new() -> Self {
         Self::with_config(IntegratedIndexConfig::default())
     }
-
     pub fn with_config(config: IntegratedIndexConfig) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-
         let mut status = HashMap::new();
         if config.enable_hnsw {
             status.insert((IndexType::Hnsw, None), IndexStatus::Ready);
@@ -32,7 +30,6 @@ impl IntegratedIndexManager {
         } else {
             status.insert((IndexType::Graph, None), IndexStatus::Disabled);
         }
-
         Self {
             config,
             text_index: InvertedIndex::new(),
@@ -44,12 +41,10 @@ impl IntegratedIndexManager {
             created_at: now,
         }
     }
-
     pub fn index_vector(&self, collection: &str, id: EntityId, vector: &[f32]) {
         if !self.config.enable_hnsw {
             return;
         }
-
         {
             let mut indices = self.hnsw_indices.write();
             let info = indices
@@ -62,14 +57,12 @@ impl IntegratedIndexManager {
             if info.dimension != vector.len() && !info.vectors.is_empty() {
                 return;
             }
-
             info.vectors.insert(id, vector.to_vec());
             if info.entry_point.is_none() {
                 info.entry_point = Some(id);
             }
         }
     }
-
     pub fn search_similar(
         &self,
         collection: &str,
@@ -77,11 +70,9 @@ impl IntegratedIndexManager {
         k: usize,
     ) -> Vec<VectorSearchResult> {
         let indices = self.hnsw_indices.read();
-
         let Some(info) = indices.get(collection) else {
             return Vec::new();
         };
-
         if query.len() != info.dimension {
             return Vec::new();
         }
@@ -97,7 +88,6 @@ impl IntegratedIndexManager {
                 }
             })
             .collect();
-
         results.sort_by(|a, b| {
             b.similarity
                 .partial_cmp(&a.similarity)
@@ -107,7 +97,6 @@ impl IntegratedIndexManager {
         results.truncate(k);
         results
     }
-
     pub fn index_text(&self, collection: &str, id: EntityId, field: &str, content: &str) {
         if !self.config.enable_fulltext {
             return;
@@ -115,15 +104,12 @@ impl IntegratedIndexManager {
         self.text_index
             .index_document(collection, id, field, content);
     }
-
     pub fn search_text(&self, query: &str, limit: usize) -> Vec<TextSearchResult> {
         self.text_index.search(query, limit)
     }
-
     pub fn autocomplete(&self, prefix: &str, limit: usize) -> Vec<String> {
         self.text_index.search_prefix(prefix, limit)
     }
-
     pub fn index_metadata(&self, _collection: &str, id: EntityId, metadata: &Metadata) {
         if !self.config.enable_metadata {
             return;
@@ -135,10 +121,8 @@ impl IntegratedIndexManager {
             }
         }
     }
-
     pub fn query_metadata(&self, key: &str, filter: MetadataQueryFilter) -> Vec<EntityId> {
         let storage = self.metadata_index.read();
-
         match filter {
             MetadataQueryFilter::Equals(ref value) => storage.filter_eq(key, value),
             MetadataQueryFilter::Range { min, max } => {
@@ -175,7 +159,6 @@ impl IntegratedIndexManager {
             }
         }
     }
-
     pub fn remove_entity(&self, id: EntityId) {
         self.text_index.remove_document(id);
         {
@@ -186,7 +169,6 @@ impl IntegratedIndexManager {
         }
         self.graph_index.remove_edge(id);
     }
-
     pub fn index_edge(
         &self,
         edge_id: EntityId,
@@ -201,7 +183,6 @@ impl IntegratedIndexManager {
         self.graph_index
             .index_edge(edge_id, source_id, target_id, label, weight);
     }
-
     pub fn get_neighbors(
         &self,
         node_id: EntityId,
@@ -211,11 +192,9 @@ impl IntegratedIndexManager {
         self.graph_index
             .get_neighbors(node_id, direction, label_filter)
     }
-
     pub fn get_edges_by_label(&self, label: &str) -> Vec<EntityId> {
         self.graph_index.get_edges_by_label(label)
     }
-
     pub fn node_degree(&self, node_id: EntityId, direction: EdgeDirection) -> usize {
         match direction {
             EdgeDirection::Outgoing => self.graph_index.out_degree(node_id),
@@ -223,11 +202,9 @@ impl IntegratedIndexManager {
             EdgeDirection::Both => self.graph_index.degree(node_id),
         }
     }
-
     pub fn graph_index(&self) -> &GraphAdjacencyIndex {
         &self.graph_index
     }
-
     pub fn create_index(
         &self,
         index_type: IndexType,
@@ -252,10 +229,8 @@ impl IntegratedIndexManager {
             event: IndexEventKind::Created,
             timestamp: Self::now(),
         });
-
         Ok(())
     }
-
     pub fn drop_index(
         &self,
         index_type: IndexType,
@@ -282,10 +257,8 @@ impl IntegratedIndexManager {
             event: IndexEventKind::Dropped,
             timestamp: Self::now(),
         });
-
         Ok(())
     }
-
     pub fn rebuild_index(
         &self,
         index_type: IndexType,
@@ -319,10 +292,8 @@ impl IntegratedIndexManager {
             event: IndexEventKind::Rebuilt,
             timestamp: Self::now(),
         });
-
         Ok(())
     }
-
     pub fn index_status(&self, index_type: IndexType, collection: Option<&str>) -> IndexStatus {
         let key = (index_type, collection.map(|s| s.to_string()));
         self.index_status
@@ -331,25 +302,20 @@ impl IntegratedIndexManager {
             .cloned()
             .unwrap_or(IndexStatus::Disabled)
     }
-
     pub fn all_index_statuses(&self) -> HashMap<(IndexType, Option<String>), IndexStatus> {
         self.index_status.read().clone()
     }
-
     pub fn event_history(&self) -> Vec<IndexEvent> {
         self.event_history.read().clone()
     }
-
     pub fn stats(&self) -> IndexStats {
         let now = Self::now();
-
         let vector_count = self
             .hnsw_indices
             .read()
             .values()
             .map(|info| info.vectors.len())
             .sum();
-
         let (document_count, term_count) = {
             let i = self.text_index.index.read();
             let terms = i.len();
@@ -359,7 +325,6 @@ impl IntegratedIndexManager {
                 .collect();
             (docs.len(), terms)
         };
-
         IndexStats {
             vector_count,
             document_count,
@@ -371,11 +336,9 @@ impl IntegratedIndexManager {
             updated_at: now,
         }
     }
-
     pub fn config(&self) -> &IntegratedIndexConfig {
         &self.config
     }
-
     fn record_event(&self, event: IndexEvent) {
         let mut history = self.event_history.write();
         history.push(event);
@@ -383,7 +346,6 @@ impl IntegratedIndexManager {
             history.drain(0..100);
         }
     }
-
     fn now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

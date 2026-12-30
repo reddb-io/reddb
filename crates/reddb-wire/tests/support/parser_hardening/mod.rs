@@ -11,9 +11,7 @@ pub mod secret_redactor;
 
 pub trait HardenedParser {
     type Error: std::fmt::Debug + std::fmt::Display;
-
     fn parse(input: &str) -> Result<(), Self::Error>;
-
     fn parse_with_limits(input: &str, limits: ConnStringLimits) -> Result<(), Self::Error>;
 }
 

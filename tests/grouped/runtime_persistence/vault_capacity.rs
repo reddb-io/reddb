@@ -66,7 +66,6 @@ fn assert_states_eq(a: &VaultState, b: &VaultState) {
     assert_eq!(a.master_secret, b.master_secret);
     assert_eq!(a.users.len(), b.users.len());
     assert_eq!(a.api_keys.len(), b.api_keys.len());
-
     for (l, r) in a.users.iter().zip(b.users.iter()) {
         assert_eq!(l.username, r.username);
         assert_eq!(l.password_hash, r.password_hash);
@@ -96,30 +95,23 @@ fn assert_states_eq(a: &VaultState, b: &VaultState) {
 fn vault_round_trip_5000_users() {
     let (_dir, db_path) = scratch_path("5k");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
-
     let state = synth_state(5_000);
     let serialized_len = state.serialize().len();
-
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let pages_before = pager.page_count().unwrap();
     let save_t = Instant::now();
     vault.save(&pager, &state).unwrap();
     let save_ms = save_t.elapsed().as_millis();
     let pages_after_save = pager.page_count().unwrap();
-
     assert!(pages_after_save > pages_before);
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let load_t = Instant::now();
     let loaded = vault.load(&pager).unwrap().expect("");
     let load_ms = load_t.elapsed().as_millis();
-
     assert_states_eq(&state, &loaded);
-
     let pages_total = pager.page_count().unwrap();
     eprintln!(
         "5000 users -> plaintext {} bytes, {} pages total, save {} ms, load {} ms",
@@ -139,7 +131,6 @@ fn vault_grows_and_shrinks_monotonically() {
     vault.save(&pager, &big).unwrap();
     let pc_big = pager.page_count().unwrap();
     assert!(pc_big > pc_small);
-
     let loaded_big = vault.load(&pager).unwrap().expect("");
     assert_states_eq(&big, &loaded_big);
     vault.save(&pager, &small).unwrap();
@@ -149,7 +140,6 @@ fn vault_grows_and_shrinks_monotonically() {
     vault.save(&pager, &big).unwrap();
     let pc_big_again = pager.page_count().unwrap();
     assert!(pc_big_again <= pc_big + 1);
-
     eprintln!(
         "grow/shrink: small={pc_small} pages, big={pc_big} pages, small_again={pc_small_again} pages, big_again={pc_big_again} pages"
     );
@@ -160,13 +150,10 @@ fn vault_single_user_fits_in_header_page() {
     let (_dir, db_path) = scratch_path("single");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let state = synth_state(1);
     vault.save(&pager, &state).unwrap();
-
     let pages_after = pager.page_count().unwrap();
     assert_eq!(pages_after, 67);
-
     let loaded = vault.load(&pager).unwrap().unwrap();
     assert_states_eq(&state, &loaded);
 }

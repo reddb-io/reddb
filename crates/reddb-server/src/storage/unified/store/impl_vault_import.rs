@@ -53,7 +53,6 @@ impl<'a> VaultImportReader<'a> {
             reference_names: &[],
         }
     }
-
     fn take(&mut self, count: usize) -> Result<&'a [u8], StoreError> {
         if count > self.remaining.len() {
             return Err(vault_import_error("truncated native vault record"));
@@ -62,11 +61,9 @@ impl<'a> VaultImportReader<'a> {
         self.remaining = remaining;
         Ok(value)
     }
-
     fn byte(&mut self) -> Result<u8, StoreError> {
         Ok(self.take(1)?[0])
     }
-
     fn variable(&mut self, bits: u32) -> Result<u64, StoreError> {
         let mut value = 0;
         let mut shift = 0;
@@ -83,54 +80,45 @@ impl<'a> VaultImportReader<'a> {
             shift += 7;
         }
     }
-
     fn size_variable(&mut self) -> Result<usize, StoreError> {
         usize::try_from(self.variable(32)?)
             .map_err(|_| vault_import_error("native vault size overflow"))
     }
-
     fn size_fixed(&mut self) -> Result<usize, StoreError> {
         let bytes = self.take(4)?;
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         usize::try_from(count).map_err(|_| vault_import_error("native vault size overflow"))
     }
-
     fn count_variable(&mut self) -> Result<usize, StoreError> {
         let count = self.size_variable()?;
         self.check_count(count)
     }
-
     fn count_fixed(&mut self) -> Result<usize, StoreError> {
         let count = self.size_fixed()?;
         self.check_count(count)
     }
-
     fn check_count(&self, count: usize) -> Result<usize, StoreError> {
         if count > self.remaining.len() {
             return Err(vault_import_error("native vault count exceeds payload"));
         }
         Ok(count)
     }
-
     fn bytes_variable(&mut self) -> Result<(), StoreError> {
         let size = self.size_variable()?;
         self.take(size)?;
         Ok(())
     }
-
     fn bytes_fixed(&mut self) -> Result<(), StoreError> {
         let size = self.size_fixed()?;
         self.take(size)?;
         Ok(())
     }
-
     fn finish(&self) -> Result<(), StoreError> {
         if !self.remaining.is_empty() {
             return Err(vault_import_error("trailing native vault payload bytes"));
         }
         Ok(())
     }
-
     fn validate_entity(&mut self, format_version: u32) -> Result<(), StoreError> {
         self.variable(64)?;
         match self.byte()? {
@@ -198,7 +186,6 @@ impl<'a> VaultImportReader<'a> {
         }
         self.finish()
     }
-
     fn reference_name(&mut self) -> Result<(), StoreError> {
         let mut offset = 0;
         let name = reddb_file::native_value::NativeReader::new(self.remaining, &mut offset)
@@ -208,7 +195,6 @@ impl<'a> VaultImportReader<'a> {
         self.take(offset)?;
         self.charge_expansion(name.len())
     }
-
     fn charge_expansion(&mut self, bytes: usize) -> Result<(), StoreError> {
         self.expansion_bytes = self
             .expansion_bytes
@@ -217,7 +203,6 @@ impl<'a> VaultImportReader<'a> {
             .ok_or_else(|| vault_import_error("native vault value expansion exceeds limit"))?;
         Ok(())
     }
-
     fn validate_value(&mut self, depth: u32) -> Result<(), StoreError> {
         vault_import_depth(depth)?;
         match self.byte()? {
@@ -313,7 +298,6 @@ impl<'a> VaultImportReader<'a> {
         }
         Ok(())
     }
-
     fn validate_metadata_value(&mut self, depth: u32) -> Result<(), StoreError> {
         vault_import_depth(depth)?;
         let tag = self.byte()?;
@@ -349,7 +333,6 @@ impl<'a> VaultImportReader<'a> {
         }
         Ok(())
     }
-
     fn validate_metadata_reference(&mut self) -> Result<(), StoreError> {
         if self.byte()? > 4 {
             return Err(vault_import_error(
@@ -378,7 +361,6 @@ fn vault_import_error(message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn vault_import_validation_preserves_v8_v9_and_current_records() {
         let mut row = RowData::new(Vec::new());

@@ -40,19 +40,15 @@ pub(crate) fn guard(db: &RedDB, executor: &'static str, current: usize) -> RedDB
 mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
-
     const RED_CONFIG_COLLECTION: &str = "red.config";
-
     fn mk_runtime() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     #[test]
     fn check_passes_at_or_below_limit() {
         assert!(check("aggregation", 0, 10).is_ok());
         assert!(check("aggregation", 10, 10).is_ok());
     }
-
     #[test]
     fn check_fails_just_past_limit_and_names_executor() {
         let err = check("sort", 11, 10).unwrap_err();
@@ -69,7 +65,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn default_applies_when_key_absent() {
         let rt = mk_runtime();
@@ -78,14 +73,12 @@ mod tests {
             DEFAULT_MAX_MATERIALIZED_ROWS
         );
     }
-
     #[test]
     fn configured_value_is_read_back() {
         let rt = mk_runtime();
         rt.exec("SET CONFIG stream.executor.max_materialized_rows = 42");
         assert_eq!(max_materialized_rows(&rt.db()).expect(""), 42);
     }
-
     #[test]
     fn a_changed_or_unusable_value_applies_to_the_next_read() {
         let rt = mk_runtime();
@@ -104,14 +97,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn zero_means_unbounded() {
         let rt = mk_runtime();
         rt.exec("SET CONFIG stream.executor.max_materialized_rows = 0");
         assert_eq!(max_materialized_rows(&rt.db()).expect(""), usize::MAX);
     }
-
     #[test]
     fn a_join_stops_at_the_limit() {
         let rt = mk_runtime();
@@ -124,7 +115,6 @@ mod tests {
         ))
         .expect("");
         run("SET CONFIG stream.executor.max_materialized_rows = 5000").expect("");
-
         let join = "SELECT a.id, b.id FROM many a JOIN many b ON a.grp = b.grp";
         match run(join) {
             Err(RedDBError::MaterializationLimitExceeded { current, .. }) => {
@@ -136,7 +126,6 @@ mod tests {
         let answer = rt.exec(join);
         assert_eq!(answer.result.records.len(), 90_000);
     }
-
     #[test]
     fn the_join_limit_counts_result_rows_only() {
         let rt = mk_runtime();
@@ -158,14 +147,12 @@ mod tests {
                 "SET CONFIG stream.executor.max_materialized_rows = {rows}"
             ));
         };
-
         limit(10_000);
         assert_eq!(rows(&format!("SELECT a.id, b.id {join}")).len(), 10_000);
         limit(9_999);
         assert!(rt
             .execute_query(&format!("SELECT a.id, b.id {join}"))
             .is_err());
-
         limit(500);
         let count = rows(&format!("SELECT COUNT(*) AS n {join}"));
         assert_eq!(count.len(), 1);
@@ -179,7 +166,6 @@ mod tests {
             100
         );
     }
-
     fn cold_limit_fixture() -> (tempfile::TempDir, crate::RedDBOptions, RedDBRuntime) {
         let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("limits.rdb"))
@@ -208,14 +194,12 @@ mod tests {
             .has_backing());
         (directory, options, runtime)
     }
-
     fn cold_open(options: &RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("")
     }
-
     #[test]
     fn cold_group_limit_survives_reopen_and_overlay_update() {
         let (_directory, options, runtime) = cold_limit_fixture();
@@ -236,7 +220,6 @@ mod tests {
         let reopened = cold_open(&options);
         assert_eq!(reopened.rows(sql).len(), 3);
     }
-
     #[test]
     fn cold_group_limit_page_failure_does_not_relax_admission() {
         use crate::storage::engine::{Page, PageType};

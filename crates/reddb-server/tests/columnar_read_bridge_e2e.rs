@@ -122,7 +122,6 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
 fn read_bridge_prunes_chunks_outside_the_query_range() {
     let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
-
     insert(&rt, "cpu", OLD_ROW);
     rt.seal_hypertable_chunks("cpu").expect("");
     enable_columnar(&rt, "cpu", "ts");
@@ -138,7 +137,6 @@ fn read_bridge_prunes_chunks_outside_the_query_range() {
 fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
     let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("columnar.rdb");
-
     let before_range;
     let before_eq;
     {
@@ -146,7 +144,6 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
         rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
         insert_many(&rt, "cpu", GRANULE_ROWS_PLUS_ONE);
         insert(&rt, "cpu", &[(HOUR_NS + 1, 99)]);
-
         rt.checkpoint().expect("");
         assert_eq!(rt.columnar_chunk_count("cpu"), 1);
         let chunks = rt.db().hypertables().show_chunks("cpu");
@@ -169,21 +166,17 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
             .find(|chunk| chunk.start_ns == 0)
             .expect("");
         assert!(persisted_chunk.columnar_derived);
-
         before_range = rt.columnar_chunk_range_scan("cpu", 0, 100, 120).expect("");
         assert!(before_range.granules_scanned < before_range.granules_total);
         before_eq = rt.columnar_chunk_value_eq_scan("cpu", 0, 42.0).expect("");
-
         assert_recent_sql_rows(&rt, "cpu", HOUR_NS, 1);
     }
-
     let rt = open_paged_runtime(&path);
     let after_range = rt.columnar_chunk_range_scan("cpu", 0, 100, 120).expect("");
     assert_eq!(after_range.points, before_range.points);
     assert_eq!(after_range.granules_total, before_range.granules_total);
     assert_eq!(after_range.granules_scanned, before_range.granules_scanned);
     assert!(after_range.granules_scanned < after_range.granules_total);
-
     let after_eq = rt.columnar_chunk_value_eq_scan("cpu", 0, 42.0).expect("");
     assert_eq!(after_eq.points, before_eq.points);
     assert_eq!(after_eq.granules_total, before_eq.granules_total);
@@ -195,27 +188,22 @@ fn checkpoint_columnar_budget_defers_closed_chunks_and_keeps_row_tail_fresh() {
     let options = RedDBOptions::in_memory().with_checkpoint_columnar_emission_budget_chunks(1);
     let rt = RedDBRuntime::with_options(options).expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
-
     let mut expected = Vec::new();
     for chunk_index in 0..4 {
         expected.extend(insert_chunk_rows(&rt, "cpu", chunk_index, 4));
     }
     expected.extend(insert_chunk_rows(&rt, "cpu", 4, 1));
-
     rt.checkpoint().expect("");
     assert_eq!(rt.columnar_chunk_count("cpu"), 1);
     assert_eq!(
         rt.read_bridge_points("cpu", 0, u64::MAX).unwrap(),
         want(&expected)
     );
-
     rt.checkpoint().expect("");
     assert_eq!(rt.columnar_chunk_count("cpu"), 2);
-
     rt.checkpoint().expect("");
     rt.checkpoint().expect("");
     assert_eq!(rt.columnar_chunk_count("cpu"), 4);
-
     let tail = rt
         .db()
         .hypertables()

@@ -42,10 +42,8 @@ fn bench_select_hot_path(c: &mut Criterion) {
     let one_column = ColumnAccessRequest::select("users", ["id"]);
     let four_columns = ColumnAccessRequest::select("users", ["id", "name", "email", "created_at"]);
     let gate = ColumnPolicyGate::new(&refs);
-
     let mut group = c.benchmark_group("column-policy-gate-select-hot-path");
     group.throughput(Throughput::Elements(1));
-
     group.bench_function("table-auth-only", |b| {
         b.iter(|| {
             black_box(evaluate(
@@ -56,21 +54,18 @@ fn bench_select_hot_path(c: &mut Criterion) {
             ))
         });
     });
-
     group.bench_function("column-gate-1-column", |b| {
         b.iter(|| {
             let outcome = gate.evaluate(black_box(&one_column), black_box(&ctx));
             black_box(outcome.allowed())
         });
     });
-
     group.bench_function("column-gate-4-columns", |b| {
         b.iter(|| {
             let outcome = gate.evaluate(black_box(&four_columns), black_box(&ctx));
             black_box(outcome.allowed())
         });
     });
-
     group.finish();
 }
 

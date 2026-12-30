@@ -24,7 +24,6 @@ fn matching_ids(runtime: &RedDBRuntime, predicate: &str) -> Vec<String> {
 
 fn assert_updated_row_is_queryable(runtime: &RedDBRuntime) {
     assert_eq!(matching_ids(runtime, "marker = 'set-later'"), ["omitted"]);
-
     let count = runtime.exec("SELECT COUNT(*) AS n FROM probes WHERE marker = 'set-later'");
     assert_eq!(count.result.records[0].get("n").expect("").to_string(), "1");
 }
@@ -33,14 +32,12 @@ fn assert_updated_row_is_queryable(runtime: &RedDBRuntime) {
 fn omitted_nullable_field_and_later_update_survive_index_and_reopen() {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("missing-field.rdb");
-
     {
         let runtime = open(&path);
         runtime.exec("CREATE TABLE probes (id TEXT, marker TEXT)");
         runtime.exec("CREATE INDEX probes_marker ON probes (marker) USING HASH");
         runtime.exec("INSERT INTO probes (id) VALUES ('omitted')");
         runtime.exec("INSERT INTO probes (id, marker) VALUES ('explicit-null', NULL)");
-
         let projected = runtime.exec("SELECT id, marker FROM probes ORDER BY id");
         assert_eq!(projected.result.records.len(), 2);
         assert!(projected
@@ -52,13 +49,11 @@ fn omitted_nullable_field_and_later_update_survive_index_and_reopen() {
             matching_ids(&runtime, "marker IS NULL"),
             ["explicit-null", "omitted"]
         );
-
         let updated = runtime.exec("UPDATE probes SET marker = 'set-later' WHERE id = 'omitted'");
         assert_eq!(updated.affected_rows, 1);
         assert_updated_row_is_queryable(&runtime);
         runtime.checkpoint().expect("");
     }
-
     let reopened = open(&path);
     assert_eq!(matching_ids(&reopened, "marker IS NULL"), ["explicit-null"]);
     assert_updated_row_is_queryable(&reopened);

@@ -104,7 +104,6 @@ fn integer_neighbours_of_all_binary_and_decimal_boundaries() {
     fn check<T: json::JsonDecode + TryFrom<i128> + Eq + std::fmt::Debug>(input: &str, n: i128) {
         assert_eq!(json::from_str::<T>(input).ok(), T::try_from(n).ok());
     }
-
     let powers = (0..=64)
         .map(|i| 1i128 << i)
         .chain((0..=20).map(|i| 10i128.pow(i)));

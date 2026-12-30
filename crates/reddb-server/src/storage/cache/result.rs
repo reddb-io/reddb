@@ -21,21 +21,18 @@ impl CacheKey {
         key.rehash();
         key
     }
-
     pub fn param(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.params.push((name.into(), value.into()));
         self.params.sort_by(|a, b| a.0.cmp(&b.0));
         self.rehash();
         self
     }
-
     pub fn params(mut self, params: impl IntoIterator<Item = (String, String)>) -> Self {
         self.params.extend(params);
         self.params.sort_by(|a, b| a.0.cmp(&b.0));
         self.rehash();
         self
     }
-
     fn rehash(&mut self) {
         use std::collections::hash_map::DefaultHasher;
         let mut hasher = DefaultHasher::new();
@@ -78,19 +75,16 @@ impl CachePolicy {
         self.ttl = ttl;
         self
     }
-
     pub fn depends_on(mut self, deps: &[&str]) -> Self {
         for dep in deps {
             self.dependencies.insert(dep.to_string());
         }
         self
     }
-
     pub fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
-
     pub fn sliding(mut self) -> Self {
         self.sliding = true;
         self
@@ -119,7 +113,6 @@ impl CacheEntry {
             policy,
         }
     }
-
     fn is_expired(&self) -> bool {
         let elapsed = if self.policy.sliding {
             self.last_accessed.elapsed()
@@ -128,12 +121,10 @@ impl CacheEntry {
         };
         elapsed > self.policy.ttl
     }
-
     fn touch(&mut self) {
         self.access_count.fetch_add(1, Ordering::Relaxed);
         self.last_accessed = Instant::now();
     }
-
     fn eviction_score(&self) -> u64 {
         let frequency = self.access_count.load(Ordering::Relaxed);
         let recency = self.last_accessed.elapsed().as_secs();
@@ -166,7 +157,6 @@ impl ResultCacheStats {
             self.hits as f64 / total as f64
         }
     }
-
     pub fn memory_utilization(&self) -> f64 {
         if self.max_memory_bytes == 0 {
             0.0
@@ -197,7 +187,6 @@ impl ResultCache {
             },
         }
     }
-
     pub fn get(&mut self, key: &CacheKey) -> Option<Vec<u8>> {
         if let Some(entry) = self.entries.get(key) {
             if entry.is_expired() {
@@ -207,7 +196,6 @@ impl ResultCache {
                 return None;
             }
         }
-
         if let Some(entry) = self.entries.get_mut(key) {
             entry.touch();
             self.stats.hits += 1;
@@ -217,7 +205,6 @@ impl ResultCache {
             None
         }
     }
-
     pub fn contains(&self, key: &CacheKey) -> bool {
         if let Some(entry) = self.entries.get(key) {
             !entry.is_expired()
@@ -225,7 +212,6 @@ impl ResultCache {
             false
         }
     }
-
     pub fn insert(&mut self, key: CacheKey, data: Vec<u8>, policy: CachePolicy) {
         let entry_size = data.len() + std::mem::size_of::<CacheEntry>();
         if self.entries.contains_key(&key) {
@@ -240,14 +226,12 @@ impl ResultCache {
                 .or_default()
                 .insert(key.clone());
         }
-
         let entry = CacheEntry::new(data, policy);
         self.current_memory += entry.size;
         self.entries.insert(key, entry);
         self.stats.entry_count = self.entries.len();
         self.stats.memory_bytes = self.current_memory;
     }
-
     pub fn remove(&mut self, key: &CacheKey) -> Option<Vec<u8>> {
         if let Some(entry) = self.entries.remove(key) {
             self.current_memory = self.current_memory.saturating_sub(entry.size);
@@ -256,7 +240,6 @@ impl ResultCache {
                     keys.remove(key);
                 }
             }
-
             self.stats.entry_count = self.entries.len();
             self.stats.memory_bytes = self.current_memory;
             Some(entry.data)
@@ -264,7 +247,6 @@ impl ResultCache {
             None
         }
     }
-
     pub fn invalidate_by_dependency(&mut self, dependency: &str) {
         if let Some(keys) = self.dependency_index.remove(dependency) {
             for key in keys {
@@ -277,7 +259,6 @@ impl ResultCache {
             self.stats.memory_bytes = self.current_memory;
         }
     }
-
     pub fn invalidate_where<F>(&mut self, predicate: F)
     where
         F: Fn(&CacheKey) -> bool,
@@ -288,13 +269,11 @@ impl ResultCache {
             .filter(|k| predicate(k))
             .cloned()
             .collect();
-
         for key in keys_to_remove {
             self.remove(&key);
             self.stats.invalidations += 1;
         }
     }
-
     pub fn prune_expired(&mut self) {
         let expired: Vec<CacheKey> = self
             .entries
@@ -302,13 +281,11 @@ impl ResultCache {
             .filter(|(_, v)| v.is_expired())
             .map(|(k, _)| k.clone())
             .collect();
-
         for key in expired {
             self.remove(&key);
             self.stats.expirations += 1;
         }
     }
-
     pub fn clear(&mut self) {
         self.entries.clear();
         self.dependency_index.clear();
@@ -316,18 +293,15 @@ impl ResultCache {
         self.stats.entry_count = 0;
         self.stats.memory_bytes = 0;
     }
-
     pub fn stats(&self) -> &ResultCacheStats {
         &self.stats
     }
-
     fn evict_one(&mut self) {
         let victim = self
             .entries
             .iter()
             .min_by_key(|(_, v)| v.eviction_score())
             .map(|(k, _)| k.clone());
-
         if let Some(key) = victim {
             self.remove(&key);
             self.stats.evictions += 1;
@@ -390,7 +364,6 @@ impl MaterializedViewCache {
             dependency_index: HashMap::new(),
         }
     }
-
     pub fn register(&mut self, def: MaterializedViewDef) {
         for dep in &def.dependencies {
             self.dependency_index
@@ -398,13 +371,11 @@ impl MaterializedViewCache {
                 .or_default()
                 .insert(def.name.clone());
         }
-
         let refresh_every_ms = match &def.refresh {
             RefreshPolicy::Periodic(d) => Some(d.as_millis() as u64),
             _ => None,
         };
         let view_retention_ms = def.retention_duration_ms;
-
         let view = MaterializedView {
             data: Vec::new(),
             def,
@@ -418,10 +389,8 @@ impl MaterializedViewCache {
             writes_since_refresh: 0,
             stale: true,
         };
-
         self.views.insert(view.def.name.clone(), view);
     }
-
     pub fn claim_due_at(&mut self, now: Instant) -> Vec<String> {
         let mut due = Vec::new();
         for view in self.views.values_mut() {
@@ -435,7 +404,6 @@ impl MaterializedViewCache {
         }
         due
     }
-
     pub fn record_refresh_success(
         &mut self,
         name: &str,
@@ -455,7 +423,6 @@ impl MaterializedViewCache {
             view.stale = false;
         }
     }
-
     pub fn record_refresh_failure(
         &mut self,
         name: &str,
@@ -470,7 +437,6 @@ impl MaterializedViewCache {
             view.last_error = Some(error);
         }
     }
-
     pub fn metadata(&self) -> Vec<MaterializedViewMetadata> {
         self.views
             .values()
@@ -486,18 +452,15 @@ impl MaterializedViewCache {
             })
             .collect()
     }
-
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.views
             .get(name)
             .filter(|v| !v.stale && !v.data.is_empty())
             .map(|v| v.data.as_slice())
     }
-
     pub fn needs_refresh(&self, name: &str) -> bool {
         self.views.get(name).map(|v| v.stale).unwrap_or(false)
     }
-
     pub fn refresh(&mut self, name: &str, data: Vec<u8>) {
         if let Some(view) = self.views.get_mut(name) {
             view.data = data;
@@ -506,13 +469,11 @@ impl MaterializedViewCache {
             view.stale = false;
         }
     }
-
     pub fn mark_stale(&mut self, table: &str) {
         if let Some(view_names) = self.dependency_index.get(table) {
             for name in view_names.clone() {
                 if let Some(view) = self.views.get_mut(&name) {
                     view.writes_since_refresh += 1;
-
                     match &view.def.refresh {
                         RefreshPolicy::OnChange => {
                             view.stale = true;
@@ -528,7 +489,6 @@ impl MaterializedViewCache {
             }
         }
     }
-
     pub fn due_for_refresh(&self) -> Vec<String> {
         self.views
             .values()
@@ -542,7 +502,6 @@ impl MaterializedViewCache {
             .map(|v| v.def.name.clone())
             .collect()
     }
-
     pub fn remove(&mut self, name: &str) {
         if let Some(view) = self.views.remove(name) {
             for dep in &view.def.dependencies {
@@ -552,7 +511,6 @@ impl MaterializedViewCache {
             }
         }
     }
-
     pub fn list(&self) -> Vec<&str> {
         self.views.keys().map(|s| s.as_str()).collect()
     }
@@ -567,7 +525,6 @@ impl Default for MaterializedViewCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn mk_periodic_view(name: &str, ms: u64) -> MaterializedViewDef {
         MaterializedViewDef {
             name: name.into(),
@@ -577,12 +534,10 @@ mod tests {
             retention_duration_ms: None,
         }
     }
-
     #[test]
     fn test_materialized_view_claim_due_exactly_once_per_tick() {
         let mut cache = MaterializedViewCache::new();
         cache.register(mk_periodic_view("v1", 100));
-
         let t0 = Instant::now();
         assert!(cache.claim_due_at(t0).is_empty());
         let t1 = t0 + Duration::from_millis(150);
@@ -592,7 +547,6 @@ mod tests {
         let t2 = t1 + Duration::from_millis(150);
         assert_eq!(cache.claim_due_at(t2), vec!["v1".to_string()]);
     }
-
     #[test]
     fn test_materialized_view_claim_due_skips_manual_views() {
         let mut cache = MaterializedViewCache::new();
@@ -606,12 +560,10 @@ mod tests {
         let t = Instant::now() + Duration::from_secs(60);
         assert!(cache.claim_due_at(t).is_empty());
     }
-
     #[test]
     fn test_materialized_view_failure_preserves_prior_content() {
         let mut cache = MaterializedViewCache::new();
         cache.register(mk_periodic_view("v", 100));
-
         cache.record_refresh_success("v", b"first-payload".to_vec(), 42, 7, 1_000);
         {
             let md = cache.metadata();
@@ -619,7 +571,6 @@ mod tests {
             assert_eq!(entry.current_row_count, 42);
             assert!(entry.last_error.is_none());
         }
-
         cache.record_refresh_failure("v", "boom".into(), 3, 2_000);
         {
             let md = cache.metadata();
@@ -628,7 +579,6 @@ mod tests {
             assert_eq!(entry.last_error.as_deref(), Some("boom"));
             assert_eq!(entry.last_refresh_at_ms, 2_000);
         }
-
         cache.record_refresh_success("v", b"second".to_vec(), 7, 4, 3_000);
         {
             let md = cache.metadata();
@@ -637,7 +587,6 @@ mod tests {
             assert!(entry.last_error.is_none());
         }
     }
-
     #[test]
     fn test_materialized_view_drop_cleans_scheduled_work() {
         let mut cache = MaterializedViewCache::new();
@@ -647,7 +596,6 @@ mod tests {
         assert!(cache.claim_due_at(t).is_empty());
         assert!(cache.metadata().is_empty());
     }
-
     #[test]
     fn test_materialized_view_metadata_exposes_seven_fields() {
         let mut cache = MaterializedViewCache::new();
@@ -662,39 +610,30 @@ mod tests {
         assert!(m.last_error.is_none());
         assert_eq!(m.current_row_count, 0);
     }
-
     #[test]
     fn test_cache_key_hashing() {
         let key1 = CacheKey::new("attack_paths")
             .param("from", "host1")
             .param("to", "host2");
-
         let key2 = CacheKey::new("attack_paths")
             .param("to", "host2")
             .param("from", "host1");
-
         assert_eq!(key1, key2);
         assert_eq!(key1.hash, key2.hash);
     }
-
     #[test]
     fn test_result_cache_basic() {
         let mut cache = ResultCache::new(1024 * 1024);
-
         let key = CacheKey::new("test_query").param("id", "123");
         let data = vec![1, 2, 3, 4, 5];
-
         cache.insert(key.clone(), data.clone(), CachePolicy::default());
-
         let result = cache.get(&key);
         assert_eq!(result, Some(data));
         assert_eq!(cache.stats().hits, 1);
     }
-
     #[test]
     fn test_cache_expiration() {
         let mut cache = ResultCache::new(1024 * 1024);
-
         let key = CacheKey::new("test");
         let data = vec![1, 2, 3];
         cache.insert(
@@ -703,29 +642,23 @@ mod tests {
             CachePolicy::default().ttl(Duration::from_millis(1)),
         );
         std::thread::sleep(Duration::from_millis(10));
-
         assert!(cache.get(&key).is_none());
         assert_eq!(cache.stats().expirations, 1);
     }
-
     #[test]
     fn test_dependency_invalidation() {
         let mut cache = ResultCache::new(1024 * 1024);
-
         let key = CacheKey::new("host_query");
         cache.insert(
             key.clone(),
             vec![1, 2, 3],
             CachePolicy::default().depends_on(&["hosts"]),
         );
-
         assert!(cache.contains(&key));
         cache.invalidate_by_dependency("hosts");
-
         assert!(!cache.contains(&key));
         assert_eq!(cache.stats().invalidations, 1);
     }
-
     #[test]
     fn test_memory_eviction() {
         let mut cache = ResultCache::new(100);
@@ -736,11 +669,9 @@ mod tests {
         assert!(cache.stats().evictions > 0);
         assert!(cache.stats().memory_bytes <= 100);
     }
-
     #[test]
     fn test_materialized_view() {
         let mut cache = MaterializedViewCache::new();
-
         cache.register(MaterializedViewDef {
             name: "active_hosts".to_string(),
             query: "SELECT * FROM hosts WHERE status = 'active'".to_string(),

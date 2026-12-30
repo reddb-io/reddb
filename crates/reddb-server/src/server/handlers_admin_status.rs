@@ -26,7 +26,6 @@ impl RedDBServer {
             .remote_backend
             .as_ref()
             .map(|b| b.name().to_string());
-
         let mut object = crate::json_map!({
             "version": env!("CARGO_PKG_VERSION").to_string(),
             "phase": phase.as_str().to_string(),
@@ -193,7 +192,6 @@ impl RedDBServer {
             );
         }
         object.insert("limits".to_string(), JsonValue::Object(limits_obj));
-
         if let Some(report) = lifecycle.shutdown_report() {
             object.insert(
                 "shutdown".to_string(),
@@ -206,7 +204,6 @@ impl RedDBServer {
         }
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_cluster_status(&self, members: bool) -> HttpResponse {
         use crate::presentation::cluster_status_json::{
             cluster_status_json, ClusterStatusInputs, ConnectionSnapshot, DeploymentShapeView,
@@ -214,7 +211,6 @@ impl RedDBServer {
             StorageSnapshot, SystemSnapshot, TransportListenerView, TransportSnapshot, WalSnapshot,
         };
         use crate::runtime::occupancy_sampler::Occupancy;
-
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
         let now_ms = std::time::SystemTime::now()
@@ -222,13 +218,11 @@ impl RedDBServer {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
-
         let role_view = match self.runtime.write_gate().role() {
             crate::replication::ReplicationRole::Standalone => ProcessRoleView::Standalone,
             crate::replication::ReplicationRole::Primary => ProcessRoleView::Primary,
             crate::replication::ReplicationRole::Replica { .. } => ProcessRoleView::Replica,
         };
-
         let db = self.runtime.db();
         let db_size_bytes = db
             .path()
@@ -240,9 +234,7 @@ impl RedDBServer {
             .remote_backend
             .as_ref()
             .map(|b| b.name().to_string());
-
         let (enc_state, enc_error) = self.runtime.encryption_at_rest_status();
-
         let active = self
             .options
             .transport_readiness
@@ -267,10 +259,8 @@ impl RedDBServer {
                 reason: Some(l.reason.clone()),
             })
             .collect();
-
         let runtime_stats = self.runtime.stats();
         let limits = self.runtime.resource_limits();
-
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
         let occupancy = self.runtime.sample_occupancy();
         let occupancy_view = |o: Occupancy| match o {
@@ -278,7 +268,6 @@ impl RedDBServer {
             Occupancy::NotSampled => OccupancyView::NotSampled,
             Occupancy::Unsupported => OccupancyView::Unsupported,
         };
-
         let system = &runtime_stats.system;
         let system_view = SystemSnapshot {
             pid: system.pid,
@@ -299,7 +288,6 @@ impl RedDBServer {
             cpu_usage: occupancy_view(occupancy.cpu),
             ram_usage: occupancy_view(occupancy.ram),
         };
-
         let replicas = self
             .runtime
             .primary_replica_snapshots()
@@ -339,7 +327,6 @@ impl RedDBServer {
         } else {
             None
         };
-
         let inputs = ClusterStatusInputs {
             snapshot_at_unix_ms: now_ms,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -382,7 +369,6 @@ impl RedDBServer {
             latency,
             load,
         };
-
         let mut status = cluster_status_json(&inputs);
         if members {
             if let crate::json::Value::Object(ref mut object) = status {

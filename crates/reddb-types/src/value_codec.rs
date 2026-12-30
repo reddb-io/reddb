@@ -354,15 +354,12 @@ pub fn decode_with_budget(
 
 pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
     crate::bail_if!(data.is_empty(), ValueError::EmptyData);
-
     let type_byte = data[0];
     let mut offset = 1;
     if type_byte == 0 {
         return Ok((Value::Null, 1));
     }
-
     let data_type = DataType::from_byte(type_byte).ok_or(ValueError::InvalidType(type_byte))?;
-
     let value = match data_type {
         DataType::Integer => {
             crate::bail_if!(data.len() < offset + 8, ValueError::TruncatedData);
@@ -896,7 +893,6 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
             Value::Blob(decompressed)
         }
     };
-
     Ok((value, offset))
 }
 
@@ -905,7 +901,6 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
     #[test]
     fn pinned_bytes() {
         let mut buf = Vec::new();
@@ -927,7 +922,6 @@ mod tests {
         encode(&Value::Blob(vec![0x01, 0x02, 0x03]), &mut buf);
         assert_eq!(buf, vec![0x05, 0x03, 0x01, 0x02, 0x03]);
     }
-
     #[test]
     fn type_tag_matches_data_type_byte() {
         let samples: &[Value] = &[
@@ -953,14 +947,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn rejects_unknown_type_tag() {
         let buf = [0xFFu8];
         let err = decode(&buf).expect_err("unknown tag must error");
         assert!(matches!(err, ValueError::InvalidType(0xFF)));
     }
-
     #[test]
     fn rejects_truncated_buffer() {
         assert!(matches!(decode(&[]), Err(ValueError::EmptyData)));
@@ -972,7 +964,6 @@ mod tests {
         buf.extend_from_slice(b"ab");
         assert!(matches!(decode(&buf), Err(ValueError::TruncatedData)));
     }
-
     #[test]
     fn type_for_tag_handles_null_registered_and_unknown_tags() {
         assert_eq!(type_for_tag(0), Some(DataType::Nullable));
@@ -982,7 +973,6 @@ mod tests {
         );
         assert_eq!(type_for_tag(0xFF), None);
     }
-
     #[test]
     fn round_trip_every_value_variant_directly_through_registry() {
         let values = vec![
@@ -1041,7 +1031,6 @@ mod tests {
             Value::Secret(vec![9, 8, 7]),
             Value::Password("$argon2id$v=19$hash".to_string()),
         ];
-
         for original in values {
             let mut bytes = Vec::new();
             encode(&original, &mut bytes);
@@ -1050,7 +1039,6 @@ mod tests {
             assert_eq!(decoded, original);
         }
     }
-
     #[test]
     fn compressed_text_and_blob_decode_to_plain_values() {
         let text = Value::text("reddb ".repeat(700));
@@ -1060,7 +1048,6 @@ mod tests {
         let (decoded, consumed) = decode(&bytes).unwrap();
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, text);
-
         let blob = Value::Blob(vec![0xAB; TOAST_THRESHOLD + 512]);
         let mut bytes = Vec::new();
         encode(&blob, &mut bytes);
@@ -1069,7 +1056,6 @@ mod tests {
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, blob);
     }
-
     #[test]
     fn decode_rejects_short_payload_for_registered_tags() {
         let truncated_tags = [
@@ -1128,50 +1114,42 @@ mod tests {
             DataType::TextZstd,
             DataType::BlobZstd,
         ];
-
         for data_type in truncated_tags {
             let err = decode(&[data_type.to_byte()]).expect_err("short payload must error");
             assert_eq!(err, ValueError::TruncatedData);
         }
-
         assert_eq!(
             decode(&[DataType::Nullable.to_byte()]).unwrap().0,
             Value::Null
         );
     }
-
     #[test]
     fn decode_rejects_invalid_embedded_tags_and_utf8_payloads() {
         assert_eq!(
             decode(&[DataType::IpAddr.to_byte(), 5]).expect_err("bad ip version"),
             ValueError::InvalidIpVersion(5)
         );
-
         let invalid_text = [DataType::Text.to_byte(), 1, 0xff];
         assert_eq!(
             decode(&invalid_text).expect_err("invalid utf8"),
             ValueError::InvalidUtf8
         );
-
         let invalid_email = [DataType::Email.to_byte(), 1, 0xff];
         assert_eq!(
             decode(&invalid_email).expect_err("invalid utf8"),
             ValueError::InvalidUtf8
         );
-
         let invalid_url = [DataType::Url.to_byte(), 1, 0xff];
         assert_eq!(
             decode(&invalid_url).expect_err("invalid utf8"),
             ValueError::InvalidUtf8
         );
-
         let invalid_asset = [DataType::AssetCode.to_byte(), 1, 0xff];
         assert_eq!(
             decode(&invalid_asset).expect_err("invalid utf8"),
             ValueError::InvalidUtf8
         );
     }
-
     #[test]
     fn round_trip_canonical_variants() {
         let cases = vec![
@@ -1189,7 +1167,6 @@ mod tests {
             assert_eq!(original, recovered);
         }
     }
-
     fn value_variant_strategy() -> impl Strategy<Value = Value> {
         prop_oneof![
             Just(Value::Null),
@@ -1216,10 +1193,8 @@ mod tests {
             any::<[u8; 16]>().prop_map(Value::Uuid),
         ]
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
-
         #[test]
         fn prop_value_codec_round_trips_remaining_variants(original in value_variant_strategy()) {
             let mut bytes = Vec::new();
@@ -1232,7 +1207,6 @@ mod tests {
             );
         }
     }
-
     fn values_equivalent(left: &Value, right: &Value) -> bool {
         match (left, right) {
             (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),

@@ -149,27 +149,21 @@ impl CollectionModel {
     pub const TREE: Self = Self::Graph(GraphProfile::Tree);
     pub const TIME_SERIES: Self = Self::TimeSeries(TimeSeriesProfile::Standard);
     pub const METRICS: Self = Self::TimeSeries(TimeSeriesProfile::Metrics);
-
     pub const fn is_table(self) -> bool {
         matches!(self, Self::Table(_))
     }
-
     pub const fn is_ledger(self) -> bool {
         matches!(self, Self::Table(TableProfile::Ledger))
     }
-
     pub const fn is_kv(self) -> bool {
         matches!(self, Self::Kv(_))
     }
-
     pub const fn is_graph(self) -> bool {
         matches!(self, Self::Graph(_))
     }
-
     pub const fn is_timeseries(self) -> bool {
         matches!(self, Self::TimeSeries(_))
     }
-
     pub const fn core_name(self) -> &'static str {
         match self {
             Self::Table(_) => "table",
@@ -182,7 +176,6 @@ impl CollectionModel {
             Self::Stream => "stream",
         }
     }
-
     pub const fn profile_name(self) -> &'static str {
         match self {
             Self::Table(profile) => profile.as_str(),
@@ -210,7 +203,6 @@ impl SchemaMode {
             Self::Dynamic => "dynamic",
         }
     }
-
     pub fn from_sql_name(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "strict" => Some(Self::Strict),
@@ -499,7 +491,6 @@ impl ColumnMaskingFunction {
             Self::Redact => "redact()".to_string(),
         }
     }
-
     pub fn from_spec(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -543,7 +534,6 @@ impl ColumnMaskingFunction {
              last(n), hash(), null(), redact()"
         ))
     }
-
     pub fn mask_value(&self, value: &crate::Value) -> crate::Value {
         use crate::Value;
         if matches!(value, Value::Null) {
@@ -671,7 +661,6 @@ fn parse_partial_args(args: &str) -> Result<(u16, String, u16), String> {
     }
     Ok((prefix, padding, suffix))
 }
-
 fn value_to_mask_text(value: &crate::Value) -> String {
     use crate::Value;
     match value {
@@ -685,7 +674,6 @@ fn value_to_mask_text(value: &crate::Value) -> String {
         other => other.to_string(),
     }
 }
-
 fn mask_default_value(value: &crate::Value) -> crate::Value {
     use crate::Value;
     match value {
@@ -732,7 +720,6 @@ fn mask_default_value(value: &crate::Value) -> crate::Value {
         _ => Value::text("****"),
     }
 }
-
 fn mask_email_str(input: &str) -> String {
     let Some((local, domain)) = input.split_once('@') else {
         return "***@***.***".to_string();
@@ -743,7 +730,6 @@ fn mask_email_str(input: &str) -> String {
     let first = local.chars().next().unwrap_or('*');
     format!("{first}***@{domain}")
 }
-
 fn mask_phone_str(input: &str) -> String {
     let digit_count = input.chars().filter(|c| c.is_ascii_digit()).count();
     if digit_count <= 4 {
@@ -762,7 +748,6 @@ fn mask_phone_str(input: &str) -> String {
     }
     out
 }
-
 fn mask_partial_str(input: &str, prefix: usize, padding: &str, suffix: usize) -> String {
     let chars: Vec<char> = input.chars().collect();
     if chars.len() <= prefix.saturating_add(suffix) {
@@ -778,7 +763,6 @@ fn mask_partial_str(input: &str, prefix: usize, padding: &str, suffix: usize) ->
     }
     out
 }
-
 fn mask_last_str(input: &str, keep: usize) -> String {
     let chars: Vec<char> = input.chars().collect();
     if chars.len() <= keep {
@@ -794,7 +778,6 @@ fn mask_last_str(input: &str, keep: usize) -> String {
     }
     out
 }
-
 fn sha256_hex_16(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -820,7 +803,6 @@ fn sha256_hex_16(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
@@ -851,7 +833,6 @@ fn sha256_hex_16(data: &[u8]) -> String {
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
-
             hh = g;
             g = f;
             f = e;
@@ -872,11 +853,9 @@ fn sha256_hex_16(data: &[u8]) -> String {
     }
     format!("{:08x}{:08x}", h[0], h[1])
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn moderate_degraded_mode_round_trips() {
         for (mode, name) in [
@@ -892,7 +871,6 @@ mod tests {
         assert_eq!(ModerateDegradedMode::from_str("ajar"), None);
         assert_eq!(ModerateDegradedMode::default(), ModerateDegradedMode::Open);
     }
-
     #[test]
     fn moderate_reject_action_round_trips() {
         for (action, name) in [
@@ -912,7 +890,6 @@ mod tests {
             ModerateRejectAction::Reject
         );
     }
-
     #[test]
     fn ai_policy_empty_detection() {
         assert!(AiPolicy::default().is_empty());
@@ -926,7 +903,6 @@ mod tests {
         };
         assert!(!with_embed.is_empty());
     }
-
     #[test]
     fn subscription_operations_round_trip_canonical_names() {
         for (op, name) in [
@@ -942,7 +918,6 @@ mod tests {
         }
         assert_eq!(SubscriptionOperation::from_str("UPSERT"), None);
     }
-
     #[test]
     fn analytics_outputs_round_trip_lowercase_names() {
         for (output, name) in [
@@ -958,7 +933,6 @@ mod tests {
         }
         assert_eq!(AnalyticsOutput::from_str("pagerank"), None);
     }
-
     #[test]
     fn descriptors_are_plain_data_carriers() {
         let subscription = SubscriptionDescriptor {
@@ -973,7 +947,6 @@ mod tests {
             all_tenants: false,
         };
         assert_eq!(subscription.ops_filter[1].as_str(), "DELETE");
-
         let view = AnalyticsViewDescriptor {
             output: AnalyticsOutput::Centrality,
             algorithm: Some("pagerank".to_string()),
@@ -984,7 +957,6 @@ mod tests {
         assert_eq!(view.output.as_str(), "centrality");
         assert_eq!(view.algorithm.as_deref(), Some("pagerank"));
     }
-
     #[test]
     fn column_masking_function_spec_round_trip_and_evaluation() {
         use crate::Value;

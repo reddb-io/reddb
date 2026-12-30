@@ -67,11 +67,9 @@ impl RedDbEdgeStore {
     pub fn new(runtime: Arc<RedDBRuntime>) -> Self {
         Self { runtime }
     }
-
     pub fn runtime(&self) -> &Arc<RedDBRuntime> {
         &self.runtime
     }
-
     pub fn load_or_init_cloud_authority(
         runtime: &RedDBRuntime,
     ) -> Result<CustodyAuthority, EdgeReceiverError> {
@@ -81,22 +79,18 @@ impl RedDbEdgeStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _scope = InternalEdgeScope::enter();
-
         if let Some(authority) = load_persisted_authority(runtime)? {
             return Ok(authority);
         }
-
         ensure_edge_kv_collection(
             runtime,
             EDGE_AUTHORITY_COLLECTION,
             "Internal Ed25519 cloud custody authority state (ADR 0089)",
         )
         .map_err(store_unavailable)?;
-
         if let Some(authority) = load_persisted_authority(runtime)? {
             return Ok(authority);
         }
-
         let mut seed = [0u8; 32];
         os_random::fill_bytes(&mut seed).map_err(|reason| EdgeReceiverError::StoreUnavailable {
             reason: format!("failed to generate Ed25519 custody seed: {reason}"),
@@ -112,7 +106,6 @@ impl RedDbEdgeStore {
             verifying_bytes,
             "invariant: encoded cloud custody authority round-trips identically"
         );
-
         let transaction = BatchTransaction::begin(runtime).map_err(store_unavailable)?;
         KvAtomicOps::new(runtime)
             .set(
@@ -125,10 +118,8 @@ impl RedDbEdgeStore {
             )
             .map_err(store_unavailable)?;
         transaction.commit().map_err(store_unavailable)?;
-
         Ok(decoded_check)
     }
-
     pub fn committed_samples_checked(
         &self,
         stream: &StreamIdentity,
@@ -139,12 +130,10 @@ impl RedDbEdgeStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-
         let _scope = InternalEdgeScope::enter();
         let Some(meta) = load_stream_meta(&self.runtime, stream)? else {
             return Ok(Vec::new());
         };
-
         let mut sequences = Vec::new();
         if after_seq < meta.contiguous_seq {
             let start = after_seq
@@ -168,7 +157,6 @@ impl RedDbEdgeStore {
                 }
             }
         }
-
         let mut samples = Vec::with_capacity(sequences.len());
         for seq in sequences {
             let sample = load_persisted_sample(&self.runtime, stream, seq)?.ok_or_else(|| {
@@ -194,11 +182,9 @@ impl EdgeStreamStore for RedDbEdgeStore {
         now_ms: u64,
     ) -> Result<CommitBatchOutcome, EdgeReceiverError> {
         validate_commit_inputs(stream, records)?;
-
         let meta_key = canonical_stream_key(stream);
         let _stream_guard = lock_stream_commit(&meta_key);
         let _scope = InternalEdgeScope::enter();
-
         ensure_edge_kv_collection(
             &self.runtime,
             EDGE_STREAM_META_COLLECTION,
@@ -211,11 +197,9 @@ impl EdgeStreamStore for RedDbEdgeStore {
             "Internal immutable edge stream sample payloads (ADR 0089)",
         )
         .map_err(store_unavailable)?;
-
         let persisted_meta = load_stream_meta(&self.runtime, stream)?.unwrap_or_default();
         let (candidate, to_write, accepted_records, deduplicated_records, known_gaps) =
             plan_durable_commit(&self.runtime, stream, &persisted_meta, records, now_ms)?;
-
         let encoded_meta = encode_stream_meta(&candidate)?;
         let transaction = BatchTransaction::begin(&self.runtime).map_err(store_unavailable)?;
         let ops = KvAtomicOps::new(&self.runtime);
@@ -240,7 +224,6 @@ impl EdgeStreamStore for RedDbEdgeStore {
         )
         .map_err(store_unavailable)?;
         transaction.commit().map_err(store_unavailable)?;
-
         Ok(CommitBatchOutcome {
             accepted_records,
             deduplicated_records,
@@ -249,11 +232,9 @@ impl EdgeStreamStore for RedDbEdgeStore {
             known_gaps,
         })
     }
-
     fn stream_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeReceiverError> {
         Ok(self.stream_snapshot(stream)?.into_stream_status())
     }
-
     fn stream_snapshot(
         &self,
         stream: &StreamIdentity,
@@ -279,7 +260,6 @@ impl EdgeStreamStore for RedDbEdgeStore {
             committed_sample_count: contiguous_count.saturating_add(meta.out_of_order.len()),
         })
     }
-
     fn committed_samples(&self, stream: &StreamIdentity) -> Vec<SampleRecord> {
         self.committed_samples_checked(stream, 0, usize::MAX)
             .unwrap_or_default()
@@ -318,7 +298,6 @@ fn plan_durable_commit(
     let mut to_write = Vec::new();
     let mut accepted_records = 0usize;
     let mut deduplicated_records = 0usize;
-
     for record in records {
         if persisted_meta.contains_sequence(record.sequence) {
             let existing =
@@ -340,7 +319,6 @@ fn plan_durable_commit(
                 received_blake3: record.payload_blake3,
             });
         }
-
         assert!(
             record.sequence > candidate.contiguous_seq,
             "invariant: uncommitted sequence strictly exceeds candidate contiguous_seq"
@@ -367,14 +345,12 @@ fn plan_durable_commit(
                 "invariant: uncommitted sequence cannot already exist in out_of_order"
             );
         }
-
         to_write.push((
             canonical_sample_key(stream, record.sequence),
             encode_persisted_sample(record)?,
         ));
         accepted_records += 1;
     }
-
     let known_gaps = compute_known_gaps(candidate.contiguous_seq, &candidate.out_of_order)?;
     candidate.last_contact_ms = now_ms;
     assert!(
@@ -384,7 +360,6 @@ fn plan_durable_commit(
             .is_none_or(|&seq| seq > candidate.contiguous_seq),
         "invariant: every out_of_order sequence strictly exceeds contiguous_seq"
     );
-
     Ok((
         candidate,
         to_write,
@@ -696,7 +671,6 @@ fn decode_persisted_sample(bytes: &[u8]) -> Result<SampleRecord, EdgeReceiverErr
     }
     let payload = cursor.read_bytes(payload_len, "sample.payload")?;
     cursor.expect_eof("sample")?;
-
     let record = SampleRecord {
         sequence,
         event_time_ns,
@@ -762,11 +736,9 @@ impl<'a> BlobCursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
-
     fn remaining(&self) -> usize {
         self.bytes.len() - self.offset
     }
-
     fn expect_eof(&self, label: &'static str) -> Result<(), EdgeReceiverError> {
         if self.remaining() != 0 {
             return Err(EdgeReceiverError::StoreUnavailable {
@@ -778,7 +750,6 @@ impl<'a> BlobCursor<'a> {
         }
         Ok(())
     }
-
     fn read_exact<const N: usize>(
         &mut self,
         label: &'static str,
@@ -794,7 +765,6 @@ impl<'a> BlobCursor<'a> {
             .try_into()
             .expect("invariant: verified remaining >= N before slicing"))
     }
-
     fn expect_magic(
         &mut self,
         expected: [u8; 4],
@@ -808,23 +778,18 @@ impl<'a> BlobCursor<'a> {
         }
         Ok(())
     }
-
     fn read_u16(&mut self, label: &'static str) -> Result<u16, EdgeReceiverError> {
         Ok(u16::from_le_bytes(self.read_exact::<2>(label)?))
     }
-
     fn read_u32(&mut self, label: &'static str) -> Result<u32, EdgeReceiverError> {
         Ok(u32::from_le_bytes(self.read_exact::<4>(label)?))
     }
-
     fn read_u64(&mut self, label: &'static str) -> Result<u64, EdgeReceiverError> {
         Ok(u64::from_le_bytes(self.read_exact::<8>(label)?))
     }
-
     fn read_i64(&mut self, label: &'static str) -> Result<i64, EdgeReceiverError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>(label)?))
     }
-
     fn read_bytes(
         &mut self,
         len: usize,
@@ -839,7 +804,6 @@ impl<'a> BlobCursor<'a> {
         self.offset += len;
         Ok(slice.to_vec())
     }
-
     fn read_bounded_string(&mut self, field: &'static str) -> Result<String, EdgeReceiverError> {
         let len = usize::try_from(self.read_u32(field)?).map_err(|_| {
             EdgeReceiverError::StoreUnavailable {

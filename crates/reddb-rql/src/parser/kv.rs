@@ -11,7 +11,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::Kv)?;
         self.parse_keyed_command_body(CollectionModel::KV)
     }
-
     pub fn parse_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
         crate::bail_if!(
             !self.consume_ident_ci("VAULT")?,
@@ -19,7 +18,6 @@ impl<'a> Parser<'a> {
         );
         self.parse_keyed_command_body(CollectionModel::VAULT)
     }
-
     fn parse_keyed_command_body(
         &mut self,
         model: CollectionModel,
@@ -179,7 +177,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     pub(crate) fn parse_vault_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
         crate::bail_if!(
             !self.consume_ident_ci("VAULT")?,
@@ -187,12 +184,10 @@ impl<'a> Parser<'a> {
         );
         self.parse_keyed_list(CollectionModel::VAULT)
     }
-
     pub(crate) fn parse_kv_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Kv)?;
         self.parse_keyed_list(CollectionModel::KV)
     }
-
     pub(crate) fn parse_vault_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
         crate::bail_if!(
             !self.consume_ident_ci("VAULT")?,
@@ -200,7 +195,6 @@ impl<'a> Parser<'a> {
         );
         self.parse_kv_watch(CollectionModel::VAULT)
     }
-
     pub fn parse_unseal_vault_command(&mut self) -> Result<QueryExpr, ParseError> {
         crate::bail_if!(
             !self.consume_ident_ci("REVEAL")? && !self.consume_ident_ci("UNSEAL")?,
@@ -218,7 +212,6 @@ impl<'a> Parser<'a> {
             version,
         }))
     }
-
     pub fn parse_vault_lifecycle_command(&mut self) -> Result<QueryExpr, ParseError> {
         let operation = if matches!(self.peek(), Token::Purge) {
             self.advance()?;
@@ -255,7 +248,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_vault_rotate_body(&mut self) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
         self.expect(Token::Eq)?;
@@ -272,27 +264,22 @@ impl<'a> Parser<'a> {
             tags,
         }))
     }
-
     fn parse_optional_vault_version(&mut self) -> Result<Option<i64>, ParseError> {
         if self.consume_ident_ci("VERSION")? {
             return Ok(Some(self.parse_float()?.round() as i64));
         }
         Ok(None)
     }
-
     fn parse_kv_put(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
         crate::bail_if!(
             !self.consume(&Token::Eq)?,
             ParseError::expected(vec!["="], self.peek(), self.position(),)
         );
-
         let value = self.parse_value()?;
-
         let mut ttl_ms: Option<u64> = None;
         let mut tags: Vec<String> = Vec::new();
         let mut if_not_exists = false;
-
         loop {
             if self.consume_ident_ci("EXPIRE")? {
                 let n = self.parse_float()?;
@@ -314,7 +301,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::KvCommand(KvCommand::Put {
             model,
             collection,
@@ -325,7 +311,6 @@ impl<'a> Parser<'a> {
             if_not_exists,
         }))
     }
-
     pub(crate) fn parse_kv_invalidate_tags_after_invalidate(
         &mut self,
     ) -> Result<QueryExpr, ParseError> {
@@ -344,7 +329,6 @@ impl<'a> Parser<'a> {
             tags,
         }))
     }
-
     pub(crate) fn parse_kv_key(
         &mut self,
         model: CollectionModel,
@@ -358,11 +342,9 @@ impl<'a> Parser<'a> {
             let second = self.parse_kv_key_part()?;
             return Err(self.unquoted_kv_special_key_error(format!("'{first}:{second}'")));
         }
-
         if !self.consume(&Token::Dot)? {
             return Ok((KV_DEFAULT_COLLECTION.to_string(), first));
         }
-
         let mut segments = vec![first, self.parse_kv_key_part()?];
         while self.consume(&Token::Dot)? {
             segments.push(self.parse_kv_key_part()?);
@@ -374,7 +356,6 @@ impl<'a> Parser<'a> {
             key.push_str(&next);
             return Err(self.unquoted_kv_special_key_error(format!("{}.'{}'", segments[0], key)));
         }
-
         if model == CollectionModel::VAULT {
             let lower_segments: Vec<String> = segments
                 .iter()
@@ -396,17 +377,14 @@ impl<'a> Parser<'a> {
                 return Ok(("red.vault".to_string(), lower_segments[1..].join(".")));
             }
         }
-
         Ok((segments.remove(0), segments.join(".")))
     }
-
     fn unquoted_kv_special_key_error(&self, suggestion: String) -> ParseError {
         ParseError::new(
             format!("KV keys containing ':' must be quoted as string literals; use {suggestion}"),
             self.position(),
         )
     }
-
     fn parse_kv_key_part(&mut self) -> Result<String, ParseError> {
         match self.peek().clone() {
             Token::String(value) => {
@@ -417,7 +395,6 @@ impl<'a> Parser<'a> {
             _ => self.expect_ident_or_keyword(),
         }
     }
-
     fn parse_keyed_list(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let collection = self.parse_keyed_collection_name()?;
         let mut prefix = None;
@@ -450,7 +427,6 @@ impl<'a> Parser<'a> {
             as_json,
         }))
     }
-
     pub(crate) fn parse_kv_watch(
         &mut self,
         model: CollectionModel,
@@ -478,7 +454,6 @@ impl<'a> Parser<'a> {
         } else {
             (KV_DEFAULT_COLLECTION.to_string(), first, false)
         };
-
         let from_lsn = if self.consume(&Token::From)? || self.consume_ident_ci("FROM")? {
             crate::bail_if!(
                 !self.consume_ident_ci("LSN")?,
@@ -488,7 +463,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         Ok(QueryExpr::KvCommand(KvCommand::Watch {
             model,
             collection,
@@ -497,12 +471,10 @@ impl<'a> Parser<'a> {
             from_lsn,
         }))
     }
-
     fn parse_keyed_collection_name(&mut self) -> Result<String, ParseError> {
         let name = self.collection_name_segment(true)?;
         self.finish_collection_name(name, false)
     }
-
     fn parse_kv_incr(
         &mut self,
         model: CollectionModel,
@@ -511,7 +483,6 @@ impl<'a> Parser<'a> {
         let (collection, key) = self.parse_kv_key(model)?;
         let mut by: i64 = sign;
         let mut ttl_ms: Option<u64> = None;
-
         loop {
             if self.consume(&Token::By)? || self.consume_ident_ci("BY")? {
                 let magnitude = if matches!(self.peek(), Token::Integer(_)) {
@@ -528,7 +499,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::KvCommand(KvCommand::Incr {
             model,
             collection,
@@ -537,7 +507,6 @@ impl<'a> Parser<'a> {
             ttl_ms,
         }))
     }
-
     pub(crate) fn parse_kv_tag_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(Token::LBracket)?;
         let mut tags = Vec::new();
@@ -553,7 +522,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::RBracket)?;
         Ok(tags)
     }
-
     fn parse_kv_tag(&mut self) -> Result<String, ParseError> {
         let mut tag = String::new();
         loop {
@@ -590,7 +558,6 @@ impl<'a> Parser<'a> {
         }
         Ok(tag)
     }
-
     fn parse_kv_cas(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
         crate::bail_if!(
@@ -614,7 +581,6 @@ impl<'a> Parser<'a> {
             let unit = self.parse_kv_duration_unit()?;
             ttl_ms = Some((n * unit) as u64);
         }
-
         Ok(QueryExpr::KvCommand(KvCommand::Cas {
             model,
             collection,
@@ -624,7 +590,6 @@ impl<'a> Parser<'a> {
             ttl_ms,
         }))
     }
-
     fn parse_kv_duration_unit(&mut self) -> Result<f64, ParseError> {
         let mult = match self.peek().clone() {
             Token::Min => 60_000.0,
@@ -647,45 +612,37 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
     use reddb_types::types::Value;
-
     fn parser(input: &str) -> Parser<'_> {
         Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
-
     #[test]
     fn kv_key_helper_handles_multisegment_and_vault_aliases() {
         let mut p = parser("settings.feature.flag");
         let (collection, key) = p.parse_kv_key(CollectionModel::KV).unwrap();
         assert_eq!(collection, "settings");
         assert_eq!(key, "feature.flag");
-
         let mut p = parser("red.vault.prod.api_key");
         let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
-
         let mut p = parser("red.secret.prod.api_key");
         let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
-
         let mut p = parser("red.secrets.prod.api_key");
         let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
-
         let mut p = parser("secret.prod.api_key");
         let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
-
         let mut p = parser("settings.feature:flag");
         let err = p
             .parse_kv_key(CollectionModel::KV)
             .expect_err("unquoted colon in nested key should fail");
         assert!(err.to_string().contains("settings.'feature:flag'"));
     }
-
     #[test]
     fn keyed_list_watch_tags_and_duration_helpers_cover_edges() {
         let mut p = parser("items PREFIX tenant LIMIT -2 OFFSET -3");
@@ -706,7 +663,6 @@ mod tests {
         assert_eq!(limit, Some(0));
         assert_eq!(offset, 0);
         assert!(!as_json);
-
         let mut p = parser("items PREFIX tenant FORMAT JSON");
         let QueryExpr::KvCommand(KvCommand::List { as_json, .. }) =
             p.parse_keyed_list(CollectionModel::KV).unwrap()
@@ -714,7 +670,6 @@ mod tests {
             panic!();
         };
         assert!(as_json);
-
         let mut p = parser("secrets.env PREFIX api FROM LSN 12");
         let QueryExpr::KvCommand(KvCommand::Watch {
             model,
@@ -731,7 +686,6 @@ mod tests {
         assert_eq!(key, "api");
         assert!(prefix);
         assert_eq!(from_lsn, Some(12));
-
         let mut p = parser("[org:7, region.us-east-1, 1.5]");
         assert_eq!(
             p.parse_kv_tag_list().unwrap(),
@@ -741,7 +695,6 @@ mod tests {
                 "1.5".to_string()
             ]
         );
-
         for (unit, expected) in [
             ("ms", 1.0),
             ("secs", 1_000.0),
@@ -755,7 +708,6 @@ mod tests {
             assert_eq!(p.parse_kv_duration_unit().unwrap(), expected);
         }
     }
-
     #[test]
     fn kv_command_error_paths_are_structured() {
         for sql in [
@@ -771,7 +723,6 @@ mod tests {
         }
         assert!(crate::sql::parse_frontend("VAULT UNSEAL secret.key FROM 7").is_err());
     }
-
     #[test]
     fn kv_cas_and_vault_lifecycle_cover_remaining_shapes() {
         let QueryExpr::KvCommand(KvCommand::Cas {
@@ -794,7 +745,6 @@ mod tests {
         assert_eq!(expected, None);
         assert_eq!(new_value, Value::text("on"));
         assert_eq!(ttl_ms, Some(120_000));
-
         assert!(matches!(
             parser("DELETE VAULT secrets.api_key")
                 .parse_frontend_statement()
@@ -829,11 +779,9 @@ mod tests {
                 && tags == vec!["scope:prod".to_string()]
         ));
     }
-
     #[test]
     fn vault_body_and_kv_error_variants_cover_remaining_dispatch() {
         assert!(parser("NOPE GET key").parse_vault_command().is_err());
-
         for sql in [
             "KV UNSEAL secret.key",
             "KV ROTATE secret.key = 'v2'",
@@ -842,7 +790,6 @@ mod tests {
         ] {
             assert!(parser(sql).parse_frontend_statement().is_err());
         }
-
         assert!(matches!(
             parser("VAULT UNSEAL secret.api_key VERSION 2")
                 .parse_frontend_statement()
@@ -870,10 +817,8 @@ mod tests {
             QueryExpr::KvCommand(KvCommand::Purge { collection, key })
                 if collection == "red.vault" && key == "api_key"
         ));
-
         let mut p = parser("settings:feature");
         assert!(p.parse_kv_key(CollectionModel::KV).is_err());
-
         assert!(matches!(
             parser("WATCH user.*")
                 .parse_frontend_statement()
@@ -887,7 +832,6 @@ mod tests {
                 from_lsn: None,
             }) if collection == KV_DEFAULT_COLLECTION && key == "user"
         ));
-
         let mut p = parser("[, scope:prod]");
         assert_eq!(
             p.parse_kv_tag_list().unwrap(),

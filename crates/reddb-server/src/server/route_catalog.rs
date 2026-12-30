@@ -45,7 +45,6 @@ impl RouteMethod {
             _ => None,
         }
     }
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
@@ -58,7 +57,6 @@ impl RouteMethod {
             Self::Any => "*",
         }
     }
-
     fn overlaps(self, other: Self) -> bool {
         self == Self::Any || other == Self::Any || self == other
     }
@@ -186,7 +184,6 @@ impl RouteAlias {
             note,
         }
     }
-
     pub(crate) const fn compatibility(
         method: RouteMethod,
         pattern: &'static str,
@@ -258,7 +255,6 @@ impl RouteEntry {
             handler: Some(handler),
         }
     }
-
     pub(crate) const fn with_aliases(
         id: &'static str,
         method: RouteMethod,
@@ -276,7 +272,6 @@ impl RouteEntry {
             handler: Some(handler),
         }
     }
-
     pub(crate) const fn streaming(
         id: &'static str,
         method: RouteMethod,
@@ -304,7 +299,6 @@ impl RouteRegistry {
     pub(crate) fn route(&mut self, spec: RouteSpec) {
         self.specs.push(spec);
     }
-
     pub(crate) fn routes(&mut self, defaults: RouteGroupDefaults, entries: &[RouteEntry]) {
         for entry in entries {
             self.route(RouteSpec {
@@ -324,7 +318,6 @@ impl RouteRegistry {
             });
         }
     }
-
     pub(crate) fn into_specs(self) -> Vec<RouteSpec> {
         self.specs
     }
@@ -343,7 +336,6 @@ impl CommandCatalog {
     pub(crate) fn build(specs: Vec<RouteSpec>) -> Result<Self, RouteCatalogError> {
         let mut seen_ids = BTreeSet::new();
         let mut routes = Vec::with_capacity(specs.len());
-
         for spec in specs {
             if !seen_ids.insert(spec.id) {
                 return Err(RouteCatalogError::DuplicateRouteId { id: spec.id });
@@ -354,7 +346,6 @@ impl CommandCatalog {
             if !spec.input_shape.is_declared() || !spec.output_shape.is_declared() {
                 return Err(RouteCatalogError::UndeclaredCommandShape { id: spec.id });
             }
-
             let pattern = RoutePattern::parse(spec.pattern).map_err(|reason| {
                 RouteCatalogError::InvalidPattern {
                     route_id: spec.id,
@@ -382,7 +373,6 @@ impl CommandCatalog {
                 aliases,
             });
         }
-
         for left in 0..routes.len() {
             for right in (left + 1)..routes.len() {
                 let a = &routes[left];
@@ -390,7 +380,6 @@ impl CommandCatalog {
                 if !a.spec.method.overlaps(b.spec.method) {
                     continue;
                 }
-
                 if a.pattern.raw == b.pattern.raw {
                     return Err(RouteCatalogError::DuplicateRoute {
                         method: a.spec.method,
@@ -399,7 +388,6 @@ impl CommandCatalog {
                         second_id: b.spec.id,
                     });
                 }
-
                 if !a.pattern.is_exact() && !b.pattern.is_exact() && a.pattern.overlaps(&b.pattern)
                 {
                     return Err(RouteCatalogError::AmbiguousDynamicRoutes {
@@ -412,7 +400,6 @@ impl CommandCatalog {
                 }
             }
         }
-
         let mut exact_index = BTreeMap::new();
         let mut command_index = BTreeMap::new();
         let mut dynamic_indices = Vec::new();
@@ -432,7 +419,6 @@ impl CommandCatalog {
                 });
             }
         }
-
         Ok(Self {
             routes,
             command_index,
@@ -441,21 +427,17 @@ impl CommandCatalog {
             aliases,
         })
     }
-
     pub(crate) fn routes(&self) -> impl Iterator<Item = &RouteSpec> {
         self.routes.iter().map(|route| &route.spec)
     }
-
     pub(crate) fn commands(&self) -> impl ExactSizeIterator<Item = &CommandSpec> {
         self.routes.iter().map(|route| &route.spec)
     }
-
     pub(crate) fn command(&self, id: &str) -> Option<&CommandSpec> {
         self.command_index
             .get(id)
             .map(|index| &self.routes[*index].spec)
     }
-
     pub(crate) fn find(&self, method: RouteMethod, path: &str) -> Option<RouteMatch<'_>> {
         if let Some(index) = self.exact_index.get(&(method, path)) {
             return Some(RouteMatch {
@@ -463,14 +445,12 @@ impl CommandCatalog {
                 params: BTreeMap::new(),
             });
         }
-
         if let Some(index) = self.exact_index.get(&(RouteMethod::Any, path)) {
             return Some(RouteMatch {
                 spec: &self.routes[*index].spec,
                 params: BTreeMap::new(),
             });
         }
-
         if self
             .exact_index
             .keys()
@@ -478,7 +458,6 @@ impl CommandCatalog {
         {
             return None;
         }
-
         for index in &self.dynamic_indices {
             let route = &self.routes[*index];
             if !route.spec.method.overlaps(method) {
@@ -491,10 +470,8 @@ impl CommandCatalog {
                 });
             }
         }
-
         None
     }
-
     pub(crate) fn path_exists(&self, path: &str) -> bool {
         if self
             .exact_index
@@ -503,7 +480,6 @@ impl CommandCatalog {
         {
             return true;
         }
-
         self.dynamic_indices
             .iter()
             .any(|index| self.routes[*index].pattern.matches(path).is_some())
@@ -512,7 +488,6 @@ impl CommandCatalog {
                 .iter()
                 .any(|alias| alias.pattern.matches(path).is_some())
     }
-
     pub(crate) fn resolve_alias(&self, method: RouteMethod, path: &str) -> Option<String> {
         for alias in &self.aliases {
             if !alias.alias.method.overlaps(method) {
@@ -524,7 +499,6 @@ impl CommandCatalog {
             let route = &self.routes[alias.route_index];
             return route.pattern.render(&params);
         }
-
         None
     }
 }
@@ -533,10 +507,8 @@ pub(crate) fn render_command_coverage_matrix(catalog: &CommandCatalog) -> String
     let grpc_ids = transport_surface::grpc_command_ids();
     let mcp_ids = transport_surface::mcp_command_ids();
     let redwire_ids = transport_surface::redwire_command_ids();
-
     let mut commands: Vec<_> = catalog.commands().collect();
     commands.sort_by_key(|command| command.id);
-
     let mut matrix = String::from(
         "# Command coverage matrix\n\n\
          `undeclared` is a coverage gap, not an explicit unsupported decision.\n\n",
@@ -593,7 +565,6 @@ fn render_column_sources() -> String {
     let stdio_remote = transport_surface::stdio_remote_methods();
     let stdio_remote_served = transport_surface::stdio_remote_served_methods();
     let stdio_remote_unsupported = transport_surface::stdio_remote_unsupported_methods();
-
     format!(
         "Each column is read from that transport's own source of truth:\n\n\
          - HTTP: the command catalog discovered from route declarations.\n\
@@ -663,7 +634,6 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
         if !policy.default_allow && !ctx.authenticated {
             return false;
         }
-
         let resource_name = format!("{}:{}", command.audience.as_str(), command.id);
         let mut resource = ResourceRef::new("command", resource_name);
         if let Some(tenant) = &ctx.tenant {
@@ -677,7 +647,6 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
             ..EvalContext::default()
         };
         let policies: Vec<&Policy> = self.policies.iter().map(Arc::as_ref).collect();
-
         match policies::evaluate(&policies, policy.action, &resource, &eval_context) {
             policies::Decision::Deny { .. } => false,
             policies::Decision::Allow { .. } => true,
@@ -741,7 +710,6 @@ impl<'a, P: CommandPolicyEngine + ?Sized> CommandAuthorizer<'a, P> {
             policy_engine,
         }
     }
-
     pub(crate) fn authorize(
         &self,
         ctx: &OperationContext,
@@ -897,7 +865,6 @@ impl RoutePattern {
                 segments: Vec::new(),
             });
         }
-
         let parts: Vec<&str> = raw[1..].split('/').collect();
         let mut segments = Vec::with_capacity(parts.len());
         for (index, part) in parts.iter().enumerate() {
@@ -924,16 +891,13 @@ impl RoutePattern {
                 segments.push(RouteSegment::Static((*part).to_string()));
             }
         }
-
         Ok(Self { raw, segments })
     }
-
     fn is_exact(&self) -> bool {
         self.segments
             .iter()
             .all(|segment| matches!(segment, RouteSegment::Static(_)))
     }
-
     fn matches(&self, path: &str) -> Option<BTreeMap<String, String>> {
         if !path.starts_with('/') {
             return None;
@@ -947,7 +911,6 @@ impl RoutePattern {
         }
         let mut rest = (path != "/").then_some(&path[1..]);
         let mut params = BTreeMap::new();
-
         for segment in &self.segments {
             match segment {
                 RouteSegment::Static(expected) => {
@@ -978,10 +941,8 @@ impl RoutePattern {
                 }
             }
         }
-
         rest.is_none().then_some(params)
     }
-
     fn overlaps(&self, other: &Self) -> bool {
         let mut index = 0;
         loop {
@@ -1001,7 +962,6 @@ impl RoutePattern {
             }
         }
     }
-
     fn render(&self, params: &BTreeMap<String, String>) -> Option<String> {
         if self.raw == "*" {
             return Some(
@@ -1014,7 +974,6 @@ impl RoutePattern {
         if self.segments.is_empty() {
             return Some("/".to_string());
         }
-
         let mut rendered = String::new();
         for segment in &self.segments {
             rendered.push('/');
@@ -1045,10 +1004,8 @@ mod tests {
     use crate::application::OperationContext;
     use crate::auth::policies::Policy;
     use std::sync::Arc;
-
     const NO_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
     const NO_MIDDLEWARE: &[RouteMiddleware] = &[];
-
     fn spec(id: &'static str, method: RouteMethod, pattern: &'static str) -> RouteSpec {
         RouteSpec {
             id,
@@ -1066,7 +1023,6 @@ mod tests {
             handler: None,
         }
     }
-
     fn spec_with_alias(
         id: &'static str,
         method: RouteMethod,
@@ -1078,7 +1034,6 @@ mod tests {
             ..spec(id, method, pattern)
         }
     }
-
     #[test]
     fn exact_routes_match_before_dynamic_routes() {
         let catalog = RouteCatalog::build(vec![
@@ -1086,13 +1041,10 @@ mod tests {
             spec("collection.new", RouteMethod::Get, "/collections/new"),
         ])
         .unwrap();
-
         let matched = catalog.find(RouteMethod::Get, "/collections/new").unwrap();
-
         assert_eq!(matched.spec.id, "collection.new");
         assert!(matched.params.is_empty());
     }
-
     #[test]
     fn dynamic_routes_capture_named_params() {
         let catalog = RouteCatalog::build(vec![spec(
@@ -1101,18 +1053,15 @@ mod tests {
             "/collections/:name",
         )])
         .unwrap();
-
         let matched = catalog
             .find(RouteMethod::Get, "/collections/users")
             .unwrap();
-
         assert_eq!(matched.spec.id, "collection.by_name");
         assert_eq!(
             matched.params.get("name").map(String::as_str),
             Some("users")
         );
     }
-
     #[test]
     fn dynamic_params_do_not_match_empty_segments() {
         let catalog = RouteCatalog::build(vec![spec(
@@ -1121,10 +1070,8 @@ mod tests {
             "/collections/:name",
         )])
         .unwrap();
-
         assert!(catalog.find(RouteMethod::Get, "/collections/").is_none());
     }
-
     #[test]
     fn matching_preserves_segment_boundaries_and_raw_parameters() {
         let pattern = RoutePattern::parse("/cache/ns/:namespace/:key").unwrap();
@@ -1150,7 +1097,6 @@ mod tests {
         assert!(root.matches("/").is_some());
         assert!(root.matches("//").is_none());
     }
-
     #[test]
     fn terminal_wildcard_preserves_empty_and_repeated_separators() {
         let route = RoutePattern::parse("/files/:id/*").unwrap();
@@ -1169,7 +1115,6 @@ mod tests {
         assert!(wildcard.matches("/").unwrap().is_empty());
         assert_eq!(wildcard.matches("///abc").unwrap()["*"], "abc");
     }
-
     #[test]
     fn exact_path_in_other_method_blocks_dynamic_match() {
         let catalog = RouteCatalog::build(vec![
@@ -1177,13 +1122,11 @@ mod tests {
             spec("policy.get", RouteMethod::Get, "/admin/policies/:id"),
         ])
         .unwrap();
-
         assert!(catalog
             .find(RouteMethod::Get, "/admin/policies/lint")
             .is_none());
         assert!(catalog.path_exists("/admin/policies/lint"));
     }
-
     #[test]
     fn path_exists_matches_dynamic_routes() {
         let catalog = RouteCatalog::build(vec![spec(
@@ -1192,11 +1135,9 @@ mod tests {
             "/admin/policies/:id",
         )])
         .unwrap();
-
         assert!(catalog.path_exists("/admin/policies/p1"));
         assert!(!catalog.path_exists("/admin/policies/p1/extra"));
     }
-
     #[test]
     fn path_exists_matches_alias_routes() {
         const ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
@@ -1211,10 +1152,8 @@ mod tests {
             ALIASES,
         )])
         .unwrap();
-
         assert!(catalog.path_exists("/v1/admin/policies/lint"));
     }
-
     #[test]
     fn duplicate_exact_routes_are_rejected() {
         let err = RouteCatalog::build(vec![
@@ -1222,10 +1161,8 @@ mod tests {
             spec("second", RouteMethod::Get, "/health/live"),
         ])
         .unwrap_err();
-
         assert!(matches!(err, RouteCatalogError::DuplicateRoute { .. }));
     }
-
     #[test]
     fn overlapping_dynamic_routes_are_rejected() {
         let err = RouteCatalog::build(vec![
@@ -1233,13 +1170,11 @@ mod tests {
             spec("collections", RouteMethod::Get, "/collections/:name"),
         ])
         .unwrap_err();
-
         assert!(matches!(
             err,
             RouteCatalogError::AmbiguousDynamicRoutes { .. }
         ));
     }
-
     #[test]
     fn catalog_rejects_commands_without_an_authorization_decision() {
         let err = CommandCatalog::build(vec![RouteSpec {
@@ -1247,13 +1182,11 @@ mod tests {
             ..spec("missing.auth", RouteMethod::Get, "/missing-auth")
         }])
         .unwrap_err();
-
         assert_eq!(
             err,
             RouteCatalogError::UndeclaredCommandAuth { id: "missing.auth" }
         );
     }
-
     fn two_command_matrix() -> String {
         let catalog = CommandCatalog::build(vec![
             RouteSpec {
@@ -1268,11 +1201,9 @@ mod tests {
         .unwrap();
         render_command_coverage_matrix(&catalog)
     }
-
     #[test]
     fn coverage_matrix_joins_each_transport_onto_the_command_row() {
         let matrix = two_command_matrix();
-
         assert!(
             matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |")
         );
@@ -1283,11 +1214,9 @@ mod tests {
             "| ops.health.aggregate | public | served | served | undeclared | health: local+remote | undeclared |\n"
         ));
     }
-
     #[test]
     fn coverage_matrix_names_each_column_source_and_stdio_dispositions() {
         let matrix = two_command_matrix();
-
         assert!(matrix.contains("`crates/reddb-server/src/grpc/catalog_dispatch.rs`"));
         assert!(matrix.contains("`crates/reddb-server/src/mcp/tools.rs`"));
         assert!(matrix.contains("`crates/reddb-server/src/wire/redwire/session.rs`"));
@@ -1300,16 +1229,13 @@ mod tests {
             transport_surface::stdio_remote_unsupported_methods().len(),
         )));
     }
-
     #[test]
     fn optional_params_are_rejected() {
         let err = RouteCatalog::build(vec![spec("optional", RouteMethod::Get, "/users/:id?")])
             .unwrap_err();
-
         assert!(matches!(err, RouteCatalogError::InvalidPattern { .. }));
         assert!(err.to_string().contains("optional path parameters"));
     }
-
     #[test]
     fn exact_aliases_resolve_to_live_route_path() {
         const ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
@@ -1324,13 +1250,11 @@ mod tests {
             ALIASES,
         )])
         .unwrap();
-
         assert_eq!(
             catalog.resolve_alias(RouteMethod::Post, "/v1/auth/login"),
             Some("/auth/login".to_string())
         );
     }
-
     #[test]
     fn dynamic_aliases_resolve_to_live_route_path_with_params() {
         const ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
@@ -1345,24 +1269,20 @@ mod tests {
             ALIASES,
         )])
         .unwrap();
-
         assert_eq!(
             catalog.resolve_alias(RouteMethod::Get, "/v1/ai/models/embedding-small"),
             Some("/ai/models/embedding-small".to_string())
         );
     }
-
     struct MatrixPolicyEngine {
         allowed_auth: RouteAuth,
         allowed_audience: RouteAudience,
     }
-
     impl CommandPolicyEngine for MatrixPolicyEngine {
         fn allows(&self, _ctx: &OperationContext, command: &CommandSpec) -> bool {
             command.auth == self.allowed_auth && command.audience == self.allowed_audience
         }
     }
-
     #[test]
     fn authorize_allows_and_denies_every_auth_requirement() {
         for auth in [
@@ -1380,7 +1300,6 @@ mod tests {
             }])
             .expect("");
             let ctx = OperationContext::read_only("request-1");
-
             let allow = MatrixPolicyEngine {
                 allowed_auth: auth,
                 allowed_audience: RouteAudience::Client,
@@ -1388,7 +1307,6 @@ mod tests {
             assert!(CommandAuthorizer::new(&catalog, &allow)
                 .authorize(&ctx, "test.command")
                 .is_ok());
-
             let deny = MatrixPolicyEngine {
                 allowed_auth: if auth == RouteAuth::Public {
                     RouteAuth::UserRequired
@@ -1403,7 +1321,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn authorize_allows_and_denies_every_command_audience() {
         for audience in [
@@ -1419,7 +1336,6 @@ mod tests {
             }])
             .expect("");
             let ctx = OperationContext::read_only("request-1");
-
             let allow = MatrixPolicyEngine {
                 allowed_auth: RouteAuth::UserRequired,
                 allowed_audience: audience,
@@ -1427,7 +1343,6 @@ mod tests {
             assert!(CommandAuthorizer::new(&catalog, &allow)
                 .authorize(&ctx, "test.command")
                 .is_ok());
-
             let deny = MatrixPolicyEngine {
                 allowed_auth: RouteAuth::UserRequired,
                 allowed_audience: RouteAudience::Internal,
@@ -1440,7 +1355,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn iam_policy_engine_applies_explicit_deny_and_audience_resource() {
         let allow = Arc::new(
@@ -1467,13 +1381,11 @@ mod tests {
         }])
         .expect("");
         let ctx = OperationContext::read_only("request-1").with_principal("operator");
-
         let allow_policies = vec![allow.clone()];
         let allow_engine = IamCommandPolicyEngine::new(&allow_policies);
         assert!(CommandAuthorizer::new(&catalog, &allow_engine)
             .authorize(&ctx, "test.command")
             .is_ok());
-
         let deny_policies = vec![allow, deny];
         let deny_engine = IamCommandPolicyEngine::new(&deny_policies);
         assert!(matches!(
@@ -1481,7 +1393,6 @@ mod tests {
             Err(CommandAuthorizationError::Denied { .. })
         ));
     }
-
     #[test]
     fn iam_policy_engine_deny_guardrail_blocks_public_command() {
         let deny = Arc::new(
@@ -1517,7 +1428,6 @@ mod tests {
             Err(CommandAuthorizationError::Denied { .. })
         ));
     }
-
     #[test]
     fn iam_policy_engine_never_grants_platform_scoped_conditions() {
         let allow = Arc::new(
@@ -1537,7 +1447,6 @@ mod tests {
         .expect("");
         let ctx = OperationContext::read_only("request-1").with_principal("tenant-user");
         assert_eq!(ctx.tenant, None);
-
         let policies = vec![allow];
         let engine = IamCommandPolicyEngine::new(&policies);
         assert!(matches!(

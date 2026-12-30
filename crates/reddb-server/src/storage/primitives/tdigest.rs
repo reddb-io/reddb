@@ -27,7 +27,6 @@ impl TDigest {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_compression(compression: f64) -> Self {
         let c = compression.max(10.0);
         Self {
@@ -40,27 +39,21 @@ impl TDigest {
             max: f64::NEG_INFINITY,
         }
     }
-
     pub fn is_empty(&self) -> bool {
         self.total_weight == 0.0
     }
-
     pub fn count(&self) -> f64 {
         self.total_weight
     }
-
     pub fn min(&self) -> f64 {
         self.min
     }
-
     pub fn max(&self) -> f64 {
         self.max
     }
-
     pub fn add(&mut self, value: f64) {
         self.add_weighted(value, 1.0);
     }
-
     pub fn add_weighted(&mut self, value: f64, weight: f64) {
         if !value.is_finite() || weight <= 0.0 {
             return;
@@ -80,7 +73,6 @@ impl TDigest {
             self.flush();
         }
     }
-
     fn flush(&mut self) {
         if self.buffer.is_empty() {
             return;
@@ -96,7 +88,6 @@ impl TDigest {
         self.centroids = compact(&merged, self.compression, self.total_weight);
         self.buffer.clear();
     }
-
     pub fn merge(&mut self, other: &TDigest) {
         if other.is_empty() {
             return;
@@ -112,7 +103,6 @@ impl TDigest {
         self.buffer.extend_from_slice(&other.buffer);
         self.flush();
     }
-
     pub fn quantile(&self, q: f64) -> f64 {
         if self.is_empty() {
             return f64::NAN;
@@ -185,13 +175,11 @@ fn compact(sorted: &[Centroid], compression: f64, total: f64) -> Vec<Centroid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_digest_returns_nan() {
         let d = TDigest::new();
         assert!(d.quantile(0.5).is_nan());
     }
-
     #[test]
     fn single_value_is_every_quantile() {
         let mut d = TDigest::new();
@@ -200,7 +188,6 @@ mod tests {
         assert_eq!(d.quantile(0.5), 42.0);
         assert_eq!(d.quantile(1.0), 42.0);
     }
-
     #[test]
     fn median_of_uniform_is_near_half() {
         let mut d = TDigest::new();
@@ -210,7 +197,6 @@ mod tests {
         let m = d.quantile(0.5);
         assert!(m > 2000.0 && m < 8000.0);
     }
-
     #[test]
     fn tail_quantiles_are_better_than_20pct_error() {
         let mut d = TDigest::new();
@@ -222,7 +208,6 @@ mod tests {
         let err = ((p99 - expected).abs() / expected) * 100.0;
         assert!(err < 20.0);
     }
-
     #[test]
     fn min_max_are_preserved_exactly() {
         let mut d = TDigest::new();
@@ -232,7 +217,6 @@ mod tests {
         assert_eq!(d.min(), -5.0);
         assert_eq!(d.max(), 10.0);
     }
-
     #[test]
     fn merge_is_associative_enough_for_parallel_agg() {
         let mut left = TDigest::new();
@@ -253,7 +237,6 @@ mod tests {
         assert!((m_combined - m_merged).abs() < 200.0);
         assert_eq!(left.count(), 10_000.0);
     }
-
     #[test]
     fn non_finite_and_non_positive_weight_are_ignored() {
         let mut d = TDigest::new();

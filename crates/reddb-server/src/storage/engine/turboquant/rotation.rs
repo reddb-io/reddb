@@ -30,15 +30,12 @@ impl RotationMatrix {
             signs,
         }
     }
-
     pub fn dim(&self) -> usize {
         self.dim
     }
-
     pub fn seed(&self) -> u64 {
         self.seed
     }
-
     pub fn rotate(&self, input: &[f32]) -> Vec<f32> {
         assert_eq!(input.len(), self.dim, "rotation dimension mismatch");
         self.permutation
@@ -47,7 +44,6 @@ impl RotationMatrix {
             .map(|(&source, &sign)| input[source] * sign)
             .collect()
     }
-
     pub fn row_entries(&self, row: usize) -> Option<(usize, f32)> {
         (row < self.dim).then(|| (self.permutation[row], self.signs[row]))
     }
@@ -64,7 +60,6 @@ fn splitmix64(state: &mut u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rotation_is_bit_identical_for_same_dim_and_seed() {
         let a = RotationMatrix::new(1536, 42);

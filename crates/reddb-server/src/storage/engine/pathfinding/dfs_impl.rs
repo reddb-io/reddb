@@ -4,7 +4,6 @@ impl DFS {
     pub fn find_path(graph: &GraphStore, source: &str, target: &str) -> ShortestPathResult {
         let mut visited: HashSet<String> = HashSet::new();
         let mut nodes_visited = 0;
-
         fn dfs_recursive(
             graph: &GraphStore,
             current: &str,
@@ -15,11 +14,9 @@ impl DFS {
         ) -> Option<Path> {
             *nodes_visited += 1;
             visited.insert(current.to_string());
-
             if current == target {
                 return Some(path);
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(current) {
                 if !visited.contains(&neighbor) {
                     let new_path = path.extend(&neighbor, edge_type, weight as f64);
@@ -30,10 +27,8 @@ impl DFS {
                     }
                 }
             }
-
             None
         }
-
         let path = dfs_recursive(
             graph,
             source,
@@ -42,17 +37,14 @@ impl DFS {
             &mut visited,
             &mut nodes_visited,
         );
-
         ShortestPathResult {
             path,
             nodes_visited,
         }
     }
-
     pub fn traverse(graph: &GraphStore, source: &str) -> Vec<String> {
         let mut visited: HashSet<String> = HashSet::new();
         let mut result: Vec<String> = Vec::new();
-
         fn dfs_visit(
             graph: &GraphStore,
             current: &str,
@@ -61,18 +53,15 @@ impl DFS {
         ) {
             visited.insert(current.to_string());
             result.push(current.to_string());
-
             for (_, neighbor, _) in graph.outgoing_edges(current) {
                 if !visited.contains(&neighbor) {
                     dfs_visit(graph, &neighbor, visited, result);
                 }
             }
         }
-
         dfs_visit(graph, source, &mut visited, &mut result);
         result
     }
-
     pub fn all_paths(
         graph: &GraphStore,
         source: &str,
@@ -81,7 +70,6 @@ impl DFS {
     ) -> AllPathsResult {
         let mut paths: Vec<Path> = Vec::new();
         let mut nodes_visited = 0;
-
         fn dfs_all(
             graph: &GraphStore,
             target: &str,
@@ -93,16 +81,13 @@ impl DFS {
         ) {
             let current = path.nodes.last().unwrap().clone();
             *nodes_visited += 1;
-
             if current == target {
                 paths.push(path);
                 return;
             }
-
             if path.len() >= max_depth {
                 return;
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&current) {
                 if !visited_in_path.contains(&neighbor) {
                     visited_in_path.insert(neighbor.clone());
@@ -120,7 +105,6 @@ impl DFS {
                 }
             }
         }
-
         let mut visited_in_path: HashSet<String> = HashSet::new();
         visited_in_path.insert(source.to_string());
         dfs_all(
@@ -132,19 +116,16 @@ impl DFS {
             &mut visited_in_path,
             &mut nodes_visited,
         );
-
         AllPathsResult {
             paths,
             nodes_visited,
         }
     }
-
     pub fn topological_sort(graph: &GraphStore) -> Option<Vec<String>> {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let mut visited: HashSet<String> = HashSet::new();
         let mut temp_marks: HashSet<String> = HashSet::new();
         let mut result: Vec<String> = Vec::new();
-
         fn visit(
             graph: &GraphStore,
             node: &str,
@@ -158,21 +139,17 @@ impl DFS {
             if visited.contains(node) {
                 return true;
             }
-
             temp_marks.insert(node.to_string());
-
             for (_, neighbor, _) in graph.outgoing_edges(node) {
                 if !visit(graph, &neighbor, visited, temp_marks, result) {
                     return false;
                 }
             }
-
             temp_marks.remove(node);
             visited.insert(node.to_string());
             result.push(node.to_string());
             true
         }
-
         for node in &nodes {
             if !visited.contains(node)
                 && !visit(graph, node, &mut visited, &mut temp_marks, &mut result)
@@ -180,7 +157,6 @@ impl DFS {
                 return None;
             }
         }
-
         result.reverse();
         Some(result)
     }

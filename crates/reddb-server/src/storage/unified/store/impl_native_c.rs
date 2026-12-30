@@ -6,7 +6,6 @@ impl UnifiedStore {
         let header = self.physical_file_header().ok_or_else(|| {
             StoreError::Serialization("native physical header is not available".to_string())
         })?;
-
         let collection_roots = self.read_native_collection_roots(header.collection_roots_page)?;
         let manifest = if header.manifest_page != 0 {
             self.read_native_manifest_summary(header.manifest_page).ok()
@@ -40,7 +39,6 @@ impl UnifiedStore {
         } else {
             None
         };
-
         Ok(NativePhysicalState {
             header,
             collection_roots,
@@ -52,7 +50,6 @@ impl UnifiedStore {
             vector_artifact_pages,
         })
     }
-
     fn read_native_blob_chain_page_ids(&self, root_page: u32) -> Result<Vec<u32>, StoreError> {
         let Some(pager) = &self.pager else {
             return Err(StoreError::Serialization(
@@ -77,7 +74,6 @@ impl UnifiedStore {
         }
         Ok(pages)
     }
-
     fn write_native_blob_chain(
         &self,
         payload: &[u8],
@@ -94,7 +90,6 @@ impl UnifiedStore {
             }
             return Ok((0, 0, 0));
         }
-
         let chunk_capacity = reddb_file::native_blob_chunk_capacity(
             crate::storage::engine::PAGE_SIZE,
             crate::storage::engine::HEADER_SIZE,
@@ -112,7 +107,6 @@ impl UnifiedStore {
                     .page_id(),
             );
         }
-
         for (index, chunk) in payload.chunks(chunk_capacity).enumerate() {
             let page_id = page_ids[index];
             let next_page = if index + 1 < page_count as usize {
@@ -121,7 +115,6 @@ impl UnifiedStore {
                 0
             };
             let data = reddb_file::encode_native_blob_page(next_page, chunk);
-
             let mut page = Page::new(PageType::NativeMeta, page_id);
             let bytes = page.as_bytes_mut();
             let content_start = crate::storage::engine::HEADER_SIZE;
@@ -131,21 +124,18 @@ impl UnifiedStore {
                 .write_page(page_id, page)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?;
         }
-
         let root_page = page_ids[0];
         let mut detached = self.detached_native_blob_pages.lock();
         for page in &page_ids[..page_count as usize] {
             detached.remove(page);
         }
         detached.extend(page_ids.into_iter().skip(page_count as usize));
-
         Ok((
             root_page,
             page_count,
             crate::storage::engine::crc32(payload) as u64,
         ))
     }
-
     pub fn read_native_blob_chain(&self, root_page: u32) -> Result<Vec<u8>, StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let Some(pager) = &self.pager else {
@@ -171,7 +161,6 @@ impl UnifiedStore {
         }
         Ok(payload)
     }
-
     pub fn write_native_vector_artifact_store(
         &self,
         artifacts: &[(String, String, Vec<u8>)],
@@ -204,7 +193,6 @@ impl UnifiedStore {
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
-
         let mut summaries = Vec::new();
         for (collection, artifact_kind, bytes) in artifacts {
             let existing_root = existing
@@ -224,7 +212,6 @@ impl UnifiedStore {
                 checksum,
             });
         }
-
         for previous in &existing {
             if !summaries.iter().any(|summary| {
                 previous.collection == summary.collection
@@ -235,7 +222,6 @@ impl UnifiedStore {
                     .extend(self.read_native_blob_chain_page_ids(previous.root_page)?);
             }
         }
-
         let data = reddb_file::encode_native_vector_artifact_store_page(&summaries);
         let checksum = reddb_file::native_store_page_checksum(&data);
         let mut page = Page::new(PageType::NativeMeta, page_id);
@@ -248,7 +234,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         Ok((page_id, checksum, summaries))
     }
-
     pub fn read_native_vector_artifact_store(
         &self,
         page_id: u32,
@@ -269,7 +254,6 @@ impl UnifiedStore {
         reddb_file::decode_native_vector_artifact_store_page(content)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn read_native_vector_artifact_blob(
         &self,
         page_id: u32,
@@ -287,11 +271,9 @@ impl UnifiedStore {
         let bytes = self.read_native_blob_chain(summary.root_page)?;
         Ok(Some((summary, bytes)))
     }
-
     pub(crate) fn has_detached_native_blob_pages(&self) -> bool {
         !self.detached_native_blob_pages.lock().is_empty()
     }
-
     pub(crate) fn publish_detached_native_blob_pages(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let Some(pager) = &self.pager else {
@@ -315,7 +297,6 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn shrinking_native_blob_does_not_read_the_previous_tail() {
         let directory = tempfile::tempdir().expect("");
@@ -328,7 +309,6 @@ mod tests {
         let (root, count, _) = store.write_native_blob_chain(&original, None).expect("");
         assert_eq!(count, 3);
         store.persist().expect("");
-
         let replacement = vec![9; capacity / 2];
         let (root, count, checksum) = store
             .write_native_blob_chain(&replacement, Some(root))
@@ -339,7 +319,6 @@ mod tests {
         assert_eq!(actual, replacement);
         assert_eq!(checksum, crate::storage::engine::crc32(&actual) as u64);
     }
-
     fn publish_artifacts(store: &UnifiedStore, artifacts: &[(String, String, Vec<u8>)]) -> u32 {
         let mut header = store.physical_file_header().expect("");
         let previous = (header.vector_artifact_page != 0).then_some(header.vector_artifact_page);
@@ -353,7 +332,6 @@ mod tests {
         store.publish_detached_native_blob_pages().expect("");
         page
     }
-
     #[test]
     fn native_blob_retirement_survives_reopen_and_reuses_pages() {
         let directory = tempfile::tempdir().expect("");
@@ -382,7 +360,6 @@ mod tests {
         assert_eq!(pending.len(), 3);
         assert_eq!(published.len(), 3);
         drop(store);
-
         let store = UnifiedStore::open(&path).expect("");
         let (summary, bytes) = store
             .read_native_vector_artifact_blob(page, "rows", Some("text.fulltext"))
@@ -430,7 +407,6 @@ mod tests {
             large.2
         );
     }
-
     #[test]
     fn retained_blob_retry_cancels_its_unpublished_retirement() {
         let directory = tempfile::tempdir().expect("");

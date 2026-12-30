@@ -25,7 +25,6 @@ fn archived_snapshot_manifest_carries_sha256() {
     let work = temp_dir("manifest-sha");
     let snapshot = write_dummy_snapshot(&work, "000001-100.snapshot", b"snapshot bytes v1");
     let snapshot_prefix = work.join("snapshots/").to_string_lossy().to_string();
-
     let key = archive_snapshot(&LocalBackend, &snapshot, 1, &snapshot_prefix).unwrap();
     let computed = SnapshotManifest::compute_snapshot_sha256(&snapshot).unwrap();
     let manifest = SnapshotManifest {
@@ -39,7 +38,6 @@ fn archived_snapshot_manifest_carries_sha256() {
         snapshot_sha256: Some(computed.clone()),
     };
     publish_snapshot_manifest(&LocalBackend, &manifest).unwrap();
-
     let loaded = reddb::storage::wal::load_snapshot_manifest(&LocalBackend, &key)
         .unwrap()
         .expect("");
@@ -57,7 +55,6 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
         .unwrap()
         .flush()
         .unwrap();
-
     let computed = SnapshotManifest::compute_snapshot_sha256(&snapshot).unwrap();
     publish_snapshot_manifest(
         &LocalBackend,
@@ -73,7 +70,6 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
         },
     )
     .unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
@@ -110,7 +106,6 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
         },
     )
     .unwrap();
-
     {
         let mut f = OpenOptions::new()
             .read(true)
@@ -127,7 +122,6 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
         f.write_all(&[byte[0] ^ 0x55]).unwrap();
         f.sync_all().unwrap();
     }
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
@@ -151,7 +145,6 @@ fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
         .unwrap()
         .flush()
         .unwrap();
-
     publish_snapshot_manifest(
         &LocalBackend,
         &SnapshotManifest {
@@ -166,7 +159,6 @@ fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
         },
     )
     .unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),

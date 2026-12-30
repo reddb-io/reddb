@@ -86,7 +86,6 @@ mod tests {
     use reddb_rql::ast::{Expr, FieldRef, Span, WindowOrderItem};
     use reddb_types::Value;
     use std::collections::HashMap;
-
     fn rec(id: i64, user: &str, ts: i64) -> UnifiedRecord {
         let mut r = UnifiedRecord::new();
         r.set("id", Value::Integer(id));
@@ -94,21 +93,18 @@ mod tests {
         r.set("ts", Value::Integer(ts));
         r
     }
-
     fn col_field(name: &str) -> FieldRef {
         FieldRef::TableColumn {
             table: String::new(),
             column: name.to_string(),
         }
     }
-
     fn col_expr(name: &str) -> Expr {
         Expr::Column {
             field: col_field(name),
             span: Span::synthetic(),
         }
     }
-
     fn window_proj(name: &str, args: Vec<Projection>, spec: WindowSpec, alias: &str) -> Projection {
         Projection::Window {
             name: name.to_string(),
@@ -117,7 +113,6 @@ mod tests {
             alias: Some(alias.to_string()),
         }
     }
-
     #[test]
     fn row_number_partitioned_by_user_ordered_by_ts() {
         let mut rows = vec![
@@ -144,7 +139,6 @@ mod tests {
             None,
         )
         .expect("");
-
         let by_id: HashMap<i64, i64> = rows
             .iter()
             .map(|r| {
@@ -165,7 +159,6 @@ mod tests {
         assert_eq!(by_id[&3], 1);
         assert_eq!(by_id[&5], 2);
     }
-
     #[test]
     fn rank_and_dense_rank_treat_ties_differently() {
         let mut rows = vec![rec(1, "u1", 100), rec(2, "u1", 100), rec(3, "u1", 200)];
@@ -189,7 +182,6 @@ mod tests {
             None,
         )
         .expect("");
-
         let result: HashMap<i64, (i64, i64)> = rows
             .iter()
             .map(|r| {
@@ -212,7 +204,6 @@ mod tests {
         assert_eq!(result[&2], (1, 1));
         assert_eq!(result[&3], (3, 2));
     }
-
     #[test]
     fn lag_returns_prior_value_or_null_on_first_row() {
         let mut rows = vec![rec(1, "u1", 100), rec(2, "u1", 200), rec(3, "u1", 300)];
@@ -238,7 +229,6 @@ mod tests {
             None,
         )
         .expect("");
-
         let by_id: HashMap<i64, Value> = rows
             .iter()
             .map(|r| {
@@ -253,7 +243,6 @@ mod tests {
         assert_eq!(by_id[&2], Value::Integer(100));
         assert_eq!(by_id[&3], Value::Integer(200));
     }
-
     #[test]
     fn lead_returns_next_value_or_null_on_last_row() {
         let mut rows = vec![rec(1, "u1", 100), rec(2, "u1", 200), rec(3, "u1", 300)];
@@ -279,7 +268,6 @@ mod tests {
             None,
         )
         .expect("");
-
         let by_id: HashMap<i64, Value> = rows
             .iter()
             .map(|r| {
@@ -294,7 +282,6 @@ mod tests {
         assert_eq!(by_id[&2], Value::Integer(300));
         assert!(matches!(by_id[&3], Value::Null));
     }
-
     #[test]
     fn lag_with_offset_and_default() {
         let mut rows = vec![
@@ -328,7 +315,6 @@ mod tests {
             None,
         )
         .expect("");
-
         let by_id: HashMap<i64, Value> = rows
             .iter()
             .map(|r| {

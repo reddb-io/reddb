@@ -40,7 +40,6 @@ impl ArchivedRangeReplica {
             covered_watermark,
         }
     }
-
     pub fn restore(&self) -> Result<RestoredArchiveReplica, ArchiveRecoveryError> {
         let seed_bytes = zstd::stream::decode_all(self.compressed_bytes.as_slice())
             .map_err(|err| ArchiveRecoveryError::RestoreFailed(err.to_string()))?;
@@ -77,15 +76,12 @@ impl RestoredArchiveReplica {
     pub fn archive_id(&self) -> &str {
         &self.archive_id
     }
-
     pub fn seed_bytes(&self) -> &[u8] {
         &self.seed_bytes
     }
-
     pub fn checksum(&self) -> u32 {
         self.checksum
     }
-
     pub fn covered_watermark(&self) -> CommitWatermark {
         self.covered_watermark
     }
@@ -126,12 +122,10 @@ impl ArchiveRecoveryRequest {
             restored: None,
         }
     }
-
     pub fn with_replicas(mut self, replicas: impl IntoIterator<Item = NodeIdentity>) -> Self {
         self.new_replicas = replicas.into_iter().collect();
         self
     }
-
     pub fn with_restored_archive(mut self, restored: RestoredArchiveReplica) -> Self {
         self.restored = Some(restored);
         self
@@ -156,7 +150,6 @@ impl ArchiveRecoveryRpoEvidence {
     pub fn is_zero_rpo(&self) -> bool {
         self.skipped.is_none()
     }
-
     pub fn rpo_lsn(&self) -> u64 {
         self.skipped.map(|skipped| skipped.skipped_lsn).unwrap_or(0)
     }
@@ -173,7 +166,6 @@ impl ArchiveRecoveryOutcome {
     pub fn is_zero_rpo(&self) -> bool {
         self.evidence.is_zero_rpo()
     }
-
     pub fn rpo_lsn(&self) -> u64 {
         self.evidence.rpo_lsn()
     }
@@ -252,7 +244,6 @@ pub fn recover_archive_replica(
         .restored
         .clone()
         .ok_or(ArchiveRecoveryError::RestoreRequired)?;
-
     if restored.collection != request.collection || restored.range_id != request.range_id {
         return Err(ArchiveRecoveryError::RestoredRangeMismatch {
             expected_collection: request.collection.clone(),
@@ -261,7 +252,6 @@ pub fn recover_archive_replica(
             restored_range_id: restored.range_id,
         });
     }
-
     let skipped = if watermark_covers(restored.covered_watermark, request.latest_commit_watermark) {
         None
     } else {
@@ -281,7 +271,6 @@ pub fn recover_archive_replica(
             }),
         }
     };
-
     let force_request = ForcedTransitionRequest::new(
         request.collection.clone(),
         request.range_id,
@@ -297,7 +286,6 @@ pub fn recover_archive_replica(
     ) {
         return Err(ArchiveRecoveryError::ForcedOwnership(audit));
     }
-
     Ok(ArchiveRecoveryOutcome {
         seed: restored.clone(),
         audit,
@@ -327,15 +315,12 @@ mod tests {
     use crate::cluster::ownership::{
         OwnershipEpoch, PlacementMetadata, RangeBounds, RangeOwnership, ShardKeyMode,
     };
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn catalog_with(owner: &str) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -352,15 +337,12 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn capability() -> ForceTransitionCapability {
         ForceTransitionCapability::granted_to(ident("CN=operator-root"))
     }
-
     fn reason() -> OperatorReason {
         OperatorReason::new("recover range from validated archive replica").unwrap()
     }
-
     fn compressed_archive(
         orders: &CollectionId,
         payload: &[u8],
@@ -376,7 +358,6 @@ mod tests {
             covered_watermark,
         )
     }
-
     fn request(
         orders: &CollectionId,
         latest_commit_watermark: CommitWatermark,
@@ -392,7 +373,6 @@ mod tests {
             reason(),
         )
     }
-
     #[test]
     fn valid_restored_archive_moves_ownership_and_reports_zero_rpo() {
         let (mut catalog, orders) = catalog_with("CN=node-a");
@@ -404,9 +384,7 @@ mod tests {
             ArchiveRecoveryMode::RequireFullWatermark,
         )
         .with_restored_archive(restored);
-
         let outcome = recover_archive_replica(&mut catalog, &req, 1_000).expect("");
-
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-z")
@@ -428,7 +406,6 @@ mod tests {
             CommitWatermark::new(7, 200)
         );
     }
-
     #[test]
     fn recovery_requires_explicit_restore_before_ownership_moves() {
         let (mut catalog, orders) = catalog_with("CN=node-a");
@@ -437,16 +414,13 @@ mod tests {
             CommitWatermark::new(7, 200),
             ArchiveRecoveryMode::RequireFullWatermark,
         );
-
         let err = recover_archive_replica(&mut catalog, &req, 1_000).unwrap_err();
-
         assert_eq!(err, ArchiveRecoveryError::RestoreRequired);
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-a")
         );
     }
-
     #[test]
     fn restored_archive_checksum_failure_cannot_seed_recovery() {
         let (_catalog, orders) = catalog_with("CN=node-a");
@@ -460,9 +434,7 @@ mod tests {
             crc32fast::hash(b"different seed"),
             CommitWatermark::new(7, 200),
         );
-
         let err = archive.restore().unwrap_err();
-
         match err {
             ArchiveRecoveryError::ChecksumMismatch {
                 archive_id,
@@ -476,7 +448,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn watermark_gap_without_force_refuses_recovery_and_leaves_owner() {
         let (mut catalog, orders) = catalog_with("CN=node-a");
@@ -488,9 +459,7 @@ mod tests {
             ArchiveRecoveryMode::RequireFullWatermark,
         )
         .with_restored_archive(restored);
-
         let err = recover_archive_replica(&mut catalog, &req, 1_000).unwrap_err();
-
         assert_eq!(
             err,
             ArchiveRecoveryError::WatermarkGap {
@@ -504,7 +473,6 @@ mod tests {
             &ident("CN=node-a")
         );
     }
-
     #[test]
     fn forced_archive_recovery_reports_rpo_and_skipped_data_evidence() {
         let (mut catalog, orders) = catalog_with("CN=node-a");
@@ -516,9 +484,7 @@ mod tests {
             ArchiveRecoveryMode::ForceWithEvidence,
         )
         .with_restored_archive(restored);
-
         let outcome = recover_archive_replica(&mut catalog, &req, 2_000).expect("");
-
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-z")

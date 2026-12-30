@@ -37,7 +37,6 @@ fn decimal_columns_keep_their_value_after_reopen() {
     run(&db, "UPDATE src SET v = d");
     db.checkpoint().expect("");
     drop(db);
-
     let db = open();
     let expected = [1.5, -0.0001, 0.0, 20.0].map(Value::Float);
     assert_eq!(values(&db, "dst", "v"), expected);

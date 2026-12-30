@@ -65,9 +65,7 @@ fn print_report() {
         ("Money", "heap", size_of::<Box<MoneyValue>>()),
         ("KeyRef", "heap", size_of::<Box<(String, String)>>()),
     ];
-
     let max_payload = variants.iter().map(|e| e.2).max().unwrap_or(0);
-
     println!();
     println!("┌──────────────────────────────────────────────────────────────┐");
     println!("│              RedDB  Value  Layout  Measurement               │");
@@ -80,13 +78,11 @@ fn print_report() {
         "  largest payload = {} bytes  ← sets the enum floor",
         max_payload
     );
-
     let overhead = enum_size.saturating_sub(max_payload);
     println!(
         "  discriminant slot = {} bytes  (enum_size − max_payload)",
         overhead
     );
-
     let scalar_payload = size_of::<i64>();
     let waste_per_scalar = enum_size.saturating_sub(scalar_payload);
     println!(
@@ -96,7 +92,6 @@ fn print_report() {
     println!();
     let mut sorted = variants.to_vec();
     sorted.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
-
     const BAR_WIDTH: usize = 20;
     println!(
         "  {:<14}  {:>8}  {:<8}  Bar (relative)",
@@ -109,7 +104,6 @@ fn print_report() {
         "─".repeat(8),
         "─".repeat(BAR_WIDTH)
     );
-
     for (name, cat, size) in &sorted {
         let bar_len = (size * BAR_WIDTH).checked_div(max_payload).unwrap_or(0);
         let bar: String = "█".repeat(bar_len);
@@ -123,13 +117,11 @@ fn print_report() {
             name, size, cat, bar, note
         );
     }
-
     println!();
     println!("──────────────────────────────────────────────────────────────────");
     println!("Verdict");
     println!("──────────────────────────────────────────────────────────────────");
     let justified = waste_per_scalar >= 24;
-
     if justified {
         println!();
         println!("  FOLLOW-UP SLICE JUSTIFIED");
@@ -166,6 +158,5 @@ fn print_report() {
         );
         println!("  Revisit if profiling reveals Value as a hot allocation path.");
     }
-
     println!();
 }

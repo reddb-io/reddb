@@ -125,7 +125,6 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
         values_start > u32::MAX as usize,
         DocBodyError::OffsetOutOfBounds
     );
-
     let start = out.len();
     out.reserve(values_start);
     out.extend_from_slice(MAGIC);
@@ -136,7 +135,6 @@ pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBod
     for (key, _) in fields {
         out.extend_from_slice(key.as_bytes());
     }
-
     for (i, (key, value)) in fields.iter().enumerate() {
         let Ok(offset) = u32::try_from(out.len() - start) else {
             out.truncate(start);
@@ -195,7 +193,6 @@ pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
     let header_end = 7 + n * ENTRY_SIZE;
     let mut key_cursor = header_end;
     let mut names = Vec::with_capacity(n);
-
     for (key_len, _val_offset) in table {
         let key_end = key_cursor + key_len as usize;
         crate::bail_if!(key_end > data.len(), DocBodyError::OffsetOutOfBounds);
@@ -205,7 +202,6 @@ pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
         key_cursor = key_end;
         names.push(key);
     }
-
     Ok(names)
 }
 
@@ -213,19 +209,16 @@ pub fn read_field_by_name(data: &[u8], name: &str) -> Result<Option<Value>, DocB
     let (n, table) = parse_header_entries(data)?;
     let header_end = 7 + n * ENTRY_SIZE;
     let mut key_cursor = header_end;
-
     for (key_len, val_offset) in table {
         let key_end = key_cursor + key_len as usize;
         crate::bail_if!(key_end > data.len(), DocBodyError::OffsetOutOfBounds);
         let key_bytes = &data[key_cursor..key_end];
         key_cursor = key_end;
-
         if key_bytes == name.as_bytes() {
             let value = decode_value_at_offset(data, val_offset)?;
             return Ok(Some(value));
         }
     }
-
     Ok(None)
 }
 
@@ -533,11 +526,9 @@ fn parse_header_entries(
     crate::bail_if!(data.len() < 7, DocBodyError::TruncatedData);
     crate::bail_if!(&data[0..4] != MAGIC.as_slice(), DocBodyError::BadMagic);
     crate::bail_if!(data[4] != VERSION, version_error(data[4]));
-
     let n = u16::from_le_bytes([data[5], data[6]]) as usize;
     let table_end = 7 + n * ENTRY_SIZE;
     crate::bail_if!(data.len() < table_end, DocBodyError::TruncatedData);
-
     let entries = data[7..table_end].chunks_exact(ENTRY_SIZE).map(|entry| {
         let key_len = u16::from_le_bytes([entry[0], entry[1]]);
         let val_offset = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
@@ -559,7 +550,6 @@ pub fn encode_with_dictionary(
     let mut kinds: Vec<u8> = Vec::with_capacity(n);
     let mut refs: Vec<u32> = Vec::with_capacity(n);
     let mut val_starts: Vec<u32> = Vec::with_capacity(n);
-
     for (key, value) in fields {
         if classify(key) {
             let id = dict.intern(key);
@@ -579,21 +569,17 @@ pub fn encode_with_dictionary(
         value_codec::encode(value, &mut val_buf);
     }
     let vals_abs_start = 4 + 1 + 2 + n * DICT_ENTRY_SIZE + key_buf.len();
-
     out.extend_from_slice(MAGIC);
     out.push(VERSION_DICT);
     out.extend_from_slice(&(n as u16).to_le_bytes());
-
     for i in 0..n {
         let abs_val_offset = vals_abs_start + val_starts[i] as usize;
         out.push(kinds[i]);
         out.extend_from_slice(&refs[i].to_le_bytes());
         out.extend_from_slice(&(abs_val_offset as u32).to_le_bytes());
     }
-
     out.extend_from_slice(&key_buf);
     out.extend_from_slice(&val_buf);
-
     Ok(())
 }
 
@@ -605,7 +591,6 @@ pub fn decode_with_dictionary(
     let header_end = 7 + n * DICT_ENTRY_SIZE;
     let mut key_cursor = header_end;
     let mut result = Vec::with_capacity(n);
-
     for &(kind, key_ref, val_offset) in &table {
         let key = match kind {
             KEY_KIND_DICT => dict
@@ -623,11 +608,9 @@ pub fn decode_with_dictionary(
             }
             other => return Err(DocBodyError::BadKeyKind(other)),
         };
-
         let value = decode_value_at_offset(data, val_offset)?;
         result.push((key, value));
     }
-
     Ok(result)
 }
 
@@ -635,11 +618,9 @@ pub fn parse_dict_header(data: &[u8]) -> Result<(usize, Vec<DictEntry>), DocBody
     crate::bail_if!(data.len() < 7, DocBodyError::TruncatedData);
     crate::bail_if!(&data[0..4] != MAGIC.as_slice(), DocBodyError::BadMagic);
     crate::bail_if!(data[4] != VERSION_DICT, version_error(data[4]));
-
     let n = u16::from_le_bytes([data[5], data[6]]) as usize;
     let table_end = 7 + n * DICT_ENTRY_SIZE;
     crate::bail_if!(data.len() < table_end, DocBodyError::TruncatedData);
-
     let mut table = Vec::with_capacity(n);
     for i in 0..n {
         let base = 7 + i * DICT_ENTRY_SIZE;
@@ -658,7 +639,6 @@ pub fn parse_dict_header(data: &[u8]) -> Result<(usize, Vec<DictEntry>), DocBody
         ]);
         table.push((kind, key_ref, val_offset));
     }
-
     Ok((n, table))
 }
 
@@ -667,14 +647,12 @@ mod tests {
     use super::*;
     use crate::types::Value;
     use std::net::{IpAddr, Ipv4Addr};
-
     fn round_trip(fields: &[(&str, Value)]) -> Vec<(String, Value)> {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
         decode(&buf).expect("")
     }
-
     #[test]
     fn b147h_v3_bytes_match_buffered_layout_with_prefix_and_duplicate_keys() {
         fn buffered(fields: &[(&str, &Value)]) -> Vec<u8> {
@@ -692,7 +670,6 @@ mod tests {
             bytes.extend(values);
             bytes
         }
-
         let long = "k".repeat(u16::MAX as usize);
         let fields = [
             ("", &Value::Null),
@@ -714,7 +691,6 @@ mod tests {
             assert_eq!(decode(body).unwrap().len(), len);
         }
     }
-
     #[test]
     fn b147h_v3_limit_errors_preserve_buffer_and_allow_reuse() {
         let oversized = "é".repeat(32768);
@@ -734,13 +710,11 @@ mod tests {
         encode(&[], &mut out).unwrap();
         assert_eq!(out, b"previous bodyRDOC\x03\x00\x00");
     }
-
     #[test]
     fn empty_document_round_trips() {
         let got = round_trip(&[]);
         assert!(got.is_empty());
     }
-
     #[test]
     fn single_field_round_trip() {
         let fields = [("name", Value::text("Alice"))];
@@ -749,7 +723,6 @@ mod tests {
         assert_eq!(got[0].0, "name");
         assert_eq!(got[0].1, Value::text("Alice"));
     }
-
     #[test]
     fn multi_field_round_trip() {
         let fields = [
@@ -765,7 +738,6 @@ mod tests {
             assert_eq!(got[i].1, *v);
         }
     }
-
     #[test]
     fn rich_semantic_types_round_trip() {
         let fields = [
@@ -794,7 +766,6 @@ mod tests {
             assert_eq!(got[i].1, *v);
         }
     }
-
     #[test]
     fn read_field_by_name_skips_other_fields() {
         let fields = [
@@ -805,14 +776,11 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
-
         let v = read_field_by_name(&buf, "b").expect("").expect("");
         assert_eq!(v, Value::text("hello"));
-
         let missing = read_field_by_name(&buf, "z").expect("");
         assert!(missing.is_none());
     }
-
     #[test]
     fn selected_fields_preserve_types_and_duplicate_order() {
         let fields = [
@@ -824,7 +792,6 @@ mod tests {
         let refs: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
         let mut bytes = Vec::new();
         encode(&refs, &mut bytes).expect("");
-
         let mut selected = Vec::new();
         visit_selected_fields(
             &bytes,
@@ -839,7 +806,6 @@ mod tests {
             .collect();
         assert_eq!(selected, expected);
     }
-
     #[test]
     fn borrowed_field_reads_match_owned_offsets_and_preserve_first_duplicate() {
         let fields = [
@@ -866,7 +832,6 @@ mod tests {
         );
         assert!(decode(&bytes).is_err());
     }
-
     #[test]
     fn borrowed_field_reads_reject_truncated_headers_and_out_of_bounds_fields() {
         let mut bytes = Vec::new();
@@ -889,7 +854,6 @@ mod tests {
             Err(DocBodyError::OffsetOutOfBounds)
         );
     }
-
     #[test]
     fn field_names_lists_keys_in_encode_order() {
         let fields = [
@@ -900,30 +864,24 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
-
         let names = field_names(&buf).expect("");
         assert_eq!(names, vec!["name", "score", "active"]);
-
         assert!(field_names(&[]).is_err());
     }
-
     #[test]
     fn decode_value_at_offset_matches_full_decode() {
         let fields = [("x", Value::Integer(100)), ("y", Value::Float(1.5))];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
-
         let (n, table) = parse_header(&buf).expect("");
         assert_eq!(n, 2);
-
         for (i, (k, v)) in fields.iter().enumerate() {
             let (_key_len, val_offset) = table[i];
             let got = decode_value_at_offset(&buf, val_offset).expect("");
             assert_eq!(got, *v);
         }
     }
-
     #[test]
     fn rejects_bad_magic() {
         let mut buf = vec![b'X', b'X', b'X', b'X', VERSION, 0, 0];
@@ -932,7 +890,6 @@ mod tests {
         buf[4] = 0x99;
         assert_eq!(decode(&buf), Err(DocBodyError::UnsupportedVersion(0x99)));
     }
-
     #[test]
     fn superseded_plain_version_is_rejected_didactically() {
         let fields = [("id", Value::Integer(1))];
@@ -940,17 +897,14 @@ mod tests {
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
         assert_eq!(buf[4], VERSION);
-
         buf[4] = SUPERSEDED_VERSION;
         let err = decode(&buf).expect_err("pre-bump body must be refused");
         assert_eq!(err, DocBodyError::SupersededVersion(SUPERSEDED_VERSION));
-
         let msg = err.to_string();
         assert!(msg.contains("superseded"));
         assert!(msg.contains("#1768"));
         assert!(msg.contains("re-insert"));
     }
-
     #[test]
     fn superseded_dict_version_is_rejected_didactically() {
         let fields = [("id", Value::Integer(1))];
@@ -959,7 +913,6 @@ mod tests {
         let mut buf = Vec::new();
         encode_with_dictionary(&refs, &mut dict, |_| true, &mut buf).expect("");
         assert_eq!(buf[4], VERSION_DICT);
-
         buf[4] = SUPERSEDED_VERSION_DICT;
         let err = decode_with_dictionary(&buf, &dict).expect_err("pre-bump body must be refused");
         assert_eq!(
@@ -967,7 +920,6 @@ mod tests {
             DocBodyError::SupersededVersion(SUPERSEDED_VERSION_DICT)
         );
     }
-
     #[test]
     fn rejects_truncated_buffer() {
         assert_eq!(decode(&[]), Err(DocBodyError::TruncatedData));
@@ -976,7 +928,6 @@ mod tests {
             Err(DocBodyError::TruncatedData)
         );
     }
-
     #[test]
     fn null_values_round_trip() {
         let fields = [("nothing", Value::Null), ("something", Value::Integer(7))];
@@ -984,7 +935,6 @@ mod tests {
         assert_eq!(got[0].1, Value::Null);
         assert_eq!(got[1].1, Value::Integer(7));
     }
-
     #[test]
     fn array_value_round_trip() {
         let fields = [(
@@ -997,25 +947,21 @@ mod tests {
             Value::Array(vec![Value::text("a"), Value::text("b"), Value::Integer(3)])
         );
     }
-
     #[test]
     fn offset_table_offsets_are_valid() {
         let fields = [("k", Value::Boolean(true))];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
-
         let (n, table) = parse_header(&buf).expect("");
         assert_eq!(n, 1);
         let (_klen, val_offset) = table[0];
         let (v, _) = value_codec::decode(&buf[val_offset as usize..]).expect("");
         assert_eq!(v, Value::Boolean(true));
     }
-
     fn all_common(_: &str) -> bool {
         true
     }
-
     #[test]
     fn common_keys_are_interned_as_key_ids() {
         let fields = [
@@ -1038,11 +984,9 @@ mod tests {
         }
         assert!(!buf.windows(4).any(|w| w == b"name"));
     }
-
     #[test]
     fn new_common_key_appends_to_dictionary() {
         let mut dict = KeyDictionary::new();
-
         let doc1 = [("id", Value::Integer(1)), ("name", Value::text("Alice"))];
         let r1: Vec<(&str, &Value)> = doc1.iter().map(|(k, v)| (*k, v)).collect();
         let mut b1 = Vec::new();
@@ -1071,7 +1015,6 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn rare_key_stays_inline_and_out_of_dictionary() {
         let common = |k: &str| k == "id" || k == "name";
@@ -1099,7 +1042,6 @@ mod tests {
             ("x9f3_one_off_attr".to_string(), Value::text("rare-value"))
         );
     }
-
     #[test]
     fn mixed_dictionary_and_inline_round_trip() {
         let common = |k: &str| matches!(k, "id" | "email" | "active");
@@ -1117,7 +1059,6 @@ mod tests {
         let mut dict_bytes = Vec::new();
         dict.encode(&mut dict_bytes);
         let reloaded = KeyDictionary::decode(&dict_bytes).expect("");
-
         let got = decode_with_dictionary(&buf, &reloaded).expect("");
         assert_eq!(got.len(), fields.len());
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -1125,7 +1066,6 @@ mod tests {
             assert_eq!(got[i].1, *v);
         }
     }
-
     #[test]
     fn empty_dictionary_document_round_trips() {
         let mut dict = KeyDictionary::new();
@@ -1135,7 +1075,6 @@ mod tests {
         assert!(got.is_empty());
         assert!(dict.is_empty());
     }
-
     #[test]
     fn unknown_key_id_is_rejected() {
         let fields = [("only_key", Value::Integer(1))];
@@ -1143,23 +1082,19 @@ mod tests {
         let mut dict = KeyDictionary::new();
         let mut buf = Vec::new();
         encode_with_dictionary(&refs, &mut dict, all_common, &mut buf).expect("");
-
         let empty = KeyDictionary::new();
         assert_eq!(
             decode_with_dictionary(&buf, &empty),
             Err(DocBodyError::UnknownKeyId(0))
         );
     }
-
     #[test]
     fn v1_and_v2_versions_do_not_alias() {
         let fields = [("k", Value::Integer(1))];
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
-
         let mut v1 = Vec::new();
         encode(&refs, &mut v1).expect("");
         assert_eq!(v1[4], VERSION);
-
         let mut dict = KeyDictionary::new();
         let mut v2 = Vec::new();
         encode_with_dictionary(&refs, &mut dict, all_common, &mut v2).expect("");
@@ -1173,7 +1108,6 @@ mod tests {
             Err(DocBodyError::UnsupportedVersion(VERSION))
         );
     }
-
     #[test]
     fn single_pass_last_wins_resolves_duplicate_keys_and_matches_visit_selected() {
         let fields = [
@@ -1195,12 +1129,10 @@ mod tests {
             read_field_by_name_last_wins(&buf, None, "score"),
             Ok(Some(Value::Integer(90)))
         );
-
         let requested = ["score", "tenant", "balance", "missing"];
         let mut offsets = [None; 4];
         resolve_field_offsets_last_wins(&buf, None, &requested, &mut offsets).expect("");
         assert!(offsets[3].is_none());
-
         assert_eq!(
             decode_borrowed_value_at_offset(&buf, offsets[0].unwrap()),
             Ok(BorrowedDocValue::Integer(90))
@@ -1226,7 +1158,6 @@ mod tests {
         assert_eq!(expected.get("tenant"), Some(&Value::text("beta")));
         assert_eq!(expected.get("balance"), Some(&Value::UnsignedInteger(750)));
     }
-
     #[test]
     fn single_pass_last_wins_supports_dictionary_encoded_bodies_and_inline_duplicates() {
         let common = |k: &str| matches!(k, "score" | "tenant" | "meta");
@@ -1287,7 +1218,6 @@ mod tests {
             Ok(BorrowedDocValue::Secret { .. })
         ));
     }
-
     #[test]
     fn borrowed_value_decode_covers_all_primitives_and_rejects_truncation() {
         let long_text = "x".repeat(4096);
@@ -1308,7 +1238,6 @@ mod tests {
         let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("");
-
         let req = ["n", "b", "i", "bi", "u", "f", "s", "big_s", "arr"];
         let mut offsets = [None; 9];
         resolve_field_offsets_last_wins(&buf, None, &req, &mut offsets).expect("");
@@ -1319,7 +1248,6 @@ mod tests {
         let int_off = offsets[2].unwrap() as usize;
         assert!(decode_borrowed_value_at_offset(&buf[..int_off + 4], int_off as u32).is_err());
     }
-
     #[test]
     fn borrowed_text_array_matches_owned_values() {
         for items in [
@@ -1355,7 +1283,6 @@ mod tests {
             assert_eq!(Value::Array(actual), expected);
         }
     }
-
     #[test]
     fn borrowed_text_array_requires_a_complete_supported_array() {
         for value in [

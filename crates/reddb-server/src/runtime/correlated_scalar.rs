@@ -110,7 +110,6 @@ impl RedDBRuntime {
         inner.filter = None;
         Ok(())
     }
-
     pub(super) fn execute_correlated_scalar_projection(
         &self,
         table: &TableQuery,
@@ -157,7 +156,6 @@ impl RedDBRuntime {
                     Expr::FunctionCall { name, .. } => name.to_ascii_lowercase(),
                     _ => "?column?".into(),
                 });
-
             let inner_relation = Relation::new(self, &inner)?;
             if inner_relation.is_select() {
                 let select = self.scalar_select_from_view(
@@ -177,7 +175,6 @@ impl RedDBRuntime {
                 projections.push((index, label, select));
                 continue;
             }
-
             let mut inner_columns = BTreeSet::new();
             let mut invalid_scope = false;
             let local = inner.alias.as_deref().unwrap_or(&inner.table);
@@ -286,7 +283,6 @@ impl RedDBRuntime {
             );
         }
         self.check_table_column_projection_authz_with_columns(table, frame, outer_columns.clone())?;
-
         let mut outer = table.clone();
         outer.columns.clear();
         for (index, label, _) in &projections {
@@ -371,7 +367,6 @@ impl RedDBRuntime {
         result.pre_serialized_json = None;
         Ok(Some(result))
     }
-
     fn scalar_select_from_view(
         &self,
         outer: &TableQuery,

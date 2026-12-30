@@ -198,7 +198,6 @@ impl QueryBufferTlsLease {
             remaining: 0,
         }
     }
-
     fn drain(&mut self) {
         if let Some(ledger) = self.ledger.take() {
             let rem = std::mem::take(&mut self.remaining);
@@ -208,7 +207,6 @@ impl QueryBufferTlsLease {
         }
         self.epoch = 0;
     }
-
     fn drain_if_matching(&mut self, accounting_id: u64) {
         if self
             .ledger
@@ -281,7 +279,6 @@ impl MemoryPool {
             Self::QueryBuffers => "query_buffers",
         }
     }
-
     pub const fn index(self) -> usize {
         match self {
             Self::PageCache => 0,
@@ -327,7 +324,6 @@ impl BudgetSharePolicy {
             }
         }
     }
-
     pub const fn for_profile_and_budget(profile: DeployProfile, budget_bytes: u64) -> Self {
         match profile {
             DeployProfile::Serverless => SERVERLESS_POLICY,
@@ -342,15 +338,12 @@ impl BudgetSharePolicy {
             }
         }
     }
-
     pub const fn basis_points(&self, pool: MemoryPool) -> u32 {
         self.basis_points[pool.index()]
     }
-
     pub fn total_basis_points(&self) -> u32 {
         self.basis_points.iter().sum()
     }
-
     pub fn reserve_basis_points(&self) -> u32 {
         BASIS_POINTS_PER_WHOLE - self.total_basis_points()
     }
@@ -367,7 +360,6 @@ impl BudgetShares {
     pub fn resolve(budget: MemoryBudget, profile: DeployProfile) -> Self {
         Self::resolve_with_policy(budget, BudgetSharePolicy::for_profile(profile))
     }
-
     pub fn resolve_adaptive(budget: MemoryBudget, profile: DeployProfile) -> Self {
         let policy = BudgetSharePolicy::for_profile_and_budget(profile, budget.resolved_bytes);
         let mut shares = Self::resolve_with_policy(budget, policy);
@@ -378,7 +370,6 @@ impl BudgetShares {
         }
         shares
     }
-
     fn keep_new_rows_of(&mut self, below: &BudgetSharePolicy, limit: u64) {
         let at_limit = |pool: MemoryPool| {
             limit / u64::from(BASIS_POINTS_PER_WHOLE) * u64::from(below.basis_points(pool))
@@ -397,7 +388,6 @@ impl BudgetShares {
         }
         debug_assert!(self.share_bytes(arena) >= floor);
     }
-
     fn resolve_with_policy(budget: MemoryBudget, policy: BudgetSharePolicy) -> Self {
         assert!(
             policy.total_basis_points() > 0,
@@ -408,19 +398,16 @@ impl BudgetShares {
             "invariant: Σ(share fractions) = {} bp exceeds the whole budget ({BASIS_POINTS_PER_WHOLE} bp)",
             policy.total_basis_points()
         );
-
         let budget_bytes = budget.resolved_bytes;
         assert!(
             budget_bytes > 0,
             "invariant: the resolved budget is strictly positive (ADR 0073 §1: no unlimited mode)"
         );
-
         let per_basis_point = budget_bytes / u64::from(BASIS_POINTS_PER_WHOLE);
         let mut share_bytes = [0_u64; MEMORY_POOL_COUNT];
         for pool in MEMORY_POOLS {
             share_bytes[pool.index()] = per_basis_point * u64::from(policy.basis_points(pool));
         }
-
         let shares = Self {
             budget_bytes,
             policy,
@@ -435,37 +422,29 @@ impl BudgetShares {
             shares.total_share_bytes() > 0 || budget_bytes < u64::from(BASIS_POINTS_PER_WHOLE),
             "invariant: a budget of {budget_bytes} bytes must reach the pools"
         );
-
         shares
     }
-
     pub fn budget_bytes(&self) -> u64 {
         self.budget_bytes
     }
-
     pub fn policy(&self) -> BudgetSharePolicy {
         self.policy
     }
-
     pub fn share_bytes(&self, pool: MemoryPool) -> u64 {
         self.share_bytes[pool.index()]
     }
-
     pub fn total_share_bytes(&self) -> u64 {
         self.share_bytes.iter().sum()
     }
-
     pub fn page_cache_slots(&self) -> usize {
         let slots = self.share_bytes(MemoryPool::PageCache) / PAGE_CACHE_PAGE_SIZE_BYTES;
         usize::try_from(slots)
             .unwrap_or(usize::MAX)
             .max(MIN_CACHE_CAPACITY)
     }
-
     pub fn blob_cache_l1_bytes(&self) -> usize {
         usize::try_from(self.share_bytes(MemoryPool::BlobCacheL1)).unwrap_or(usize::MAX)
     }
-
     pub fn log_once(&self) {
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
@@ -548,7 +527,6 @@ impl MemoryAccounting {
     pub fn new(budget: MemoryBudget, profile: DeployProfile) -> Self {
         Self::from_shares(budget, BudgetShares::resolve(budget, profile))
     }
-
     pub fn from_shares(budget: MemoryBudget, shares: BudgetShares) -> Self {
         assert_eq!(
             budget.resolved_bytes, shares.budget_bytes,
@@ -602,15 +580,12 @@ impl MemoryAccounting {
     pub fn thread_ledger_guard(&self) -> ThreadLedgerGuard<'_> {
         ThreadLedgerGuard { accounting: self }
     }
-
     pub fn elastic_borrowing_enabled(&self) -> bool {
         self.elastic_borrowing_enabled
     }
-
     pub fn elastic_borrowing_paused(&self) -> bool {
         !self.elastic_borrowing_enabled || self.governor_borrowing_paused.load(Ordering::Relaxed)
     }
-
     pub fn apply_governor_posture(&self, reserve_bp: u64, pause_borrowing: bool) {
         let clamped_bp = reserve_bp.clamp(1_000, 4_000);
         self.governor_reserve_bp
@@ -620,7 +595,6 @@ impl MemoryAccounting {
             Ordering::Relaxed,
         );
     }
-
     pub fn elastic_reserve_bytes(&self) -> u64 {
         const MAX_STANDARD_RESERVE: u64 = 256 * 1024 * 1024;
         const MAX_YIELDING_RESERVE: u64 = 384 * 1024 * 1024;
@@ -638,11 +612,9 @@ impl MemoryAccounting {
             ((u128::from(self.budget.resolved_bytes) * u128::from(reserve_bp)) / 10_000) as u64;
         policy_reserve.max(dynamic_reserve.min(cap))
     }
-
     pub fn floor_bytes(&self, pool: MemoryPool) -> u64 {
         self.share_bytes(pool) / 4
     }
-
     pub fn elastic_ceiling_bytes(&self, pool: MemoryPool) -> u64 {
         let share = self.share_bytes(pool);
         if self.elastic_borrowing_paused() {
@@ -660,11 +632,9 @@ impl MemoryAccounting {
         let elastic_limit = usable_global.saturating_sub(committed_by_others);
         share.max(elastic_limit)
     }
-
     pub fn reclaimable_elastic_bytes(&self, pool: MemoryPool) -> u64 {
         self.used_bytes(pool).saturating_sub(self.share_bytes(pool))
     }
-
     pub fn try_borrow_elastic(&self, pool: MemoryPool, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -699,21 +669,18 @@ impl MemoryAccounting {
     pub fn elastic_accel_bytes(&self) -> u64 {
         self.elastic_accel_bytes.load(Ordering::Relaxed)
     }
-
     pub fn elastic_slab_pool(self: &Arc<Self>) -> Arc<ElasticSlabPool> {
         Arc::clone(
             self.elastic_slab_pool
                 .get_or_init(|| Arc::new(ElasticSlabPool::new(self))),
         )
     }
-
     pub fn elastic_sql_projections(self: &Arc<Self>) -> Arc<ElasticSqlProjectionCache> {
         Arc::clone(
             self.elastic_sql_projections
                 .get_or_init(|| Arc::new(ElasticSqlProjectionCache::new(self.elastic_slab_pool()))),
         )
     }
-
     pub(crate) fn try_reserve_elastic_accel(&self, bytes: u64, cap_bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -767,7 +734,6 @@ impl MemoryAccounting {
         self.observe_total_used(projected_total);
         true
     }
-
     pub(crate) fn release_elastic_accel(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -785,17 +751,14 @@ impl MemoryAccounting {
             "admission committed ledger underflow on elastic accel release"
         );
     }
-
     pub fn elastic_slab_pool_stats(&self) -> Option<ElasticSlabPoolStats> {
         self.elastic_slab_pool.get().map(|pool| pool.stats())
     }
-
     pub fn elastic_sql_projection_stats(&self) -> Option<ElasticSqlProjectionStats> {
         self.elastic_sql_projections
             .get()
             .map(|cache| cache.stats())
     }
-
     pub(crate) fn shed_elastic_accelerators_under_pressure(
         &self,
         quarters: u64,
@@ -823,7 +786,6 @@ impl MemoryAccounting {
         }
         reclaimed
     }
-
     pub fn elastic_snapshot(&self) -> [ElasticPoolSnapshot; MEMORY_POOL_COUNT] {
         MEMORY_POOLS.map(|pool| {
             let share_bytes = self.share_bytes(pool);
@@ -838,19 +800,15 @@ impl MemoryAccounting {
             }
         })
     }
-
     pub fn budget(&self) -> MemoryBudget {
         self.budget
     }
-
     pub fn shares(&self) -> BudgetShares {
         self.shares
     }
-
     pub(crate) fn working_set_quarters(&self) -> u64 {
         self.working_set_quarters.load(Ordering::Relaxed)
     }
-
     pub(crate) fn set_working_set_quarters(&self, quarters: u64) {
         assert!((1..=4).contains(&quarters));
         self.working_set_quarters.store(quarters, Ordering::Relaxed);
@@ -858,11 +816,9 @@ impl MemoryAccounting {
             self.admission_committed_bytes.bump_epoch();
         }
     }
-
     pub(crate) fn working_set_target(&self, ceiling: u64) -> u64 {
         (u128::from(ceiling) * u128::from(self.working_set_quarters()) / 4) as u64
     }
-
     pub fn report(&self, pool: MemoryPool, bytes: u64) {
         let id = self.accounting_id;
         let idx = pool.index();
@@ -874,7 +830,6 @@ impl MemoryAccounting {
         });
         self.used_bytes[idx].store(bytes, Ordering::Relaxed);
     }
-
     pub fn charge(&self, pool: MemoryPool, bytes: u64) {
         self.used_bytes[pool.index()].fetch_add(bytes, Ordering::Relaxed);
         if pool == MemoryPool::QueryBuffers {
@@ -882,7 +837,6 @@ impl MemoryAccounting {
                 .fetch_add(bytes, Ordering::AcqRel);
         }
     }
-
     pub fn release(&self, pool: MemoryPool, bytes: u64) {
         let slot = &self.used_bytes[pool.index()];
         let used = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -894,7 +848,6 @@ impl MemoryAccounting {
                 .fetch_sub(released, Ordering::AcqRel);
         }
     }
-
     pub fn charge_batched(&self, pool: MemoryPool, bytes: u64) {
         if bytes == 0 {
             return;
@@ -929,7 +882,6 @@ impl MemoryAccounting {
             self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
         }
     }
-
     pub fn release_batched(&self, pool: MemoryPool, bytes: u64) {
         if bytes == 0 {
             return;
@@ -964,7 +916,6 @@ impl MemoryAccounting {
             self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
         }
     }
-
     pub fn flush_thread_ledger(&self) -> usize {
         let id = self.accounting_id;
         QUERY_BUFFER_TLS_LEASE.with(|cell| {
@@ -990,7 +941,6 @@ impl MemoryAccounting {
         }
         flushed
     }
-
     pub fn used_bytes_with_local_slack(&self, pool: MemoryPool) -> u64 {
         let global = self.used_bytes(pool);
         let id = self.accounting_id;
@@ -1029,7 +979,6 @@ impl MemoryAccounting {
             self.release(pool, delta.unsigned_abs());
         }
     }
-
     pub(crate) fn reconcile_non_query_admission(&self, bytes: u64) {
         let mut non_query = self.admission_non_query_bytes.lock();
         let old_bytes = *non_query;
@@ -1090,7 +1039,6 @@ impl MemoryAccounting {
         });
         u64::try_from(live as i64).unwrap_or(0)
     }
-
     fn check_query_buffer_releases(&self) {
         let sum = |counter: fn(&QueryBufferStripe) -> &AtomicU64| {
             self.query_buffer_stripes.iter().fold(0u64, |sum, stripe| {
@@ -1123,7 +1071,6 @@ impl MemoryAccounting {
             .released
             .fetch_add(bytes, Ordering::Release);
     }
-
     #[cfg(test)]
     pub(crate) fn tls_query_buffer_leased_bytes(&self) -> u64 {
         let non_query = *self.admission_non_query_bytes.lock();
@@ -1191,7 +1138,6 @@ impl MemoryAccounting {
                 }
             }
         }
-
         let budget = self.budget.resolved_bytes;
         let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
         loop {
@@ -1216,7 +1162,6 @@ impl MemoryAccounting {
             }
         }
     }
-
     pub(crate) fn try_reserve_mutation_growth(&self, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -1291,7 +1236,6 @@ impl MemoryAccounting {
             .0
             .return_query_buffer_bytes(bytes);
     }
-
     pub fn used_bytes(&self, pool: MemoryPool) -> u64 {
         let base = self.used_bytes[pool.index()].load(Ordering::Relaxed);
         if pool == MemoryPool::QueryBuffers {
@@ -1301,7 +1245,6 @@ impl MemoryAccounting {
             base
         }
     }
-
     pub fn share_bytes(&self, pool: MemoryPool) -> u64 {
         self.shares.share_bytes(pool)
     }
@@ -1309,18 +1252,15 @@ impl MemoryAccounting {
     pub(crate) fn admission_committed_bytes(&self) -> u64 {
         self.admission_committed_bytes.load(Ordering::Acquire)
     }
-
     pub fn total_used_bytes(&self) -> u64 {
         MEMORY_POOLS.iter().map(|pool| self.used_bytes(*pool)).fold(
             self.elastic_accel_bytes.load(Ordering::Relaxed),
             u64::saturating_add,
         )
     }
-
     pub fn total_share_bytes(&self) -> u64 {
         self.shares.total_share_bytes()
     }
-
     pub fn snapshot(&self) -> [PoolUsage; MEMORY_POOL_COUNT] {
         MEMORY_POOLS.map(|pool| PoolUsage {
             pool,
@@ -1328,7 +1268,6 @@ impl MemoryAccounting {
             used_bytes: self.used_bytes(pool),
         })
     }
-
     pub fn observe_total_used(&self, total: u64) {
         let mut current = self.high_water_bytes.load(Ordering::Relaxed);
         while total > current {
@@ -1343,18 +1282,15 @@ impl MemoryAccounting {
             }
         }
     }
-
     pub fn record_admission_denied(&self) {
         self.admissions_denied.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_pressure_reclamation(&self, reclaimed_bytes: u64) {
         self.pressure_reclamations_triggered
             .fetch_add(1, Ordering::Relaxed);
         self.pressure_bytes_reclaimed
             .fetch_add(reclaimed_bytes, Ordering::Relaxed);
     }
-
     pub fn enforcement_snapshot(&self) -> MemoryEnforcementSnapshot {
         MemoryEnforcementSnapshot {
             admissions_denied: self.admissions_denied.load(Ordering::Relaxed),
@@ -1372,24 +1308,20 @@ mod tests {
     use super::*;
     use crate::storage::memory_budget::MemoryBudgetSource;
     use proptest::prelude::*;
-
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
-
     const PROFILES: [DeployProfile; 4] = [
         DeployProfile::Embedded,
         DeployProfile::Serverless,
         DeployProfile::PrimaryReplica,
         DeployProfile::Cluster,
     ];
-
     fn budget(bytes: u64) -> MemoryBudget {
         MemoryBudget {
             resolved_bytes: bytes,
             source: MemoryBudgetSource::Config,
         }
     }
-
     #[test]
     fn every_policy_claims_at_most_the_whole_budget() {
         for profile in PROFILES {
@@ -1403,7 +1335,6 @@ mod tests {
             assert!(policy.reserve_basis_points() > 0);
         }
     }
-
     #[test]
     fn sum_of_shares_never_exceeds_the_budget() {
         let budgets = [
@@ -1423,7 +1354,6 @@ mod tests {
             u64::MAX / 2,
             u64::MAX,
         ];
-
         for profile in PROFILES {
             for bytes in budgets {
                 let shares = BudgetShares::resolve(budget(bytes), profile);
@@ -1440,7 +1370,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn sum_of_shares_never_exceeds_the_budget_across_a_dense_sweep() {
         for profile in PROFILES {
@@ -1455,13 +1384,11 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn doubling_the_budget_doubles_the_page_cache_slots_and_the_blob_l1_ceiling() {
         for profile in PROFILES {
             let base = BudgetShares::resolve(budget(GIB), profile);
             let doubled = BudgetShares::resolve(budget(2 * GIB), profile);
-
             assert_eq!(doubled.page_cache_slots(), base.page_cache_slots() * 2);
             assert_eq!(
                 doubled.blob_cache_l1_bytes(),
@@ -1473,7 +1400,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn page_cache_slots_are_the_share_divided_by_the_fixed_page_size() {
         let shares = BudgetShares::resolve(budget(10 * GIB), DeployProfile::Embedded);
@@ -1481,7 +1407,6 @@ mod tests {
         assert_eq!(shares.page_cache_slots() as u64, expected);
         assert_eq!(PAGE_CACHE_PAGE_SIZE_BYTES, 16 * 1024);
     }
-
     #[test]
     fn a_budget_too_small_to_fill_a_slot_still_yields_a_usable_page_cache() {
         let shares = BudgetShares::resolve(budget(1), DeployProfile::Serverless);
@@ -1489,12 +1414,10 @@ mod tests {
         assert_eq!(shares.page_cache_slots(), MIN_CACHE_CAPACITY);
         assert_eq!(shares.blob_cache_l1_bytes(), 0);
     }
-
     #[test]
     fn serverless_shrinks_the_caches_relative_to_the_server_profiles() {
         let serverless = BudgetShares::resolve(budget(GIB), DeployProfile::Serverless);
         let embedded = BudgetShares::resolve(budget(GIB), DeployProfile::Embedded);
-
         assert!(serverless.page_cache_slots() < embedded.page_cache_slots());
         assert!(serverless.blob_cache_l1_bytes() < embedded.blob_cache_l1_bytes());
         assert!(serverless.total_share_bytes() < embedded.total_share_bytes());
@@ -1503,7 +1426,6 @@ mod tests {
             embedded.share_bytes(MemoryPool::SegmentArena)
         );
     }
-
     #[test]
     fn the_serverless_default_budget_produces_a_bounded_blob_l1() {
         let shares = BudgetShares::resolve(
@@ -1516,7 +1438,6 @@ mod tests {
             shares.blob_cache_l1_bytes()
         );
     }
-
     #[test]
     fn pool_labels_are_stable_and_unique() {
         let labels: Vec<&str> = MEMORY_POOLS.iter().map(|pool| pool.as_str()).collect();
@@ -1533,31 +1454,25 @@ mod tests {
         );
         let unique: std::collections::HashSet<_> = labels.iter().collect();
         assert_eq!(unique.len(), MEMORY_POOL_COUNT);
-
         for (position, pool) in MEMORY_POOLS.iter().enumerate() {
             assert_eq!(pool.index(), position);
         }
     }
-
     #[test]
     fn accounting_charges_releases_and_totals_across_pools() {
         let accounting = MemoryAccounting::new(budget(GIB), DeployProfile::Embedded);
         assert_eq!(accounting.total_used_bytes(), 0);
-
         accounting.charge(MemoryPool::SegmentArena, 4_096);
         accounting.charge(MemoryPool::SegmentArena, 1_024);
         accounting.charge(MemoryPool::WalBuffers, 64);
         assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 5_120);
         assert_eq!(accounting.total_used_bytes(), 5_184);
-
         accounting.release(MemoryPool::SegmentArena, 1_024);
         assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 4_096);
-
         accounting.report(MemoryPool::SegmentArena, 42);
         assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 42);
         assert_eq!(accounting.total_used_bytes(), 106);
     }
-
     #[test]
     fn charged_query_buffers_count_towards_admission() {
         let accounting = MemoryAccounting::new(budget(64 * MIB), DeployProfile::Embedded);
@@ -1569,7 +1484,6 @@ mod tests {
         accounting.release_query_buffer(64 * MIB);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
     }
-
     #[test]
     fn releasing_more_than_charged_saturates_instead_of_wrapping() {
         let accounting = MemoryAccounting::new(budget(GIB), DeployProfile::Embedded);
@@ -1577,12 +1491,10 @@ mod tests {
         accounting.release(MemoryPool::IndexMemory, 1_000);
         assert_eq!(accounting.used_bytes(MemoryPool::IndexMemory), 0);
     }
-
     #[test]
     fn a_snapshot_carries_every_pool_with_its_share_and_usage() {
         let accounting = MemoryAccounting::new(budget(4 * GIB), DeployProfile::Cluster);
         accounting.report(MemoryPool::PageCache, 777);
-
         let snapshot = accounting.snapshot();
         assert_eq!(snapshot.len(), MEMORY_POOL_COUNT);
         assert_eq!(snapshot[0].pool, MemoryPool::PageCache);
@@ -1597,14 +1509,12 @@ mod tests {
         );
         assert!(accounting.total_share_bytes() <= accounting.budget().resolved_bytes);
     }
-
     #[test]
     fn elastic_borrowing_uses_idle_sibling_capacity_while_protecting_floors_and_reserve() {
         let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
         assert!(accounting.elastic_borrowing_enabled());
         let reserve = accounting.elastic_reserve_bytes();
         assert_eq!(reserve, (1 * GIB) / 5);
-
         let seg_share = accounting.share_bytes(MemoryPool::SegmentArena);
         let seg_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
         assert!(seg_ceiling > seg_share);
@@ -1626,7 +1536,6 @@ mod tests {
         let huge = 1 * GIB;
         assert!(!accounting.try_borrow_elastic(MemoryPool::PageCache, huge));
     }
-
     #[test]
     fn serverless_profile_disables_elastic_borrowing() {
         let accounting = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
@@ -1639,13 +1548,11 @@ mod tests {
             assert!(!accounting.try_borrow_elastic(pool, 4096));
         }
     }
-
     #[test]
     fn large_node_caps_elastic_reserve_at_256_mib() {
         let accounting = MemoryAccounting::new(budget(4 * GIB), DeployProfile::Cluster);
         assert_eq!(accounting.elastic_reserve_bytes(), 256 * MIB);
     }
-
     #[test]
     fn governor_posture_expands_greedy_ceiling_and_pauses_under_yielding_pressure() {
         let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
@@ -1667,13 +1574,11 @@ mod tests {
         assert!(sl.elastic_borrowing_paused());
         assert!(!sl.try_borrow_elastic(MemoryPool::SegmentArena, 4096));
     }
-
     #[test]
     fn padded_atomics_are_128_byte_aligned() {
         assert_eq!(std::mem::align_of::<PaddedAtomicU64>(), 128);
         assert!(std::mem::size_of::<PaddedAtomicU64>() >= 128);
     }
-
     #[test]
     fn thread_ledger_slack_batches_small_deltas_and_flushes_at_1_mib_or_guard_drop() {
         let accounting = MemoryAccounting::new(budget(GIB), DeployProfile::Embedded);
@@ -1682,7 +1587,6 @@ mod tests {
             THREAD_LEDGER_SLACK_BYTES
         );
         assert_eq!(accounting.ledger_flushes_total(), 0);
-
         {
             let _guard = accounting.thread_ledger_guard();
             for _ in 0..2_000 {
@@ -1704,21 +1608,18 @@ mod tests {
             accounting.charge_batched(MemoryPool::SegmentArena, 128 * 1024);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
         }
-
         assert_eq!(accounting.ledger_flushes_total(), 2);
         assert_eq!(
             accounting.used_bytes(MemoryPool::SegmentArena),
             MIB + 128 * 1024
         );
     }
-
     #[test]
     fn thread_ledger_slack_disabled_on_serverless_and_accurate_under_multithread_stress() {
         let sl = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
         assert_eq!(sl.effective_ledger_slack_bytes(), 0);
         sl.charge_batched(MemoryPool::QueryBuffers, 4096);
         assert_eq!(sl.used_bytes(MemoryPool::QueryBuffers), 4096);
-
         let accounting =
             std::sync::Arc::new(MemoryAccounting::new(budget(GIB), DeployProfile::Cluster));
         let mut handles = Vec::new();
@@ -1745,13 +1646,11 @@ mod tests {
             accounting.ledger_flushes_total()
         );
     }
-
     #[test]
     fn big_ram_adaptive_policy_scales_page_cache_to_65_pct_while_preserving_sum_le_budget() {
         let pi = BudgetShares::resolve_adaptive(budget(3 * GIB), DeployProfile::Cluster);
         assert_eq!(pi.policy().basis_points(MemoryPool::PageCache), 2_000);
         assert!(pi.total_share_bytes() <= 3 * GIB);
-
         let sl = BudgetShares::resolve_adaptive(budget(256 * MIB), DeployProfile::Serverless);
         assert_eq!(sl.policy().basis_points(MemoryPool::PageCache), 250);
         assert!(sl.total_share_bytes() <= 256 * MIB);
@@ -1771,7 +1670,6 @@ mod tests {
             assert!(shares.total_share_bytes() <= big);
         }
     }
-
     #[test]
     fn more_memory_never_leaves_less_for_new_rows_pages_or_queries() {
         let pools = [
@@ -1797,7 +1695,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn adaptive_transfers_preserve_the_reserve_at_byte_boundaries() {
         for boundary in [
@@ -1838,7 +1735,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn only_budgets_just_above_a_limit_move_memory_to_new_rows() {
         let shares = |mib: u64| {
@@ -1858,7 +1754,6 @@ mod tests {
         assert_eq!(shares(32 * 1024), [0, 0, 655, 0, 0, -655]);
         assert_eq!(shares(64 * 1024), [0; MEMORY_POOL_COUNT]);
     }
-
     proptest::proptest! {
         #[test]
         fn randomized_accounting_sequences_never_underflow_or_exceed_when_admitted(
@@ -1866,7 +1761,6 @@ mod tests {
         ) {
             let accounting = MemoryAccounting::new(budget(64 * MIB), DeployProfile::Embedded);
             let budget = accounting.budget().resolved_bytes;
-
             for (pool_idx, op, bytes) in ops {
                 let pool = MEMORY_POOLS[pool_idx];
                 match op {
@@ -1878,13 +1772,11 @@ mod tests {
                     1 => accounting.release(pool, bytes),
                     _ => accounting.report(pool, accounting.used_bytes(pool).saturating_sub(bytes)),
                 }
-
                 prop_assert!(accounting.used_bytes(pool) <= budget);
                 prop_assert!(accounting.total_used_bytes() <= budget);
             }
         }
     }
-
     #[test]
     fn elastic_accel_integrates_exact_once_with_authoritative_admission_ledger() {
         let acc = MemoryAccounting::new(budget(GIB), DeployProfile::Cluster);
@@ -1915,7 +1807,6 @@ mod tests {
         assert_eq!(acc.total_used_bytes(), 0);
         assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
     }
-
     #[test]
     fn lockfree_query_buffer_charge_never_blocks_on_non_query_mutex_and_stays_exact() {
         let acc = Arc::new(MemoryAccounting::new(
@@ -1944,7 +1835,6 @@ mod tests {
         let budget_bytes = tight.budget().resolved_bytes;
         let max_observed = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
-
         for _ in 0..12 {
             let a = Arc::clone(&tight);
             let peak = Arc::clone(&max_observed);
@@ -1990,7 +1880,6 @@ mod tests {
             h.join().expect("");
         }
         tight.reconcile_non_query_admission(0);
-
         assert!(
             max_observed.load(Ordering::Acquire) <= budget_bytes,
             "{} {budget_bytes}",
@@ -2001,7 +1890,6 @@ mod tests {
         assert_eq!(tight.admission_committed_bytes.load(Ordering::Acquire), 0);
         assert_eq!(tight.total_used_bytes(), 0);
     }
-
     #[test]
     fn b380_buffers_moving_between_threads_are_not_double_releases() {
         let accounting = Arc::new(MemoryAccounting::new(
@@ -2045,7 +1933,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn b380_double_release_is_counted_and_does_not_stop_the_server() {
         let accounting = MemoryAccounting::new(budget(1024 * 1024 * 1024), DeployProfile::Cluster);
@@ -2059,12 +1946,10 @@ mod tests {
         accounting.record_query_buffer_release(4096);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(over_released(), 0);
-
         accounting.record_query_buffer_release(4096);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(over_released(), 4096);
     }
-
     #[test]
     fn b105_tls_query_buffer_lease_scales_and_bypasses_tight_budgets() {
         const MIB: u64 = 1024 * 1024;
@@ -2126,7 +2011,6 @@ mod tests {
             large.tls_query_buffer_leased_bytes(),
             TLS_QUERY_BUFFER_LEASE_BYTES
         );
-
         large.reconcile_non_query_admission(800 * MIB);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
@@ -2142,7 +2026,6 @@ mod tests {
             large.tls_query_buffer_leased_bytes(),
             TLS_QUERY_BUFFER_LEASE_BYTES
         );
-
         large.set_working_set_quarters(3);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);

@@ -26,9 +26,7 @@ fn dollar_secret_payload_lands_as_typed_function_call() {
         Filter::CompareExpr { lhs, rhs, .. } => (lhs, rhs),
         other => panic!("{other:?}"),
     };
-
     assert!(matches!(lhs, Expr::Column { .. }));
-
     let (name, args) = match rhs {
         Expr::FunctionCall { name, args, .. } => (name, args),
         other => panic!("{other:?}"),
@@ -140,7 +138,6 @@ fn set_config_attacker_value_does_not_alter_predicate_at_parse() {
         .expect_err("$-reference on RHS of SET CONFIG must be rejected");
     let parsed =
         parser::parse("SELECT 1 FROM users WHERE 'normal_id' = $config.my.attack").expect("");
-
     let where_filter = match parsed.query {
         QueryExpr::Table(table) => table.filter.clone().expect(""),
         ref other => panic!("{other:?}"),
@@ -149,7 +146,6 @@ fn set_config_attacker_value_does_not_alter_predicate_at_parse() {
         Filter::CompareExpr { rhs, .. } => rhs,
         other => panic!("{other:?}"),
     };
-
     match rhs_expr {
         Expr::FunctionCall { name, args, .. } => {
             assert!(

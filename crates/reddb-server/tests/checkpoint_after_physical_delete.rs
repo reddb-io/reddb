@@ -25,7 +25,6 @@ unsafe impl GlobalAlloc for TrackedAllocator {
         }
         pointer
     }
-
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
@@ -33,11 +32,9 @@ unsafe impl GlobalAlloc for TrackedAllocator {
         }
         pointer
     }
-
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
     }
-
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let replacement = unsafe { System.realloc(pointer, layout, size) };
         if !replacement.is_null() {
@@ -80,7 +77,6 @@ fn physical_delete_checkpoint_does_not_reencode_wide_survivors() {
             .expect(""),
         [EntityId::new(1), EntityId::new(64), EntityId::new(128)]
     );
-
     ALLOCATED.store(0, Ordering::Relaxed);
     TRACK.store(true, Ordering::Relaxed);
     let checkpoint = store.persist();

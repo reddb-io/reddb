@@ -51,29 +51,24 @@ fn declares_fn(text: &str, name: &str) -> bool {
 fn rql_crate_owns_the_query_front_end() {
     let root = repo_root();
     let src = root.join("crates/reddb-rql/src");
-
     let lexer_rs = read(src.join("lexer.rs"));
     for name in ["Token", "Spanned", "LexerError"] {
         assert!(declares_type(&lexer_rs, name));
     }
     assert!(declares_type(&lexer_rs, "Lexer"));
-
     let error_rs = read(src.join("parser/error.rs"));
     for name in ["ParseErrorKind", "SafeTokenDisplay"] {
         assert!(declares_type(&error_rs, name));
     }
-
     let core_rs = read(src.join("core.rs"));
     assert!(declares_type(&core_rs, "QueryExpr"));
     let ast_rs = read(src.join("ast.rs"));
     assert!(declares_type(&ast_rs, "ExprSubquery"));
-
     let sql_rs = read(src.join("sql.rs"));
     for name in ["SqlCommand", "FrontendStatement"] {
         assert!(declares_type(&sql_rs, name));
     }
     assert!(declares_fn(&sql_rs, "parse_frontend"));
-
     let analyzer_rs = read(src.join("analyzer.rs"));
     for name in [
         "analyze_create_table",
@@ -82,18 +77,15 @@ fn rql_crate_owns_the_query_front_end() {
     ] {
         assert!(declares_fn(&analyzer_rs, name));
     }
-
     let typing_rs = read(src.join("expr_typing.rs"));
     for name in ["TypedExpr", "TypedExprKind"] {
         assert!(declares_type(&typing_rs, name));
     }
     assert!(declares_fn(&typing_rs, "type_expr"));
-
     let lowering_rs = read(src.join("sql_lowering.rs"));
     for name in ["filter_to_expr", "expr_to_filter"] {
         assert!(declares_fn(&lowering_rs, name));
     }
-
     let filter_rank_rs = read(src.join("optimizer/filter_rank.rs"));
     for name in ["FilterRanker", "RankedFilter", "RankingConfig"] {
         assert!(declares_type(&filter_rank_rs, name));
@@ -138,12 +130,10 @@ fn server_must_not_redeclare_the_query_front_end() {
         "filter_to_expr",
         "expr_to_filter",
     ];
-
     for path in rust_files_under(&server_src) {
         let raw = read(&path);
         let text = non_test_source(&raw);
         let rel = path.strip_prefix(&root).unwrap_or(path.as_path());
-
         for name in TYPE_NAMES {
             assert!(!declares_type(text, name));
         }
@@ -176,7 +166,6 @@ fn server_has_no_query_front_end_shims() {
     ] {
         assert!(!query.join(shim).exists());
     }
-
     let retired_modules = [
         "analyzer",
         "ast",
@@ -225,7 +214,6 @@ fn server_has_no_query_front_end_shims() {
         }
     }
     assert!(violations.is_empty());
-
     let query_mod = read(query.join("mod.rs"));
     for retired_module in retired_modules {
         assert!(!query_mod.contains(&format!("pub mod {retired_module};")));

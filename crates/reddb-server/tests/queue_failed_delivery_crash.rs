@@ -85,7 +85,6 @@ fn child(path: &Path, case: Case) -> ! {
     }
     exec(&rt, "QUEUE PUSH jobs 'job'");
     rt.checkpoint().expect("");
-
     let mut delivery = read(&rt, "workers").expect("");
     for number in 2..=case.delivered {
         nack(&rt, &delivery, "");
@@ -179,7 +178,6 @@ fn counts_every_delivery_once(test: &str, case: Case) {
     std::fs::create_dir(&original).expect("");
     let path = original.join("queues.rdb");
     let before = run_and_kill(test, &path);
-
     let cuts: Vec<_> = record_starts(&path)
         .into_iter()
         .filter(|start| *start >= before)

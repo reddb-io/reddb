@@ -105,7 +105,6 @@ fn term_fence(term: u64) -> TermFence<MemoryTermStore> {
 fn stale_term_record_is_fenced_at_the_apply_boundary() {
     let new_term = induce_failover_to_new_term(5, 42);
     assert_eq!(new_term, 6);
-
     let (db, path) = open_replica_db("apply");
     let applier = LogicalChangeApplier::new(0);
     assert_eq!(
@@ -137,7 +136,6 @@ fn stale_term_record_is_fenced_at_the_apply_boundary() {
         .apply(&db, &change_record(3, new_term, b"c"), ApplyMode::Replica)
         .expect("");
     assert_eq!(applier.last_applied_lsn(), 3);
-
     let _ = std::fs::remove_file(path);
 }
 
@@ -245,6 +243,5 @@ fn returning_ex_primary_is_fenced_everywhere_then_admitted_after_resync() {
         .apply(&db, &change_record(2, new_term, b"y"), ApplyMode::Replica)
         .expect("");
     assert_eq!(applier.last_applied_lsn(), 2);
-
     let _ = std::fs::remove_file(path);
 }

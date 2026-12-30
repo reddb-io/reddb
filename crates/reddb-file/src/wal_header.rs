@@ -40,7 +40,6 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
         &header[0..4] != WAL_FILE_MAGIC,
         io::Error::new(io::ErrorKind::InvalidData, "Invalid WAL magic bytes",)
     );
-
     let version = header[4];
     crate::bail_if!(
         version != WAL_FILE_VERSION
@@ -51,7 +50,6 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
             format!("Unsupported WAL version: {version}"),
         )
     );
-
     Ok(WalFileHeader {
         version,
         marked: version == WAL_FILE_VERSION_V4 && header[MARKED_BYTE] == 1,
@@ -109,7 +107,6 @@ pub fn next_main_wal_segment_boundary(pos: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn a_log_without_room_for_a_record_is_empty() {
         let header = encode_marked_wal_file_header();
@@ -123,7 +120,6 @@ mod tests {
             assert!(read_wal_file_header(&mut &damaged[..]).is_err());
         }
     }
-
     #[test]
     fn wal_file_header_encodes_current_version() {
         let header = encode_wal_file_header();
@@ -134,7 +130,6 @@ mod tests {
             WAL_FILE_VERSION
         );
     }
-
     #[test]
     fn wal_file_header_accepts_legacy_v2() {
         let mut header = encode_wal_file_header();
@@ -144,7 +139,6 @@ mod tests {
             WAL_FILE_VERSION_V2
         );
     }
-
     #[test]
     fn wal_file_header_rejects_bad_magic_and_version() {
         let mut bad_magic = encode_wal_file_header();
@@ -153,7 +147,6 @@ mod tests {
             decode_wal_file_header(&bad_magic).unwrap_err().to_string(),
             "Invalid WAL magic bytes"
         );
-
         let mut bad_version = encode_wal_file_header();
         bad_version[4] = 99;
         assert_eq!(
@@ -163,7 +156,6 @@ mod tests {
             "Unsupported WAL version: 99"
         );
     }
-
     #[test]
     fn main_wal_segment_boundary_rounds_strictly_above_position() {
         assert_eq!(next_main_wal_segment_boundary(0), MAIN_WAL_SEGMENT_BYTES);
@@ -181,7 +173,6 @@ mod tests {
             2 * MAIN_WAL_SEGMENT_BYTES
         );
     }
-
     #[test]
     fn hardware_tuned_prealloc_wal_size_scales_cap_without_bloating_initial_tier() {
         assert_eq!(

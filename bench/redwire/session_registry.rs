@@ -113,7 +113,6 @@ async fn measure(config: Value) -> Value {
         .await;
         sockets.push((worker_id, socket));
     }
-
     let warmup = Duration::from_secs(config["warmup_s"].as_u64().unwrap());
     let duration = Duration::from_secs(config["measure_s"].as_u64().unwrap());
     let start = Instant::now() + warmup;

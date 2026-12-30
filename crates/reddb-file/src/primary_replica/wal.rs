@@ -22,7 +22,6 @@ impl PrimaryWalAppendCache {
     pub fn new() -> Self {
         Self { active: None }
     }
-
     pub fn sync_active(&mut self) -> RdbFileResult<()> {
         if let Some(open) = self.active.as_mut() {
             if open.dirty {
@@ -32,7 +31,6 @@ impl PrimaryWalAppendCache {
         }
         Ok(())
     }
-
     pub fn clear(&mut self) {
         if let Some(open) = self.active.as_mut() {
             if open.dirty {
@@ -209,20 +207,16 @@ impl PrimaryReplicaWalRecord {
 
 impl PrimaryReplicaFilePlan {
     pub const WAL_APPEND_BATCH_LIMIT: usize = 512;
-
     pub fn append_wal_record(&self, lsn: u64, payload: &[u8]) -> RdbFileResult<PathBuf> {
         self.append_wal_records(&[(lsn, payload)])?;
         Ok(self.wal_segment_path(lsn))
     }
-
     pub fn append_wal_records(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
         self.append_wal_records_with_sync(records, true)
     }
-
     pub fn append_wal_records_buffered(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
         self.append_wal_records_with_sync(records, false)
     }
-
     fn append_wal_records_with_sync(
         &self,
         records: &[(u64, &[u8])],
@@ -237,7 +231,6 @@ impl PrimaryReplicaFilePlan {
         }
         Ok(())
     }
-
     fn append_segment_records(&self, group: &[(u64, &[u8])], sync: bool) -> RdbFileResult<()> {
         let first = group[0].0;
         let segment_index = self.wal_segment_index(first);
@@ -481,7 +474,6 @@ impl PrimaryReplicaFilePlan {
             }
         }
     }
-
     pub fn catchup_mode(&self, available_from_lsn: u64, replica_lsn: u64) -> ReplicaCatchupMode {
         if self
             .retention
@@ -492,7 +484,6 @@ impl PrimaryReplicaFilePlan {
             ReplicaCatchupMode::BaseBackupThenWal
         }
     }
-
     pub fn catchup_mode_with_basebackups(
         &self,
         available_from_lsn: u64,
@@ -514,7 +505,6 @@ impl PrimaryReplicaFilePlan {
             ReplicaCatchupMode::Reclone
         }
     }
-
     pub fn select_basebackup_for_catchup<'a>(
         &self,
         available_from_lsn: u64,
@@ -526,7 +516,6 @@ impl PrimaryReplicaFilePlan {
             .filter(|manifest| manifest.checkpoint_lsn >= available_from_lsn)
             .max_by_key(|manifest| manifest.checkpoint_lsn)
     }
-
     pub fn plan_wal_retention(
         &self,
         slots: &ReplicationSlotCatalog,
@@ -534,7 +523,6 @@ impl PrimaryReplicaFilePlan {
     ) -> RdbFileResult<WalRetentionPlan> {
         self.plan_wal_retention_with_fork_lsns(slots, &[], current_lsn)
     }
-
     pub fn plan_wal_retention_with_fork_lsns(
         &self,
         slots: &ReplicationSlotCatalog,
@@ -557,11 +545,9 @@ impl PrimaryReplicaFilePlan {
         let mut removable_bytes = 0u64;
         let mut removable_segments: Vec<(u64, PathBuf, u64)> = Vec::new();
         let segments = self.existing_wal_segments()?;
-
         for (_, _, bytes) in &segments {
             retained_bytes_before_prune = retained_bytes_before_prune.saturating_add(*bytes);
         }
-
         for (segment_index, path, bytes) in &segments {
             if *segment_index >= keep_from_segment {
                 continue;
@@ -572,7 +558,6 @@ impl PrimaryReplicaFilePlan {
             removable_bytes = removable_bytes.saturating_add(*bytes);
             removable_segments.push((*segment_index, path.clone(), *bytes));
         }
-
         if self.retention.max_bytes > 0 {
             let mut retained_after_prune =
                 retained_bytes_before_prune.saturating_sub(removable_bytes);
@@ -608,7 +593,6 @@ impl PrimaryReplicaFilePlan {
                 .collect(),
         })
     }
-
     pub fn prune_wal_segments(
         &self,
         slots: &ReplicationSlotCatalog,
@@ -616,7 +600,6 @@ impl PrimaryReplicaFilePlan {
     ) -> RdbFileResult<WalPruneResult> {
         self.prune_wal_segments_with_fork_lsns(slots, &[], current_lsn)
     }
-
     pub fn prune_wal_segments_with_fork_lsns(
         &self,
         slots: &ReplicationSlotCatalog,
@@ -653,14 +636,12 @@ impl PrimaryReplicaFilePlan {
             removed_segments,
         })
     }
-
     pub fn wal_bytes_on_disk(&self) -> RdbFileResult<u64> {
         Ok(self
             .existing_wal_segments()?
             .into_iter()
             .fold(0u64, |total, (_, _, bytes)| total.saturating_add(bytes)))
     }
-
     fn existing_wal_segments(&self) -> RdbFileResult<Vec<(u64, PathBuf, u64)>> {
         let wal_dir = self.wal_dir();
         let entries = match fs::read_dir(&wal_dir) {
@@ -688,7 +669,6 @@ impl PrimaryReplicaFilePlan {
         segments.sort_by_key(|(segment_index, _, _)| *segment_index);
         Ok(segments)
     }
-
     fn wal_segment_released(
         &self,
         segment_index: u64,
@@ -738,7 +718,6 @@ impl PrimaryReplicaWalSegment {
             records: Vec::new(),
         }
     }
-
     pub fn push(&mut self, record: PrimaryReplicaWalRecord) -> RdbFileResult<()> {
         let _payload_len = u32::try_from(record.payload.len()).map_err(|_| {
             RdbFileError::InvalidOperation("primary-replica wal payload too large".into())
@@ -764,15 +743,12 @@ impl PrimaryReplicaWalSegment {
         self.records.push(record);
         Ok(())
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes_atomically(path.as_ref(), &self.encode()?)
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         validate_segment(self)?;
         let mut records = Vec::new();
@@ -788,7 +764,6 @@ impl PrimaryReplicaWalSegment {
                 })?;
             records.extend_from_slice(&encoded);
         }
-
         let mut out = Vec::new();
         out.extend_from_slice(PRIMARY_WAL_SEGMENT_MAGIC);
         put_u16(&mut out, PRIMARY_REPLICA_ARTIFACT_VERSION);
@@ -804,7 +779,6 @@ impl PrimaryReplicaWalSegment {
         put_u32(&mut out, checksum);
         Ok(out)
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         if bytes.len() >= 10 && &bytes[..8] == PRIMARY_WAL_SEGMENT_MAGIC {
             let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
@@ -836,7 +810,6 @@ impl PrimaryReplicaWalSegment {
         let count = take_u64(bytes, &mut cursor, payload_end)? as usize;
         let payload_bytes = take_u64(bytes, &mut cursor, payload_end)?;
         let expected_tail_crc = take_u32(bytes, &mut cursor, payload_end)?;
-
         let mut records = Vec::with_capacity(count);
         let mut previous_frame_crc = 0u32;
         let mut actual_payload_bytes = 0u64;
@@ -981,7 +954,6 @@ fn decode_wal_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn temp_root(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -995,23 +967,19 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         root
     }
-
     #[test]
     fn wal_bytes_on_disk_counts_only_this_timelines_segments() {
         let root = temp_root("wal_bytes");
         let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1));
         assert_eq!(plan.wal_bytes_on_disk().expect(""), 0);
-
         write_bytes_atomically(&plan.wal_segment_path(0), b"abc").expect("");
         write_bytes_atomically(&plan.wal_segment_path(plan.segment_bytes), b"de").expect("");
         write_bytes_atomically(&plan.wal_dir().join("unrelated"), b"extra").expect("");
         let other = PrimaryReplicaFilePlan::new(&root, TimelineId(2));
         write_bytes_atomically(&other.wal_segment_path(0), b"other").expect("");
-
         assert_eq!(plan.wal_bytes_on_disk().expect(""), 5);
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn wal_retention_floor_accounts_for_live_fork_lsns() {
         let root = temp_root("fork_floor");
@@ -1027,7 +995,6 @@ mod tests {
             write_bytes_atomically(&path, &[index as u8]).expect("");
         }
         let catalog = ReplicationSlotCatalog::new(TimelineId(1));
-
         let retention = plan
             .plan_wal_retention_with_fork_lsns(
                 &catalog,
@@ -1035,7 +1002,6 @@ mod tests {
                 5 * plan.segment_bytes,
             )
             .expect("");
-
         assert_eq!(retention.oldest_required_lsn, Some(2 * plan.segment_bytes));
         assert_eq!(retention.retained_bytes_before_prune, 5);
         assert_eq!(retention.retained_bytes_after_prune, 3);
@@ -1045,10 +1011,8 @@ mod tests {
             retention.removable_segments[1],
             plan.wal_segment_path(plan.segment_bytes)
         );
-
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn v2_append_only_redwal_roundtrips_batches_idempotently_and_truncates_torn_tail() {
         let root = temp_root("v2_append_only");
@@ -1098,7 +1062,6 @@ mod tests {
         cache.lock().unwrap().clear();
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn v1_legacy_redwal_remains_decodable_and_appendable() {
         let root = temp_root("v1_compat");
@@ -1113,7 +1076,6 @@ mod tests {
             ))
             .expect("");
         legacy.write_to_path(&path).expect("");
-
         let raw = fs::read(&path).expect("");
         assert_eq!(
             u16::from_le_bytes(raw[8..10].try_into().unwrap()),
@@ -1124,7 +1086,6 @@ mod tests {
         assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[0].payload, b"legacy-v1-rec");
         assert_eq!(decoded.records[1].payload, b"new-rec-2");
-
         let _ = fs::remove_dir_all(root);
     }
 }

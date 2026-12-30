@@ -40,7 +40,6 @@ fn data_artifact_names(dir: &Path) -> Vec<String> {
 fn embedded_runtime_persists_table_data_inside_single_rdb_file() {
     let dir = temp_dir("runtime_single_file");
     let path = dir.path().join("data.rdb");
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -50,21 +49,18 @@ fn embedded_runtime_persists_table_data_inside_single_rdb_file() {
         rt.exec("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')");
         rt.flush().expect("");
     }
-
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(artifact.manifest.snapshot_bytes > 0, true);
     assert!(EmbeddedRdbArtifact::read_snapshot(&artifact)
         .expect("")
         .is_some());
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let rows = rt.exec("SELECT * FROM users");
         assert_eq!(rows.result.records.len(), 2);
         rt.flush().expect("");
     }
-
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
 }
 
@@ -79,7 +75,6 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
         rt.exec("INSERT INTO events (id, body) VALUES (1, 'boot'), (2, 'commit')");
         std::process::exit(0);
     }
-
     let dir = temp_dir("internal_wal_replay");
     let path = dir.path().join("data.rdb");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -101,7 +96,6 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     );
     assert!(artifact.manifest.wal_live_bytes > 0);
     assert!(artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset);
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let check_rows = |rt: &RedDBRuntime| {
         let rows = rt.exec("SELECT id, body FROM events ORDER BY id");
@@ -113,7 +107,6 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     };
     check_rows(&rt);
     rt.flush().expect("");
-
     let checkpointed = EmbeddedRdbArtifact::open(&path).expect("");
     assert_eq!(checkpointed.manifest.wal_live_bytes, 0);
     assert!(checkpointed.manifest.snapshot_bytes > artifact.manifest.snapshot_bytes);
@@ -129,7 +122,6 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
 fn embedded_runtime_checkpoints_expands_and_retries_when_internal_wal_fills() {
     let dir = temp_dir("internal_wal_expand");
     let path = dir.path().join("data.rdb");
-
     EmbeddedRdbArtifact::create(&path).expect("");
     let store =
         UnifiedStore::with_config(UnifiedStoreConfig::default().with_embedded_wal_path(&path));
@@ -150,13 +142,11 @@ fn embedded_runtime_checkpoints_expands_and_retries_when_internal_wal_fills() {
         vec![Value::Blob(body)],
     );
     store.insert_auto("blobs", entity).expect("");
-
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("");
     assert!(artifact.manifest.snapshot_bytes > 0);
     assert!(artifact.manifest.wal_region_bytes > 64 * 1024);
     assert!(artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset);
-
     let frames = EmbeddedRdbArtifact::read_wal_payloads(&artifact).expect("");
     assert!(!frames.is_empty());
 }
@@ -172,7 +162,6 @@ fn a_second_writer_process_cannot_open_an_open_embedded_store() {
             }
         }
     }
-
     let dir = temp_dir("second_writer");
     let path = dir.path().join("data.rdb");
     let run_second_writer = || {
@@ -184,7 +173,6 @@ fn a_second_writer_process_cannot_open_an_open_embedded_store() {
             .output()
             .expect("")
     };
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -192,15 +180,12 @@ fn a_second_writer_process_cannot_open_an_open_embedded_store() {
         .expect("");
         rt.exec("CREATE TABLE t (id INT)");
         rt.exec("INSERT INTO t (id) VALUES (1)");
-
         let output = run_second_writer();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(3));
         assert!(stderr.contains("already open for writing"));
-
         rt.exec("INSERT INTO t (id) VALUES (2)");
     }
-
     #[cfg(unix)]
     assert_eq!(artifact_names(dir.path()), vec!["data.rdb"]);
     let output = run_second_writer();
@@ -221,7 +206,6 @@ fn reopening_an_embedded_store_does_not_grow_its_config() {
             .map(|m| m.query_all(|_| true).len())
             .unwrap_or(0)
     };
-
     let baseline = {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -352,7 +336,6 @@ fn interrupted_first_count_preserves_committed_rows() {
         rt.exec(query);
         panic!();
     }
-
     let dir = temp_dir("interrupted_first_count");
     let seed = dir.path().join("seed.rdb");
     {
@@ -635,7 +618,6 @@ fn a_commit_interrupted_by_a_power_loss_does_not_lock_the_file() {
         if image == after {
             confirmed.push(3);
         }
-
         let dir = temp_dir("interrupted_commit");
         let converted = dir.path().join("converted.rdb");
         fs::write(&converted, &image).expect("");
@@ -643,7 +625,6 @@ fn a_commit_interrupted_by_a_power_loss_does_not_lock_the_file() {
             .unwrap_or_else(|error| panic!("{context} {error}"));
         assert_notes(&rt, &confirmed, &context);
         drop(rt);
-
         let path = dir.path().join("data.rdb");
         fs::write(&path, &image).expect("");
         let rt = RedDBRuntime::with_options(embedded_options(&path))
@@ -670,7 +651,6 @@ fn damage_before_a_complete_commit_is_refused_and_the_file_is_kept() {
         .find(|&at| first[at] != second[at])
         .expect("");
     damaged[inside_second_commit] ^= 0xFF;
-
     type Options = fn(&Path) -> RedDBOptions;
     let read_only: Options = |path| embedded_options(path).with_read_only(true);
     let profiles: [(&str, Options); 3] = [

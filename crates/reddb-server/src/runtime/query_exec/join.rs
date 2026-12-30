@@ -278,7 +278,6 @@ pub(crate) fn execute_runtime_canonical_join_node(
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let tables = runtime_join_table_context(query);
-
     match node.operator.as_str() {
         "filter" | "join" => {
             let mut records = Vec::new();
@@ -594,7 +593,6 @@ impl<'a> JoinGroupOutput<'a> {
                 || !matches!(query.right.as_ref(), QueryExpr::Table(_)),
             RedDBError::query("GROUP BY on joins requires two table inputs")
         );
-
         let group_column = |field: &'a FieldRef| {
             query
                 .group_by
@@ -708,7 +706,6 @@ impl<'a> JoinGroupOutput<'a> {
         }
         Ok(output)
     }
-
     fn column_references(&self) -> impl Iterator<Item = &JoinGroupColumn<'a>> {
         self.keys
             .iter()
@@ -719,7 +716,6 @@ impl<'a> JoinGroupOutput<'a> {
             }))
             .chain(self.having.iter().flat_map(JoinHaving::group_columns))
     }
-
     fn arguments<'b>(
         &'b self,
         visible: &'b [JoinAggregateInput],
@@ -742,11 +738,9 @@ impl Row for JoinAggregateRow<'_> {
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.try_get(field).ok().flatten()
     }
-
     fn regex_cache(&self) -> Option<&RegexCache> {
         Some(self.regex_cache)
     }
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         let Some(&index) = self.fields.get(field) else {
             return Ok(None);
@@ -783,7 +777,6 @@ impl<F: Fn(&FieldRef) -> Option<Value>> Row for JoinConditionRow<F> {
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.try_get(field).ok().flatten()
     }
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         decode_join_value((self.field)(field).unwrap_or(Value::Null), &self.sensitive).map(Some)
     }
@@ -1034,7 +1027,6 @@ fn aggregate_join_records(
             group.state.accumulate(&NativeAggregateHost, slot, value);
         }
     }
-
     let mut records = Vec::with_capacity(if grouped { groups.len() } else { 1 });
     for group in groups.into_values().chain((!grouped).then_some(scalar)) {
         let mut values = Vec::with_capacity(typed_projections.len());
@@ -1303,7 +1295,6 @@ impl SideClassifier<'_> {
             _ => JoinExprSide::MixedOrUnknown,
         }
     }
-
     fn classify_all<'a>(
         &self,
         exprs: impl IntoIterator<Item = &'a Expr>,
@@ -1318,7 +1309,6 @@ impl SideClassifier<'_> {
         }
         side
     }
-
     fn classify(&self, expr: &Expr, depth: u32) -> JoinExprSide {
         use JoinExprSide::*;
         if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
@@ -1562,13 +1552,11 @@ fn try_execute_expression_equi_join(
     };
     let left_query = left_query_holder.as_ref();
     let tables = runtime_join_table_context(query);
-
     let mut left_records =
         execute_runtime_canonical_expr_node(runtime, &join_node.children[0], query.left.as_ref())?;
     let mut right_records =
         execute_runtime_canonical_expr_node(runtime, &join_node.children[1], query.right.as_ref())?;
     prepare_join_side_records(runtime, db, query, &mut left_records, &mut right_records)?;
-
     let (left_tables, right_tables) = ([(tables.0, tables.1)], [(tables.2, tables.3)]);
     let residual = plan.residual_filter.as_ref();
     let handled = execute_runtime_expr_hash_join(
@@ -1600,7 +1588,6 @@ fn try_execute_expression_equi_join(
         },
         output,
     )?;
-
     if handled {
         #[cfg(test)]
         EXPR_EQUI_JOIN_HASH_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
@@ -1646,7 +1633,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
             super::lateral::execute_lateral_join(runtime, &node.children[0], query)?,
         );
     }
-
     let join_type = canonical_join_type(node)?;
     let left_join_field = canonical_join_field(node, "left_field")?;
     let right_join_field = canonical_join_field(node, "right_field")?;
@@ -1655,7 +1641,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
         RedDBError::query("runtime joins currently require a table expression on the left side")
     })?;
     let left_query = left_query_holder.as_ref();
-
     let phase_start = tracing::enabled!(target: "reddb::runtime::join", tracing::Level::TRACE)
         .then(std::time::Instant::now);
     let masked = crate::runtime::masking::any_active_masking();
@@ -1698,7 +1683,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
         &mut left_records,
         &mut right_records,
     )?;
-
     let mut unmatched = Vec::new();
     if matches!(join_type, JoinType::FullOuter)
         && matches!(query.left.as_ref(), QueryExpr::Table(_))
@@ -1742,7 +1726,6 @@ pub(crate) fn execute_runtime_canonical_join_base(
     } else {
         join_strategy
     };
-
     if let Some(start) = phase_start {
         tracing::trace!(
             target: "reddb::runtime::join",
@@ -1894,7 +1877,6 @@ pub(crate) fn project_runtime_join_record_with_db(
     record.edges = source.edges.clone();
     record.paths = source.paths.clone();
     record.vector_results = source.vector_results.clone();
-
     if select_all {
         let any_hidden = source
             .iter_fields()
@@ -1908,7 +1890,6 @@ pub(crate) fn project_runtime_join_record_with_db(
             }
         }
     }
-
     for projection in projections {
         if matches!(projection, Projection::All) {
             continue;
@@ -1964,7 +1945,6 @@ pub(crate) fn project_runtime_join_record_with_db(
         };
         record.set_arc(Arc::from(label), value);
     }
-
     Ok(record)
 }
 
@@ -2101,7 +2081,6 @@ impl<'a> DirectTableJoin<'a> {
         }
         Ok(Some((setup, projections)))
     }
-
     fn resolve_side_col(&self, field: &FieldRef) -> Option<(bool, usize)> {
         let FieldRef::TableColumn { table, column } = field else {
             return None;
@@ -2137,7 +2116,6 @@ impl<'a> DirectTableJoin<'a> {
             _ => None,
         }
     }
-
     fn resolve_proj_col(&self, proj: &Projection) -> Option<(bool, usize)> {
         match proj {
             Projection::Field(field, _) => self.resolve_side_col(field),
@@ -2275,19 +2253,16 @@ fn try_execute_direct_table_radix_join(
     {
         return Ok(None);
     }
-
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let Some((setup, projections)) = DirectTableJoin::prepare(runtime, db, query, false)? else {
         return Ok(None);
     };
-
     #[derive(Clone, Copy)]
     enum OutSrc {
         Left(usize),
         Right(usize),
     }
-
     let (mut left_needed, mut right_needed) = (Vec::new(), Vec::new());
     let mut out_sources = Vec::with_capacity(projections.len());
     let mut out_labels = Vec::with_capacity(projections.len());
@@ -2307,19 +2282,16 @@ fn try_execute_direct_table_radix_join(
             src,
         );
     }
-
     let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = SeededFastBuildHasher::new();
-
     const RADIX_BITS: u32 = 7;
     const PARTITIONS: usize = 1 << RADIX_BITS;
     let (right_count_est, left_count_est) = (setup.right_mgr.count(), setup.left_mgr.count());
     if right_count_est >= u32::MAX as usize || left_count_est >= u32::MAX as usize {
         return Ok(None);
     }
-
     let scan_radix_side = |mgr: &SegmentManager,
                            schema: &Arc<Vec<String>>,
                            key_idx: usize,
@@ -2351,7 +2323,6 @@ fn try_execute_direct_table_radix_join(
         )?;
         Ok(ok.then_some((vals, parts, row_count)))
     };
-
     let Some((right_vals, right_parts, _)) = scan_radix_side(
         &setup.right_mgr,
         &setup.right_schema,
@@ -2372,7 +2343,6 @@ fn try_execute_direct_table_radix_join(
     else {
         return Ok(None);
     };
-
     let out_schema = Arc::new(out_labels);
     let (left_stride, right_stride) = (left_needed.len(), right_needed.len());
     let is_left_outer = matches!(query.join_type, JoinType::LeftOuter);
@@ -2396,10 +2366,8 @@ fn try_execute_direct_table_radix_join(
     let row_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let emitted = AtomicUsize::new(0);
     let (emitted_ref, cancel_ref, cancelled_ref) = (&emitted, &cancel, &cancelled_flag);
-
     let mut worker_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
     let mut total_emitted = 0usize;
-
     std::thread::scope(|scope| {
         let handles: Vec<_> = left_parts
             .chunks(chunk_size)
@@ -2435,7 +2403,6 @@ fn try_execute_direct_table_radix_join(
                         cancelled_ref.load(AtomicOrdering::Acquire)
                             || emitted_ref.fetch_add(256, AtomicOrdering::Relaxed) + 256 > row_limit
                     };
-
                     for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
                         if cancel_ref.is_active()
                             && (cancelled_ref.load(AtomicOrdering::Acquire)
@@ -2495,7 +2462,6 @@ fn try_execute_direct_table_radix_join(
     if cancelled_flag.load(AtomicOrdering::Acquire) {
         cancel.check()?;
     }
-
     crate::runtime::materialization_limit::check("join", total_emitted, row_limit)?;
     let mut records = Vec::with_capacity(total_emitted);
     for mut batch in worker_batches {
@@ -2619,7 +2585,6 @@ impl FastAggAcc {
             FastAggOp::Max => Self::Extremum(None, CompareOp::Gt),
         }
     }
-
     #[inline]
     fn update(&mut self, val: &Value) {
         if val.is_null() {
@@ -2660,7 +2625,6 @@ impl FastAggAcc {
             }
         }
     }
-
     fn finish(self) -> Value {
         match self {
             Self::Count(c) => Value::Integer(c as i64),
@@ -2728,7 +2692,6 @@ fn try_execute_direct_table_join_aggregate(
     {
         return Ok(None);
     }
-
     let mut preds = [Vec::new(), Vec::new()];
     if let Some(filter) = bind_join_filter(db, query)?.as_ref() {
         if !collect_direct_preds(filter, &setup, &mut preds) {
@@ -2736,7 +2699,6 @@ fn try_execute_direct_table_join_aggregate(
         }
     }
     let [left_preds, right_preds] = preds;
-
     let Some(group_cols): Option<Vec<_>> = query
         .group_by
         .iter()
@@ -2754,12 +2716,10 @@ fn try_execute_direct_table_join_aggregate(
         }
     };
     let group_srcs: Vec<ValSrc> = group_cols.iter().copied().map(&mut to_val_src).collect();
-
     enum FastProj {
         GroupKey(usize),
         Agg(usize),
     }
-
     let mut select_items = query
         .return_items
         .iter()
@@ -2767,7 +2727,6 @@ fn try_execute_direct_table_join_aggregate(
     let mut agg_specs: Vec<(FastAggOp, Option<ValSrc>)> = Vec::new();
     let mut out_projs = Vec::with_capacity(projections.len());
     let mut out_labels: Vec<Arc<str>> = Vec::with_capacity(projections.len());
-
     for proj in &projections {
         let item = select_items.next();
         match proj {
@@ -2826,7 +2785,6 @@ fn try_execute_direct_table_join_aggregate(
         }
         out_labels.push(Arc::from(projection_name(proj).as_str()));
     }
-
     let Some(order_srcs): Option<Vec<_>> = query
         .order_by
         .iter()
@@ -2854,7 +2812,6 @@ fn try_execute_direct_table_join_aggregate(
     else {
         return Ok(None);
     };
-
     let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
@@ -2864,7 +2821,6 @@ fn try_execute_direct_table_join_aggregate(
     } else {
         usize::MAX
     };
-
     let right_stride = right_needed.len();
     let right_est = setup.right_mgr.count();
     let mut right_vals = Vec::with_capacity(right_est * right_stride);
@@ -2887,12 +2843,10 @@ fn try_execute_direct_table_join_aggregate(
     )? {
         return Ok(None);
     }
-
     let mut heads: FastHashMap<i64, u32> =
         FastHashMap::with_capacity_and_hasher(right_keys.len(), hasher);
     let mut next = Vec::with_capacity(right_keys.len());
     build_direct_hash_chains(right_keys.iter().copied(), &mut heads, &mut next);
-
     let (grouped, single_group) = (!group_srcs.is_empty(), group_srcs.len() == 1);
     let make_accs = || {
         agg_specs
@@ -2914,7 +2868,6 @@ fn try_execute_direct_table_join_aggregate(
             ValSrc::Right(off) => &right_vals[r_base + off],
         }
     }
-
     if !right_keys.is_empty()
         && !scan_direct_rows(
             &setup.left_mgr,
@@ -2991,7 +2944,6 @@ fn try_execute_direct_table_join_aggregate(
     {
         return Ok(None);
     }
-
     let out_schema = Arc::new(out_labels);
     let materialize = |keys: &[Value], accs: Vec<FastAggAcc>| {
         let finished: Vec<Value> = accs.into_iter().map(FastAggAcc::finish).collect();
@@ -3011,7 +2963,6 @@ fn try_execute_direct_table_join_aggregate(
     } else {
         vec![materialize(&[], scalar_accs)]
     };
-
     if !order_srcs.is_empty() {
         rows.sort_by(|left, right| {
             order_srcs
@@ -3024,7 +2975,6 @@ fn try_execute_direct_table_join_aggregate(
                 .unwrap_or(Ordering::Equal)
         });
     }
-
     Ok(Some(
         rows.into_iter()
             .skip(query.offset.unwrap_or(0) as usize)
@@ -3060,7 +3010,6 @@ fn try_project_join_records_columnar(
     {
         return None;
     }
-
     let find_col = |name: &str| first_cols.iter().position(|c| c.as_ref() == name);
     let find_side = |name: Option<&str>, alias: Option<&str>, table: &str, col: &str| {
         (name == Some(table) || alias == Some(table)).then(|| {
@@ -3072,7 +3021,6 @@ fn try_project_join_records_columnar(
     };
     let mut out_names = Vec::with_capacity(projections.len());
     let mut src_indices = Vec::with_capacity(projections.len());
-
     for proj in projections {
         let src_idx = match proj {
             Projection::Column(col) | Projection::Alias(col, _)
@@ -3106,7 +3054,6 @@ fn try_project_join_records_columnar(
             src_idx,
         );
     }
-
     let out_schema = Arc::new(out_names);
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
@@ -3311,7 +3258,6 @@ mod expression_equi_join_tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
     use std::time::Instant;
-
     #[test]
     fn expression_equi_join_json_extract_text_2000x2000_hash_join_and_nulls() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
@@ -3349,7 +3295,6 @@ mod expression_equi_join_tests {
                 evts.join(", ")
             ));
         }
-
         reset_expr_equi_join_hash_hits();
         let started = Instant::now();
         let res = runtime.exec(

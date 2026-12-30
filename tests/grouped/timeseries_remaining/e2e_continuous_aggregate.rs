@@ -12,7 +12,6 @@ fn register_then_list_surfaces_aggregate() {
             .into(),
     })
     .expect("");
-
     let r = q.exec("SELECT CA_LIST() AS names");
     let names = r.result.records[0].get("names").expect("");
     match names {
@@ -29,7 +28,6 @@ fn state_returns_initial_watermark() {
     let rt = rt();
     let q = &rt;
     q.exec("SELECT CA_REGISTER('ca1', 'metrics', '1h', 'c', 'count', 'v') AS ok");
-
     let r = q.exec("SELECT CA_STATE('ca1') AS st");
     let st = r.result.records[0].get("st").expect("");
     match st {

@@ -61,7 +61,6 @@ fn measure(workers: usize, keys: usize, refresh_ttl: bool, step: i64) {
             .collect();
         (begin.elapsed(), batches)
     });
-
     let mut values = vec![Vec::new(); keys];
     let mut latencies = Vec::with_capacity(OPERATIONS);
     for (lane, samples) in batches.into_iter().enumerate() {

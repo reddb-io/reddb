@@ -27,18 +27,15 @@ fn prepared_bound_string_is_treated_as_literal_not_sql() {
         parameterised.parameter_count,
     )
     .expect("");
-
     let table = match bound {
         QueryExpr::Table(t) => t,
         other => panic!("{:?}", other),
     };
-
     let where_expr = extract_where_expr(&table);
     let (lhs, rhs) = match where_expr {
         Expr::BinaryOp { lhs, rhs, .. } => (lhs, rhs),
         other => panic!("{:?}", other),
     };
-
     assert!(matches!(*lhs, Expr::Column { .. }));
     let bound_value = match *rhs {
         Expr::Literal { value, .. } => value,
@@ -73,7 +70,6 @@ fn rls_policy_body_with_comment_metacharacters_parses_as_literal() {
         QueryExpr::CreatePolicy(p) => p,
         other => panic!("{:?}", other),
     };
-
     let filter: Filter = *policy.using;
     let value = match filter {
         Filter::Compare {
@@ -83,7 +79,6 @@ fn rls_policy_body_with_comment_metacharacters_parses_as_literal() {
         } => value,
         other => panic!("{:?}", other),
     };
-
     let s = match &value {
         Value::Text(s) => s.as_ref(),
         other => panic!("{:?}", other),

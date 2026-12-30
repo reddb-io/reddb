@@ -36,7 +36,6 @@ fn asof_keeps_the_lookup_separate_from_snapshot_and_output_clauses() {
     assert!(matches!(table.as_of, Some(AsOfClause::Snapshot(42))));
     assert!(parse("SELECT asof.value FROM ticks AS asof").is_ok());
     assert!(parse("SELECT asof.value FROM ticks asof WHERE value > 1").is_ok());
-
     let parsed = parse(
         "SELECT t.value, q.value FROM ticks t ASOF LEFT JOIN quotes q
         ON q.metric = t.metric AND q.timestamp <= t.timestamp

@@ -21,11 +21,9 @@ impl RemoteBackend for SplitSnapshotBackend {
     fn name(&self) -> &str {
         "split-snapshot"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         if reddb_file::is_archived_snapshot_key(remote_key)
             && !self.split_once.swap(true, Ordering::AcqRel)
@@ -64,15 +62,12 @@ impl RemoteBackend for SplitSnapshotBackend {
         }
         LocalBackend.upload(local_path, remote_key)
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -159,7 +154,6 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
             "INSERT INTO backup_cut (id,generation,payload) VALUES ({id},1,'baseline-{id}')"
         ));
     }
-
     std::thread::scope(|scope| {
         let backup = scope.spawn(|| runtime.trigger_backup());
         started_rx
@@ -177,7 +171,6 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
         let result = backup.join().expect("").expect("");
         assert!(result.uploaded);
     });
-
     let destination = directory.path().join("restore").join("data.rdb");
     std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
     PointInTimeRecovery::new(backend, &snapshots, &wal)
@@ -264,7 +257,6 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
     assert!(runtime.db().is_paged());
     runtime.exec("CREATE DOCUMENT backup_contract_probe");
     runtime.exec("INSERT INTO backup_contract_probe DOCUMENT VALUES ({\"name\":\"preserved\"})");
-
     let error = runtime
         .trigger_backup()
         .expect_err("a main-file-only backup would lose the collection definition");
@@ -482,7 +474,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         assert_eq!(rows, 2);
         assert!(warning.expect(name).contains("not complete"));
     };
-
     let remote = folder("primary-backups");
     let between = three_backups(&folder("primary"), &remote, ReplicationConfig::primary());
     assert_eq!(restore(&remote, 0, "newest", false).expect(""), (3, None));
@@ -515,7 +506,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     let (rows, warning) = restore(&remote, 0, "unknown", false).expect("");
     assert_eq!(rows, 2);
     assert!(warning.expect("").contains("nobody can say"));
-
     let remote = folder("single-backups");
     let between = three_backups(&folder("single"), &remote, ReplicationConfig::standalone());
     assert_eq!(restore(&remote, 0, "single", false).expect(""), (3, None));
@@ -572,7 +562,6 @@ fn an_empty_folder_gets_the_newest_state() {
         let add = |server: &RedDBRuntime, id: u32| {
             server.exec(&format!("INSERT INTO orders (id) VALUES ({id})"));
         };
-
         let server = open("source").expect("");
         server.exec("CREATE TABLE orders (id INTEGER)");
         add(&server, 1);
@@ -580,7 +569,6 @@ fn an_empty_folder_gets_the_newest_state() {
         add(&server, 2);
         server.checkpoint().expect("");
         assert_eq!(orders("after-checkpoint"), Ok(2));
-
         let old_copy = std::fs::read(&last_copy).expect("");
         add(&server, 3);
         assert!(server.trigger_backup().expect("").uploaded);
@@ -589,7 +577,6 @@ fn an_empty_folder_gets_the_newest_state() {
         std::fs::write(&last_copy, &old_copy).expect("");
         assert_eq!(orders("older-copy"), Ok(3));
         std::fs::write(&last_copy, &copy_at_backup).expect("");
-
         add(&server, 4);
         server.checkpoint().expect("");
         assert_eq!(orders("after-second-checkpoint"), Ok(4));
@@ -607,7 +594,6 @@ fn an_empty_folder_gets_the_newest_state() {
         assert!(error.contains("RED_AUTO_RESTORE=false"));
         assert!(error.contains("RED_RESTORE_TO_TIMESTAMP="));
         assert!(!folder("another-database").join("data.rdb").exists());
-
         if kind == "primary" {
             remove_newest_snapshot(&remote);
             std::fs::write(&last_copy, &old_copy).expect("");

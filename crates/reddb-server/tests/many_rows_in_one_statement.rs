@@ -62,7 +62,6 @@ fn many_rows_of_expressions_and_long_lists() {
         "INSERT INTO t (id, name) VALUES {rows} RETURNING id"
     ));
     assert_eq!(result.result.records.len(), ROWS);
-
     let every = |step: usize, item: &dyn Fn(usize) -> String| {
         (0..ROWS)
             .step_by(step)
@@ -127,7 +126,6 @@ fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
     }
     clear_current_connection_id();
     assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM t"), ROWS as i64);
-
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("root", "p", Role::Admin).expect("");
     runtime.set_auth_store(store);

@@ -20,7 +20,6 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
         .primary_replica_range_authority()
         .expect("");
     let applier = LogicalChangeApplier::with_metrics(0, Arc::new(ReplicaApplyMetrics::default()));
-
     let record = ChangeRecord {
         term: 7,
         lsn: 1,
@@ -33,7 +32,6 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
         ownership_epoch: Some(authority.min_ownership_epoch),
         ..Default::default()
     };
-
     let err = applier
         .apply_fenced(
             runtime.db().as_ref(),
@@ -42,7 +40,6 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
             Some(&authority),
         )
         .expect_err("deposed owner stream must be rejected");
-
     assert!(matches!(
         err,
         LogicalApplyError::RangeFenced {

@@ -38,7 +38,6 @@ fn incremental_manifest_limits_reads_and_rejects_a_replaced_generation() {
     value["checksum"] = serde_json::Value::String(format!("{checksum:08x}"));
     std::fs::write(&current, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
     assert!(std::fs::metadata(&current).unwrap().len() > 1024 * 1024);
-
     let mut reader = manifest.begin_incremental_read().unwrap().unwrap();
     assert!(!reader.step(0).unwrap().complete);
     let mut steps = 0;
@@ -103,7 +102,6 @@ fn incremental_manifest_commits_only_a_verified_current_snapshot() {
         .unwrap());
     assert!(!reader.is_current().unwrap());
     drop(reader);
-
     let mut reader = manifest.begin_incremental_read().unwrap().unwrap();
     while !reader.step(17).unwrap().complete {}
     let cutoffs = BTreeMap::from([("events".to_string(), (10, "ts".to_string()))]);

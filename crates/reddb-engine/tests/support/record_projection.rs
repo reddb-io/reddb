@@ -169,7 +169,6 @@ impl ProjectionHost for Host<'_> {
         self.fallback_calls.set(self.fallback_calls.get() + 1);
         evaluate_scalar_function_with_host(self, name, arguments, source)
     }
-
     fn evaluate_literal(&self, column: &str, _: &UnifiedRecord) -> Option<Value> {
         decode_projection_literal(column)
     }

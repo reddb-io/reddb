@@ -79,7 +79,6 @@ impl RedDBRuntime {
         let base = manager.backing_source();
         let removed: HashSet<_> = manager.backing_removed_rows().into_iter().collect();
         drop(guard);
-
         let budget_error =
             || RedDBError::invalid_op("concurrent index build exceeds the shared memory budget");
         let (mut workspace, read_limit) = self.reserve_index_scan(&manager)?;

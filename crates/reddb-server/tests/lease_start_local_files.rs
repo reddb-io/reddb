@@ -39,22 +39,18 @@ macro_rules! for_each_kind {
     ($($test:ident),+ $(,)?) => {$(
         mod $test {
             use super::Kind;
-
             #[test]
             fn embedded() {
                 super::$test(Kind::Embedded);
             }
-
             #[test]
             fn embedded_paged() {
                 super::$test(Kind::EmbeddedPaged);
             }
-
             #[test]
             fn serverless() {
                 super::$test(Kind::Serverless);
             }
-
             #[test]
             fn archive() {
                 super::$test(Kind::Archive);
@@ -103,7 +99,6 @@ impl Store {
             kind,
         }
     }
-
     fn data(&self, server: &str) -> PathBuf {
         let name = if server == OTHER_NAME {
             "main.rdb"
@@ -112,7 +107,6 @@ impl Store {
         };
         self.root.path().join(server).join(name)
     }
-
     fn generations(&self) -> usize {
         fn manifests(path: &Path) -> usize {
             if path.is_dir() {
@@ -125,11 +119,9 @@ impl Store {
         }
         manifests(&self.root.path().join("remote"))
     }
-
     fn run(&self, server: &str, steps: &[&str]) -> Run {
         self.run_with(server, steps, &[])
     }
-
     fn run_with(&self, server: &str, steps: &[&str], env: &[(&str, &str)]) -> Run {
         let output = self
             .root
@@ -173,7 +165,6 @@ impl Store {
             ),
         }
     }
-
     fn set_aside(&self, server: &str) -> Vec<PathBuf> {
         let mut folders: Vec<PathBuf> = fs::read_dir(self.root.path().join(server))
             .expect("")
@@ -183,7 +174,6 @@ impl Store {
         folders.sort();
         folders
     }
-
     fn rows_set_aside(&self, server: &str) -> Vec<String> {
         let folders = self.set_aside(server);
         assert_eq!(folders.len(), 1);
@@ -194,7 +184,6 @@ impl Store {
             .ok()
             .rows
     }
-
     fn killed_with_unpublished_rows(&self) {
         let run = self
             .run(
@@ -213,7 +202,6 @@ impl Store {
             .ok();
         assert_eq!(run.rows, [ROWS_OF_A]);
     }
-
     fn taken_over(&self, end: &str) {
         let run = self
             .run(
@@ -230,7 +218,6 @@ impl Store {
             .ok();
         assert_eq!(run.rows, ["1=start 2=start 3=start", ROWS_OF_B]);
     }
-
     fn forget_claims(&self, server: &str) {
         let head = self
             .root
@@ -403,7 +390,6 @@ fn an_old_server_does_not_bring_its_rows_back_after_a_takeover(kind: Kind) {
         assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
         let folder = store.set_aside("a")[0].display().to_string();
         assert!(back.log.contains(&folder));
-
         let again = store
             .run(
                 "a",
@@ -696,7 +682,6 @@ fn a_damaged_copy_changes_nothing() {
         store.killed_with_unpublished_rows();
         store.taken_over("stop");
         let before = fs::read(store.data("a")).expect("");
-
         let head: serde_json::Value = serde_json::from_slice(
             &fs::read(
                 store
@@ -718,7 +703,6 @@ fn a_damaged_copy_changes_nothing() {
         assert!(refused.log.contains("were not changed"));
         assert_eq!(fs::read(store.data("a")).expect(""), before);
         assert!(store.set_aside("a").is_empty());
-
         fs::write(&copy, whole).expect("");
         assert_eq!(store.run("a", &["rows"]).ok().rows, [ROWS_OF_B]);
     }
@@ -866,11 +850,9 @@ fn of_two_copies_of_a_data_folder_the_first_claim_wins(kind: Kind) {
     let published = format!("{ROWS_OF_A} 300=C");
     let own = format!("{published} 301=C");
     assert_eq!(first.rows, [ROWS_OF_A, own.as_str()]);
-
     let second = store.run("a", &["rows"]).ok();
     assert_eq!(second.rows, [published.as_str()]);
     assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
-
     let back = store.run("copy", &["rows"]).ok();
     assert_eq!(back.rows, [published.as_str()]);
     assert_eq!(store.rows_set_aside("copy"), [own.as_str()]);

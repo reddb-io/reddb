@@ -86,7 +86,6 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
     }
     users.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(Arc::clone(&users));
-
     let listener = || std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let (http, grpc) = (listener(), listener());
     let http_address = http.local_addr().expect("");
@@ -114,7 +113,6 @@ async fn start() -> (RedDBRuntime, Caller, Caller) {
     tokio::spawn(async move {
         let _ = start_redwire_listener_on(redwire, served).await;
     });
-
     let mut callers = Vec::new();
     for user in ["clerk", "blind"] {
         let token = users.authenticate(user, "p").expect("").token;
@@ -204,7 +202,6 @@ impl Caller {
             Err(answer)
         }
     }
-
     async fn over_grpc(&self, sql: &str) -> Answer {
         let mut client = RedDbClient::connect(format!("http://{}", self.grpc))
             .await
@@ -224,7 +221,6 @@ impl Caller {
             .map(|reply| reply.into_inner().result_json)
             .map_err(|status| status.message().to_string())
     }
-
     async fn over_postgres(&mut self, sql: &str) -> Answer {
         let stream = &mut self.postgres;
         postgres_send(stream, b'Q', format!("{sql}\0").as_bytes()).await;
@@ -244,7 +240,6 @@ impl Caller {
             }
         }
     }
-
     async fn over_redwire(&mut self, sql: &str) -> Answer {
         let query = encode_query_with_params(sql, &[]).expect("");
         let frame = build_query_with_params_frame(3, query).expect("");
@@ -256,7 +251,6 @@ impl Caller {
             Ok(text)
         }
     }
-
     async fn everywhere(&mut self, sql: &str) -> [(&'static str, Answer); 4] {
         [
             ("HTTP", self.over_http(sql).await),

@@ -94,11 +94,9 @@ impl LockerGuard {
             fast_intent: None,
         }
     }
-
     pub(crate) fn pass_queue(&mut self) {
         self.passes_queue = true;
     }
-
     pub fn try_fast_intent(manager: Arc<LockManager>, count: u64) -> Option<Self> {
         let fast = manager.try_acquire_fast_intent(count)?;
         Some(Self {
@@ -109,7 +107,6 @@ impl LockerGuard {
             fast_intent: Some(fast),
         })
     }
-
     pub fn acquire(&mut self, resource: Resource, mode: LockMode) -> Result<(), AcquireError> {
         if let Some(existing) = self.held.iter().find(|h| h.resource == resource) {
             let already = existing.mode;
@@ -124,7 +121,6 @@ impl LockerGuard {
                 });
             }
         }
-
         let key = resource.key();
         let result = if self.passes_queue {
             self.manager.acquire_passing_queue(self.txn_id, &key, mode)
@@ -145,18 +141,15 @@ impl LockerGuard {
             }
         }
     }
-
     fn record(&mut self, resource: Resource, mode: LockMode) {
         if self.held.is_empty() {
             HOLDING_GUARDS.with(|n| n.set(n.get() + 1));
         }
         self.held.push(Held { resource, mode });
     }
-
     pub fn held_count(&self) -> usize {
         self.held.len()
     }
-
     pub fn txn_id(&self) -> TxnId {
         self.txn_id
     }

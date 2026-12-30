@@ -180,7 +180,6 @@ fn a_write_stores_and_changes_the_grouped_rows() {
     ] {
         assert_eq!(stored(&sql), own);
     }
-
     let repeated = format!("SELECT note FROM ({COUNTED}) q WHERE c > 1");
     rows(
         &runtime,

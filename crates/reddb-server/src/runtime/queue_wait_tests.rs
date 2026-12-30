@@ -154,7 +154,6 @@ fn an_answer_about_a_removed_message_waits_for_the_removal() {
 #[test]
 fn an_empty_pop_waits_for_a_removal_not_yet_in_the_log() {
     use crate::storage::unified::store::RowPublication;
-
     let directory = tempfile::tempdir().expect("");
     let rt = open(directory.path());
     run(&rt, 1, "CREATE QUEUE q").expect("");

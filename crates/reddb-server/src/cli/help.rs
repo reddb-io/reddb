@@ -4,12 +4,10 @@ const LABEL_WIDTH: usize = 20;
 
 pub fn format_global_help(domains: &[(String, String, Vec<String>)]) -> String {
     let mut out = String::with_capacity(1024);
-
     out.push_str("reddb -- unified multi-model database engine\n");
     out.push('\n');
     out.push_str("Usage: red <command> [args] [flags]\n");
     out.push('\n');
-
     out.push_str("Commands:\n");
     for (name, description, aliases) in domains {
         let alias_text = if aliases.is_empty() {
@@ -20,7 +18,6 @@ pub fn format_global_help(domains: &[(String, String, Vec<String>)]) -> String {
         out.push_str(&format!("  {:<14} {}{}\n", name, description, alias_text));
     }
     out.push('\n');
-
     out.push_str("Global flags:\n");
     out.push_str(&format!("  {:<20} {}\n", "-h, --help", "Show help"));
     out.push_str(&format!("  {:<20} {}\n", "-j, --json", "Force JSON output"));
@@ -35,17 +32,14 @@ pub fn format_global_help(domains: &[(String, String, Vec<String>)]) -> String {
     ));
     out.push_str(&format!("  {:<20} {}\n", "    --version", "Show version"));
     out.push('\n');
-
     out.push_str("Run 'red <command> help' for more information\n");
     out
 }
 
 pub fn format_domain_help(domain: &str, resources: &[(String, String, Vec<Route>)]) -> String {
     let mut out = String::with_capacity(512);
-
     out.push_str(&format!("red {} -- {}\n", domain, domain_label(domain)));
     out.push('\n');
-
     out.push_str("Resources:\n");
     for (name, description, routes) in resources {
         out.push_str(&format!("  {:<14} {}\n", name, description));
@@ -68,10 +62,8 @@ pub fn format_command_help(
     flags: &[Flag],
 ) -> String {
     let mut out = String::with_capacity(512);
-
     out.push_str(&format!("red {} {} -- {}\n", domain, resource, resource));
     out.push('\n');
-
     if !routes.is_empty() {
         out.push_str("Verbs:\n");
         for route in routes {
@@ -79,7 +71,6 @@ pub fn format_command_help(
         }
         out.push('\n');
     }
-
     let all_flags = merge_with_global_flags(flags);
     if !all_flags.is_empty() {
         out.push_str("Flags:\n");
@@ -89,7 +80,6 @@ pub fn format_command_help(
         }
         out.push('\n');
     }
-
     if !routes.is_empty() {
         out.push_str("Examples:\n");
         for route in routes {
@@ -101,13 +91,11 @@ pub fn format_command_help(
             out.push('\n');
         }
     }
-
     out
 }
 
 pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[Flag]) -> String {
     let mut out = String::with_capacity(512);
-
     out.push_str(&format!(
         "red {} {} {} -- {}\n",
         domain, resource, route.verb, route.summary
@@ -143,7 +131,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
         out.push('\n');
     }
     out.push('\n');
-
     out
 }
 
@@ -152,24 +139,20 @@ fn format_flag(flag: &Flag) -> String {
         Some(ch) => format!("-{}, ", ch),
         None => "    ".to_string(),
     };
-
     let arg_part = match flag.arg {
         Some(ref name) => format!(" {}", name.to_uppercase()),
         None => String::new(),
     };
-
     let label = format!("{}--{}{}", short_part, flag.long, arg_part);
     let padding = if label.len() < LABEL_WIDTH {
         LABEL_WIDTH - label.len()
     } else {
         2
     };
-
     let default_text = match flag.default {
         Some(ref d) => format!(" (default: {})", d),
         None => String::new(),
     };
-
     format!(
         "  {}{}{}{}",
         label,
@@ -200,13 +183,11 @@ fn domain_label(domain: &str) -> &str {
 fn merge_with_global_flags(command_flags: &[Flag]) -> Vec<Flag> {
     let mut result: Vec<Flag> = command_flags.to_vec();
     let existing_longs: Vec<&str> = command_flags.iter().map(|f| f.long.as_str()).collect();
-
     for gf in global_flag_list() {
         if !existing_longs.contains(&gf.long.as_str()) {
             result.push(gf);
         }
     }
-
     result
 }
 
@@ -226,7 +207,6 @@ fn global_flag_list() -> Vec<Flag> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_format_global_help() {
         let domains = vec![
@@ -242,7 +222,6 @@ mod tests {
             ),
         ];
         let help = format_global_help(&domains);
-
         assert!(help.contains("reddb"));
         assert!(help.contains("Usage: red <command>"));
         assert!(help.contains("Commands:"));
@@ -255,7 +234,6 @@ mod tests {
         assert!(help.contains("-j, --json"));
         assert!(help.contains("Run 'red <command> help'"));
     }
-
     #[test]
     fn test_format_domain_help() {
         let resources = vec![(
@@ -268,7 +246,6 @@ mod tests {
             }],
         )];
         let help = format_domain_help("data", &resources);
-
         assert!(help.contains("red data"));
         assert!(help.contains("Resources:"));
         assert!(help.contains("collection"));
@@ -277,7 +254,6 @@ mod tests {
         assert!(help.contains("List all collections"));
         assert!(help.contains("Run 'red data <resource> help'"));
     }
-
     #[test]
     fn test_format_command_help() {
         let routes = vec![Route {
@@ -289,7 +265,6 @@ mod tests {
             .with_short('f')
             .with_arg("FORMAT")];
         let help = format_command_help("data", "collection", &routes, &flags);
-
         assert!(help.contains("red data collection"));
         assert!(help.contains("Verbs:"));
         assert!(help.contains("list"));
@@ -299,7 +274,6 @@ mod tests {
         assert!(help.contains("Examples:"));
         assert!(help.contains("red data collection list --output json"));
     }
-
     #[test]
     fn test_format_route_help() {
         let route = Route {
@@ -311,7 +285,6 @@ mod tests {
             .with_short('f')
             .with_arg("FORMAT")];
         let help = format_route_help("data", "collection", &route, &flags);
-
         assert!(help.contains("red data collection list -- List all collections"));
         assert!(help.contains("Usage: red data collection list <target>"));
         assert!(help.contains("Flags:"));
@@ -319,7 +292,6 @@ mod tests {
         assert!(help.contains("Global flags:"));
         assert!(help.contains("-h, --help"));
     }
-
     #[test]
     fn test_format_flag_with_short_and_arg() {
         let flag = Flag::new("type", "Record type")
@@ -329,17 +301,14 @@ mod tests {
         assert!(formatted.contains("-t, --type TYPE"));
         assert!(formatted.contains("Record type"));
     }
-
     #[test]
     fn test_format_flag_boolean() {
         let flag = Flag::new("verbose", "Enable verbose output");
         let formatted = format_flag(&flag);
-
         assert!(formatted.starts_with("      --verbose"));
         assert!(formatted.contains("Enable verbose output"));
         assert!(!formatted.contains("VERBOSE"));
     }
-
     #[test]
     fn test_format_flag_with_default() {
         let flag = Flag::new("format", "Output format")
@@ -351,7 +320,6 @@ mod tests {
         assert!(formatted.contains("Output format"));
         assert!(formatted.contains("(default: text)"));
     }
-
     #[test]
     fn test_format_flag_long_only_no_arg() {
         let flag = Flag::new("no-color", "Disable colors");
@@ -359,7 +327,6 @@ mod tests {
         assert!(formatted.contains("    --no-color"));
         assert!(formatted.contains("Disable colors"));
     }
-
     #[test]
     fn test_format_global_help_empty_domains() {
         let domains: Vec<(String, String, Vec<String>)> = vec![];
@@ -367,7 +334,6 @@ mod tests {
         assert!(help.contains("Commands:"));
         assert!(help.contains("Global flags:"));
     }
-
     #[test]
     fn test_format_command_help_no_flags() {
         let routes = vec![Route {
@@ -376,7 +342,6 @@ mod tests {
             usage: "red serve start",
         }];
         let help = format_command_help("server", "grpc", &routes, &[]);
-
         assert!(help.contains("Verbs:"));
         assert!(help.contains("start"));
         assert!(help.contains("Flags:"));

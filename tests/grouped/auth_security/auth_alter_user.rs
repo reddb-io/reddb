@@ -67,7 +67,6 @@ fn alter_user_group_membership_parses() {
         stmt.attributes[0],
         AlterUserAttribute::AddGroup(ref g) if g == "analysts"
     );
-
     let expr = parse("ALTER USER alice DROP GROUP analysts");
     let stmt = match expr {
         QueryExpr::AlterUser(s) => s,
@@ -103,7 +102,6 @@ fn valid_until_blocks_login_after_deadline() {
         ..Default::default()
     };
     store.set_user_attributes(&id, attrs).unwrap();
-
     let err = store
         .authenticate_with_attrs(None, "alice", "secret")
         .unwrap_err();
@@ -125,7 +123,6 @@ fn valid_until_in_future_allows_login() {
         ..Default::default()
     };
     store.set_user_attributes(&id, attrs).unwrap();
-
     let session = store
         .authenticate_with_attrs(None, "alice", "secret")
         .expect("");
@@ -162,7 +159,6 @@ fn connection_limit_blocks_login_past_quota() {
 #[test]
 fn connection_limit_admission_is_atomic_and_lease_releases_on_drop() {
     use std::sync::{mpsc, Arc, Barrier};
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         ..AuthConfig::default()
@@ -178,7 +174,6 @@ fn connection_limit_admission_is_atomic_and_lease_releases_on_drop() {
             },
         )
         .unwrap();
-
     let start = Arc::new(Barrier::new(9));
     let release = Arc::new(Barrier::new(9));
     let (tx, rx) = mpsc::channel();
@@ -204,7 +199,6 @@ fn connection_limit_admission_is_atomic_and_lease_releases_on_drop() {
     for thread in threads {
         thread.join().unwrap();
     }
-
     let lease = store.acquire_connection_lease(&id).expect("");
     drop(lease);
 }
@@ -227,7 +221,6 @@ fn wire_lease_is_not_released_by_session_revocation_or_purge() {
             },
         )
         .unwrap();
-
     let (session, lease) = store
         .authenticate_connection(None, "alice", "secret")
         .expect("");
@@ -236,7 +229,6 @@ fn wire_lease_is_not_released_by_session_revocation_or_purge() {
     assert!(store
         .authenticate_connection(None, "alice", "secret")
         .is_err());
-
     drop(lease);
     let (_session, replacement) = store
         .authenticate_connection(None, "alice", "secret")

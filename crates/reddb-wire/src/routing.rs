@@ -199,7 +199,6 @@ pub fn topology_from_json(value: &Value) -> Option<Topology> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn tls_true_is_the_tls_scheme() {
         for (plain, secure) in [
@@ -269,7 +268,6 @@ mod tests {
             crate::ConnectionTarget::GrpcCluster { primary, .. } if primary.starts_with("https://")
         ));
     }
-
     #[test]
     fn discovery_keeps_protocol_and_tls_boundaries() {
         let endpoints = routing_endpoints(&json!({
@@ -285,7 +283,6 @@ mod tests {
         assert_eq!(endpoints["red"], "red://node:5050");
         assert_eq!(endpoints["wss"], "wss://node:8443/redwire");
     }
-
     #[test]
     fn topology_count_is_validated_before_allocation() {
         let mut body = vec![0; 20];
@@ -298,7 +295,6 @@ mod tests {
             Err(crate::TopologyError::Truncated)
         );
     }
-
     #[test]
     fn cluster_auth_preserves_distinct_ports_without_embedding_credentials_in_routes() {
         let spec = crate::parse_with_auth(
@@ -321,7 +317,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn b118a_hash_slot_golden_vectors_match_canonical_blake3() {
         for &(key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {

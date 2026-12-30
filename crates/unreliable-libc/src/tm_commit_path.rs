@@ -30,7 +30,6 @@ impl TmCommitPathScenario {
             Self::ConcurrentWriters,
         ]
     }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::FcwBeforeWalAppend => "fcw_before_wal_append",
@@ -63,7 +62,6 @@ impl TmCommitPathModel {
             })
             .collect()
     }
-
     pub fn all_committed(&self) -> Vec<TmRecoveredTx> {
         self.committed_through(u64::MAX)
     }
@@ -107,7 +105,6 @@ pub fn run_tm_commit_path_workload_on<V: Vfs>(
     let mut wal = vfs.open(&wal_path, OpenMode::create_truncate())?;
     wal.write_all(&encode_wal_file_header())?;
     wal.sync_all()?;
-
     if scenario == TmCommitPathScenario::FcwBeforeWalAppend {
         return Ok(TmCommitPathModel {
             scenario,
@@ -115,7 +112,6 @@ pub fn run_tm_commit_path_workload_on<V: Vfs>(
             wal_len: WAL_FILE_HEADER_BYTES as u64,
         });
     }
-
     let mut rng = SplitMix64::new(seed ^ 0x544d_5f43_4d54_5f50);
     let mut offset = WAL_FILE_HEADER_BYTES as u64;
     let txs = match scenario {
@@ -186,7 +182,6 @@ pub fn run_tm_commit_path_workload_on<V: Vfs>(
             ]
         }
     };
-
     Ok(TmCommitPathModel {
         scenario,
         txs,
@@ -226,7 +221,6 @@ fn append_tm_tx<F: VfsFile>(
     append_frame(wal, offset, &MainWalRecordFrame::Commit { tx_id })?;
     wal.sync_all()?;
     let commit_end_offset = *offset;
-
     let rolled_back: BTreeSet<u64> = control
         .iter()
         .filter_map(|action| parse_control_sub(action, b"rollback-sub:"))
@@ -236,7 +230,6 @@ fn append_tm_tx<F: VfsFile>(
         .filter(|write| !rolled_back.contains(&write.sub_xid))
         .cloned()
         .collect();
-
     Ok(TmCommittedTx {
         tx_id,
         visible_writes,
@@ -300,12 +293,10 @@ pub fn recover_tm_commit_path(dir: &Path) -> io::Result<Vec<TmRecoveredTx>> {
         Ok(header) => header.version,
         Err(_) => return Ok(Vec::new()),
     };
-
     let mut cursor = Cursor::new(bytes);
     cursor.set_position(WAL_FILE_HEADER_BYTES as u64);
     let mut open: BTreeMap<u64, TxBuilder> = BTreeMap::new();
     let mut committed = Vec::new();
-
     loop {
         let record_start = usize::try_from(cursor.position()).map_err(io::Error::other)?;
         let frame = match decode_main_wal_record_frame(&mut cursor, version, WORKLOAD_TERM) {
@@ -358,7 +349,6 @@ pub fn recover_tm_commit_path(dir: &Path) -> io::Result<Vec<TmRecoveredTx>> {
             | MainWalRecordFrame::ProbabilisticDelta { .. } => {}
         }
     }
-
     Ok(committed)
 }
 
@@ -396,7 +386,6 @@ pub fn assert_tm_recovery_matches(
          expected one of {valid_states:?}",
         model.scenario.name()
     );
-
     for tx in recovered {
         for write in &tx.writes {
             assert!(

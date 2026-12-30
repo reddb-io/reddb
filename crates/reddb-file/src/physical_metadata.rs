@@ -71,7 +71,6 @@ pub fn encode_physical_metadata_document_root_json(
     root.fragments("exports", &document.exports_json)?;
     root.fragment("superblock", &document.superblock_json)?;
     root.fragments("snapshots", &document.snapshots_json)?;
-
     let json = root.finish();
     if !pretty {
         return Ok(json);
@@ -92,24 +91,20 @@ impl RootWriter {
         self.json.push_str(name);
         self.json.push_str("\":");
     }
-
     fn value(&mut self, name: &str, value: &serde_json::Value) {
         self.field(name);
         self.json.push_str(&value.to_string());
     }
-
     fn part(&mut self, name: &str, json: &str) -> RdbFileResult<()> {
         serde_json::from_str::<serde::de::IgnoredAny>(json)
             .map_err(|err| invalid(format!("invalid physical metadata {name}: {err}")))?;
         self.json.push_str(json);
         Ok(())
     }
-
     fn fragment(&mut self, name: &str, json: &str) -> RdbFileResult<()> {
         self.field(name);
         self.part(name, json)
     }
-
     fn fragments(&mut self, name: &str, parts: &[String]) -> RdbFileResult<()> {
         self.field(name);
         self.json.push('[');
@@ -122,7 +117,6 @@ impl RootWriter {
         self.json.push(']');
         Ok(())
     }
-
     fn finish(mut self) -> String {
         self.json.push('}');
         self.json
@@ -464,7 +458,6 @@ pub fn list_physical_metadata_journal_paths(data_path: &Path) -> RdbFileResult<V
         parent
     };
     let prefix = crate::layout::physical_metadata_journal_prefix(data_path);
-
     let mut paths = Vec::new();
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
@@ -506,7 +499,6 @@ fn superblock_json_value(superblock: &SuperblockHeader) -> serde_json::Value {
     for (name, root) in &superblock.collection_roots {
         collection_roots.insert(name.clone(), json_u64(*root));
     }
-
     let mut object = serde_json::Map::new();
     object.insert(
         "format_version".to_string(),
@@ -539,7 +531,6 @@ fn superblock_from_json_value(value: &serde_json::Value) -> RdbFileResult<Superb
     for (name, root) in roots {
         collection_roots.insert(name.clone(), json_u64_value(root)?);
     }
-
     Ok(SuperblockHeader {
         format_version: json_u32_required(object, "format_version")?,
         sequence: json_u64_required(object, "sequence")?,
@@ -733,7 +724,6 @@ fn schema_manifest_json_value(manifest: &PhysicalSchemaManifest) -> serde_json::
                 .collect(),
         ),
     );
-
     let mut object = serde_json::Map::new();
     object.insert(
         "format_version".to_string(),
@@ -825,7 +815,6 @@ fn schema_manifest_from_json_value(
             })
             .unwrap_or_default(),
     };
-
     Ok(PhysicalSchemaManifest {
         format_version: json_u32_required(object, "format_version")?,
         created_at_unix_ms: json_u128_required(object, "created_at_unix_ms")?,
@@ -844,7 +833,6 @@ fn catalog_snapshot_json_value(catalog: &PhysicalCatalogSnapshot) -> serde_json:
         entry.insert("segments".to_string(), json_usize(stat.segments));
         stats.insert(name.clone(), serde_json::Value::Object(entry));
     }
-
     let mut object = serde_json::Map::new();
     object.insert(
         "name".to_string(),
@@ -889,7 +877,6 @@ fn catalog_snapshot_from_json_value(
             },
         );
     }
-
     Ok(PhysicalCatalogSnapshot {
         name: json_string_required(object, "name")?,
         total_entities: json_usize_required(object, "total_entities")?,

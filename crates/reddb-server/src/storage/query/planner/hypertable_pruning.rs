@@ -107,7 +107,6 @@ pub fn prune_hypertable_chunks(
     if matches!(predicate, PrunePredicate::Opaque) {
         return chunks.to_vec();
     }
-
     let partitioning = PrunePartitioning {
         kind: PruneKind::Range,
         column: spec.time_column.clone(),
@@ -120,11 +119,9 @@ pub fn prune_hypertable_chunks(
             high_exclusive: Some(PruneValue::Int(c.end_ns_exclusive as i64)),
         })
         .collect();
-
     let kept: std::collections::HashSet<String> = prune_range(&partitioning, &children, &predicate)
         .into_iter()
         .collect();
-
     chunks
         .iter()
         .filter(|c| kept.contains(&chunk_name(c)))
@@ -376,7 +373,6 @@ mod tests {
     use super::*;
     use crate::storage::timeseries::ChunkId;
     use proptest::prelude::*;
-
     fn chunk(hypertable: &str, start: u64, end: u64) -> ChunkMeta {
         let mut meta = ChunkMeta::new(
             ChunkId {
@@ -391,11 +387,9 @@ mod tests {
         }
         meta
     }
-
     fn spec() -> HypertableSpec {
         HypertableSpec::new("metrics", "ts", 100)
     }
-
     fn ts_compare(op: CompareOp, v: i64) -> Filter {
         Filter::Compare {
             field: FieldRef::column("metrics", "ts"),
@@ -403,18 +397,15 @@ mod tests {
             value: Value::Integer(v),
         }
     }
-
     fn kept_starts(kept: &[ChunkMeta]) -> Vec<u64> {
         kept.iter().map(|c| c.id.start_ns).collect()
     }
-
     #[test]
     fn no_filter_keeps_every_chunk() {
         let chunks = vec![chunk("metrics", 0, 100), chunk("metrics", 100, 200)];
         let kept = prune_hypertable_chunks(&spec(), &chunks, None);
         assert_eq!(kept_starts(&kept), vec![0, 100]);
     }
-
     #[test]
     fn predicate_on_other_column_keeps_every_chunk() {
         let chunks = vec![chunk("metrics", 0, 100), chunk("metrics", 100, 200)];
@@ -426,7 +417,6 @@ mod tests {
         let kept = prune_hypertable_chunks(&spec(), &chunks, Some(&filter));
         assert_eq!(kept_starts(&kept), vec![0, 100]);
     }
-
     #[test]
     fn equality_keeps_only_the_owning_chunk() {
         let chunks = vec![
@@ -438,7 +428,6 @@ mod tests {
         let kept = prune_hypertable_chunks(&spec(), &chunks, Some(&filter));
         assert_eq!(kept_starts(&kept), vec![100]);
     }
-
     #[test]
     fn between_keeps_overlapping_chunks_only() {
         let chunks = vec![
@@ -455,7 +444,6 @@ mod tests {
         let kept = prune_hypertable_chunks(&spec(), &chunks, Some(&filter));
         assert_eq!(kept_starts(&kept), vec![100, 200]);
     }
-
     #[test]
     fn and_of_bounds_tightens_window() {
         let chunks = vec![
@@ -470,7 +458,6 @@ mod tests {
         let kept = prune_hypertable_chunks(&spec(), &chunks, Some(&filter));
         assert_eq!(kept_starts(&kept), vec![100]);
     }
-
     #[test]
     fn disjoint_window_prunes_everything() {
         let chunks = vec![chunk("metrics", 0, 100), chunk("metrics", 100, 200)];
@@ -479,13 +466,11 @@ mod tests {
         assert!(kept.is_empty());
         assert_eq!(kept_scan_bounds(&kept), None);
     }
-
     #[test]
     fn scan_bounds_span_kept_chunks() {
         let kept = vec![chunk("metrics", 100, 200), chunk("metrics", 200, 300)];
         assert_eq!(kept_scan_bounds(&kept), Some((100, 300)));
     }
-
     fn device_eq(dev: &str) -> Filter {
         Filter::Compare {
             field: FieldRef::column("metrics", "device_id"),
@@ -493,7 +478,6 @@ mod tests {
             value: Value::text(dev),
         }
     }
-
     #[test]
     fn b79a_necessary_time_bounds_extracts_partial_and_keeps_sealed_strict() {
         let s = spec();
@@ -548,7 +532,6 @@ mod tests {
         );
         assert!(sealed_time_filter(&s, "metrics", &pure_time).is_some());
     }
-
     #[test]
     fn b79a_necessary_time_bounds_or_unpruned_unless_all_branches_bounded() {
         let s = spec();
@@ -588,7 +571,6 @@ mod tests {
         );
         assert!(sealed_time_filter(&s, "metrics", &safe_or).is_none());
     }
-
     #[test]
     fn b79a_two_device_same_ts_sealed_safety_proof() {
         let s = spec();
@@ -631,7 +613,6 @@ mod tests {
         And(Box<Pred>, Box<Pred>),
         Or(Box<Pred>, Box<Pred>),
     }
-
     fn pred_to_filter(p: &Pred) -> Filter {
         match p {
             Pred::Cmp(op, v) => ts_compare(*op, *v),
@@ -650,7 +631,6 @@ mod tests {
             Pred::Or(a, b) => Filter::Or(Box::new(pred_to_filter(a)), Box::new(pred_to_filter(b))),
         }
     }
-
     fn eval(p: &Pred, ts: i64) -> bool {
         match p {
             Pred::Cmp(op, v) => match op {
@@ -667,7 +647,6 @@ mod tests {
             Pred::Or(a, b) => eval(a, ts) || eval(b, ts),
         }
     }
-
     fn leaf_pred() -> impl Strategy<Value = Pred> {
         prop_oneof![
             (
@@ -686,7 +665,6 @@ mod tests {
             prop::collection::vec(0i64..60, 1..4).prop_map(Pred::In),
         ]
     }
-
     fn pred_strategy() -> impl Strategy<Value = Pred> {
         leaf_pred().prop_recursive(3, 12, 2, |inner| {
             prop_oneof![
@@ -696,7 +674,6 @@ mod tests {
             ]
         })
     }
-
     fn chunks_strategy() -> impl Strategy<Value = Vec<ChunkMeta>> {
         prop::collection::vec(1u64..8, 1..8).prop_map(|widths| {
             let mut out = Vec::with_capacity(widths.len());
@@ -708,10 +685,8 @@ mod tests {
             out
         })
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
-
         #[test]
         fn pruning_never_drops_a_chunk_with_a_matching_point(
             chunks in chunks_strategy(),
@@ -721,7 +696,6 @@ mod tests {
             let kept = prune_hypertable_chunks(&spec(), &chunks, Some(&filter));
             let kept_keys: std::collections::HashSet<u64> =
                 kept.iter().map(|c| c.id.start_ns).collect();
-
             for c in &chunks {
                 let contains_match = (c.id.start_ns..c.end_ns_exclusive)
                     .any(|ts| eval(&pred, ts as i64));

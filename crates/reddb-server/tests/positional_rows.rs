@@ -177,7 +177,6 @@ fn rows_without_names_answer_like_rows_with_names() {
         rows_without_names(&path),
         2 * usize::try_from(ROWS).expect("")
     );
-
     let mut wrong = Vec::new();
     let mut compare = |runtime: &RedDBRuntime, start: &str, caller: Caller, sql: &str| {
         for table in ["plain", "tenant"] {

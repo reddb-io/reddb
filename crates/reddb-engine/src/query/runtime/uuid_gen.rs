@@ -61,12 +61,10 @@ pub fn generate_uuid_v7(now_ms: u64) -> [u8; 16] {
             break next;
         }
     };
-
     let ms = packed >> 12;
     let seq = (packed & 0x0FFF) as u16;
     let mut rand = [0u8; 8];
     fill_random_bytes(&mut rand);
-
     let mut bytes = [0u8; 16];
     bytes[0] = ((ms >> 40) & 0xFF) as u8;
     bytes[1] = ((ms >> 32) & 0xFF) as u8;
@@ -100,7 +98,6 @@ pub fn format_uuid_bytes(b: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn uuidv7_is_strictly_monotonic_within_same_millisecond_and_rfc9562_compliant() {
         let base_ms = 1_800_000_000_000u64;
@@ -115,7 +112,6 @@ mod tests {
             prev = next;
         }
     }
-
     #[test]
     fn uuidv4_sets_version_4_and_rfc_variant() {
         let u = generate_uuid_v4();

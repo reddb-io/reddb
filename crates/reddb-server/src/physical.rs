@@ -97,7 +97,6 @@ impl PhysicalLayout {
             compaction: CompactionPolicy::Incremental,
         }
     }
-
     pub fn is_persistent(&self) -> bool {
         self.mode == StorageMode::Persistent
     }
@@ -133,7 +132,6 @@ impl ArtifactState {
             _ => Self::Declared,
         }
     }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Declared => "declared",
@@ -145,18 +143,15 @@ impl ArtifactState {
             Self::RequiresRebuild => "requires_rebuild",
         }
     }
-
     pub fn is_queryable(&self) -> bool {
         matches!(self, Self::Ready)
     }
-
     pub fn can_rebuild(&self) -> bool {
         matches!(
             self,
             Self::Declared | Self::Stale | Self::Failed | Self::RequiresRebuild
         )
     }
-
     pub fn needs_attention(&self) -> bool {
         matches!(self, Self::Failed | Self::RequiresRebuild | Self::Stale)
     }

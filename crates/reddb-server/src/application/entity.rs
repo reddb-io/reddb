@@ -30,7 +30,6 @@ impl AutocommitUpdate {
             finished: AtomicBool::new(false),
         })
     }
-
     pub(crate) fn commit(&self) {
         if !self.finished.swap(true, Ordering::AcqRel) {
             self.manager.commit(self.xid);
@@ -86,7 +85,6 @@ impl RowDamageVector {
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
     }
-
     pub fn touched_columns(&self) -> Vec<&str> {
         let mut out: Vec<&str> =
             Vec::with_capacity(self.changed.len() + self.added.len() + self.removed.len());
@@ -103,11 +101,9 @@ pub fn row_damage_vector(
 ) -> RowDamageVector {
     let old_map: HashMap<&str, &Value> = old_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let new_map: HashMap<&str, &Value> = new_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-
     let mut changed = Vec::new();
     let mut added = Vec::new();
     let mut removed = Vec::new();
-
     for (name, new_value) in &new_map {
         match old_map.get(name) {
             Some(old_value) if old_value == new_value => {}
@@ -124,7 +120,6 @@ pub fn row_damage_vector(
             removed.push(((*name).to_string(), (*old_value).clone()));
         }
     }
-
     RowDamageVector {
         changed,
         added,
@@ -284,12 +279,10 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
     pub fn new(runtime: &'a P) -> Self {
         Self { runtime }
     }
-
     pub fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.create_row(input)
     }
-
     pub fn create_rows_batch(
         &self,
         input: CreateRowsBatchInput,
@@ -297,32 +290,26 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         self.runtime.check_direct_write()?;
         self.runtime.create_rows_batch(input)
     }
-
     pub fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.create_node(input)
     }
-
     pub fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.create_edge(input)
     }
-
     pub fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.create_vector(input)
     }
-
     pub fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.create_document(input)
     }
-
     pub fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.create_kv(input)
     }
-
     pub fn create_timeseries_point(
         &self,
         input: CreateTimeSeriesPointInput,
@@ -330,22 +317,18 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         self.runtime.check_direct_write()?;
         self.runtime.create_timeseries_point(input)
     }
-
     pub fn get_kv(&self, collection: &str, key: &str) -> RedDBResult<Option<(Value, EntityId)>> {
         crate::runtime::impl_kv::reject_red_config_kv(collection)?;
         self.runtime.get_kv(collection, key)
     }
-
     pub fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
         self.runtime.check_direct_write()?;
         self.runtime.delete_kv(collection, key)
     }
-
     pub fn patch(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.patch_entity(input)
     }
-
     pub fn delete(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
         self.runtime.check_direct_write()?;
         self.runtime.delete_entity(input)
@@ -414,11 +397,9 @@ pub(crate) fn apply_patch_operations_to_storage_map(
     );
     apply_patch_operations_to_json(&mut patch_target, operations)
         .map_err(|error| crate::err!(Query, "patch fields failed: {error}"))?;
-
     let JsonValue::Object(object) = patch_target else {
         return Err(RedDBError::query("patch operations require object roots"));
     };
-
     let mut changed = Vec::with_capacity(object.len());
     for (key, value) in object {
         changed.push((key, json_to_storage_value(&value)?));
@@ -444,7 +425,6 @@ pub(crate) fn apply_patch_operations_to_json(
             operation.path.is_empty(),
             "patch path cannot be empty".to_string()
         );
-
         match operation.op {
             PatchEntityOperationType::Set | PatchEntityOperationType::Replace => {
                 let Some(patch_value) = &operation.value else {
@@ -467,7 +447,6 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
     if operations.is_empty() {
         return Ok(());
     }
-
     let mut vector_target = JsonValue::Object({
         let mut object = Map::new();
         object.insert(
@@ -511,7 +490,6 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
         );
         object
     });
-
     let touched_dense = operations
         .iter()
         .any(|operation| operation.path.first().is_some_and(|key| key == "dense"));
@@ -521,21 +499,17 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
     let touched_content = operations
         .iter()
         .any(|operation| operation.path.first().is_some_and(|key| key == "content"));
-
     apply_patch_operations_to_json(&mut vector_target, operations)
         .map_err(|error| crate::err!(Query, "patch fields failed: {error}"))?;
-
     let JsonValue::Object(object) = vector_target else {
         return Err(RedDBError::query("patch operations require object roots"));
     };
-
     if touched_dense {
         let Some(value) = object.get("dense") else {
             return Err(RedDBError::query("field 'dense' cannot be unset"));
         };
         vector.dense = parse_patch_f32_vector(value, "dense")?;
     }
-
     if touched_content {
         vector.content = match object.get("content") {
             None | Some(JsonValue::Null) => None,
@@ -547,14 +521,12 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
             ),
         };
     }
-
     if touched_sparse {
         vector.sparse = match object.get("sparse") {
             Some(value) => parse_sparse_vector_value(value)?,
             None => None,
         };
     }
-
     Ok(())
 }
 
@@ -571,7 +543,6 @@ pub(crate) fn metadata_from_json(payload: &JsonValue) -> RedDBResult<Metadata> {
     let JsonValue::Object(object) = payload else {
         return Err(RedDBError::query("metadata patch requires an object"));
     };
-
     let mut metadata = Metadata::new();
     for (key, value) in object {
         metadata.set(key.clone(), metadata_value_from_json(value)?);
@@ -743,7 +714,6 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                     _ => {}
                 }
             }
-
             let mut out = HashMap::with_capacity(object.len());
             for (key, value) in object {
                 out.insert(key.clone(), metadata_value_from_json(value)?);
@@ -766,7 +736,6 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
         .get("id")
         .ok_or_else(|| RedDBError::query("metadata reference requires 'id'"))?;
     let id = parse_patch_u64_value(id, "id")?;
-
     let target = match kind {
         "table_row" | "table" => RefTarget::table(collection.to_string(), id),
         "node" => RefTarget::node(collection.to_string(), EntityId::new(id)),
@@ -783,7 +752,6 @@ fn parse_metadata_reference(object: &Map<String, JsonValue>) -> RedDBResult<RefT
             crate::bail!(Query, "unsupported metadata reference kind '{kind}'");
         }
     };
-
     Ok(target)
 }
 
@@ -883,7 +851,6 @@ fn apply_patch_json_set(
     value: JsonValue,
 ) -> Result<(), String> {
     crate::bail_if!(path.is_empty(), "patch path cannot be empty".to_string());
-
     let mut current = target;
     for segment in &path[..path.len() - 1] {
         let JsonValue::Object(object) = current else {
@@ -897,7 +864,6 @@ fn apply_patch_json_set(
         }
         current = value;
     }
-
     let JsonValue::Object(object) = current else {
         return Err("patch path target must be an object".to_string());
     };
@@ -907,7 +873,6 @@ fn apply_patch_json_set(
 
 fn apply_patch_json_unset(target: &mut JsonValue, path: &[String]) -> Result<(), String> {
     crate::bail_if!(path.is_empty(), "patch path cannot be empty".to_string());
-
     if path.len() == 1 {
         let JsonValue::Object(object) = target else {
             return Err("patch path target must be an object".to_string());
@@ -915,7 +880,6 @@ fn apply_patch_json_unset(target: &mut JsonValue, path: &[String]) -> Result<(),
         object.remove(&path[0]);
         return Ok(());
     }
-
     let mut current = target;
     for segment in &path[..path.len() - 1] {
         let Some(value) = (match current {
@@ -926,13 +890,11 @@ fn apply_patch_json_unset(target: &mut JsonValue, path: &[String]) -> Result<(),
         }) else {
             return Ok(());
         };
-
         if !matches!(value, JsonValue::Object(_)) {
             return Ok(());
         }
         current = value;
     }
-
     let JsonValue::Object(object) = current else {
         return Err("patch path target must be an object".to_string());
     };
@@ -951,11 +913,9 @@ fn format_mac(bytes: &[u8; 6]) -> String {
 #[cfg(test)]
 mod damage_vector_tests {
     use super::*;
-
     fn s(n: &str) -> String {
         n.to_string()
     }
-
     #[test]
     fn identical_rows_produce_empty_vector() {
         let old = vec![
@@ -967,7 +927,6 @@ mod damage_vector_tests {
         assert!(dv.is_empty());
         assert!(dv.touched_columns().is_empty());
     }
-
     #[test]
     fn detects_changed_column_only() {
         let old = vec![
@@ -985,7 +944,6 @@ mod damage_vector_tests {
         assert!(dv.removed.is_empty());
         assert_eq!(dv.touched_columns(), vec!["age"]);
     }
-
     #[test]
     fn detects_added_and_removed_columns() {
         let old = vec![
@@ -1003,7 +961,6 @@ mod damage_vector_tests {
         assert_eq!(dv.removed.len(), 1);
         assert_eq!(dv.removed[0].0, "nickname");
     }
-
     #[test]
     fn field_order_does_not_affect_diff() {
         let old = vec![
@@ -1016,7 +973,6 @@ mod damage_vector_tests {
         ];
         assert!(row_damage_vector(&old, &new).is_empty());
     }
-
     #[test]
     fn mixed_changed_added_removed() {
         let old = vec![
@@ -1042,7 +998,6 @@ mod damage_vector_tests {
 #[cfg(test)]
 mod json_boundary_tests {
     use super::*;
-
     #[test]
     fn patch_reference_ids_never_travel_through_f64() {
         for id in [9_007_199_254_740_993, i64::MAX as u64, u64::MAX] {
@@ -1059,7 +1014,6 @@ mod json_boundary_tests {
             assert!(parse_patch_u64_value(&v, "id").is_err());
         }
     }
-
     #[test]
     fn floats_survive_ingestion_and_invalid_coordinates_are_rejected() {
         for n in [1e-20, 2f64.powi(63)] {

@@ -92,7 +92,6 @@ pub fn row_execution() {
 
 pub fn binary_document_evaluation() {
     use reddb_rql::ast::{Expr, FieldRef, Span};
-
     let mut bytes = Vec::new();
     reddb_types::document_body_codec::encode(&[("count", &Value::Integer(42))], &mut bytes)
         .expect("");

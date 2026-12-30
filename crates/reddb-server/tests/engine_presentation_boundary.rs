@@ -22,7 +22,6 @@ fn engine_layers_do_not_import_presentation() {
         "entity_render.rs",
         "query_payload_render.rs",
     ];
-
     for (layer, root_modules) in [
         ("runtime", None),
         ("storage", None),
@@ -34,7 +33,6 @@ fn engine_layers_do_not_import_presentation() {
             Some(modules) => files.extend(modules.iter().map(|module| source.join(module))),
             None => rust_files(&source.join(layer), &mut files),
         }
-
         for file in files {
             let contents = fs::read_to_string(&file).expect("");
             for (index, line) in contents.lines().enumerate() {
@@ -45,6 +43,5 @@ fn engine_layers_do_not_import_presentation() {
             }
         }
     }
-
     assert!(violations.is_empty());
 }

@@ -43,7 +43,6 @@ impl Random {
         self.0 ^= self.0 << 17;
         self.0 % end
     }
-
     fn list(&mut self, column: &str) -> String {
         let size = [1, 2, 5, 30, 150][self.below(5) as usize];
         let mut values: Vec<String> = (0..size)
@@ -66,7 +65,6 @@ impl Random {
         }
         values.join(", ")
     }
-
     fn condition(&mut self) -> String {
         let column = ["num", "email", "grp", "name"][self.below(4) as usize];
         let list = self.list(column);
@@ -80,7 +78,6 @@ impl Random {
             _ => format!("{column} IN ({list})"),
         }
     }
-
     fn statement(&mut self, next: &mut u64) -> String {
         *next += 1;
         match self.below(12) {
@@ -264,7 +261,6 @@ fn check_long_delete(items: i32) {
     for table in ["fast", "walk"] {
         assert_eq!(read(table), before);
     }
-
     assert_eq!(delete(items), Ok(300));
     for table in ["fast", "walk"] {
         assert_eq!(read(table), before[..300]);
@@ -348,7 +344,6 @@ fn in_lists_keep_to_the_rows_of_the_user() {
         };
         found.iter().filter_map(of).count()
     };
-
     set_current_auth_identity("clerk".into(), Role::Write);
     set_current_tenant("acme".into());
     let update = run(

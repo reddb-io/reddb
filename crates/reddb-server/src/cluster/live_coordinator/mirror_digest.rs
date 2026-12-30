@@ -30,7 +30,6 @@ impl LiveClusterCoordinator {
             .and_then(|rt| rt.db().store().get_collection(collection))
             .is_some_and(|coll| coll.has_backing() && coll.count() > MAX_RECORDS as usize)
     }
-
     pub(super) fn mirror_digest(
         &self,
         runtime: &RedDBRuntime,
@@ -48,7 +47,6 @@ impl LiveClusterCoordinator {
                 digests(runtime, &rows, &BTreeSet::new())?.0,
             ));
         }
-
         if coll.has_backing() {
             return self.indexed_digest(runtime, &coll, wire);
         }
@@ -92,7 +90,6 @@ impl LiveClusterCoordinator {
         let (digest, _) = digest_entities(runtime, entities, &BTreeSet::new())?;
         Some((count, digest))
     }
-
     fn indexed_digest(
         &self,
         runtime: &RedDBRuntime,
@@ -103,7 +100,6 @@ impl LiveClusterCoordinator {
         let count = sorted.len() as u64;
         Some((count, fold_hashes(sorted, &BTreeSet::new())?.0))
     }
-
     fn indexed_hashes(
         &self,
         runtime: &RedDBRuntime,
@@ -285,7 +281,6 @@ impl LiveClusterCoordinator {
         }
         Some(sorted)
     }
-
     fn publish_mirror_base(&self, mut next: MirrorBase, scanned: Option<&Arc<MirrorBase>>) {
         let mut shared = self.mirror_base.lock();
         if let Some(other) = shared.as_ref().filter(|other| {
@@ -303,7 +298,6 @@ impl LiveClusterCoordinator {
         }
         *shared = Some(Arc::new(next));
     }
-
     fn election_ranges(&self) -> Vec<RangeOwnership> {
         let mut ranges: Vec<_> = self
             .catalog
@@ -323,7 +317,6 @@ impl LiveClusterCoordinator {
         ranges.sort_by_cached_key(|r| (!self.batch_waiting(r), r.owner() != &self.local_identity));
         ranges
     }
-
     pub(crate) fn prepare_election_ranges(&self, term: u64) {
         for range in self.election_ranges() {
             if self.supervisor.is_stopped() || self.supervisor.current_term() != term {
@@ -338,7 +331,6 @@ impl LiveClusterCoordinator {
             }
         }
     }
-
     pub(in crate::cluster::live_coordinator) fn range_hashes(
         &self,
         range: &RangeOwnership,
@@ -451,7 +443,6 @@ mod tests {
     use super::super::super::tests::two_mirrored_ranges;
     use super::*;
     use crate::storage::{Metadata, MetadataValue};
-
     #[test]
     fn election_hashes_prioritize_the_waiting_range_before_catalog_order() {
         let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::mem());
@@ -467,7 +458,6 @@ mod tests {
         assert_eq!(first[0].range_id(), upper.range_id());
         assert_eq!(first[1].range_id(), lower.range_id());
     }
-
     #[test]
     fn cold_vacancy_warms_only_with_a_retained_wal_tip() {
         let rt = RedDBRuntime::mem();
@@ -499,7 +489,6 @@ mod tests {
         );
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 2);
     }
-
     #[test]
     fn election_prepares_a_finished_copy_without_admitting_it() {
         let rt = RedDBRuntime::mem();
@@ -531,7 +520,6 @@ mod tests {
             .unwrap();
         assert!(prepare().is_none());
     }
-
     #[test]
     fn surviving_hot_mirror_prepares_without_owner_authority() {
         let rt = RedDBRuntime::mem();
@@ -554,7 +542,6 @@ mod tests {
             .unwrap();
         assert!(peer.range_hashes(&range, &wire, true).is_none());
     }
-
     #[test]
     fn election_preparation_neither_admits_nor_certifies_a_changed_image() {
         let rt = RedDBRuntime::mem();
@@ -606,7 +593,6 @@ mod tests {
         assert!(peer.range_install_incomplete("kv", 0));
         assert!(peer.range_hashes(&lower, &wire, false).is_none());
     }
-
     #[test]
     fn concurrent_range_scans_preserve_only_same_image_hashes() {
         let rt = RedDBRuntime::mem();
@@ -644,7 +630,6 @@ mod tests {
         assert_eq!(count(), 2);
         assert_ne!(scan(&lower), lower_hashes);
     }
-
     #[test]
     fn paged_proof_combines_base_sealed_and_growing_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -686,7 +671,6 @@ mod tests {
             assert_eq!(peer.indexed_digest(&rt, &coll, &wire), Some((2, expected)));
         }
     }
-
     #[test]
     fn paged_vacancy_streams_more_than_one_wal_batch_without_election_work() {
         let dir = tempfile::tempdir().unwrap();
@@ -754,7 +738,6 @@ mod tests {
             Some((expected.len() as u64, digest))
         );
     }
-
     #[test]
     fn paged_digest_rechecks_replacements_removals_and_checkpoint_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -802,7 +785,6 @@ mod tests {
         check(&lower);
         check(&upper);
     }
-
     #[test]
     fn mirror_digest_matches_snapshot_with_metadata_and_large_text() {
         let rt = RedDBRuntime::mem();

@@ -163,12 +163,10 @@ fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
     exec(&rt, "CREATE METRICS service_metrics RETENTION 30 m");
     exec(&rt, "CREATE QUEUE work_jobs WITH TTL 30s");
     exec(&rt, "CREATE COLLECTION event_stream KIND stream");
-
     let catalog = exec(
         &rt,
         "SELECT name, model, profile, traits FROM red.collections WHERE internal = false",
     );
-
     let mut by_name: BTreeMap<String, (String, String, Vec<String>)> = BTreeMap::new();
     for row in &catalog.result.records {
         let name = text_col(row, "name");
@@ -177,7 +175,6 @@ fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
         let traits = string_array_col(row, "traits");
         by_name.insert(name, (model, profile, traits));
     }
-
     let expected: [(&str, &str, &str, &[&str]); 13] = [
         ("orders", "table", "standard", &["ttl"]),
         ("audit_ledger", "table", "ledger", &["append_only"]),
@@ -198,7 +195,6 @@ fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
         ("work_jobs", "queue", "standard", &["ttl"]),
         ("event_stream", "stream", "standard", &["append_only"]),
     ];
-
     for (name, exp_model, exp_profile, exp_traits) in expected {
         let (model, profile, traits) = by_name.get(name).unwrap_or_else(|| panic!("{name}"));
         assert_eq!(model, exp_model);
@@ -229,7 +225,6 @@ fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
 #[test]
 fn layer1_show_kv_configs_vaults_filter_by_kv_profile() {
     let (_dir, rt) = rt_with_vault();
-
     exec(&rt, "CREATE KV kv_cache");
     exec(&rt, "CREATE KV kv_sessions");
     exec(&rt, "CREATE CONFIG cfg_flags");
@@ -237,7 +232,6 @@ fn layer1_show_kv_configs_vaults_filter_by_kv_profile() {
     exec(&rt, "CREATE VAULT vault_keys");
     exec(&rt, "CREATE VAULT vault_tokens");
     exec(&rt, "CREATE TABLE unrelated_tbl (id INT)");
-
     let names_of = |sql: &str| -> BTreeSet<String> {
         exec(&rt, sql)
             .result
@@ -247,20 +241,17 @@ fn layer1_show_kv_configs_vaults_filter_by_kv_profile() {
             .map(|row| text_col(row, "name"))
             .collect()
     };
-
     let kv_names = names_of("SHOW KV");
     assert_eq!(
         kv_names,
         BTreeSet::from(["kv_cache".to_string(), "kv_sessions".to_string()])
     );
     assert_eq!(names_of("SHOW KVS"), kv_names);
-
     let config_names = names_of("SHOW CONFIGS");
     assert_eq!(
         config_names,
         BTreeSet::from(["cfg_flags".to_string(), "cfg_limits".to_string()])
     );
-
     let vault_names = names_of("SHOW VAULTS");
     assert_eq!(
         vault_names,
@@ -319,7 +310,6 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
     }
     let mixed_err = collection_model_from_str("mixed").expect_err("mixed must fail closed");
     assert!(mixed_err.to_string().contains("retired") && mixed_err.to_string().contains("0087"));
-
     let sample_rt = rt();
     exec(&sample_rt, "CREATE TABLE legacy_mixed (id INT)");
     let base_contract = sample_rt
@@ -342,7 +332,6 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
 fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pollution() {
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("adr0087_contract.rdb");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         exec(&rt, "CREATE COLLECTION ledger_persist KIND blockchain");
@@ -362,11 +351,9 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
             k.starts_with("collection.") && k.ends_with(".kind")
         });
         assert!(kind_markers.is_empty());
-
         let ledger_contract = rt.db().collection_contract("ledger_persist").expect("");
         assert_eq!(ledger_contract.declared_model, CollectionModel::LEDGER);
         assert!(ledger_contract.is_ledger());
-
         let turbo_contract = rt.db().collection_contract("turbo_persist").expect("");
         assert_eq!(turbo_contract.declared_model, CollectionModel::Vector);
         assert_eq!(
@@ -374,22 +361,18 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
             VectorIndexStrategy::Turbo
         );
         assert!(turbo_contract.is_vector_turbo());
-
         rt.checkpoint().expect("");
     }
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
-
     let kind_markers = red_config_keys_matching(&reopened, |k| {
         k.starts_with("collection.") && k.ends_with(".kind")
     });
     assert!(kind_markers.is_empty());
-
     let ledger_contract = reopened
         .db()
         .collection_contract("ledger_persist")
         .expect("");
     assert_eq!(ledger_contract.declared_model, CollectionModel::LEDGER);
-
     let turbo_contract = reopened
         .db()
         .collection_contract("turbo_persist")
@@ -398,7 +381,6 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
         turbo_contract.vector_index_strategy,
         VectorIndexStrategy::Turbo
     );
-
     let catalog = exec(
         &reopened,
         "SELECT name, model, profile, traits FROM red.collections WHERE internal = false",
@@ -417,7 +399,6 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
     let (lm, lp, lt) = found.get("ledger_persist").expect("");
     assert_eq!((lm.as_str(), lp.as_str()), ("table", "ledger"));
     assert!(lt.contains(&"append_only".to_string()));
-
     let (tm, tp, tt) = found.get("turbo_persist").expect("");
     assert_eq!((tm.as_str(), tp.as_str()), ("vector", "standard"));
     assert!(tt.contains(&"turbo".to_string()));
@@ -491,14 +472,11 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
     std::thread::sleep(Duration::from_millis(25));
     let _ = rt.sweep_individual_ttl_tick(128);
     let _ = rt.sweep_individual_ttl_tick(128);
-
     let tbl_rows = exec(&rt, "SELECT label FROM ttl_tbl").result.records;
     assert_eq!(tbl_rows.len(), 1);
     assert_eq!(text_col(&tbl_rows[0], "label"), "live");
     assert_eq!(visible_entity_count(&rt, "ttl_tbl"), 1);
-
     assert_eq!(visible_entity_count(&rt, "ttl_docs"), 1);
-
     let kv_expired = exec(&rt, "KV GET ttl_kv.k_expired");
     assert!(
         kv_expired.result.records.is_empty()
@@ -508,12 +486,10 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
     assert_eq!(kv_live.result.records.len(), 1);
     assert_eq!(text_col(&kv_live.result.records[0], "value"), "stay");
     assert_eq!(visible_entity_count(&rt, "ttl_kv"), 1);
-
     let vec_rows = exec(&rt, "SELECT content FROM ttl_vecs").result.records;
     assert_eq!(vec_rows.len(), 1);
     assert_eq!(text_col(&vec_rows[0], "content"), "live");
     assert_eq!(visible_entity_count(&rt, "ttl_vecs"), 1);
-
     assert_eq!(visible_entity_count(&rt, "ttl_q_exp"), 0);
     assert_eq!(visible_entity_count(&rt, "ttl_q_keep"), 1);
 }
@@ -573,14 +549,11 @@ fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep
 fn layer2_ledger_immutability_guard_rejects_ttl_and_retention() {
     let rt = rt();
     exec(&rt, "CREATE COLLECTION ledger_guard KIND blockchain");
-
     let ttl_err = rt.exec_err("INSERT INTO ledger_guard (event) VALUES ('a') WITH TTL 60s");
     assert!(matches!(ttl_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")));
-
     let exp_err =
         rt.exec_err("INSERT INTO ledger_guard (event) VALUES ('a') WITH EXPIRES AT 9999999999000");
     assert!(matches!(exp_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")));
-
     let ret_err = rt.exec_err("ALTER COLLECTION ledger_guard SET RETENTION 7 d");
     assert!(matches!(ret_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")));
     exec(&rt, "INSERT INTO ledger_guard (event) VALUES ('valid')");
@@ -592,7 +565,6 @@ fn layer2_ledger_immutability_guard_rejects_ttl_and_retention() {
 fn layer2_graph_node_ttl_expiry_cascades_both_outgoing_and_incoming_incident_edges() {
     let rt = rt();
     let past = now_unix_ms().saturating_sub(20_000);
-
     exec(&rt, "CREATE GRAPH dep_graph");
     exec(
         &rt,
@@ -620,9 +592,7 @@ fn layer2_graph_node_ttl_expiry_cascades_both_outgoing_and_incoming_incident_edg
         &rt,
         "INSERT INTO dep_graph EDGE (from, to, label) VALUES ('core_a', 'core_b', 'LINKS')",
     );
-
     let _ = rt.sweep_individual_ttl_tick(64);
-
     let manager = rt.db().store().get_collection("dep_graph").expect("");
     let mut node_id_to_label = BTreeMap::new();
     let mut nodes = Vec::new();
@@ -740,12 +710,10 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("node1.rdb");
     let cp_path = dir.path().join("control_plane.log");
-
     let tokio_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("");
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     let (supervisor, coordinator) = attach_two_node_coordinator(&rt, tokio_rt.handle().clone());
     let cp_log = FileControlPlaneLog::new(&cp_path);
@@ -801,7 +769,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         .route("ht_guarded", now.saturating_mul(1_000_000))
         .expect("");
     assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
-
     assert!(!coordinator.local_node_owns_collection_range("ttl_guarded", None));
     assert!(!coordinator.local_node_owns_collection_range("ht_guarded", None));
     let sample_entity = rt
@@ -817,7 +784,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     let mirror_swept = rt.sweep_individual_ttl_tick(64);
     assert_eq!(mirror_swept, 0);
     assert_eq!(visible_entity_count(&rt, "ttl_guarded"), 1);
-
     assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
     rt.sweep_retention_tick(64);
     assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
@@ -834,16 +800,13 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         ],
     );
     coordinator.sync_from_control_log(&cp_log);
-
     assert!(coordinator.local_node_owns_collection_range("ttl_guarded", None));
     assert!(coordinator.local_node_owns_entity("ttl_guarded", &sample_entity));
     assert!(coordinator.local_node_owns_collection_range("ht_guarded", None));
     let _ = rt.sweep_individual_ttl_tick(64);
     assert_eq!(visible_entity_count(&rt, "ttl_guarded"), 0);
-
     rt.sweep_retention_tick(64);
     assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 1);
-
     supervisor.stop();
 }
 
@@ -875,7 +838,6 @@ fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
             "INSERT INTO visits (region, user_id) VALUES ('eu', NULL)",
         );
     }
-
     for i in 0..1_800u64 {
         exec(
             &rt,
@@ -897,7 +859,6 @@ fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
     assert_eq!(text_col(&grouped.result.records[0], "region"), "eu");
     let eu_uv = int_col(&grouped.result.records[0], "uv");
     assert!((190..=210).contains(&eu_uv));
-
     assert_eq!(text_col(&grouped.result.records[1], "region"), "us");
     let us_uv = int_col(&grouped.result.records[1], "uv");
     assert!((1_730..=1_870).contains(&us_uv));
@@ -1025,19 +986,16 @@ fn layer3_approx_top_k_heavy_hitters_ties_group_by_and_nulls() {
             );
         }
     }
-
     let res = exec(
         &rt,
         "SELECT region, APPROX_TOP_K(page, 2) AS top2 FROM clicks GROUP BY region ORDER BY region ASC",
     );
     assert_eq!(res.result.records.len(), 2);
-
     assert_eq!(text_col(&res.result.records[0], "region"), "amer");
     assert_eq!(
         string_array_col(&res.result.records[0], "top2"),
         vec!["/home", "/pricing"]
     );
-
     assert_eq!(text_col(&res.result.records[1], "region"), "emea");
     assert_eq!(
         string_array_col(&res.result.records[1], "top2"),
@@ -1128,19 +1086,16 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     let baseline_config_keys: BTreeSet<String> = red_config_keys_matching(&rt, |_| true)
         .into_iter()
         .collect();
-
     exec(&rt, "CREATE HLL uv_sketch PRECISION 12");
     exec(&rt, "CREATE SKETCH freq_sketch WIDTH 512 DEPTH 4");
     exec(&rt, "CREATE FILTER seen_filter CAPACITY 1024");
     exec(&rt, "HLL ADD uv_sketch 'u1' 'u2' 'u3' 'u1'");
     let hll_count = exec(&rt, "HLL COUNT uv_sketch");
     assert_eq!(uint_col(&hll_count.result.records[0], "count"), 3);
-
     exec(&rt, "SKETCH ADD freq_sketch 'checkout' 7");
     exec(&rt, "SKETCH ADD freq_sketch 'login' 2");
     let sketch_count = exec(&rt, "SKETCH COUNT freq_sketch 'checkout'");
     assert_eq!(uint_col(&sketch_count.result.records[0], "estimate"), 7);
-
     exec(&rt, "FILTER ADD seen_filter 'tok-1'");
     exec(&rt, "FILTER ADD seen_filter 'tok-2'");
     let filter_hit = exec(&rt, "FILTER CHECK seen_filter 'tok-1'");
@@ -1164,19 +1119,16 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
             ),
         );
     }
-
     let (hk, he, hm, hp) = sketch_map.get("uv_sketch").expect("");
     assert_eq!(hk, "hll");
     assert_eq!(*he, 3);
     assert!(*hm > 0);
     assert!(hp.contains("precision=12"));
-
     let (sk, se, sm, sp) = sketch_map.get("freq_sketch").expect("");
     assert_eq!(sk, "sketch");
     assert_eq!(*se, 9);
     assert!(*sm > 0);
     assert!(sp.contains("width=512") && sp.contains("depth=4"));
-
     let (fk, fe, fm, fp) = sketch_map.get("seen_filter").expect("");
     assert_eq!(fk, "filter");
     assert_eq!(*fe, 2);
@@ -1215,12 +1167,10 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
         assert!(
             matches!(ins_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches"))
         );
-
         let upd_err = rt.exec_err(&format!("UPDATE {sketch_name} SET a = 'y'"));
         assert!(
             matches!(upd_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches"))
         );
-
         let del_err = rt.exec_err(&format!("DELETE FROM {sketch_name}"));
         assert!(
             matches!(del_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches"))
@@ -1229,7 +1179,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     exec(&rt, "DROP HLL uv_sketch");
     exec(&rt, "DROP SKETCH freq_sketch");
     exec(&rt, "DROP FILTER seen_filter");
-
     let after_drop = exec(&rt, "SELECT * FROM red.sketches");
     assert!(after_drop.result.records.is_empty());
 }
@@ -1238,7 +1187,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
 fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("adr0087_sketches.rdb");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         exec(&rt, "CREATE HLL durable_hll PRECISION 14");
@@ -1247,22 +1195,17 @@ fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
         exec(&rt, "SKETCH ADD durable_cms 'event:purchase' 11");
         exec(&rt, "CREATE FILTER durable_cf CAPACITY 512");
         exec(&rt, "FILTER ADD durable_cf 'key-99'");
-
         rt.checkpoint().expect("");
     }
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
-
     let hll = exec(&reopened, "HLL COUNT durable_hll");
     assert_eq!(uint_col(&hll.result.records[0], "count"), 4);
-
     let cms = exec(&reopened, "SKETCH COUNT durable_cms 'event:purchase'");
     assert_eq!(uint_col(&cms.result.records[0], "estimate"), 11);
-
     let cf_hit = exec(&reopened, "FILTER CHECK durable_cf 'key-99'");
     assert!(bool_col(&cf_hit.result.records[0], "exists"));
     let cf_miss = exec(&reopened, "FILTER CHECK durable_cf 'key-missing'");
     assert!(!bool_col(&cf_miss.result.records[0], "exists"));
-
     let catalog = exec(&reopened, "SELECT name, kind, estimate FROM red.sketches");
     assert_eq!(catalog.result.records.len(), 3);
     let mut rows = BTreeMap::new();

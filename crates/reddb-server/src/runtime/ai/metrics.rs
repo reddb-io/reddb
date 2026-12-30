@@ -20,7 +20,6 @@ impl Hist {
             count: 0,
         }
     }
-
     fn observe(&mut self, value: u64, bounds: &[u64]) {
         for (i, &bound) in bounds.iter().enumerate() {
             if value <= bound {
@@ -145,7 +144,6 @@ pub fn render_ai_metrics(body: &mut String) {
     use crate::runtime::ai::dedup_cache::{DEDUP_HITS_TOTAL, DEDUP_MISSES_TOTAL};
     use crate::runtime::ai::text_chunker::chunked_total;
     use std::sync::atomic::Ordering;
-
     for (name, help, val) in [
         (
             "reddb_ai_embedding_dedup_hits_total",
@@ -246,7 +244,6 @@ fn escape_label(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn hist_observe_correct_buckets() {
         let bounds = &[100u64, 500, 1000];
@@ -258,17 +255,14 @@ mod tests {
         assert_eq!(h.sum, 2250);
         assert_eq!(h.count, 3);
     }
-
     #[test]
     fn record_and_render_roundtrip() {
         record_provider_request("test_prov_rnd", "model-x", "ok", 120);
         record_provider_retry("test_prov_rnd", "rate_limited");
         record_batch_size("test_prov_rnd", 32);
         record_tokens("test_prov_rnd", "model-x", 500);
-
         let mut body = String::new();
         render_ai_metrics(&mut body);
-
         assert!(body.contains("reddb_ai_provider_requests_total{provider=\"test_prov_rnd\""));
         assert!(body.contains("reddb_ai_provider_retries_total{provider=\"test_prov_rnd\""));
         assert!(body.contains("reddb_ai_embedding_batch_size_count{provider=\"test_prov_rnd\"}"));
@@ -277,7 +271,6 @@ mod tests {
             body.contains("reddb_ai_provider_request_duration_ms_count{provider=\"test_prov_rnd\"")
         );
     }
-
     #[test]
     fn zero_tokens_not_recorded() {
         record_tokens("test_zero_tok", "m", 0);

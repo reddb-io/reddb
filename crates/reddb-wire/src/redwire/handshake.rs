@@ -28,7 +28,6 @@ impl Hello {
             self.read_only,
         )
     }
-
     pub fn from_payload(bytes: &[u8]) -> Result<Self, String> {
         let v: JsonValue =
             serde_json::from_slice(bytes).map_err(|e| format!("Hello: invalid JSON: {e}"))?;
@@ -609,7 +608,6 @@ fn optional_u32(obj: &serde_json::Map<String, JsonValue>, field: &str) -> Option
 mod tests {
     use super::*;
     use crate::topology::{Endpoint, ReplicaInfo, Topology};
-
     #[test]
     fn hello_parses_client_payload() {
         let payload =
@@ -620,7 +618,6 @@ mod tests {
         assert_eq!(hello.features, 1);
         assert_eq!(hello.client_name.as_deref(), Some("x"));
     }
-
     #[test]
     fn hello_builds_client_payload() {
         let bytes = build_hello_payload(&[1], ["anonymous", "bearer"], 7, Some("client"));
@@ -630,7 +627,6 @@ mod tests {
         assert_eq!(hello.features, 7);
         assert_eq!(hello.client_name.as_deref(), Some("client"));
     }
-
     #[test]
     fn client_hello_payload_uses_current_minor_version() {
         let bytes = build_client_hello_payload(["anonymous"], 0, Some("client"));
@@ -639,7 +635,6 @@ mod tests {
         assert_eq!(hello.auth_methods, vec!["anonymous"]);
         assert_eq!(hello.client_name.as_deref(), Some("client"));
     }
-
     #[test]
     fn hello_minor_version_negotiation_picks_highest_supported_nonzero_version() {
         assert_eq!(
@@ -661,13 +656,11 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn hello_requires_versions_and_auth_methods() {
         assert!(Hello::from_payload(br#"{"auth_methods":["bearer"]}"#).is_err());
         assert!(Hello::from_payload(br#"{"versions":[1]}"#).is_err());
     }
-
     #[test]
     fn hello_ack_can_embed_topology() {
         let topology = Topology {
@@ -695,20 +688,16 @@ mod tests {
         assert_eq!(ack.features, 0);
         assert!(ack.topology.is_some());
     }
-
     #[test]
     fn auth_response_builders_are_pinned() {
         assert!(build_auth_response_anonymous_payload().is_empty());
-
         let bearer: JsonValue =
             serde_json::from_slice(&build_auth_response_bearer_payload("token")).unwrap();
         assert_eq!(bearer["token"], "token");
-
         let oauth: JsonValue =
             serde_json::from_slice(&build_auth_response_oauth_jwt_payload("jwt")).unwrap();
         assert_eq!(oauth["jwt"], "jwt");
     }
-
     #[test]
     fn auth_response_kind_expectation_is_pinned() {
         assert_eq!(
@@ -716,13 +705,11 @@ mod tests {
                 .unwrap(),
             b"proof"
         );
-
         let err =
             expect_auth_response_payload(MessageKind::Hello, b"{}", "AuthResponse").unwrap_err();
         assert_eq!(err.actual, MessageKind::Hello);
         assert_eq!(err.to_string(), "expected AuthResponse");
     }
-
     #[test]
     fn auth_ok_and_fail_parse_payloads() {
         let ok = AuthOk::from_payload(&build_auth_ok_payload("s1", "alice", "admin", 3)).unwrap();
@@ -731,17 +718,14 @@ mod tests {
         assert_eq!(ok.role.as_deref(), Some("admin"));
         assert_eq!(ok.features, 3);
         assert_eq!(ok.server_signature.as_deref(), None);
-
         let scram_ok = AuthOk::from_payload(&build_scram_auth_ok_payload(
             "s1", "alice", "admin", 3, b"sig",
         ))
         .unwrap();
         assert_eq!(scram_ok.server_signature.as_deref(), Some("c2ln"));
-
         let fail = AuthFail::from_payload(&build_auth_fail_payload("nope")).unwrap();
         assert_eq!(fail.reason, "nope");
     }
-
     #[test]
     fn handshake_frame_builders_pin_message_kinds() {
         let hello_ack = build_hello_ack_frame(7, 1, "anonymous", 3, None).unwrap();
@@ -751,7 +735,6 @@ mod tests {
             HelloAck::from_payload(&hello_ack.payload).unwrap().auth,
             "anonymous"
         );
-
         let auth_ok =
             build_auth_ok_frame_from_payload(8, build_auth_ok_payload("s1", "alice", "admin", 3))
                 .unwrap();
@@ -764,7 +747,6 @@ mod tests {
                 .as_deref(),
             Some("alice")
         );
-
         let auth_fail = build_auth_fail_frame(9, "nope").unwrap();
         assert_eq!(auth_fail.kind, MessageKind::AuthFail);
         assert_eq!(auth_fail.correlation_id, 9);
@@ -773,7 +755,6 @@ mod tests {
             "nope"
         );
     }
-
     #[test]
     fn auth_response_parsers_are_pinned() {
         assert_eq!(
@@ -786,17 +767,14 @@ mod tests {
         );
         assert!(parse_auth_response_bearer_token(br#"{"jwt":"x"}"#).is_err());
     }
-
     #[test]
     fn scram_wire_messages_round_trip() {
         let (user, nonce, bare) = parse_scram_client_first(b"n,,n=alice,r=client").unwrap();
         assert_eq!(user, "alice");
         assert_eq!(nonce, "client");
         assert_eq!(bare, "n=alice,r=client");
-
         let server_first = build_scram_server_first("client", "server", b"salt", 4096);
         assert_eq!(server_first, "r=clientserver,s=c2FsdA==,i=4096");
-
         let proof = base64_std(b"proof");
         let final_msg = format!("c=biws,r=clientserver,p={proof}");
         let (combined, decoded_proof, without_proof) =
@@ -805,7 +783,6 @@ mod tests {
         assert_eq!(decoded_proof, b"proof");
         assert_eq!(without_proof, "c=biws,r=clientserver");
     }
-
     #[test]
     fn b118a_hello_read_only_roundtrip_and_backwards_compat() {
         let legacy = br#"{"versions":[1],"auth_methods":["anonymous"],"features":1}"#;

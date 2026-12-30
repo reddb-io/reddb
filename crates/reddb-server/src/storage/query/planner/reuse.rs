@@ -101,13 +101,11 @@ fn drop_repeated_fields(statement: &mut QueryExpr) {
 mod tests {
     use super::super::shape::parameterize_query_expr;
     use super::*;
-
     fn reusable(sql: &str) -> bool {
         let parsed = parse_multi(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         parameterize_query_expr(&parsed)
             .is_some_and(|form| takes_other_values(sql, &form.shape, form.parameter_count))
     }
-
     #[test]
     fn common_statements_stay_reusable() {
         for sql in [
@@ -135,7 +133,6 @@ mod tests {
             assert!(reusable(sql));
         }
     }
-
     #[test]
     fn a_form_that_mixes_up_values_is_refused() {
         for sql in [
@@ -156,7 +153,6 @@ mod tests {
             assert!(!reusable(sql));
         }
     }
-
     #[test]
     fn prepared_statements_ask_only_for_values_with_a_clear_place() {
         let asks = |sql: &str| {
@@ -203,7 +199,6 @@ mod tests {
             assert_eq!(asks(sql), values);
         }
     }
-
     #[test]
     fn values_of_another_kind_need_their_own_statement() {
         let select = parse_multi("SELECT id FROM t WHERE n NOT IN (1, 2)").expect("");

@@ -61,7 +61,6 @@ async fn writes_cross_both_protocols_and_mixed_result_formats_preserve_each_fiel
     ));
     write_startup(&mut pg).await;
     read_until_ready(&mut pg).await;
-
     let (server, mut native) = tokio::io::duplex(64 * 1024);
     let native_task = tokio::spawn(handle_session(server, runtime, None, None));
     native.write_all(&[1]).await.unwrap();
@@ -77,7 +76,6 @@ async fn writes_cross_both_protocols_and_mixed_result_formats_preserve_each_fiel
         MessageKind::AuthOk,
     )
     .await;
-
     pg_write_redwire_read(&mut pg, &mut native).await;
     redwire_write_pg_read(&mut native, &mut pg).await;
     write_frontend_frame(&mut pg, b'X', vec![]).await;
@@ -149,12 +147,10 @@ async fn redwire_write_pg_read(native: &mut DuplexStream, pg: &mut DuplexStream)
     )
     .await;
     native_query(native, 6, INSERT, &params).await;
-
     write_frontend_frame(pg, b'P', parse_body("read", LOOKUP, &[23])).await;
     let invalid = bind_body("", "read", &[], &[Some(b"255")], &[1, 0]);
     let frames = pg_execute(pg, invalid, true, b"1EZ").await;
     assert_eq!(error_response_field(&frames[1].1, b'C'), Some("08P01"));
-
     let text: [&[u8]; 4] = [b"255", b"", b"f", b"-133"];
     let binary: [&[u8]; 4] = [&255_i32.to_be_bytes(), b"", &[0], &(-133_i32).to_be_bytes()];
     for mask in 0..16 {
@@ -186,7 +182,6 @@ async fn redwire_write_pg_read(native: &mut DuplexStream, pg: &mut DuplexStream)
 #[tokio::test]
 async fn partial_parameter_payloads_cannot_become_valid_shorter_writes() {
     use reddb_wire::query_with_params::decode_query_with_params_request;
-
     let pg = bind_body(
         "",
         "s",

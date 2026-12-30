@@ -42,7 +42,6 @@ fn create_materialized_view_provisions_empty_backing_collection_impl() {
         .expect("")
         .current_row_count;
     assert_eq!(count, 2);
-
     let result = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(result.result.records.len(), 2);
 }
@@ -61,7 +60,6 @@ fn drop_materialized_view_drops_backing_collection_impl() {
     exec(&rt, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t");
     let result = exec(&rt, "SELECT * FROM mv");
     assert_eq!(result.result.records.len(), 0);
-
     exec(&rt, "DROP MATERIALIZED VIEW mv");
     let res = rt.execute_query("SELECT * FROM mv");
     match res {

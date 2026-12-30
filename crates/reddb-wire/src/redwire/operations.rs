@@ -345,7 +345,6 @@ fn json_id_to_string(value: &JsonValue) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn insert_payload_round_trips_single_and_bulk_shapes() {
         let single = decode_insert_dispatch_payload(&encode_insert_payload(
@@ -356,7 +355,6 @@ mod tests {
         assert_eq!(single.collection, "users");
         assert_eq!(single.payload.unwrap(), serde_json::json!({"name":"Ada"}));
         assert!(single.payloads.is_none());
-
         let bulk = decode_insert_dispatch_payload(&encode_bulk_insert_payload(
             "users",
             vec![serde_json::json!({"name":"Ada"})],
@@ -366,7 +364,6 @@ mod tests {
         assert_eq!(bulk.payloads.unwrap().len(), 1);
         assert!(bulk.payload.is_none());
     }
-
     #[test]
     fn key_payload_round_trips_get_and_delete_contracts() {
         let bytes = encode_key_payload("users", "42");
@@ -385,7 +382,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn bulk_ok_decodes_ids_and_affected_count() {
         let payload = encode_bulk_ok_payload(2, vec![JsonValue::Number(1.into()), "2".into()]);
@@ -397,17 +393,14 @@ mod tests {
                 ids: vec!["1".into(), "2".into()],
             }
         );
-
         let payload = encode_bulk_ok_payload_from_json_ids_bytes(2, br#"[1,"2"]"#);
         assert_eq!(decode_bulk_ok_payload(&payload).unwrap().ids.len(), 2);
-
         let payload = encode_bulk_ok_payload_from_json_id_literals(2, ["1", r#""2""#]);
         assert_eq!(
             decode_bulk_ok_payload(&payload).unwrap().ids,
             vec!["1".to_string(), "2".to_string()]
         );
     }
-
     #[test]
     fn operation_reply_payloads_encode_wire_visible_json_contracts() {
         let query_bytes = encode_query_result_summary_payload("INSERT", 3);
@@ -419,7 +412,6 @@ mod tests {
         assert_eq!(query["ok"], JsonValue::Bool(true));
         assert_eq!(query["statement"], JsonValue::String("INSERT".into()));
         assert_eq!(query["affected"], JsonValue::Number(3.into()));
-
         let get = decode_get_result_payload(&encode_get_result_payload(false)).unwrap();
         assert_eq!(get["ok"], JsonValue::Bool(true));
         assert_eq!(get["found"], JsonValue::Bool(false));
@@ -441,13 +433,11 @@ mod tests {
             }
         );
         assert!(expect_pong_reply(MessageKind::Pong).is_ok());
-
         assert_eq!(
             decode_delete_ok_affected(&encode_delete_ok_payload(7)).unwrap(),
             7
         );
     }
-
     #[test]
     fn bulk_ok_count_payload_round_trips_legacy_binary_shape() {
         let payload = encode_bulk_ok_count_payload(42);

@@ -37,7 +37,6 @@ fn vacuum_does_not_materialize_wide_live_payloads() {
             eprintln!("seeded_rows={}", start + 100);
         }
     }
-
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_BYTES.store(baseline, Ordering::Relaxed);
     runtime.exec("VACUUM wide_rows");

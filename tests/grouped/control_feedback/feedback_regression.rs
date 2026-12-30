@@ -89,7 +89,6 @@ fn fb_old_08_graph_row_projection_returns_named_columns() {
 #[test]
 fn fb_old_09_basic_aggregates_and_grouping_work() {
     assert_old_row("FB-OLD-09", "PSC-011");
-
     let rt = runtime();
     exec(&rt, "CREATE TABLE words (word TEXT, freq INTEGER)");
     exec(
@@ -110,7 +109,6 @@ fn fb_old_09_basic_aggregates_and_grouping_work() {
 #[test]
 fn fb_old_10_sum_over_count_column_works() {
     assert_old_row("FB-OLD-10", "PSC-011");
-
     let rt = runtime();
     exec(&rt, "CREATE TABLE tw (word TEXT, count INTEGER)");
     exec(
@@ -182,7 +180,6 @@ fn fb_old_19_create_document_is_cleared() {
         .find(|l| l.trim_start().starts_with("| PSC-004 |"))
         .expect("");
     assert!(psc_004.contains("passing"));
-
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT fb_old_19_docs");
     exec(
@@ -201,7 +198,6 @@ fn fb_old_19_create_document_is_cleared() {
 #[test]
 fn fb_old_20_basic_native_ddl_works() {
     assert_old_row("FB-OLD-20", "PSC-012");
-
     let rt = runtime();
     for sql in [
         "CREATE HLL fb_old_20_hll",
@@ -222,7 +218,6 @@ fn fb_old_21_probabilistic_create_params_disposition_tracked() {
 #[test]
 fn fb_old_22_probabilistic_read_surface_exists() {
     assert_old_row("FB-OLD-22", "PSC-005");
-
     let rt = runtime();
     exec(&rt, "CREATE HLL fb_old_22_visitors");
     exec(&rt, "HLL ADD fb_old_22_visitors 'alice' 'bob' 'alice'");
@@ -243,7 +238,6 @@ fn fb_old_24_kv_put_multitype_tracked() {
 #[test]
 fn fb_old_25_kv_colon_keys_round_trip() {
     assert_old_row("FB-OLD-25", "PSC-013");
-
     let rt = runtime();
     exec(&rt, "KV PUT settings.'tenant:mode' = 'dark'");
     let read = exec(&rt, "KV GET settings.'tenant:mode'");
@@ -280,7 +274,6 @@ fn fb_old_30_embedded_cache_disposition_tracked() {
 #[test]
 fn fb_old_31_timeseries_insert_aggregates_work() {
     assert_old_row("FB-OLD-31", "PSC-006");
-
     let rt = runtime();
     exec(&rt, "CREATE TIMESERIES fb_old_31_ts RETENTION 7 d");
     exec(
@@ -296,7 +289,6 @@ fn fb_old_31_timeseries_insert_aggregates_work() {
 #[test]
 fn fb_old_32_timeseries_tags_round_trip() {
     assert_old_row("FB-OLD-32", "PSC-006");
-
     let rt = runtime();
     exec(&rt, "CREATE TIMESERIES fb_old_32_ts RETENTION 7 d");
     exec(
@@ -400,7 +392,6 @@ fn fb_new_05_edge_property_projection_tracked() {
 #[test]
 fn fb_new_06_graph_properties_node_type_preserved() {
     assert_new_row("FB-NEW-06", "PSC-003");
-
     let rt = runtime();
     exec(
         &rt,
@@ -434,7 +425,6 @@ fn fb_new_10_rebuild_order_persistence_tracked() {
 #[test]
 fn fb_new_11_count_star_as_count_works() {
     assert_new_row("FB-NEW-11", "PSC-011");
-
     let rt = runtime();
     exec(&rt, "CREATE TABLE fb_new_11_words (word TEXT)");
     exec(
@@ -564,7 +554,6 @@ fn fb_bundle_covers_every_matrix_feedback_id() {
         .filter_map(|line| line.trim_matches('|').split('|').next())
         .map(|cell| cell.trim().to_string())
         .collect();
-
     let module_source = include_str!("feedback_regression.rs");
     let mut missing = Vec::new();
     for id in &matrix_ids {

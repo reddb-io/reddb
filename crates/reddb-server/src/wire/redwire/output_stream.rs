@@ -48,7 +48,6 @@ impl StreamRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub async fn register(&self, stream_id: u16) -> Result<oneshot::Receiver<()>, RegisterError> {
         crate::bail_if!(stream_id == 0, RegisterError::ReservedStreamId);
         let mut guard = self.inner.lock().await;
@@ -57,7 +56,6 @@ impl StreamRegistry {
         guard.insert(stream_id, tx);
         Ok(rx)
     }
-
     pub async fn cancel(&self, stream_id: u16) -> bool {
         let mut guard = self.inner.lock().await;
         match guard.remove(&stream_id) {
@@ -68,12 +66,10 @@ impl StreamRegistry {
             None => false,
         }
     }
-
     pub async fn unregister(&self, stream_id: u16) {
         let mut guard = self.inner.lock().await;
         guard.remove(&stream_id);
     }
-
     pub async fn active_count(&self) -> usize {
         self.inner.lock().await.len()
     }
@@ -147,7 +143,6 @@ pub async fn run_output_stream(
         }
     };
     let snapshot_lsn = runtime.cdc_current_lsn();
-
     let lease = match outs::open_stream(config, snapshot_lsn, in_transaction, &clock) {
         Ok(l) => l,
         Err(OpenStreamError::TransactionActive) => {
@@ -203,7 +198,6 @@ pub async fn run_output_stream(
     let mut row_count: u64 = 0;
     let mut cancelled = false;
     let mut had_error: Option<(String, String)> = None;
-
     match result {
         Ok(qr) => {
             for record in &qr.result.records {
@@ -253,7 +247,6 @@ pub async fn run_output_stream(
             had_error = Some(("query_failed".to_string(), err.to_string()));
         }
     }
-
     if let Some((code, message)) = had_error {
         if let Ok(frame) = reddb_wire::redwire::stream::build_stream_error_frame(
             correlation_id,
@@ -292,7 +285,6 @@ impl FrameTx {
             failure: tokio::sync::watch::channel(false).0,
         }
     }
-
     pub(crate) fn spawn_writer<W>(
         &self,
         mut receiver: tokio::sync::mpsc::Receiver<bytes::Bytes>,
@@ -334,11 +326,9 @@ impl FrameTx {
             }
         })
     }
-
     pub(crate) async fn failed(&self) {
         let _ = self.failure.subscribe().wait_for(|value| *value).await;
     }
-
     pub async fn send_frame(&self, frame: Frame) -> std::io::Result<()> {
         let result = self.send_frame_inner(frame).await;
         if result.is_err() {
@@ -346,7 +336,6 @@ impl FrameTx {
         }
         result
     }
-
     pub(crate) async fn send_legacy_response(
         &self,
         response: crate::wire::listener::LegacyQueryResponse,
@@ -360,7 +349,6 @@ impl FrameTx {
         }
         result
     }
-
     async fn send_legacy_response_inner(
         &self,
         response: crate::wire::listener::LegacyQueryResponse,
@@ -390,7 +378,6 @@ impl FrameTx {
             })?;
         self.send_bytes(bytes).await
     }
-
     async fn send_frame_inner(&self, mut frame: Frame) -> std::io::Result<()> {
         use reddb_wire::redwire::{Flags, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
         crate::bail_if!(
@@ -423,7 +410,6 @@ impl FrameTx {
             })?;
         self.send_bytes(bytes).await
     }
-
     async fn send_bytes(&self, bytes: bytes::Bytes) -> std::io::Result<()> {
         tokio::select! {
             biased;
@@ -440,7 +426,6 @@ mod memory_tests;
 mod tests {
     use super::*;
     use reddb_wire::redwire::MessageKind;
-
     #[tokio::test]
     async fn outbound_memory_survives_queue_receive_and_response_clones() {
         use crate::storage::memory_pools::MemoryPool;
@@ -485,14 +470,12 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn parse_open_stream_accepts_minimal_payload() {
         let req = parse_open_stream(br#"{"sql":"SELECT 1"}"#).unwrap();
         assert_eq!(req.sql, "SELECT 1");
         assert!(req.opts_raw.is_empty());
     }
-
     #[test]
     fn parse_open_stream_captures_opts_opaque() {
         let req =
@@ -500,7 +483,6 @@ mod tests {
         assert_eq!(req.sql, "SELECT 1");
         assert!(!req.opts_raw.is_empty());
     }
-
     #[test]
     fn parse_open_stream_rejects_non_object() {
         assert!(matches!(
@@ -508,7 +490,6 @@ mod tests {
             Err(OpenStreamParseError::NotObject)
         ));
     }
-
     #[test]
     fn parse_open_stream_rejects_missing_sql() {
         assert!(matches!(
@@ -516,7 +497,6 @@ mod tests {
             Err(OpenStreamParseError::MissingSql)
         ));
     }
-
     #[test]
     fn parse_open_stream_rejects_empty_sql() {
         assert!(matches!(
@@ -524,7 +504,6 @@ mod tests {
             Err(OpenStreamParseError::EmptySql)
         ));
     }
-
     #[test]
     fn parse_open_stream_rejects_invalid_json() {
         assert!(matches!(
@@ -532,19 +511,16 @@ mod tests {
             Err(OpenStreamParseError::NotJson)
         ));
     }
-
     #[test]
     fn parse_stream_cancel_with_reason() {
         let r = parse_stream_cancel(br#"{"reason":"client-abort"}"#);
         assert_eq!(r.reason.as_deref(), Some("client-abort"));
     }
-
     #[test]
     fn parse_stream_cancel_empty_payload_is_default() {
         assert_eq!(parse_stream_cancel(b""), StreamCancelRequest::default());
         assert_eq!(parse_stream_cancel(b"{}"), StreamCancelRequest::default());
     }
-
     #[tokio::test]
     async fn registry_rejects_reserved_id_and_duplicates() {
         let r = StreamRegistry::new();
@@ -559,7 +535,6 @@ mod tests {
         ));
         assert_eq!(r.active_count().await, 1);
     }
-
     #[tokio::test]
     async fn registry_cancel_signals_named_stream_only() {
         let r = StreamRegistry::new();
@@ -573,13 +548,11 @@ mod tests {
         }
         assert_eq!(r.active_count().await, 1);
     }
-
     #[tokio::test]
     async fn registry_cancel_unknown_returns_false() {
         let r = StreamRegistry::new();
         assert!(!r.cancel(99).await);
     }
-
     #[tokio::test]
     async fn registry_unregister_is_idempotent() {
         let r = StreamRegistry::new();
@@ -588,7 +561,6 @@ mod tests {
         r.unregister(1).await;
         assert_eq!(r.active_count().await, 0);
     }
-
     #[test]
     fn build_stream_error_frame_carries_stream_id_and_correlation() {
         let frame = build_stream_error_frame(99, 7, "unknown_stream", "no such stream").unwrap();

@@ -62,7 +62,6 @@ impl Reservoir {
             rng_state: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed },
         }
     }
-
     pub fn observe(&mut self, row_index: usize) -> bool {
         self.rows_seen += 1;
         if self.samples.len() < self.capacity {
@@ -76,7 +75,6 @@ impl Reservoir {
         }
         false
     }
-
     fn next_u64(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x << 13;
@@ -85,7 +83,6 @@ impl Reservoir {
         self.rng_state = x;
         x
     }
-
     pub fn into_sorted_indices(mut self) -> Vec<usize> {
         self.samples.sort_unstable();
         self.samples
@@ -137,7 +134,6 @@ pub fn compute_column_stats(
             }
             bounds
         };
-
         out.push(ColumnAnalysis {
             name: name.clone(),
             distinct_count,

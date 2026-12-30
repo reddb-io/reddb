@@ -41,7 +41,6 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
     let rt = rt();
     let c1 = commit(&rt, 42, "root");
     let c2 = commit(&rt, 42, "second");
-
     vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "feature".to_string(),
@@ -70,20 +69,17 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
         .expect("")
         .iter()
         .any(|reference| reference.name == "refs/heads/feature"));
-
     set_current_connection_id(42);
     let commits =
         rt.exec("SELECT hash, message, height FROM red.commits ORDER BY height DESC LIMIT 1");
     assert_eq!(commits.result.records.len(), 1);
     assert_eq!(text(&commits.result.records[0], "hash"), c1);
     assert_eq!(text(&commits.result.records[0], "message"), "root");
-
     let commit_show = rt.exec(&format!(
         "SELECT hash, message FROM red.commits WHERE hash = '{c2}'"
     ));
     assert_eq!(commit_show.result.records.len(), 1);
     assert_eq!(text(&commit_show.result.records[0], "message"), "second");
-
     let branches = rt.exec("SELECT name, target FROM red.branches");
     assert!(
         branches
@@ -93,14 +89,12 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
             .any(|record| text(record, "name") == "refs/heads/feature"
                 && text(record, "target") == c1)
     );
-
     let tags = rt.exec("SELECT name, target FROM red.tags");
     assert!(tags
         .result
         .records
         .iter()
         .any(|record| text(record, "name") == "refs/tags/v1" && text(record, "target") == c1));
-
     let status = rt.exec("SELECT connection_id, head_ref, head_commit FROM red.status");
     assert_eq!(status.result.records.len(), 1);
     assert_eq!(integer(&status.result.records[0], "connection_id"), 42);
@@ -109,14 +103,12 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
         "refs/heads/feature"
     );
     assert_eq!(text(&status.result.records[0], "head_commit"), c1);
-
     let versioned = rt.exec("SELECT collection FROM red.versioned");
     assert_eq!(versioned.result.records.len(), 1);
     assert_eq!(
         text(&versioned.result.records[0], "collection"),
         "versioned_docs"
     );
-
     let diff = rt.exec(&format!("SELECT * FROM red.diff('{c1}', '{c2}')"));
     assert_eq!(
         diff.result.columns,
@@ -131,7 +123,6 @@ fn rql_exposes_vcs_refs_commits_status_and_versioned_collections() {
         ]
     );
     assert!(diff.result.records.is_empty());
-
     let lca = rt.exec(&format!(
         "SELECT red.lca('{c1}', '{c2}') AS lca FROM red.status"
     ));
@@ -145,11 +136,9 @@ fn rql_create_and_drop_branch_ddl_updates_red_branches() {
     let rt = rt();
     let c1 = commit(&rt, 77, "root");
     let c2 = commit(&rt, 77, "second");
-
     set_current_connection_id(77);
     rt.exec("CREATE BRANCH 'rql-default'");
     rt.exec(&format!("CREATE BRANCH 'rql-from-root' FROM '{c1}'"));
-
     assert_eq!(
         ref_target(&rt, "red.branches", "refs/heads/rql-default"),
         Some(c2)
@@ -158,7 +147,6 @@ fn rql_create_and_drop_branch_ddl_updates_red_branches() {
         ref_target(&rt, "red.branches", "refs/heads/rql-from-root"),
         Some(c1)
     );
-
     rt.exec("DROP BRANCH 'rql-default'");
     rt.exec("DROP BRANCH 'rql-from-root'");
     assert_eq!(
@@ -177,11 +165,9 @@ fn rql_create_and_drop_tag_ddl_updates_red_tags() {
     let rt = rt();
     let c1 = commit(&rt, 88, "root");
     let c2 = commit(&rt, 88, "second");
-
     set_current_connection_id(88);
     rt.exec("CREATE TAG 'rql-default'");
     rt.exec(&format!("CREATE TAG 'rql-at-root' AT '{c1}'"));
-
     assert_eq!(
         ref_target(&rt, "red.tags", "refs/tags/rql-default"),
         Some(c2)
@@ -190,7 +176,6 @@ fn rql_create_and_drop_tag_ddl_updates_red_tags() {
         ref_target(&rt, "red.tags", "refs/tags/rql-at-root"),
         Some(c1)
     );
-
     rt.exec("DROP TAG 'rql-default'");
     rt.exec("DROP TAG 'rql-at-root'");
     assert_eq!(ref_target(&rt, "red.tags", "refs/tags/rql-default"), None);

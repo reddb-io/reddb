@@ -21,22 +21,18 @@ pub fn login_payload_json(username: &str, password: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn bearer_authorization_value_uses_canonical_scheme() {
         assert_eq!(bearer_authorization_value("token-1"), "Bearer token-1");
     }
-
     #[test]
     fn apikey_authorization_value_uses_canonical_scheme() {
         assert_eq!(apikey_authorization_value("key-1"), "ApiKey key-1");
     }
-
     #[test]
     fn login_payload_json_escapes_credentials() {
         let payload = login_payload_json("ada\"lovelace", "p\\ass\nword");
         let value: serde_json::Value = serde_json::from_str(&payload).expect("");
-
         assert_eq!(value["username"], "ada\"lovelace");
         assert_eq!(value["password"], "p\\ass\nword");
     }

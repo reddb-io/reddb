@@ -167,7 +167,6 @@ fn a_vector_column_accepts_a_written_list() {
     ]
     .map(|vector| Value::Vector(vector.to_vec()));
     assert_eq!(found, expected);
-
     for wrong in [
         "[1, 2, 3]",
         "[1]",
@@ -187,7 +186,6 @@ fn a_vector_column_accepts_a_written_list() {
     let rows = run("SELECT e FROM kb ORDER BY id").expect("");
     assert_eq!(rows.result.records.len(), 6);
     assert_eq!(rows.result.records[0].get("e"), Some(&expected[0]));
-
     for cast in ["CAST('[1,2,3]' AS VECTOR)", "CAST([1, 2, 3] AS VECTOR)"] {
         let rows = run(&format!("SELECT {cast} AS v")).expect(cast);
         let vector = Value::Vector(vec![1.0, 2.0, 3.0]);

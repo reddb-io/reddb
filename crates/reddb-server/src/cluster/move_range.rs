@@ -60,11 +60,9 @@ impl RangeSplit {
     pub fn retained(&self) -> &RangeOwnership {
         &self.retained
     }
-
     pub fn moved(&self) -> &RangeOwnership {
         &self.moved
     }
-
     pub fn apply(&self, catalog: &mut ShardOwnershipCatalog) -> Result<(), CatalogError> {
         catalog.apply_update(self.retained.clone())?;
         catalog.apply_update(self.moved.clone())?;
@@ -104,7 +102,6 @@ pub fn split_range(
         replicas,
         range.placement().clone(),
     );
-
     Ok(RangeSplit { retained, moved })
 }
 
@@ -205,7 +202,6 @@ impl MoveRange {
             placement_authority: None,
         })
     }
-
     pub fn begin_authorized(
         catalog: &mut ShardOwnershipCatalog,
         collection: CollectionId,
@@ -219,27 +215,21 @@ impl MoveRange {
         movement.placement_authority = Some(placement_authority);
         Ok(movement)
     }
-
     pub fn phase(&self) -> MovePhase {
         self.phase
     }
-
     pub fn source(&self) -> &NodeIdentity {
         &self.source
     }
-
     pub fn target(&self) -> &NodeIdentity {
         &self.target
     }
-
     pub fn snapshot_watermark(&self) -> Option<CommitWatermark> {
         self.snapshot_watermark
     }
-
     pub fn position(&self) -> Option<RangeStreamPosition> {
         self.position
     }
-
     pub fn complete_snapshot(&mut self, at: CommitWatermark) -> Result<(), MoveError> {
         self.expect_phase(MovePhase::CopyingSnapshot)?;
         self.snapshot_watermark = Some(at);
@@ -252,7 +242,6 @@ impl MoveRange {
         self.phase = MovePhase::CatchingUp;
         Ok(())
     }
-
     pub fn record_catch_up(
         &mut self,
         records: &[ChangeRecord],
@@ -266,7 +255,6 @@ impl MoveRange {
         *position = plan.resume;
         Ok(plan)
     }
-
     pub fn catch_up_evidence(&self) -> Option<CatchUpEvidence> {
         self.position.map(|position| {
             CatchUpEvidence::new(
@@ -276,13 +264,11 @@ impl MoveRange {
             )
         })
     }
-
     pub fn has_caught_up(&self, live: CommitWatermark) -> bool {
         self.catch_up_evidence()
             .map(|evidence| evidence.covers(live))
             .unwrap_or(false)
     }
-
     pub fn cut_over(
         &mut self,
         catalog: &mut ShardOwnershipCatalog,
@@ -302,7 +288,6 @@ impl MoveRange {
                 applied_lsn: evidence.applied_lsn,
             });
         }
-
         let outcome = attempt_handoff(
             catalog,
             &self.collection,
@@ -317,7 +302,6 @@ impl MoveRange {
         self.phase = MovePhase::Completed;
         Ok(outcome)
     }
-
     pub fn cut_over_authorized(
         &mut self,
         catalog: &mut ShardOwnershipCatalog,
@@ -333,11 +317,9 @@ impl MoveRange {
         validate_placement_authority(&self.collection, placement_authority, caller)?;
         self.cut_over(catalog, live)
     }
-
     pub fn abort(&mut self) {
         self.phase = MovePhase::Aborted;
     }
-
     fn expect_phase(&self, expected: MovePhase) -> Result<(), MoveError> {
         if self.phase == expected {
             Ok(())
@@ -389,7 +371,6 @@ pub fn recover_interrupted_move(
     let source = current.owner().clone();
     let expected_epoch = current.epoch();
     let expected_version = current.version();
-
     let evidence = CatchUpEvidence::new(
         target.clone(),
         target_position.accepted_term,
@@ -402,7 +383,6 @@ pub fn recover_interrupted_move(
             watermark: live,
         });
     }
-
     let outcome = attempt_handoff(
         catalog,
         collection,
@@ -571,15 +551,12 @@ mod tests {
         PlacementMetadata, RangeBound, RangeBounds, RangeRole, RangeWriteReject, ShardKeyMode,
     };
     use crate::replication::cdc::ChangeOperation;
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -596,7 +573,6 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn record(range_id: u64, term: u64, lsn: u64, epoch: u64) -> ChangeRecord {
         ChangeRecord {
             term,
@@ -612,7 +588,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn small_cool_range_moves_whole_large_or_hot_range_splits() {
         let policy = SplitPolicy {
@@ -650,7 +625,6 @@ mod tests {
             MoveKind::Whole
         );
     }
-
     #[test]
     fn split_tiles_the_keyspace_with_no_gap_or_overlap() {
         let (catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -684,7 +658,6 @@ mod tests {
         assert_eq!(split.retained().epoch(), range.epoch());
         assert!(split.retained().version() > range.version());
     }
-
     #[test]
     fn split_rejects_an_out_of_range_key_and_an_id_collision() {
         let (catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -723,7 +696,6 @@ mod tests {
             Err(SplitError::Bounds(_))
         ));
     }
-
     #[test]
     fn applying_a_split_installs_two_non_overlapping_ranges() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -737,7 +709,6 @@ mod tests {
         )
         .unwrap();
         split.apply(&mut catalog).expect("");
-
         assert_eq!(catalog.range_count(), 2);
         assert_eq!(
             catalog.route(&orders, b"a").unwrap().range_id(),
@@ -748,7 +719,6 @@ mod tests {
             RangeId::new(2)
         );
     }
-
     #[test]
     fn whole_range_move_copies_snapshot_catches_up_then_cuts_over() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -779,7 +749,6 @@ mod tests {
             .unwrap();
         assert_eq!(plan.apply_count(), 3);
         assert!(mv.has_caught_up(CommitWatermark::new(1, 130)));
-
         let outcome = mv
             .cut_over(&mut catalog, CommitWatermark::new(1, 130))
             .unwrap();
@@ -798,7 +767,6 @@ mod tests {
             .admit_public_write(&ident("CN=node-b"), &orders, b"k", new_epoch)
             .is_ok());
     }
-
     #[test]
     fn cutover_before_catch_up_is_refused_and_leaves_catalog_untouched() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -812,7 +780,6 @@ mod tests {
         mv.complete_snapshot(CommitWatermark::new(1, 100)).unwrap();
         mv.record_catch_up(&[record(1, 1, 110, 1)]).unwrap();
         assert!(!mv.has_caught_up(CommitWatermark::new(1, 200)));
-
         let err = mv
             .cut_over(&mut catalog, CommitWatermark::new(1, 200))
             .unwrap_err();
@@ -823,7 +790,6 @@ mod tests {
             &ident("CN=node-a")
         );
     }
-
     #[test]
     fn authorized_cutover_rejects_the_wrong_collection_group_authority() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -844,7 +810,6 @@ mod tests {
         .unwrap();
         mv.complete_snapshot(CommitWatermark::new(1, 10)).unwrap();
         mv.record_catch_up(&[record(1, 1, 20, 1)]).unwrap();
-
         let err = mv
             .cut_over_authorized(
                 &mut catalog,
@@ -852,13 +817,11 @@ mod tests {
                 &ident("CN=pa-analytics"),
             )
             .unwrap_err();
-
         assert!(matches!(err, MoveError::WrongPlacementAuthority { .. }));
         assert_eq!(
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-a")
         );
-
         mv.cut_over_authorized(
             &mut catalog,
             CommitWatermark::new(1, 20),
@@ -869,7 +832,6 @@ mod tests {
         assert_eq!(moved.owner(), &ident("CN=node-b"));
         assert!(moved.epoch().value() > OwnershipEpoch::initial().value());
     }
-
     #[test]
     fn split_and_move_relocates_only_the_subrange() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -911,7 +873,6 @@ mod tests {
             &ident("CN=node-b")
         );
     }
-
     #[test]
     fn catch_up_ignores_other_ranges_and_fences_stale_epoch_records() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -936,7 +897,6 @@ mod tests {
         assert_eq!(mv.position().unwrap().applied_lsn, 130);
         assert!(mv.has_caught_up(CommitWatermark::new(1, 130)));
     }
-
     #[test]
     fn interrupted_move_promotes_a_caught_up_target() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -956,7 +916,6 @@ mod tests {
             &ident("CN=node-b")
         );
     }
-
     #[test]
     fn interrupted_move_abandons_a_target_behind_the_watermark() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -987,7 +946,6 @@ mod tests {
             OwnershipEpoch::initial()
         );
     }
-
     #[test]
     fn move_to_the_incumbent_owner_is_rejected() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
@@ -995,7 +953,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MoveError::TargetIsOwner { .. }));
     }
-
     #[test]
     fn begin_enlists_the_target_as_a_replica() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &[]);

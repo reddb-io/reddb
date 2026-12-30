@@ -127,7 +127,6 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
     insert_block(&rt, "audit_log", "alice");
     insert_block(&rt, "audit_log", "bob");
     tamper_block_actor(&rt, "audit_log", 1, "ZZZ");
-
     let outcome = rt.verify_chain_for_collection("audit_log").unwrap();
     assert!(!outcome.ok);
     assert_eq!(outcome.first_bad_height, Some(1));

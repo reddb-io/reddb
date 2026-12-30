@@ -47,14 +47,12 @@ pub fn create(
              before declaring an SLO over it",
         metric.role
     );
-
     let mut entries = load(store)?;
     crate::bail_if!(
         entries.iter().any(|entry| entry.path == path),
         Query,
         "SLO descriptor '{path}' already exists"
     );
-
     let descriptor = SloDescriptor {
         path: path.to_string(),
         metric_path: metric_path.to_string(),

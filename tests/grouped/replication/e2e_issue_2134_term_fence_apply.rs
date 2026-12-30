@@ -19,7 +19,6 @@ fn record(term: u64, operation: ChangeOperation) -> ChangeRecord {
 fn failed_new_term_record_still_fences_stale_term_in_live_apply_loop() {
     let runtime = RedDBRuntime::in_memory().expect("");
     let applier = LogicalChangeApplier::new(0);
-
     let invalid_new_term_record = record(6, ChangeOperation::Insert);
     assert!(matches!(
         applier.apply_fenced(
@@ -31,7 +30,6 @@ fn failed_new_term_record_still_fences_stale_term_in_live_apply_loop() {
         Err(LogicalApplyError::Apply { lsn: 1, .. })
     ));
     assert_eq!(applier.last_applied_lsn(), 0);
-
     let stale_record = record(5, ChangeOperation::Delete);
     let err = applier
         .apply_fenced(
@@ -41,7 +39,6 @@ fn failed_new_term_record_still_fences_stale_term_in_live_apply_loop() {
             None,
         )
         .expect_err("TermFence must reject a record behind its adopted term");
-
     assert!(matches!(
         err,
         LogicalApplyError::StaleTermFenced {

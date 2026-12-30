@@ -13,7 +13,6 @@ impl RedDBServer {
         if !auth_store.iam_authorization_enabled() {
             return None;
         }
-
         let (principal, role) = match resolve_caller(self, auth_store, headers) {
             CallerOutcome::Resolved { id, role } => (id, role),
             CallerOutcome::Anonymous => {
@@ -33,7 +32,6 @@ impl RedDBServer {
                 ));
             }
         };
-
         let tenant = principal.tenant.clone();
         let mut resource = ResourceRef::new("collection", collection);
         if let Some(ref t) = tenant {
@@ -51,7 +49,6 @@ impl RedDBServer {
             principal_is_platform_scoped: principal.tenant.is_none(),
             ..Default::default()
         };
-
         let allowed = |resource: &ResourceRef| {
             auth_store.check_policy_authz_with_role(&principal, action, resource, &ctx, role)
         };
@@ -140,7 +137,6 @@ mod b155_tests {
     use crate::auth::store::{AuthStore, PrincipalRef};
     use crate::auth::AuthConfig;
     use std::sync::Arc;
-
     #[test]
     fn b155_http_gate_honors_a_denial_under_either_collection_name() {
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -158,14 +154,12 @@ mod b155_tests {
             let headers =
                 BTreeMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
             let check = |action, name| server.check_collection_http_policy(&headers, action, name);
-
             let refusal = check("select", "b155_kv").expect("");
             assert_eq!(refusal.status, 403);
             assert!(check("insert", "b155_kv").is_none());
             assert!(check("select", "b155_other").is_none());
         }
     }
-
     #[test]
     fn b290_a_grant_counts_for_the_requests_on_a_collection() {
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -192,7 +186,6 @@ mod b155_tests {
             let headers =
                 BTreeMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
             let check = |action, name| server.check_collection_http_policy(&headers, action, name);
-
             assert_eq!(check("insert", "b290").is_none(), user == "granted");
             assert!(check("insert", "b290_other").is_some());
             assert!(check("delete", "b290").is_some());

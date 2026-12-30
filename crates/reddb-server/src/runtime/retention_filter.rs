@@ -19,7 +19,6 @@ pub(super) fn retained_rows(
     let ts_column = resolve_timestamp_column(contract)?;
     let now_ms = current_unix_ms();
     let cutoff = now_ms.saturating_sub(retention_ms as u128);
-
     Some(move |record: &UnifiedRecord| match record.get(&ts_column) {
         Some(value) => envelope_as_unix_ms(&ts_column, value)
             .or_else(|| value_as_unix_ms(value))
@@ -112,7 +111,6 @@ mod tests {
     use crate::physical::{CollectionContract, ContractOrigin, DeclaredColumnContract};
     use crate::storage::query::unified::{sys_key_created_at, UnifiedRecord};
     use std::sync::Arc;
-
     #[test]
     fn explicit_retention_sweeps_at_the_deadline() {
         let runtime = crate::RedDBRuntime::mem();
@@ -133,7 +131,6 @@ mod tests {
         runtime.exec("ALTER COLLECTION retention_boundary UNSET RETENTION");
         assert!(runtime.rows(select).is_empty());
     }
-
     #[test]
     fn explicit_retention_rechecks_each_locked_candidate_in_a_mixed_batch() {
         let runtime = crate::RedDBRuntime::mem();
@@ -155,7 +152,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(3)));
     }
-
     #[test]
     fn per_row_ttl_sweeps_at_the_projected_deadline() {
         let runtime = crate::RedDBRuntime::mem();
@@ -189,7 +185,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
     }
-
     #[test]
     fn a_stream_shows_the_events_that_carry_no_time_of_their_own() {
         let runtime = crate::RedDBRuntime::mem();
@@ -210,7 +205,6 @@ mod tests {
         runtime.exec("ALTER COLLECTION clicks UNSET RETENTION");
         assert_eq!(rows("SELECT * FROM clicks"), 0);
     }
-
     #[test]
     fn the_envelope_time_is_read_in_seconds() {
         let contract = base_contract();
@@ -226,7 +220,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 2);
     }
-
     fn base_contract() -> CollectionContract {
         CollectionContract {
             name: "events".to_string(),
@@ -237,16 +230,13 @@ mod tests {
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
             timestamps_enabled: true,
             retention_duration_ms: Some(60_000),
-
             ..Default::default()
         }
     }
-
     fn record_with_created_at(ts_ms: i64) -> UnifiedRecord {
         let schema = Arc::new(vec![sys_key_created_at()]);
         UnifiedRecord::with_schema(schema, vec![Value::BigInt(ts_ms)])
     }
-
     #[test]
     fn drops_expired_keeps_fresh() {
         let contract = base_contract();
@@ -258,7 +248,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 1);
     }
-
     #[test]
     fn no_policy_leaves_records_alone() {
         let mut contract = base_contract();
@@ -267,7 +256,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 2);
     }
-
     #[test]
     fn missing_column_does_not_filter() {
         let mut contract = base_contract();
@@ -282,7 +270,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 1);
     }
-
     #[test]
     fn resolves_declared_temporal_column_name() {
         let mut contract = base_contract();

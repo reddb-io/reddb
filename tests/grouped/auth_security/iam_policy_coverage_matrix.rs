@@ -16,10 +16,8 @@ struct MatrixRow<'a> {
 fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
     let rows = parse_matrix_rows();
     assert!(!rows.is_empty());
-
     let mut seen_keys = HashSet::new();
     let mut failures = Vec::new();
-
     for row in &rows {
         if row.relevant != "yes" && row.relevant != "no" {
             failures.push(format!(
@@ -27,14 +25,12 @@ fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
                 row.path, row.action, row.model, row.relevant
             ));
         }
-
         if !matches!(row.status, "covered" | "not_covered" | "not_relevant") {
             failures.push(format!(
                 "{} / {} / {} has invalid status `{}`",
                 row.path, row.action, row.model, row.status
             ));
         }
-
         let key = (row.path, row.action, row.model);
         if !seen_keys.insert(key) {
             failures.push(format!(
@@ -42,14 +38,12 @@ fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
                 row.path, row.action, row.model
             ));
         }
-
         if row.relevant == "yes" && row.status == "not_covered" {
             failures.push(format!(
                 "{} / {} / {} is relevant but marked not_covered",
                 row.path, row.action, row.model
             ));
         }
-
         if row.status == "covered" && row.evidence.trim().is_empty() {
             failures.push(format!(
                 "{} / {} / {} is covered but has no evidence",
@@ -57,7 +51,6 @@ fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
             ));
         }
     }
-
     for required in required_relevant_keys() {
         if !rows.iter().any(|row| {
             row.path == required.0
@@ -71,7 +64,6 @@ fn iam_policy_coverage_matrix_has_no_relevant_not_covered_gaps() {
             ));
         }
     }
-
     assert!(failures.is_empty());
 }
 
@@ -122,9 +114,7 @@ fn parse_matrix_rows() -> Vec<MatrixRow<'static>> {
 
 fn parse_row(line: &'static str) -> MatrixRow<'static> {
     let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-
     assert_eq!(cells.len(), 6);
-
     MatrixRow {
         path: cells[0],
         action: cells[1],

@@ -40,10 +40,8 @@ fn reject_unusable_redwire_userinfo(uri: &str, target: &ConnectionTarget) -> Res
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
+    use std::path::PathBuf;
     #[test]
     fn redwire_uri_with_credentials_is_refused_rather_than_downgraded() {
         for uri in [
@@ -57,19 +55,16 @@ mod tests {
             assert!(!rendered.contains("secret-token") && !rendered.contains("sk-abc"));
         }
     }
-
     #[test]
     fn redwire_uri_without_credentials_still_parses() {
         assert!(parse("red://primary.svc").is_ok());
         assert!(parse("reds://primary.svc:5051").is_ok());
     }
-
     #[test]
     fn credentials_are_still_accepted_on_transports_that_carry_them() {
         assert!(parse("grpc://alice:secret-token@primary.svc").is_ok());
         assert!(parse("http://alice:secret-token@primary.svc").is_ok());
     }
-
     #[test]
     fn parses_memory() {
         assert_eq!(parse("memory://").unwrap(), ConnectionTarget::Memory);
@@ -77,7 +72,6 @@ mod tests {
         assert_eq!(parse("tmp://").unwrap(), ConnectionTarget::Temporary);
         assert_eq!(parse("tmp:").unwrap(), ConnectionTarget::Temporary);
     }
-
     #[test]
     fn parses_file_with_absolute_path() {
         let target = parse("file:///var/lib/reddb/data.rdb").unwrap();
@@ -88,7 +82,6 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn parses_grpc_with_default_port() {
         let target = parse("grpc://primary.svc.cluster.local").unwrap();
@@ -99,7 +92,6 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn parses_grpcs_with_default_tls_port() {
         let target = parse("grpcs://primary.svc.cluster.local").unwrap();
@@ -110,7 +102,6 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn parses_red_with_default_port() {
         let target = parse("red://primary.svc.cluster.local").unwrap();
@@ -123,7 +114,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn parses_reds_as_tls_redwire() {
         assert_eq!(
@@ -135,7 +125,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parses_grpc_with_explicit_port() {
         let target = parse("grpc://primary:6000").unwrap();
@@ -144,23 +133,19 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn rejects_unknown_scheme() {
         let err = parse("mongodb://localhost").unwrap_err();
         assert_eq!(err.code, ErrorCode::UnsupportedScheme);
     }
-
     #[test]
     fn rejects_empty() {
         assert_eq!(parse("").unwrap_err().code, ErrorCode::InvalidUri);
     }
-
     #[test]
     fn rejects_file_without_path() {
         assert_eq!(parse("file://").unwrap_err().code, ErrorCode::InvalidUri);
     }
-
     #[test]
     fn parses_grpc_cluster_with_explicit_ports() {
         let target = parse("grpc://primary:55055,replica1:55055,replica2:55055").unwrap();
@@ -180,7 +165,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn grpc_cluster_inherits_default_port() {
         match parse("grpc://a,b").unwrap() {
@@ -193,12 +177,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn red_cluster_does_not_fold_to_grpc() {
         assert_eq!(parse("red://a,b").unwrap_err().code, ErrorCode::InvalidUri);
     }
-
     #[test]
     fn cluster_per_host_port_overrides_default() {
         match parse("grpc://a:7000,b:7001,c").unwrap() {
@@ -211,7 +193,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn cluster_route_primary_query_param_forces_primary() {
         match parse("grpc://primary,replica?route=primary").unwrap() {
@@ -227,7 +208,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn cluster_rejects_empty_host_entry() {
         assert_eq!(
@@ -236,7 +216,6 @@ mod tests {
         );
         assert_eq!(parse("grpc://,b").unwrap_err().code, ErrorCode::InvalidUri);
     }
-
     #[test]
     fn cluster_rejects_invalid_port() {
         assert_eq!(
@@ -244,7 +223,6 @@ mod tests {
             ErrorCode::InvalidUri
         );
     }
-
     #[test]
     fn single_host_grpc_still_routes_to_grpc_target_not_cluster() {
         match parse("grpc://primary:55055").unwrap() {

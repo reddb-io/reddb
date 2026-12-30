@@ -25,7 +25,6 @@ impl RowSlot {
             column_names: Vec::new(),
         }
     }
-
     pub fn from_columns(values: Vec<Value>, column_names: Vec<String>) -> Self {
         debug_assert_eq!(values.len(), column_names.len());
         Self {
@@ -33,26 +32,21 @@ impl RowSlot {
             column_names,
         }
     }
-
     pub fn get(&self, idx: ColumnIndex) -> Option<&Value> {
         self.values.get(idx.as_usize())
     }
-
     pub fn get_by_name(&self, name: &str) -> Option<&Value> {
         let idx = self.column_names.iter().position(|c| c == name)?;
         self.values.get(idx)
     }
-
     pub fn set(&mut self, idx: ColumnIndex, value: Value) {
         if let Some(slot) = self.values.get_mut(idx.as_usize()) {
             *slot = value;
         }
     }
-
     pub fn len(&self) -> usize {
         self.values.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }

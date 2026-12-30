@@ -196,7 +196,6 @@ fn rows_with_the_same_key_can_be_read_changed_and_repaired() {
     assert_eq!(rows(&runtime), ["1 1 1", "2 1 1"]);
     runtime.checkpoint().expect("");
     drop((manager, store, runtime));
-
     let runtime = open();
     assert_eq!(rows(&runtime), ["1 1 1", "2 1 1"]);
     assert_eq!(run(&runtime, "UPDATE t SET a = 7").affected_rows, 2);

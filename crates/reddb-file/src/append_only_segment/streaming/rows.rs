@@ -48,7 +48,6 @@ impl RowParser {
             max_row_bytes,
         }
     }
-
     fn digit(byte: u8) -> io::Result<u8> {
         match byte {
             b'0'..=b'9' => Ok(byte - b'0'),
@@ -57,7 +56,6 @@ impl RowParser {
             _ => Err(invalid("invalid segment hexadecimal string")),
         }
     }
-
     fn hex_byte(&mut self, byte: u8) -> io::Result<()> {
         let digit = Self::digit(byte)?;
         if let Some(high) = self.high.take() {
@@ -72,7 +70,6 @@ impl RowParser {
         }
         Ok(())
     }
-
     pub fn consume(
         &mut self,
         bytes: &[u8],

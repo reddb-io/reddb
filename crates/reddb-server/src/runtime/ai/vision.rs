@@ -49,7 +49,6 @@ impl LocalVisionBackend for DeterministicFakeVisionBackend {
             hasher.update(&request.image_bytes);
             hasher.finalize()
         };
-
         let detections = if request.want_detections {
             const VOCAB: [&str; 4] = ["person", "car", "dog", "bicycle"];
             let pick = |byte: u8| VOCAB[(byte as usize) % VOCAB.len()].to_string();
@@ -80,7 +79,6 @@ impl LocalVisionBackend for DeterministicFakeVisionBackend {
         } else {
             Vec::new()
         };
-
         let embedding = if request.want_embedding {
             let mut out = Vec::with_capacity(FAKE_EMBEDDING_DIM);
             let mut counter: u32 = 0;
@@ -104,7 +102,6 @@ impl LocalVisionBackend for DeterministicFakeVisionBackend {
         } else {
             None
         };
-
         Ok(VisionResult {
             detections,
             embedding,
@@ -162,7 +159,6 @@ pub fn analyze_local(
             }
         }
     };
-
     backend.analyze(&VisionRequest {
         model: model.to_string(),
         image_bytes,
@@ -181,14 +177,12 @@ pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
         crate::ai::validate_custom_provider_url(reference)?;
         return fetch_http_image(reference);
     }
-
     crate::bail_if!(
         !local_files_allowed(),
         Query,
         "vision image reference '{reference}' names a local file; local image \
              paths are disabled unless {LOCAL_FILES_ENV}=1"
     );
-
     if let Some(rest) = reference.strip_prefix("file://") {
         let path = rest.strip_prefix("localhost").unwrap_or(rest);
         return read_local_image(path);
@@ -241,19 +235,16 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
         .max_redirects(0)
         .build()
         .into();
-
     let mut resp = agent.get(url).call().map_err(|err| {
         let err = err.to_string().replace(url, "the address");
         crate::err!(Internal, "HTTP GET image from '{server}': {err}")
     })?;
-
     let status = resp.status().as_u16();
     crate::bail_if!(
         status != 200,
         Internal,
         "HTTP GET image from '{server}': status {status}"
     );
-
     let limit = max_image_bytes();
     let bytes = resp
         .body_mut()
@@ -272,7 +263,6 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn image_references_from_row_data_cannot_name_local_files_or_private_hosts() {
         if std::env::var_os(LOCAL_FILES_ENV).is_some()
@@ -296,7 +286,6 @@ mod tests {
             assert!(fetch_image_bytes(reference).is_err());
         }
     }
-
     #[test]
     fn deterministic_fake_is_pure() {
         let req = VisionRequest {
@@ -311,7 +300,6 @@ mod tests {
         assert_eq!(a.detections.len(), 2);
         assert_eq!(a.embedding.as_ref().map(Vec::len), Some(FAKE_EMBEDDING_DIM));
     }
-
     #[test]
     fn detections_and_embedding_are_gated_by_request() {
         let base = VisionRequest {
@@ -322,7 +310,6 @@ mod tests {
         let none = DeterministicFakeVisionBackend.analyze(&base).expect("");
         assert!(none.detections.is_empty());
         assert!(none.embedding.is_none());
-
         let detect_only = DeterministicFakeVisionBackend
             .analyze(&VisionRequest {
                 want_detections: true,
@@ -332,20 +319,16 @@ mod tests {
         assert!(!detect_only.detections.is_empty());
         assert!(detect_only.embedding.is_none());
     }
-
     #[test]
     fn local_reads_honour_the_size_limit() {
         let dir = std::env::temp_dir();
         let path = dir.join("reddb_vision_fetch_fixture.bin");
         std::fs::write(&path, b"\x89PNG fixture").expect("");
-
         let bytes = read_local_image(path.to_str().expect("")).expect("");
         assert_eq!(bytes, b"\x89PNG fixture");
         assert!(read_local_image("/definitely/missing/image.png").is_err());
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn fetch_rejects_empty_reference() {
         assert!(fetch_image_bytes("   ").is_err());

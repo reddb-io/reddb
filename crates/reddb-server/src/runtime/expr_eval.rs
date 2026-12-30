@@ -546,7 +546,6 @@ impl RuntimeExpressionHost for NativeExpressionHost<'_> {
             table_alias: self.table_alias,
         })
     }
-
     fn secret_query_input(&self, value: Value) -> Option<Value> {
         super::execution_context::secret_query_input(value)
     }
@@ -874,11 +873,9 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 _ => return Some(Value::Null),
             };
             let features = feature_vector_from_value(args.get(1)?)?;
-
             let version = db.ml_runtime().registry().get_active(&model_name).ok()??;
             let kind = model_kind_from_json(&version.hyperparams_json);
             let weights_json = std::str::from_utf8(&version.weights_blob).ok()?;
-
             use crate::storage::ml::classifier::IncrementalClassifier;
             let (class, probs) = match kind.as_str() {
                 "nb" | "naive_bayes" => {
@@ -890,7 +887,6 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     (m.predict(&features), m.predict_proba(&features))
                 }
             };
-
             if name == "ML_PREDICT_PROBA" {
                 Some(Value::Array(
                     probs.into_iter().map(|p| Value::Float(p as f64)).collect(),
@@ -994,7 +990,6 @@ pub(super) fn dispatch_model_function_public(
 
 fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::ml::ModelVersion;
-
     match name {
         "MODEL_REGISTER" => {
             let model_name = match args.first()? {
@@ -1026,7 +1021,6 @@ fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Val
                 Some(Value::Text(s)) => s.to_string(),
                 _ => "{}".to_string(),
             };
-
             let version = ModelVersion {
                 model: model_name.clone(),
                 version: 0,
@@ -1105,7 +1099,6 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
             .sum();
         return Some(Value::Integer(dropped as i64));
     }
-
     let ht_name = match args.first()? {
         Value::Text(s) => s.to_string(),
         _ => return Some(Value::Null),
@@ -1201,7 +1194,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
     use crate::storage::query::planner::partition_pruning::{
         prune_range, PruneKind, PruneOp, PrunePartitioning, PrunePredicate, PruneValue, RangeChild,
     };
-
     let ht_name = match args.first()? {
         Value::Text(s) => s.to_string(),
         _ => return Some(Value::Null),
@@ -1216,7 +1208,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
         Value::UnsignedInteger(n) => *n,
         _ => return Some(Value::Null),
     };
-
     let registry = db.hypertables();
     let spec = registry.get(&ht_name)?;
     let chunks = registry.show_chunks(&ht_name);
@@ -1228,7 +1219,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
             high_exclusive: Some(PruneValue::Int(c.end_ns_exclusive as i64)),
         })
         .collect();
-
     let partitioning = PrunePartitioning {
         kind: PruneKind::Range,
         column: spec.time_column.clone(),
@@ -1392,7 +1382,6 @@ pub(super) fn aggregate_from_args(
             _ => None,
         })
         .unwrap_or_else(|| "365d".to_string());
-
     ContinuousAggregateSpec::from_durations(
         ca_name,
         source,
@@ -1410,7 +1399,6 @@ pub(super) fn aggregate_from_args(
 
 fn can_publish_ca_lookback(db: &RedDB, source: &str) -> bool {
     use super::execution_context as context;
-
     let (Some(runtime), Some(view)) = (
         db.runtime.get().and_then(|owner| owner.upgrade()),
         context::capture_current_snapshot(),
@@ -1436,9 +1424,7 @@ fn can_publish_ca_lookback(db: &RedDB, source: &str) -> bool {
 
 fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec;
-
     let engine = db.continuous_aggregates();
-
     match name {
         "CA_REGISTER" => {
             let Some(spec) = aggregate_from_args(args)? else {
@@ -1555,7 +1541,6 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 crate::bail_if!(cancelled || scan_res.is_err(), ());
                 Ok(out)
             };
-
             if args.len() >= 3 && lookback_ns == 0 {
                 let Some(start_ns) = args.get(1).and_then(parse_ts_arg) else {
                     return Some(Value::Null);
@@ -1705,7 +1690,6 @@ fn dispatch_ts_adaptive_function(db: &RedDB, name: &str, args: &[Value]) -> Opti
         evaluate_hll_merge_probe, evaluate_window, reset_for_db, stats_snapshot_for_db,
         AdaptiveWindowKind, AdaptiveWindowQuery, SeriesFilterValue, DEFAULT_DENSE_HLL_PRECISION,
     };
-
     match name {
         "TS_ADAPTIVE_STATS" => {
             let snap = stats_snapshot_for_db(db);
@@ -1829,7 +1813,6 @@ fn vcs_lca_from_store(db: &RedDB, a: &str, b: &str) -> Option<String> {
     let commits = vcs_commit_index(db);
     let mut a_ancestors = HashSet::new();
     collect_vcs_ancestors(a, &commits, &mut a_ancestors);
-
     let mut visited = HashSet::new();
     let mut stack = vec![b.to_string()];
     let mut best: Option<(u64, String)> = None;
@@ -2076,7 +2059,6 @@ use reddb_engine::query::runtime::{
 mod tests {
     use super::dispatch_builtin_function;
     use reddb_types::Value;
-
     #[test]
     fn shared_value_functions_bound_json_growth_and_signed_abs() {
         assert_eq!(
@@ -2098,7 +2080,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn shared_runtime_expression_host_preserves_defaults_and_depth() {
         use reddb_rql::ast::{BinOp, Expr, FieldRef, Span};
@@ -2148,7 +2129,6 @@ mod tests {
             Some(Value::Null)
         );
     }
-
     #[test]
     fn test_shared_time_bucket_conversion_and_overflow() {
         for (args, expected) in [
@@ -2173,7 +2153,6 @@ mod tests {
             assert_eq!(dispatch_builtin_function("TIME_BUCKET", &args), expected);
         }
     }
-
     #[test]
     fn test_shared_text_bounds_and_regex() {
         assert_eq!(
@@ -2210,7 +2189,6 @@ mod tests {
             Some(Value::Null)
         );
     }
-
     #[test]
     fn test_money_constructor_two_args() {
         let value = dispatch_builtin_function(
@@ -2223,7 +2201,6 @@ mod tests {
         .unwrap();
         assert_eq!(value, Value::money("BTC", 125, 3));
     }
-
     #[test]
     fn test_money_extractors() {
         let money = Value::money("USDT", 12345, 2);
@@ -2240,11 +2217,9 @@ mod tests {
             Value::Integer(2)
         );
     }
-
     fn json_text(s: &str) -> Value {
         Value::text(s.to_string())
     }
-
     #[test]
     fn json_extract_scalar_and_nested() {
         let doc = json_text(r#"{"a":1,"b":{"c":"hello","d":[10,20,30]}}"#);
@@ -2271,7 +2246,6 @@ mod tests {
             Value::Null
         );
     }
-
     #[test]
     fn json_array_length_and_typeof() {
         let arr = json_text(r#"[1,2,3,4]"#);
@@ -2292,7 +2266,6 @@ mod tests {
             Value::text("null".to_string())
         );
     }
-
     #[test]
     fn json_valid_accepts_and_rejects() {
         assert_eq!(
@@ -2304,7 +2277,6 @@ mod tests {
             Value::Boolean(false)
         );
     }
-
     #[test]
     fn json_array_and_object_builders() {
         let arr = dispatch_builtin_function(
@@ -2339,7 +2311,6 @@ mod tests {
             panic!();
         }
     }
-
     #[test]
     fn json_set_updates_existing_and_creates_new() {
         let doc = json_text(r#"{"a":1,"b":{"c":"x"}}"#);
@@ -2380,19 +2351,16 @@ mod tests {
             panic!();
         }
     }
-
     fn single_scalar(rt: &crate::RedDBRuntime, sql: &str) -> Value {
         let res = rt.execute_query(sql).expect(sql).result;
         assert_eq!(res.records.len(), 1);
         let col = &res.columns[0];
         res.records[0].get(col).cloned().unwrap_or(Value::Null)
     }
-
     #[test]
     fn ca_lookback_refuses_a_stale_statement_or_tenant_scope() {
         use crate::runtime::execution_context::SessionTenantGuard;
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-
         let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         for sql in [
             "CREATE TABLE readings (ts BIGINT, val FLOAT)",
@@ -2436,11 +2404,9 @@ mod tests {
             Value::Float(3.0)
         );
     }
-
     #[test]
     fn b77_sql_ca_concurrent_refresh_and_query_parity() {
         use std::sync::{Arc, Barrier};
-
         let rt = Arc::new(
             crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect(""),
         );
@@ -2456,7 +2422,6 @@ mod tests {
             ),
             Value::Boolean(true)
         );
-
         let barrier = Arc::new(Barrier::new(4));
         let absorbed_total: i64 = std::thread::scope(|s| {
             let handles: Vec<_> = (0..4)
@@ -2474,7 +2439,6 @@ mod tests {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).sum()
         });
-
         assert_eq!(absorbed_total, 1);
         assert_eq!(
             single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
@@ -2508,7 +2472,6 @@ mod tests {
         );
         assert_eq!(single_scalar(&rt, "SELECT CA_STATE('ca_sum')"), Value::Null);
     }
-
     #[test]
     fn b77_unix_2026_timestamp_cold_start_does_not_waste_57_empty_refreshes() {
         const MINUTE_NS: u64 = 60_000_000_000;
@@ -2637,14 +2600,12 @@ mod tests {
             Value::Float(25.0)
         );
     }
-
     #[test]
     fn b77b_native_timeseries_ca_refresh_bootstrap_window_and_reopen_parity() {
         const MINUTE_NS: u64 = 60_000_000_000;
         const B0: u64 = 1_797_724_740_000_000_000;
         const B1: u64 = B0 + MINUTE_NS;
         const B2: u64 = B1 + MINUTE_NS;
-
         let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b77b_native_ts.rdb"))
             .with_bounded_disk_residency(true);
@@ -2703,7 +2664,6 @@ mod tests {
                 Value::Integer(6)
             );
         }
-
         let assert_b0_and_b1 = |runtime: &crate::RedDBRuntime, label: &str| {
             for (name, alias, expected_b0, expected_b1) in [
                 ("ca_val_cnt", "c", 4.0, 2.0),
@@ -2759,7 +2719,6 @@ mod tests {
         );
         rt.checkpoint().expect("");
         drop(rt);
-
         let reopened = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             single_scalar(
@@ -2818,13 +2777,11 @@ mod tests {
             Value::Float(24.0)
         );
     }
-
     #[test]
     fn b77b_table_with_timestamp_column_and_ts_precedence_ca_refresh() {
         const MINUTE_NS: u64 = 60_000_000_000;
         const B0: u64 = 1_797_724_740_000_000_000;
         const B1: u64 = B0 + MINUTE_NS;
-
         let rt = crate::RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE sensor_events (id INTEGER PRIMARY KEY, timestamp BIGINT NOT NULL, reading DOUBLE PRECISION NOT NULL)",
@@ -2834,7 +2791,6 @@ mod tests {
             B0 + 5_000_000_000,
             B0 + 20_000_000_000
         ));
-
         assert_eq!(
             single_scalar(
                 &rt,
@@ -2878,17 +2834,14 @@ mod kv_function_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::sync::Arc;
-
     fn select(rt: &RedDBRuntime, sql: &str) -> Value {
         let result = rt.exec(sql);
         assert_eq!(result.result.records.len(), 1, "{sql}");
         result.result.records[0].get("v").expect("v").clone()
     }
-
     const NEW: &str = "SELECT KV('items', 'fresh') AS v";
     const OLD: &str = "SELECT KV('items', 'prior') AS v";
     const DEFAULT: &str = "SELECT KV('items', 'fresh', 'missing') AS v";
-
     #[test]
     fn kv_function_denied_collection_returns_null_after_an_authorized_read() {
         use crate::auth::enforcement_mode::PolicyEnforcementMode;
@@ -2896,7 +2849,6 @@ mod kv_function_tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
-
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV items");
         rt.exec("KV PUT items.fresh = 'visible'");
@@ -2920,7 +2872,6 @@ mod kv_function_tests {
         };
         with_snapshot_bundle(&bundle, || assert_eq!(select(&rt, NEW), Value::Null));
     }
-
     #[test]
     fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
         let rt = RedDBRuntime::mem();
@@ -2951,14 +2902,12 @@ mod kv_function_tests {
         assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
         assert_eq!(select(&rt, OLD), Value::text("committed"));
     }
-
     #[test]
     fn kv_function_expired_rows_are_hidden_resident_reopened_and_under_an_overlay() {
         use crate::application::ports::RuntimeEntityPort;
         use crate::storage::engine::BTree;
         use crate::storage::unified::{Metadata, MetadataValue};
         use reddb_engine::storage::collection_read::PagedCollection;
-
         let dir = tempfile::tempdir().unwrap();
         let options = RedDBOptions::persistent(dir.path().join("keys.rdb"))
             .with_memory_budget(128 * 1024 * 1024);

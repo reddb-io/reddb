@@ -329,7 +329,6 @@ fn native_properties_preserve_id_precedence_and_label_ambiguity() {
 #[test]
 fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
     use RuntimeGraphDirection::{Both, Incoming, Outgoing};
-
     let runtime = RedDBRuntime::in_memory().expect("");
     for label in ["a", "b", "c", "d", "isolated"] {
         execute(
@@ -347,7 +346,6 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
             "INSERT INTO links EDGE (label, from, to, weight) VALUES ('{label}', '{from}', '{to}', {weight})"
         ));
     }
-
     for leaf in 0..32 {
         execute(
             &runtime,
@@ -399,7 +397,6 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         };
         assert_eq!(indexed.map(edge_values), baseline.map(edge_values));
     }
-
     let projected = runtime
         .graph_bidirectional_shortest_path(
             "a",
@@ -416,7 +413,6 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         .expect("");
     assert_eq!(projected.hop_count, 3);
     assert_eq!(projected.total_weight, 10.0);
-
     for query in [
         "CREATE POLICY nodes ON NODES OF links USING (label != 'c')",
         "CREATE POLICY edges ON EDGES OF links USING (true)",
@@ -434,7 +430,6 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
 fn http_shortest_path_accepts_bidirectional_bfs() {
     use reddb::server::RedDBServer;
     use std::net::TcpListener;
-
     let runtime = RedDBRuntime::in_memory().expect("");
     let target = fixture(&runtime);
     let body = serde_json::json!({

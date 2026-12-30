@@ -25,7 +25,6 @@ fn run_shortest_path(rt: &RedDBRuntime, sql: &str) -> Vec<PathRow> {
             "cumulative_weight".to_string()
         ]
     );
-
     unified
         .records
         .iter()
@@ -65,7 +64,6 @@ fn shortest_path_tvf_returns_ordered_path_rows() {
     make_edge(&rt, "g", &b, &c, 1.0);
     make_edge(&rt, "g", &c, &d, 1.0);
     make_edge(&rt, "g", &b, &d, 5.0);
-
     let rows = run_shortest_path(
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),

@@ -448,7 +448,6 @@ fn bind_search_command(
             ))
         };
     }
-
     let mut bound = cmd.clone();
     let tail_limit = match &mut bound {
         Sc::Similar {
@@ -552,7 +551,6 @@ fn bind_validated_parameters(
     if !has_parameters {
         return Ok(expr.clone());
     }
-
     match expr {
         QueryExpr::CreateTable(table) if table.as_select.is_some() => {
             let source = table.as_select.as_ref().expect("checked above");
@@ -1079,43 +1077,36 @@ mod tests {
     use super::*;
     use reddb_rql::ast::TableQuery;
     use reddb_rql::modes::parse_multi;
-
     fn parse(sql: &str) -> QueryExpr {
         parse_multi(sql).expect("")
     }
-
     fn bind_sql(sql: &str, params: &[Value]) -> QueryExpr {
         bind(&parse(sql), params).unwrap()
     }
-
     fn bind_table(sql: &str, params: &[Value]) -> TableQuery {
         let QueryExpr::Table(t) = bind_sql(sql, params) else {
             panic!();
         };
         t
     }
-
     fn bind_search_cmd(sql: &str, params: &[Value]) -> SearchCommand {
         let QueryExpr::SearchCommand(c) = bind_sql(sql, params) else {
             panic!();
         };
         c
     }
-
     fn assert_mismatch(sql: &str, params: &[Value], slot: &'static str, got: &'static str) {
         assert_eq!(
             bind(&parse(sql), params).unwrap_err(),
             UserParamError::TypeMismatch { slot, got }
         );
     }
-
     fn assert_mismatch_slot(sql: &str, params: &[Value], expected_slot: &'static str) {
         assert!(matches!(
             bind(&parse(sql), params).unwrap_err(),
             UserParamError::TypeMismatch { slot, .. } if slot == expected_slot
         ));
     }
-
     fn where_literals(table: &TableQuery) -> Vec<Value> {
         let mut literals = Vec::new();
         visit_expr(table.where_expr.as_ref().unwrap(), &mut |e| {
@@ -1125,14 +1116,12 @@ mod tests {
         });
         literals
     }
-
     #[test]
     fn collect_indices_select_where() {
         let mut ix = collect_indices(&parse("SELECT * FROM users WHERE id = $1 AND name = $2"));
         ix.sort();
         assert_eq!(ix, vec![0, 1]);
     }
-
     #[test]
     fn scan_parameters_reports_index_and_span() {
         let sql = "SELECT * FROM users WHERE id = $1 AND name = $2";
@@ -1150,14 +1139,12 @@ mod tests {
             "$2"
         );
     }
-
     #[test]
     fn validate_ok() {
         assert!(validate(&[0, 1], 2).is_ok());
         assert!(validate(&[0, 1, 0], 2).is_ok());
         assert!(validate(&[], 0).is_ok());
     }
-
     #[test]
     fn validate_arity_too_few() {
         assert_eq!(
@@ -1168,7 +1155,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn validate_arity_too_many() {
         assert_eq!(
@@ -1179,7 +1165,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn validate_gap() {
         assert!(matches!(
@@ -1187,7 +1172,6 @@ mod tests {
             UserParamError::Gap { missing: 2, .. }
         ));
     }
-
     #[test]
     fn bind_substitutes_int_param() {
         let t = bind_table("SELECT * FROM users WHERE id = $1", &[Value::Integer(42)]);
@@ -1202,7 +1186,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn bound_in_subquery_retains_outer_parameter_numbering() {
         let values = [Value::text("rule"), Value::text("account")];
@@ -1226,7 +1209,6 @@ mod tests {
         });
         assert!(inspected_subquery);
     }
-
     #[test]
     fn failed_in_subquery_bind_rejects_the_query() {
         let query = parse(
@@ -1234,7 +1216,6 @@ mod tests {
         );
         assert!(bind(&query, &[Value::Boolean(true)]).is_err());
     }
-
     #[test]
     fn bind_substitutes_question_numbered_param() {
         let literals = where_literals(&bind_table(
@@ -1246,7 +1227,6 @@ mod tests {
             .iter()
             .any(|v| matches!(v, Value::Text(s) if s.as_ref() == "Alice")));
     }
-
     #[test]
     fn bind_substitutes_text_and_null() {
         let literals = where_literals(&bind_table(
@@ -1258,7 +1238,6 @@ mod tests {
             .any(|v| matches!(v, Value::Text(s) if s.as_ref() == "Alice")));
         assert!(literals.iter().any(|v| matches!(v, Value::Null)));
     }
-
     #[test]
     fn bind_search_similar_vector_param() {
         let SearchCommand::Similar {
@@ -1279,12 +1258,10 @@ mod tests {
         assert_eq!(collection, "embeddings");
         assert_eq!(limit, 5);
     }
-
     fn bind_search(sql: &str, params: &[Value]) -> Result<QueryExpr, UserParamError> {
         let (parsed, vectors) = reddb_rql::parser::parse_for_binding(sql).expect(sql);
         bind_with_vectors(&parsed.query, &vectors, params)
     }
-
     #[test]
     fn vector_search_parameters_give_the_same_query_as_values_in_the_text() {
         let vector = Value::Vector(vec![0.5, -1.0]);
@@ -1336,7 +1313,6 @@ mod tests {
             assert_eq!(clean(&bound), clean(&parse(with_values)));
         }
     }
-
     fn strip_spans(debug: &str) -> String {
         let mut out = String::new();
         let mut rest = debug;
@@ -1354,7 +1330,6 @@ mod tests {
         }
         out + rest
     }
-
     #[test]
     fn vector_slots_follow_their_join_source_and_survive_rebinding() {
         let sql = "FROM (VECTOR SEARCH a SIMILAR TO [0.5]) AS x \
@@ -1371,7 +1346,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn vector_search_refuses_values_of_the_wrong_type() {
         let vector = Value::Vector(vec![0.5]);
@@ -1431,7 +1405,6 @@ mod tests {
         let twice = parse("VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 WHERE b = 2");
         assert_eq!(collect_indices(&twice), Vec::<usize>::new());
     }
-
     #[test]
     fn bind_search_similar_limit_param() {
         assert!(matches!(
@@ -1447,7 +1420,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn a_limit_takes_a_whole_float_only() {
         let q = parse("SELECT * FROM t LIMIT $1 OFFSET $2");
@@ -1458,12 +1430,10 @@ mod tests {
         assert_eq!((bound.limit, bound.offset), (Some(5), Some(2)));
         assert!(bind(&q, &[Value::Float(5.5), Value::Integer(0)]).is_err());
         assert!(bind(&q, &[Value::Float(-5.0), Value::Integer(0)]).is_err());
-
         let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1");
         assert!(bind(&q, &[Value::Float(5.0)]).is_ok());
         assert!(bind(&q, &[Value::Float(0.5)]).is_err());
     }
-
     #[test]
     fn bind_search_similar_min_score_param() {
         let SearchCommand::Similar {
@@ -1480,7 +1450,6 @@ mod tests {
         assert!((min_score - 0.42_f32).abs() < 1e-6);
         assert_eq!(min_score_param, None);
     }
-
     #[test]
     fn bind_search_similar_limit_and_min_score_together() {
         let SearchCommand::Similar {
@@ -1510,7 +1479,6 @@ mod tests {
             (None, None, None)
         );
     }
-
     #[test]
     fn bind_ask_question_param() {
         let QueryExpr::Ask(ask) = bind_sql(
@@ -1523,13 +1491,11 @@ mod tests {
         assert_eq!(ask.question_param, None);
         assert_eq!(ask.provider.as_deref(), Some("openai"));
     }
-
     macro_rules! mismatch_tests {
         ($($name:ident => $sql:expr, $param:expr, $slot:expr, $got:expr;)*) => {
             $(#[test] fn $name() { assert_mismatch($sql, &[$param], $slot, $got); })*
         };
     }
-
     macro_rules! search_limit_tests {
         (@one $ok:ident, $zero:ident, $bad:ident, $sql_ok:literal, $sql_err:literal, $n:literal, $var:ident, $f:ident, $p:ident, $slot:literal) => {
             #[test]
@@ -1561,7 +1527,6 @@ mod tests {
             $(search_limit_tests!(@entry $($entry)+);)*
         };
     }
-
     mismatch_tests! {
         bind_ask_question_param_rejects_non_text => "ASK $1 USING openai LIMIT 1", Value::Integer(42), "ASK question parameter", "integer";
         bind_search_similar_limit_rejects_non_integer => "SEARCH SIMILAR [0.1] COLLECTION e LIMIT $1", Value::text("five"), "SEARCH SIMILAR LIMIT parameter", "text";
@@ -1571,7 +1536,6 @@ mod tests {
         bind_search_similar_text_rejects_non_text => "SEARCH SIMILAR TEXT $1 COLLECTION docs", Value::Integer(42), "SEARCH SIMILAR TEXT parameter", "integer";
         bind_select_limit_rejects_non_integer => "SELECT * FROM users LIMIT $1", Value::text("ten"), "SELECT LIMIT parameter", "text";
     }
-
     #[test]
     fn bind_search_similar_limit_rejects_zero_or_negative() {
         for v in [0, -3] {
@@ -1582,7 +1546,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn bind_search_similar_empty_vector_param() {
         assert!(matches!(
@@ -1590,7 +1553,6 @@ mod tests {
             SearchCommand::Similar { vector, .. } if vector.is_empty()
         ));
     }
-
     #[test]
     fn bind_parameters_substitutes_all_wire_value_variants() {
         let q = parse(
@@ -1615,7 +1577,6 @@ mod tests {
         };
         assert_eq!(insert.values, vec![params]);
     }
-
     #[test]
     fn bind_parameters_reuses_duplicate_index() {
         let q = parse("SELECT * FROM users WHERE id = $1 OR manager_id = $1");
@@ -1628,7 +1589,6 @@ mod tests {
             Vec::<usize>::new()
         );
     }
-
     search_limit_tests! {
         { bind_search_hybrid_limit_param, bind_search_hybrid_limit_rejects_zero, bind_search_hybrid_limit_rejects_non_integer => "SEARCH HYBRID SIMILAR [0.1, 0.2] TEXT 'q' COLLECTION svc LIMIT $1" | "SEARCH HYBRID TEXT 'q' COLLECTION svc LIMIT $1"; 30, Hybrid, "SEARCH HYBRID LIMIT parameter" }
         { bind_search_spatial_nearest_k_param, bind_search_spatial_nearest_k_rejects_zero, bind_search_spatial_nearest_k_rejects_non_integer => "SEARCH SPATIAL NEAREST 40.7128 74.0060 K $1 COLLECTION sites COLUMN location"; 7, SpatialNearest(k, k_param), "SEARCH SPATIAL NEAREST K parameter" }
@@ -1639,7 +1599,6 @@ mod tests {
         { bind_search_spatial_radius_limit_param, bind_search_spatial_radius_limit_rejects_zero, bind_search_spatial_radius_limit_rejects_non_integer => "SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT $1"; 50, SpatialRadius, "SEARCH SPATIAL RADIUS LIMIT parameter" }
         { bind_search_spatial_bbox_limit_param, bind_search_spatial_bbox_limit_rejects_zero, bind_search_spatial_bbox_limit_rejects_non_integer => "SEARCH SPATIAL BBOX 0.0 0.0 1.0 1.0 COLLECTION sites COLUMN location LIMIT $1"; 50, SpatialBbox, "SEARCH SPATIAL BBOX LIMIT parameter" }
     }
-
     #[test]
     fn bind_search_hybrid_k_param() {
         assert!(matches!(
@@ -1654,7 +1613,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn bind_search_text_query_param() {
         assert!(matches!(
@@ -1663,7 +1621,6 @@ mod tests {
                 if query == "reddb" && collection.as_deref() == Some("docs")
         ));
     }
-
     #[test]
     fn bind_search_text_query_and_limit_params() {
         assert!(matches!(
@@ -1675,7 +1632,6 @@ mod tests {
                 if query == "passport renewal"
         ));
     }
-
     #[test]
     fn bind_search_similar_text_param() {
         assert!(matches!(
@@ -1691,7 +1647,6 @@ mod tests {
                 && provider.as_deref() == Some("openai")
         ));
     }
-
     #[test]
     fn bind_search_similar_text_with_limit_param() {
         assert!(matches!(
@@ -1708,7 +1663,6 @@ mod tests {
             } if text.as_deref() == Some("hello")
         ));
     }
-
     #[test]
     fn bind_insert_values_with_vector_param() {
         let QueryExpr::Insert(insert) = bind_sql(
@@ -1731,7 +1685,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn bind_insert_on_conflict_update_assignment_param() {
         let QueryExpr::Insert(insert) = bind_sql(
@@ -1758,7 +1711,6 @@ mod tests {
                 if column == "name" && value.as_ref() == "Grace"
         ));
     }
-
     #[test]
     fn bind_insert_arity_mismatch() {
         assert_eq!(
@@ -1773,7 +1725,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn bind_update_assignments_and_where_params() {
         let QueryExpr::Update(update) = bind_sql(
@@ -1792,7 +1743,6 @@ mod tests {
         assert!(update.where_expr.is_some());
         assert!(update.filter.is_some());
     }
-
     #[test]
     fn bind_delete_where_param() {
         let QueryExpr::Delete(delete) = bind_sql(
@@ -1804,7 +1754,6 @@ mod tests {
         assert!(delete.where_expr.is_some());
         assert!(delete.filter.is_some());
     }
-
     #[test]
     fn bind_select_limit_param() {
         let t = bind_table("SELECT * FROM users LIMIT $1", &[Value::Integer(7)]);
@@ -1813,7 +1762,6 @@ mod tests {
             (Some(7), None, None, None)
         );
     }
-
     #[test]
     fn bind_select_offset_param() {
         let t = bind_table(
@@ -1825,7 +1773,6 @@ mod tests {
             (Some(10), Some(20), None)
         );
     }
-
     #[test]
     fn bind_select_limit_and_offset_params_together() {
         let t = bind_table(
@@ -1838,7 +1785,6 @@ mod tests {
         );
         assert!(t.where_expr.is_some());
     }
-
     #[test]
     fn bind_select_offset_zero_is_valid() {
         let t = bind_table(
@@ -1847,7 +1793,6 @@ mod tests {
         );
         assert_eq!(t.offset, Some(0));
     }
-
     #[test]
     fn bind_select_limit_accepts_zero_and_rejects_negative() {
         assert_eq!(
@@ -1860,7 +1805,6 @@ mod tests {
             "SELECT LIMIT parameter (must be >= 0)",
         );
     }
-
     #[test]
     fn bind_select_offset_rejects_negative() {
         assert_mismatch_slot(
@@ -1869,7 +1813,6 @@ mod tests {
             "SELECT OFFSET parameter (must be >= 0)",
         );
     }
-
     #[test]
     fn bind_no_params_is_noop() {
         assert!(matches!(

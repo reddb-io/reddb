@@ -216,7 +216,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     let dir = tempfile::tempdir().expect("");
     let path_a = dir.path().join("node_a.rdb");
     let path_b = dir.path().join("node_b.rdb");
-
     let node_a = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path_a)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
@@ -226,7 +225,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     .expect("");
     let (port_a, task_a) = spawn_grpc(node_a.clone());
     wait_for_port(port_a).await;
-
     let mut rep_b_cfg = ReplicationConfig::replica(format!("http://127.0.0.1:{port_a}"));
     rep_b_cfg.poll_interval_ms = 20;
     let node_b_path = path_b.clone();
@@ -243,7 +241,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     .expect("");
     let (port_b, task_b) = spawn_grpc(node_b.clone());
     wait_for_port(port_b).await;
-
     node_a.exec("CREATE TABLE failover_items (id INT PRIMARY KEY, phase TEXT)");
     for i in 1..=10 {
         node_a.exec(&format!(
@@ -268,7 +265,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         other => panic!("{other:?}"),
     };
     assert!(b_applied >= 10);
-
     assert!(node_b.execute_query("CHECKPOINT 'on the replica'").is_err());
     let promoted = node_b
         .promote_to_primary_in_process("node-b", 2, b_applied)
@@ -284,7 +280,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     assert!(node_a
         .execute_query("INSERT INTO failover_items (id, phase) VALUES (999, 'fenced')")
         .is_err());
-
     node_b.exec("CHECKPOINT 'after the takeover'");
     assert!(node_a
         .execute_query("CHECKPOINT 'on the old primary'")
@@ -469,7 +464,6 @@ async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_tak
         tokio::task::spawn_blocking(move || RedDBRuntime::with_options(replica_options).expect(""))
             .await
             .expect("");
-
     let mut queues = Vec::new();
     for (kind, fanout, versioned) in [
         ("work", "", false),
@@ -499,7 +493,6 @@ async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_tak
             queues.push(queue);
         }
     }
-
     let head = primary.primary_logical_head_lsn();
     let deadline = Instant::now() + Duration::from_secs(60);
     let applied = loop {
@@ -522,7 +515,6 @@ async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_tak
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-
     let mut different = Vec::new();
     let mut compare = |what: String, on_primary: Vec<String>, on_replica: Vec<String>| {
         if on_primary != on_replica {
@@ -550,7 +542,6 @@ async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_tak
             compare(format!("{name} in work"), taken(&primary), taken(&replica));
         }
     }
-
     replica
         .promote_to_primary_in_process("replica", 2, applied)
         .expect("");
@@ -575,7 +566,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     let dir = tempfile::tempdir().expect("");
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
-
     let mut primary_cfg = ReplicationConfig::primary();
     primary_cfg.slot_retention_max_lag_lsn = 5;
     let primary = RedDBRuntime::with_options(
@@ -587,7 +577,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     .expect("");
     let (primary_port, primary_task) = spawn_grpc(primary.clone());
     wait_for_port(primary_port).await;
-
     let mut replica_cfg = ReplicationConfig::replica(format!("http://127.0.0.1:{primary_port}"));
     replica_cfg.poll_interval_ms = 20;
     let replica_boot_path = replica_path.clone();
@@ -602,7 +591,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     })
     .await
     .expect("");
-
     primary.exec("CREATE TABLE swap_items (id INT PRIMARY KEY, batch TEXT)");
     primary.exec("INSERT INTO swap_items (id, batch) VALUES (1, 'initial')");
     wait_until_count(
@@ -615,7 +603,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     replica
         .demote_to_replica_in_process("http://127.0.0.1:1".into(), 1)
         .expect("");
-
     for i in 2..=20 {
         primary.exec(&format!(
             "INSERT INTO swap_items (id, batch) VALUES ({i}, 'missed-gap')"
@@ -649,7 +636,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     assert!(!replica.is_rebootstrapping());
     let post = replica.exec("SELECT id FROM swap_items WHERE batch = 'post-swap'");
     assert_eq!(post.result.records.len(), 5);
-
     primary_task.abort();
 }
 
@@ -658,14 +644,12 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
     let dir = tempfile::tempdir().expect("");
     let primary_path = dir.path().join("primary_aux.rdb");
     let replica_path = dir.path().join("replica_aux.rdb");
-
     let primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("");
     let (primary_port, primary_task) = spawn_grpc(primary.clone());
     wait_for_port(primary_port).await;
-
     let mut replica_cfg = ReplicationConfig::replica(format!("http://127.0.0.1:{primary_port}"));
     replica_cfg.poll_interval_ms = 20;
     let replica = tokio::task::spawn_blocking(move || {
@@ -697,10 +681,8 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
     }
     primary.exec("QUEUE POP expedicao");
     primary.exec("FILTER DELETE processados 'pedido-99'");
-
     let target_lsn = primary.primary_logical_head_lsn();
     assert!(target_lsn > 0);
-
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if replica.current_durable_logical_lsn() >= target_lsn {
@@ -714,7 +696,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
     let cfg = replica.exec("GET CONFIG preferencias moeda");
     assert_eq!(
         cfg.result.records[0]
@@ -733,7 +714,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .trim_matches('\''),
         "pt-BR"
     );
-
     let qlen = replica.exec("QUEUE LEN expedicao");
     assert_eq!(
         qlen.result.records[0]
@@ -742,7 +722,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .display_string(),
         "2"
     );
-
     let hll = replica.exec("HLL COUNT clientes_unicos");
     assert_eq!(
         hll.result.records[0]
@@ -751,7 +730,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .display_string(),
         "5"
     );
-
     let sketch = replica.exec("SKETCH COUNT popularidade 'racao'");
     assert_eq!(
         sketch.result.records[0]
@@ -760,7 +738,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .display_string(),
         "7"
     );
-
     let filter_present = replica.exec("FILTER CHECK processados 'pedido-42'");
     assert_eq!(
         filter_present.result.records[0]
@@ -777,6 +754,5 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .display_string(),
         "false"
     );
-
     primary_task.abort();
 }

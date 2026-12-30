@@ -28,7 +28,6 @@ fn quoted_namespaced_key_round_trips_through_sql_set_and_get() {
     assert_eq!(text(row, "collection"), "settings");
     assert_eq!(text(row, "key"), "characters:hansel");
     assert_eq!(text(row, "value"), "trail");
-
     let sql_read = exec(
         &rt,
         "SELECT key, value FROM settings WHERE key = 'characters:hansel'",
@@ -45,7 +44,6 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
-
     let put = http_json(
         addr,
         "PUT",
@@ -53,7 +51,6 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
         Some(json!({"value":"trail"})),
     );
     assert_eq!(put["ok"].as_bool(), Some(true));
-
     let get = http_json(
         addr,
         "GET",
@@ -63,7 +60,6 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
     assert_eq!(get["collection"], json!("settings"));
     assert_eq!(get["key"], json!("characters:hansel"));
     assert_eq!(get["value"], json!("trail"));
-
     let v1_put = http_json(
         addr,
         "PUT",
@@ -71,7 +67,6 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
         Some(json!({"value":"trail"})),
     );
     assert_eq!(v1_put["ok"].as_bool(), Some(true));
-
     let v1_get = http_json(addr, "GET", "/v1/kv/settings/characters%3Ahansel", None);
     assert_eq!(v1_get["key"], json!("characters:hansel"));
     assert_eq!(v1_get["value"], json!("trail"));
@@ -88,7 +83,6 @@ fn server_accepts_sdk_generated_sql_for_namespaced_keys() {
 #[test]
 fn unquoted_namespaced_key_in_sql_suggests_quoting_with_the_offending_key() {
     let rt = runtime();
-
     let err = rt.exec_err("KV GET characters:hansel");
     let message = err.to_string();
     assert!(message.contains("quote"));
@@ -113,14 +107,12 @@ fn http_json(
         body.len(),
         body
     );
-
     let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("");
     stream.write_all(request.as_bytes()).expect("");
     stream.flush().expect("");
-
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("");
     assert!(

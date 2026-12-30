@@ -24,14 +24,12 @@ pub fn evaluate_ws_upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn allowlist() -> Vec<String> {
         vec![
             "https://app.example.com".to_string(),
             "https://admin.example.com".to_string(),
         ]
     }
-
     #[test]
     fn allowed_origin_over_tls_is_accepted() {
         assert_eq!(
@@ -39,7 +37,6 @@ mod tests {
             Ok(())
         );
     }
-
     #[test]
     fn non_tls_edge_is_refused_before_origin_is_consulted() {
         assert_eq!(
@@ -47,7 +44,6 @@ mod tests {
             Err(WsUpgradeRefusal::NotTls)
         );
     }
-
     #[test]
     fn missing_origin_is_refused() {
         assert_eq!(
@@ -55,7 +51,6 @@ mod tests {
             Err(WsUpgradeRefusal::OriginMissing)
         );
     }
-
     #[test]
     fn empty_allowlist_denies_every_origin() {
         assert_eq!(
@@ -63,7 +58,6 @@ mod tests {
             Err(WsUpgradeRefusal::OriginRejected)
         );
     }
-
     #[test]
     fn origin_match_is_exact_not_prefix_or_suffix() {
         assert_eq!(
@@ -75,7 +69,6 @@ mod tests {
             Err(WsUpgradeRefusal::OriginRejected)
         );
     }
-
     #[test]
     fn crlf_smuggled_origin_is_rejected() {
         for smuggled in [

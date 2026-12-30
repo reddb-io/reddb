@@ -68,11 +68,9 @@ impl DrillSignals {
             load: HashMap::new(),
         }
     }
-
     fn set_health(&mut self, cn: &str, signals: MemberSignals) {
         self.members.insert(ident(cn), signals);
     }
-
     fn set_watermark(
         &mut self,
         collection: &CollectionId,
@@ -82,7 +80,6 @@ impl DrillSignals {
         self.watermarks
             .insert((collection.clone(), range_id), watermark);
     }
-
     fn set_catch_up(
         &mut self,
         collection: &CollectionId,
@@ -96,11 +93,9 @@ impl DrillSignals {
             CatchUpEvidence::new(ident(cn), applied_term, applied_lsn),
         );
     }
-
     fn set_capacity(&mut self, cn: &str, capacity: MemberCapacity) {
         self.capacity.insert(ident(cn), capacity);
     }
-
     fn set_load(&mut self, collection: &CollectionId, range_id: RangeId, load: RangeLoad) {
         self.load.insert((collection.clone(), range_id), load);
     }
@@ -113,14 +108,12 @@ impl ClusterSignals for DrillSignals {
             .copied()
             .unwrap_or_else(MemberSignals::healthy)
     }
-
     fn commit_watermark(&self, collection: &CollectionId, range_id: RangeId) -> CommitWatermark {
         self.watermarks
             .get(&(collection.clone(), range_id))
             .copied()
             .unwrap_or_else(|| CommitWatermark::new(1, 0))
     }
-
     fn catch_up(
         &self,
         collection: &CollectionId,
@@ -140,7 +133,6 @@ impl PlacementSignals for DrillSignals {
             .copied()
             .unwrap_or_else(|| MemberCapacity::with_disk(1_000_000_000))
     }
-
     fn range_load(&self, collection: &CollectionId, range_id: RangeId) -> RangeLoad {
         self.load
             .get(&(collection.clone(), range_id))
@@ -185,7 +177,6 @@ fn join_three_member_cluster() -> MembershipCatalog {
             (ident(NODE_C), MemberKind::Data),
         ],
     );
-
     for cn in [NODE_B, NODE_C] {
         let grant = seed
             .evaluate_join(JoinRequest::authenticated(
@@ -196,7 +187,6 @@ fn join_three_member_cluster() -> MembershipCatalog {
             .unwrap_or_else(|rej| panic!("{cn} {rej:?}"));
         assert_eq!(grant.outcome, AdmissionOutcome::Admitted);
     }
-
     seed.catalog().clone()
 }
 
@@ -367,7 +357,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
     let mut client =
         reddb_server::cluster::ClientTopology::from_snapshot(catalog.topology_snapshot());
     let term = SupervisorTerm::genesis();
-
     let before = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
     let old_epoch = before.epoch();
     let old_owner_lease = OwnershipLease::grant(
@@ -380,7 +369,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         10_000,
     );
     let old_owner = LeasedOwner::with_lease(old_owner_lease);
-
     catalog
         .apply_update(before.transfer_to(ident(NODE_B), [ident(NODE_A), ident(NODE_C)]))
         .expect("");
@@ -484,19 +472,16 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
                 &[NODE_B, NODE_C],
             ))
             .unwrap();
-
         let mut signals = DrillSignals::new();
         signals.set_health(NODE_A, failed_health());
         signals.set_watermark(&orders, RangeId::new(1), watermark);
         signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 3, 1_000);
         signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200);
-
         let (outcomes, plan) = supervisor.run_failovers(&membership, &mut catalog, &signals);
         assert_eq!(plan.promotions.len(), 1);
         let promotion = &plan.promotions[0];
         assert_eq!(promotion.candidate, ident(NODE_B));
         assert!(plan.blocked.is_empty());
-
         let outcome = outcomes[0].as_ref().expect("");
         assert_eq!(outcome.kind, TransitionKind::Promote);
         assert_eq!(outcome.new_owner, ident(NODE_B));
@@ -514,12 +499,10 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
         catalog
             .apply_update(range(&orders, 1, RangeBounds::full(), NODE_A, &[NODE_C]))
             .unwrap();
-
         let mut signals = DrillSignals::new();
         signals.set_health(NODE_A, failed_health());
         signals.set_watermark(&orders, RangeId::new(1), watermark);
         signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 2, 200);
-
         let plan = supervisor.plan_failovers(&membership, &catalog, &signals);
         assert!(plan.promotions.is_empty());
         assert_eq!(plan.blocked.len(), 1);
@@ -548,7 +531,6 @@ fn issue_1851_gossip_derived_member_signals_drive_supervisor_failover() {
     base_signals.set_watermark(&orders, RangeId::new(1), CommitWatermark::new(7, 1_200));
     base_signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 7, 1_200);
     base_signals.set_catch_up(&orders, RangeId::new(1), NODE_C, 7, 1_200);
-
     let transport = SharedSignalTransport::default();
     let limits = SignalPlaneLimits {
         fanout: 2,
@@ -560,7 +542,6 @@ fn issue_1851_gossip_derived_member_signals_drive_supervisor_failover() {
     let members = vec![NODE_A.to_string(), NODE_B.to_string(), NODE_C.to_string()];
     supervisor_leader.set_members(members.clone());
     peer.set_members(members);
-
     let mut gossip = GossipMemberSignals::default();
     peer.publish(
         NODE_C.to_string(),
@@ -587,7 +568,6 @@ fn issue_1851_gossip_derived_member_signals_drive_supervisor_failover() {
         &mut gossip,
         Duration::ZERO,
     );
-
     let leader_view = GossipDerivedSignals::new(&gossip, &base_signals, Duration::ZERO, policy);
     let owner_score = supervisor
         .assess_members(&membership, &leader_view)
@@ -597,7 +577,6 @@ fn issue_1851_gossip_derived_member_signals_drive_supervisor_failover() {
     assert!(supervisor
         .plan_failovers(&membership, &catalog, &leader_view)
         .is_empty());
-
     peer.publish(
         NODE_C.to_string(),
         SignalPlaneMessage::LivenessObservation(LivenessObservation {
@@ -623,11 +602,9 @@ fn issue_1851_gossip_derived_member_signals_drive_supervisor_failover() {
         &mut gossip,
         Duration::ZERO,
     );
-
     let failover_view =
         GossipDerivedSignals::new(&gossip, &base_signals, policy.grace_period, policy);
     let (outcomes, plan) = supervisor.run_failovers(&membership, &mut catalog, &failover_view);
-
     assert_eq!(plan.promotions.len(), 1);
     assert!(plan.blocked.is_empty());
     assert_eq!(plan.promotions[0].failed_owner, ident(NODE_A));
@@ -648,7 +625,6 @@ fn drain_peer_gossip(
         peer.advance_round();
         supervisor_leader.advance_round();
     }
-
     for signal in supervisor_leader.drain_received(&NODE_B.to_string()) {
         gossip.record_received(observed_at, &signal).expect("");
     }
@@ -677,7 +653,6 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
         .with_reason(OperatorReason::new("node-a unreachable; manual recovery").unwrap())
         .with_replicas([ident(NODE_B)]);
     let audit = force_transition(&mut catalog, &request, 2_000);
-
     assert!(audit.is_allowed());
     assert!(audit.fenced_old_owner());
     assert_eq!(audit.operator(), Some(&operator));
@@ -711,7 +686,6 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
 #[test]
 fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     use reddb_server::cluster::drain::{commit_drain_removal, RemovalRejection};
-
     const NODE_D: &str = "CN=data-d,O=reddb";
     let (mut catalog, orders) = ownership_two_ranges();
     let (a, d) = (ident(NODE_A), ident(NODE_D));
@@ -760,7 +734,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     signals.set_catch_up(&orders, id, NODE_D, 1, latest);
     assert!(run_drain(&a, &members, &mut catalog, &signals).is_drained());
     commit_drain_removal(&a, &mut members, &catalog).unwrap();
-
     assert_eq!(members.data_member_count(), 3);
     assert!(!members.is_authorized(&a));
     for range in catalog.entries() {
@@ -796,12 +769,10 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
     catalog
         .apply_update(range(&orders, 2, upper_half(), NODE_B, &[NODE_A, NODE_C]))
         .expect("");
-
     let mut signals = DrillSignals::new();
     signals.set_watermark(&orders, RangeId::new(2), CommitWatermark::new(1, 500));
     signals.set_catch_up(&orders, RangeId::new(2), NODE_A, 1, 500);
     signals.set_catch_up(&orders, RangeId::new(2), NODE_C, 1, 500);
-
     assert_eq!(membership.begin_drain(&ident(NODE_B)), Some(true));
     let plan = plan_drain(&ident(NODE_B), &membership, &catalog, &signals);
     assert!(!plan.is_empty());
@@ -809,7 +780,6 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
         .steps
         .iter()
         .any(|s| matches!(s, reddb_server::cluster::DrainStep::Handoff(_))));
-
     let outcome = run_drain(&ident(NODE_B), &membership, &mut catalog, &signals);
     assert!(outcome.is_drained());
     let range2 = catalog.range(&orders, RangeId::new(2)).unwrap();
@@ -832,7 +802,6 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
         },
     );
     signals.set_load(&orders, RangeId::new(2), RangeLoad::idle(1_000));
-
     let planner = WeightedPlacementPlanner::new(PlacementPolicy::default());
     let rebalance = planner.plan_rebalance(&membership, &catalog, &signals);
     assert!(!rebalance.is_empty());
@@ -889,11 +858,9 @@ impl DrillDiagnostics {
     fn record(&mut self, dimension: &str, detail: impl Into<String>) {
         self.lines.push(format!("[{dimension}] {}", detail.into()));
     }
-
     fn dump(&self) -> String {
         self.lines.join("\n")
     }
-
     fn has(&self, dimension: &str) -> bool {
         self.lines
             .iter()
@@ -949,7 +916,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
         500,
     );
     assert!(admitted.is_ok());
-
     let lapsed = holder.evaluate(SupervisorTerm::genesis(), OwnershipEpoch::initial(), 1_500);
     match lapsed {
         OwnerWriteMode::Fenced(FenceReason::Expired {
@@ -993,7 +959,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             watermark.term, watermark.lsn
         ),
     );
-
     let supervisor = ClusterSupervisor::new(HealthPolicy::default());
     let (outcomes, plan) = supervisor.run_failovers(&membership, &mut catalog, &signals);
     let promotion = &plan.promotions[0];
@@ -1036,7 +1001,6 @@ fn issue_1539_killed_owner_fails_over_with_epoch_fence_and_evidence() {
     let watermark = CommitWatermark::new(4, 1_500);
     let mut signals = DrillSignals::new();
     let mut diag = DrillDiagnostics::new_default();
-
     signals.set_health(NODE_A, failed_health());
     signals.set_watermark(&orders, RangeId::new(1), watermark);
     signals.set_catch_up(&orders, RangeId::new(1), NODE_B, 4, 1_500);
@@ -1051,7 +1015,6 @@ fn issue_1539_killed_owner_fails_over_with_epoch_fence_and_evidence() {
             watermark.lsn
         ),
     );
-
     let supervisor = ClusterSupervisor::new(HealthPolicy::default());
     let (outcomes, plan) = supervisor.run_failovers(&membership, &mut catalog, &signals);
     assert_eq!(plan.promotions.len(), 1);
@@ -1072,7 +1035,6 @@ fn issue_1539_killed_owner_fails_over_with_epoch_fence_and_evidence() {
             outcome.watermark.lsn
         ),
     );
-
     match old_owner.admit_request(RangeRequest::DurableWrite, term, outcome.new_epoch, 1_000) {
         Err(err) => match err.reason {
             FenceReason::EpochSuperseded {
@@ -1094,7 +1056,6 @@ fn issue_1539_killed_owner_fails_over_with_epoch_fence_and_evidence() {
         },
         Ok(()) => panic!(),
     }
-
     let dump = diag.dump();
     for needle in [
         "killed=",
@@ -1124,13 +1085,11 @@ fn issue_1539_stale_cache_redirects_and_stale_owner_write_is_rejected() {
         10_000,
     ));
     let mut diag = DrillDiagnostics::new_default();
-
     catalog
         .apply_update(before.transfer_to(ident(NODE_B), [ident(NODE_A), ident(NODE_C)]))
         .expect("");
     let current = catalog.range(&orders, RangeId::new(1)).unwrap();
     let new_epoch = current.epoch();
-
     let cached_owner = client.resolve(&orders, &KEY_LOW).unwrap().clone();
     assert_eq!(cached_owner, ident(NODE_A));
     let write = RoutedRequest::new(
@@ -1159,7 +1118,6 @@ fn issue_1539_stale_cache_redirects_and_stale_owner_write_is_rejected() {
             client.needs_refresh()
         ),
     );
-
     match admit_durable_write(
         &catalog,
         &stale_owner,
@@ -1193,7 +1151,6 @@ fn issue_1539_stale_cache_redirects_and_stale_owner_write_is_rejected() {
         }
         other => panic!("{other:?}"),
     }
-
     let dump = diag.dump();
     for needle in [
         "cached_owner=",
@@ -1212,9 +1169,7 @@ fn issue_1539_lagging_or_broken_hot_mirror_is_not_promoted() {
     let inputs = HotMirrorInputs::new(&catalog, orders.clone(), RangeId::new(1), watermark)
         .with_catch_up(CatchUpEvidence::new(ident(NODE_B), 5, 1_999));
     let mut diag = DrillDiagnostics::new_default();
-
     let plan = plan_hot_mirror_failover(&inputs).expect("");
-
     assert!(plan.eligible_candidates().is_empty());
     assert_eq!(plan.ineligible_candidates().len(), 2);
     let lagging = plan
@@ -1250,7 +1205,6 @@ fn issue_1539_lagging_or_broken_hot_mirror_is_not_promoted() {
             watermark.lsn
         ),
     );
-
     let err = execute_hot_mirror_failover(&mut catalog, &plan, &ident(NODE_B)).unwrap_err();
     assert!(matches!(
         err,
@@ -1264,7 +1218,6 @@ fn issue_1539_lagging_or_broken_hot_mirror_is_not_promoted() {
         "chaos-hot-mirror",
         "outcome=refused owner=unchanged reason=watermark-not-covered",
     );
-
     let dump = diag.dump();
     for needle in [
         "watermark=(term=5,lsn=2000)",
@@ -1282,7 +1235,6 @@ fn issue_1539_archive_restore_requires_checksum_and_watermark_evidence() {
     let latest = CommitWatermark::new(9, 4_000);
     let payload = b"range-1 archive seed";
     let mut diag = DrillDiagnostics::new_default();
-
     let corrupt = compressed_archive(
         &orders,
         payload,
@@ -1312,7 +1264,6 @@ fn issue_1539_archive_restore_requires_checksum_and_watermark_evidence() {
         catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
         &ident(NODE_A)
     );
-
     let behind = compressed_archive(
         &orders,
         payload,
@@ -1332,7 +1283,6 @@ fn issue_1539_archive_restore_requires_checksum_and_watermark_evidence() {
     )
     .with_replicas([ident(NODE_B)])
     .with_restored_archive(behind);
-
     match recover_archive_replica(&mut catalog, &request, 10_000) {
         Err(ArchiveRecoveryError::WatermarkGap {
             restored_watermark,
@@ -1359,7 +1309,6 @@ fn issue_1539_archive_restore_requires_checksum_and_watermark_evidence() {
         catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
         &ident(NODE_A)
     );
-
     let covered = compressed_archive(&orders, payload, crc32fast::hash(payload), latest)
         .restore()
         .expect("");
@@ -1375,7 +1324,6 @@ fn issue_1539_archive_restore_requires_checksum_and_watermark_evidence() {
     .with_replicas([ident(NODE_B)])
     .with_restored_archive(covered);
     let outcome = recover_archive_replica(&mut catalog, &request, 11_000).expect("");
-
     assert!(outcome.is_zero_rpo());
     assert_eq!(outcome.seed.checksum(), crc32fast::hash(payload));
     assert_eq!(outcome.evidence.latest_commit_watermark, latest);
@@ -1396,7 +1344,6 @@ fn issue_1539_archive_restore_requires_checksum_and_watermark_evidence() {
             outcome.rpo_lsn()
         ),
     );
-
     let dump = diag.dump();
     for needle in [
         "checksum=rejected",

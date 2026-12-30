@@ -24,7 +24,6 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
     let file = read(root.join("crates/reddb-file/src/backup_manifest.rs"));
     let non_test_archiver = text.split("#[cfg(test)]").next().expect("");
     let non_test_recovery = recovery.split("#[cfg(test)]").next().expect("");
-
     for forbidden in [
         "pub struct BackupHead",
         "pub struct SnapshotManifest",
@@ -55,7 +54,6 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
     ] {
         assert!(!non_test_archiver.contains(forbidden));
     }
-
     for required in [
         "reddb_file::decode_unified_manifest_json",
         "reddb_file::decode_wal_segment_manifest_json",
@@ -112,7 +110,6 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
     for required in ["parse_archived_snapshot_key"] {
         assert!(text.contains(required) || non_test_recovery.contains(required));
     }
-
     for forbidden in ["manifests/head.json", "snapshots/", "wal/"] {
         assert!(!api.contains(forbidden));
     }
@@ -159,7 +156,6 @@ fn server_does_not_own_backup_or_wal_archive_manifest_codecs() {
         assert!(!service_cli.contains(forbidden));
     }
     assert!(service_cli.contains("reddb_file::remote_database_key"));
-
     for forbidden in [
         ".strip_suffix(\".snapshot\")",
         ".strip_suffix(\".wal\")",

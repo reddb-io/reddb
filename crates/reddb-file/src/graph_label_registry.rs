@@ -49,7 +49,6 @@ pub fn encode_graph_label_registry_frame(
                 len: bytes.len(),
                 max: GRAPH_LABEL_REGISTRY_MAX_LABEL_LEN,
             })?;
-
         buf.extend_from_slice(&entry.id.to_le_bytes());
         buf.push(entry.namespace);
         buf.extend_from_slice(&len.to_le_bytes());
@@ -67,7 +66,6 @@ pub fn decode_graph_label_registry_frame(
             reason: "header truncated",
         });
     }
-
     let count = u32::from_le_bytes(data[0..4].try_into().expect("header length checked")) as usize;
     let mut off = 4;
     let mut entries = Vec::with_capacity(count);
@@ -111,7 +109,6 @@ pub fn decode_graph_label_registry_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn registry_frame_round_trips() {
         let entries = vec![
@@ -130,7 +127,6 @@ mod tests {
         let decoded = decode_graph_label_registry_frame(&encoded).unwrap();
         assert_eq!(decoded, entries);
     }
-
     #[test]
     fn registry_frame_rejects_truncated_input() {
         assert!(matches!(

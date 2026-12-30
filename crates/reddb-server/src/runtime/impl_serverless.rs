@@ -12,7 +12,6 @@ impl RedDBRuntime {
             data_path, generation,
         ))
     }
-
     fn serverless_file_plan_for_generation(
         &self,
         generation: u64,
@@ -20,7 +19,6 @@ impl RedDBRuntime {
         let plan = self.serverless_file_plan()?;
         Some(plan.for_generation(generation))
     }
-
     fn serverless_local_cache_for_generation(
         &self,
         generation: u64,
@@ -28,7 +26,6 @@ impl RedDBRuntime {
         let plan = self.serverless_file_plan_for_generation(generation)?;
         Some(plan.local_cache())
     }
-
     fn serverless_collection_snapshot_bytes(&self, collection: &str) -> RedDBResult<Vec<u8>> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -72,7 +69,6 @@ impl RedDBRuntime {
         }
         Ok(snapshot.to_binary_dump_bytes()?)
     }
-
     pub fn publish_serverless_generation(
         &self,
     ) -> RedDBResult<Option<reddb_file::ServerlessGenerationPointer>> {
@@ -129,7 +125,6 @@ impl RedDBRuntime {
             .map_err(RedDBError::internal)?;
         Ok(Some(pointer))
     }
-
     pub fn read_current_serverless_generation_verified(
         &self,
     ) -> RedDBResult<Option<reddb_file::ServerlessGenerationPointer>> {
@@ -149,7 +144,6 @@ impl RedDBRuntime {
             )),
         }
     }
-
     pub fn hydrate_current_serverless_collection(
         &self,
         collection: &str,
@@ -170,7 +164,6 @@ impl RedDBRuntime {
             .map(Some)
             .map_err(|err| crate::err!(InvalidOperation, "serverless hydrate failed: {err}"))
     }
-
     pub fn hydrate_current_serverless_key(
         &self,
         collection: &str,
@@ -189,7 +182,6 @@ impl RedDBRuntime {
             .map(Some)
             .map_err(|err| crate::err!(InvalidOperation, "serverless hydrate failed: {err}"))
     }
-
     pub fn hydrate_current_serverless_range(
         &self,
         collection: &str,
@@ -211,7 +203,6 @@ impl RedDBRuntime {
             .map(Some)
             .map_err(|err| crate::err!(InvalidOperation, "serverless hydrate failed: {err}"))
     }
-
     pub fn hydrate_current_serverless_key_cached(
         &self,
         collection: &str,
@@ -233,7 +224,6 @@ impl RedDBRuntime {
             .map(Some)
             .map_err(|err| crate::err!(InvalidOperation, "serverless hydrate failed: {err}"))
     }
-
     pub fn hydrate_remote_plan_cached(
         backend: &dyn crate::storage::backend::RemoteBackend,
         remote_generation_prefix: &str,
@@ -296,7 +286,6 @@ impl RedDBRuntime {
         }
         Ok(hydrated)
     }
-
     pub fn prefetch_current_serverless_hot_extents_cached(
         &self,
     ) -> RedDBResult<Option<Vec<reddb_file::ServerlessHydratedRange>>> {

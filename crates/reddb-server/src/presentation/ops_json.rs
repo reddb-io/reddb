@@ -15,13 +15,11 @@ pub(crate) fn health_json(report: &HealthReport) -> JsonValue {
             })
             .collect()
     };
-
     let diagnostics = report
         .diagnostics
         .iter()
         .map(|(key, value)| (key.clone(), JsonValue::String(value.clone())))
         .collect();
-
     crate::json!({
         "state": match report.state {
                 HealthState::Healthy => "healthy",

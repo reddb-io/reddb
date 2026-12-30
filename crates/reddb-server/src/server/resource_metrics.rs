@@ -159,21 +159,18 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     } else {
         0.0
     };
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_budget_bytes Resolved process memory budget ceiling in bytes."
     );
     let _ = writeln!(body, "# TYPE reddb_resource_memory_budget_bytes gauge");
     let _ = writeln!(body, "reddb_resource_memory_budget_bytes {budget_bytes}");
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_used_bytes Total accounted memory currently in use across all pools."
     );
     let _ = writeln!(body, "# TYPE reddb_resource_memory_used_bytes gauge");
     let _ = writeln!(body, "reddb_resource_memory_used_bytes {total_used}");
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_high_water_bytes Peak accounted memory observed across all pools."
@@ -184,7 +181,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_memory_high_water_bytes {}",
         enforcement.high_water_bytes
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_utilization_ratio Ratio of accounted memory used to resolved budget (0..1+)."
@@ -195,7 +191,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_memory_utilization_ratio {:.6}",
         utilization
     );
-
     if let Some(line) = runtime.memory_line() {
         for (name, kind, help, value) in [
             (
@@ -241,7 +236,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             let _ = writeln!(body, "{name} {value}");
         }
     }
-
     let pools = accounting.snapshot();
     let _ = writeln!(
         body,
@@ -256,7 +250,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             usage.used_bytes
         );
     }
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_pool_share_bytes Configured budget share per named pool."
@@ -270,7 +263,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             usage.share_bytes
         );
     }
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_pool_utilization_ratio Utilization ratio (used/share) per named pool."
@@ -292,7 +284,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             ratio
         );
     }
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_admissions_denied_total Admissions denied due to memory budget exhaustion."
@@ -306,7 +297,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_memory_admissions_denied_total {}",
         enforcement.admissions_denied
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_pressure_reclamations_total Pressure-driven cache reclamations triggered."
@@ -320,7 +310,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_memory_pressure_reclamations_total {}",
         enforcement.pressure_reclamations_triggered
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_memory_pressure_reclaimed_bytes_total Total bytes reclaimed under memory pressure."
@@ -336,7 +325,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     );
     let envelope = runtime.hardware_envelope();
     let plan = runtime.auto_tuning_plan();
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_effective_vcpus Effective vCPU ceiling derived from cgroup quota or host logical CPUs."
@@ -347,7 +335,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_effective_vcpus {:.3}",
         envelope.effective_vcpus
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_physical_cpus Host logical CPU count reported by the OS."
@@ -358,7 +345,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_physical_cpus {}",
         envelope.physical_cpus
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_hardware_envelope_info Boot-probed storage tier, filesystem family, and CPU quota source."
@@ -371,7 +357,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         envelope.fs_kind.as_str(),
         envelope.cpu_quota_source_str()
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_storage_baseline_fsync_microseconds Boot-probed preallocated 4 KiB sync_data() latency in microseconds."
@@ -385,7 +370,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_storage_baseline_fsync_microseconds {}",
         envelope.baseline_fsync_us
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_storage_hw_queues Detected backing block-device multi-queue count."
@@ -396,7 +380,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_storage_hw_queues {}",
         envelope.hw_queues
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_storage_available_bytes Available free disk space on the data volume in bytes."
@@ -407,14 +390,12 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_storage_available_bytes {}",
         envelope.available_disk_bytes
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_wal_lanes Hardware-derived parallel striped WAL lane count."
     );
     let _ = writeln!(body, "# TYPE reddb_resource_autotune_wal_lanes gauge");
     let _ = writeln!(body, "reddb_resource_autotune_wal_lanes {}", plan.wal_lanes);
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_tokio_workers Hardware-derived Tokio runtime worker count."
@@ -425,7 +406,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_tokio_workers {}",
         plan.tokio_workers
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_io_execution_workers Hardware-derived synchronous execution worker permits."
@@ -439,7 +419,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_io_execution_workers {}",
         plan.io_execution_workers
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_replication_wal_buffer_bytes Hardware-derived in-memory replication WAL catch-up buffer ceiling."
@@ -453,7 +432,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_replication_wal_buffer_bytes {}",
         plan.replication_wal_buffer_bytes
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_cluster_shipper_concurrency Hardware-derived parallel shard replication shipper concurrency."
@@ -467,7 +445,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_cluster_shipper_concurrency {}",
         plan.cluster_shipper_concurrency
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_page_cache_budget_bytes Hardware-derived Big-RAM page-cache budget target in bytes."
@@ -481,7 +458,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_page_cache_budget_bytes {}",
         plan.page_cache_budget_bytes
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_readahead_distance_pages Hardware-derived PG 19 cold-scan readahead ceiling in pages."
@@ -495,7 +471,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_readahead_distance_pages {}",
         plan.readahead_distance
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_resource_autotune_combine_distance_pages Hardware-derived cold-scan contiguous combine distance in pages."
@@ -509,7 +484,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_autotune_combine_distance_pages {}",
         plan.combine_distance
     );
-
     if let Some(pager) = runtime.db().store().pager() {
         let _ = writeln!(
             body,
@@ -521,7 +495,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_page_cache_capacity_pages {}",
             pager.cache_capacity()
         );
-
         let rs = pager.read_stream_snapshot();
         let backend_label = rs.backend.map(|b| b.as_str()).unwrap_or("none");
         let _ = writeln!(
@@ -533,7 +506,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             body,
             "reddb_read_stream_backend_info{{backend=\"{backend_label}\"}} 1"
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_current_distance_pages Current live adaptive cold-scan readahead distance in pages."
@@ -547,7 +519,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_current_distance_pages {}",
             rs.current_distance
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_max_readahead_distance_pages Active lookahead ceiling configured on the pager read stream in pages."
@@ -561,7 +532,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_max_readahead_distance_pages {}",
             rs.max_readahead_distance
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_combine_distance_pages Effective contiguous I/O coalescing cap in pages (<= 128 KiB)."
@@ -575,7 +545,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_combine_distance_pages {}",
             rs.effective_combine_pages
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_runs_submitted_total Total contiguous page runs submitted for prefetch or batched read."
@@ -589,7 +558,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_runs_submitted_total {}",
             rs.runs_submitted
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_pages_prefetched_total Total pages prefetched via async read-stream hints."
@@ -603,7 +571,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_pages_prefetched_total {}",
             rs.pages_prefetched
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_pages_read_batched_total Total pages loaded via coalesced read-stream reads."
@@ -617,7 +584,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_pages_read_batched_total {}",
             rs.pages_read_batched
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_pages_coalesced_total Total pages merged into multi-page runs saving separate syscalls."
@@ -631,7 +597,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_pages_coalesced_total {}",
             rs.pages_coalesced
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_io_uring_submissions_total Total SQEs submitted via Linux io_uring read stream."
@@ -645,7 +610,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_io_uring_submissions_total {}",
             rs.io_uring_submissions
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_io_uring_completions_total Total CQEs completed via Linux io_uring read stream."
@@ -659,7 +623,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_io_uring_completions_total {}",
             rs.io_uring_completions
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_io_uring_fallbacks_total Total batched reads that io_uring could not serve (preadv or portable instead)."
@@ -673,7 +636,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_io_uring_fallbacks_total {}",
             rs.io_uring_fallbacks
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_preadv_hits_total Total coalesced read runs executed via POSIX preadv (or portable fallback)."
@@ -684,7 +646,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_preadv_hits_total {}",
             rs.preadv_hits
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_fadvise_hits_total Total coalesced prefetch hint runs executed via posix_fadvise/F_RDADVISE/portable."
@@ -695,21 +656,18 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_read_stream_fadvise_hits_total {}",
             rs.fadvise_hits
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_cold_ramps_total Total sequential cold-miss readahead ramp-up events."
         );
         let _ = writeln!(body, "# TYPE reddb_read_stream_cold_ramps_total counter");
         let _ = writeln!(body, "reddb_read_stream_cold_ramps_total {}", rs.cold_ramps);
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_decays_total Total readahead decay events (buffer-pool hits and random jumps)."
         );
         let _ = writeln!(body, "# TYPE reddb_read_stream_decays_total counter");
         let _ = writeln!(body, "reddb_read_stream_decays_total {}", rs.decays);
-
         let _ = writeln!(
             body,
             "# HELP reddb_read_stream_cache_hit_decays_total Total readahead decays triggered specifically by buffer-pool cache hits."
@@ -724,7 +682,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             rs.cache_hit_decays
         );
     }
-
     let gov = runtime.hardware_governor().snapshot();
     let _ = writeln!(
         body,
@@ -732,7 +689,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     );
     let _ = writeln!(body, "# TYPE reddb_governor_greed_mode gauge");
     let _ = writeln!(body, "reddb_governor_greed_mode {}", gov.mode.as_u8());
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_bottleneck_info Current actionable hardware bottleneck classification."
@@ -744,7 +700,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         gov.mode.as_str(),
         gov.bottleneck_hint.as_str()
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_psi_cpu_some_avg10 Linux CPU PSI some avg10 percentage."
@@ -755,7 +710,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_psi_cpu_some_avg10 {:.3}",
         gov.psi_cpu_some_avg10
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_psi_memory_some_avg10 Linux memory PSI some avg10 percentage."
@@ -766,7 +720,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_psi_memory_some_avg10 {:.3}",
         gov.psi_mem_some_avg10
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_psi_memory_full_avg10 Linux memory PSI full avg10 percentage."
@@ -777,7 +730,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_psi_memory_full_avg10 {:.3}",
         gov.psi_mem_full_avg10
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_psi_io_some_avg10 Linux IO PSI some avg10 percentage."
@@ -788,14 +740,12 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_psi_io_some_avg10 {:.3}",
         gov.psi_io_some_avg10
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_host_load_1m Host 1-minute runnable load average from /proc/loadavg."
     );
     let _ = writeln!(body, "# TYPE reddb_governor_host_load_1m gauge");
     let _ = writeln!(body, "reddb_governor_host_load_1m {:.3}", gov.host_load_1m);
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_host_runnable_tasks Current runnable kernel tasks on the host."
@@ -806,7 +756,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_host_runnable_tasks {}",
         gov.host_runnable_tasks
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_cpu_utilization_ratio Live cgroup CPU utilization ratio relative to effective vCPU quota."
@@ -817,7 +766,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_cpu_utilization_ratio {:.6}",
         gov.cpu_utilization_ratio
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_cpu_throttled_ratio Live cgroup CFS throttled ratio over the last governor window."
@@ -828,7 +776,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_cpu_throttled_ratio {:.6}",
         gov.cpu_throttled_ratio
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_elastic_reserve_bp Active elastic memory pool reserve floor in basis points."
@@ -839,7 +786,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_elastic_reserve_bp {}",
         gov.elastic_reserve_bp
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_elastic_borrowing_paused Whether elastic memory borrowing is currently paused (1) or active (0)."
@@ -850,7 +796,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_elastic_borrowing_paused {}",
         u8::from(gov.elastic_borrowing_paused)
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_background_shed Whether non-critical background maintenance is currently yielding (1) or active (0)."
@@ -861,7 +806,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_background_shed {}",
         u8::from(gov.background_shed)
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_governor_mode_transitions_total Total hardware governor mode transitions since boot."
@@ -872,7 +816,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_governor_mode_transitions_total {}",
         gov.mode_transitions
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_memory_ledger_flushes_total Total per-thread memory ledger slack flushes committed to shared pool atomics."
@@ -883,7 +826,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_memory_ledger_flushes_total {}",
         accounting.ledger_flushes_total()
     );
-
     let wgov = runtime.hardware_governor().write_governor_snapshot();
     let _ = writeln!(
         body,
@@ -974,7 +916,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_write_governor_bytes_kicked_total {}",
         wgov.bytes_kicked_total
     );
-
     let oom = runtime.hardware_governor().oom_rescue_snapshot();
     let _ = writeln!(
         body,
@@ -1019,7 +960,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_oom_rescue_statements_condemned_total {}",
         oom.statements_condemned_total
     );
-
     let pg = runtime.hardware_governor().pagegive_stats_snapshot();
     let _ = writeln!(
         body,
@@ -1053,7 +993,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_pagegive_bytes_advised_total {}",
         pg.bytes_advised_total
     );
-
     let ring = reddb_engine::storage::page_cache::scan_ring_stats_snapshot();
     let _ = writeln!(
         body,
@@ -1107,7 +1046,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_scan_ring_protected_hot_pages_total {}",
         ring.protected_hot_pages_total
     );
-
     let bp = reddb_engine::storage::page_cache::borrowed_page_stats_snapshot();
     let _ = writeln!(
         body,
@@ -1151,7 +1089,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_borrowed_page_miss_fallbacks_total {}",
         bp.miss_fallbacks_total
     );
-
     let wm = crate::storage::engine::pager_warmup::warmup_manifest_stats_snapshot();
     let _ = writeln!(
         body,
@@ -1227,7 +1164,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_warmup_manifest_last_prewarm_microseconds {}",
         wm.last_prewarm_us
     );
-
     let tsc = crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot();
     let tsc_proof_bytes = runtime.db().hypertables().clock_proof_bytes_in_use();
     let _ = writeln!(
@@ -1292,7 +1228,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     );
     let _ = writeln!(body, "# TYPE reddb_ts_clock_count_proof_bytes gauge");
     let _ = writeln!(body, "reddb_ts_clock_count_proof_bytes {tsc_proof_bytes}");
-
     let ts_adapt =
         crate::storage::timeseries::adaptive_regions::global_metrics_snapshot(&runtime.db());
     let _ = writeln!(
@@ -1465,7 +1400,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_ts_adaptive_regions_hll_sparse_skips_total {}",
         ts_adapt.hll_sparse_skips
     );
-
     let dbm = crate::storage::doc_bitmap_cache::doc_bitmap_cache_stats_snapshot();
     let dbm_bytes = runtime.db().doc_bitmap_cache_bytes_in_use();
     let dbm_entries = runtime.db().doc_bitmap_cache_entries();
@@ -1542,7 +1476,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_doc_bitmap_evictions_total {}",
         dbm.evictions_total
     );
-
     let geo_env = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
     let _ = writeln!(
         body,
@@ -1633,7 +1566,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_geo_envelope_hollow_fallbacks_total {}",
         geo_env.hollow_fallbacks_total
     );
-
     let vsq = crate::storage::engine::vector_sq8::vector_sq8_stats_snapshot();
     let vsq_bytes = runtime.db().vector_sq8_cache_bytes_in_use();
     let vsq_entries = runtime.db().vector_sq8_cache_entries();
@@ -1717,7 +1649,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_vector_sq8_evictions_total {}",
         vsq.evictions_total
     );
-
     let shield = runtime.execution_admission().shield_snapshot();
     let _ = writeln!(
         body,
@@ -1799,7 +1730,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_admission_pre_auth_shed_total {}",
         shield.pre_auth.shed_total
     );
-
     let cpu_usage = sample_cgroup_cpu_usage();
     if let Some(usage_secs) = cpu_usage.usage_seconds {
         let _ = writeln!(
@@ -1831,7 +1761,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             throttled_secs
         );
     }
-
     let (cgroup_mem_current, cgroup_mem_limit) = sample_cgroup_memory();
     if let Some(current) = cgroup_mem_current {
         let _ = writeln!(
@@ -1855,7 +1784,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         );
         let _ = writeln!(body, "reddb_resource_cgroup_memory_limit_bytes {limit}");
     }
-
     if let Some(rss) = sample_process_rss_bytes() {
         let _ = writeln!(
             body,
@@ -1864,7 +1792,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         let _ = writeln!(body, "# TYPE reddb_resource_process_rss_bytes gauge");
         let _ = writeln!(body, "reddb_resource_process_rss_bytes {rss}");
     }
-
     if let Some(io_sample) = sample_process_io() {
         let _ = writeln!(
             body,
@@ -1906,7 +1833,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             io_sample.write_syscalls
         );
     }
-
     if let Some(primary) = runtime.primary_replication() {
         let (current_lsn, durable_lsn, syncs_total, records_total) = primary.projection_stats();
         let buffered = current_lsn.saturating_sub(durable_lsn);
@@ -1922,7 +1848,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             body,
             "reddb_primary_wal_durable_projection_lsn {durable_lsn}"
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_primary_wal_projection_buffered_records Outbox-backed logical records buffered in page cache awaiting the next grouped projection sync."
@@ -1935,7 +1860,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             body,
             "reddb_primary_wal_projection_buffered_records {buffered}"
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_primary_wal_projection_syncs_total Total sync_data() barriers executed on primary WAL projections."
@@ -1948,7 +1872,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             body,
             "reddb_primary_wal_projection_syncs_total {syncs_total}"
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_primary_wal_projection_records_total Total logical replication records projected to primary WAL files."
@@ -1961,7 +1884,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             body,
             "reddb_primary_wal_projection_records_total {records_total}"
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_primary_wal_projection_failures_total Background writes of the replication log files that failed. Their records stay in the main log and are written again."
@@ -2112,7 +2034,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_elastic_slab_pool_file_refault_sheds_total {}",
         slab.file_refault_sheds
     );
-
     let proj = accounting
         .elastic_sql_projection_stats()
         .unwrap_or_default();
@@ -2716,7 +2637,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
 mod tests {
     use super::*;
     use crate::api::RedDBOptions;
-
     #[test]
     fn parses_cgroup_v2_cpu_stat() {
         assert_eq!(
@@ -2729,7 +2649,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parses_proc_self_io_and_vm_rss() {
         let io = parse_proc_self_io(
@@ -2749,7 +2668,6 @@ mod tests {
             Some(42000 * 1024)
         );
     }
-
     #[test]
     fn render_resource_metrics_emits_hardware_envelope_and_autotune_series() {
         let runtime = RedDBRuntime::mem();
@@ -2775,7 +2693,6 @@ mod tests {
         assert!(out.contains("reddb_resource_autotune_readahead_distance_pages "));
         assert!(out.contains("reddb_resource_autotune_combine_distance_pages "));
     }
-
     fn parse_prometheus_u64(body: &str, metric: &str) -> u64 {
         let prefix = format!("{metric} ");
         body.lines()
@@ -2785,7 +2702,6 @@ mod tests {
             .parse::<u64>()
             .unwrap_or_else(|err| panic!("{metric} {err}"))
     }
-
     #[test]
     fn runtime_wires_page_cache_override_read_stream_and_live_metrics() {
         use crate::utils::hardware_governor::HardwareGreedMode;
@@ -2804,7 +2720,6 @@ mod tests {
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
@@ -2823,12 +2738,10 @@ mod tests {
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &db_path,
         ));
-
         let runtime = RedDBRuntime::with_options(opts).expect("");
         let store = runtime.db().store();
         let pager = store.pager().expect("");
         let plan = runtime.auto_tuning_plan();
-
         assert_eq!(
             pager.cache_capacity(),
             plan.page_cache_capacity_pages(HardwareGreedMode::Greedy)
@@ -2853,7 +2766,6 @@ mod tests {
         assert!(pager.read_stream_snapshot().current_distance > 1);
         let count2 = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         assert_eq!(count2.result.records.len(), 1);
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         assert_eq!(
@@ -2877,7 +2789,6 @@ mod tests {
         assert!(metrics.contains("reddb_read_stream_io_uring_fallbacks_total "));
         assert!(metrics.contains("reddb_read_stream_preadv_hits_total "));
     }
-
     #[test]
     fn runtime_wires_write_governor_scan_rings_pagegive_and_live_metrics() {
         let dir = tempfile::tempdir().expect("");
@@ -2885,7 +2796,6 @@ mod tests {
         let opts = RedDBOptions::persistent(&db_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
@@ -2901,7 +2811,6 @@ mod tests {
             }
             seed.flush().expect("");
         }
-
         let runtime = RedDBRuntime::with_options(opts).expect("");
         let _ = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
         let _ = runtime.exec("SELECT COUNT(*) FROM items WHERE id >= 0");
@@ -2913,7 +2822,6 @@ mod tests {
             crate::storage::cache::blob::BlobCachePut::new(big_payload),
         );
         blob_cache.retarget_l1(0);
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         assert_eq!(
@@ -2934,7 +2842,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(parse_prometheus_u64(&metrics, "reddb_pagegive_calls_total") > 0);
     }
-
     #[test]
     fn runtime_exports_borrowed_page_and_ts_clock_count_live_metrics() {
         let dir = tempfile::tempdir().expect("");
@@ -2953,7 +2860,6 @@ mod tests {
             }
             seed.checkpoint().expect("");
         }
-
         let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         for i in 0..32i64 {
@@ -2978,7 +2884,6 @@ mod tests {
             runtime.seal_hypertable_chunks("metrics_clock").expect(""),
             1
         );
-
         let lo = BASE_NS + 10 * PERIOD_NS;
         let hi = BASE_NS + 90 * PERIOD_NS - 1;
         let res = runtime.exec(&format!(
@@ -2988,7 +2893,6 @@ mod tests {
             res.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(80))
         );
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         assert_eq!(
@@ -3021,7 +2925,6 @@ mod tests {
             parse_prometheus_u64(&metrics_after, "reddb_ts_clock_count_proofs_evicted_total") > 0
         );
     }
-
     #[test]
     fn runtime_exports_doc_bitmap_cache_live_metrics() {
         let dir = tempfile::tempdir().expect("");
@@ -3041,7 +2944,6 @@ mod tests {
             }
             seed.checkpoint().expect("");
         }
-
         let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         for _ in 0..3 {
@@ -3051,7 +2953,6 @@ mod tests {
                 Some(&reddb_types::Value::Integer(10))
             );
         }
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         assert_eq!(
@@ -3074,7 +2975,6 @@ mod tests {
         assert_eq!(parse_prometheus_u64(&after, "reddb_doc_bitmap_entries"), 0);
         assert!(parse_prometheus_u64(&after, "reddb_doc_bitmap_evictions_total") > 0);
     }
-
     #[test]
     fn runtime_exports_vector_sq8_and_simd_live_metrics() {
         let _lock = crate::storage::engine::vector_sq8::vector_sq8_override_lock();
@@ -3084,7 +2984,6 @@ mod tests {
         .expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE VECTOR vec_metrics DIM 32 METRIC cosine");
-
         for i in 0..80usize {
             let vals: Vec<String> = (0..32)
                 .map(|d| format!("{:.4}", (((i * 17 + d * 13) % 41) as f32) / 20.0 - 1.0))
@@ -3094,7 +2993,6 @@ mod tests {
                 vals.join(", ")
             ));
         }
-
         let qvals: Vec<String> = (0..32)
             .map(|d| format!("{:.4}", (((7 * 17 + d * 13) % 41) as f32) / 20.0 - 1.0))
             .collect();
@@ -3106,7 +3004,6 @@ mod tests {
             let res = runtime.exec(&search_sql);
             assert_eq!(res.result.records.len(), 5);
         }
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         let expected_kernel = format!(
@@ -3140,7 +3037,6 @@ mod tests {
         assert_eq!(parse_prometheus_u64(&after, "reddb_vector_sq8_vectors"), 0);
         assert!(parse_prometheus_u64(&after, "reddb_vector_sq8_evictions_total") > 0);
     }
-
     #[test]
     fn runtime_exports_warmup_manifest_live_metrics() {
         let _lock = crate::storage::engine::pager_warmup::warmup_manifest_override_lock();
@@ -3150,7 +3046,6 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         let before = crate::storage::engine::pager_warmup::warmup_manifest_stats_snapshot();
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("");
@@ -3168,14 +3063,12 @@ mod tests {
             );
         }
         assert!(crate::storage::engine::pager_warmup::warmup_manifest_path(&db_path).exists());
-
         let runtime = RedDBRuntime::with_options(opts).expect("");
         let res = runtime.exec("SELECT COUNT(*) AS n FROM warmup_items");
         assert_eq!(
             res.result.records[0].get("n"),
             Some(&reddb_types::Value::Integer(120))
         );
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         assert_eq!(
@@ -3201,7 +3094,6 @@ mod tests {
         assert!(metrics.contains("reddb_warmup_manifest_corrupt_fallbacks_total "));
         assert!(metrics.contains("reddb_warmup_manifest_last_prewarm_microseconds "));
     }
-
     #[test]
     fn runtime_exports_geo_envelope_and_h3_reuse_live_metrics() {
         let _doc_lock = crate::storage::doc_bitmap_cache::doc_bitmap_override_lock();
@@ -3212,11 +3104,9 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         let cell_nw = crate::geo::h3::lat_lng_to_cell(-23.40, -46.80, 7);
         let cell_ne = crate::geo::h3::lat_lng_to_cell(-23.42, -46.47, 7);
         let pad = "g".repeat(320);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("");
             seed.exec("CREATE DOCUMENT geo_metrics");
@@ -3233,10 +3123,8 @@ mod tests {
             }
             seed.checkpoint().expect("");
         }
-
         let runtime = RedDBRuntime::with_options(opts).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
-
         let before = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
         for _ in 0..3 {
             let res = runtime
@@ -3264,7 +3152,6 @@ mod tests {
                 Some(&reddb_types::Value::Integer(20))
             );
         }
-
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
         assert_eq!(
@@ -3299,7 +3186,6 @@ mod tests {
                 > before.hollow_fallbacks_total
         );
     }
-
     #[test]
     fn render_resource_metrics_emits_c3_checkpoint_phases_and_c5_elastic_projection_series() {
         let dir = tempfile::tempdir().expect("");
@@ -3324,10 +3210,8 @@ mod tests {
             let res = runtime.exec("SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp");
             assert_eq!(res.result.records.len(), 10);
         }
-
         let mut body = String::new();
         render_resource_metrics(&mut body, &runtime);
-
         assert_eq!(
             parse_prometheus_u64(&body, "reddb_elastic_slab_pool_enabled"),
             1
@@ -3363,12 +3247,10 @@ mod tests {
         assert!(body.contains("reddb_checkpoint_sparse_posting_trees_total{mode=\"bulk\"} "));
         assert!(body.contains("reddb_checkpoint_sparse_posting_trees_total{mode=\"sorted\"} "));
     }
-
     #[test]
     fn b78_runtime_exports_ts_adaptive_regions_live_metrics() {
         const BASE: u64 = 1_797_721_200_000_000_000;
         const MIN: u64 = 60_000_000_000;
-
         let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         runtime.exec("CREATE TABLE m_ts (series INT, ts BIGINT, val BIGINT)");
@@ -3387,7 +3269,6 @@ mod tests {
                 "SELECT COUNT(*), SUM(val) FROM m_ts WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
             ));
         }
-
         let mut body = String::new();
         render_resource_metrics(&mut body, &runtime);
         assert_eq!(

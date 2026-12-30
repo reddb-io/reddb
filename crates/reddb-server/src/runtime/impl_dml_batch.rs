@@ -60,14 +60,11 @@ impl RedDBRuntime {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
         }
-
         let _indexed_mutation = self.begin_row_mutation(collection);
-
         let store = self.db().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(DeleteBatchResult::default());
         };
-
         let bulk_table_lock = ids.len() > 256
             && self.current_xid().is_none()
             && !super::delete_publication::is_captured();
@@ -382,14 +379,12 @@ impl RedDBRuntime {
                 physical_delete_ids.push(id);
             }
         }
-
         if active_xid.is_some() && !physical_delete_ids.is_empty() {
             return Err(RedDBError::InvalidOperation(
                 "non-MVCC entity DELETE is not supported inside an explicit transaction"
                     .to_string(),
             ));
         }
-
         let mut affected = preimages.len() as u64;
         let mut changes = Vec::with_capacity(preimages.len() + physical_delete_ids.len());
         let owned_reservations = reservations.into_owned();
@@ -464,7 +459,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let delete = ChangeOperation::Delete;
         self.note_deleted_tenants(delete, collection, &physical_delete_ids);
         let deleted_ids = self.log_deletions(
@@ -523,7 +517,6 @@ impl RedDBRuntime {
         if let Some(records) = records {
             records.send()?;
         }
-
         Ok(DeleteBatchResult {
             affected,
             changes,
@@ -532,7 +525,6 @@ impl RedDBRuntime {
             _reservations: owned_reservations,
         })
     }
-
     fn log_deletions<T>(
         &self,
         collection: &str,
@@ -553,7 +545,6 @@ impl RedDBRuntime {
         statement.last_lsn = self.finish_logged_records(logged)?.max(statement.last_lsn);
         Ok(written)
     }
-
     fn announce_deletions(
         &self,
         collection: &str,
@@ -572,7 +563,6 @@ impl RedDBRuntime {
             ids.iter().map(|id| id.raw()),
         ))
     }
-
     fn delete_candidate_matches_filter(
         &self,
         collection: &str,
@@ -606,7 +596,6 @@ impl RedDBRuntime {
         };
         filter.matches(self, collection, entity)
     }
-
     pub(super) fn flush_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
@@ -616,7 +605,6 @@ impl RedDBRuntime {
         if applied.is_empty() {
             return Ok(Vec::new());
         }
-
         let store = self.db().store();
         if store
             .context_index()
@@ -631,9 +619,7 @@ impl RedDBRuntime {
                     .map(|item| &item.entity),
             );
         }
-
         self.refresh_indexes_of_updates(applied)?;
-
         drop(topology_guard);
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
@@ -669,7 +655,6 @@ impl RedDBRuntime {
         }
         Ok(lsns)
     }
-
     pub(crate) fn refresh_indexes_of_updates(
         &self,
         applied: &[AppliedEntityMutation],
@@ -688,7 +673,6 @@ impl RedDBRuntime {
         }
         refreshed
     }
-
     pub(crate) fn persist_updates_with_records(
         &self,
         applied: &[AppliedEntityMutation],
@@ -719,7 +703,6 @@ impl RedDBRuntime {
             self.with_deferred_store_wal_for_dml_chunk(&mut statement.last_lsn, write)
         }
     }
-
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
@@ -751,7 +734,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn try_publish_grouped_update(&self, item: &AppliedEntityMutation) -> RedDBResult<bool> {
         let (Some(previous), Some(update)) = (&item.replaced_entity, &item.autocommit_update)
         else {
@@ -815,7 +797,6 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         Ok(true)
     }
-
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
         #[cfg(test)]
         if FAIL_INDEX_ENTRY.take() {
@@ -855,7 +836,6 @@ impl RedDBRuntime {
                 &post,
                 &indexed_cols,
             );
-
         if let Some(old_version) = applied.replaced_entity.as_ref() {
             let old_index_fields: Vec<(String, reddb_types::Value)> = pre
                 .iter()
@@ -879,7 +859,6 @@ impl RedDBRuntime {
                 .map_err(crate::RedDBError::Internal)?;
             return Ok(());
         }
-
         let damage = crate::application::entity::row_damage_vector(&pre, &post);
         if damage
             .touched_columns()

@@ -6,7 +6,6 @@ async fn main() -> reddb_client::Result<()> {
         "reddb-io-client {} — Helper Spec v{HELPER_SPEC_VERSION}",
         reddb_client::version()
     );
-
     let db = Reddb::connect("memory://").await?;
     let inserted = db
         .insert(
@@ -18,7 +17,6 @@ async fn main() -> reddb_client::Result<()> {
         "insert → affected={} rid={:?}",
         inserted.affected, inserted.rid
     );
-
     let bulk = db
         .bulk_insert(
             "users",
@@ -32,7 +30,6 @@ async fn main() -> reddb_client::Result<()> {
         "bulk_insert → {} rids (input order preserved)",
         bulk.rids.len()
     );
-
     let rows = db
         .query_with("SELECT * FROM users WHERE name = $1", ("Alice",))
         .await?;
@@ -88,7 +85,6 @@ async fn main() -> reddb_client::Result<()> {
         .await?;
     db.commit().await?;
     println!("tx → committed");
-
     db.close().await?;
     Ok(())
 }

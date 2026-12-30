@@ -41,14 +41,11 @@ mod tests {
     use crate::runtime::{analytics_schema_registry, RedDBRuntime};
     use crate::RedDBOptions;
     use reddb_types::Value;
-
     const METRICS: &str = "analytics.metrics.entries_json";
     const SCHEMA: &str = r#"{"type": "object", "properties": {"url": {"type": "string"}}}"#;
-
     fn run(runtime: &RedDBRuntime, sql: &str) {
         runtime.exec(sql);
     }
-
     fn paths(runtime: &RedDBRuntime, view: &str) -> Vec<String> {
         let answer = runtime.exec(&format!("SELECT * FROM {view}"));
         let records = answer.result.records.iter();
@@ -61,7 +58,6 @@ mod tests {
         paths.sort();
         paths
     }
-
     #[test]
     fn b358_definitions_on_disk_are_kept() {
         for restart in [false, true] {
@@ -83,7 +79,6 @@ mod tests {
                 drop(runtime);
                 open()
             };
-
             let runtime = open();
             run(&runtime, "CREATE METRIC app.one TYPE gauge ROLE sli");
             run(
@@ -94,7 +89,6 @@ mod tests {
                 analytics_schema_registry::register(&runtime.db().store(), name, SCHEMA)
             };
             assert_eq!(register(&runtime, "visit"), Ok(1));
-
             let runtime = to_disk(runtime);
             assert_eq!(paths(&runtime, "red.analytics.metrics"), ["app.one"]);
             assert_eq!(paths(&runtime, "red.analytics.slos"), ["slo.one"]);
@@ -108,7 +102,6 @@ mod tests {
                 "CREATE SLO slo.two ON app.one TARGET 0.9 WINDOW 7 d",
             );
             assert_eq!(register(&runtime, "visit"), Ok(2));
-
             let runtime = to_disk(runtime);
             assert_eq!(
                 paths(&runtime, "red.analytics.metrics"),
@@ -124,7 +117,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b358_an_unreadable_list_is_not_overwritten() {
         let runtime = RedDBRuntime::mem();

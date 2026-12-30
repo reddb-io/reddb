@@ -83,7 +83,6 @@ impl RedDBRuntime {
             source,
         )
     }
-
     pub fn ec_sub(
         &self,
         collection: &str,
@@ -101,7 +100,6 @@ impl RedDBRuntime {
             source,
         )
     }
-
     pub fn ec_set(
         &self,
         collection: &str,
@@ -119,7 +117,6 @@ impl RedDBRuntime {
             source,
         )
     }
-
     pub(crate) fn ec_mutate(
         &self,
         collection: &str,
@@ -180,10 +177,8 @@ impl RedDBRuntime {
                 );
             }
         }
-
         Ok(id.raw())
     }
-
     fn check_counter_capacity(
         &self,
         store: &UnifiedStore,
@@ -254,7 +249,6 @@ impl RedDBRuntime {
                 > super::queue_records::transaction_byte_limit(), RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit"));
         Ok(group)
     }
-
     pub fn ec_consolidate(
         &self,
         collection: &str,
@@ -266,13 +260,11 @@ impl RedDBRuntime {
         let config = self.ec_config_or_default(collection, field);
         self.consolidate_counter(&config, target_id)
     }
-
     pub(crate) fn ec_consolidate_all(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.read();
         self.check_write(WriteKind::Dml)?;
         self.drain_counters()
     }
-
     fn drain_counters(&self) -> RedDBResult<u64> {
         consolidation::consolidate_all_with(self.inner.ec_registry.all_configs(), |config| {
             self.consolidate_counter(config, None)
@@ -280,7 +272,6 @@ impl RedDBRuntime {
         })
         .map_err(RedDBError::Internal)
     }
-
     fn consolidate_counter(
         &self,
         config: &EcFieldConfig,
@@ -320,7 +311,6 @@ impl RedDBRuntime {
         self.send_logged_records(last_lsn)?;
         Ok(result)
     }
-
     fn check_counter_publication(&self) -> RedDBResult<()> {
         crate::bail_if!(
             self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
@@ -328,7 +318,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     fn counter_records(&self, rows: &RowPublication) -> RedDBResult<Vec<ChangeRecord>> {
         let mut records = Vec::with_capacity(rows.inserts.len() + rows.replacements.len());
         for (operation, items) in [
@@ -351,7 +340,6 @@ impl RedDBRuntime {
         }
         Ok(records)
     }
-
     fn publish_counter_rows(&self, store: &UnifiedStore, rows: RowPublication) -> RedDBResult<u64> {
         let count = rows.inserts.len() + rows.replacements.len();
         let statement = self.statement_records(count);
@@ -393,7 +381,6 @@ impl RedDBRuntime {
         }
         Ok(last_lsn)
     }
-
     pub fn ec_status(
         &self,
         collection: &str,
@@ -408,13 +395,11 @@ impl RedDBRuntime {
             target_id,
         )
     }
-
     pub fn ec_register_field(&self, config: EcFieldConfig) {
         let cutover = self.inner.replication_state.swap_cutover_lock.write();
         self.inner.ec_registry.register(config);
         self.start_ec_worker_if_needed(&cutover);
     }
-
     pub(super) fn start_ec_worker_if_needed(
         &self,
         _cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
@@ -430,7 +415,6 @@ impl RedDBRuntime {
             self.start_counter_worker(move || gate.check(WriteKind::Dml).is_ok());
         }
     }
-
     fn start_counter_worker(&self, can_write: impl Fn() -> bool + Send + 'static) {
         let runtime = super::WeakRuntime(std::sync::Arc::downgrade(&self.inner));
         self.inner
@@ -442,7 +426,6 @@ impl RedDBRuntime {
                     .map_err(|e| e.to_string())
             });
     }
-
     pub fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.read();
         let configs = self.inner.ec_registry.all_configs();
@@ -473,7 +456,6 @@ impl RedDBRuntime {
         }
         statuses
     }
-
     pub fn ec_shutdown(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.write();
         self.inner.ec_worker.stop();
@@ -481,10 +463,8 @@ impl RedDBRuntime {
             return Ok(0);
         }
         self.check_write(WriteKind::Maintenance)?;
-
         self.drain_counters()
     }
-
     fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {
         self.inner
             .ec_registry
@@ -499,7 +479,6 @@ mod tests {
     use crate::ec::config::EcReducer;
     use crate::RedDBOptions;
     use reddb_types::Value;
-
     #[test]
     fn empty_replacement_removes_only_stored_fields_and_respects_direct_overrides() {
         let registry = crate::ec::config::EcRegistry::new();
@@ -521,7 +500,6 @@ mod tests {
         assert_eq!(balance.mode, EcMode::Sync);
         assert_eq!(balance.reducer, EcReducer::Last);
     }
-
     #[test]
     fn a_direct_async_field_does_not_enable_disabled_background_work() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_background_work(false))
@@ -530,13 +508,11 @@ mod tests {
         assert_eq!(rt.inner.ec_registry.async_configs().len(), 1);
         assert!(!rt.inner.ec_worker.is_running());
     }
-
     #[test]
     fn demotion_drains_an_admitted_counter_before_publishing_the_replica_role() {
         use crate::replication::{ReplicationConfig, ReplicationRole};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary())
@@ -550,7 +526,6 @@ mod tests {
             .expect("")
             .raw();
         rt.ec_add("wallets", "balance", id, 7.0, None).expect("");
-
         let worker = &rt.inner.ec_worker;
         let registry = rt.inner.ec_registry.clone();
         registry.register(EcFieldConfig::new("wallets", "balance"));
@@ -566,7 +541,6 @@ mod tests {
         });
         worker.wake_for_test();
         admitted.recv_timeout(timeout).expect("");
-
         std::thread::scope(|scope| {
             let demotion = scope.spawn(|| rt.demote_to_replica_in_process("127.0.0.1:1".into(), 2));
             let deadline = Instant::now() + timeout;
@@ -593,7 +567,6 @@ mod tests {
             (17.0, 0)
         );
     }
-
     #[test]
     fn a_demoted_counter_waits_for_promotion_and_uses_the_replayed_reducer() {
         use crate::replication::cdc::ChangeRecord;
@@ -601,7 +574,6 @@ mod tests {
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
         use std::time::{Duration, Instant};
-
         let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("roles.rdb"))
             .with_bounded_disk_residency(false)
@@ -698,7 +670,6 @@ mod tests {
             (10.0, 1)
         );
         assert_eq!(applied(), Some(Value::Boolean(false)));
-
         rt.promote_to_primary_in_process("replica-a", 3, applier.last_applied_lsn())
             .expect("");
         assert_eq!(rt.ec_status("wallets", "balance", id).reducer, "sum");
@@ -717,12 +688,10 @@ mod tests {
         assert_eq!(rt.ec_shutdown().expect(""), 0);
         assert_eq!(rt.ec_status("wallets", "balance", id).consolidated, 17.0);
     }
-
     #[test]
     fn embedded_counter_calls_use_the_owner_registry_and_replication_log() {
         use crate::replication::cdc::ChangeRecord;
         use crate::replication::ReplicationConfig;
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary())
@@ -773,7 +742,6 @@ mod tests {
             .ec_consolidate("wallets", "balance", Some(id.raw()))
             .is_err());
     }
-
     fn replication_options(path: &std::path::Path) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_storage_profile(
@@ -785,14 +753,12 @@ mod tests {
             .with_auto_checkpoint(0)
             .with_replica_loop_enabled(false)
     }
-
     fn open_cold(options: RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
         .expect("")
     }
-
     fn counter_source(bytes: usize) -> String {
         let mut state = 0x12345678u32;
         (0..bytes)
@@ -804,11 +770,9 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn oversized_standalone_counter_reports_pending_amounts_on_primary_shutdown() {
         use crate::replication::ReplicationConfig;
-
         let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("standalone.rdb"))
             .with_bounded_disk_residency(false)
@@ -836,7 +800,6 @@ mod tests {
         });
         seed.checkpoint().expect("");
         drop(seed);
-
         let options = options.with_replication(ReplicationConfig::primary());
         let log = EcFieldConfig::new("wallets", "balance").tx_collection_name();
         for _ in 0..2 {
@@ -868,12 +831,10 @@ mod tests {
             rt.checkpoint().expect("");
         }
     }
-
     #[test]
     fn failed_counter_publications_recover_capacity_and_retry_after_restart() {
         use crate::replication::ReplicationConfig;
         use std::sync::atomic::Ordering;
-
         let dir = tempfile::tempdir().expect("");
         let options = replication_options(&dir.path().join("failed.rdb"))
             .with_replication(ReplicationConfig::primary())
@@ -914,7 +875,6 @@ mod tests {
         drop(store);
         rt.checkpoint().expect("");
         drop(rt);
-
         for count in [2, 0] {
             let rt = open();
             assert_eq!(rt.ec_shutdown().expect(""), count);
@@ -926,12 +886,10 @@ mod tests {
             rt.checkpoint().expect("");
         }
     }
-
     #[test]
     fn counter_admission_sizes_only_new_rows_after_one_history_scan() {
         use crate::ec::transactions::PENDING_ROWS_VISITED;
         use crate::replication::ReplicationConfig;
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary())
@@ -992,12 +950,10 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn replicated_counter_bounds_admission_and_drains_acknowledged_amounts_after_restart() {
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
-
         let dir = tempfile::tempdir().expect("");
         let options = replication_options(&dir.path().join("bounded.rdb"))
             .with_replication(ReplicationConfig::primary())
@@ -1035,7 +991,6 @@ mod tests {
         assert!(source.len() * accepted.len() > 4 * 1024 * 1024);
         rt.checkpoint().expect("");
         drop(rt);
-
         let log = EcFieldConfig::new("wallets", "balance").tx_collection_name();
         for first in [true, false] {
             let rt = open();
@@ -1065,7 +1020,6 @@ mod tests {
             rt.checkpoint().expect("");
         }
     }
-
     #[test]
     fn replication_limit_does_not_split_ordered_reductions() {
         use crate::replication::ReplicationConfig;
@@ -1132,7 +1086,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn cold_replica_promotes_and_publishes_one_counter_transaction() {
         use crate::replication::cdc::ChangeRecord;
@@ -1140,7 +1093,6 @@ mod tests {
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
         use std::time::{Duration, Instant};
-
         let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("replica.rdb");
         let original = RedDBRuntime::with_options(
@@ -1194,7 +1146,6 @@ mod tests {
         original
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
             .expect("");
-
         let replica = open_cold(replica_options);
         assert!(!replica.inner.ec_worker.is_running());
         let wallets = replica.db().store().get_collection("wallets").expect("");
@@ -1263,7 +1214,6 @@ mod tests {
             check(&owner, (17.0, 0), true);
         }
     }
-
     #[cfg(debug_assertions)]
     #[test]
     fn cold_counter_recovers_both_sides_of_the_outbox_commit() {
@@ -1394,7 +1344,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn equal_timestamp_amounts_keep_admission_order_after_snapshot() {
         use crate::storage::unified::entity::EntityData;
@@ -1434,7 +1383,6 @@ mod tests {
             17.0
         );
     }
-
     #[test]
     fn compact_snapshot_adds_an_initially_missing_counter_field_once() {
         let rt =
@@ -1480,7 +1428,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn counters_restart_with_their_settings_and_apply_each_amount_once() {
         for saved in [true, false] {

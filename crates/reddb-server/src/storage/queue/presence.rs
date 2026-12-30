@@ -18,7 +18,6 @@ impl PresenceState {
             PresenceState::Expired => "expired",
         }
     }
-
     fn classify(age_ms: u64, ttl_ms: u64) -> Self {
         if age_ms <= ttl_ms {
             PresenceState::Active
@@ -60,7 +59,6 @@ impl ConsumerPresenceRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn heartbeat(
         &self,
         queue: &str,
@@ -82,13 +80,11 @@ impl ConsumerPresenceRegistry {
                 lease_count,
             });
     }
-
     pub fn deregister(&self, queue: &str, group: &str, consumer: &str) -> bool {
         let key = (queue.to_string(), group.to_string(), consumer.to_string());
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(&key).is_some()
     }
-
     pub fn snapshot(&self, now_ns: u64, ttl_ms: u64) -> Vec<ConsumerPresence> {
         let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let mut rows: Vec<ConsumerPresence> = map
@@ -115,7 +111,6 @@ impl ConsumerPresenceRegistry {
         });
         rows
     }
-
     pub fn count_active_by_group(
         &self,
         now_ns: u64,
@@ -129,7 +124,6 @@ impl ConsumerPresenceRegistry {
         }
         by_group
     }
-
     pub fn prune_expired(&self, now_ns: u64, ttl_ms: u64) -> usize {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let horizon_ns = ttl_ms.saturating_mul(2).saturating_mul(1_000_000);
@@ -137,11 +131,9 @@ impl ConsumerPresenceRegistry {
         map.retain(|_, entry| now_ns.saturating_sub(entry.last_heartbeat_ns) <= horizon_ns);
         before - map.len()
     }
-
     pub fn len(&self) -> usize {
         self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -150,16 +142,13 @@ impl ConsumerPresenceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const TTL_MS: u64 = 30_000;
     const MS_NS: u64 = 1_000_000;
-
     #[test]
     fn first_heartbeat_registers_consumer_as_active() {
         let reg = ConsumerPresenceRegistry::new();
         let t0 = 1_000_000_000_000_u64;
         reg.heartbeat("orders", "workers", "w1", 0, t0);
-
         let snap = reg.snapshot(t0, TTL_MS);
         assert_eq!(snap.len(), 1);
         let row = &snap[0];
@@ -172,7 +161,6 @@ mod tests {
         assert_eq!(row.lease_count, 0);
         assert_eq!(row.state, PresenceState::Active);
     }
-
     #[test]
     fn heartbeat_refreshes_last_seen_but_preserves_registered_at() {
         let reg = ConsumerPresenceRegistry::new();
@@ -180,7 +168,6 @@ mod tests {
         let t1 = t0 + 5_000 * MS_NS;
         reg.heartbeat("orders", "workers", "w1", 0, t0);
         reg.heartbeat("orders", "workers", "w1", 3, t1);
-
         let snap = reg.snapshot(t1, TTL_MS);
         assert_eq!(snap.len(), 1);
         let row = &snap[0];
@@ -190,7 +177,6 @@ mod tests {
         assert_eq!(row.lease_count, 3);
         assert_eq!(row.state, PresenceState::Active);
     }
-
     #[test]
     fn state_transitions_active_then_stale_then_expired() {
         let reg = ConsumerPresenceRegistry::new();
@@ -208,7 +194,6 @@ mod tests {
             PresenceState::Expired
         );
     }
-
     #[test]
     fn prune_expired_removes_only_beyond_horizon() {
         let reg = ConsumerPresenceRegistry::new();
@@ -216,7 +201,6 @@ mod tests {
         reg.heartbeat("q", "g", "alive", 0, t0);
         reg.heartbeat("q", "g", "stale", 0, t0 - (TTL_MS + TTL_MS / 2) * MS_NS);
         reg.heartbeat("q", "g", "expired", 0, t0 - TTL_MS * 3 * MS_NS);
-
         assert_eq!(reg.len(), 3);
         let pruned = reg.prune_expired(t0, TTL_MS);
         assert_eq!(pruned, 1);
@@ -227,7 +211,6 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["alive".to_string(), "stale".to_string()]);
     }
-
     #[test]
     fn count_active_by_group_segregates_queue_and_group() {
         let reg = ConsumerPresenceRegistry::new();
@@ -237,25 +220,21 @@ mod tests {
         reg.heartbeat("orders", "audit", "a1", 0, t0);
         reg.heartbeat("billing", "workers", "b1", 0, t0);
         reg.heartbeat("orders", "workers", "ghost", 0, t0 - (TTL_MS + 1) * MS_NS);
-
         let counts = reg.count_active_by_group(t0, TTL_MS);
         assert_eq!(counts[&("orders".into(), "workers".into())], 2);
         assert_eq!(counts[&("orders".into(), "audit".into())], 1);
         assert_eq!(counts[&("billing".into(), "workers".into())], 1);
         assert_eq!(counts.len(), 3);
     }
-
     #[test]
     fn aliveness_is_heartbeat_driven_not_pending_driven() {
         let reg = ConsumerPresenceRegistry::new();
         let t0 = 1_000_000_000_000_u64;
         reg.heartbeat("q", "g", "idle_poller", 0, t0);
         reg.heartbeat("q", "g", "stuck_with_leases", 5, t0 - (TTL_MS * 3) * MS_NS);
-
         let snap = reg.snapshot(t0, TTL_MS);
         let by_consumer: HashMap<String, ConsumerPresence> =
             snap.into_iter().map(|p| (p.consumer.clone(), p)).collect();
-
         assert_eq!(by_consumer["idle_poller"].state, PresenceState::Active);
         assert_eq!(by_consumer["idle_poller"].lease_count, 0);
         assert_eq!(
@@ -263,14 +242,12 @@ mod tests {
             PresenceState::Expired
         );
         assert_eq!(by_consumer["stuck_with_leases"].lease_count, 5);
-
         let counts = reg.count_active_by_group(t0, TTL_MS);
         assert_eq!(
             counts.get(&("q".into(), "g".into())).copied().unwrap_or(0),
             1
         );
     }
-
     #[test]
     fn deregister_removes_consumer() {
         let reg = ConsumerPresenceRegistry::new();
@@ -286,7 +263,6 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["w2".to_string()]);
     }
-
     #[test]
     fn snapshot_is_deterministically_ordered() {
         let reg = ConsumerPresenceRegistry::new();
@@ -295,7 +271,6 @@ mod tests {
         reg.heartbeat("alpha", "z", "a", 0, t0);
         reg.heartbeat("alpha", "a", "z", 0, t0);
         reg.heartbeat("alpha", "a", "a", 0, t0);
-
         let snap = reg.snapshot(t0, TTL_MS);
         let shape: Vec<_> = snap
             .into_iter()

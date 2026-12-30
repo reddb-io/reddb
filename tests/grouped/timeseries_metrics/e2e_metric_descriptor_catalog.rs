@@ -9,12 +9,10 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn create_metric_descriptor_persists_and_reads_from_catalog() {
     let path = PersistentDbPath::new("metric_descriptor_catalog");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC infra.database.cpu.usage TYPE gauge ROLE operational",
     );
-
     let listed = exec(
         &rt,
         "SELECT path, kind, role FROM red.analytics.metrics WHERE path = 'infra.database.cpu.usage'",
@@ -40,20 +38,16 @@ fn create_metric_descriptor_persists_and_reads_from_catalog() {
 fn alter_metric_descriptor_updates_role_and_persists() {
     let path = PersistentDbPath::new("metric_descriptor_alter_role");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC infra.api.latency TYPE histogram ROLE operational",
     );
-
     let initial = exec(
         &rt,
         "SELECT role FROM red.analytics.metrics WHERE path = 'infra.api.latency'",
     );
     assert_eq!(text(&initial.result.records[0], "role"), "operational");
-
     exec(&rt, "ALTER METRIC infra.api.latency SET ROLE sli");
-
     let updated = exec(
         &rt,
         "SELECT path, kind, role FROM red.analytics.metrics WHERE path = 'infra.api.latency'",
@@ -132,7 +126,6 @@ fn alter_metric_descriptor_rejects_invalid_role() {
 #[test]
 fn create_metric_descriptor_rejects_invalid_shape() {
     let rt = runtime();
-
     for sql in [
         "CREATE METRIC cpu TYPE gauge ROLE operational",
         "CREATE METRIC infra.database.cpu.usage TYPE timer ROLE operational",

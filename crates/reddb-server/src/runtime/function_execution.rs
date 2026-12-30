@@ -105,7 +105,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn check_function_ddl_context(&self) -> RedDBResult<()> {
         self.check_write(super::write_gate::WriteKind::Ddl)?;
         crate::bail_if!(self
@@ -114,7 +113,6 @@ impl RedDBRuntime {
             .in_transaction(current_connection_id()), error("function DDL requires autocommit; transactional catalog changes are not yet supported"));
         Ok(())
     }
-
     fn call_function(
         &self,
         source: &str,
@@ -183,7 +181,6 @@ impl RedDBRuntime {
         if let Some(name) = &savepoint {
             self.execute_query(&format!("SAVEPOINT {name}"))?;
         }
-
         let execution = self.execute_function_body(function, &parameters);
         let execution = super::function_budget::charge(0).and(execution);
         drop(budget);
@@ -217,7 +214,6 @@ impl RedDBRuntime {
         }
         Ok(result)
     }
-
     fn execute_function_body(
         &self,
         function: &CompiledFunction,

@@ -107,7 +107,6 @@ impl Histogram {
             total_count: total as u64,
         }
     }
-
     pub fn range_selectivity(&self, lo: Option<&ColumnValue>, hi: Option<&ColumnValue>) -> f64 {
         if self.total_count == 0 || self.buckets.is_empty() {
             return 1.0;
@@ -131,7 +130,6 @@ impl Histogram {
         let result = matched / self.total_count as f64;
         result.clamp(0.0, 1.0)
     }
-
     pub fn bucket_count(&self) -> usize {
         self.buckets.len()
     }
@@ -147,22 +145,18 @@ impl MostCommonValues {
         entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
         Self { values: entries }
     }
-
     pub fn frequency_of(&self, value: &ColumnValue) -> Option<f64> {
         self.values
             .iter()
             .find(|(v, _)| v == value)
             .map(|(_, f)| *f)
     }
-
     pub fn total_frequency(&self) -> f64 {
         self.values.iter().map(|(_, f)| *f).sum()
     }
-
     pub fn len(&self) -> usize {
         self.values.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
@@ -171,11 +165,9 @@ impl MostCommonValues {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn ints(vals: &[i64]) -> Vec<ColumnValue> {
         vals.iter().map(|&i| ColumnValue::Int(i)).collect()
     }
-
     #[test]
     fn empty_sample_produces_empty_histogram() {
         let h = Histogram::equi_depth_from_sample(vec![], 4);
@@ -183,7 +175,6 @@ mod tests {
         assert_eq!(h.total_count, 0);
         assert_eq!(h.range_selectivity(None, None), 1.0);
     }
-
     #[test]
     fn equi_depth_buckets_are_roughly_equal_count() {
         let sample: Vec<ColumnValue> = (0..100i64).map(ColumnValue::Int).collect();
@@ -194,7 +185,6 @@ mod tests {
             assert_eq!(bucket.count, 10);
         }
     }
-
     #[test]
     fn equi_depth_distributes_remainder() {
         let sample: Vec<ColumnValue> = (0..13i64).map(ColumnValue::Int).collect();
@@ -206,13 +196,11 @@ mod tests {
         assert_eq!(counts.iter().sum::<u64>(), 13);
         assert!(counts.iter().all(|&c| c >= 3 && c <= 4));
     }
-
     #[test]
     fn range_selectivity_full_table_is_one() {
         let h = Histogram::equi_depth_from_sample(ints(&[1, 2, 3, 4, 5]), 5);
         assert_eq!(h.range_selectivity(None, None), 1.0);
     }
-
     #[test]
     fn range_selectivity_below_min_is_zero() {
         let h = Histogram::equi_depth_from_sample(ints(&[10, 20, 30, 40]), 4);
@@ -221,7 +209,6 @@ mod tests {
         let s = h.range_selectivity(Some(&zero), Some(&five));
         assert_eq!(s, 0.0);
     }
-
     #[test]
     fn range_selectivity_above_max_is_zero() {
         let h = Histogram::equi_depth_from_sample(ints(&[10, 20, 30, 40]), 4);
@@ -230,7 +217,6 @@ mod tests {
         let s = h.range_selectivity(Some(&lo), Some(&hi));
         assert_eq!(s, 0.0);
     }
-
     #[test]
     fn histogram_beats_uniform_on_skewed_range() {
         let mut sample: Vec<ColumnValue> = Vec::new();
@@ -246,7 +232,6 @@ mod tests {
         assert!(s > 0.5);
         assert!(s <= 1.0);
     }
-
     #[test]
     fn range_selectivity_clamped_to_unit_interval() {
         let h = Histogram::equi_depth_from_sample(ints(&[1, 2, 3]), 3);
@@ -256,7 +241,6 @@ mod tests {
         assert!((0.0..=1.0).contains(&s));
         assert_eq!(s, 0.0);
     }
-
     #[test]
     fn mcv_frequency_lookup() {
         let mcv = MostCommonValues::new(vec![
@@ -268,7 +252,6 @@ mod tests {
         assert_eq!(mcv.frequency_of(&ColumnValue::Int(42)), Some(0.3));
         assert!(mcv.frequency_of(&ColumnValue::Int(0)).is_none());
     }
-
     #[test]
     fn mcv_total_frequency_sums_correctly() {
         let mcv = MostCommonValues::new(vec![
@@ -279,7 +262,6 @@ mod tests {
         let total = mcv.total_frequency();
         assert!((total - 0.9).abs() < 1e-9);
     }
-
     #[test]
     fn mcv_sorts_by_frequency_descending() {
         let mcv = MostCommonValues::new(vec![
@@ -291,7 +273,6 @@ mod tests {
         assert_eq!(mcv.values[1].1, 0.2);
         assert_eq!(mcv.values[2].1, 0.1);
     }
-
     #[test]
     fn mcv_beats_uniform_on_skewed_eq() {
         let mcv = MostCommonValues::new(vec![
@@ -304,7 +285,6 @@ mod tests {
         assert_eq!(freq, 0.5);
         assert!(freq > 0.01);
     }
-
     #[test]
     fn mcv_empty_when_no_values() {
         let mcv = MostCommonValues::new(vec![]);

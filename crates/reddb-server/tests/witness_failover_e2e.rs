@@ -69,7 +69,6 @@ impl WitnessCluster {
             promoted: None,
         }
     }
-
     fn kill(&mut self, id: &str) {
         if id == WITNESS {
             self.witness_reachable = false;
@@ -83,7 +82,6 @@ impl ElectionTransport for WitnessCluster {
     fn members(&self) -> Vec<Member> {
         self.members.clone()
     }
-
     fn request_vote(&mut self, peer_id: &str, req: &VoteRequest) -> VoteDecision {
         if peer_id == self.witness.member().id {
             if !self.witness_reachable {
@@ -98,18 +96,15 @@ impl ElectionTransport for WitnessCluster {
         let voter = Voter::new(peer_id, FileLastVoteStore::new(path));
         voter.consider(req, self.watermark).expect("")
     }
-
     fn elapsed(&self) -> Duration {
         let mut e = self.elapsed.lock().unwrap();
         let now = *e;
         *e += self.tick;
         now
     }
-
     fn bump_term(&mut self, new_term: u64) {
         self.bumped.push(new_term);
     }
-
     fn promote(&mut self, new_term: u64) {
         self.promoted = Some(new_term);
     }
@@ -137,7 +132,6 @@ fn two_data_plus_witness_elects_surviving_node_on_primary_loss() {
     let mut cluster = WitnessCluster::new(dir.path().to_path_buf(), 100);
     cluster.kill(DATA_A);
     let req = surviving_candidate(DATA_B, 4, 150, 100);
-
     let timeout =
         randomized_election_timeout(Duration::from_millis(150), Duration::from_millis(150), 3);
     let outcome = ElectionCoordinator::run(&req, &mut cluster, timeout);
@@ -170,9 +164,7 @@ fn two_data_alone_cannot_elect_when_the_witness_is_also_down() {
     cluster.kill(DATA_A);
     cluster.kill(WITNESS);
     let req = surviving_candidate(DATA_B, 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-
     assert!(matches!(
         outcome,
         ElectionOutcome::ProbeFailed {

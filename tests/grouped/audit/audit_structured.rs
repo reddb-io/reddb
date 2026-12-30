@@ -25,10 +25,8 @@ fn record_event_emits_jsonl_with_required_fields() {
             .build(),
     );
     assert!(logger.wait_idle(Duration::from_secs(2)));
-
     let body = std::fs::read_to_string(logger.path()).unwrap();
     let line = body.lines().next().expect("");
-
     let parsed = AuditEvent::parse_line(line).expect("");
     assert_eq!(parsed.action, "auth/login.ok");
     assert_eq!(parsed.principal.as_deref(), Some("alice@acme"));
@@ -60,15 +58,12 @@ fn legacy_record_path_still_emits_structured_jsonl() {
         reddb::json::Value::Null,
     );
     assert!(logger.wait_idle(Duration::from_secs(2)));
-
     let body = std::fs::read_to_string(logger.path()).unwrap();
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines.len(), 2);
-
     let ev0 = AuditEvent::parse_line(lines[0]).unwrap();
     assert_eq!(ev0.action, "admin/shutdown");
     assert_eq!(ev0.outcome, Outcome::Success);
-
     let ev1 = AuditEvent::parse_line(lines[1]).unwrap();
     assert_eq!(ev1.action, "admin/restore");
     assert_eq!(ev1.outcome, Outcome::Error);
@@ -86,7 +81,6 @@ fn hash_chain_is_present_after_first_event() {
         );
     }
     assert!(logger.wait_idle(Duration::from_secs(2)));
-
     let body = std::fs::read_to_string(logger.path()).unwrap();
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines.len(), 3);
@@ -113,7 +107,6 @@ fn outcome_denied_distinct_from_error() {
             .build(),
     );
     assert!(logger.wait_idle(Duration::from_secs(2)));
-
     let body = std::fs::read_to_string(logger.path()).unwrap();
     assert!(body.contains("\"outcome\":\"denied\""));
     assert!(body.contains("\"outcome\":\"error\""));
@@ -131,7 +124,6 @@ fn event_ids_are_unique_across_burst() {
         );
     }
     assert!(logger.wait_idle(Duration::from_secs(2)));
-
     let body = std::fs::read_to_string(logger.path()).unwrap();
     let mut ids: Vec<String> = Vec::new();
     for line in body.lines() {

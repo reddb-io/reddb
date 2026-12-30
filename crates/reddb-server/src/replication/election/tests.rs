@@ -126,7 +126,6 @@ fn file_store_round_trips_and_defaults_to_empty() {
     let path = dir.join("node.lastvote.json");
     let store = FileLastVoteStore::new(&path);
     assert_eq!(store.load().unwrap(), LastVote::default());
-
     store
         .persist(&LastVote {
             term: 12,
@@ -257,20 +256,17 @@ impl ClusterTransport {
             promoted_term: None,
         }
     }
-
     fn with_watermark(mut self, watermark: u64) -> Self {
         for p in self.peers.values_mut() {
             p.watermark = watermark;
         }
         self
     }
-
     fn partition_away(&mut self, peer_id: &str) {
         if let Some(p) = self.peers.get_mut(peer_id) {
             p.reachable = false;
         }
     }
-
     fn share_store(&mut self, peer_id: &str, store: Rc<MemoryLastVoteStore>) {
         if let Some(p) = self.peers.get_mut(peer_id) {
             p.store = store;
@@ -282,7 +278,6 @@ impl ElectionTransport for ClusterTransport {
     fn members(&self) -> Vec<Member> {
         self.members.clone()
     }
-
     fn request_vote(&mut self, peer_id: &str, req: &VoteRequest) -> VoteDecision {
         let p = self.peers.get(peer_id).expect("");
         if !p.reachable {
@@ -296,18 +291,15 @@ impl ElectionTransport for ClusterTransport {
         };
         voter.consider(req, p.watermark)
     }
-
     fn elapsed(&self) -> Duration {
         let mut e = self.elapsed_steps.borrow_mut();
         let now = *e;
         *e += self.tick;
         now
     }
-
     fn bump_term(&mut self, new_term: u64) {
         self.bumped_term = Some(new_term);
     }
-
     fn promote(&mut self, new_term: u64) {
         self.promoted_term = Some(new_term);
     }
@@ -355,7 +347,6 @@ fn covering_candidate_is_elected_by_majority() {
     ];
     let mut tx = ClusterTransport::new(members).with_watermark(100);
     let req = candidate_request("a", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
     assert_eq!(
         outcome,
@@ -378,9 +369,7 @@ fn candidate_not_covering_watermark_cannot_win() {
     ];
     let mut tx = ClusterTransport::new(members).with_watermark(100);
     let req = candidate_request("a", 4, 80, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(outcome, ElectionOutcome::NotElectable);
     assert_eq!(tx.bumped_term, None);
     assert_eq!(tx.promoted_term, None);
@@ -395,7 +384,6 @@ fn voters_below_watermark_refuse_so_lagging_candidate_loses() {
     ];
     let mut tx = ClusterTransport::new(members).with_watermark(500);
     let req = candidate_request("a", 4, 120, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
     assert_eq!(
         outcome,
@@ -421,7 +409,6 @@ fn dry_run_probe_does_not_bump_term_when_it_fails() {
     tx.partition_away("d");
     tx.partition_away("e");
     let req = candidate_request("a", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
     assert_eq!(
         outcome,
@@ -444,7 +431,6 @@ fn witness_vote_counts_toward_quorum() {
     let mut tx = ClusterTransport::new(members).with_watermark(100);
     tx.partition_away("b");
     let req = candidate_request("a", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
     assert_eq!(
         outcome,
@@ -465,7 +451,6 @@ fn catching_up_replica_neither_votes_nor_enlarges_quorum() {
     ];
     let mut tx = ClusterTransport::new(members).with_watermark(100);
     let req = candidate_request("a", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
     assert_eq!(
         outcome,
@@ -488,9 +473,7 @@ fn election_times_out_without_a_majority() {
     tx.partition_away("b");
     tx.partition_away("c");
     let req = candidate_request("a", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, Duration::from_millis(5));
-
     assert!(matches!(
         outcome,
         ElectionOutcome::TimedOut { needed: 2, .. }
@@ -509,7 +492,6 @@ fn partition_minority_candidate_cannot_win() {
     tx.partition_away("d");
     tx.partition_away("e");
     let req = candidate_request("a", 4, 150, 100);
-
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
     assert_eq!(
         outcome,

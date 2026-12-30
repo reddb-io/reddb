@@ -113,12 +113,10 @@ fn ask_gate_records_planner_audit_event_on_deny() {
             ]
         }"#,
     );
-
     let _ = as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING openai")
     });
     assert!(rt.audit_log().wait_idle(std::time::Duration::from_secs(2)));
-
     let body = std::fs::read_to_string(rt.audit_log().path()).expect("");
     assert!(body.contains("ai.provider.gate"));
     assert!(body.contains("\"outcome\":\"denied\""));
@@ -160,7 +158,6 @@ fn a_deny_also_counts_within_another_tenant() {
             ]
         }"#,
     );
-
     for statement in [
         "SELECT EMBED('hello', 'openai') AS e",
         "ASK 'what is going on' USING openai",
@@ -333,7 +330,6 @@ fn wildcard_ai_provider_deny_blocks_all_providers() {
             ]
         }"#,
     );
-
     for provider in ["openai", "huggingface", "anthropic", "groq"] {
         let err = err_text(as_user("alice", Role::Admin, || {
             rt.execute_query(&format!("ASK 'hello' USING {provider}"))

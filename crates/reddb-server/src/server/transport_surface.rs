@@ -202,7 +202,6 @@ pub(crate) fn stdio_remote_gap() -> Vec<&'static str> {
 mod tests {
     use super::*;
     use crate::rpc_stdio::error_code;
-
     #[test]
     fn redwire_catalog_bindings_have_real_dispatch() {
         let expected: Vec<String> = REDWIRE_DISPATCH_KINDS
@@ -214,14 +213,12 @@ mod tests {
         assert_eq!(inline, queries);
         assert_eq!(blocking, queries);
         assert_eq!(redwire_session_kinds(), session);
-
         let reachable_ids: BTreeSet<&str> = REDWIRE_DISPATCH_KINDS
             .into_iter()
             .filter_map(redwire_command_id)
             .chain(std::iter::once("auth.login"))
             .collect();
         assert_eq!(redwire_command_ids(), reachable_ids);
-
         let missing: Vec<MessageKind> = (u8::MIN..=u8::MAX)
             .filter_map(MessageKind::from_u8)
             .filter(|kind| redwire_command_id(*kind).is_some_and(|id| !reachable_ids.contains(id)))
@@ -260,7 +257,6 @@ mod tests {
         "cache.invalidate_tags",
         "cache.flush_namespace",
     ];
-
     const STDIO_REMOTE_DISPOSITIONS: [(&str, &str, crate::rpc_stdio::StdioRemoteDisposition); 25] = [
         local_only("cache.get", "cache.get"),
         local_only("cache.put", "cache.put"),
@@ -352,7 +348,6 @@ mod tests {
             crate::rpc_stdio::StdioRemoteDisposition::Served,
         ),
     ];
-
     const fn local_only(
         method: &'static str,
         command: &'static str,
@@ -363,11 +358,9 @@ mod tests {
     ) {
         (method, command, unsupported("UNSUPPORTED_TRANSPORT"))
     }
-
     const fn unsupported(error_code: &'static str) -> crate::rpc_stdio::StdioRemoteDisposition {
         crate::rpc_stdio::StdioRemoteDisposition::Unsupported { error_code }
     }
-
     #[test]
     fn every_stdio_method_has_a_remote_disposition() {
         let local = stdio_local_methods();
@@ -376,19 +369,16 @@ mod tests {
             .iter()
             .map(|entry| (entry.method, entry.command_id, entry.remote))
             .collect();
-
         assert_eq!(local, STDIO_LOCAL_METHODS.to_vec());
         assert_eq!(dispositions, STDIO_REMOTE_DISPOSITIONS.to_vec());
         assert_eq!(remote.len(), STDIO_REMOTE_DISPOSITIONS.len());
         assert!(stdio_remote_gap().is_empty());
         assert!(remote.iter().all(|method| local.contains(method)));
     }
-
     #[test]
     fn stdio_is_bound_to_the_command_catalog() {
         assert!(!stdio_command_ids().is_empty());
     }
-
     #[test]
     fn every_transport_inventory_names_catalogued_commands() {
         let catalog = crate::server::command_catalog();
@@ -398,7 +388,6 @@ mod tests {
             ("stdio", stdio_command_ids()),
             ("RedWire", redwire_command_ids()),
         ];
-
         for (transport, ids) in inventories {
             assert!(!ids.is_empty());
             for id in ids {

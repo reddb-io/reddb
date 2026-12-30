@@ -50,12 +50,10 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
     )
     .unwrap();
     rt.set_auth_store(Arc::clone(&auth));
-
     set_current_tenant("acme".to_string());
     set_current_auth_principal(UserId::scoped("acme", "ops"), Role::Admin);
     rt.exec("CREATE TABLE export_docs (id INT)");
     rt.exec("CREATE TABLE other_docs (id INT)");
-
     let export = rt
         .export_evidence(EvidenceExportRequest {
             filter: EvidenceExportFilter {
@@ -68,7 +66,6 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
             },
         })
         .expect("");
-
     assert_eq!(export.filters.scope.as_deref(), Some("acme"));
     assert_eq!(export.event_count, 1);
     assert_eq!(export.counts_by_type.get("schema.ddl"), Some(&1));
@@ -82,10 +79,8 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
         Some("table:export_docs")
     );
     assert!(export.events[0].integrity_hash.starts_with("blake3:"));
-
     let body = format!("{export:?}");
     assert!(!body.contains("ops-password"));
-
     let implicit_scope = rt
         .export_evidence(EvidenceExportRequest {
             filter: EvidenceExportFilter {
@@ -100,7 +95,6 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
         .expect("");
     assert_eq!(implicit_scope.filters.scope.as_deref(), Some("acme"));
     assert_eq!(implicit_scope.event_count, 1);
-
     let cross_scope = rt
         .export_evidence(EvidenceExportRequest {
             filter: EvidenceExportFilter {
@@ -110,7 +104,6 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
         })
         .expect_err("tenant-scoped export must not cross scopes");
     assert!(cross_scope.to_string().contains("outside active tenant"));
-
     let exported = rt.exec(
         "SELECT kind, action, resource, outcome FROM red.control_events \
              WHERE kind = 'evidence.export'",
@@ -120,7 +113,6 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
             && row.get("resource") == Some(&Value::text("evidence:control_events"))
             && row.get("outcome") == Some(&Value::text("allowed"))
     }));
-
     cleanup_scope();
 }
 
@@ -132,7 +124,6 @@ fn evidence_export_denial_is_policy_checked_and_recorded() {
     auth.create_user_in_tenant(Some("acme"), "reader", "reader-password", Role::Read)
         .unwrap();
     rt.set_auth_store(auth);
-
     set_current_tenant("acme".to_string());
     set_current_auth_principal(UserId::scoped("acme", "reader"), Role::Read);
     let err = rt
@@ -142,7 +133,6 @@ fn evidence_export_denial_is_policy_checked_and_recorded() {
         err.to_string().contains("evidence:export")
             && err.to_string().contains("evidence:control_events")
     );
-
     let denied = rt.exec(
         "SELECT kind, action, resource, outcome FROM red.control_events \
              WHERE kind = 'evidence.export'",
@@ -152,6 +142,5 @@ fn evidence_export_denial_is_policy_checked_and_recorded() {
             && row.get("resource") == Some(&Value::text("evidence:control_events"))
             && row.get("outcome") == Some(&Value::text("denied"))
     }));
-
     cleanup_scope();
 }

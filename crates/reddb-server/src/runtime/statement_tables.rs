@@ -95,7 +95,6 @@ impl Scope<'_> {
             None => self.table == name,
         }
     }
-
     fn has_column(&self, expr: &Expr, column: &str, must_be_qualified: bool) -> bool {
         matches!(expr, Expr::Column { field: FieldRef::TableColumn { table, column: name }, .. }
             if name == column
@@ -269,7 +268,6 @@ fn has_call(query: &TableQuery) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn left(sql: &str) -> Vec<String> {
         let expr = reddb_rql::modes::parse_multi(sql).expect(sql);
         let rest = without_conditions_on_the_same_key(&expr, &|table| {
@@ -284,7 +282,6 @@ mod tests {
         names.dedup();
         names
     }
-
     #[test]
     fn a_comparison_of_the_placing_keys_needs_no_other_server() {
         for sql in [
@@ -299,7 +296,6 @@ mod tests {
             assert_eq!(left(sql), Vec::<String>::new());
         }
     }
-
     #[test]
     fn any_other_subquery_needs_all_rows() {
         for sql in [

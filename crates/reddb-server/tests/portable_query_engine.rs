@@ -58,7 +58,6 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
     use reddb_engine::query::{local_database::LocalDatabase, parameters, planning::shape};
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use reddb_server::storage::query::user_params as native;
-
     let parsed = reddb_rql::parse_frontend("SELECT id FROM bindings WHERE id = $1")
         .expect("")
         .into_query_expr();
@@ -74,7 +73,6 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
     ));
     let _: shape::ParameterizedQuery =
         reddb_server::storage::query::planner::shape::parameterize_query_expr(&parsed).expect("");
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("parameters.rdb");
     let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
@@ -172,7 +170,6 @@ fn portable_scalar_corpus_matches_the_native_runtime() {
 fn native_collection_paths_keep_the_shared_lifecycle_type() {
     use reddb_engine::storage::manager::{ManagerConfig, SegmentManager};
     use reddb_server::storage as native;
-
     let manager: native::SegmentManager =
         SegmentManager::with_config("shared", ManagerConfig::default());
     let _: native::ManagerStats = manager.stats();
@@ -185,7 +182,6 @@ fn native_collection_paths_keep_the_shared_lifecycle_type() {
 fn native_public_operator_paths_keep_the_same_types() {
     use reddb_engine::query::{engine::binding, executor, filter};
     use reddb_server::storage::query as native;
-
     let _: native::QueryPlan = executor::QueryPlan::new("people");
     let _: native::Filter = filter::Filter::ge("age", Value::Integer(18));
     let _: native::Binding = binding::Binding::empty();
@@ -195,7 +191,6 @@ fn native_public_operator_paths_keep_the_same_types() {
 fn shared_pages_round_trip_through_the_native_pager() {
     use reddb_engine::storage::page::{Page, PageType};
     use reddb_server::storage::engine::{pager::Pager, FreeList, PageCache};
-
     let _: FreeList = reddb_engine::storage::freelist::FreeList::new();
     let _: PageCache = reddb_engine::storage::page_cache::PageCache::new(16);
     let directory = tempfile::tempdir().expect("");
@@ -223,7 +218,6 @@ fn portable_page_io_updates_a_native_pager_file() {
     use reddb_engine::storage::{page::PageType, pager_io};
     use reddb_file::BorrowedStdFile;
     use reddb_server::storage::engine::pager::Pager;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable-pager.rdb");
     let id = {
@@ -262,7 +256,6 @@ fn native_pager_recovers_the_shared_dwb_frame_after_a_torn_home_write() {
     use reddb_file::{BorrowedStdFile, VfsFile};
     use reddb_server::storage::engine::pager::Pager;
     use std::io::SeekFrom;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable-torn-page.rdb");
     let id = {
@@ -304,7 +297,6 @@ fn shared_page_io_preserves_opaque_crypto_envelopes_and_authentication() {
     use reddb_engine::storage::{page::Page, page::PAGE_SIZE, pager_io};
     use reddb_file::BorrowedStdFile;
     use reddb_server::storage::encryption::{page_encryptor::OVERHEAD, PageEncryptor, SecureKey};
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("cipher-pages.rdb");
     let id = pager_io::FIRST_ALLOCATABLE_PAGE;
@@ -344,7 +336,6 @@ fn native_and_portable_pagers_share_allocation_and_checkpoint_state() {
     };
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use reddb_server::storage::engine::pager::Pager;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("shared-orchestration.rdb");
     let id = {
@@ -408,7 +399,6 @@ fn native_and_portable_btrees_share_records_splits_overflow_and_reclamation() {
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use reddb_server::storage::engine::{BTree, Pager, PagerConfig};
     use std::sync::Arc;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable-tree.rdb");
     {
@@ -442,7 +432,6 @@ fn native_and_portable_btrees_share_records_splits_overflow_and_reclamation() {
 fn native_mvcc_paths_use_the_shared_manager_and_entity_identity() {
     use reddb_engine::transaction::{state::TransactionState, IsolationLevel, SnapshotManager};
     use reddb_server::storage::{transaction as native, EntityId};
-
     let id: EntityId = reddb_engine::storage::entity_id::EntityId::new(1024);
     assert_eq!(id.raw(), 1024);
     assert_eq!(id.to_string(), "e1024");
@@ -478,7 +467,6 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
     use reddb_engine::transaction::read::{resolve_logical_id, visibility_check, SnapshotContext};
     use reddb_server::storage::StorageDeployPreset;
     use std::collections::HashSet;
-
     for paged in [false, true] {
         let directory = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(directory.path().join("entities.rdb"))
@@ -558,7 +546,6 @@ fn native_moderation_gate_stays_ahead_of_shared_mvcc_reads() {
     use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
     use std::collections::HashSet;
-
     let runtime = RedDBRuntime::in_memory().expect("");
     let context = SnapshotContext {
         branch: None,
@@ -592,7 +579,6 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
     use reddb_engine::storage::entity::EntityData;
     use reddb_engine::storage::entity_codec::write_entity_binary;
     use reddb_server::storage::UnifiedStore;
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("codec.rdb");
     let store = UnifiedStore::new();
@@ -657,7 +643,6 @@ fn shared_records_materialize_native_persisted_query_rows() {
         records::runtime_table_record_from_entity_ref_with_schema, unified::UnifiedResult,
     };
     use reddb_server::storage::StorageDeployPreset;
-
     for paged in [false, true] {
         let directory = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(directory.path().join("records.rdb"))

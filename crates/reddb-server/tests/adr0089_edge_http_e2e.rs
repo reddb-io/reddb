@@ -64,7 +64,6 @@ impl LiveEdgeHttpServer {
             server: Mutex::new(Some(server)),
         })
     }
-
     fn request(
         &self,
         method: &str,
@@ -97,7 +96,6 @@ impl LiveEdgeHttpServer {
         stream.flush().expect("");
         read_http_reply(stream)
     }
-
     fn shutdown_and_release_db(&self) {
         let _ = self.stream.lock().expect("").take();
         if let Some(join) = self.join.lock().expect("").take() {
@@ -122,7 +120,6 @@ fn read_http_reply(stream: &mut TcpStream) -> HttpReply {
         header_bytes.push(byte[0]);
         assert!(header_bytes.len() <= HEADER_BYTES_MAX);
     }
-
     let head_str = std::str::from_utf8(&header_bytes).expect("");
     let mut lines = head_str.split("\r\n");
     let status_line = lines.next().expect("");
@@ -131,7 +128,6 @@ fn read_http_reply(stream: &mut TcpStream) -> HttpReply {
         .nth(1)
         .and_then(|code| code.parse().ok())
         .expect("");
-
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     for line in lines {
@@ -145,7 +141,6 @@ fn read_http_reply(stream: &mut TcpStream) -> HttpReply {
             }
         }
     }
-
     let body = if let Some(len) = content_length {
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).expect("");
@@ -206,7 +201,6 @@ fn fetch_custody_key(server: &LiveEdgeHttpServer, bearer: Option<&str>) -> Custo
     let verifying_key_hex = json["verifying_key_hex"].as_str().expect("").to_string();
     assert_eq!(custody_tier, "cloud");
     assert_eq!(verifying_key_hex.len(), 64);
-
     let mut key_bytes = [0u8; 32];
     hex::decode_to_slice(&verifying_key_hex, &mut key_bytes).expect("");
     let verifying_key = VerifyingKey::from_bytes(&key_bytes).expect("");
@@ -264,7 +258,6 @@ impl EdgeSyncTransport for HttpEdgeSyncTransport {
         let json = reply.json();
         Ok(StreamStatus::from_json_value(&json)?)
     }
-
     fn upload_batch(&self, batch: SyncBatch) -> Result<CustodyReceipt, EdgeUploadError> {
         let path = format!(
             "/v1/edge/streams/{}/{}/batches",
@@ -322,7 +315,6 @@ fn fill_bounded_disk_journal(journal_path: &Path) -> EdgeJournal<StdFile> {
         assert_eq!(assigned, seq);
     }
     journal.flush().expect("");
-
     let overflow_payload = vec![0xee; 1900];
     for expected_drops in 1..=3u64 {
         let err = journal
@@ -390,7 +382,6 @@ fn assert_cloud_samples_intact(
         Some(u64::try_from(expected_count).expect(""))
     );
     assert_eq!(json["known_gaps"].as_array().expect("").len(), 0);
-
     let samples = json["samples"].as_array().expect("");
     assert_eq!(samples.len(), expected_count);
     for (idx, item) in samples.iter().enumerate() {
@@ -428,7 +419,6 @@ fn verify_out_of_order_and_gap_fill(
     let status_ooo = StreamStatus::from_json_value(&json_ooo["status"]).expect("");
     assert!(status_ooo.read_only);
     assert_eq!(status_ooo.known_gaps, vec![GapRange::new(2, 2).expect("")]);
-
     let batch_fill = SyncBatch::new(stream.clone(), vec![rec2.clone()]).expect("");
     let reply_fill = post_batch_raw(server, &batch_fill, None, None);
     assert_eq!(reply_fill.status, 200);
@@ -461,7 +451,6 @@ fn verify_uploader_catchup_and_reclaim(
     assert_eq!(catchup1.uploaded_records_total, 21);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 24);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     assert_eq!(
         uploader
             .journal_mut()
@@ -495,7 +484,6 @@ fn verify_post_restart_durability_and_replay(
     assert_eq!(key2.key_id, key1.key_id);
     assert_eq!(key2.custody_tier, key1.custody_tier);
     assert_eq!(key2.verifying_key_hex, key1.verifying_key_hex);
-
     let status_reply = server2.request(
         "GET",
         "/v1/edge/streams/edge-rig-01/telemetry/status?generation=1",
@@ -509,7 +497,6 @@ fn verify_post_restart_durability_and_replay(
     assert!(status_after.known_gaps.is_empty());
     assert!(status_after.read_only);
     assert_cloud_samples_intact(server2, stream, 26);
-
     let replay_reply = post_batch_raw(server2, replay_batch, None, None);
     assert_eq!(replay_reply.status, 200);
     let replay_json = replay_reply.json();
@@ -521,7 +508,6 @@ fn verify_post_restart_durability_and_replay(
         .expect("");
     assert_eq!(replay_receipt.payload.contiguous_seq, 26);
     assert_cloud_samples_intact(server2, stream, 26);
-
     let post_restart_conflict = post_batch_raw(server2, conflict_batch, None, None);
     assert_eq!(post_restart_conflict.status, 409);
 }
@@ -532,24 +518,20 @@ fn edge_http_offline_fill_gap_sync_conflict_reclaim_and_server_crash_restart() {
     let db_path = dir.path().join("edge_cloud.rdb");
     let journal_path = dir.path().join("device_journal.rdej");
     let stream = StreamIdentity::new("default", "edge-rig-01", "telemetry", 1).expect("");
-
     let runtime1 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     let server1 = LiveEdgeHttpServer::start(RedDBServer::new(runtime1));
     let key1 = fetch_custody_key(&server1, None);
     let trust = CustodyTrustPolicy::new()
         .with_cloud_key(key1.key_id.as_str(), key1.verifying_key)
         .expect("");
-
     let journal = fill_bounded_disk_journal(&journal_path);
     assert_eq!(journal.stats().dropped_samples_total, 3);
     assert_eq!(journal.stats().active_segments, 12);
     let rec1 = journal_sample_record(&journal, 1);
     let rec2 = journal_sample_record(&journal, 2);
     let rec3 = journal_sample_record(&journal, 3);
-
     verify_out_of_order_and_gap_fill(&server1, &stream, &trust, &rec1, &rec2, &rec3);
     verify_uploader_catchup_and_reclaim(&server1, journal, &stream, &trust);
-
     let conflicting_rec2 =
         SampleRecord::new(2, 1_735_000_002_000, b"TAMPERED-SEQ-2".to_vec()).expect("");
     let conflict_batch = SyncBatch::new(stream.clone(), vec![conflicting_rec2]).expect("");
@@ -557,7 +539,6 @@ fn edge_http_offline_fill_gap_sync_conflict_reclaim_and_server_crash_restart() {
         post_batch_raw(&server1, &conflict_batch, None, None).status,
         409
     );
-
     let samples_path = format!(
         "/v1/edge/streams/{}/{}/samples",
         stream.device, stream.stream
@@ -570,7 +551,6 @@ fn edge_http_offline_fill_gap_sync_conflict_reclaim_and_server_crash_restart() {
     assert!(String::from_utf8_lossy(&del_reply.body).contains("read-only"));
     server1.shutdown_and_release_db();
     drop(server1);
-
     let runtime2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     let server2 = LiveEdgeHttpServer::start(RedDBServer::new(runtime2));
     let replay_batch = SyncBatch::new(stream.clone(), vec![rec1, rec2, rec3]).expect("");
@@ -660,12 +640,10 @@ fn edge_http_relay_envelope_uploads_samples_and_enforces_tenant_isolation() {
     let dir = tempfile::tempdir().expect("");
     let db_path = dir.path().join("edge_relay_tenants.rdb");
     let (server, token_a, token_b) = setup_two_tenant_edge_server(&db_path);
-
     let key = fetch_custody_key(&server, Some(&token_a));
     let trust = CustodyTrustPolicy::new()
         .with_cloud_key(key.key_id.as_str(), key.verifying_key)
         .expect("");
-
     let stream_a = StreamIdentity::new("tenant-a", "sensor-relay-01", "telemetry", 1).expect("");
     let batch = SyncBatch::new(
         stream_a.clone(),
@@ -680,10 +658,8 @@ fn edge_http_relay_envelope_uploads_samples_and_enforces_tenant_isolation() {
     assert_eq!(envelope.status, RelayStatus::ForwardedOnly);
     assert!(!envelope.authorizes_eviction());
     let relay_body = serde_json::to_vec(&envelope.to_json_value().expect("")).expect("");
-
     let relay_path = "/v1/edge/streams/sensor-relay-01/telemetry/relay";
     assert_relay_rejections(&server, relay_path, &token_a, &token_b, &relay_body);
-
     let ok_reply = server.request("POST", relay_path, Some(&token_a), None, &relay_body);
     assert_eq!(ok_reply.status, 200);
     let ok_json = ok_reply.json();
@@ -695,7 +671,6 @@ fn edge_http_relay_envelope_uploads_samples_and_enforces_tenant_isolation() {
     assert_eq!(receipt.payload.custody_tier, CustodyTier::Cloud);
     assert_eq!(receipt.payload.contiguous_seq, 3);
     trust.verify_for_eviction(&receipt, &stream_a).expect("");
-
     let samples_path = "/v1/edge/streams/sensor-relay-01/telemetry/samples?generation=1";
     let a_json = server
         .request("GET", samples_path, Some(&token_a), None, &[])
@@ -703,12 +678,10 @@ fn edge_http_relay_envelope_uploads_samples_and_enforces_tenant_isolation() {
     assert_eq!(a_json["last_contiguous_seq"].as_u64(), Some(3));
     assert_eq!(a_json["read_only"].as_bool(), Some(true));
     assert_eq!(a_json["samples"].as_array().expect("").len(), 3);
-
     let b_json = server
         .request("GET", samples_path, Some(&token_b), None, &[])
         .json();
     assert_eq!(b_json["last_contiguous_seq"].as_u64(), Some(0));
     assert_eq!(b_json["samples"].as_array().expect("").len(), 0);
-
     server.shutdown_and_release_db();
 }

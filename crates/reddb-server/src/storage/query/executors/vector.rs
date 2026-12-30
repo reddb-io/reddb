@@ -25,12 +25,10 @@ impl VectorExecutor {
             unified_index: None,
         }
     }
-
     pub fn with_unified_index(mut self, index: Arc<UnifiedIndex>) -> Self {
         self.unified_index = Some(index);
         self
     }
-
     pub fn execute(&self, query: &VectorQuery) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
         let query_vector = self.resolve_vector_source(&query.query_vector)?;
@@ -47,7 +45,6 @@ impl VectorExecutor {
             "distance".to_string(),
             "collection".to_string(),
         ]);
-
         if query.include_vectors {
             result.columns.push("vector".to_string());
         }
@@ -60,7 +57,6 @@ impl VectorExecutor {
                     continue;
                 }
             }
-
             let mut record = UnifiedRecord::new();
             let mut vsr = VectorSearchResult::new(sr.id, &query.collection, sr.distance);
             if query.include_vectors {
@@ -100,7 +96,6 @@ impl VectorExecutor {
                 Arc::from("collection"),
                 Value::text(query.collection.clone()),
             );
-
             record.vector_results.push(vsr);
             result.push(record);
         }
@@ -111,21 +106,17 @@ impl VectorExecutor {
             exec_time_us: start.elapsed().as_micros() as u64,
             ..Default::default()
         };
-
         Ok(result)
     }
-
     fn resolve_vector_source(&self, source: &VectorSource) -> Result<Vec<f32>, ExecutionError> {
         match source {
             VectorSource::Literal(vec) => Ok(vec.clone()),
-
             VectorSource::Text(text) => {
                 Err(ExecutionError::new(format!(
                     "Text embedding not yet implemented. Provide a literal vector or use an embedding service for: '{}'",
                     text
                 )))
             }
-
             VectorSource::Reference {
                 collection,
                 vector_id,
@@ -144,11 +135,9 @@ impl VectorExecutor {
                     )))
                 }
             }
-
             VectorSource::Subquery(expr) => self.resolve_subquery_vector(expr.as_ref()),
         }
     }
-
     fn resolve_subquery_vector(&self, expr: &QueryExpr) -> Result<Vec<f32>, ExecutionError> {
         match expr {
             QueryExpr::Vector(query) => {
@@ -194,12 +183,10 @@ impl InMemoryVectorExecutor {
             unified_index: None,
         }
     }
-
     pub fn with_unified_index(mut self, index: Arc<UnifiedIndex>) -> Self {
         self.unified_index = Some(index);
         self
     }
-
     pub fn add_vector(
         &mut self,
         collection: &str,
@@ -227,10 +214,8 @@ impl InMemoryVectorExecutor {
                 };
                 HnswIndex::new(dim, config)
             });
-
         index.insert_with_id(id, vector.clone());
     }
-
     pub fn execute(&self, query: &VectorQuery) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
         let query_vector = match &query.query_vector {
@@ -251,7 +236,6 @@ impl InMemoryVectorExecutor {
             }
             VectorSource::Subquery(expr) => self.resolve_subquery_vector(expr.as_ref())?,
         };
-
         let metric = query.metric.unwrap_or(DistanceMetric::L2);
         let mut result = UnifiedResult::with_columns(vec![
             "id".to_string(),
@@ -275,7 +259,6 @@ impl InMemoryVectorExecutor {
             } else {
                 self.brute_force_search(&query.collection, &query_vector, query.k, metric)
             };
-
         for (vector_id, dist) in search_results {
             if let Some(threshold) = query.threshold {
                 if dist > threshold {
@@ -292,10 +275,8 @@ impl InMemoryVectorExecutor {
                     continue;
                 }
             }
-
             let mut record = UnifiedRecord::new();
             let mut vsr = VectorSearchResult::new(vector_id, &query.collection, dist);
-
             if query.include_vectors {
                 if let Some(vec) = self.vectors.get(&(query.collection.clone(), vector_id)) {
                     vsr = vsr.with_vector(vec.clone());
@@ -314,12 +295,10 @@ impl InMemoryVectorExecutor {
                 if let Some(node_id) = unified.get_vector_node(&query.collection, vector_id) {
                     vsr = vsr.with_linked_node(node_id);
                 }
-
                 if let Some(row_key) = unified.get_vector_row(&query.collection, vector_id) {
                     vsr = vsr.with_linked_row(&row_key.table, row_key.row_id);
                 }
             }
-
             record.set_arc(Arc::from("id"), Value::Integer(vector_id as i64));
             record.set_arc(Arc::from("distance"), Value::Float(dist as f64));
             record.set_arc(
@@ -336,10 +315,8 @@ impl InMemoryVectorExecutor {
             exec_time_us: start.elapsed().as_micros() as u64,
             ..Default::default()
         };
-
         Ok(result)
     }
-
     fn resolve_subquery_vector(&self, expr: &QueryExpr) -> Result<Vec<f32>, ExecutionError> {
         match expr {
             QueryExpr::Vector(query) => {
@@ -357,7 +334,6 @@ impl InMemoryVectorExecutor {
             ))),
         }
     }
-
     fn brute_force_search(
         &self,
         collection: &str,
@@ -374,7 +350,6 @@ impl InMemoryVectorExecutor {
                 (*id, dist)
             })
             .collect();
-
         results.sort_by(
             |a, b| match a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
@@ -403,12 +378,10 @@ fn vector_subquery_reference(
     let record = records
         .first()
         .ok_or_else(|| ExecutionError::new("Vector subquery returned no rows"))?;
-
     let collection: String = match record.get("collection") {
         Some(Value::Text(collection)) => collection.to_string(),
         _ => default_collection.to_string(),
     };
-
     let vector_id = match record.get("id") {
         Some(Value::Integer(id)) if *id >= 0 => *id as u64,
         Some(Value::UnsignedInteger(id)) => *id,
@@ -418,7 +391,6 @@ fn vector_subquery_reference(
             )));
         }
     };
-
     Ok((collection, vector_id))
 }
 
@@ -532,7 +504,6 @@ fn query_expr_name(expr: &QueryExpr) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_in_memory_vector_search() {
         let mut executor = InMemoryVectorExecutor::new();
@@ -540,7 +511,6 @@ mod tests {
         executor.add_vector("test", 2, vec![0.0, 1.0, 0.0], None);
         executor.add_vector("test", 3, vec![0.0, 0.0, 1.0], None);
         executor.add_vector("test", 4, vec![0.9, 0.1, 0.0], None);
-
         let query = VectorQuery {
             collection: "test".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0, 0.0]),
@@ -548,29 +518,23 @@ mod tests {
             metric: Some(DistanceMetric::L2),
             ..Default::default()
         };
-
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 2);
         let first = &result.records[0];
         assert_eq!(first.get("id"), Some(&Value::Integer(1)));
     }
-
     #[test]
     fn test_vector_search_with_metadata_filter() {
         let mut executor = InMemoryVectorExecutor::new();
-
         let mut meta1 = HashMap::new();
         meta1.insert("type".to_string(), MetadataValue::String("cve".into()));
         meta1.insert("severity".to_string(), MetadataValue::Integer(9));
-
         let mut meta2 = HashMap::new();
         meta2.insert("type".to_string(), MetadataValue::String("cve".into()));
         meta2.insert("severity".to_string(), MetadataValue::Integer(5));
-
         let mut meta3 = HashMap::new();
         meta3.insert("type".to_string(), MetadataValue::String("advisory".into()));
         meta3.insert("severity".to_string(), MetadataValue::Integer(8));
-
         executor.add_vector("vulns", 1, vec![1.0, 0.0], Some(meta1));
         executor.add_vector("vulns", 2, vec![0.9, 0.1], Some(meta2));
         executor.add_vector("vulns", 3, vec![0.8, 0.2], Some(meta3));
@@ -586,19 +550,15 @@ mod tests {
             include_metadata: true,
             ..Default::default()
         };
-
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(1)));
     }
-
     #[test]
     fn test_vector_search_with_threshold() {
         let mut executor = InMemoryVectorExecutor::new();
-
         executor.add_vector("test", 1, vec![1.0, 0.0], None);
         executor.add_vector("test", 2, vec![0.0, 1.0], None);
-
         let query = VectorQuery {
             collection: "test".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
@@ -607,17 +567,13 @@ mod tests {
             threshold: Some(0.5),
             ..Default::default()
         };
-
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 1);
     }
-
     #[test]
     fn test_vector_search_include_vectors() {
         let mut executor = InMemoryVectorExecutor::new();
-
         executor.add_vector("test", 1, vec![1.0, 2.0, 3.0], None);
-
         let query = VectorQuery {
             collection: "test".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 2.0, 3.0]),
@@ -626,22 +582,18 @@ mod tests {
             include_vectors: true,
             ..Default::default()
         };
-
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 1);
-
         let vsr = &result.records[0].vector_results[0];
         assert!(vsr.vector.is_some());
         assert_eq!(vsr.vector.as_ref().unwrap(), &vec![1.0, 2.0, 3.0]);
     }
-
     #[test]
     fn test_vector_executor_reference_source() {
         let mut store = VectorStore::new();
         let collection = store.create_collection("refs", 2);
         let ref_id = collection.insert(vec![1.0, 0.0], None).unwrap();
         collection.insert(vec![0.0, 1.0], None).unwrap();
-
         let executor = VectorExecutor::new(Arc::new(store));
         let query = VectorQuery {
             collection: "refs".to_string(),
@@ -653,19 +605,16 @@ mod tests {
             metric: Some(DistanceMetric::L2),
             ..Default::default()
         };
-
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(0)));
     }
-
     #[test]
     fn test_vector_executor_subquery_source() {
         let mut store = VectorStore::new();
         let collection = store.create_collection("refs", 2);
         collection.insert(vec![1.0, 0.0], None).unwrap();
         collection.insert(vec![0.0, 1.0], None).unwrap();
-
         let executor = VectorExecutor::new(Arc::new(store));
         let inner = VectorQuery {
             collection: "refs".to_string(),
@@ -681,7 +630,6 @@ mod tests {
             metric: Some(DistanceMetric::L2),
             ..Default::default()
         };
-
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(0)));

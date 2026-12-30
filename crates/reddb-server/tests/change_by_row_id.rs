@@ -93,7 +93,6 @@ fn a_column_the_caller_may_not_update_stays() {
         .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     rt.set_auth_store(store);
-
     set_current_auth_identity("clerk".to_string(), Role::Write);
     let refused = [
         ("pay", r#"{"fields":{"salary":99}}"#, ""),
@@ -125,7 +124,6 @@ fn a_column_the_caller_may_not_update_stays() {
         patch(&rt, "people", r#"{"note":"b"}"#, ""),
     ];
     clear_current_auth_identity();
-
     for (what, answer) in refused {
         let error = answer.expect_err(&what);
         assert!(error.contains("denied by IAM"));
@@ -162,7 +160,6 @@ fn an_identity_column_and_a_key_stay() {
     assert_eq!(only(&rt, "made", "note"), "b");
     patch(&rt, "free", r#"{"fields":{"id":7}}"#, "").expect("");
     assert_eq!(only(&rt, "free", "id"), "7");
-
     let error = patch(&rt, "names", r#"{"fields":{"key":"b"}}"#, "").expect_err("key");
     assert!(error.contains("KV key cannot be updated"));
     patch(&rt, "names", r#"{"fields":{"value":"two"}}"#, "").expect("");

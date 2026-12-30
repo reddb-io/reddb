@@ -32,7 +32,6 @@ fn deterministic_crash_offsets_preserve_tm_commit_atomicity() {
             let dir = tempfile::tempdir().unwrap();
             let model = run_tm_commit_path_workload(dir.path(), seed, scenario).unwrap();
             let wal = std::fs::read(dir.path().join("wal.log")).unwrap();
-
             for cut in crash_offsets(&model, wal.len()) {
                 let crash_dir = tempfile::tempdir().unwrap();
                 std::fs::write(crash_dir.path().join("wal.log"), &wal[..cut]).unwrap();
@@ -51,7 +50,6 @@ fn simvfs_power_cuts_preserve_tm_commit_atomicity() {
         for scenario in TmCommitPathScenario::all() {
             let model_dir = tempfile::tempdir().unwrap();
             let model = run_tm_commit_path_workload(model_dir.path(), seed, scenario).unwrap();
-
             let cfg = SimFaultConfig {
                 power_cut_after: Some(power_cut_budget(scenario, seed)),
                 ..SimFaultConfig::none()
@@ -61,7 +59,6 @@ fn simvfs_power_cuts_preserve_tm_commit_atomicity() {
                 Ok(_) => {}
                 Err(err) => assert!(err.to_string().contains(POWER_CUT_MESSAGE)),
             }
-
             let crash_dir = tempfile::tempdir().unwrap();
             vfs.materialize(crash_dir.path()).unwrap();
             recover_and_check(crash_dir.path())
@@ -128,14 +125,12 @@ mod powercut {
     use std::process::{Command, Stdio};
     const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
     const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_tm_commit_path_workload");
-
     #[test]
     fn ld_preload_power_cut_preserves_tm_commit_atomicity() {
         for seed in seeds() {
             for scenario in TmCommitPathScenario::all() {
                 let model_dir = tempfile::tempdir().unwrap();
                 let model = run_tm_commit_path_workload(model_dir.path(), seed, scenario).unwrap();
-
                 let crashed = tempfile::tempdir().unwrap();
                 let _status = spawn_powercut(seed, scenario, crashed.path());
                 recover_and_check(crashed.path())
@@ -145,7 +140,6 @@ mod powercut {
             }
         }
     }
-
     fn spawn_powercut(
         seed: u64,
         scenario: TmCommitPathScenario,

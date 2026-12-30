@@ -68,7 +68,6 @@ impl Entry {
             extended: policy.extended_value(),
         }
     }
-
     pub(super) fn hit(&self) -> BlobCacheHit {
         BlobCacheHit::new(
             Arc::clone(&self.bytes),
@@ -77,7 +76,6 @@ impl Entry {
             self.expires_at_unix_ms,
         )
     }
-
     pub(super) fn hit_stale(&self, window_remaining_ms: u64) -> BlobCacheHit {
         BlobCacheHit::new_stale(
             Arc::clone(&self.bytes),
@@ -87,12 +85,10 @@ impl Entry {
             window_remaining_ms,
         )
     }
-
     pub(super) fn is_expired_at(&self, now_ms: u64) -> bool {
         self.expires_at_unix_ms
             .is_some_and(|expires_at| now_ms >= expires_at)
     }
-
     pub(super) fn estimate_l1_charge_bytes(
         payload_bytes: usize,
         namespace: &str,
@@ -105,7 +101,6 @@ impl Entry {
         const TREE_NODE_OVERHEAD_BYTES: usize = 64;
         const INDEX_ENTRY_OVERHEAD_BYTES: usize = 64;
         const EXPIRY_INDEX_OVERHEAD_BYTES: usize = 64;
-
         let key_heap_bytes = namespace.len().saturating_add(key.len());
         let mut charge = payload_bytes
             .saturating_add(size_of::<Self>())
@@ -115,7 +110,6 @@ impl Entry {
             .saturating_add(EXPIRY_INDEX_OVERHEAD_BYTES.saturating_mul(2))
             .saturating_add(key_heap_bytes)
             .saturating_add(key_heap_bytes.saturating_mul(2));
-
         for (metadata_key, metadata_value) in content_metadata {
             charge = charge
                 .saturating_add(metadata_key.len())

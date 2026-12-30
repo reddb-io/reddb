@@ -146,7 +146,6 @@ pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
         )
     );
     ensure_local_embedding_available()?;
-
     let descriptor = read_model_descriptor(db, name)?;
     crate::bail_if!(descriptor.provider != PROVIDER_LOCAL, Query, "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
             descriptor.provider);
@@ -200,7 +199,6 @@ pub fn embed_local_with_db(
             "local embedding 'model' field cannot be empty; pass the registered local model name"
         )
     );
-
     let backend = match current_backend() {
         Some(b) => b,
         None => {
@@ -215,9 +213,7 @@ pub fn embed_local_with_db(
             }
         }
     };
-
     let descriptor = read_model_descriptor(db, name)?;
-
     crate::bail_if!(descriptor.provider != PROVIDER_LOCAL, Query, "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
             descriptor.provider);
     crate::bail_if!(
@@ -250,7 +246,6 @@ pub fn embed_local_with_db(
         };
         return Err(RedDBError::NotFound(message));
     }
-
     let request = LocalEmbeddingRequest {
         name: descriptor.name.clone(),
         source: descriptor.source.clone(),
@@ -260,7 +255,6 @@ pub fn embed_local_with_db(
         inputs,
     };
     let embeddings = backend.embed(&request)?;
-
     crate::bail_if!(
         embeddings.len() != request.inputs.len(),
         Query,
@@ -278,7 +272,6 @@ pub fn embed_local_with_db(
             descriptor.dimensions
         );
     }
-
     Ok(LocalEmbeddingResponse {
         provider: PROVIDER_LOCAL,
         name: descriptor.name,
@@ -330,14 +323,12 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
     let object = value
         .as_object()
         .ok_or_else(|| crate::err!(Query, "model entry for '{name}' is not an object"))?;
-
     let pick = |key: &str| -> Option<String> {
         object
             .get(key)
             .and_then(JsonValue::as_str)
             .map(str::to_string)
     };
-
     let provider = pick("provider").unwrap_or_else(|| PROVIDER_LOCAL.to_string());
     let source = pick("source").unwrap_or_default();
     let revision = pick("revision").unwrap_or_default();
@@ -354,7 +345,6 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
             .as_deref()
             .unwrap_or(PULL_POLICY_IF_MISSING),
     );
-
     Ok(ModelDescriptor {
         name: pick("name").unwrap_or_else(|| name.to_string()),
         provider,
@@ -371,7 +361,6 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn deterministic_fake_is_pure_and_correct_length() {
         let backend = DeterministicFakeBackend;
@@ -390,7 +379,6 @@ mod tests {
         assert!(a.iter().all(|v| v.len() == 16));
         assert_ne!(a[0], a[1]);
     }
-
     #[test]
     fn deterministic_fake_changes_with_model_name() {
         let backend = DeterministicFakeBackend;

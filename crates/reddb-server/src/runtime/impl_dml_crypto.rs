@@ -44,13 +44,11 @@ impl RedDBRuntime {
         };
         self.resolve_crypto_sentinel(value)
     }
-
     pub(crate) fn secret_query_input(&self, value: Value) -> Option<Value> {
         self.decode_secret_query_input(value, usize::MAX)
             .ok()
             .flatten()
     }
-
     pub(crate) fn try_secret_query_input(
         &self,
         value: Value,
@@ -59,7 +57,6 @@ impl RedDBRuntime {
             usize::try_from(self.memory_accounting().budget().resolved_bytes).unwrap_or(usize::MAX);
         self.decode_secret_query_input(value, limit_bytes)
     }
-
     fn decode_secret_query_input(
         &self,
         value: Value,
@@ -107,7 +104,6 @@ impl RedDBRuntime {
             };
         Ok((consumed == plain.len()).then_some(value))
     }
-
     pub(crate) fn secret_query_output(&self, value: Value) -> RedDBResult<Value> {
         let key = self.secret_aes_key().ok_or_else(|| {
             RedDBError::Query("secret expression requires an available vault key".into())
@@ -168,7 +164,6 @@ impl RedDBRuntime {
             other => Ok(other),
         }
     }
-
     pub(crate) fn resolve_crypto_sentinels<'a>(
         &self,
         values: impl IntoIterator<Item = &'a mut Value>,

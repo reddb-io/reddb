@@ -17,7 +17,6 @@ impl NaturalExecutor {
     pub fn new(graph: Arc<GraphStore>) -> Self {
         Self { graph }
     }
-
     pub fn execute_with_explanation(
         &self,
         query: &str,
@@ -25,19 +24,15 @@ impl NaturalExecutor {
         let parsed = NaturalParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
         let explanation = self.generate_explanation(&parsed, query);
         let result = self.execute_natural(&parsed)?;
-
         Ok((result, explanation))
     }
-
     pub fn execute(&self, query: &str) -> Result<UnifiedResult, ExecutionError> {
         let parsed = NaturalParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
         self.execute_natural(&parsed)
     }
-
     fn execute_natural(&self, query: &NaturalQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut stats = QueryStats::default();
         let mut result = UnifiedResult::empty();
-
         match query.intent {
             QueryIntent::Find => {
                 self.execute_find(query, &mut result, &mut stats)?;
@@ -55,11 +50,9 @@ impl NaturalExecutor {
                 self.execute_check(query, &mut result, &mut stats)?;
             }
         }
-
         result.stats = stats;
         Ok(result)
     }
-
     fn execute_find(
         &self,
         query: &NaturalQuery,
@@ -67,14 +60,12 @@ impl NaturalExecutor {
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
         let entity_label = self.primary_entity_label(query);
-
         for node in self.graph.iter_nodes() {
             stats.nodes_scanned += 1;
             let type_matches = match entity_label {
                 Some(label) => node.node_type.as_str() == label,
                 None => true,
             };
-
             if !type_matches {
                 continue;
             }
@@ -90,7 +81,6 @@ impl NaturalExecutor {
                     }
                 }
             }
-
             if rel_match {
                 let mut record = UnifiedRecord::new();
                 record.set_node("_", MatchedNode::from_stored(&node));
@@ -102,10 +92,8 @@ impl NaturalExecutor {
                 result.records.truncate(limit as usize);
             }
         }
-
         Ok(())
     }
-
     fn execute_path(
         &self,
         query: &NaturalQuery,
@@ -115,30 +103,23 @@ impl NaturalExecutor {
         let (source, target) = self.extract_path_endpoints(query)?;
         use crate::storage::query::unified::{GraphPath, MatchedEdge};
         use std::collections::{HashSet, VecDeque};
-
         let mut queue: VecDeque<(String, GraphPath)> = VecDeque::new();
         let mut visited: HashSet<String> = HashSet::new();
-
         queue.push_back((source.clone(), GraphPath::start(&source)));
         visited.insert(source.clone());
-
         let max_hops = query.limit.unwrap_or(10) as usize;
-
         while let Some((current, path)) = queue.pop_front() {
             if path.len() > max_hops {
                 continue;
             }
-
             if current == target {
                 let mut record = UnifiedRecord::new();
                 record.paths.push(path);
                 result.push(record);
                 break;
             }
-
             for (edge_type, neighbor, weight) in self.graph.outgoing_edges(&current) {
                 stats.edges_scanned += 1;
-
                 if !visited.contains(&neighbor) {
                     visited.insert(neighbor.clone());
                     let edge = MatchedEdge::from_tuple(&current, edge_type, &neighbor, weight);
@@ -147,15 +128,12 @@ impl NaturalExecutor {
                 }
             }
         }
-
         crate::bail_if!(
             result.is_empty(),
             ExecutionError::new(format!("No path found from {} to {}", source, target))
         );
-
         Ok(())
     }
-
     fn execute_count(
         &self,
         query: &NaturalQuery,
@@ -164,27 +142,22 @@ impl NaturalExecutor {
     ) -> Result<(), ExecutionError> {
         let entity_label = self.primary_entity_label(query);
         let mut count = 0u64;
-
         for node in self.graph.iter_nodes() {
             stats.nodes_scanned += 1;
             let type_matches = match entity_label {
                 Some(label) => node.node_type.as_str() == label,
                 None => true,
             };
-
             if type_matches && self.node_matches_filters(&node, &query.entities) {
                 count += 1;
             }
         }
-
         let mut record = UnifiedRecord::new();
         record.set("count", reddb_types::Value::Integer(count as i64));
         result.push(record);
         result.columns.push("count".to_string());
-
         Ok(())
     }
-
     fn execute_show(
         &self,
         query: &NaturalQuery,
@@ -208,10 +181,8 @@ impl NaturalExecutor {
                 }
             }
         }
-
         Ok(())
     }
-
     fn execute_check(
         &self,
         query: &NaturalQuery,
@@ -241,7 +212,6 @@ impl NaturalExecutor {
                 break;
             }
         }
-
         if !found {
             let mut record = UnifiedRecord::new();
             record.set("exists", reddb_types::Value::Boolean(false));
@@ -249,7 +219,6 @@ impl NaturalExecutor {
             record.set("target", reddb_types::Value::text(target));
             result.push(record);
         }
-
         result.columns = vec![
             "source".into(),
             "target".into(),
@@ -258,7 +227,6 @@ impl NaturalExecutor {
         ];
         Ok(())
     }
-
     fn primary_entity_label(&self, query: &NaturalQuery) -> Option<&'static str> {
         for entity in &query.entities {
             match entity.entity_type {
@@ -275,7 +243,6 @@ impl NaturalExecutor {
         }
         None
     }
-
     fn node_matches_filters(&self, node: &StoredNode, entities: &[ExtractedEntity]) -> bool {
         for entity in entities {
             if let Some(ref value) = entity.value {
@@ -289,7 +256,6 @@ impl NaturalExecutor {
         }
         entities.iter().all(|e| e.value.is_none())
     }
-
     fn has_relationship_to(&self, node_id: &str, target: &str, stats: &mut QueryStats) -> bool {
         for (_, neighbor, _) in self.graph.outgoing_edges(node_id) {
             stats.edges_scanned += 1;
@@ -308,14 +274,12 @@ impl NaturalExecutor {
         }
         false
     }
-
     fn extract_path_endpoints(
         &self,
         query: &NaturalQuery,
     ) -> Result<(String, String), ExecutionError> {
         let mut source = None;
         let mut target = None;
-
         for entity in &query.entities {
             if let Some(ref value) = entity.value {
                 for node in self.graph.iter_nodes() {
@@ -331,7 +295,6 @@ impl NaturalExecutor {
                 }
             }
         }
-
         match (source, target) {
             (Some(s), Some(t)) => Ok((s, t)),
             (Some(s), None) => Err(ExecutionError::new(format!(
@@ -343,13 +306,10 @@ impl NaturalExecutor {
             )),
         }
     }
-
     fn generate_explanation(&self, query: &NaturalQuery, original: &str) -> String {
         let mut explanation = Vec::new();
-
         explanation.push(format!("Query: \"{}\"", original));
         explanation.push(format!("Intent: {:?}", query.intent));
-
         if !query.entities.is_empty() {
             let entities: Vec<String> = query
                 .entities
@@ -366,15 +326,12 @@ impl NaturalExecutor {
         }
         let rql = self.to_rql(query);
         explanation.push(format!("Equivalent RQL: {}", rql));
-
         explanation.join("\n")
     }
-
     fn to_rql(&self, query: &NaturalQuery) -> String {
         match query.intent {
             QueryIntent::Find => {
                 let node_type = self.primary_entity_label(query).unwrap_or("*");
-
                 let filters: Vec<String> = query
                     .entities
                     .iter()
@@ -384,7 +341,6 @@ impl NaturalExecutor {
                             .map(|v| format!("n.label CONTAINS '{}'", v))
                     })
                     .collect();
-
                 if filters.is_empty() {
                     format!("MATCH (n:{}) RETURN n", node_type)
                 } else {
@@ -450,59 +406,48 @@ mod tests {
     use super::*;
     use crate::storage::query::test_support::service_graph_with_user;
     use reddb_rql::ast::EdgeDirection;
-
     fn create_test_graph() -> Arc<GraphStore> {
         service_graph_with_user()
     }
-
     #[test]
     fn test_list_hosts() {
         let graph = create_test_graph();
         let executor = NaturalExecutor::new(graph);
-
         let (result, explanation) = executor.execute_with_explanation("list all hosts").unwrap();
         assert_eq!(result.records.len(), 2);
         assert!(explanation.contains("Intent: Find"));
     }
-
     #[test]
     fn test_find_services() {
         let graph = create_test_graph();
         let executor = NaturalExecutor::new(graph);
-
         let (result, explanation) = executor.execute_with_explanation("find services").unwrap();
         assert_eq!(result.records.len(), 2);
         assert!(explanation.contains("Service"));
     }
-
     #[test]
     fn test_count_hosts() {
         let graph = create_test_graph();
         let executor = NaturalExecutor::new(graph);
-
         let (result, _) = executor.execute_with_explanation("how many hosts").unwrap();
         assert_eq!(result.records.len(), 1);
         let count = result.records[0].get("count");
         assert!(count.is_some());
     }
-
     #[test]
     fn test_explanation_includes_rql() {
         let graph = create_test_graph();
         let executor = NaturalExecutor::new(graph);
-
         let (_, explanation) = executor
             .execute_with_explanation("find hosts with SSH")
             .unwrap();
         assert!(explanation.contains("Equivalent RQL:"));
         assert!(explanation.contains("MATCH"));
     }
-
     #[test]
     fn test_path_query() {
         let graph = create_test_graph();
         let executor = NaturalExecutor::new(graph);
-
         let (result, explanation) = executor
             .execute_with_explanation("path from host 10.0.0.1 to host 10.0.0.2")
             .unwrap();

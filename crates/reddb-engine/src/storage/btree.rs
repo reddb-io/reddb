@@ -142,7 +142,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
             SearchResult::NotFound(_) => Ok(None),
         }
     }
-
     pub fn contains(&mut self, key: &[u8]) -> BTreeResult<bool> {
         if !self.holds(key)? {
             self.leaf = self.tree.leaf_for(key)?;
@@ -152,7 +151,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
             None => false,
         })
     }
-
     pub fn has_prefix(&mut self, prefix: &[u8]) -> BTreeResult<bool> {
         if !self.holds(prefix)? {
             self.leaf = self.tree.leaf_for(prefix)?;
@@ -183,7 +181,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
             }
         }
     }
-
     fn holds(&mut self, key: &[u8]) -> BTreeResult<bool> {
         let ascends = key >= self.last.as_slice();
         self.last.clear();
@@ -302,7 +299,6 @@ impl<P: PageStore> BTreeCursor<P> {
                 .map(|_| RingBufferContext::bulk_read()),
         }
     }
-
     #[inline]
     fn read_cursor_page(&mut self, page_id: u32) -> Result<Page, PagerError> {
         match self.scan_ring.as_mut() {
@@ -310,12 +306,10 @@ impl<P: PageStore> BTreeCursor<P> {
             None => self.pager.read_page(page_id),
         }
     }
-
     pub(crate) fn with_immutable_leaves(mut self) -> Self {
         self.immutable = true;
         self
     }
-
     fn prepare_immutable_leaf(&mut self) -> BTreeResult<bool> {
         if self.leaf_page_id == 0 {
             return Ok(false);
@@ -364,7 +358,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.prefetched_next = false;
         Ok(true)
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn peek_key_with<T>(
         &mut self,
@@ -384,7 +377,6 @@ impl<P: PageStore> BTreeCursor<P> {
             read_leaf_cell_borrowed(&page, self.position)?.0,
         )))
     }
-
     pub fn peek_key(&mut self) -> BTreeResult<Option<Vec<u8>>> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -400,7 +392,6 @@ impl<P: PageStore> BTreeCursor<P> {
         };
         Ok(Some(read_leaf_cell(&page, self.position)?.0))
     }
-
     pub fn peek_fixed_key<const N: usize>(&mut self) -> BTreeResult<Option<Option<[u8; N]>>> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -416,7 +407,6 @@ impl<P: PageStore> BTreeCursor<P> {
         let key = read_leaf_cell_borrowed(&page, self.position)?.0;
         Ok(Some(key.try_into().ok()))
     }
-
     pub fn visit_next_borrowed<R>(
         &mut self,
         limit_bytes: usize,
@@ -457,7 +447,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position += 1;
         Ok(Some(result))
     }
-
     pub fn immutable_leaf_position(&mut self) -> BTreeResult<Option<(u32, usize, usize)>> {
         if !self.immutable {
             return Ok(None);
@@ -473,7 +462,6 @@ impl<P: PageStore> BTreeCursor<P> {
         );
         Ok(Some((self.leaf_page_id, cells, self.position)))
     }
-
     pub fn skip_next(&mut self) -> BTreeResult<bool> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -488,7 +476,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position += 1;
         Ok(true)
     }
-
     fn prepare_next_leaf(&mut self) -> BTreeResult<Option<Page>> {
         if self.leaf_page_id == 0 {
             return Ok(None);
@@ -522,18 +509,15 @@ impl<P: PageStore> BTreeCursor<P> {
         self.prefetched_next = false;
         Ok(Some(next_page))
     }
-
     pub fn next_with_budget(
         &mut self,
         limit_bytes: usize,
     ) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         self.next_impl(limit_bytes)
     }
-
     pub fn next(&mut self) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         self.next_impl(usize::MAX)
     }
-
     fn next_impl(&mut self, limit_bytes: usize) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if self.immutable {
             return self.next_immutable(limit_bytes);
@@ -663,7 +647,6 @@ impl<P: PageStore> BTreeCursor<P> {
                 BorrowedNextStep::NeedNextLeaf => {}
             }
         }
-
         let page = self.read_cursor_page(self.leaf_page_id)?;
         crate::bail_if!(
             page.page_type()? != PageType::BTreeLeaf,
@@ -693,12 +676,10 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(None);
         };
         let previous_high_key = leaf_high_key(&page)?;
-
         self.leaf_page_id = next_leaf;
         self.position = 0;
         self.prefetched_next = false;
         let page = next_page;
-
         let (key, stored) = read_leaf_cell_borrowed(&page, 0)?;
         if previous_high_key
             .as_ref()
@@ -713,7 +694,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position = 1;
         Ok(Some((key.to_vec(), value)))
     }
-
     fn next_immutable(&mut self, limit_bytes: usize) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if !self.prepare_immutable_leaf()? {
             return Ok(None);
@@ -731,19 +711,15 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position += 1;
         Ok(Some((key.to_vec(), value)))
     }
-
     pub fn peek(&self) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if self.leaf_page_id == 0 {
             return Ok(None);
         }
-
         let page = self.pager.read_page(self.leaf_page_id)?;
         let cell_count = page.cell_count() as usize;
-
         if self.position >= cell_count {
             return Ok(None);
         }
-
         let (key, stored) = read_leaf_cell(&page, self.position)?;
         let value = value_layout::decode(self.pager.as_ref(), &stored)?;
         Ok(Some((key, value)))
@@ -882,7 +858,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(keep_going)
     }
-
     pub fn collect_leaf_page_ids(&self) -> BTreeResult<Vec<u32>> {
         const MAX_TREE_DEPTH: usize = 64;
         let root_id = self.root_page_id();
@@ -952,7 +927,6 @@ impl<P: PageStore> BTree<P> {
             "B-tree depth exceeded safety limit while collecting leaves".into(),
         ))
     }
-
     pub fn visit_borrowed_leaf_pages(
         &self,
         all_leaf_ids: &[u32],
@@ -1135,18 +1109,15 @@ fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
     let cell_count = page.cell_count() as usize;
     let mut low = 0;
     let mut high = cell_count;
-
     while low < high {
         let mid = (low + high) / 2;
         let (cell_key, _) = read_leaf_cell_borrowed(page, mid)?;
-
         match cell_key.cmp(key) {
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
             Ordering::Equal => return Ok(SearchResult::Found(mid)),
         }
     }
-
     Ok(SearchResult::NotFound(low))
 }
 
@@ -1763,13 +1734,11 @@ fn read_interior_keys_children(page: &Page) -> BTreeResult<(Vec<Vec<u8>>, Vec<u3
     let cell_count = page.cell_count() as usize;
     let mut keys = Vec::with_capacity(cell_count);
     let mut children = Vec::with_capacity(cell_count + 1);
-
     for i in 0..cell_count {
         let (key, child) = read_interior_cell(page, i)?;
         keys.push(key);
         children.push(child);
     }
-
     if cell_count == 0 {
         let right_child = page.right_child();
         if right_child != 0 {
@@ -1778,7 +1747,6 @@ fn read_interior_keys_children(page: &Page) -> BTreeResult<(Vec<Vec<u8>>, Vec<u3
     } else {
         children.push(page.right_child());
     }
-
     Ok((keys, children))
 }
 
@@ -1787,14 +1755,12 @@ fn write_interior_entries(page: &mut Page, keys: &[Vec<u8>], children: &[u32]) -
         !keys.is_empty() && children.len() != keys.len() + 1,
         BTreeError::Corrupted("Interior keys/children length mismatch".into(),)
     );
-
     clear_interior_cells(page);
     if keys.is_empty() {
         let right_child = children.first().copied().unwrap_or(0);
         page.set_right_child(right_child);
         return Ok(());
     }
-
     for (i, key) in keys.iter().enumerate() {
         let cell_size = 2 + key.len() + 4;
         let cells_start = interior_cells_start(page);

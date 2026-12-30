@@ -47,7 +47,6 @@ impl LiveClusterCoordinator {
             }
         }
     }
-
     pub(crate) fn describe_topology(
         &self,
         object: &mut Object,
@@ -90,7 +89,6 @@ impl LiveClusterCoordinator {
             }),
         );
     }
-
     pub(crate) fn describe_members(self: &Arc<Self>, object: &mut Object) {
         object.insert("node_id".into(), Value::String(self.config.node_id.clone()));
         object.insert(

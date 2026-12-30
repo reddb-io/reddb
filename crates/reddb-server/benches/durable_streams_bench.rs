@@ -37,7 +37,6 @@ impl BenchRow {
             self.events as f64 / secs
         }
     }
-
     fn payload_mib_per_sec(&self) -> f64 {
         let secs = self.elapsed.as_secs_f64();
         if secs <= 0.0 {
@@ -111,7 +110,6 @@ async fn connect_redwire(addr: SocketAddr) -> TcpStream {
     write_frame_async(&mut s, &hello).await.expect("send hello");
     let ack = read_frame_async(&mut s).await.expect("hello ack");
     assert_eq!(ack.kind, MessageKind::HelloAck);
-
     let auth = build_request_frame(
         2,
         MessageKind::AuthResponse,
@@ -138,7 +136,6 @@ fn bench_sql_append_single(persistent: bool, count: usize) -> BenchRow {
         dir_path = None;
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt")
     };
-
     exec(&rt, "CREATE STREAM s_sql_1 PARTITIONS 4");
     let payload = json_payload_256(0);
     let payload_bytes = payload.len();
@@ -146,7 +143,6 @@ fn bench_sql_append_single(persistent: bool, count: usize) -> BenchRow {
     for _ in 0..20 {
         exec(&rt, &sql);
     }
-
     let before_bytes = dir_path.as_deref().map(dir_disk_bytes);
     let mut lats = Vec::with_capacity(count);
     let start = Instant::now();
@@ -192,14 +188,12 @@ fn bench_sql_append_batch(persistent: bool, batches: usize, batch_size: usize) -
         dir_path = None;
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt")
     };
-
     exec(&rt, "CREATE STREAM s_sql_b PARTITIONS 4");
     let one = json_payload_256(7);
     let payload_bytes = one.len();
     let items: Vec<String> = (0..batch_size).map(|_| one.clone()).collect();
     let sql = format!("STREAM APPEND BATCH s_sql_b ({})", items.join(", "));
     exec(&rt, &sql);
-
     let before_bytes = dir_path.as_deref().map(dir_disk_bytes);
     let mut lats = Vec::with_capacity(batches);
     let start = Instant::now();
@@ -327,11 +321,9 @@ fn bench_table_left_join_stream(customers: usize, matched: usize, iters: usize) 
             ),
         );
     }
-
     let join_sql = "SELECT c.id AS id, c.email AS email FROM bench_customers c LEFT JOIN bench_email_stream e ON c.id = e.customer_id WHERE e.customer_id IS NULL";
     let expected_missing = customers - matched;
     assert_eq!(exec(&rt, join_sql), expected_missing);
-
     let mut lats = Vec::with_capacity(iters);
     let start = Instant::now();
     for _ in 0..iters {
@@ -379,18 +371,14 @@ async fn bench_redwire_append(
         dir_path = None;
         Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"))
     };
-
     exec(&rt, "CREATE STREAM rw_s PARTITIONS 4");
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let rt_srv = Arc::clone(&rt);
     let server = tokio::spawn(async move {
         let _ = start_redwire_listener_on(listener, rt_srv).await;
     });
-
     let mut client = connect_redwire(addr).await;
-
     let entries: Vec<StreamAppendEntryWire> = (0..batch_size)
         .map(|i| StreamAppendEntryWire {
             partition: Some((i % 4) as u32),
@@ -413,7 +401,6 @@ async fn bench_redwire_append(
         let r = read_frame_async(&mut client).await.expect("read");
         assert_eq!(r.kind, MessageKind::BulkOk);
     }
-
     let before_bytes = dir_path.as_deref().map(dir_disk_bytes);
     let mut lats = Vec::with_capacity(batches);
     let start = Instant::now();
@@ -438,7 +425,6 @@ async fn bench_redwire_append(
         let b1 = dir_path.as_deref().map_or(b0, dir_disk_bytes);
         b1.saturating_sub(b0) as f64 / total_events as f64
     });
-
     server.abort();
     let (p50_us, p95_us, p99_us) = percentiles_us(&mut lats);
     BenchRow {
@@ -457,14 +443,12 @@ async fn bench_redwire_append(
 async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize) -> Vec<BenchRow> {
     let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
     exec(&rt, "CREATE STREAM rw_read_s PARTITIONS 1");
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let rt_srv = Arc::clone(&rt);
     let server = tokio::spawn(async move {
         let _ = start_redwire_listener_on(listener, rt_srv).await;
     });
-
     let mut client = connect_redwire(addr).await;
     let batch_size = 500usize;
     let raw = vec![0xABu8; payload_bytes];
@@ -546,7 +530,6 @@ async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize)
         .expect("send sub");
     let open = read_frame_async(&mut sub_client).await.expect("open ack");
     assert_eq!(open.kind, MessageKind::OpenAck);
-
     let mut push_batch_lats = Vec::new();
     let mut pushed_total = 0usize;
     let mut last_tick = Instant::now();
@@ -599,12 +582,10 @@ async fn bench_redwire_fetch_and_push(total_events: usize, payload_bytes: usize)
     }
     let live_elapsed = live_start.elapsed();
     let (lp50, lp95, lp99) = percentiles_us(&mut live_lats);
-
     let cancel =
         build_stream_frame(9_999, 7, MessageKind::StreamCancel, b"{}".to_vec()).expect("cancel");
     let _ = write_frame_async(&mut sub_client, &cancel).await;
     server.abort();
-
     vec![
         BenchRow {
             name: "redwire_fetch_pull_500_256B",
@@ -684,7 +665,6 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-
     let mut rows = Vec::new();
     rows.push(bench_sql_append_single(false, 2_000));
     rows.push(bench_sql_append_batch(false, 100, 100));
@@ -694,7 +674,6 @@ fn main() {
     let blob_256 = vec![0x5Au8; 256];
     let blob_1024 = vec![0x5Au8; 1_024];
     let vec_128 = vector_f32_128();
-
     rows.push(rt.block_on(bench_redwire_append(
         "redwire_bin_append_1_256B",
         false,
@@ -754,6 +733,5 @@ fn main() {
         1_024,
         || BinaryStreamPayload::Bytes(blob_1024.clone()),
     )));
-
     print_table(&rows);
 }

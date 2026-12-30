@@ -32,16 +32,13 @@ fn write_compressed_native_bytes_oneshot(
 #[cfg(not(target_family = "wasm"))]
 fn write_compressed_native_bytes(buf: &mut Vec<u8>, compressed_tag: u8, src: &[u8]) -> bool {
     use std::cell::RefCell;
-
     struct TlsZstdState {
         compressor: zstd::bulk::Compressor<'static>,
         scratch: Vec<u8>,
     }
-
     thread_local! {
         static TLS_ZSTD: RefCell<Option<TlsZstdState>> = const { RefCell::new(None) };
     }
-
     TLS_ZSTD.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return write_compressed_native_bytes_oneshot(buf, compressed_tag, src);
@@ -203,7 +200,6 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         self.reference_names = names;
         self
     }
-
     pub fn reserve_bytes(&mut self, bytes: usize) -> RdbFileResult<()> {
         match self.budget.as_mut() {
             Some(budget) => budget.charge(bytes),
@@ -739,7 +735,6 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
 
 pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
     use std::net::IpAddr;
-
     match value {
         Value::Null => buf.push(0),
         Value::Boolean(b) => {
@@ -1068,7 +1063,6 @@ mod skip_and_project_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
-
     #[test]
     fn native_vector_checks_budget_and_preserves_bits_and_cursor() {
         let words = [0_u32, 0x8000_0000, 1, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234];
@@ -1107,7 +1101,6 @@ mod skip_and_project_tests {
             }
         }
     }
-
     #[test]
     fn skip_value_matches_full_decode_position_for_every_variant() {
         let mut writer = StorageValueWriter::default();
@@ -1197,7 +1190,6 @@ mod skip_and_project_tests {
                 reddb_types::CronSchedule::parse("0 * * * *", "UTC").unwrap(),
             )),
         ];
-
         let mut raw_buf = Vec::new();
         let mut compact_buf = Vec::new();
         for v in &samples {
@@ -1205,7 +1197,6 @@ mod skip_and_project_tests {
             writer.write(&mut compact_buf, v);
         }
         let ref_names = writer.names();
-
         for (label, buf, names) in [
             ("raw", &raw_buf, &[][..]),
             ("compact", &compact_buf, ref_names),
@@ -1220,13 +1211,11 @@ mod skip_and_project_tests {
                     .value()
                     .unwrap_or_else(|e| panic!("{label} {i} {e}"));
                 assert_eq!(&decoded, expected);
-
                 NativeReader::new(buf, &mut pos_skip)
                     .with_reference_names(names)
                     .skip_value()
                     .unwrap_or_else(|e| panic!("{label} {i} {e}"));
                 assert_eq!(pos_skip, pos_read);
-
                 let got_f64 = NativeReader::new(buf, &mut pos_f64)
                     .with_reference_names(names)
                     .read_aggregate_f64()
@@ -1242,7 +1231,6 @@ mod skip_and_project_tests {
                     _ => None,
                 };
                 assert_eq!(got_f64, exp_f64);
-
                 let got_grp = NativeReader::new(buf, &mut pos_grp)
                     .with_reference_names(names)
                     .read_borrowed_group_value()
@@ -1265,7 +1253,6 @@ mod skip_and_project_tests {
             assert_eq!(pos_skip, buf.len());
         }
     }
-
     #[test]
     fn b114a_tls_zstd_level3_compressor_byte_for_byte_identical_across_1500_payloads() {
         fn oneshot_encode(value: &Value) -> Vec<u8> {
@@ -1295,7 +1282,6 @@ mod skip_and_project_tests {
             }
             out
         }
-
         fn build_payload(seed: usize) -> Value {
             let sizes = [0, 32, 2047, 2048, 2049, 4096, 8192, 16384];
             let len = if seed == 777 {
@@ -1353,7 +1339,6 @@ mod skip_and_project_tests {
                 }
             }
         }
-
         let mut compressed_hits = 0usize;
         let mut uncompressed_hits = 0usize;
         for seed in 0..1_500usize {
@@ -1389,7 +1374,6 @@ mod skip_and_project_tests {
             }
         });
     }
-
     #[test]
     fn skip_value_matches_read_native_value_for_zstd_4kib_and_deep_arrays() {
         let large_text =
@@ -1461,7 +1445,6 @@ mod skip_and_project_tests {
             Value::DocRef(Arc::from("docs"), 11),
             Value::DocRef(Arc::from("docs"), u64::MAX),
         ];
-
         let mut writer = StorageValueWriter::default();
         let mut raw_buf = Vec::new();
         let mut compact_buf = Vec::new();
@@ -1470,7 +1453,6 @@ mod skip_and_project_tests {
             writer.write(&mut compact_buf, value);
         }
         let ref_names = writer.names();
-
         for (label, buf, names) in [
             ("raw", &raw_buf, &[][..]),
             ("compact", &compact_buf, ref_names),
@@ -1485,13 +1467,11 @@ mod skip_and_project_tests {
                     .value()
                     .unwrap_or_else(|e| panic!("{label} {idx} {e}"));
                 assert_eq!(&decoded, expected);
-
                 NativeReader::new(buf, &mut pos_skip)
                     .with_reference_names(names)
                     .skip_value()
                     .unwrap_or_else(|e| panic!("{label} {idx} {e}"));
                 assert_eq!(pos_skip, pos_read);
-
                 let skipped_tag = NativeReader::new(buf, &mut pos_skip_tag)
                     .with_reference_names(names)
                     .skip_value_and_tag()
@@ -1504,7 +1484,6 @@ mod skip_and_project_tests {
             assert_eq!(pos_skip_tag, buf.len());
         }
     }
-
     #[test]
     fn skip_value_matches_compact_inline_reference_tags() {
         for tag in 0xd6_u8..=0xd8_u8 {
@@ -1526,7 +1505,6 @@ mod skip_and_project_tests {
             assert_eq!(pos_skip, inline_ref.len());
         }
     }
-
     #[test]
     fn skip_value_never_decompresses_zstd_payloads() {
         for compressed_tag in [0x85_u8, 0x86_u8] {
@@ -1537,23 +1515,19 @@ mod skip_and_project_tests {
             buf.extend_from_slice(&garbage);
             let sentinel_offset = buf.len();
             write_native_value(&mut buf, &Value::Integer(42));
-
             let mut read_pos = 0usize;
             assert!(NativeReader::new(&buf, &mut read_pos).value().is_err());
-
             let mut skip_pos = 0usize;
             let tag = NativeReader::new(&buf, &mut skip_pos)
                 .skip_value_and_tag()
                 .expect("");
             assert_eq!(tag, compressed_tag);
             assert_eq!(skip_pos, sentinel_offset);
-
             let sentinel = NativeReader::new(&buf, &mut skip_pos).value().expect("");
             assert_eq!(sentinel, Value::Integer(42));
             assert_eq!(skip_pos, buf.len());
         }
     }
-
     #[test]
     fn skip_value_enforces_nesting_limit_and_rejects_truncation() {
         let max_depth =

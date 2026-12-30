@@ -67,7 +67,6 @@ impl HttpConnectionLimiter {
     pub fn new(cap: usize) -> Self {
         Self::with_clock(cap, Arc::new(SystemMonotonicClock::new()))
     }
-
     pub fn with_clock(cap: usize, clock: Arc<dyn MonotonicClock>) -> Self {
         assert!(cap > 0, "HttpConnectionLimiter cap must be positive");
         let base = clock.now_nanos();
@@ -81,7 +80,6 @@ impl HttpConnectionLimiter {
             }),
         }
     }
-
     pub fn with_default_cap() -> Self {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -89,15 +87,12 @@ impl HttpConnectionLimiter {
         let cap = (2 * cores).clamp(8, 256);
         Self::new(cap)
     }
-
     pub fn cap(&self) -> usize {
         self.inner.cap
     }
-
     pub fn current(&self) -> usize {
         self.inner.in_use.load(Ordering::Relaxed)
     }
-
     pub fn try_acquire(&self) -> Option<HttpConnectionPermit> {
         let mut observed = self.inner.in_use.load(Ordering::Relaxed);
         loop {
@@ -120,11 +115,9 @@ impl HttpConnectionLimiter {
             }
         }
     }
-
     pub fn rejected_since_last_observe(&self) -> u64 {
         self.inner.rejected.load(Ordering::Relaxed)
     }
-
     pub fn observe(&self) -> LimiterObservation {
         let now = self.inner.clock.now_nanos();
         let last = self.inner.last_observe_nanos.swap(now, Ordering::Relaxed);
@@ -158,7 +151,6 @@ impl HandlerDeadline {
             deadline_nanos,
         }
     }
-
     pub fn expired(&self) -> bool {
         self.clock.now_nanos() >= self.deadline_nanos
     }
@@ -174,35 +166,29 @@ mod tests {
     struct FakeClock {
         nanos: AtomicU64,
     }
-
     impl FakeClock {
         fn advance(&self, d: Duration) {
             self.nanos.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
         }
     }
-
     impl MonotonicClock for FakeClock {
         fn now_nanos(&self) -> u64 {
             self.nanos.load(Ordering::Relaxed)
         }
     }
-
     #[test]
     fn cap_and_current_track_observed_state() {
         let limiter = HttpConnectionLimiter::new(3);
         assert_eq!(limiter.cap(), 3);
         assert_eq!(limiter.current(), 0);
-
         let p1 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 1);
         let p2 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 2);
         let p3 = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 3);
-
         assert!(limiter.try_acquire().is_none());
         assert_eq!(limiter.current(), 3);
-
         drop(p2);
         assert_eq!(limiter.current(), 2);
         let p4 = limiter.try_acquire().expect("");
@@ -210,7 +196,6 @@ mod tests {
         drop((p1, p3, p4));
         assert_eq!(limiter.current(), 0);
     }
-
     #[test]
     fn permit_drop_restores_capacity() {
         let limiter = HttpConnectionLimiter::new(1);
@@ -222,7 +207,6 @@ mod tests {
         let _p = limiter.try_acquire().expect("");
         assert_eq!(limiter.current(), 1);
     }
-
     #[test]
     fn cap_enforced_under_thread_storm_no_over_issue() {
         let cap = 8;
@@ -232,7 +216,6 @@ mod tests {
         let max_seen = Arc::new(AtomicUsize::new(0));
         let permits: Arc<std::sync::Mutex<Vec<HttpConnectionPermit>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
-
         let mut handles = Vec::new();
         for _ in 0..64 {
             let l = limiter.clone();
@@ -255,16 +238,13 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-
         assert_eq!(success.load(Ordering::Relaxed), cap);
         assert_eq!(denied.load(Ordering::Relaxed), 64 - cap);
         assert!(max_seen.load(Ordering::Relaxed) <= cap);
         assert_eq!(limiter.current(), cap);
-
         permits.lock().unwrap().clear();
         assert_eq!(limiter.current(), 0);
     }
-
     #[test]
     fn clone_shares_state() {
         let a = HttpConnectionLimiter::new(2);
@@ -273,19 +253,16 @@ mod tests {
         assert_eq!(b.current(), 1);
         assert_eq!(b.cap(), 2);
     }
-
     #[test]
     fn default_cap_in_bounds() {
         let limiter = HttpConnectionLimiter::with_default_cap();
         assert!(limiter.cap() >= 8);
         assert!(limiter.cap() <= 256);
     }
-
     #[test]
     fn rejected_accumulates_within_window_and_resets_on_observe() {
         let limiter = HttpConnectionLimiter::new(1);
         let _held = limiter.try_acquire().expect("");
-
         assert_eq!(limiter.rejected_since_last_observe(), 0);
         for expected in 1..=4 {
             assert!(limiter.try_acquire().is_none());
@@ -298,7 +275,6 @@ mod tests {
         assert_eq!(limiter.observe().rejected, 1);
         assert_eq!(limiter.observe().rejected, 0);
     }
-
     #[test]
     fn fake_clock_rejection_rate_derivation() {
         let clock = Arc::new(FakeClock::default());
@@ -320,7 +296,6 @@ mod tests {
         assert_eq!(obs.rejected, 3);
         assert!((obs.rejections_per_sec - 6.0).abs() < 1e-9);
     }
-
     #[test]
     fn observe_with_zero_elapsed_reports_zero_rate_not_nan() {
         let clock = Arc::new(FakeClock::default());
@@ -332,7 +307,6 @@ mod tests {
         assert_eq!(obs.rejected, 1);
         assert_eq!(obs.rejections_per_sec, 0.0);
     }
-
     #[test]
     fn handler_deadline_not_expired_before_timeout() {
         let clock = Arc::new(FakeClock::default());
@@ -341,7 +315,6 @@ mod tests {
         clock.advance(Duration::from_millis(199));
         assert!(!deadline.expired());
     }
-
     #[test]
     fn handler_deadline_expires_at_and_after_timeout() {
         let clock = Arc::new(FakeClock::default());
@@ -351,7 +324,6 @@ mod tests {
         clock.advance(Duration::from_secs(5));
         assert!(deadline.expired());
     }
-
     #[test]
     fn handler_deadline_arm_saturates_without_wrapping() {
         #[derive(Debug)]

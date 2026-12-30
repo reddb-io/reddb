@@ -27,7 +27,6 @@ fn as_of_commit_resolves_to_commit_root_xid() {
     let rt = rt();
     let c1 = commit(&rt, 1, "c1");
     let c2 = commit(&rt, 1, "c2");
-
     let x1 = vcs(&rt)
         .resolve_as_of(AsOfSpec::Commit(c1.clone()))
         .expect("");
@@ -80,9 +79,7 @@ fn as_of_commit_table_scan_reads_snapshot_visible_row_version() {
     rt.exec("ALTER TABLE asof_accounts SET VERSIONED = true");
     rt.exec("INSERT INTO asof_accounts (id, status, marker) VALUES (1, 'old', 'stable')");
     let before_update = commit(&rt, 51301, "before update");
-
     rt.exec("UPDATE asof_accounts SET status = 'new' WHERE id = 1");
-
     assert_eq!(
         single_text(
             &rt,
@@ -117,7 +114,6 @@ fn as_of_branch_after_checkout_divergent_history() {
         })
         .unwrap();
     let side_head = commit(&rt, 1, "side-1");
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -133,7 +129,6 @@ fn as_of_branch_after_checkout_divergent_history() {
         .resolve_as_of(AsOfSpec::Branch("main".to_string()))
         .unwrap();
     assert_ne!(side_xid, main_xid);
-
     let by_hash_side = vcs(&rt).resolve_as_of(AsOfSpec::Commit(side_head)).unwrap();
     let by_hash_main = vcs(&rt).resolve_as_of(AsOfSpec::Commit(main_head)).unwrap();
     assert_eq!(by_hash_side, side_xid);

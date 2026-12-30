@@ -197,15 +197,12 @@ mod tests {
     use crate::auth::{AuthConfig, Role, UserId};
     use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
     use reddb_rql::ast::ConfigCommand;
-
     type User = (&'static str, Option<&'static str>, Role);
-
     const ANN: User = ("ann", Some("acme"), Role::Write);
     const VIC: User = ("vic", Some("victim"), Role::Write);
     const CHIEF: User = ("chief", Some("acme"), Role::Admin);
     const PLAIN: User = ("plain", None, Role::Write);
     const ROOT: User = ("root", None, Role::Admin);
-
     fn act<T>((user, tenant, role): User, work: impl FnOnce() -> T) -> T {
         let bundle = SnapshotBundle {
             auth: Some((user.to_string(), role)),
@@ -216,7 +213,6 @@ mod tests {
         };
         with_snapshot_bundle(&bundle, work)
     }
-
     fn text(result: &RuntimeQueryResult) -> String {
         let mut values = Vec::new();
         for record in &result.result.records {
@@ -232,18 +228,15 @@ mod tests {
         }
         values.join(" ")
     }
-
     fn run(runtime: &RedDBRuntime, user: User, statement: &str) -> Result<String, String> {
         act(user, || runtime.execute_query(statement))
             .map(|result| text(&result))
             .map_err(|error| error.to_string())
     }
-
     fn ok(runtime: &RedDBRuntime, user: User, statement: &str) -> String {
         run(runtime, user, statement)
             .unwrap_or_else(|error| panic!("{}: {statement}: {error}", user.0))
     }
-
     fn install_auth(runtime: &RedDBRuntime, policies: bool) {
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (user, tenant, role) in [ANN, VIC, CHIEF, PLAIN, ROOT] {
@@ -265,7 +258,6 @@ mod tests {
         }
         runtime.set_auth_store(auth);
     }
-
     #[test]
     fn state_is_told_from_settings() {
         for key in [
@@ -343,7 +335,6 @@ mod tests {
             assert!(names_engine_objects(key, Some(&value)));
         }
     }
-
     fn write_attempts(runtime: &RedDBRuntime, user: User, key: &str) -> Vec<Result<(), String>> {
         let mut outcomes = Vec::new();
         let name = match key.rsplit_once('.') {
@@ -406,14 +397,12 @@ mod tests {
         }
         outcomes
     }
-
     fn assert_refused(runtime: &RedDBRuntime, user: User, key: &str) {
         for (attempt, outcome) in write_attempts(runtime, user, key).into_iter().enumerate() {
             let error = outcome.expect_err(key);
             assert!(error.contains("engine state"));
         }
     }
-
     #[test]
     fn config_writes_leave_row_security_and_tenancy_alone() {
         for policies in [true, false] {
@@ -457,7 +446,6 @@ mod tests {
                 );
             }
             check(&runtime, "before");
-
             let keys = [
                 "rls.enabled.own_notes",
                 "rls.required.own_notes",
@@ -473,7 +461,6 @@ mod tests {
                 }
             }
             assert_eq!(stored(&runtime), before);
-
             runtime.checkpoint().expect("");
             drop(runtime);
             let runtime = open();
@@ -489,7 +476,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn bootstrap_replication_and_archive_state_stay_with_the_engine() {
         let dir = tempfile::tempdir().expect("");
@@ -537,7 +523,6 @@ mod tests {
         drop(store);
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open();
         let mut keys: Vec<&str> = NODE_STATE.to_vec();
         keys.extend([
@@ -575,7 +560,6 @@ mod tests {
         assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 6);
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open();
         assert_eq!(runtime.config_u64("replication.last_applied_lsn", 0), 6);
         assert_eq!(
@@ -592,7 +576,6 @@ mod tests {
         }
         assert!(ok(&runtime, ROOT, "SHOW CONFIG").contains("system.bootstrap.completed"));
     }
-
     #[test]
     fn managed_settings_stay_managed_after_a_restart() {
         use crate::cli::bootstrap_manifest::{apply_manifest_file, rehydrate_manifest_registry};
@@ -644,14 +627,12 @@ mod tests {
         }
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open();
         assert_eq!(runtime.db().store().get_config(LIST), list);
         rehydrate_manifest_registry(&runtime, &runtime.config_registry()).expect("");
         runtime.set_auth_store(auth);
         assert_managed(&runtime);
     }
-
     #[test]
     fn a_guessed_schema_name_is_not_confirmed() {
         let runtime = RedDBRuntime::mem();
@@ -699,7 +680,6 @@ mod tests {
             assert_ne!(read(ROOT, form, "zzhid_schema"), missing);
         }
     }
-
     #[test]
     fn only_the_schema_statements_change_schema_names() {
         let runtime = RedDBRuntime::mem();
@@ -722,7 +702,6 @@ mod tests {
             ok(&runtime, ROOT, "DROP SCHEMA IF EXISTS free");
         }
     }
-
     #[test]
     fn only_a_platform_administrator_publishes_collections() {
         let runtime = RedDBRuntime::mem();
@@ -735,7 +714,6 @@ mod tests {
         ok(&runtime, ROOT, "SET CONFIG rest.resources = '{}'");
         ok(&runtime, PLAIN, "SET CONFIG app.flag = true");
     }
-
     #[test]
     fn a_tenant_writes_no_setting_of_the_server() {
         let runtime = RedDBRuntime::mem();
@@ -801,7 +779,6 @@ mod tests {
             ok(&runtime, user, "SET CONFIG control_events.retention = '9h'");
         }
     }
-
     #[test]
     fn search_leaves_out_system_collections_for_a_tenant_administrator() {
         for policies in [false, true] {
@@ -821,7 +798,6 @@ mod tests {
             assert_eq!(system(CHIEF), 0);
         }
     }
-
     #[test]
     fn config_readers_do_not_describe_collections() {
         let runtime = RedDBRuntime::mem();
@@ -896,7 +872,6 @@ mod tests {
         ] {
             assert!(keys.iter().any(|key| key.starts_with(family)));
         }
-
         let list = ConfigCommand::List {
             collection: "red.config".into(),
             prefix: None,

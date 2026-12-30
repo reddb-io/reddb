@@ -91,7 +91,6 @@ fn retention_replay_journey(directory: &Path) {
         });
         assert_eq!(spool.current_lsn(), 192);
         drop(spool);
-
         let cold = LogicalWalSpool::open(&path).expect("");
         let retained = cold.read_since(1, 512).expect("");
         assert_eq!(
@@ -112,7 +111,6 @@ fn retention_replay_journey(directory: &Path) {
         );
         recovered_records = cold.read_since(1, 512).expect("");
     }
-
     eprintln!("retention replay: checkpointing replica at its retention pin");
     let replica_path = directory.join("replica.rdb");
     let options = RedDBOptions::persistent(&replica_path);

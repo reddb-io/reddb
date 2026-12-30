@@ -310,11 +310,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn fixture_json(text: &str) -> Json {
         reddb::json::from_str(text).expect("")
     }
-
     fn input() -> Json {
         fixture_json(
             r#"{"format":"reddb.operator-bootstrap.v1","user_collections":[],"policies":[],
@@ -322,7 +320,6 @@ mod tests {
             "indexes":[],"config":[{"key":"fixture.integer","value":1699999999999999999}],"control_events":[]}"#,
         )
     }
-
     #[test]
     fn preserves_large_integer_values_without_float_conversion() {
         let input = input();
@@ -333,7 +330,6 @@ mod tests {
             Some(&reddb_types::Value::Integer(1699999999999999999))
         );
     }
-
     #[test]
     fn imports_complete_vault_typed_config_audit_and_empty_registry_index_then_reopens(
     ) -> Result<()> {
@@ -415,7 +411,6 @@ mod tests {
         restored_auth.authenticate("fixture_admin", "fixture-password-is-private")?;
         Ok(())
     }
-
     #[test]
     fn refuses_hidden_nonempty_native_state_before_creating_destination() {
         let mut input = input();

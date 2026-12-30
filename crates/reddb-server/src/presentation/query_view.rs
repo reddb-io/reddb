@@ -11,7 +11,6 @@ pub(crate) fn search_selection_json(
     let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
     let has_filter = entity_types.is_some() || capabilities.is_some();
-
     let mut object = Map::new();
     object.insert(
         "scope".to_string(),
@@ -71,14 +70,11 @@ pub(crate) fn filter_query_records<'a>(
                 .map(|value| value.to_lowercase())
                 .collect::<Vec<_>>()
         });
-
     if entity_types.is_none() && capabilities.is_none() {
         return Cow::Borrowed(records);
     }
-
     let entity_types = entity_types.as_deref();
     let capabilities = capabilities.as_deref();
-
     Cow::Owned(
         records
             .iter()
@@ -93,13 +89,11 @@ pub(crate) fn filter_query_records<'a>(
                             .unwrap_or("")
                     })
                     .to_lowercase();
-
                 let entity_capabilities = record
                     .get("red_capabilities")
                     .and_then(Value::as_text)
                     .map(record_capability_tokens)
                     .unwrap_or_default();
-
                 let entity_type_ok = entity_types.is_none_or(|types| {
                     !types.is_empty() && types.iter().any(|expected| expected == &entity_type)
                 });
@@ -108,7 +102,6 @@ pub(crate) fn filter_query_records<'a>(
                         .iter()
                         .any(|target| entity_capabilities.iter().any(|value| value == target))
                 });
-
                 entity_type_ok && capability_ok
             })
             .cloned()
@@ -127,7 +120,6 @@ fn record_capability_tokens(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::storage::no_malloc_hot_paths::measure_allocations;
-
     fn record(id: i64, kind: &str, capabilities: &str) -> UnifiedRecord {
         let mut record = UnifiedRecord::new();
         record.set("id", Value::Integer(id));
@@ -136,7 +128,6 @@ mod tests {
         record.set("nested", Value::Array(vec![Value::Integer(id)]));
         record
     }
-
     #[test]
     fn unfiltered_selection_borrows_records_including_empty_filters() {
         let records = vec![record(1, "table", "kv")];
@@ -146,7 +137,6 @@ mod tests {
             assert_eq!(selected.as_ptr(), records.as_ptr());
         }
     }
-
     #[test]
     fn filtered_selection_preserves_case_fallback_order_and_nested_values() {
         let records = vec![
@@ -176,7 +166,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn resumable_sort_owns_only_when_mutating_and_keeps_source_order() {
         let records = vec![record(2, "table", "kv"), record(1, "table", "kv")];
@@ -190,7 +179,6 @@ mod tests {
         assert_eq!(selected[0].get("id"), Some(&Value::Integer(1)));
         assert_eq!(records[0].get("id"), Some(&Value::Integer(2)));
     }
-
     #[test]
     fn unfiltered_query_selection_allocates_nothing() {
         use crate::presentation::query_view::filter_query_records;

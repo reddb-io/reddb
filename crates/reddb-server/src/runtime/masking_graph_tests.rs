@@ -232,7 +232,6 @@ fn a_shortest_path_shows_the_mask() {
             guess("admin", Role::Admin, "link@example.com"),
             guess("admin", Role::Admin, "nothing@example.com")
         );
-
         let sql = format!(
             "GRAPH SHORTEST_PATH '{source}' TO '{target}' ALGORITHM {algorithm} DIRECTION outgoing"
         );

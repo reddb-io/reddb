@@ -101,7 +101,6 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
         let root = std::env::var(CHILD_ROOT).expect("").parse().expect("");
         child(Path::new(&path), root);
     }
-
     let fixture = Fixture::new();
     let path = fixture.0.join("cycle.rdb");
     let pager = open(&path, true);
@@ -112,7 +111,6 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
     let root = tree.root_page_id();
     drop(tree);
     drop(pager);
-
     let pager = open(&path, false);
     let recovered = BTree::with_root(Arc::clone(&pager), root);
     assert_eq!(
@@ -120,7 +118,6 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
         Some(value.clone())
     );
     drop(recovered);
-
     let (page_id, mut page) = (FIRST_ALLOCATABLE_PAGE..pager.page_count().expect(""))
         .filter_map(|page_id| pager.read_page(page_id).ok().map(|page| (page_id, page)))
         .find(|(_, page)| {
@@ -136,6 +133,5 @@ fn checksum_valid_overflow_cycle_terminates_with_corruption_error() {
     pager.write_page(page_id, page).expect("");
     pager.sync().expect("");
     drop(pager);
-
     run_child(&path, root);
 }

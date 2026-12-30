@@ -17,7 +17,6 @@ impl PageOwnershipRecord {
     pub fn epoch(self) -> u64 {
         self.fields().1
     }
-
     fn fields(self) -> (u8, u64, u32) {
         match self {
             Self::Begin { epoch } => (1, epoch, 0),
@@ -107,7 +106,6 @@ pub fn recovery_plan(
     let published = catalog_epoch == pending.epoch;
     let mut release = std::collections::BTreeSet::new();
     let mut preserve = std::collections::BTreeSet::new();
-
     for &page in &pending.reserved_pages {
         crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
@@ -203,7 +201,6 @@ pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn records_round_trip_and_reject_every_truncated_prefix() {
         for record in [
@@ -234,7 +231,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn invalid_epochs_and_reserved_page_zero_are_rejected() {
         assert!(encode(PageOwnershipRecord::Begin { epoch: 0 }).is_err());
@@ -254,7 +250,6 @@ mod tests {
         })
         .is_err());
     }
-
     #[test]
     fn journal_recovers_unfinished_epoch_and_rejects_invalid_sequence() {
         let bytes = |records: &[PageOwnershipRecord]| {
@@ -299,7 +294,6 @@ mod tests {
         partial.pop();
         assert!(pending_epoch(&partial).is_err());
     }
-
     #[test]
     fn recovery_plan_uses_catalog_epoch_and_preserves_published_reservations() {
         let pending = PendingOwnershipEpoch {
@@ -312,7 +306,6 @@ mod tests {
         assert_eq!(before.release, [70, 71, 72]);
         assert!(before.preserve.is_empty());
         assert!(recovery_plan(&pending, 7, 67, 100).is_err());
-
         let mut published = pending.clone();
         published.reserved_pages.remove(&120);
         let after = recovery_plan(&published, 7, 67, 100).expect("");

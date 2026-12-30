@@ -31,7 +31,6 @@ impl Head {
         head.checksum = head.checksum();
         head
     }
-
     fn checksum(&self) -> u32 {
         let mut hash = crc32fast::Hasher::new();
         hash.update(&self.format_version.to_le_bytes());
@@ -40,7 +39,6 @@ impl Head {
         hash.update(self.epoch.as_bytes());
         hash.finalize()
     }
-
     pub fn decode(bytes: &[u8]) -> io::Result<Option<Self>> {
         let value: Value = serde_json::from_slice(bytes).map_err(invalid_data)?;
         if value.get("format_version").and_then(Value::as_u64) != Some(2) {
@@ -99,7 +97,6 @@ impl<F: VfsFile> Replay<F> {
             last_was_generation: false,
         })
     }
-
     pub fn resume(mut file: F, head: &Head, cached: Option<&CachedManifest>) -> io::Result<Self> {
         if let Some(cached) = cached {
             if let Some(previous) = Head::decode(&cached.head)? {
@@ -127,7 +124,6 @@ impl<F: VfsFile> Replay<F> {
         }
         Self::new(file, head.length)
     }
-
     pub fn step(&mut self, budget: usize) -> io::Result<usize> {
         let mut total = 0;
         while self.remaining > 0 && total < budget {
@@ -174,7 +170,6 @@ impl<F: VfsFile> Replay<F> {
         }
         Ok(total)
     }
-
     fn apply(&mut self, record: Record) -> io::Result<()> {
         self.last_was_generation = matches!(record, Record::Generation(_));
         match record {
@@ -227,11 +222,9 @@ impl<F: VfsFile> Replay<F> {
         }
         Ok(())
     }
-
     pub fn complete(&self) -> bool {
         self.remaining == 0
     }
-
     pub fn finish(mut self, head: &Head) -> io::Result<Manifest> {
         if !self.complete()
             || !self.frame.is_empty()

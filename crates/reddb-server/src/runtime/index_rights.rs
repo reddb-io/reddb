@@ -16,12 +16,10 @@ impl RedDBRuntime {
             _ => Ok(()),
         }
     }
-
     pub(super) fn index_covers_hidden_data(&self, query: &CreateIndexQuery) -> bool {
         (self.is_rls_enabled(&query.table) && row_policies_limit_caller())
             || self.first_masked_column(query).is_some()
     }
-
     fn first_masked_column<'q>(&self, query: &'q CreateIndexQuery) -> Option<&'q str> {
         let plan = self.masking_plan_for_caller(&query.table)?;
         let mut columns = query.columns.iter().map(String::as_str);

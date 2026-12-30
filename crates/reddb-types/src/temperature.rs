@@ -20,7 +20,6 @@ impl TemperatureUnit {
             _ => None,
         }
     }
-
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "C" | "°C" => Some(Self::Celsius),
@@ -29,7 +28,6 @@ impl TemperatureUnit {
             _ => None,
         }
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Celsius => "C",
@@ -60,19 +58,15 @@ impl Temperature {
         );
         Ok(value)
     }
-
     pub fn minor_units(self) -> i64 {
         self.minor_units
     }
-
     pub fn scale(self) -> u8 {
         self.scale
     }
-
     pub fn unit(self) -> TemperatureUnit {
         self.unit
     }
-
     pub fn kelvin_fraction(self) -> (i128, i128) {
         let base = 10i128.pow(u32::from(self.scale));
         let amount = i128::from(self.minor_units);
@@ -82,7 +76,6 @@ impl Temperature {
             TemperatureUnit::Fahrenheit => (amount * 500 + 229835 * base, 900 * base),
         }
     }
-
     pub fn value_in(self, unit: TemperatureUnit) -> f64 {
         if unit == self.unit {
             return self.minor_units as f64 / 10f64.powi(i32::from(self.scale));
@@ -95,7 +88,6 @@ impl Temperature {
             TemperatureUnit::Fahrenheit => (kelvin - 273.15) * 1.8 + 32.0,
         }
     }
-
     fn normalized(self) -> (i128, i128) {
         let (numerator, denominator) = self.kelvin_fraction();
         let (mut a, mut b) = (numerator, denominator);
@@ -163,22 +155,18 @@ mod tests {
     use super::*;
     use crate::{DataType, Value};
     use core::hash::{Hash, Hasher};
-
     #[derive(Default)]
     struct TestHasher(u64);
-
     impl Hasher for TestHasher {
         fn finish(&self) -> u64 {
             self.0
         }
-
         fn write(&mut self, bytes: &[u8]) {
             for byte in bytes {
                 self.0 = self.0.wrapping_mul(31).wrapping_add(u64::from(*byte));
             }
         }
     }
-
     #[test]
     fn exact_units_absolute_zero_and_extreme_scale() {
         let c = Temperature::new(20, 0, TemperatureUnit::Celsius).expect("");
@@ -198,7 +186,6 @@ mod tests {
         );
         assert_eq!(c.to_string(), "20 C");
     }
-
     #[test]
     fn codec_preserves_units_and_rejects_invalid_payloads() {
         assert_eq!(DataType::Temperature.to_byte(), 56);
@@ -231,7 +218,6 @@ mod tests {
         negative.extend_from_slice(&(-1i64).to_le_bytes());
         assert!(Value::from_bytes(&negative).is_err());
     }
-
     proptest::proptest! {
         #[test]
         fn equivalent_units_have_the_same_order_and_hash(centi in -27315i64..=1_000_000_000) {

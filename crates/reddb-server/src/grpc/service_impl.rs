@@ -522,7 +522,6 @@ async fn prepare_wal_pull(
         }
         FenceVerdict::Admit { .. } => {}
     }
-
     let mut since_lsn = open.since_lsn;
     let max_count = if clamp_max_count {
         open.max_count.min(
@@ -541,7 +540,6 @@ async fn prepare_wal_pull(
     let mut oldest_lsn = oldest_available_lsn(&primary);
     let replica_id = open.replica_id;
     let mut partial_resync = false;
-
     if let Some(id) = &replica_id {
         primary.ensure_replica_registered(id, since_lsn);
         primary
@@ -582,7 +580,6 @@ async fn prepare_wal_pull(
             }
         }
     }
-
     if open.await_data && current_lsn <= since_lsn {
         primary
             .await_logical_lsn_after(
@@ -593,7 +590,6 @@ async fn prepare_wal_pull(
         current_lsn = primary.current_logical_lsn();
         oldest_lsn = oldest_available_lsn(&primary);
     }
-
     Ok(PreparedWalPull {
         partial_resync_count: primary.partial_resync_count(),
         primary,
@@ -990,7 +986,6 @@ async fn start_wal_stream_sender(
             let _ = tx.send(Err(error)).await;
         }
     });
-
     Ok((rx, primary_for_caller, replica_id_for_caller))
 }
 
@@ -998,7 +993,6 @@ impl GrpcRuntime {
     fn may_select_collection(&self, collection: &str) -> bool {
         self.runtime.caller_may_list_collection(collection)
     }
-
     fn require_platform_admin(&self) -> Result<(), Status> {
         if self.runtime.caller_may_see_layout() {
             Ok(())
@@ -1008,7 +1002,6 @@ impl GrpcRuntime {
             ))
         }
     }
-
     fn require_select_on_named(&self, collection: &str) -> Result<(), Status> {
         match none_if_empty(collection) {
             Some(c) => self
@@ -1018,17 +1011,14 @@ impl GrpcRuntime {
             None => Ok(()),
         }
     }
-
     fn retain_selectable<T>(&self, items: &mut Vec<T>, collection: impl Fn(&T) -> Option<&str>) {
         items.retain(|item| collection(item).is_none_or(|c| self.may_select_collection(c)));
     }
-
     fn require_primary(&self) -> Result<Arc<PrimaryReplication>, Status> {
         self.runtime.primary_replication().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })
     }
-
     fn require_auth_enabled(&self) -> Result<(), Status> {
         if self.auth_store.is_enabled() {
             Ok(())
@@ -1036,24 +1026,20 @@ impl GrpcRuntime {
             Err(Status::failed_precondition("authentication is disabled"))
         }
     }
-
     fn require_auth_caller<T>(&self, request: &Request<T>) -> Result<AuthCaller, Status> {
         self.require_auth_enabled()?;
         let (id, role) = grpc_request_identity(request)
             .ok_or_else(|| Status::unauthenticated("authentication required"))?;
         Ok(AuthCaller { id, role })
     }
-
     fn auth_json_payload(&self, req: JsonReq) -> Result<(AuthCaller, JsonValue), Status> {
         let caller = self.require_auth_caller(&req)?;
         Ok((caller, parse_json_payload(&req.into_inner().payload_json)?))
     }
-
     fn auth_mutated_json(&self, mut map: Map<String, JsonValue>) -> PayloadRes {
         crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
         ok_json(JsonValue::Object(map))
     }
-
     async fn probe_health_reply(&self) -> RpcRes<HealthReply> {
         let runtime = self.runtime.clone();
         let report = tokio::task::spawn_blocking(move || runtime.probe_status().health)
@@ -1070,7 +1056,6 @@ impl GrpcRuntime {
             checked_at_unix_ms: report.checked_at_unix_ms as u64,
         }))
     }
-
     fn serverless_readiness_json(&self, q: bool, w: bool, r: bool) -> JsonValue {
         let n = self.native_use_cases();
         grpc_serverless_readiness_summary_to_json(
@@ -1081,7 +1066,6 @@ impl GrpcRuntime {
             &n.physical_authority_status(),
         )
     }
-
     fn admin_native<'a, T>(
         &'a self,
         fetch: impl FnOnce(&Native<'a, RedDBRuntime>) -> RedDBResult<T>,
@@ -1090,7 +1074,6 @@ impl GrpcRuntime {
         self.require_platform_admin()?;
         ok_json(encode(&fetch(&self.native_use_cases()).map_err(to_status)?))
     }
-
     fn vector_artifact_op(&self, req: CollReq, warmup: bool) -> PayloadRes {
         let req = req.into_inner();
         self.require_select_on_named(&req.collection)?;
@@ -1107,12 +1090,10 @@ impl GrpcRuntime {
         .map_err(to_status)?;
         ok_json(nsj::native_vector_artifact_inspection_json(&art))
     }
-
     fn native_bool_op(&self, res: RedDBResult<bool>, ok_msg: &str, no_msg: &str) -> OpRes {
         let ok = res.map_err(to_status)?;
         ok_op(ok, if ok { ok_msg } else { no_msg })
     }
-
     fn list_indexes_op(&self, req: CollReq, declared: bool) -> PayloadRes {
         let req = req.into_inner();
         self.require_select_on_named(&req.collection)?;
@@ -1126,7 +1107,6 @@ impl GrpcRuntime {
         self.runtime.leave_out_index_counts(&mut indexes);
         ok_json(aj::indexes_json(&indexes))
     }
-
     fn named_idx<'a>(
         &'a self,
         name: &str,
@@ -1143,7 +1123,6 @@ impl GrpcRuntime {
             &op(&self.admin_use_cases(), name).map_err(to_status)?,
         ))
     }
-
     fn idx_op<'a>(
         &'a self,
         req: IdxReq,
@@ -1151,7 +1130,6 @@ impl GrpcRuntime {
     ) -> PayloadRes {
         self.named_idx(&req.into_inner().name, op)
     }
-
     fn proj_op<'a>(
         &'a self,
         req: IdxReq,
@@ -1168,7 +1146,6 @@ impl GrpcRuntime {
             &op(&self.admin_use_cases(), name).map_err(to_status)?,
         ))
     }
-
     fn job_op<'a>(
         &'a self,
         req: JsonReq,
@@ -1190,7 +1167,6 @@ impl GrpcRuntime {
         .map_err(to_status)?;
         ok_json(analytics_job_json(&job))
     }
-
     fn graph_ctx(
         &self,
         req: JsonReq,
@@ -1206,7 +1182,6 @@ impl GrpcRuntime {
         let name = json_string_field(&payload, "projection_name");
         Ok((payload, proj, name))
     }
-
     fn run_graph_analytics<T>(
         &self,
         kind: &str,
@@ -1226,7 +1201,6 @@ impl GrpcRuntime {
         self.complete_graph_analytics_job(kind, projection_name, metadata)?;
         ok_json(encode(&result))
     }
-
     fn graph_simple<'a, I, T>(
         &'a self,
         req: JsonReq,
@@ -1247,7 +1221,6 @@ impl GrpcRuntime {
             encode,
         )
     }
-
     async fn rep_write<Req: Send + 'static, Rep: Send + 'static>(
         &self,
         req: Request<Req>,
@@ -1258,7 +1231,6 @@ impl GrpcRuntime {
             .await
             .map(Response::new)
     }
-
     async fn rep_bulk_create(
         &self,
         req: BulkReq,
@@ -1269,7 +1241,6 @@ impl GrpcRuntime {
             .await
             .map(Response::new)
     }
-
     fn ai_json_rpc(
         &self,
         req: JsonReq,
@@ -1286,7 +1257,6 @@ impl RedDb for GrpcRuntime {
     type AskStreamStream = BoxStream<AskStreamEvent>;
     type StreamWalRecordsStream = BoxStream<GrpcWalStreamChunk>;
     type StreamWalBidiStream = BoxStream<GrpcWalStreamChunk>;
-
     async fn health(&self, r: EmptyReq) -> RpcRes<HealthReply> {
         if r.metadata().get(HEALTH_PROBE).is_some_and(|v| v == "live") {
             return Ok(Response::new(HealthReply {
@@ -1298,7 +1268,6 @@ impl RedDb for GrpcRuntime {
         }
         self.probe_health_reply().await
     }
-
     async fn kv_watch(&self, r: Request<KvWatchRequest>) -> RpcRes<Self::KvWatchStream> {
         let account = self.caller_account(&r);
         let req = r.into_inner();
@@ -1308,7 +1277,6 @@ impl RedDb for GrpcRuntime {
         self.runtime
             .check_collection_privilege(PolicyAction::Select, &req.collection)
             .map_err(to_status)?;
-
         let runtime = self.runtime.clone();
         let collection = req.collection;
         let (key, prefix) = match req.key.strip_suffix(".*") {
@@ -1370,14 +1338,11 @@ impl RedDb for GrpcRuntime {
                 }
             }
         });
-
         Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
     }
-
     async fn ready(&self, _: EmptyReq) -> RpcRes<HealthReply> {
         self.probe_health_reply().await
     }
-
     async fn catalog_readiness(&self, _: EmptyReq) -> PayloadRes {
         let n = self.native_use_cases();
         let r = n.readiness();
@@ -1389,7 +1354,6 @@ impl RedDb for GrpcRuntime {
             &n.physical_authority_status(),
         ))
     }
-
     async fn deployment_profiles(&self, r: Request<DeploymentProfileRequest>) -> PayloadRes {
         use dj::DeploymentProfileView as View;
         let normalized = r.into_inner().profile.trim().to_lowercase();
@@ -1406,7 +1370,6 @@ impl RedDb for GrpcRuntime {
         };
         ok_json(payload)
     }
-
     async fn stats(&self, _: EmptyReq) -> RpcRes<StatsReply> {
         let s = self.runtime.stats_for_caller();
         let count = |n: usize| {
@@ -1428,31 +1391,26 @@ impl RedDb for GrpcRuntime {
             started_at_unix_ms: s.started_at_unix_ms as u64,
         }))
     }
-
     async fn collections(&self, _: EmptyReq) -> RpcRes<CollectionsReply> {
         let mut collections = self.runtime.db().collections();
         self.retain_selectable(&mut collections, |name| Some(name.as_str()));
         Ok(Response::new(CollectionsReply { collections }))
     }
-
     async fn collection_readiness(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_collection_readiness_json(
             &self.runtime.catalog_for_caller().collections,
         ))
     }
-
     async fn collection_attention(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_collection_attention_json(
             &self.runtime.collection_attention(),
         ))
     }
-
     async fn catalog_attention_summary(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_attention_summary_json(
             &self.runtime.catalog_attention_summary(),
         ))
     }
-
     async fn serverless_attach(&self, r: JsonReq) -> PayloadRes {
         let payload = parse_json_payload_allow_empty(&r.into_inner().payload_json)?;
         let req = grpc_parse_serverless_readiness_requirements(&payload)
@@ -1473,7 +1431,6 @@ impl RedDb for GrpcRuntime {
             self.serverless_readiness_json(q, w, rep),
         ))
     }
-
     async fn serverless_warmup(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload_allow_empty(&r.into_inner().payload_json)?;
         let (force, dry_run) = (
@@ -1506,12 +1463,10 @@ impl RedDb for GrpcRuntime {
             scopes.contains(&GrpcServerlessWarmupScope::AnalyticsJobs),
             scopes.contains(&GrpcServerlessWarmupScope::NativeArtifacts),
         );
-
         let (mut ok_idx, mut err_idx) = (Vec::new(), Vec::new());
         let (mut ok_g, mut err_g) = (Vec::new(), Vec::new());
         let (mut ok_j, mut err_j) = (Vec::new(), Vec::new());
         let (mut native_artifacts, mut failures) = (None, Vec::new());
-
         if !dry_run {
             let a = self.admin_use_cases();
             for name in &plan.indexes {
@@ -1594,7 +1549,6 @@ impl RedDb for GrpcRuntime {
         }
         ok_json(JsonValue::Object(obj))
     }
-
     async fn serverless_reclaim(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload_allow_empty(&r.into_inner().payload_json)?;
         let dry_run = json_bool_field(&p, "dry_run").unwrap_or(false);
@@ -1606,7 +1560,6 @@ impl RedDb for GrpcRuntime {
                 "reclaim precondition not met: repair",
             ));
         }
-
         let (mut executed, mut failures) = (Vec::new(), Vec::new());
         if !dry_run {
             for op in &ops {
@@ -1655,67 +1608,56 @@ impl RedDb for GrpcRuntime {
             "readiness": rd, "ok": failures.is_empty(),
         }))
     }
-
     async fn catalog_consistency(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_consistency_json(
             &self.runtime.catalog_consistency_report(),
         ))
     }
-
     async fn physical_metadata(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(Native::physical_metadata, |m| m.to_json_value())
     }
-
     async fn native_header(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(Native::native_header, |h| nj::native_header_json(*h))
     }
-
     async fn native_collection_roots(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(Native::native_collection_roots, nj::collection_roots_json)
     }
-
     async fn native_manifest_summary(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             Native::native_manifest_summary,
             nj::native_manifest_summary_json,
         )
     }
-
     async fn native_registry_summary(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             Native::native_registry_summary,
             oj::native_registry_summary_json,
         )
     }
-
     async fn native_recovery_summary(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             Native::native_recovery_summary,
             nsj::native_recovery_summary_json,
         )
     }
-
     async fn native_catalog_summary(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             Native::native_catalog_summary,
             nsj::native_catalog_summary_json,
         )
     }
-
     async fn native_metadata_state_summary(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             Native::native_metadata_state_summary,
             nsj::native_metadata_state_summary_json,
         )
     }
-
     async fn physical_authority(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             |n| Ok(n.physical_authority_status()),
             oj::physical_authority_status_json,
         )
     }
-
     async fn native_physical_state(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(Native::native_physical_state, |state| {
             nsj::native_physical_state_json(
@@ -1727,30 +1669,25 @@ impl RedDb for GrpcRuntime {
             )
         })
     }
-
     async fn native_vector_artifacts(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(Native::native_vector_artifact_pages, |s| {
             nsj::native_vector_artifact_pages_json(s)
         })
     }
-
     async fn inspect_native_vector_artifacts(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(
             Native::inspect_vector_artifacts,
             nsj::native_vector_artifact_batch_json,
         )
     }
-
     async fn inspect_native_vector_artifact(&self, r: CollReq) -> PayloadRes {
         self.vector_artifact_op(r, false)
     }
-
     async fn native_header_repair_policy(&self, _: EmptyReq) -> PayloadRes {
         self.admin_native(Native::native_header_repair_policy, |p| {
             nj::repair_policy_json(p)
         })
     }
-
     async fn repair_native_header(&self, _: EmptyReq) -> OpRes {
         let policy = self
             .native_use_cases()
@@ -1761,11 +1698,9 @@ impl RedDb for GrpcRuntime {
             format!("native header repair policy applied: {policy}"),
         )
     }
-
     async fn warmup_native_vector_artifact(&self, r: CollReq) -> PayloadRes {
         self.vector_artifact_op(r, true)
     }
-
     async fn warmup_native_vector_artifacts(&self, _: EmptyReq) -> PayloadRes {
         let batch = self
             .native_use_cases()
@@ -1773,7 +1708,6 @@ impl RedDb for GrpcRuntime {
             .map_err(to_status)?;
         ok_json(nsj::native_vector_artifact_batch_json(&batch))
     }
-
     async fn repair_native_physical_state(&self, _: EmptyReq) -> OpRes {
         self.native_bool_op(
             self.native_use_cases()
@@ -1782,7 +1716,6 @@ impl RedDb for GrpcRuntime {
             "native physical state repair is not available in this mode",
         )
     }
-
     async fn rebuild_physical_metadata(&self, _: EmptyReq) -> OpRes {
         self.native_bool_op(
             self.native_use_cases()
@@ -1791,7 +1724,6 @@ impl RedDb for GrpcRuntime {
             "native state is not available for metadata rebuild",
         )
     }
-
     async fn manifest(&self, r: Request<ManifestRequest>) -> PayloadRes {
         let req = r.into_inner();
         self.require_select_on_named(&req.collection)?;
@@ -1806,7 +1738,6 @@ impl RedDb for GrpcRuntime {
         self.retain_selectable(&mut events, |e| Some(e.collection.as_str()));
         ok_json(nj::manifest_events_json(&events))
     }
-
     async fn roots(&self, _: EmptyReq) -> PayloadRes {
         let mut roots = self
             .native_use_cases()
@@ -1815,64 +1746,50 @@ impl RedDb for GrpcRuntime {
         roots.retain(|name, _| self.may_select_collection(name));
         ok_json(nj::collection_roots_json(&roots))
     }
-
     async fn snapshots(&self, _: EmptyReq) -> PayloadRes {
         debug_tainted_reply(self.native_use_cases().snapshots())
     }
-
     async fn exports(&self, _: EmptyReq) -> PayloadRes {
         debug_tainted_reply(self.native_use_cases().exports())
     }
-
     async fn indexes(&self, r: CollReq) -> PayloadRes {
         self.list_indexes_op(r, false)
     }
-
     async fn declared_indexes(&self, r: CollReq) -> PayloadRes {
         self.list_indexes_op(r, true)
     }
-
     async fn operational_indexes(&self, r: CollReq) -> PayloadRes {
         self.indexes(r).await
     }
-
     async fn index_statuses(&self, _: EmptyReq) -> PayloadRes {
         let mut s = self.runtime.index_statuses();
         self.retain_selectable(&mut s, |i| i.collection.as_deref());
         ok_json(cj::catalog_index_statuses_json(&s))
     }
-
     async fn index_attention(&self, _: EmptyReq) -> PayloadRes {
         let mut s = self.runtime.index_attention();
         self.retain_selectable(&mut s, |i| i.collection.as_deref());
         ok_json(cj::catalog_index_attention_json(&s))
     }
-
     async fn set_index_enabled(&self, r: Request<IndexToggleRequest>) -> PayloadRes {
         let r = r.into_inner();
         self.named_idx(&r.name, |a, n| a.set_index_enabled(n, r.enabled))
     }
-
     async fn mark_index_building(&self, r: IdxReq) -> PayloadRes {
         self.idx_op(r, Admin::mark_index_building)
     }
-
     async fn mark_index_ready(&self, r: IdxReq) -> PayloadRes {
         self.idx_op(r, Admin::mark_index_ready)
     }
-
     async fn fail_index(&self, r: IdxReq) -> PayloadRes {
         self.idx_op(r, Admin::fail_index)
     }
-
     async fn mark_index_stale(&self, r: IdxReq) -> PayloadRes {
         self.idx_op(r, Admin::mark_index_stale)
     }
-
     async fn warmup_index(&self, r: IdxReq) -> PayloadRes {
         self.idx_op(r, Admin::warmup_index)
     }
-
     async fn rebuild_indexes(&self, r: CollReq) -> PayloadRes {
         let req = r.into_inner();
         let coll = none_if_empty(&req.collection);
@@ -1886,17 +1803,14 @@ impl RedDb for GrpcRuntime {
         self.runtime.leave_out_index_counts(&mut indexes);
         ok_json(aj::indexes_json(&indexes))
     }
-
     async fn graph_projections(&self, _: EmptyReq) -> PayloadRes {
         ok_json(aj::graph_projections_json(
             &self.runtime.catalog_for_caller().declared_graph_projections,
         ))
     }
-
     async fn declared_graph_projections(&self, r: EmptyReq) -> PayloadRes {
         self.graph_projections(r).await
     }
-
     async fn operational_graph_projections(&self, _: EmptyReq) -> PayloadRes {
         ok_json(aj::graph_projections_json(
             &self
@@ -1905,19 +1819,16 @@ impl RedDb for GrpcRuntime {
                 .operational_graph_projections,
         ))
     }
-
     async fn graph_projection_statuses(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_graph_projection_statuses_json(
             &self.runtime.catalog_for_caller().graph_projection_statuses,
         ))
     }
-
     async fn graph_projection_attention(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_graph_projection_attention_json(
             &self.runtime.graph_projection_attention(),
         ))
     }
-
     async fn save_graph_projection(&self, r: Request<GraphProjectionUpsertRequest>) -> PayloadRes {
         let req = r.into_inner();
         let input = ap::finalize_graph_projection_upsert_input(
@@ -1933,75 +1844,59 @@ impl RedDb for GrpcRuntime {
             .map_err(to_status)?;
         ok_json(aj::graph_projection_json(&saved))
     }
-
     async fn materialize_graph_projection(&self, r: IdxReq) -> PayloadRes {
         self.proj_op(r, materialize_projection)
     }
-
     async fn mark_graph_projection_materializing(&self, r: IdxReq) -> PayloadRes {
         self.proj_op(r, Admin::mark_graph_projection_materializing)
     }
-
     async fn fail_graph_projection(&self, r: IdxReq) -> PayloadRes {
         self.proj_op(r, Admin::fail_graph_projection)
     }
-
     async fn mark_graph_projection_stale(&self, r: IdxReq) -> PayloadRes {
         self.proj_op(r, Admin::mark_graph_projection_stale)
     }
-
     async fn save_analytics_job(&self, r: JsonReq) -> PayloadRes {
         self.job_op(r, Admin::save_analytics_job)
     }
-
     async fn queue_analytics_job(&self, r: JsonReq) -> PayloadRes {
         self.job_op(r, Admin::queue_analytics_job)
     }
-
     async fn start_analytics_job(&self, r: JsonReq) -> PayloadRes {
         self.job_op(r, Admin::start_analytics_job)
     }
-
     async fn complete_analytics_job(&self, r: JsonReq) -> PayloadRes {
         self.job_op(r, Admin::complete_analytics_job)
     }
-
     async fn fail_analytics_job(&self, r: JsonReq) -> PayloadRes {
         self.job_op(r, Admin::fail_analytics_job)
     }
-
     async fn mark_analytics_job_stale(&self, r: JsonReq) -> PayloadRes {
         self.job_op(r, Admin::mark_analytics_job_stale)
     }
-
     async fn analytics_jobs(&self, _: EmptyReq) -> PayloadRes {
         ok_json(aj::analytics_jobs_json(
             &self.runtime.catalog_for_caller().declared_analytics_jobs,
         ))
     }
-
     async fn declared_analytics_jobs(&self, r: EmptyReq) -> PayloadRes {
         self.analytics_jobs(r).await
     }
-
     async fn operational_analytics_jobs(&self, _: EmptyReq) -> PayloadRes {
         ok_json(aj::analytics_jobs_json(
             &self.runtime.catalog_for_caller().operational_analytics_jobs,
         ))
     }
-
     async fn analytics_job_statuses(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_analytics_job_statuses_json(
             &self.runtime.catalog_for_caller().analytics_job_statuses,
         ))
     }
-
     async fn analytics_job_attention(&self, _: EmptyReq) -> PayloadRes {
         ok_json(cj::catalog_analytics_job_attention_json(
             &self.runtime.analytics_job_attention(),
         ))
     }
-
     async fn scan(&self, r: Request<ScanRequest>) -> RpcRes<ScanReply> {
         let (req, rt) = (r.into_inner(), self.runtime.clone());
         let page = grpc_spawn_blocking(&self.runtime, move || {
@@ -2015,7 +1910,6 @@ impl RedDb for GrpcRuntime {
         .map_err(to_status)?;
         Ok(Response::new(scan_reply(page)))
     }
-
     async fn query(&self, r: Request<QueryRequest>) -> RpcRes<QueryReply> {
         let commit_policy = grpc_commit_policy_from_metadata(r.metadata())?;
         let identity = grpc_request_identity(&r);
@@ -2041,7 +1935,6 @@ impl RedDb for GrpcRuntime {
             &capabilities,
         )))
     }
-
     async fn query_causal(&self, r: Request<CausalQueryRequest>) -> RpcRes<CausalQueryReply> {
         let identity = grpc_request_identity(&r);
         let CausalQueryRequest {
@@ -2084,7 +1977,6 @@ impl RedDb for GrpcRuntime {
             execution_us,
         }))
     }
-
     async fn batch_query(&self, r: Request<BatchQueryRequest>) -> RpcRes<BatchQueryReply> {
         let commit_policy = grpc_commit_policy_from_metadata(r.metadata())?;
         let identity = grpc_request_identity(&r);
@@ -2109,7 +2001,6 @@ impl RedDb for GrpcRuntime {
         .await??;
         Ok(Response::new(BatchQueryReply { results }))
     }
-
     async fn prepare_query(&self, r: Request<PrepareQueryRequest>) -> RpcRes<PrepareQueryReply> {
         let owner = grpc_request_identity(&r).map(|(user, _)| user);
         let (sql, rt, reg) = (
@@ -2126,7 +2017,6 @@ impl RedDb for GrpcRuntime {
             parameter_count: prepared.parameter_count as u32,
         }))
     }
-
     async fn execute_prepared(&self, r: Request<ExecutePreparedRequest>) -> RpcRes<QueryReply> {
         let commit_policy = grpc_commit_policy_from_metadata(r.metadata())?;
         let identity = grpc_request_identity(&r);
@@ -2157,7 +2047,6 @@ impl RedDb for GrpcRuntime {
         .await??;
         Ok(Response::new(owned_query_reply(res, &None, &None)))
     }
-
     async fn explain_query(&self, r: Request<QueryRequest>) -> PayloadRes {
         let res = self
             .runtime
@@ -2174,7 +2063,6 @@ impl RedDb for GrpcRuntime {
             universal,
         ))
     }
-
     async fn search(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload(&r.into_inner().payload_json)?;
         let (res, sel) = match qp::parse_unified_search_input(&p).map_err(to_status)? {
@@ -2196,14 +2084,12 @@ impl RedDb for GrpcRuntime {
         };
         dsl_search_reply(&res, sel)
     }
-
     async fn text_search(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload(&r.into_inner().payload_json)?;
         let i = qp::parse_text_search_input(&p).map_err(to_status)?;
         let sel = qv::search_selection_json(&i.entity_types, &i.capabilities);
         dsl_search_reply(&self.runtime.search_text_input(i).map_err(to_status)?, sel)
     }
-
     async fn multimodal_search(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload(&r.into_inner().payload_json)?;
         let i = qp::parse_multimodal_search_input(&p).map_err(to_status)?;
@@ -2213,11 +2099,9 @@ impl RedDb for GrpcRuntime {
             sel,
         )
     }
-
     async fn hybrid_search(&self, r: JsonReq) -> PayloadRes {
         self.search(r).await
     }
-
     async fn similar(&self, r: CreateReq) -> PayloadRes {
         let req = r.into_inner();
         let p = parse_json_payload(&req.payload_json)?;
@@ -2232,7 +2116,6 @@ impl RedDb for GrpcRuntime {
             entity_json,
         ))
     }
-
     async fn ivf_search(&self, r: CreateReq) -> PayloadRes {
         let req = r.into_inner();
         let p = parse_json_payload(&req.payload_json)?;
@@ -2242,7 +2125,6 @@ impl RedDb for GrpcRuntime {
             entity_json,
         ))
     }
-
     async fn graph_neighborhood(&self, r: JsonReq) -> PayloadRes {
         let (p, g, _) = self.graph_ctx(r, false)?;
         let i = gp::parse_graph_neighborhood_input(&p, g).map_err(to_status)?;
@@ -2252,7 +2134,6 @@ impl RedDb for GrpcRuntime {
             .map_err(collection_access_status)?;
         ok_json(gj::graph_neighborhood_json(&res))
     }
-
     async fn graph_traverse(&self, r: JsonReq) -> PayloadRes {
         let (p, g, _) = self.graph_ctx(r, false)?;
         let i = gp::parse_graph_traversal_input(&p, g).map_err(to_status)?;
@@ -2262,7 +2143,6 @@ impl RedDb for GrpcRuntime {
             .map_err(collection_access_status)?;
         ok_json(gj::graph_traversal_json(&res))
     }
-
     async fn graph_shortest_path(&self, r: JsonReq) -> PayloadRes {
         let (p, g, _) = self.graph_ctx(r, false)?;
         let (i, bidi) = gp::parse_graph_shortest_path_input(&p, g).map_err(to_status)?;
@@ -2272,7 +2152,6 @@ impl RedDb for GrpcRuntime {
             .map_err(collection_access_status)?;
         ok_json(gj::graph_path_result_json(&res, bidi))
     }
-
     async fn graph_components(&self, r: JsonReq) -> PayloadRes {
         self.graph_simple(
             r,
@@ -2283,7 +2162,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_components_json,
         )
     }
-
     async fn graph_centrality(&self, r: JsonReq) -> PayloadRes {
         let (p, g, name) = self.graph_ctx(r, true)?;
         let i = gp::parse_graph_centrality_input(&p, g);
@@ -2299,7 +2177,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_centrality_json,
         )
     }
-
     async fn graph_community(&self, r: JsonReq) -> PayloadRes {
         let (p, g, name) = self.graph_ctx(r, true)?;
         let i = gp::parse_graph_communities_input(&p, g);
@@ -2315,7 +2192,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_community_json,
         )
     }
-
     async fn graph_clustering(&self, r: JsonReq) -> PayloadRes {
         self.graph_simple(
             r,
@@ -2326,7 +2202,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_clustering_json,
         )
     }
-
     async fn graph_personalized_pagerank(&self, r: JsonReq) -> PayloadRes {
         let (p, g, name) = self.graph_ctx(r, false)?;
         let i = gp::parse_graph_personalized_pagerank_input(&p, g).map_err(to_status)?;
@@ -2339,7 +2214,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_centrality_json,
         )
     }
-
     async fn graph_hits(&self, r: JsonReq) -> PayloadRes {
         self.graph_simple(
             r,
@@ -2350,7 +2224,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_hits_json,
         )
     }
-
     async fn graph_cycles(&self, r: JsonReq) -> PayloadRes {
         self.graph_simple(
             r,
@@ -2361,7 +2234,6 @@ impl RedDb for GrpcRuntime {
             gj::graph_cycles_json,
         )
     }
-
     async fn graph_topological_sort(&self, r: JsonReq) -> PayloadRes {
         let (_, g, name) = self.graph_ctx(r, true)?;
         let i = gp::parse_graph_topological_sort_input(g);
@@ -2373,46 +2245,36 @@ impl RedDb for GrpcRuntime {
             gj::graph_topological_sort_json,
         )
     }
-
     async fn create_row(&self, r: CreateReq) -> EntityRes {
         self.rep_write(r, create_row_reply).await
     }
-
     async fn create_row_typed(&self, r: Request<TypedCreateRowRequest>) -> EntityRes {
         self.rep_write(r, create_row_typed_reply).await
     }
-
     async fn create_node(&self, r: CreateReq) -> EntityRes {
         self.rep_write(r, create_node_reply).await
     }
-
     async fn create_edge(&self, r: CreateReq) -> EntityRes {
         self.rep_write(r, create_edge_reply).await
     }
-
     async fn create_vector(&self, r: CreateReq) -> EntityRes {
         self.rep_write(r, create_vector_reply).await
     }
-
     async fn create_document(&self, r: CreateReq) -> EntityRes {
         self.rep_write(r, create_document_reply).await
     }
-
     async fn create_kv(&self, r: CreateReq) -> EntityRes {
         self.rep_write(r, create_kv_reply).await
     }
-
     async fn bulk_create_rows(&self, r: BulkReq) -> BulkRes {
         self.rep_write(r, bulk_create_rows_fast).await
     }
-
     async fn bulk_insert_binary(
         &self,
         r: Request<proto::BinaryBulkInsertRequest>,
     ) -> RpcRes<proto::BulkInsertReply> {
         self.rep_write(r, bulk_insert_binary).await
     }
-
     async fn batch_insert(
         &self,
         r: Request<tonic::Streaming<BatchInsertChunk>>,
@@ -2462,23 +2324,18 @@ impl RedDb for GrpcRuntime {
             .await?;
         grpc_batch_outcome_to_reply(outcome)
     }
-
     async fn bulk_create_nodes(&self, r: BulkReq) -> BulkRes {
         self.rep_bulk_create(r, create_node_reply).await
     }
-
     async fn bulk_create_edges(&self, r: BulkReq) -> BulkRes {
         self.rep_bulk_create(r, create_edge_reply).await
     }
-
     async fn bulk_create_vectors(&self, r: BulkReq) -> BulkRes {
         self.rep_bulk_create(r, create_vector_reply).await
     }
-
     async fn bulk_create_documents(&self, r: BulkReq) -> BulkRes {
         self.rep_bulk_create(r, create_document_reply).await
     }
-
     async fn ask(&self, r: Request<AskRequest>) -> RpcRes<AskReply> {
         let ask_query = ask_query_from_request(r.into_inner(), false)?;
         let rt = self.runtime.clone();
@@ -2489,7 +2346,6 @@ impl RedDb for GrpcRuntime {
         .await??;
         Ok(Response::new(ask_reply_from_runtime_result(&res)?))
     }
-
     async fn ask_stream(&self, r: Request<AskRequest>) -> RpcRes<Self::AskStreamStream> {
         let ask_query = ask_query_from_request(r.into_inner(), true)?;
         let rt = self.runtime.clone();
@@ -2504,7 +2360,6 @@ impl RedDb for GrpcRuntime {
             Box::pin(tokio_stream::iter(events.into_iter().map(Ok))) as Self::AskStreamStream,
         ))
     }
-
     async fn context_search(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload(&r.into_inner().payload_json)?;
         let i = qp::parse_context_search_input(&p).map_err(to_status)?;
@@ -2512,27 +2367,21 @@ impl RedDb for GrpcRuntime {
             &self.runtime.search_context_input(i).map_err(to_status)?,
         ))
     }
-
     async fn embeddings(&self, r: JsonReq) -> PayloadRes {
         self.ai_json_rpc(r, crate::ai::grpc_embeddings)
     }
-
     async fn ai_prompt(&self, r: JsonReq) -> PayloadRes {
         self.ai_json_rpc(r, crate::ai::grpc_prompt)
     }
-
     async fn ai_credentials(&self, r: JsonReq) -> PayloadRes {
         self.ai_json_rpc(r, crate::ai::grpc_credentials)
     }
-
     async fn patch_entity(&self, r: Request<UpdateEntityRequest>) -> EntityRes {
         self.rep_write(r, patch_entity_reply).await
     }
-
     async fn create_snapshot(&self, _: EmptyReq) -> PayloadRes {
         ok_debug_payload(self.native_use_cases().create_snapshot())
     }
-
     async fn create_export(&self, r: Request<ExportRequest>) -> PayloadRes {
         let name = r.into_inner().name;
         if name.trim().is_empty() {
@@ -2540,14 +2389,12 @@ impl RedDb for GrpcRuntime {
         }
         ok_debug_payload(self.native_use_cases().create_export(name))
     }
-
     async fn apply_retention(&self, _: EmptyReq) -> OpRes {
         self.native_use_cases()
             .apply_retention_policy()
             .map_err(to_status)?;
         ok_op(true, "retention policy applied")
     }
-
     async fn delete_entity(&self, r: Request<DeleteEntityRequest>) -> OpRes {
         let req = r.into_inner();
         let (rt, id) = (self.clone(), req.id);
@@ -2567,12 +2414,10 @@ impl RedDb for GrpcRuntime {
         .await?;
         ok_op(true, format!("entity {id} deleted"))
     }
-
     async fn checkpoint(&self, _: EmptyReq) -> OpRes {
         self.native_use_cases().checkpoint().map_err(to_status)?;
         ok_op(true, "checkpoint completed")
     }
-
     async fn exchange_replica_volumes(
         &self,
         r: Request<proto::ReplicaVolume>,
@@ -2588,7 +2433,6 @@ impl RedDb for GrpcRuntime {
             .map_err(|_| Status::internal("volume observation unavailable"))?
             .map(Response::new)
     }
-
     async fn topology(&self, r: Request<TopologyRequest>) -> RpcRes<TopologyReply> {
         let auth = self.resolve_auth(r.metadata());
         if let Some(protocol) = r
@@ -2631,7 +2475,6 @@ impl RedDb for GrpcRuntime {
             topology_bytes: reddb_wire::encode_topology(&topology),
         }))
     }
-
     async fn replication_status(&self, _: EmptyReq) -> PayloadRes {
         let mut map =
             crate::json_map!({ "current_term": self.runtime.current_replication_term() as f64 });
@@ -2720,7 +2563,6 @@ impl RedDb for GrpcRuntime {
         }
         ok_json(JsonValue::Object(map))
     }
-
     async fn stream_wal_records(
         &self,
         r: Request<GrpcWalStreamRequest>,
@@ -2729,7 +2571,6 @@ impl RedDb for GrpcRuntime {
         let (rx, _, _) = start_wal_stream_sender(self, r.into_inner()).await?;
         Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
     }
-
     async fn stream_wal_bidi(
         &self,
         r: Request<tonic::Streaming<proto::WalStreamBidiRequest>>,
@@ -2794,7 +2635,6 @@ impl RedDb for GrpcRuntime {
         });
         Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
     }
-
     async fn pull_wal_records(&self, r: JsonReq) -> PayloadRes {
         let payload = r.into_inner().payload_json;
         let (open, routing_endpoints) =
@@ -2864,7 +2704,6 @@ impl RedDb for GrpcRuntime {
             .expect("invariant: WAL chunk encoder emits UTF-8 JSON"),
         }))
     }
-
     async fn ack_replica_lsn(&self, r: JsonReq) -> PayloadRes {
         let auth_id = self
             .auth_store
@@ -2899,7 +2738,6 @@ impl RedDb for GrpcRuntime {
         .await?;
         ok_payload_bytes(WalStreamAckReply::from_ack(&ack).encode_json())
     }
-
     async fn replication_snapshot(&self, r: EmptyReq) -> PayloadRes {
         let meta = r.metadata();
         let replica_id = if self.auth_store.is_enabled() {
@@ -2956,7 +2794,6 @@ impl RedDb for GrpcRuntime {
                         })?,
                     _ => None,
                 };
-
                 if image_only && resumed && pinned_chunk.is_none() {
                     return Err(Status::failed_precondition(
                         "the primary no longer has this copy, so the replica has to start again",
@@ -3009,7 +2846,6 @@ impl RedDb for GrpcRuntime {
                     }
                     return Ok::<(Vec<u8>, bool), Status>((chunk.encode_json(), false));
                 }
-
                 let store = db.store();
                 let publication = store.vault_publication_lock.lock();
                 let snapshot = runtime.capture_serverless_snapshot().map_err(to_status)?;
@@ -3027,7 +2863,6 @@ impl RedDb for GrpcRuntime {
                         .create_primary_replica_basebackup(basebackup_chunk_bytes)
                         .map_err(to_status)?
                 };
-
                 let mut chunk = BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
                 chunk.snapshot_lsn = Some(snapshot_lsn);
                 attach_basebackup_snapshot_fields(
@@ -3139,7 +2974,6 @@ impl RedDb for GrpcRuntime {
         }
         ok_payload_bytes(payload)
     }
-
     async fn submit_ask_side_effects(&self, r: JsonReq) -> PayloadRes {
         if !matches!(self.runtime.replication_role(), ReplicationRole::Primary) {
             return Err(Status::failed_precondition(
@@ -3153,7 +2987,6 @@ impl RedDb for GrpcRuntime {
                 .map_err(to_status)?,
         )
     }
-
     async fn auth_bootstrap(&self, r: JsonReq) -> PayloadRes {
         let peer = r.remote_addr().map(|addr| addr.ip());
         crate::server::handlers_auth::admit_network_bootstrap(peer, |name| {
@@ -3187,7 +3020,6 @@ impl RedDb for GrpcRuntime {
         }
         self.auth_mutated_json(map)
     }
-
     async fn auth_login(&self, r: JsonReq) -> PayloadRes {
         self.require_auth_enabled()?;
         let source = r.remote_addr().map(|addr| addr.ip());
@@ -3220,7 +3052,6 @@ impl RedDb for GrpcRuntime {
         insert_opt_str(&mut map, "tenant_id", session.tenant_id);
         ok_json(JsonValue::Object(map))
     }
-
     async fn auth_create_user(&self, r: JsonReq) -> PayloadRes {
         let (caller, p) = self.auth_json_payload(r)?;
         let (user, pass, role, tenant) = (
@@ -3247,7 +3078,6 @@ impl RedDb for GrpcRuntime {
         insert_opt_str(&mut map, "tenant_id", user.tenant_id);
         self.auth_mutated_json(map)
     }
-
     async fn auth_delete_user(&self, r: JsonReq) -> PayloadRes {
         let (caller, p) = self.auth_json_payload(r)?;
         let (username, tenant) = (req_str(&p, "username")?, grpc_account_tenant(&p)?);
@@ -3263,7 +3093,6 @@ impl RedDb for GrpcRuntime {
         insert_opt_str(&mut map, "tenant_id", deleted.tenant);
         self.auth_mutated_json(map)
     }
-
     async fn auth_list_users(&self, r: EmptyReq) -> PayloadRes {
         let caller = self.require_auth_caller(&r)?;
         let users = self
@@ -3303,7 +3132,6 @@ impl RedDb for GrpcRuntime {
             .collect();
         ok_json(crate::json!({ "users": JsonValue::Array(user_list) }))
     }
-
     async fn auth_create_api_key(&self, r: JsonReq) -> PayloadRes {
         let (caller, p) = self.auth_json_payload(r)?;
         let (username, name, role, tenant) = (
@@ -3331,14 +3159,12 @@ impl RedDb for GrpcRuntime {
             "created_at": api_key.created_at as f64,
         }))
     }
-
     async fn auth_revoke_api_key(&self, r: JsonReq) -> PayloadRes {
         let (caller, p) = self.auth_json_payload(r)?;
         revoke_api_key_for(&self.auth_store, &caller, &req_str(&p, "key")?)
             .map_err(account_refusal_status)?;
         self.auth_mutated_json(crate::json_map!({ "revoked": true }))
     }
-
     async fn auth_change_password(&self, r: JsonReq) -> PayloadRes {
         let (caller, p) = self.auth_json_payload(r)?;
         let tenant = caller.id.tenant.clone().or(grpc_account_tenant(&p)?);
@@ -3366,7 +3192,6 @@ impl RedDb for GrpcRuntime {
         insert_opt_str(&mut map, "tenant_id", tenant);
         self.auth_mutated_json(map)
     }
-
     async fn auth_who_am_i(&self, r: EmptyReq) -> PayloadRes {
         let mut map = match self.resolve_auth(r.metadata()) {
             AuthResult::Authenticated {
@@ -3401,7 +3226,6 @@ impl RedDb for GrpcRuntime {
         );
         ok_json(JsonValue::Object(map))
     }
-
     async fn create_collection(&self, r: JsonReq) -> PayloadRes {
         let p = parse_json_payload(&r.into_inner().payload_json)?;
         let name = req_str(&p, "name")?;
@@ -3414,7 +3238,6 @@ impl RedDb for GrpcRuntime {
         insert_default_ttl(&mut map, ttl_ms);
         ok_json(JsonValue::Object(map))
     }
-
     async fn drop_collection(&self, r: JsonReq) -> OpRes {
         let p = parse_json_payload(&r.into_inner().payload_json)?;
         let name = req_str(&p, "name")?;
@@ -3424,7 +3247,6 @@ impl RedDb for GrpcRuntime {
             .map_err(collection_access_status)?;
         ok_op(true, format!("collection '{name}' dropped"))
     }
-
     async fn describe_collection(&self, r: CollReq) -> PayloadRes {
         let collection = r.into_inner().collection;
         self.runtime
@@ -3464,9 +3286,7 @@ mod tests {
     use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use tokio_stream::StreamExt;
     use tonic::Code;
-
     const ALLOW_ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
-
     fn test_grpc(runtime: RedDBRuntime, auth_store: Arc<AuthStore>) -> GrpcRuntime {
         GrpcRuntime {
             runtime,
@@ -3475,7 +3295,6 @@ mod tests {
             oauth_validator: None,
         }
     }
-
     fn policy_only_grpc(
         runtime: RedDBRuntime,
         policies: &[(&str, &str)],
@@ -3501,28 +3320,23 @@ mod tests {
         runtime.set_auth_store(Arc::clone(&store));
         test_grpc(runtime, store)
     }
-
     fn u_plat(name: &str) -> UserId {
         UserId::platform(name)
     }
-
     fn empty_req() -> EmptyReq {
         Request::new(Empty {})
     }
-
     fn json_req(body: &str) -> JsonReq {
         Request::new(JsonPayloadRequest {
             payload_json: body.to_string(),
         })
     }
-
     fn coll_req(collection: &str) -> CollReq {
         Request::new(CollectionRequest {
             collection: collection.to_string(),
             ..Default::default()
         })
     }
-
     fn grpc_primary_with_wal(payloads: &[Vec<u8>]) -> (GrpcRuntime, u64) {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
@@ -3536,11 +3350,9 @@ mod tests {
         }
         (service, opened)
     }
-
     fn numbered(since_lsn: u64, payloads: &[Vec<u8>]) -> Vec<(u64, Vec<u8>)> {
         (since_lsn + 1..).zip(payloads.iter().cloned()).collect()
     }
-
     fn wal_stream_request(since_lsn: u64, max_chunk_bytes: u32) -> GrpcWalStreamRequest {
         GrpcWalStreamRequest {
             version: WAL_STREAM_VERSION,
@@ -3555,7 +3367,6 @@ mod tests {
             installed_snapshot_token: None,
         }
     }
-
     async fn open_wal(
         s: &GrpcRuntime,
         r: GrpcWalStreamRequest,
@@ -3565,14 +3376,12 @@ mod tests {
             .unwrap()
             .into_inner()
     }
-
     async fn wal_err(s: &GrpcRuntime, r: GrpcWalStreamRequest) -> Status {
         RedDb::stream_wal_records(s, Request::new(r))
             .await
             .err()
             .unwrap()
     }
-
     async fn drain_wal(s: &GrpcRuntime, r: GrpcWalStreamRequest) -> Vec<GrpcWalStreamChunk> {
         open_wal(s, r)
             .await
@@ -3582,7 +3391,6 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap()
     }
-
     fn wal_chunk_fixture(
         current_lsn: u64,
         records: Vec<GrpcWalStreamRecord>,
@@ -3600,13 +3408,11 @@ mod tests {
             primary_endpoints: Default::default(),
         }
     }
-
     async fn next_ok(
         stream: &mut <GrpcRuntime as RedDb>::StreamWalRecordsStream,
     ) -> GrpcWalStreamChunk {
         stream.next().await.unwrap().unwrap()
     }
-
     async fn next_wal_chunk(
         stream: &mut <GrpcRuntime as RedDb>::StreamWalRecordsStream,
     ) -> GrpcWalStreamChunk {
@@ -3614,7 +3420,6 @@ mod tests {
             .await
             .unwrap()
     }
-
     async fn fetch_snap_opts(
         service: &GrpcRuntime,
         id: &str,
@@ -3641,7 +3446,6 @@ mod tests {
         let resp = RedDb::replication_snapshot(service, req).await?;
         Ok(BaseBackupChunk::decode_json(resp.into_inner().payload.as_bytes()).unwrap())
     }
-
     fn seed_items_primary(path: &std::path::Path) -> RedDBRuntime {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
@@ -3656,7 +3460,6 @@ mod tests {
         }
         rt
     }
-
     #[tokio::test]
     async fn b140_tokenless_grpc_bootstrap_needs_a_direct_loopback_peer() {
         if std::env::var_os("REDDB_BOOTSTRAP_TOKEN").is_some()
@@ -3704,7 +3507,6 @@ mod tests {
             );
         }
     }
-
     #[tokio::test]
     async fn wal_pull_progresses_while_query_holds_the_only_bulk_slot() {
         let (svc, opened) = grpc_primary_with_wal(&[]);
@@ -3733,7 +3535,6 @@ mod tests {
         assert_eq!(first.records[0].lsn, opened + 1);
         assert_eq!(first.records[0].data.as_ref(), &[0x42]);
     }
-
     #[tokio::test]
     async fn binary_wal_stream_is_byte_bounded_and_preserves_payloads() {
         let payloads = [vec![0x11; 600], vec![0x22; 600], vec![0x33; 600]];
@@ -3748,7 +3549,6 @@ mod tests {
         assert_eq!(actual, numbered(opened, &payloads));
         assert_eq!(chunks.len(), 3);
     }
-
     #[tokio::test]
     async fn binary_wal_stream_sends_a_record_larger_than_the_chunk_budget_alone() {
         let payloads = [vec![0x11; 64], vec![0x55; 2048], vec![0x33; 64]];
@@ -3766,7 +3566,6 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks.concat(), numbered(opened, &payloads));
     }
-
     #[tokio::test]
     async fn binary_wal_stream_rejects_a_record_larger_than_a_grpc_message() {
         let oversized = crate::transport::grpc_wal_stream_budget() + 1;
@@ -3778,7 +3577,6 @@ mod tests {
             .contains(&format!("logical record at LSN {} ", opened + 1)));
         assert!(err.message().contains("REDDB_GRPC_MAX_MESSAGE_BYTES"));
     }
-
     #[tokio::test]
     async fn binary_wal_stream_rejects_an_unknown_protocol_version() {
         let (svc, opened) = grpc_primary_with_wal(&[]);
@@ -3786,7 +3584,6 @@ mod tests {
         req.version = WAL_STREAM_VERSION + 1;
         assert_eq!(wal_err(&svc, req).await.code(), Code::FailedPrecondition);
     }
-
     #[tokio::test]
     async fn binary_wal_stream_never_sends_records_with_rebootstrap_notice() {
         let rt = RedDBRuntime::with_options(
@@ -3806,7 +3603,6 @@ mod tests {
         assert!(chunks[0].needs_rebootstrap);
         assert!(chunks[0].records.is_empty());
     }
-
     #[test]
     fn protobuf_wal_payload_avoids_legacy_hex_amplification() {
         let data = vec![0xab; 1024];
@@ -3829,7 +3625,6 @@ mod tests {
         };
         assert!(protobuf.encoded_len() < legacy.encode_json().len());
     }
-
     #[test]
     fn protobuf_wal_record_reuses_the_primary_arc_payload() {
         let payload: Arc<[u8]> = Arc::from(vec![0x7f; 128].into_boxed_slice());
@@ -3841,7 +3636,6 @@ mod tests {
             ptr
         );
     }
-
     #[test]
     fn b62_take_wal_stream_chunk_matches_prost_len_handles_oversize_and_shares_bytes() {
         for lsn in [0u64, 1, 127, 128, 16_383, 16_384, u64::MAX] {
@@ -3867,7 +3661,6 @@ mod tests {
         let two_cap = take_wal_stream_chunk(&meta, &mut two_probe, usize::MAX, usize::MAX)
             .unwrap()
             .encoded_len();
-
         let mut outputs = Vec::new();
         for _ in 0..4 {
             let mut pending: VecDeque<_> = batch.iter().cloned().collect();
@@ -3897,7 +3690,6 @@ mod tests {
         assert_eq!(alone.records[0].data.as_ptr(), ptrs[0]);
         assert_eq!(oversize.len(), 1);
     }
-
     #[tokio::test]
     async fn a_record_without_its_row_is_completed_before_a_replica_gets_it() {
         use crate::replication::cdc::{ChangeOperation as Op, ChangeRecord};
@@ -3961,7 +3753,6 @@ mod tests {
             ]
         );
     }
-
     #[tokio::test]
     async fn b62_multi_replica_live_stream_shares_bytes_and_preserves_spool_catchup_and_fencing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3981,7 +3772,6 @@ mod tests {
             wal_err(&svc, wal_stream_request(opened, 0)).await.code(),
             Code::FailedPrecondition
         );
-
         let live = |id: &str| GrpcWalStreamRequest {
             term: 7,
             max_count: 16,
@@ -3997,13 +3787,11 @@ mod tests {
         fa.partial_resync_count = fb.partial_resync_count;
         assert_eq!(fa.encode_to_vec(), fb.encode_to_vec());
         assert_eq!((fa.records.len(), fa.records[0].lsn), (1, opened + 1));
-
         let (p2, p3) = (vec![0xb2u8; 192], vec![0xc3u8; 192]);
         let (p2_ptr, p3_ptr) = (p2.as_ptr(), p3.as_ptr());
         primary
             .try_append_logical_records_outbox_backed(&mut [(opened + 2, p2), (opened + 3, p3)])
             .unwrap();
-
         let (ca, cb) = (next_ok(&mut sa).await, next_ok(&mut sb).await);
         assert_eq!(ca.encode_to_vec(), cb.encode_to_vec());
         assert_eq!(ca.records.len(), 2);
@@ -4027,7 +3815,6 @@ mod tests {
             Code::FailedPrecondition
         );
     }
-
     #[test]
     fn replication_snapshot_token_lsn_handles_colons_in_replica_id() {
         for (token, expected) in [
@@ -4050,7 +3837,6 @@ mod tests {
             assert_eq!(replication_snapshot_token_lsn(token), expected);
         }
     }
-
     #[tokio::test]
     async fn persistent_binary_wal_stream_delivers_multiple_batches_without_reopening() {
         let (svc, opened) = grpc_primary_with_wal(&[vec![0x11; 32]]);
@@ -4073,7 +3859,6 @@ mod tests {
         }
         assert_eq!(primary.partial_resync_count(), 1);
     }
-
     #[tokio::test]
     async fn chunked_replication_snapshot_pins_bytes_across_shrink_and_promoted_timeline() {
         let dir = tempfile::tempdir().unwrap();
@@ -4093,7 +3878,6 @@ mod tests {
                 .current(),
             Some(reddb_file::TimelineId(2))
         );
-
         let svc = RedDBGrpcServer::new(rt.clone()).grpc_runtime();
         let rid = "10.0.0.1:55055";
         let chunk1 = fetch_snap_opts(&svc, rid, Some("2048"), Some("0"), None, false)
@@ -4105,7 +3889,6 @@ mod tests {
         let next_offset = chunk1.next_snapshot_offset.unwrap();
         rt.exec("DELETE FROM items WHERE id > 1");
         rt.checkpoint().unwrap();
-
         let next_str = next_offset.to_string();
         let chunk2 = fetch_snap_opts(
             &svc,
@@ -4125,7 +3908,6 @@ mod tests {
             .is_some_and(|b| !b.is_empty()));
         assert!(chunk2.basebackup_manifest.is_some());
     }
-
     #[tokio::test]
     async fn a_new_replica_can_fetch_the_image_in_pieces() {
         let dir = tempfile::tempdir().unwrap();
@@ -4145,7 +3927,6 @@ mod tests {
                 .await
             }
         };
-
         let first = fetch(0, None).await.unwrap();
         assert!(
             !first.snapshot_complete
@@ -4194,7 +3975,6 @@ mod tests {
             .unwrap();
         assert!(old.snapshot_hex.is_some() && old.snapshot_checksum.is_none());
     }
-
     fn ask_runtime_result(answer_tokens_json: Option<&str>) -> RuntimeQueryResult {
         let cols = "answer answer_tokens provider model mode retry_count prompt_tokens completion_tokens cost_usd cache_hit sources_count sources_flat citations validation"
             .split_whitespace()
@@ -4246,7 +4026,6 @@ mod tests {
             notice: None,
         }
     }
-
     #[test]
     fn ask_stream_events_preserve_answer_tokens_between_sources_and_validation() {
         let res = ask_runtime_result(Some(r#"["streamed ","answer"]"#));
@@ -4263,7 +4042,6 @@ mod tests {
         }
         assert!(matches!(&evs[3].event, Some(ask_stream_event::Event::Validation(v)) if v.ok));
     }
-
     #[test]
     fn ask_stream_events_fall_back_to_full_answer_when_tokens_are_absent() {
         let evs = ask_stream_events_from_runtime_result(&ask_runtime_result(None)).unwrap();
@@ -4272,7 +4050,6 @@ mod tests {
             matches!(&evs[1].event, Some(ask_stream_event::Event::AnswerToken(t)) if t.text == "streamed answer")
         );
     }
-
     fn accounts_grpc() -> GrpcRuntime {
         let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (tenant, name, role) in [
@@ -4288,7 +4065,6 @@ mod tests {
         }
         test_grpc(RedDBRuntime::mem(), store)
     }
-
     fn account_req_as(tenant: Option<&str>, name: &str, role: Role, json: &str) -> JsonReq {
         let mut req = json_req(json);
         req.extensions_mut()
@@ -4297,27 +4073,21 @@ mod tests {
             });
         req
     }
-
     fn root_req(json: &str) -> JsonReq {
         account_req_as(None, "root", Role::Admin, json)
     }
-
     fn boss_req(json: &str) -> JsonReq {
         account_req_as(Some("acme"), "boss", Role::Admin, json)
     }
-
     async fn ok_rpc(call: impl std::future::Future<Output = PayloadRes>) -> JsonValue {
         json_from_str(&call.await.unwrap().into_inner().payload).unwrap()
     }
-
     async fn err_code<T>(call: impl std::future::Future<Output = RpcRes<T>>) -> Code {
         call.await.err().unwrap().code()
     }
-
     fn has_user(s: &AuthStore, t: Option<&str>, name: &str) -> bool {
         s.get_user(t, name).is_some()
     }
-
     #[tokio::test]
     async fn tenant_admin_cannot_create_platform_user() {
         let s = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -4329,7 +4099,6 @@ mod tests {
         g.auth_create_user(req).await.unwrap();
         assert!(has_user(&s, Some("acme"), "minted") && !has_user(&s, None, "minted"));
     }
-
     #[tokio::test]
     async fn create_and_delete_user_follow_the_tenant() {
         let g = accounts_grpc();
@@ -4338,21 +4107,16 @@ mod tests {
         let r = ok_rpc(g.auth_create_user(root_req(body))).await;
         assert_eq!(json_string_field(&r, "tenant_id").as_deref(), Some("acme"));
         assert!(has_user(&s, Some("acme"), "new") && !has_user(&s, None, "new"));
-
         ok_rpc(g.auth_create_user(root_req(r#"{"username":"plain","password":"password"}"#))).await;
         assert!(has_user(&s, None, "plain"));
-
         ok_rpc(g.auth_delete_user(root_req(r#"{"username":"twin","tenant_id":"acme"}"#))).await;
         assert!(!has_user(&s, Some("acme"), "twin"));
         assert!(has_user(&s, None, "twin") && has_user(&s, Some("globex"), "twin"));
-
         let req = root_req(r#"{"username":"twin","tenant_id":"nowhere"}"#);
         assert_eq!(err_code(g.auth_delete_user(req)).await, Code::NotFound);
-
         ok_rpc(g.auth_delete_user(root_req(r#"{"username":"twin"}"#))).await;
         assert!(!has_user(&s, None, "twin") && has_user(&s, Some("globex"), "twin"));
     }
-
     #[tokio::test]
     async fn a_tenant_admin_stays_in_the_own_tenant() {
         let g = accounts_grpc();
@@ -4366,7 +4130,6 @@ mod tests {
         ok_rpc(g.auth_delete_user(boss_req(r#"{"username":"twin","tenant_id":"globex"}"#))).await;
         assert!(has_user(&s, Some("globex"), "twin") && has_user(&s, None, "twin"));
     }
-
     #[tokio::test]
     async fn an_api_key_follows_the_tenant_and_ends() {
         let g = accounts_grpc();
@@ -4386,10 +4149,8 @@ mod tests {
             .and_then(JsonValue::as_f64)
             .is_some());
         assert!(matches!(lasting.get("expires_at"), Some(JsonValue::Null)));
-
         tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
         assert!(tok_user(&short).is_none() && tok_user(&lasting).is_some());
-
         for wrong in ["0", "-1", "1.5", r#""60""#] {
             let j = format!(r#"{{"username":"twin","name":"k","expires_in_secs":{wrong}}}"#);
             assert_eq!(
@@ -4398,7 +4159,6 @@ mod tests {
             );
         }
     }
-
     #[tokio::test]
     async fn a_tenant_that_is_no_name_is_refused() {
         let g = accounts_grpc();
@@ -4424,7 +4184,6 @@ mod tests {
         ok_rpc(g.auth_delete_user(root_req(r#"{"username":"twin","tenant_id":null}"#))).await;
         assert!(!has_user(&s, None, "twin") && has_user(&s, Some("acme"), "twin"));
     }
-
     #[tokio::test]
     async fn a_password_change_follows_the_tenant() {
         let g = accounts_grpc();
@@ -4440,7 +4199,6 @@ mod tests {
             Code::PermissionDenied
         );
     }
-
     #[tokio::test]
     async fn a_user_of_a_tenant_can_log_in() {
         let g = accounts_grpc();
@@ -4459,7 +4217,6 @@ mod tests {
         let bad = login(r#"{"username":"boss","password":"password"}"#);
         assert_eq!(err_code(bad).await, Code::Unauthenticated);
     }
-
     async fn reply_as<T>(
         id: &UserId,
         role: Role,
@@ -4484,7 +4241,6 @@ mod tests {
             status.code()
         })
     }
-
     async fn run_as<T>(
         id: &UserId,
         role: Role,
@@ -4494,7 +4250,6 @@ mod tests {
             .await
             .map_or_else(|c| c, |_| Code::Ok)
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn b146_grpc_collection_lifecycle_enforces_the_callers_privileges() {
         let dir = tempfile::tempdir().unwrap();
@@ -4511,7 +4266,6 @@ mod tests {
         );
         rt.db().store().create_collection("b146_g").unwrap();
         let (c, j) = (coll_req, json_req);
-
         for (id, role) in [
             (u_plat("denied"), Role::Admin),
             (u_plat("nopolicy"), Role::Write),
@@ -4526,7 +4280,6 @@ mod tests {
         }
         assert!(rt.db().store().get_collection("b146_g").is_some());
         assert!(rt.db().store().get_collection("b146_new").is_none());
-
         let (w, wr) = (u_plat("writer"), Role::Write);
         let c1 = run_as(&w, wr, g.describe_collection(c("b146_g"))).await;
         let c2 = run_as(&w, wr, g.rebuild_indexes(c("b146_g"))).await;
@@ -4535,7 +4288,6 @@ mod tests {
         assert_eq!([c1, c2, c3, c4], [Code::Ok; 4]);
         assert!(rt.db().store().get_collection("b146_g").is_none());
     }
-
     #[tokio::test]
     async fn a_plan_needs_the_rights_of_its_statement() {
         let rt = RedDBRuntime::mem();
@@ -4578,7 +4330,6 @@ mod tests {
             assert_eq!(code == Code::Ok, allowed);
         }
     }
-
     async fn ask_meta(g: &GrpcRuntime, id: &UserId, c: &str) -> [Result<PayloadReply, Code>; 4] {
         let m = Request::new(ManifestRequest {
             collection: c.into(),
@@ -4592,7 +4343,6 @@ mod tests {
             reply_as(id, r, g.manifest(m)).await,
         ]
     }
-
     async fn vec_codes(g: &GrpcRuntime, id: &UserId, c: &str) -> [Code; 2] {
         [
             run_as(
@@ -4609,7 +4359,6 @@ mod tests {
             .await,
         ]
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn b161_grpc_collection_metadata_follows_the_collection_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -4671,7 +4420,6 @@ mod tests {
             assert_ne!(code, Code::PermissionDenied);
         }
     }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn b163_grpc_graph_calls_need_the_graph_privilege() {
         let rt = RedDBRuntime::mem();
@@ -4707,7 +4455,6 @@ mod tests {
         assert!(reply_as(&u_plat("denied"), w, g.graph_neighborhood(near()))
             .await
             .is_err());
-
         for id in [u_plat("nopolicy"), UserId::scoped("acme", "full")] {
             let c1 = run_as(&id, w, g.graph_neighborhood(near())).await;
             let c2 = run_as(&id, w, g.graph_traverse(walk())).await;
@@ -4716,7 +4463,6 @@ mod tests {
             assert_eq!([c1, c2, c3, c4], [Code::PermissionDenied; 4]);
         }
     }
-
     #[tokio::test]
     async fn create_kv_stores_the_same_values_as_http() {
         let rt = RedDBRuntime::mem();
@@ -4737,7 +4483,6 @@ mod tests {
                 .map(|(v, _)| v)
         };
         let json = |s: &str| Value::Json(s.as_bytes().to_vec());
-
         for (written, expected) in [
             ("0", Value::Integer(0)),
             ("42", Value::Integer(42)),
@@ -4775,10 +4520,8 @@ mod tests {
             assert_eq!(stored("grpc"), Some(expected.clone()));
             assert_eq!(stored("http"), Some(expected));
         }
-
         create(r#"{"key":"no_value"}"#.to_string()).await.unwrap();
         assert_eq!(stored("no_value"), Some(Value::Null));
-
         for tags in [r#""red""#, "7", r#"["red",7]"#] {
             let err = create(format!(r#"{{"key":"tagged","value":1,"tags":{tags}}}"#))
                 .await

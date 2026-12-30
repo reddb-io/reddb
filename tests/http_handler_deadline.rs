@@ -75,10 +75,8 @@ fn handler_deadline_emits_503_then_recovers() {
     let handler_timeout = Duration::from_millis(200);
     let inject_ms: u64 = 500;
     let slack = Duration::from_millis(1_500);
-
     let (_db, addr, server) = boot(handler_timeout);
     server.set_test_slow_inject_ms(inject_ms);
-
     let start = Instant::now();
     let (resp, done) = send_health(&addr, Duration::from_secs(5));
     let elapsed = done.duration_since(start);

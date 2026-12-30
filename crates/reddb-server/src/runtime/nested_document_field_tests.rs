@@ -715,7 +715,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
         shown.sort();
         shown
     };
-
     let directory = tempfile::tempdir().expect("");
     let mut runtime = open(directory.path());
     let mut tables = Vec::new();
@@ -766,7 +765,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
             for (condition, test) in conditions {
                 let found: Vec<_> = rows.iter().filter(|row| test(row)).collect();
                 let place = format!("{table}, {columns:?}, {restart}, {condition}");
-
                 let mut groups = std::collections::BTreeMap::new();
                 for row in &found {
                     *groups.entry(row.deep_org.unwrap_or("NULL")).or_insert(0) += 1;
@@ -809,7 +807,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                     .map(|(org, (_, last))| vec![org.to_string(), last.to_string()])
                     .collect();
                 assert_eq!(ask(&runtime, &sql, &["org", "c"]), expected);
-
                 let orgs: BTreeSet<_> = found.iter().filter_map(|row| row.deep_org).collect();
                 let count = |test: Test| found.iter().filter(|row| test(row)).count().to_string();
                 let expected = vec![vec![

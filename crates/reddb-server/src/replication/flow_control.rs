@@ -52,7 +52,6 @@ impl FlowController {
     pub fn disabled() -> Self {
         Self::new(0, QuorumConfig::async_commit())
     }
-
     pub fn new(soft_target_lsn: u64, quorum: QuorumConfig) -> Self {
         Self {
             soft_target_lsn: AtomicU64::new(soft_target_lsn),
@@ -61,7 +60,6 @@ impl FlowController {
             quorum,
         }
     }
-
     pub fn configure_soft_target(&self, soft_target_lsn: u64) {
         self.soft_target_lsn
             .store(soft_target_lsn, Ordering::Release);
@@ -69,23 +67,18 @@ impl FlowController {
             self.throttled.store(false, Ordering::Release);
         }
     }
-
     pub fn soft_target_lsn(&self) -> u64 {
         self.soft_target_lsn.load(Ordering::Acquire)
     }
-
     pub fn is_enabled(&self) -> bool {
         self.soft_target_lsn() > 0
     }
-
     pub fn is_throttled(&self) -> bool {
         self.throttled.load(Ordering::Acquire)
     }
-
     pub fn observed_lag_lsn(&self) -> u64 {
         self.observed_lag_lsn.load(Ordering::Acquire)
     }
-
     pub fn observe(&self, replicas: &[ReplicaState], primary_lsn: u64) -> bool {
         let soft_target = self.soft_target_lsn();
         let lag = in_quorum_max_lag_lsn(replicas, primary_lsn, &self.quorum);
@@ -94,7 +87,6 @@ impl FlowController {
         self.throttled.store(throttled, Ordering::Release);
         throttled
     }
-
     pub fn try_admit(&self) -> Admission {
         if self.is_throttled() {
             Admission::Throttled
@@ -107,7 +99,6 @@ impl FlowController {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn replica(id: &str, region: Option<&str>, last_acked_lsn: u64) -> ReplicaState {
         ReplicaState {
             id: id.to_string(),
@@ -118,20 +109,17 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn async_mode_classifies_no_replica_in_quorum() {
         let q = QuorumConfig::async_commit();
         assert!(!is_in_quorum(&replica("r1", Some("us"), 0), &q));
     }
-
     #[test]
     fn sync_mode_classifies_every_replica_in_quorum() {
         let q = QuorumConfig::sync(2);
         assert!(is_in_quorum(&replica("r1", None, 0), &q));
         assert!(is_in_quorum(&replica("r2", Some("eu"), 0), &q));
     }
-
     #[test]
     fn regions_mode_classifies_only_required_regions_in_quorum() {
         let q = QuorumConfig::regions(["us", "eu"]);
@@ -140,7 +128,6 @@ mod tests {
         assert!(!is_in_quorum(&replica("r3", Some("ap"), 0), &q));
         assert!(!is_in_quorum(&replica("r4", None, 0), &q));
     }
-
     #[test]
     fn disabled_controller_never_throttles() {
         let fc = FlowController::disabled();
@@ -149,7 +136,6 @@ mod tests {
         assert!(!fc.is_throttled());
         assert_eq!(fc.try_admit(), Admission::Granted);
     }
-
     #[test]
     fn engages_when_in_quorum_replica_exceeds_soft_target() {
         let fc = FlowController::new(100, QuorumConfig::sync(1));
@@ -159,7 +145,6 @@ mod tests {
         assert_eq!(fc.observed_lag_lsn(), 150);
         assert_eq!(fc.try_admit(), Admission::Throttled);
     }
-
     #[test]
     fn releases_when_in_quorum_replica_recovers() {
         let fc = FlowController::new(100, QuorumConfig::sync(1));
@@ -172,7 +157,6 @@ mod tests {
         assert_eq!(fc.observed_lag_lsn(), 50);
         assert_eq!(fc.try_admit(), Admission::Granted);
     }
-
     #[test]
     fn at_soft_target_boundary_does_not_throttle() {
         let fc = FlowController::new(100, QuorumConfig::sync(1));
@@ -180,7 +164,6 @@ mod tests {
         assert!(!fc.observe(&replicas, 500));
         assert!(!fc.is_throttled());
     }
-
     #[test]
     fn async_read_replica_lag_never_engages_throttling() {
         let fc = FlowController::new(100, QuorumConfig::regions(["us"]));
@@ -193,7 +176,6 @@ mod tests {
         assert_eq!(fc.observed_lag_lsn(), 0);
         assert_eq!(fc.try_admit(), Admission::Granted);
     }
-
     #[test]
     fn in_quorum_replica_still_throttles_with_async_replica_present() {
         let fc = FlowController::new(100, QuorumConfig::regions(["us"]));
@@ -205,7 +187,6 @@ mod tests {
         assert!(fc.is_throttled());
         assert_eq!(fc.observed_lag_lsn(), 200);
     }
-
     #[test]
     fn configure_soft_target_zero_releases_throttle() {
         let fc = FlowController::new(100, QuorumConfig::sync(1));
@@ -216,7 +197,6 @@ mod tests {
         assert!(!fc.is_throttled());
         assert_eq!(fc.try_admit(), Admission::Granted);
     }
-
     #[test]
     fn no_in_quorum_replicas_never_throttles() {
         let fc = FlowController::new(10, QuorumConfig::regions(["us"]));

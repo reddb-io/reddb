@@ -684,7 +684,6 @@ fn projection_column_to_expr(column: &str) -> Expr {
             span: Span::synthetic(),
         };
     }
-
     Expr::Column {
         field: FieldRef::TableColumn {
             table: String::new(),
@@ -1750,32 +1749,27 @@ mod tests {
         GraphPattern, GraphQuery, JoinCondition, JoinQuery, NodeSelector, OrderByClause, PathQuery,
         QueryExpr, VectorQuery, VectorSource, WindowOrderItem, WindowSpec,
     };
-
     fn field(name: &str) -> FieldRef {
         FieldRef::column("", name)
     }
-
     fn col(name: &str) -> Expr {
         Expr::Column {
             field: field(name),
             span: Span::synthetic(),
         }
     }
-
     fn lit(value: Value) -> Expr {
         Expr::Literal {
             value,
             span: Span::synthetic(),
         }
     }
-
     fn parameter(index: usize) -> Expr {
         Expr::Parameter {
             index,
             span: Span::synthetic(),
         }
     }
-
     fn bin(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
         Expr::BinaryOp {
             op,
@@ -1784,7 +1778,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     #[test]
     fn expr_contains_parameter_walks_nested_expression_shapes() {
         assert!(expr_contains_parameter(&bin(
@@ -1792,14 +1785,12 @@ mod tests {
             col("age"),
             parameter(1)
         )));
-
         let case = Expr::Case {
             branches: vec![(col("active"), lit(Value::Integer(1)))],
             else_: Some(Box::new(parameter(2))),
             span: Span::synthetic(),
         };
         assert!(expr_contains_parameter(&case));
-
         let window = Expr::WindowFunctionCall {
             name: "row_number".to_string(),
             args: Vec::new(),
@@ -1815,7 +1806,6 @@ mod tests {
             span: Span::synthetic(),
         };
         assert!(expr_contains_parameter(&window));
-
         let no_parameter = Expr::FunctionCall {
             name: "lower".to_string(),
             args: vec![col("name")],
@@ -1823,20 +1813,17 @@ mod tests {
         };
         assert!(!expr_contains_parameter(&no_parameter));
     }
-
     #[test]
     fn expressions_lower_to_legacy_projections_with_aliases_preserved() {
         assert!(matches!(
             expr_to_projection(&col("*")),
             Some(Projection::All)
         ));
-
         let param_projection = expr_to_projection(&parameter(7)).unwrap();
         assert!(matches!(
             param_projection,
             Projection::Column(value) if value == format!("{PARAMETER_PROJECTION_PREFIX}7")
         ));
-
         let arithmetic = bin(BinOp::Add, col("age"), lit(Value::Integer(1)));
         let projection = select_item_to_projection(&SelectItem::Expr {
             expr: arithmetic,
@@ -1848,7 +1835,6 @@ mod tests {
             Projection::Function(ref name, ref args)
                 if name == "ADD:age_plus_one" && args.len() == 2
         ));
-
         let negated = Expr::UnaryOp {
             op: UnaryOp::Neg,
             operand: Box::new(col("age")),
@@ -1858,7 +1844,6 @@ mod tests {
             expr_to_projection(&negated),
             Some(Projection::Function(name, args)) if name == "SUB" && args.len() == 2
         ));
-
         let cast = Expr::Cast {
             inner: Box::new(col("age")),
             target: reddb_types::types::DataType::Text,
@@ -1868,7 +1853,6 @@ mod tests {
             expr_to_projection(&cast),
             Some(Projection::Function(name, args)) if name == "CAST" && args.len() == 2
         ));
-
         let window = Expr::WindowFunctionCall {
             name: "sum".to_string(),
             args: vec![col("amount")],
@@ -1884,14 +1868,12 @@ mod tests {
                 if name == "SUM" && alias.as_deref() == Some("running_sum")
         ));
     }
-
     #[test]
     fn projections_raise_back_to_select_items_and_expression_nodes() {
         assert!(matches!(
             projection_to_select_item(&Projection::All),
             Some(SelectItem::Wildcard)
         ));
-
         let literal = projection_to_expr(&Projection::Column("LIT:42".to_string())).unwrap();
         assert!(matches!(
             literal,
@@ -1903,13 +1885,11 @@ mod tests {
                 None
             )
         ));
-
         let float_literal = projection_to_expr(&Projection::Column("LIT:3.5".to_string())).unwrap();
         assert!(matches!(
             float_literal,
             (Expr::Literal { value: Value::Float(v), .. }, None) if (v - 3.5).abs() < f64::EPSILON
         ));
-
         let null_literal = projection_to_expr(&Projection::Column("LIT:".to_string())).unwrap();
         assert!(matches!(
             null_literal,
@@ -1921,7 +1901,6 @@ mod tests {
                 None
             )
         ));
-
         let function = Projection::Function(
             "LOWER:lower_name".to_string(),
             vec![Projection::Field(field("name"), None)],
@@ -1931,7 +1910,6 @@ mod tests {
         assert!(
             matches!(expr, Expr::FunctionCall { name, args, .. } if name == "LOWER" && args.len() == 1)
         );
-
         let window = Projection::Window {
             name: "ROW_NUMBER".to_string(),
             args: Vec::new(),
@@ -1942,7 +1920,6 @@ mod tests {
         assert_eq!(alias.as_deref(), Some("rn"));
         assert!(matches!(expr, Expr::WindowFunctionCall { name, .. } if name == "ROW_NUMBER"));
     }
-
     #[test]
     fn filters_round_trip_through_expression_forms() {
         let filters = vec![
@@ -1988,13 +1965,11 @@ mod tests {
                 high: Value::Integer(20),
             },
         ];
-
         for filter in filters {
             let expr = filter_to_expr(&filter);
             assert_eq!(expr_to_filter(&expr), filter);
         }
     }
-
     #[test]
     fn expression_filters_specialize_common_predicates_and_fallbacks() {
         let flipped = expr_to_filter(&bin(BinOp::Lt, lit(Value::Integer(10)), col("age")));
@@ -2006,7 +1981,6 @@ mod tests {
                 value: Value::Integer(10),
             }
         );
-
         let field_to_field = expr_to_filter(&bin(BinOp::Eq, col("lhs"), col("rhs")));
         assert_eq!(
             field_to_field,
@@ -2016,7 +1990,6 @@ mod tests {
                 right: field("rhs"),
             }
         );
-
         let arithmetic = expr_to_filter(&bin(BinOp::Add, col("age"), lit(Value::Integer(1))));
         assert!(matches!(
             arithmetic,
@@ -2029,7 +2002,6 @@ mod tests {
                 ..
             }
         ));
-
         let negated_in = Expr::InList {
             target: Box::new(col("status")),
             values: vec![lit(Value::text("closed"))],
@@ -2044,7 +2016,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn table_effective_helpers_prefer_canonical_expr_fields() {
         let mut query = TableQuery::new("users");
@@ -2062,7 +2033,6 @@ mod tests {
         query.group_by_exprs = vec![col("name")];
         query.group_by = vec!["legacy_group".to_string()];
         query.having_expr = Some(bin(BinOp::Gt, col("age"), lit(Value::Integer(18))));
-
         let projections = effective_table_projections(&query);
         assert_eq!(projections.len(), 2);
         assert!(matches!(
@@ -2070,7 +2040,6 @@ mod tests {
             Projection::Field(FieldRef::TableColumn { column, .. }, Some(alias))
                 if column == "name" && alias == "display_name"
         ));
-
         assert!(matches!(
             effective_table_filter(&query),
             Some(Filter::Compare {
@@ -2088,7 +2057,6 @@ mod tests {
                 value: Value::Integer(18)
             }) if column == "age"
         ));
-
         let mut legacy = TableQuery::new("users");
         legacy.columns = vec![Projection::column("id")];
         legacy.group_by = vec!["tenant_id".to_string()];
@@ -2103,14 +2071,12 @@ mod tests {
                 span: Span::synthetic(),
             }]
         );
-
         let default_projection = TableQuery::new("users");
         assert!(matches!(
             effective_table_projections(&default_projection).as_slice(),
             [Projection::All]
         ));
     }
-
     #[test]
     fn non_table_effective_helpers_preserve_existing_query_fields() {
         let mut join = JoinQuery::new(
@@ -2124,7 +2090,6 @@ mod tests {
             alias: Some("display_name".to_string()),
         }];
         join.return_ = vec![Projection::Column("legacy_name".to_string())];
-
         assert_eq!(
             effective_join_filter(&join),
             Some(Filter::IsNotNull(field("id")))
@@ -2134,13 +2099,11 @@ mod tests {
             [Projection::Field(FieldRef::TableColumn { column, .. }, Some(alias))]
                 if column == "name" && alias == "display_name"
         ));
-
         join.return_items.clear();
         assert_eq!(
             effective_join_projections(&join),
             vec![Projection::Column("legacy_name".to_string())]
         );
-
         let graph_filter = Filter::StartsWith {
             field: FieldRef::node_prop("n", "path"),
             prefix: "infra/".to_string(),
@@ -2151,7 +2114,6 @@ mod tests {
         graph.return_ = graph_return.clone();
         assert_eq!(effective_graph_filter(&graph), Some(graph_filter));
         assert_eq!(effective_graph_projections(&graph), graph_return);
-
         let path_filter = Filter::Contains {
             field: FieldRef::edge_prop("e", "label"),
             substring: "depends".to_string(),
@@ -2162,7 +2124,6 @@ mod tests {
         path.return_ = path_return.clone();
         assert_eq!(effective_path_filter(&path), Some(path_filter));
         assert_eq!(effective_path_projections(&path), path_return);
-
         let mut vector = VectorQuery::new("embeddings", VectorSource::literal(vec![0.1, 0.2]));
         assert!(effective_vector_filter(&vector).is_none());
         vector.filter = Some(MetadataFilter::eq("source", "nmap"));
@@ -2172,7 +2133,6 @@ mod tests {
                 if key == "source" && value == "nmap"
         ));
     }
-
     #[test]
     fn insert_update_delete_helpers_fold_canonical_expressions() {
         let insert = InsertQuery {
@@ -2195,7 +2155,6 @@ mod tests {
             [row] if row[0] == Value::text("ada")
                 && matches!(&row[1], Value::Password(value) if value == "@@plain@@pw")
         ));
-
         let update = UpdateQuery {
             table: "users".to_string(),
             source: None,
@@ -2224,7 +2183,6 @@ mod tests {
                 ..
             }) if column == "id"
         ));
-
         let delete = DeleteQuery {
             table: "users".to_string(),
             where_expr: Some(Expr::IsNull {
@@ -2239,7 +2197,6 @@ mod tests {
             Some(Filter::IsNull(FieldRef::TableColumn { column, .. })) if column == "deleted_at"
         ));
     }
-
     #[test]
     fn fold_expr_to_value_handles_secret_constructors_unary_and_errors() {
         for (value, expected) in [
@@ -2272,7 +2229,6 @@ mod tests {
             .unwrap(),
             Value::Boolean(true)
         );
-
         let secret = fold_expr_to_value(Expr::FunctionCall {
             name: "SECRET".to_string(),
             args: vec![lit(Value::text("token"))],
@@ -2280,7 +2236,6 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(secret, Value::Secret(bytes) if bytes == b"@@plain@@token"));
-
         let casted = fold_expr_to_value(Expr::Cast {
             inner: Box::new(lit(Value::Integer(5))),
             target: reddb_types::types::DataType::Text,
@@ -2288,7 +2243,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(casted, Value::text("5"));
-
         assert!(fold_expr_to_value(bin(BinOp::Add, col("age"), lit(Value::Integer(1)))).is_err());
         assert!(fold_expr_to_value(Expr::FunctionCall {
             name: "PASSWORD".to_string(),
@@ -2297,7 +2251,6 @@ mod tests {
         })
         .is_err());
     }
-
     #[test]
     fn a_cast_converts_a_constant() {
         let cast = |value: Value, target: DataType| Expr::Cast {
@@ -2360,7 +2313,6 @@ mod tests {
         }
         assert_eq!(failed_constant_cast(&col("age")), None);
     }
-
     #[test]
     fn render_label_and_literal_helpers_cover_private_round_trip_paths() {
         assert_eq!(
@@ -2453,7 +2405,6 @@ mod tests {
             }),
             "sum(amount) OVER (...)"
         );
-
         assert_eq!(render_field_label(&FieldRef::node_id("n")), "n.id");
         assert_eq!(
             render_field_label(&FieldRef::edge_prop("e", "weight")),
@@ -2483,7 +2434,6 @@ mod tests {
         );
         assert_eq!(split_projection_function_alias(":bad").1, None);
     }
-
     #[test]
     fn lowering_fallbacks_cover_alias_legacy_and_non_specialized_paths() {
         for (op, name) in [
@@ -2498,7 +2448,6 @@ mod tests {
                     if function == name && args.len() == 2
             ));
         }
-
         assert!(matches!(
             select_item_to_projection(&SelectItem::Expr {
                 expr: lit(Value::Integer(1)),
@@ -2517,7 +2466,6 @@ mod tests {
             }),
             Some(Projection::Expression(_, Some(alias))) if alias == "inactive"
         ));
-
         let legacy_insert = InsertQuery {
             table: "users".to_string(),
             entity_type: crate::ast::InsertEntityType::Row,
@@ -2529,7 +2477,6 @@ mod tests {
             effective_insert_rows(&legacy_insert).unwrap(),
             vec![vec![Value::Integer(1)]]
         );
-
         assert!(matches!(
             expr_to_filter(&Expr::IsNull {
                 operand: Box::new(lit(Value::Null)),
@@ -2573,7 +2520,6 @@ mod tests {
             }),
             Filter::CompareExpr { .. }
         ));
-
         assert_eq!(
             fold_expr_to_value(Expr::UnaryOp {
                 op: UnaryOp::Neg,
@@ -2595,7 +2541,6 @@ mod tests {
             span: Span::synthetic(),
         })
         .is_err());
-
         assert_eq!(render_projection_literal(&Value::Null), "");
         assert_eq!(render_projection_literal(&Value::UnsignedInteger(7)), "7");
         assert_eq!(render_projection_literal(&Value::Boolean(false)), "false");
@@ -2628,7 +2573,6 @@ mod tests {
             assert_eq!(projection_to_expr(&projection), Some((expression, None)));
         }
     }
-
     #[test]
     fn b116_ts_adaptive_window_preserves_numeric_looking_text_and_integer_arguments() {
         for series_arg in [
@@ -2657,7 +2601,6 @@ mod tests {
             assert_eq!(projection_to_expr(&projection), Some((expression, None)));
         }
     }
-
     #[test]
     fn secret_projection_literals_preserve_ciphertext_and_type() {
         let secret = Value::Secret(vec![1, 2, 3, 4]);
@@ -2670,7 +2613,6 @@ mod tests {
             vec![Projection::Column("LIT:plaintext".into())],
         ))
         .is_none());
-
         for (value, expected) in [
             (Value::Integer(8), "LIT:8"),
             (Value::Integer(i64::MIN), "LIT:-9223372036854775808"),
@@ -2718,7 +2660,6 @@ mod tests {
         ))
         .is_none());
     }
-
     #[test]
     fn bound_between_and_in_wrapped_with_eq_true_lower_to_typed_filters() {
         let wrapped_between = bin(
@@ -2740,7 +2681,6 @@ mod tests {
                 high: Value::Float(90.0),
             }
         );
-
         let wrapped_null_between = bin(
             BinOp::Eq,
             Expr::Between {
@@ -2756,7 +2696,6 @@ mod tests {
             expr_to_filter(&wrapped_null_between),
             Filter::CompareExpr { .. }
         ));
-
         let wrapped_in = bin(
             BinOp::Eq,
             Expr::InList {
@@ -2774,7 +2713,6 @@ mod tests {
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
             }
         );
-
         let wrapped_null_in = bin(
             BinOp::Eq,
             Expr::InList {

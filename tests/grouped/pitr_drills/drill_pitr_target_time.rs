@@ -70,9 +70,7 @@ fn restore_to_target_time_skips_records_after_t() {
     let _m2 = archive_change_records(&LocalBackend, &wal_prefix, &all_records[5..], prev)
         .unwrap()
         .expect("");
-
     let target_time = 600u64;
-
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
     let result = recovery.restore_to(target_time, &restore_path).expect("");
     assert_eq!(result.records_applied, 5);

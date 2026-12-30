@@ -20,11 +20,9 @@ impl Sha256 {
             hasher: Sha256Impl::new(),
         }
     }
-
     pub fn update(&mut self, data: &[u8]) {
         self.hasher.update(data);
     }
-
     pub fn finalize(self) -> [u8; 32] {
         let digest = self.hasher.finalize();
         let mut out = [0u8; 32];

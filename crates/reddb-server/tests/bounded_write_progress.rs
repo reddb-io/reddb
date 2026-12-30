@@ -36,7 +36,6 @@ fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
         }
     }
     assert!(RedDBRuntime::with_options(options(&path).with_bounded_disk_residency(false)).is_err());
-
     let legacy = directory.path().join("legacy.rdb");
     {
         let runtime =

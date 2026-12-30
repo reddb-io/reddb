@@ -294,7 +294,6 @@ impl Service {
             _ => Err("unsupported workspace operation".into()),
         }
     }
-
     fn commit(&mut self, params: &Json) -> Result<Json> {
         self.database.query("BEGIN", 0).map_err(error)?;
         let result = self.commit_inner(params);
@@ -303,7 +302,6 @@ impl Service {
         }
         result
     }
-
     fn commit_inner(&mut self, params: &Json) -> Result<Json> {
         let metadata = params
             .get("metadata")

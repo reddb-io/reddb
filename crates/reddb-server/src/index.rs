@@ -54,12 +54,10 @@ impl IndexConfig {
                 .as_millis(),
         }
     }
-
     pub fn disabled(mut self) -> Self {
         self.enabled = false;
         self
     }
-
     pub fn with_warmup(mut self, warmup: bool) -> Self {
         self.warmup = warmup;
         self
@@ -100,26 +98,21 @@ impl IndexCatalog {
         };
         self.metrics.insert(cfg.name, metric);
     }
-
     pub fn snapshot(&self) -> Vec<IndexMetric> {
         self.metrics.values().cloned().collect()
     }
-
     pub fn enabled(&self) -> Vec<String> {
         self.metrics
             .iter()
             .filter_map(|(name, metric)| metric.enabled.then_some(name.clone()))
             .collect()
     }
-
     pub fn disable(&mut self, name: &str) -> bool {
         if let Some(metric) = self.metrics.get_mut(name) {
             metric.enabled = false;
         }
-
         self.metrics.contains_key(name)
     }
-
     pub fn touch(&mut self, name: &str) {
         if let Some(metric) = self.metrics.get_mut(name) {
             metric.last_refresh_ms = Some(
@@ -130,7 +123,6 @@ impl IndexCatalog {
             );
         }
     }
-
     pub fn register_default_vector_graph(table: bool, graph: bool) -> Self {
         let mut catalog = Self::default();
         if table {
@@ -161,7 +153,6 @@ impl IndexRuntime for IndexCatalog {
     fn describe(&self) -> Vec<IndexMetric> {
         self.snapshot()
     }
-
     fn apply_metric(&mut self, metric: IndexMetric) {
         self.metrics.insert(metric.name.clone(), metric);
     }

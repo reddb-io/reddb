@@ -76,14 +76,12 @@ pub fn create(
     validate_kind(kind)?;
     validate_role(role)?;
     validate_derived(&derived)?;
-
     let mut entries = load(store)?;
     crate::bail_if!(
         entries.iter().any(|entry| entry.path == path),
         Query,
         "metric descriptor '{path}' already exists"
     );
-
     let descriptor = MetricDescriptor {
         path: path.to_string(),
         kind: kind.to_string(),
@@ -126,18 +124,15 @@ pub fn update(
              descriptor at the desired path instead"
         );
     }
-
     let mut entries = load(store)?;
     let idx = entries
         .iter()
         .position(|entry| entry.path == path)
         .ok_or_else(|| crate::err!(Query, "metric descriptor '{path}' does not exist"))?;
-
     if let Some(role) = set_role {
         validate_role(role)?;
         entries[idx].role = role.to_string();
     }
-
     let updated = entries[idx].clone();
     save(store, &entries)?;
     Ok(updated)

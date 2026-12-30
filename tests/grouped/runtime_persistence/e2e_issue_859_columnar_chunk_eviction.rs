@@ -50,7 +50,6 @@ fn columnar_chunk_drops_via_drop_chunks_before_over_sql() {
     rt.db()
         .hypertables()
         .restore_chunk(columnar_chunk("metrics", 0, 0));
-
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"
     ));

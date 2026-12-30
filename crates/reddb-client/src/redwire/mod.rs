@@ -137,22 +137,18 @@ impl ConnectOptions {
             tls: None,
         }
     }
-
     pub fn with_auth(mut self, auth: Auth) -> Self {
         self.auth = auth;
         self
     }
-
     pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
         self.client_name = Some(name.into());
         self
     }
-
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
-
     #[cfg(feature = "redwire-tls")]
     pub fn with_tls(mut self, tls: TlsConfig) -> Self {
         self.tls = Some(tls);
@@ -203,7 +199,6 @@ impl RedWireClient {
             }
         }
     }
-
     pub async fn topology(
         &mut self,
         protocol: &str,
@@ -226,14 +221,12 @@ impl RedWireClient {
             })
             .map_err(|error| ClientError::new(ErrorCode::Protocol, error.to_string()))
     }
-
     pub async fn connect(opts: ConnectOptions) -> Result<Self> {
         let addr = format!("{}:{}", opts.host, opts.port);
         let tcp = TcpStream::connect(&addr)
             .await
             .map_err(|e| ClientError::new(ErrorCode::Network, format!("{addr}: {e}")))?;
         let _ = tcp.set_nodelay(true);
-
         let mut stream: Stream = match () {
             #[cfg(feature = "redwire-tls")]
             _ if opts.tls.is_some() => {
@@ -247,7 +240,6 @@ impl RedWireClient {
             .write_all(&supported_client_preface())
             .await
             .map_err(io_err)?;
-
         let outcome = handshake::run(&mut stream, &opts).await?;
         match outcome {
             HandshakeOutcome::Authenticated {
@@ -266,7 +258,6 @@ impl RedWireClient {
             )),
         }
     }
-
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
         if self.server_features & FEATURE_PARAMS != 0 {
             return self.query_envelope(sql, &[]).await;
@@ -276,7 +267,6 @@ impl RedWireClient {
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))?;
         Ok(QueryResult::from_envelope(value))
     }
-
     pub async fn query_raw(&mut self, sql: &str) -> Result<String> {
         let corr = self.next_corr();
         let req = build_query_frame(corr, sql).map_err(frame_build_err)?;
@@ -284,7 +274,6 @@ impl RedWireClient {
         let payload = expect_result_or_error(resp.kind, &resp.payload).map_err(reply_err)?;
         Ok(decode_text_payload(payload))
     }
-
     pub async fn query_with(
         &mut self,
         sql: &str,
@@ -296,10 +285,8 @@ impl RedWireClient {
                 "server did not advertise RedWire parameter support",
             ));
         }
-
         self.query_envelope(sql, params).await
     }
-
     pub async fn query_envelope_json(
         &mut self,
         sql: &str,
@@ -316,10 +303,8 @@ impl RedWireClient {
                 "server did not advertise RedWire query-envelope support",
             ));
         }
-
         self.query_envelope_value(sql, params).await
     }
-
     async fn query_envelope(
         &mut self,
         sql: &str,
@@ -329,7 +314,6 @@ impl RedWireClient {
             self.query_envelope_value(sql, params).await?,
         ))
     }
-
     async fn query_envelope_value(
         &mut self,
         sql: &str,
@@ -345,7 +329,6 @@ impl RedWireClient {
         decode_query_result_payload(payload)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))
     }
-
     pub async fn query_with_options_or_moved(
         &mut self,
         sql: &str,
@@ -373,7 +356,6 @@ impl RedWireClient {
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))?;
         Ok(Ok(value))
     }
-
     pub async fn query_binary_with(
         &mut self,
         sql: &str,
@@ -395,13 +377,11 @@ impl RedWireClient {
         let payload = expect_result_or_error(resp.kind, &resp.payload).map_err(reply_err)?;
         Ok(payload.to_vec())
     }
-
     pub async fn insert(&mut self, collection: &str, payload: serde_json::Value) -> Result<u64> {
         self.send_insert_frame(encode_insert_payload(collection, payload))
             .await
             .map(|result| result.affected)
     }
-
     pub async fn typed_insert(
         &mut self,
         collection: &str,
@@ -453,7 +433,6 @@ impl RedWireClient {
             id: rid,
         })
     }
-
     pub async fn bulk_insert(
         &mut self,
         collection: &str,
@@ -462,7 +441,6 @@ impl RedWireClient {
         self.send_insert_frame(encode_bulk_insert_payload(collection, payloads))
             .await
     }
-
     async fn send_insert_frame(&mut self, bytes: Vec<u8>) -> Result<BulkInsertResult> {
         let corr = self.next_corr();
         let req = build_bulk_insert_frame(corr, bytes).map_err(frame_build_err)?;
@@ -476,7 +454,6 @@ impl RedWireClient {
             ids: payload.ids,
         })
     }
-
     pub async fn get(&mut self, collection: &str, id: &str) -> Result<serde_json::Value> {
         let corr = self.next_corr();
         let req =
@@ -486,7 +463,6 @@ impl RedWireClient {
         decode_get_result_payload(payload)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode get: {e}")))
     }
-
     pub async fn delete(&mut self, collection: &str, id: &str) -> Result<u64> {
         let corr = self.next_corr();
         let req = build_delete_frame(corr, encode_key_payload(collection, id))
@@ -496,7 +472,6 @@ impl RedWireClient {
         decode_delete_ok_affected(payload)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode delete_ok: {e}")))
     }
-
     pub async fn bulk_insert_binary(
         &mut self,
         collection: &str,
@@ -509,7 +484,6 @@ impl RedWireClient {
             .collect::<Vec<_>>();
         let payload = encode_bulk_binary_payload(collection, columns, &wire_rows)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, e.to_string()))?;
-
         let corr = self.next_corr();
         let req = build_bulk_insert_binary_frame(corr, payload).map_err(frame_build_err)?;
         let resp = self.exchange(&req).await?;
@@ -517,14 +491,12 @@ impl RedWireClient {
         decode_bulk_ok_count_payload(payload)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, e.to_string()))
     }
-
     pub async fn ping(&mut self) -> Result<()> {
         let corr = self.next_corr();
         let req = build_ping_frame(corr).map_err(frame_build_err)?;
         let resp = self.exchange(&req).await?;
         expect_pong_reply(resp.kind).map_err(reply_err)
     }
-
     pub async fn close(mut self) -> Result<()> {
         if !self.usable {
             return Ok(());
@@ -534,13 +506,11 @@ impl RedWireClient {
         let _ = io::write_frame(&mut self.stream, &bye).await;
         Ok(())
     }
-
     fn next_corr(&mut self) -> u64 {
         let c = self.next_correlation_id;
         self.next_correlation_id = self.next_correlation_id.wrapping_add(1);
         c
     }
-
     async fn exchange(&mut self, request: &Frame) -> Result<Frame> {
         if !self.usable {
             return Err(ClientError::new(ErrorCode::Network, "RedWire connection has an interrupted request; open a new connection without replaying the write"));
@@ -607,7 +577,6 @@ mod tests {
     use super::param_to_redwire;
     use crate::{JsonValue, Value};
     use reddb_wire::query_with_params::ParamValue as ParamWireValue;
-
     #[tokio::test]
     async fn typed_insert_uses_negotiated_binary_frame() {
         use super::*;
@@ -629,7 +598,6 @@ mod tests {
             assert_eq!(decoded.fields[0].name, "name");
             assert_eq!(decoded.fields[0].value, ParamWireValue::Text("Ada".into()));
             assert_eq!(decoded.fields[1].value, ParamWireValue::Int(37));
-
             let payload = reddb_wire::redwire::encode_bulk_ok_payload_from_json_id_literals(
                 1,
                 [r#""9007199254740993""#],
@@ -642,7 +610,6 @@ mod tests {
             .expect("");
             io::write_frame(&mut server, &reply).await.expect("");
         });
-
         let fields = vec![
             ("name".to_string(), Value::Text("Ada".into())),
             ("age".to_string(), Value::Int(37)),
@@ -652,7 +619,6 @@ mod tests {
         assert_eq!(result.rid.as_deref(), Some("9007199254740993"));
         peer.await.expect("");
     }
-
     #[tokio::test]
     async fn typed_insert_without_feature_writes_no_frame() {
         use super::*;
@@ -676,7 +642,6 @@ mod tests {
             .expect("");
             io::write_frame(&mut server, &reply).await.expect("");
         });
-
         let error = client
             .typed_insert("users", &[])
             .await
@@ -685,7 +650,6 @@ mod tests {
         client.ping().await.expect("");
         peer.await.expect("");
     }
-
     #[tokio::test]
     async fn legacy_json_query_allows_no_binds() {
         use super::*;
@@ -716,7 +680,6 @@ mod tests {
         assert_eq!(result["affected"], 4);
         peer.await.unwrap();
     }
-
     #[tokio::test]
     async fn mismatched_response_poisoning_prevents_another_request() {
         use super::*;
@@ -761,7 +724,6 @@ mod tests {
         .await
         .expect("");
     }
-
     #[tokio::test]
     async fn cancellation_during_frame_write_poisoning_prevents_stream_reuse() {
         use super::*;
@@ -788,11 +750,9 @@ mod tests {
         );
         client.close().await.expect("");
     }
-
     #[tokio::test]
     async fn query_envelope_json_preserves_nested_ask_fields() {
         use super::*;
-
         let (client, server) = tokio::io::duplex(4096);
         let mut client = RedWireClient {
             stream: Box::pin(client),
@@ -825,16 +785,13 @@ mod tests {
             .expect("");
             io::write_frame(&mut server, &reply).await.expect("");
         });
-
         let actual = client
             .query_envelope_json("ASK 'who is allowed?'", &[])
             .await
             .expect("");
-
         assert_eq!(actual, expected);
         peer.await.expect("");
     }
-
     #[test]
     fn param_to_redwire_preserves_all_wire_variants() {
         let uuid = [0x11; 16];
@@ -865,7 +822,6 @@ mod tests {
             ),
             (Value::Uuid(uuid), ParamWireValue::Uuid(uuid)),
         ];
-
         for (input, expected) in cases {
             assert_eq!(param_to_redwire(&input), expected);
         }

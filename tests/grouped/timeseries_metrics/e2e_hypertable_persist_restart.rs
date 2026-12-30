@@ -32,7 +32,6 @@ fn hypertable_chunk_metadata_survives_restart() {
         .as_nanos() as u64
         / DAY_NS
         * DAY_NS;
-
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'");
     {
         let db = rt.db();
@@ -93,7 +92,6 @@ fn non_hypertable_database_persists_no_hypertables() {
     let rt = path.open_runtime();
     let q = &rt;
     q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
-
     let rt = checkpoint_and_reopen(&path, rt);
     assert!(rt.db().hypertables().is_empty());
 }

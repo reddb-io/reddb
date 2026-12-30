@@ -177,7 +177,6 @@ pub(crate) fn tagged_summary_json(result: &RuntimeQueryResult) -> JsonValue {
         "affected".to_string(),
         JsonValue::Number(result.affected_rows as f64),
     );
-
     let columns = UnifiedRecord::names_of_all(&result.result.records)
         .into_iter()
         .map(JsonValue::String)
@@ -187,7 +186,6 @@ pub(crate) fn tagged_summary_json(result: &RuntimeQueryResult) -> JsonValue {
         "rows".to_string(),
         JsonValue::Array(result.result.records.iter().map(tagged_record).collect()),
     );
-
     JsonValue::Object(envelope)
 }
 
@@ -195,7 +193,6 @@ fn tagged_record(record: &UnifiedRecord) -> JsonValue {
     let mut entries: Vec<(&str, &Value)> =
         record.iter_fields().map(|(k, v)| (k.as_ref(), v)).collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
-
     let mut map = JsonMap::new();
     for (key, value) in entries {
         map.insert(key.to_string(), tagged_value(value));

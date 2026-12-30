@@ -101,7 +101,6 @@ impl SealedSource {
             revisions: manager.checkpoint_revisions(),
         }
     }
-
     fn covers(&self, manager: &Arc<SegmentManager>, samples: &[SealedSample]) -> bool {
         if !self.manager.ptr_eq(&Arc::downgrade(manager))
             || self.backing_revision != manager.backing_revision()
@@ -149,7 +148,6 @@ impl RedDBRuntime {
         self.clear_sealed_timeseries(&contract.name)?;
         self.checkpoint_and_publish(Some(&contract.name))
     }
-
     pub fn seal_timeseries_blocks(&self, collection: &str) -> RedDBResult<usize> {
         if self.inner.db.snapshot().options().mode != crate::StorageMode::Persistent
             || self.inner.db.snapshot().options().read_only
@@ -242,7 +240,6 @@ impl RedDBRuntime {
         );
         Ok(sealed)
     }
-
     fn publish_sealed_archive_locations(
         &self,
         collection: &str,
@@ -260,7 +257,6 @@ impl RedDBRuntime {
             .try_set_storage_metadata(&archive_key(collection), &descriptor)?;
         Ok(())
     }
-
     fn sealed_archive_locations(&self, collection: &str) -> Option<Vec<ArchiveLocation>> {
         let store = self.db().store();
         let reddb_types::Value::Text(descriptor) = store
@@ -277,7 +273,6 @@ impl RedDBRuntime {
             .locations();
         (locations.len() <= MAX_SEALED_ARCHIVES).then_some(locations)
     }
-
     fn read_sealed_archive(
         &self,
         collection: &str,
@@ -310,7 +305,6 @@ impl RedDBRuntime {
         let archive = SealedSeriesArchive::from_json(std::str::from_utf8(&bytes).ok()?)?;
         (archive.collection == collection).then_some(archive)
     }
-
     fn archive_pages(&self, collection: &str, locations: &[ArchiveLocation]) -> Vec<u32> {
         let mut pages = std::collections::BTreeSet::new();
         for location in locations {
@@ -320,7 +314,6 @@ impl RedDBRuntime {
         }
         pages.into_iter().collect()
     }
-
     pub(super) fn clear_sealed_timeseries(&self, collection: &str) -> RedDBResult<()> {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
@@ -333,7 +326,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn prune_expired_sealed_timeseries(
         &self,
         collection: &str,
@@ -364,7 +356,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn visit_sealed_timeseries_points(
         &self,
         collection: &str,
@@ -420,7 +411,6 @@ impl RedDBRuntime {
         )?;
         Ok(true)
     }
-
     fn verified_samples(
         &self,
         collection: &str,

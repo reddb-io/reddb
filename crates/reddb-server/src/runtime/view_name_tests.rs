@@ -303,7 +303,6 @@ fn a_view_and_a_collection_cannot_share_a_name() {
 fn a_view_takes_no_writes() {
     use crate::application::entity::{CreateRowInput, CreateRowsBatchInput, DeleteEntityInput};
     use crate::application::ports::RuntimeEntityPort;
-
     with_large_stack(|| {
         let runtime = with_table_t();
         ok(&runtime, "CREATE VIEW v AS SELECT * FROM t");
@@ -403,7 +402,6 @@ fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
                     runtime.checkpoint().expect("");
                     count(&runtime, "t")
                 };
-
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 ok(&runtime, "DELETE FROM t WHERE id = 3");
@@ -425,7 +423,6 @@ fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
                 ok(&runtime, "DROP MATERIALIZED VIEW t");
                 assert_eq!(count(&runtime, "t"), rows - 1);
                 drop(runtime);
-
                 let runtime = RedDBRuntime::with_options(options).expect("");
                 assert_eq!(count(&runtime, "t"), rows - 1);
                 let views = runtime.materialized_view_metadata();
@@ -478,7 +475,6 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
                     .expect("");
                     runtime.checkpoint().expect("");
                 }
-
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 runtime.refresh_due_materialized_views();
@@ -497,7 +493,6 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
                 ok(&runtime, "DROP MATERIALIZED VIEW old");
                 assert_eq!(count(&runtime, "old"), 3);
                 drop(runtime);
-
                 let runtime = RedDBRuntime::with_options(options).expect("");
                 assert_eq!(count(&runtime, "old"), 3);
                 assert!(runtime.materialized_view_metadata().is_empty());
@@ -544,7 +539,6 @@ fn refuses_writes(runtime: &RedDBRuntime) {
 
 fn bulk_insert(runtime: &RedDBRuntime, name: &str) {
     use crate::application::ports::RuntimeEntityPort;
-
     let inserted = runtime
         .create_rows_batch_columnar_with_outputs(
             name.to_string(),
@@ -586,7 +580,6 @@ fn a_materialized_view_is_refreshed_after_alter_table() {
                 refuses_writes(&runtime);
                 runtime.checkpoint().expect("");
             }
-
             let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             refuses_writes(&runtime);
             ok(&runtime, "INSERT INTO t (id, note) VALUES (3, 'c')");
@@ -634,7 +627,6 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
                 );
                 runtime.checkpoint().expect("");
             }
-
             let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             let is_unread = || runtime.inner.altered_views.lock().contains("m");
             assert!(is_unread());
@@ -648,7 +640,6 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
             assert_eq!(count(&runtime, "m"), 2);
             refuses_writes(&runtime);
             drop(runtime);
-
             let runtime = RedDBRuntime::with_options(options).expect("");
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
             ok(&runtime, "DROP MATERIALIZED VIEW m");
@@ -724,7 +715,6 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
                 count(&runtime, "m")
             };
             assert!(rows > 0);
-
             for _ in 0..2 {
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 refused(

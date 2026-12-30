@@ -44,7 +44,6 @@ impl VfsFile for RecordingFile {
     fn is_write_through(&self) -> bool {
         self.write_through
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             state: Arc::clone(&self.state),
@@ -52,11 +51,9 @@ impl VfsFile for RecordingFile {
             write_through: self.write_through,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
         Ok(self.state.lock().expect("").bytes.len() as u64)
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         let len = usize::try_from(len).expect("");
         let mut state = self.state.lock().expect("");
@@ -66,7 +63,6 @@ impl VfsFile for RecordingFile {
         state.bytes.resize(len, 0);
         Ok(())
     }
-
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut state = self.state.lock().expect("");
         let position = usize::try_from(self.position).expect("");
@@ -93,7 +89,6 @@ impl VfsFile for RecordingFile {
         }
         Ok(())
     }
-
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let state = self.state.lock().expect("");
         let position = usize::try_from(self.position).expect("");
@@ -103,7 +98,6 @@ impl VfsFile for RecordingFile {
         self.position += count as u64;
         Ok(count)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         let len = self.state.lock().expect("").bytes.len() as u64;
         self.position = match position {
@@ -113,7 +107,6 @@ impl VfsFile for RecordingFile {
         };
         Ok(self.position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         if self.state.lock().expect("").sync_full {
             return Err(io::Error::new(
@@ -130,7 +123,6 @@ impl VfsFile for RecordingFile {
 
 impl Vfs for RecordingVfs {
     type File = RecordingFile;
-
     fn open(&self, _path: &Path, mode: OpenMode) -> io::Result<Self::File> {
         let mut state = self.state.lock().expect("");
         if mode.truncate {
@@ -149,35 +141,27 @@ impl Vfs for RecordingVfs {
             write_through: self.write_through && mode.write_through,
         })
     }
-
     fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
         unreachable!("WAL append does not rename files")
     }
-
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         unreachable!("WAL append does not sync directories")
     }
-
     fn create_dir_all(&self, _dir: &Path) -> io::Result<()> {
         unreachable!("WAL append does not create directories")
     }
-
     fn read_dir(&self, _dir: &Path) -> io::Result<Vec<VfsDirEntry>> {
         unreachable!("WAL append does not list directories")
     }
-
     fn remove_file(&self, _path: &Path) -> io::Result<()> {
         unreachable!("WAL append does not remove files")
     }
-
     fn remove_dir_all(&self, _path: &Path) -> io::Result<()> {
         unreachable!("WAL append does not remove directories")
     }
-
     fn exists(&self, _path: &Path) -> bool {
         unreachable!("WAL append does not probe for existence")
     }
-
     fn is_file(&self, _path: &Path) -> bool {
         unreachable!("WAL append does not probe path kinds")
     }
@@ -188,10 +172,8 @@ fn wal_append_and_sync_use_the_injected_vfs_in_order() {
     let vfs = RecordingVfs::default();
     let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal")).expect("");
     let record = WalRecord::Begin { tx_id: 42 };
-
     writer.append(&record).expect("");
     writer.sync().expect("");
-
     let events = vfs.state.lock().expect("").events.clone();
     assert_eq!(
         events,
@@ -223,7 +205,6 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
             actions: vec![vec![7; 40 * 1024]],
         };
         let confirmed = WalRecord::Commit { tx_id: 3 };
-
         let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
         writer.append(&first).unwrap();
         writer.sync().unwrap();
@@ -232,7 +213,6 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
         let killed_bytes = killed.encode();
         vfs.state.lock().unwrap().bytes[end..end + killed_bytes.len()]
             .copy_from_slice(&killed_bytes);
-
         let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
         assert_eq!(
             writer.current_lsn(),
@@ -242,7 +222,6 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
         writer.append(&confirmed).unwrap();
         writer.sync().unwrap();
         drop(writer);
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal");
         std::fs::write(&path, &vfs.state.lock().unwrap().on_disk).unwrap();
@@ -304,7 +283,6 @@ fn a_log_that_cannot_be_flushed_at_a_start_is_not_opened() {
     writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
     writer.sync().unwrap();
     drop(writer);
-
     vfs.state.lock().unwrap().sync_full = true;
     let error = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
         .err()
@@ -320,7 +298,6 @@ fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
     writer.sync().unwrap();
     writer.truncate().unwrap();
     drop(writer);
-
     let len = vfs.state.lock().unwrap().bytes.len();
     assert!(len < reddb_file::PREALLOC_WAL_INITIAL_BYTES as usize);
     vfs.state.lock().unwrap().disk_full = true;
@@ -334,7 +311,6 @@ fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
     assert_eq!(vfs.state.lock().unwrap().bytes.len(), len);
     let end = writer.current_lsn();
     drop(writer);
-
     let writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").expect("");
     assert_eq!(
         writer.current_lsn(),

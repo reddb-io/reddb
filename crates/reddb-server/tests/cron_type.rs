@@ -40,7 +40,6 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
         rows[1].get("at_time"),
         Some(&timestamp("2026-11-01T06:30:00Z"))
     );
-
     let limited = runtime
         .exec_params(
             "SELECT cron_occurrences(CRON('* * * * *'), $1, $2) AS t LIMIT 1 OFFSET 2",
@@ -133,7 +132,6 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
             .expect("");
         RedDBRuntime::with_options(options).expect("")
     };
-
     {
         let runtime = open();
         execute(
@@ -147,7 +145,6 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
         let header = decode_published_database_header(slot).expect("");
         assert_ne!(header.required_capabilities & FILE_CAPABILITY_CRON, 0);
     }
-
     {
         let runtime = open();
         execute(
@@ -173,7 +170,6 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
             "15 9 * * 1-5 [America/Sao_Paulo]"
         );
     }
-
     let runtime = open();
     let persisted_rows = execute(&runtime, "SELECT id, schedule FROM jobs ORDER BY id")
         .result
@@ -213,7 +209,6 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
         rows[0].get("schedule").unwrap().display_string(),
         "15 9 * * 1-5 [America/Sao_Paulo]"
     );
-
     let rows = execute(
         &runtime,
         "SELECT schedule, cron_next(schedule, \

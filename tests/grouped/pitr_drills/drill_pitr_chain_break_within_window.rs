@@ -79,7 +79,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         .expect("");
     bad.prev_hash = Some("00".repeat(32));
     publish_wal_segment_manifest(&LocalBackend, &bad).unwrap();
-
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
     let err = recovery
         .restore_to(1100, &restore_path)

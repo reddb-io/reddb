@@ -46,7 +46,6 @@ fn drop_chunks_before_cutoff_removes_stale() {
     ));
     let n = r.result.records[0].get("n").expect("");
     assert!(matches!(n, Value::Integer(n) if *n >= 1));
-
     let db = rt.db();
     let remaining = db.hypertables().show_chunks("metrics").len();
     assert!(remaining <= 2);
@@ -58,7 +57,6 @@ fn sweep_expired_respects_ttl() {
     let q = &rt;
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'");
     q.exec("INSERT INTO metrics (ts, load) VALUES (0, 1.0)");
-
     let now_ns = 3 * HOUR_NS;
     let r = q.exec(&format!(
         "SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"
@@ -89,7 +87,6 @@ fn set_and_get_ttl_roundtrip() {
     let q = &rt;
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     q.exec("SELECT HYPERTABLE_SET_TTL('metrics', '7d') AS ok");
-
     let db = rt.db();
     let spec = db.hypertables().get("metrics").expect("");
     assert_eq!(spec.default_ttl_ns, Some(7 * 86_400_000_000_000));

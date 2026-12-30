@@ -163,11 +163,9 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn secret(bytes: &[u8]) -> Value {
         Value::Secret(bytes.to_vec())
     }
-
     #[test]
     fn only_hashes_and_ciphertext_are_protected() {
         let hash = crate::auth::store::hash_password("right");
@@ -195,7 +193,6 @@ mod tests {
             assert!(unprotected_value(&value).is_some());
         }
     }
-
     #[test]
     fn the_error_names_the_column_and_not_the_value() {
         let entity = UnifiedEntity::new(

@@ -51,7 +51,6 @@ impl RedDBRuntime {
     pub(crate) fn participates_in_foreign_key(&self, table: &str) -> bool {
         self.db().has_foreign_keys(Some(table))
     }
-
     pub(super) fn validate_foreign_key_definition(
         &self,
         contract: &CollectionContract,
@@ -155,7 +154,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn check_foreign_key_tenancy(
         &self,
         table: &str,
@@ -205,7 +203,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn warn_about_foreign_key_tenancy(&self) {
         let db = self.db();
         if !db.has_foreign_keys(None) {
@@ -230,7 +227,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn refuse_referenced_table_ddl(&self, table: &str) -> RedDBResult<()> {
         crate::bail_if!(
             self.db().contract_cache_map().values().any(|contract| {
@@ -242,7 +238,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     pub(super) fn column_in_foreign_key(&self, table: &str, column: &str) -> bool {
         self.db().contract_cache_map().values().any(|contract| {
             keys(contract).any(|key| {
@@ -252,7 +247,6 @@ impl RedDBRuntime {
             })
         })
     }
-
     pub(crate) fn validate_foreign_key_changes(
         &self,
         changed: Option<&str>,
@@ -272,7 +266,6 @@ impl RedDBRuntime {
             ))
         })
     }
-
     pub fn check_imported_references(&self) -> RedDBResult<()> {
         const NAMED: usize = 20;
         if !self.db().has_foreign_keys(None) {
@@ -312,7 +305,6 @@ impl RedDBRuntime {
             .collect();
         Err(RedDBError::Query(messages.join("; ")))
     }
-
     fn visit_broken_references(
         &self,
         changed: Option<&str>,
@@ -389,7 +381,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn visit_reference_keys(
         &self,
         table: &str,
@@ -442,7 +433,6 @@ impl RedDBRuntime {
                 })
             })
     }
-
     pub(super) fn cascade_tables(&self, table: &str) -> std::collections::BTreeSet<String> {
         let mut tables = std::collections::BTreeSet::from([table.to_owned()]);
         if !self.participates_in_foreign_key(table) {
@@ -464,7 +454,6 @@ impl RedDBRuntime {
         }
         tables
     }
-
     pub(super) fn execute_delete_statement(
         &self,
         sql: &str,
@@ -516,7 +505,6 @@ impl RedDBRuntime {
         };
         result
     }
-
     pub(super) fn delete_cascade_dependents(
         &self,
         table: &str,
@@ -686,10 +674,8 @@ fn reference_key(
 mod tests {
     use crate::api::RedDBOptions;
     use crate::runtime::RedDBRuntime;
-
     const PARENT: &str = "(id INT, org TEXT, UNIQUE (org, id))";
     const CHILD: &str = "(num INT, org TEXT, parent INT, FOREIGN KEY (org, parent) REFERENCES one (org, id) ON DELETE CASCADE)";
-
     #[test]
     fn borrowed_foreign_keys_keep_the_bounded_index_encoding() {
         use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
@@ -724,7 +710,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn an_earlier_orphan_is_reported_with_one_pass_over_each_table() {
         let runtime = RedDBRuntime::mem();
@@ -757,7 +742,6 @@ mod tests {
         runtime.exec(insert);
         runtime.check_imported_references().unwrap();
     }
-
     #[test]
     fn tenancy_starts_at_the_referenced_table() {
         let runtime = RedDBRuntime::mem();
@@ -781,7 +765,6 @@ mod tests {
         run("ALTER TABLE two DISABLE TENANCY").unwrap();
         run("ALTER TABLE one DISABLE TENANCY").unwrap();
     }
-
     #[test]
     fn a_foreign_key_includes_the_tenant() {
         let runtime = RedDBRuntime::mem();
@@ -796,7 +779,6 @@ mod tests {
         }
         run("ALTER TABLE forest ENABLE TENANCY ON (org)").unwrap();
     }
-
     #[test]
     fn tables_that_have_tenancy_already_still_open() {
         let directory = tempfile::tempdir().expect("");

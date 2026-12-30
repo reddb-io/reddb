@@ -147,7 +147,6 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
                 );
                 insert(&runtime, &name, before..8);
                 assert_same(&runtime, &name, "after the inserts");
-
                 both(&runtime, &name, "UPDATE {t} SET v = 5000 WHERE id = 1");
                 both(&runtime, &name, "DELETE FROM {t} WHERE id = 0");
                 assert_same(&runtime, &name, "after an update and a delete");
@@ -168,7 +167,6 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
         }
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         for name in &names {
@@ -209,7 +207,6 @@ fn an_index_answers_right_for_rows_that_were_on_disk() {
         }
         runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         for (name, index, method) in kinds {

@@ -63,7 +63,6 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
             assert_eq!(record.get(name), Some(&Value::UnsignedInteger(count)));
         }
     }
-
     rt.exec(&format!(
         "INSERT INTO events (emitted, seq) VALUES ({}, 13)",
         HOUR_NS + 2
@@ -84,7 +83,6 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
             Some(&Value::Integer(count))
         );
     }
-
     let execute = |connection, sql: &str| {
         set_current_connection_id(connection);
         let result = rt.execute_query(sql);
@@ -208,7 +206,6 @@ fn prune_after_real_inserts_returns_expected_chunk() {
     let rt = rt();
     let q = &rt;
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'");
-
     for hour in 0..3u64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -219,7 +216,6 @@ fn prune_after_real_inserts_returns_expected_chunk() {
         })
         .expect("");
     }
-
     let r = q
         .execute(ExecuteQueryInput {
             query: format!(
@@ -292,7 +288,6 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
         "SELECT ts FROM metrics WHERE ts >= {lo} AND ts < {hi}"
     ));
     let full = q.exec("SELECT ts FROM metrics");
-
     let pruned_ts = ts_values(&pruned.result.records, "ts");
     let expected: Vec<i64> = ts_values(&full.result.records, "ts")
         .into_iter()
@@ -307,7 +302,6 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
     let rt = rt();
     let q = &rt;
     q.exec("CREATE HYPERTABLE vehicle_positions TIME_COLUMN ts CHUNK_INTERVAL '1h'");
-
     for (vehicle, hour, location) in [
         ("van-1", 0, r#"{"lat":38.75,"lon":-77.15}"#),
         ("van-2", 1, r#"{"lat":38.79,"lon":-77.19}"#),
@@ -324,7 +318,6 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
         })
         .expect("");
     }
-
     let lo = HOUR_NS;
     let hi = 3 * HOUR_NS;
     let query = format!(
@@ -333,7 +326,6 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
            AND ts >= {lo} AND ts < {hi} \
          ORDER BY ts"
     );
-
     let unindexed = q
         .execute(ExecuteQueryInput {
             query: query.clone(),
@@ -344,9 +336,7 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
             .into(),
     })
     .expect("");
-
     let indexed = q.execute(ExecuteQueryInput { query }).expect("");
-
     let unindexed_ts = ts_values(&unindexed.result.records, "ts");
     let indexed_ts = ts_values(&indexed.result.records, "ts");
     assert_eq!(indexed_ts, unindexed_ts);
@@ -358,7 +348,6 @@ fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
     let rt = rt();
     let q = &rt;
     q.exec("CREATE HYPERTABLE vehicle_positions TIME_COLUMN ts CHUNK_INTERVAL '1h'");
-
     for hour in 0..4u64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -375,7 +364,6 @@ fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
             .into(),
     })
     .expect("");
-
     let ops = explain_ops(
         &rt,
         &format!(
@@ -386,7 +374,6 @@ fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
             hi = 3 * HOUR_NS
         ),
     );
-
     assert!(ops.iter().any(|op| op == "geo_h3_index_seek"));
     assert!(ops.iter().any(|op| op == "hypertable_chunk_prune"));
 }

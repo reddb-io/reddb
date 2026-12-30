@@ -8,7 +8,6 @@ impl super::RedDBRuntime {
             .transaction_state
             .characteristics(super::execution_context::current_connection_id())
     }
-
     pub(crate) fn check_transaction_write(&self) -> crate::RedDBResult<()> {
         crate::bail_if!(
             self.transaction_characteristics()
@@ -30,7 +29,6 @@ mod tests {
     use super::*;
     use crate::api::RedDBError;
     use crate::storage::transaction::IsolationLevel;
-
     #[test]
     fn missing_savepoints_preserve_native_error_classification() {
         let state = TransactionState::new();

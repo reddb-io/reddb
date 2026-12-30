@@ -104,7 +104,6 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
         })
         .collect::<Vec<_>>();
     indexes.sort_by(|left, right| left.kind.cmp(&right.kind).then(left.name.cmp(&right.name)));
-
     if effective_table_filter(query).is_some() && is_document_like_collection(db, collection) {
         if let Some(index) = indexes
             .iter()
@@ -118,7 +117,6 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
             };
         }
     }
-
     if let Some(index) = indexes
         .iter()
         .find(|status| status.kind == "btree" || status.kind == "text.fulltext")
@@ -130,13 +128,11 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
             warning: None,
         };
     }
-
     let warning = view
         .statuses
         .iter()
         .find(|status| status.collection.as_deref() == Some(collection))
         .and_then(index_lifecycle_warning);
-
     AccessPathDecision {
         path: "table_scan",
         index_hint: None,
@@ -372,7 +368,6 @@ pub(crate) fn vector_access_path_hint(
     let unused_ann = indexes
         .iter()
         .any(|index| matches!(index.kind.as_str(), "vector.hnsw" | "vector.inverted"));
-
     AccessPathDecision {
         path: "vector_exact_scan",
         index_hint: None,
@@ -401,7 +396,6 @@ pub(crate) fn graph_access_path_hint(db: &RedDB) -> AccessPathDecision {
             warning: None,
         };
     }
-
     AccessPathDecision {
         path: "graph_scan",
         index_hint: None,
@@ -598,7 +592,6 @@ pub(crate) fn query_expr_kind(expr: &QueryExpr) -> &'static str {
 mod tests {
     use crate::storage::query::planner::QueryPlanner;
     use reddb_rql::ast::{Projection, QueryExpr, TableQuery};
-
     fn make_simple_query() -> QueryExpr {
         QueryExpr::Table(TableQuery {
             table: "hosts".into(),
@@ -606,7 +599,6 @@ mod tests {
             ..Default::default()
         })
     }
-
     #[test]
     fn test_planner_creates_plan() {
         let mut planner = QueryPlanner::new();
@@ -614,7 +606,6 @@ mod tests {
         let plan = planner.plan(query);
         assert!(plan.cost.total > 0.0);
     }
-
     #[test]
     fn test_planner_caches_plans() {
         let mut planner = QueryPlanner::new();
@@ -625,20 +616,17 @@ mod tests {
         let _ = planner.plan(query);
         assert_eq!(planner.cache_stats().hits, 1);
     }
-
     #[test]
     fn test_cache_invalidation() {
         let mut planner = QueryPlanner::new();
         let query = make_simple_query();
         let _ = planner.plan(query.clone());
         assert_eq!(planner.cache_stats().size, 1);
-
         planner.clear_cache();
         assert_eq!(planner.cache_stats().size, 0);
     }
     use super::{expr_uses_document_path, filter_uses_document_path};
     use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, Span};
-
     fn table_query(table: &str) -> TableQuery {
         match make_simple_query() {
             QueryExpr::Table(mut tq) => {
@@ -648,7 +636,6 @@ mod tests {
             _ => unreachable!(),
         }
     }
-
     fn col(table: &str, column: &str) -> Expr {
         Expr::Column {
             field: FieldRef::TableColumn {
@@ -658,7 +645,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     fn call(name: &str) -> Expr {
         Expr::FunctionCall {
             name: name.to_string(),
@@ -666,7 +652,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     #[test]
     fn tenant_iso_compareexpr_is_not_document_path() {
         let q = table_query("orders");
@@ -677,7 +662,6 @@ mod tests {
         };
         assert!(!filter_uses_document_path(&policy, &q));
     }
-
     #[test]
     fn dotted_column_compareexpr_is_document_path() {
         let q = table_query("orders");
@@ -689,7 +673,6 @@ mod tests {
         assert!(expr_uses_document_path(&col("orders", "meta.region"), &q));
         assert!(filter_uses_document_path(&f, &q));
     }
-
     #[test]
     fn foreign_qualifier_compareexpr_is_document_path() {
         let q = table_query("orders");
@@ -700,7 +683,6 @@ mod tests {
         };
         assert!(filter_uses_document_path(&f, &q));
     }
-
     #[test]
     fn declared_models_classify_collections_as_the_catalog_does() {
         use crate::catalog::CollectionModel;

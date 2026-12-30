@@ -43,7 +43,6 @@ impl RedDBRuntime {
             age_ms: 0,
         }
     }
-
     fn replica_reports(&self, report: Option<ReplicaVolume>) -> Result<Vec<ReplicaVolume>, Status> {
         let primary = self
             .primary_replication()
@@ -77,7 +76,6 @@ impl RedDBRuntime {
             })
             .collect())
     }
-
     pub(crate) fn exchange_volumes(
         &self,
         mut node: ReplicaVolume,
@@ -109,7 +107,6 @@ impl RedDBRuntime {
         nodes.push(self.local_report(primary_id.clone(), self.local_volume_bytes()));
         Ok(ReplicaVolumes { primary_id, nodes })
     }
-
     pub(super) async fn observe_volumes(
         self,
         mut client_rx: tokio::sync::watch::Receiver<RedDbClient<Channel>>,
@@ -161,7 +158,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn volume_topology(&self, id: String, volume: Option<(u64, u64)>) -> Value {
         let mut nodes = Vec::new();
         let (kind, role, group) = match self.write_gate().role() {
@@ -206,7 +202,6 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::replication::ReplicationConfig;
-
     #[test]
     fn registered_volumes_are_distinct_and_do_not_advance_acknowledgements() {
         let runtime = RedDBRuntime::with_options(
@@ -250,7 +245,6 @@ mod tests {
             runtime.exchange_volumes(report).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
-
         let replica = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory()
                 .with_replica_loop_enabled(false)

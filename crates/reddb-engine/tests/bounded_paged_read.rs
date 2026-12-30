@@ -35,24 +35,20 @@ impl PageStore for Pages {
         }
         Ok(page)
     }
-
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
         self.pages.lock().expect("").insert(id, page);
         Ok(())
     }
-
     fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let page = Page::new(kind, id);
         self.write_page(id, page.clone())?;
         Ok(page)
     }
-
     fn free_page(&self, id: u32) -> Result<(), PagerError> {
         self.pages.lock().expect("").remove(&id);
         Ok(())
     }
-
     fn page_count(&self) -> Result<u32, PagerError> {
         Ok(self.next.load(Ordering::Relaxed) + 1)
     }
@@ -256,7 +252,6 @@ fn secondary_ordered_ranges_match_all_bound_combinations_and_physical_ids() {
     use reddb_engine::storage::secondary_index_read::SecondaryIndexRead;
     use reddb_types::{CanonicalKey, CanonicalKeyFamily};
     use std::ops::Bound::{Excluded, Included, Unbounded};
-
     let pages = Arc::new(Pages::default());
     let tree = Arc::new(BTree::new(pages));
     let mut expected = Vec::new();
@@ -825,7 +820,6 @@ fn typed_record_budget_includes_native_expansion_and_metadata_containers() {
         decoded.data.as_row().expect("").columns,
         entity.data.as_row().expect("").columns
     );
-
     let entity = UnifiedEntity::table_row(id, "rows", 7, vec![Value::Null]);
     let mut metadata = Metadata::new();
     metadata.set(
@@ -921,7 +915,6 @@ fn cold_key_projection_keeps_snapshot_history_and_masks_replaced_base_rows() {
     use reddb_engine::transaction::snapshot::{Snapshot, SnapshotManager};
     use reddb_types::Value;
     use std::collections::HashSet;
-
     let make = |id, key: &str, xmin, xmax| {
         let mut entity = UnifiedEntity::table_row(EntityId::new(id), "keys", id, vec![]);
         entity.data = EntityData::Row(RowData::with_names(
@@ -985,7 +978,6 @@ fn cold_key_projection_propagates_failed_base_io_even_with_a_resident_version() 
     use reddb_engine::storage::entity::{EntityData, RowData};
     use reddb_engine::storage::manager::SegmentManager;
     use reddb_types::Value;
-
     struct Unreadable;
     impl CollectionRead for Unreadable {
         fn get_record(
@@ -1173,7 +1165,6 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     use reddb_engine::storage::manager::SegmentManager;
     use reddb_engine::storage::metadata::{Metadata, MetadataValue};
     use reddb_types::Value;
-
     let entity = |id: u64, key: &str, value: Value| {
         let mut entity = UnifiedEntity::table_row(EntityId::new(id), "keys", id, vec![]);
         entity.data = EntityData::Row(RowData::with_names(
@@ -1245,7 +1236,6 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
     manager
         .set_metadata(EntityId::new(7), metadata.clone())
         .expect("");
-
     let frozen = manager
         .try_paged_key_physical_cursor("wanted")
         .expect("")
@@ -1306,7 +1296,6 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
         manager.try_paged_key_physical_cursor("unrelated"),
         Err(StoreError::ReadLimitExceeded { .. })
     ));
-
     let legacy = SegmentManager::new("keys");
     legacy.install_backing(Arc::new(PagedCollection::new(data)), 0, 11, 128 * 1024, 5);
     let fallback: Vec<_> = legacy
@@ -1345,7 +1334,6 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
     for id in [20, 30] {
         manager.update(row(id, 1)).expect("");
     }
-
     let waiting = std::cell::Cell::new(0);
     let mut copied = Vec::new();
     let found = manager
@@ -1372,7 +1360,6 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
         )
         .expect("");
     assert!(found);
-
     let mut expected: Vec<(u64, i64)> = (20..1_000).step_by(10).map(|id| (id, 0)).collect();
     expected.retain(|(id, _)| ![20, 500].contains(id));
     expected.extend([5, 20, 500, 505, 2_000].map(|id| (id, 1)));

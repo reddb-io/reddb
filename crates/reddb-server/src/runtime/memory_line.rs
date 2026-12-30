@@ -74,7 +74,6 @@ impl State {
         self.usage = memory_in_use();
         self.usage
     }
-
     fn line(&self, limit: u64) -> u64 {
         percent_of(
             limit,
@@ -85,7 +84,6 @@ impl State {
             },
         )
     }
-
     fn room(&self, used: u64, limit: u64) -> u64 {
         let room = self.line(limit).saturating_sub(used);
         if room < limit / 200 {
@@ -109,7 +107,6 @@ impl MemoryLine {
             refused_total: self.refused.load(Ordering::Relaxed),
         })
     }
-
     #[cfg(test)]
     pub(crate) fn pretend(&self, usage: (u64, u64)) {
         let mut state = self.state.lock();
@@ -123,12 +120,10 @@ impl RedDBRuntime {
     pub(crate) fn memory_line(&self) -> Option<MemoryLineSnapshot> {
         self.inner.memory_line.snapshot()
     }
-
     pub(super) fn keeps_rows_in_memory(&self) -> bool {
         let store = self.db().store();
         store.config().resident_memory_bytes_max.is_none()
     }
-
     fn may_refuse_growth(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if self.cluster_coordinator().is_some() {
@@ -145,7 +140,6 @@ impl RedDBRuntime {
         }
         self.check_memory_line_slowly(collection, growth)
     }
-
     pub(super) fn is_below_memory_line(&self, collection: &str, growth: u64) -> bool {
         let counted = self.memory_accounting().admission_committed_bytes();
         let accepted_until = self
@@ -157,7 +151,6 @@ impl RedDBRuntime {
             || super::impl_ddl::is_system_schema_name(collection)
             || self.measure_memory_line(growth, false)
     }
-
     #[cold]
     fn check_memory_line_slowly(&self, collection: &str, growth: u64) -> RedDBResult<()> {
         if super::impl_ddl::is_system_schema_name(collection) {
@@ -190,7 +183,6 @@ impl RedDBRuntime {
             mib(limit)
         )))
     }
-
     pub(super) fn check_memory_for_delete(&self, table: &str, rows: usize) -> RedDBResult<()> {
         let rows = rows as u64;
         if rows <= FEW_ROWS
@@ -240,7 +232,6 @@ impl RedDBRuntime {
             room.max(SMALL_DELETE_BYTES) / row_needs
         )))
     }
-
     fn measure_memory_line(&self, growth: u64, scheduled: bool) -> bool {
         let line = &self.inner.memory_line;
         if !self.keeps_rows_in_memory() {
@@ -286,7 +277,6 @@ impl RedDBRuntime {
         line.accepted_until.store(accepted_until, Ordering::Release);
         fits || accepted_until == u64::MAX
     }
-
     fn warn_about_memory(&self, state: &mut State, used: u64, limit: u64, full: bool) {
         let refuses = self.may_refuse_growth();
         if full && !state.full {
@@ -322,7 +312,6 @@ impl RedDBRuntime {
             state.restart_warned = false;
         }
     }
-
     pub(super) fn tick_memory_line(&self) {
         let line = &self.inner.memory_line;
         let measured = line.state.lock().measured;

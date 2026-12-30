@@ -295,7 +295,6 @@ impl OverlayHash {
     fn holds_every_row(&self) -> bool {
         self.holds_every_row.0.load(Ordering::Acquire)
     }
-
     fn remove_current_in_shard(
         &self,
         t_inner: &mut OverlayTouchedInner,
@@ -328,7 +327,6 @@ impl OverlayHash {
             sub_atomic_sat(&p_shard.bytes, key.len() + OVERLAY_POSTING_BYTES);
         }
     }
-
     fn insert(&self, key: Vec<u8>, entity_id: EntityId) {
         if self.i64_bounds.overlay_exact.load(Ordering::Relaxed) {
             if let Some(v) = key_i64(&key) {
@@ -353,7 +351,6 @@ impl OverlayHash {
             .bytes
             .fetch_add(OVERLAY_ROW_BYTES + key_len, Ordering::Relaxed);
     }
-
     fn mark_removed(&self, entity_id: EntityId, scan: bool) {
         if scan {
             self.i64_bounds
@@ -374,15 +371,12 @@ impl OverlayHash {
         t_inner.touched.insert(entity_id, None);
         t_shard.bytes.fetch_add(added, Ordering::Relaxed);
     }
-
     fn remove(&self, entity_id: EntityId) {
         self.mark_removed(entity_id, false);
     }
-
     fn require_scan(&self, entity_id: EntityId) {
         self.mark_removed(entity_id, true);
     }
-
     fn insert_packed_batch(
         &self,
         buf: &[u8],
@@ -471,7 +465,6 @@ impl OverlayHash {
         let p_map = self.postings[overlay_key_shard(key)].map.read();
         visit(p_map.get(key).map_or(&[][..], OverlayPostings::as_slice))
     }
-
     fn any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
         if ranges.is_empty() {
             return false;
@@ -487,7 +480,6 @@ impl OverlayHash {
                 .any(|&(_, i)| p_map.contains_key(&buf[ranges[i].0..ranges[i].1]))
         })
     }
-
     fn reset_shards(&self) {
         self.scan_required_count.0.store(0, Ordering::Release);
         for p in self.postings.iter() {
@@ -495,7 +487,6 @@ impl OverlayHash {
             p.bytes.store(0, Ordering::Relaxed);
         }
     }
-
     fn clear_all(&self) {
         self.i64_bounds.fold_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
@@ -507,7 +498,6 @@ impl OverlayHash {
         }
         self.reset_shards();
     }
-
     fn retain_deferred(&self, rows: &HashSet<EntityId>) {
         self.i64_bounds.fold_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
@@ -533,7 +523,6 @@ impl OverlayHash {
             self.require_scan(id);
         }
     }
-
     fn memory_bytes(&self) -> usize {
         let mut total = 0usize;
         for s in self.postings.iter() {
@@ -544,7 +533,6 @@ impl OverlayHash {
         }
         total
     }
-
     #[cfg(test)]
     fn recounted_bytes(&self) -> usize {
         let mut total = 0usize;
@@ -652,7 +640,6 @@ impl HashProjection {
             _ => Ok(None),
         }
     }
-
     fn raw_key_from_fields(
         &self,
         entity_id: EntityId,
@@ -664,7 +651,6 @@ impl HashProjection {
             })
         })
     }
-
     fn probe_workspace_factor(&self) -> usize {
         if self.columns.len() > 1
             || self.columns.iter().any(|c| c.contains('.'))
@@ -868,7 +854,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             self.retired_count.0.store(retired.len(), Ordering::Release);
         }
     }
-
     fn clear_retired(&self, deferred: DeferredRows<'_>) {
         if matches!(deferred, DeferredRows::Unknown) {
             return;
@@ -889,7 +874,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
         self.generation.0.fetch_add(1, Ordering::Release);
     }
-
     fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(key)) => self.overlay.insert(key, entity_id),
@@ -897,7 +881,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             Err(_) => self.overlay.require_scan(entity_id),
         }
     }
-
     fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(_)) => self.overlay.remove(entity_id),
@@ -905,7 +888,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             Err(_) => self.overlay.require_scan(entity_id),
         }
     }
-
     fn overlay_update(
         &self,
         entity_id: EntityId,
@@ -922,7 +904,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             (_, Err(_)) => self.overlay.require_scan(entity_id),
         }
     }
-
     fn try_lookup_fast_with(&self, key: &[u8], visit: &mut dyn FnMut(&[EntityId])) -> bool {
         let Some(g1) = self
             .stable_auth_gen()
@@ -947,7 +928,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         visit(spill.as_deref().unwrap_or(&stack_ids[..stack_len]));
         true
     }
-
     fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
         let g1 = self.stable_auth_gen()?;
         if self.overlay.contains_key(key) {
@@ -960,7 +940,6 @@ impl PagedHashIndex for RuntimeHashIndex {
                 .published_disjoint(key, &[(0, key.len())]);
         (disjoint && self.gen_matches(g1)).then_some(false)
     }
-
     fn precheck_published_packed(
         &self,
         buf: &[u8],
@@ -977,7 +956,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             PublishedPackedPrecheck::MaybePresent
         }
     }
-
     fn try_any_key_present_packed_overlay_at(
         &self,
         buf: &[u8],
@@ -992,7 +970,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
         self.gen_matches(g1).then_some(false)
     }
-
     fn try_any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Option<bool> {
         let g1 = self.stable_auth_gen()?;
         if self.overlay.any_key_present_packed(buf, ranges)
@@ -1002,7 +979,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
         self.gen_matches(g1).then_some(false)
     }
-
     fn overlay_insert_columnar_batch(
         &self,
         ids: &[EntityId],
@@ -1076,7 +1052,6 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
         true
     }
-
     fn overlay_insert_raw(&self, key: &[u8], entity_id: EntityId) {
         if key.len() > self.projection.key_bytes_max {
             self.overlay.require_scan(entity_id);
@@ -1084,28 +1059,23 @@ impl PagedHashIndex for RuntimeHashIndex {
             self.overlay.insert(key.to_vec(), entity_id);
         }
     }
-
     fn overlay_adopt_raw(&self, key: &[u8], entity_id: EntityId) {
         if key.len() <= self.projection.key_bytes_max && !self.overlay.is_touched(entity_id) {
             self.overlay.insert(key.to_vec(), entity_id);
         }
     }
-
     fn overlay_adopt(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
         if let Ok(Some(key)) = self.projection.raw_key_from_fields(entity_id, fields) {
             self.overlay_adopt_raw(&key, entity_id);
         }
     }
-
     fn overlay_delete_raw(&self, entity_id: EntityId) {
         self.overlay.remove(entity_id);
     }
-
     fn overlay_insert_packed_batch(&self, buf: &[u8], ranges: &[(usize, usize)], ids: &[EntityId]) {
         self.overlay
             .insert_packed_batch(buf, ranges, ids, self.projection.key_bytes_max);
     }
-
     fn memory_bytes(&self) -> usize {
         let strings = |v: &[String]| v.iter().map(|s| s.len() + 24).sum::<usize>();
         std::mem::size_of::<Self>()
@@ -1118,7 +1088,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             + self.projection.schema.as_ref().map_or(0, |s| strings(s))
             + self.overlay.memory_bytes()
     }
-
     fn try_lookup_entities_with(
         &self,
         runtime: &RedDBRuntime,
@@ -1202,7 +1171,6 @@ impl PagedHashIndex for RuntimeHashIndex {
             Ok(None)
         })
     }
-
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
         let runtime = self
             .upgrade_runtime()
@@ -1294,14 +1262,12 @@ impl PagedHashIndex for RuntimeHashIndex {
             Ok(HashCandidates::owned(ids, Box::new(output)))
         })
     }
-
     fn lookup_join_batch(
         &self,
         keys: &[JoinHashKey],
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
         self.join_postings(keys)
     }
-
     fn lookup_integer_range(
         &self,
         keys: std::ops::RangeInclusive<i64>,
@@ -1372,14 +1338,12 @@ impl RuntimeHashIndex {
             cached_secondary: SecondaryCacheRwLock::new(None),
         }
     }
-
     fn upgrade_runtime(&self) -> Option<RedDBRuntime> {
         Some(RedDBRuntime {
             inner: self.runtime.upgrade()?,
             background_tasks: None,
         })
     }
-
     fn with_adaptive_limit<T>(
         runtime: &RedDBRuntime,
         mut f: impl FnMut(usize) -> Result<T, HashIndexError>,
@@ -1399,22 +1363,18 @@ impl RuntimeHashIndex {
             }
         }
     }
-
     #[inline]
     fn stable_auth_gen(&self) -> Option<u64> {
         let g = self.generation.0.load(Ordering::Acquire);
         ((g & 1) == 0 && self.overlay.is_authoritative()).then_some(g)
     }
-
     #[inline]
     fn gen_matches(&self, expected: u64) -> bool {
         self.generation.0.load(Ordering::Acquire) == expected
     }
-
     fn is_retired_id(&self, id: EntityId) -> bool {
         self.retired_count.0.load(Ordering::Acquire) > 0 && self.retired.read().contains(&id)
     }
-
     fn append_overlay_postings(
         &self,
         key: &[u8],
@@ -1430,7 +1390,6 @@ impl RuntimeHashIndex {
         });
         err.map_or(Ok(()), |e| Err(read_error(e)))
     }
-
     fn published_any_digest_present(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Option<bool> {
         if self.overlay.holds_every_row() || self.overlay.i64_bounds.published_disjoint(buf, ranges)
         {
@@ -1449,7 +1408,6 @@ impl RuntimeHashIndex {
         drop(index);
         Some(present)
     }
-
     fn finalize_candidates(
         &self,
         key: &[u8],
@@ -1460,7 +1418,6 @@ impl RuntimeHashIndex {
         self.append_overlay_postings(key, cands)?;
         Ok(untouched)
     }
-
     fn matches_probe_key(
         &self,
         entity: &UnifiedEntity,
@@ -1482,7 +1439,6 @@ impl RuntimeHashIndex {
             .as_deref()
             == Some(key))
     }
-
     fn probe_candidate_ids(
         &self,
         manager: &SegmentManager,
@@ -1548,7 +1504,6 @@ impl RuntimeHashIndex {
         }
         Ok(ProbeOutcome::Complete(ids))
     }
-
     fn finish_candidates(
         runtime: &RedDBRuntime,
         mut ids: Vec<EntityId>,
@@ -1562,7 +1517,6 @@ impl RuntimeHashIndex {
         ids.dedup();
         Ok(HashCandidates::owned(ids, Box::new(output)))
     }
-
     fn prepare_unfenced(
         &self,
         store: &UnifiedStore,
@@ -1649,7 +1603,6 @@ impl RuntimeHashIndex {
         }
         Ok(UnfencedPrep::Ready(cands, untouched, retired))
     }
-
     fn unfenced_lookup(
         &self,
         store: &UnifiedStore,
@@ -1681,7 +1634,6 @@ impl RuntimeHashIndex {
             ProbeOutcome::Stale(_) | ProbeOutcome::Missing(_, _) => Unfenced::Fenced,
         })
     }
-
     fn reserve_index_probe_fast(
         &self,
         runtime: &RedDBRuntime,
@@ -1712,7 +1664,6 @@ impl RedDBRuntime {
     ) -> crate::RedDBResult<()> {
         self.prepare_paged_hash_named(index, prepared, &index.name)
     }
-
     pub(super) fn prepare_paged_hash_named(
         &self,
         index: &RegisteredIndex,
@@ -1873,9 +1824,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::Duration;
-
     const LARGE_LOAD_ROWS: u64 = 1_200_000;
-
     trait TestRt {
         fn run(&self, stmts: &[&str]);
         fn n(&self, sql: &str, exp: usize);
@@ -1888,7 +1837,6 @@ mod tests {
         }
         fn email(&self, key: &str) -> usize;
     }
-
     impl TestRt for RedDBRuntime {
         fn run(&self, stmts: &[&str]) {
             for sql in stmts {
@@ -1928,28 +1876,23 @@ mod tests {
                 .len()
         }
     }
-
     fn scans() -> usize {
         SCANNING_LOOKUPS.with(std::cell::Cell::get)
     }
-
     fn no_scan(f: impl FnOnce()) {
         let before = scans();
         f();
         assert_eq!(scans(), before);
     }
-
     fn next_u64(s: &mut u64) -> u64 {
         *s ^= *s << 13;
         *s ^= *s >> 7;
         *s ^= *s << 17;
         *s
     }
-
     fn recv<T>(rx: &Receiver<T>, secs: u64) -> T {
         rx.recv_timeout(Duration::from_secs(secs)).unwrap()
     }
-
     fn qual_opts(path: &Path, mib: u64) -> RedDBOptions {
         let sel = StorageDeployPreset::PrimaryReplicaDev.selection();
         RedDBOptions::persistent(path)
@@ -1957,18 +1900,15 @@ mod tests {
             .with_storage_profile(sel)
             .unwrap()
     }
-
     fn open_qual(opts: RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(opts)
         })
         .unwrap()
     }
-
     fn replay_rt(path: &Path, mib: u64) -> RedDBRuntime {
         open_qual(qual_opts(path, mib))
     }
-
     fn open_opts(opts: &RedDBOptions, paged: bool) -> RedDBRuntime {
         if paged {
             open_qual(opts.clone())
@@ -1976,7 +1916,6 @@ mod tests {
             RedDBRuntime::with_options(opts.clone()).unwrap()
         }
     }
-
     fn b90c_open(file: &str, paged: bool) -> (tempfile::TempDir, RedDBOptions, RedDBRuntime) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file);
@@ -1988,7 +1927,6 @@ mod tests {
         let rt = open_opts(&opts, paged);
         (dir, opts, rt)
     }
-
     fn flush_reopen(
         opts: &RedDBOptions,
         rt: RedDBRuntime,
@@ -2001,7 +1939,6 @@ mod tests {
         drop(rt);
         open_opts(opts, paged)
     }
-
     fn seed_reopen(
         opts: RedDBOptions,
         reopen: RedDBOptions,
@@ -2014,7 +1951,6 @@ mod tests {
         drop(seed);
         open_opts(&reopen, qual)
     }
-
     fn seed_bounded(
         file: &str,
         init: impl FnOnce(&RedDBRuntime),
@@ -2026,7 +1962,6 @@ mod tests {
         let rt = seed_reopen(opts.clone(), opts, false, init);
         (dir, rt)
     }
-
     fn seed_cold_16m(
         file: &str,
         init: impl FnOnce(&RedDBRuntime),
@@ -2036,7 +1971,6 @@ mod tests {
         let reopen = opts.clone().with_memory_budget(16 * 1024 * 1024);
         (dir, seed_reopen(opts, reopen, true, init))
     }
-
     fn seed_replay(file: &str, stmts: &[&str]) -> (tempfile::TempDir, PathBuf, RedDBRuntime) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file);
@@ -2047,7 +1981,6 @@ mod tests {
         }
         (dir, path.clone(), replay_rt(&path, 64))
     }
-
     fn fixture() -> (tempfile::TempDir, RedDBRuntime) {
         let dir = tempfile::tempdir().unwrap();
         let opts = qual_opts(&dir.path().join("hash.rdb"), 64);
@@ -2062,11 +1995,9 @@ mod tests {
         assert_paged(&rt, "hash_rows", "by_email");
         (dir, rt)
     }
-
     fn assert_paged(rt: &RedDBRuntime, table: &str, index: &str) {
         assert!(rt.index_store_ref().hash.is_paged(table, index));
     }
-
     fn assert_paged_col(rt: &RedDBRuntime, table: &str, col: &str) {
         let idx = rt
             .index_store_ref()
@@ -2074,7 +2005,6 @@ mod tests {
             .unwrap();
         assert_paged(rt, table, &idx.hash_lookup_name());
     }
-
     fn delete_hash_row(rt: &RedDBRuntime, id: EntityId) {
         rt.db()
             .store()
@@ -2083,7 +2013,6 @@ mod tests {
             .delete(id)
             .unwrap();
     }
-
     fn track_dml_scans(rt: &RedDBRuntime, table: &'static str) -> Arc<AtomicUsize> {
         let visits = Arc::new(AtomicUsize::new(0));
         let sc = Arc::clone(&visits);
@@ -2095,13 +2024,11 @@ mod tests {
         rt.index_store_ref().set_mutation_test_hook(Some(hook));
         visits
     }
-
     struct GuardScan {
         source: Arc<dyn CollectionRead + Send + Sync>,
         scanned: Arc<AtomicBool>,
         fail: bool,
     }
-
     impl GuardScan {
         fn gate(&self) -> Result<(), StoreError> {
             if self.fail {
@@ -2113,7 +2040,6 @@ mod tests {
             Ok(())
         }
     }
-
     impl CollectionRead for GuardScan {
         fn get_record(
             &self,
@@ -2131,7 +2057,6 @@ mod tests {
             self.source.owned_cursor()
         }
     }
-
     fn install_backing_guard(rt: &RedDBRuntime, fail: bool) -> Arc<AtomicBool> {
         let store = rt.db().store();
         let root = store.collection_root_page("hash_rows").unwrap();
@@ -2149,7 +2074,6 @@ mod tests {
         mgr.install_backing(guard, root, store.format_version(), 1024 * 1024, 2);
         scanned
     }
-
     fn with_paused_fast_update(rt: &RedDBRuntime, sql: &str, id: i64, f: impl FnOnce()) -> u64 {
         let ((logged, is_logged), (go_on, may_go_on)) = (channel(), channel::<()>());
         std::thread::scope(|scope| {
@@ -2166,14 +2090,12 @@ mod tests {
             writer.join().unwrap().unwrap().affected_rows
         })
     }
-
     fn maybe_run_child(env_var: &str, run: impl FnOnce(&Path)) {
         if let Some(path) = std::env::var_os(env_var) {
             run(Path::new(&path));
             std::process::exit(0);
         }
     }
-
     fn crash_replay(
         env: &str,
         test: &str,
@@ -2199,7 +2121,6 @@ mod tests {
         assert!(status.success());
         (dir, replay_rt(&path, 64))
     }
-
     fn sorted_col(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
         let mut vals: Vec<String> = rt
             .rows(sql)
@@ -2212,25 +2133,20 @@ mod tests {
         vals.sort();
         vals
     }
-
     fn ins_doc(rt: &RedDBRuntime, json: &str) {
         rt.exec(&format!("INSERT INTO docs DOCUMENT VALUES ({json})"));
     }
-
     fn ins_doc_rid(rt: &RedDBRuntime, name: &str, json: &str) -> i64 {
         ins_doc(rt, json);
         rid_of(rt, "docs", name)
     }
-
     fn assert_docs(rt: &RedDBRuntime, pred: &str, exp: &[&str]) {
         let sql = format!("SELECT name FROM docs WHERE {pred}");
         assert_eq!(sorted_col(rt, &sql, "name"), exp);
     }
-
     fn assert_id_docs(rt: &RedDBRuntime, id: i64, exp: &[&str]) {
         assert_docs(rt, &format!("id = {id}"), exp);
     }
-
     fn rid_of(rt: &RedDBRuntime, table: &str, name: &str) -> i64 {
         let rows = rt.rows(&format!("SELECT rid FROM {table} WHERE name = '{name}'"));
         assert_eq!(rows.len(), 1);
@@ -2240,12 +2156,10 @@ mod tests {
             other => panic!("{name} {other:?}"),
         }
     }
-
     fn btree_hits(rt: &RedDBRuntime, table: &str, f: &Filter, exp: usize) {
         let hits = rt.index_store_ref().paged_btree_lookup(table, f).unwrap();
         assert_eq!(hits.map(|c| c.len()), Some(exp));
     }
-
     #[test]
     fn cold_update_uses_bounded_integer_primary_key_postings() {
         let (_dir, rt) = seed_bounded("range.rdb", |seed| {
@@ -2273,7 +2187,6 @@ mod tests {
         upd("payload = 4", "id BETWEEN -2 AND 1", 2);
         assert!(visits.load(Ordering::Relaxed) > 0);
     }
-
     #[test]
     fn cold_update_and_delete_use_the_hash_index_for_in_lists() {
         let (_dir, rt) = seed_bounded("in.rdb", |seed| {
@@ -2316,7 +2229,6 @@ mod tests {
         upd("n = 5", &format!("id IN ({})", many.join(",")), 198);
         assert!(visits.load(Ordering::Relaxed) > 0);
     }
-
     #[test]
     fn paged_hash_restore_and_lookup_do_not_scan_prepared_source() {
         let (_dir, rt) = fixture();
@@ -2325,7 +2237,6 @@ mod tests {
         assert_eq!(rt.lk("alpha").len(), 1);
         assert!(rt.lk("missing").is_empty());
     }
-
     #[test]
     fn paged_hash_dangling_posting_scans_authoritative_backing() {
         let (_dir, rt) = fixture();
@@ -2335,7 +2246,6 @@ mod tests {
         assert!(!scanned.load(Ordering::SeqCst));
         assert!(rt.lk("alpha").is_empty() && scanned.load(Ordering::SeqCst));
     }
-
     #[test]
     fn paged_hash_retired_posting_does_not_scan_the_backing() {
         let (_dir, rt) = fixture();
@@ -2349,7 +2259,6 @@ mod tests {
         hash.clear_paged_retired(&Default::default());
         assert!(rt.lk("alpha").is_empty() && scanned.load(Ordering::SeqCst));
     }
-
     #[test]
     fn paged_hash_key_expansion_is_bounded_before_allocation() {
         let fields = vec![("payload".into(), Value::text("x".repeat(1024)))];
@@ -2359,7 +2268,6 @@ mod tests {
         let one = bounded_hash_index_key(&cols[..1], &fields, 1024).unwrap();
         assert_eq!(one.unwrap().len(), 1024);
     }
-
     #[test]
     fn paged_hash_concurrent_lookup_mutation_and_checkpoint_finish() {
         let (_dir, rt) = fixture();
@@ -2392,7 +2300,6 @@ mod tests {
         }
         workers.into_iter().for_each(|w| w.join().unwrap());
     }
-
     #[test]
     fn key_lookups_do_not_wait_for_the_publication_lock() {
         let (_dir, rt) = fixture();
@@ -2422,7 +2329,6 @@ mod tests {
         reader.join().unwrap();
         assert_eq!(found, ([1, 1, 0], [1, 1]));
     }
-
     #[test]
     fn unfenced_lookups_find_every_committed_key_across_checkpoints() {
         let (_dir, rt) = fixture();
@@ -2466,7 +2372,6 @@ mod tests {
             assert_eq!(rt.lk(&format!("key-{n}")).len(), 1);
         }
     }
-
     #[test]
     fn paged_hash_sixteen_clients_retain_small_results_within_shared_budget() {
         let (_dir, rt) = fixture();
@@ -2494,7 +2399,6 @@ mod tests {
         assert!(retained <= 16 * 64 * 1024);
         assert_eq!(acct.used_bytes(MemoryPool::QueryBuffers), before);
     }
-
     #[test]
     fn paged_hash_large_key_retries_with_admitted_scratch() {
         let (_dir, rt) = fixture();
@@ -2508,7 +2412,6 @@ mod tests {
             assert_eq!(rt.lk(&key).len(), 1);
         }
     }
-
     #[test]
     fn paged_hash_large_unindexed_payload_uses_exact_row_scratch() {
         let (_dir, mut rt) = fixture();
@@ -2532,7 +2435,6 @@ mod tests {
         assert_eq!(rt.lk("large-row").len(), 1);
         drop(held);
     }
-
     #[test]
     fn paged_hash_overlay_mutations_and_checkpoint_rebase() {
         let (_dir, rt) = fixture();
@@ -2558,7 +2460,6 @@ mod tests {
         }
         assert!(rt.index_store_ref().hash.memory_bytes() < 8192);
     }
-
     #[test]
     fn autocommit_insert_does_not_turn_indexed_statements_into_scans() {
         let (_dir, rt) = fixture();
@@ -2570,7 +2471,6 @@ mod tests {
         rt.aff("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'", 1);
         assert!(!scanned.load(Ordering::SeqCst));
     }
-
     #[test]
     fn paged_hash_resident_changes_are_found_without_walking_the_collection() {
         let (_dir, rt) = fixture();
@@ -2597,7 +2497,6 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn a_key_whose_row_is_being_changed_is_read_without_walking_the_collection() {
         let (_dir, _path, rt) = seed_replay(
@@ -2648,7 +2547,6 @@ mod tests {
         assert_eq!(read(by_id, 2), exp(7, true));
         assert!(read(by_id, 3).0.is_empty());
     }
-
     #[test]
     fn a_read_by_key_beside_a_waiting_write_follows_its_snapshot() {
         const OLD: u64 = 78;
@@ -2703,7 +2601,6 @@ mod tests {
             assert_eq!(read(OLD, id), found(n));
         }
     }
-
     #[test]
     fn overlay_memory_is_kept_current_without_recounting() {
         let overlay = OverlayHash::default();
@@ -2723,7 +2620,6 @@ mod tests {
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         assert!(overlay.memory_bytes() > 0);
     }
-
     #[test]
     fn overlay_keeps_every_row_of_a_large_load() {
         let overlay = OverlayHash::default();
@@ -2750,7 +2646,6 @@ mod tests {
         overlay.clear_all();
         assert_eq!(overlay.memory_bytes(), 0);
     }
-
     #[test]
     fn a_large_load_before_the_first_checkpoint_never_walks_the_collection() {
         let dir = tempfile::tempdir().unwrap();
@@ -2783,7 +2678,6 @@ mod tests {
         });
         rt.n("SELECT id FROM loading", 4);
     }
-
     #[test]
     fn paged_hash_answers_from_the_overlay_before_the_first_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -2812,7 +2706,6 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn rows_replayed_after_a_crash_are_found_by_key() {
         const ENV: &str = "REDDB_HASH_OVERLAY_REPLAY_PATH";
@@ -2843,7 +2736,6 @@ mod tests {
         q("fresh", 0);
         rt.n("SELECT id FROM replayed", 2);
     }
-
     #[test]
     fn a_table_that_crashed_before_its_first_checkpoint_is_read_by_key_without_a_scan() {
         const ENV: &str = "REDDB_HASH_UNPUBLISHED_REPLAY_PATH";
@@ -2871,7 +2763,6 @@ mod tests {
         });
         rt.n("SELECT id FROM loaded", 4);
     }
-
     #[test]
     fn a_replay_that_saves_in_the_middle_leaves_usable_indexes() {
         const ENV: &str = "REDDB_HASH_LONG_REPLAY_PATH";
@@ -2903,7 +2794,6 @@ mod tests {
         });
         rt.n("SELECT id FROM long_replay", ROWS + 1);
     }
-
     #[test]
     fn rows_replayed_after_a_crash_are_found_by_range() {
         const ENV: &str = "REDDB_RANGE_OVERLAY_REPLAY_PATH";
@@ -2957,7 +2847,6 @@ mod tests {
             assert!(ids("SELECT id FROM ranged WHERE id = 'c'").is_empty());
         });
     }
-
     #[test]
     fn indexes_keep_answering_after_a_column_is_declared() {
         let (_dir, path, rt) = seed_replay(
@@ -3003,7 +2892,6 @@ mod tests {
         drop(rt);
         check(&replay_rt(&path, 64), &[("d@x", 1)], &[("k4", 1)]);
     }
-
     #[test]
     fn select_of_an_absent_key_does_not_walk_the_collection() {
         const ROWS: usize = 8_000;
@@ -3032,7 +2920,6 @@ mod tests {
             loads("SELECT id FROM ledger WHERE code = 4321").0
         );
     }
-
     #[test]
     fn cold_scan_does_not_wait_for_a_checkpoint_appending_to_its_base() {
         const ROWS: usize = 10_000;
@@ -3074,7 +2961,6 @@ mod tests {
         reader.join().unwrap().unwrap();
         assert_eq!(scanned.load(Ordering::Relaxed), ROWS + 1);
     }
-
     #[test]
     fn cold_read_does_not_deadlock_with_a_publication_sealing_its_tree() {
         let (_dir, rt) = fixture();
@@ -3106,7 +2992,6 @@ mod tests {
             assert_eq!(reader.join().unwrap().unwrap(), 2);
         });
     }
-
     #[test]
     fn paged_hash_candidates_retain_admission_until_iterator_is_dropped() {
         let (_dir, rt) = fixture();
@@ -3130,7 +3015,6 @@ mod tests {
         drop(held);
         assert_eq!(rt.lk("alpha").len(), 1);
     }
-
     #[test]
     fn paged_hash_digest_collisions_recheck_full_keys() {
         let (_dir, rt) = fixture();
@@ -3171,7 +3055,6 @@ mod tests {
         assert_ne!(a[0], b[0]);
         assert!(rt.lk("absent").is_empty());
     }
-
     #[test]
     fn paged_hash_page_errors_reach_select_update_delete_and_unique_admission() {
         let (dir, rt) = fixture();
@@ -3200,7 +3083,6 @@ mod tests {
         let re = replay_rt(&dir.path().join("hash.rdb"), 64);
         assert_eq!(re.lk("alpha").len(), 1);
     }
-
     #[test]
     fn m14_published_point_reads_zero_page_clones_and_zero_blake3_recomputes() {
         let dir = tempfile::tempdir().unwrap();
@@ -3237,7 +3119,6 @@ mod tests {
         ins(2_001..=3_200, |_| 777, &inline);
         rt.exec("COMMIT");
         rt.checkpoint().unwrap();
-
         let store = rt.db().store();
         let pager = store.pager().unwrap();
         let inl_q = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
@@ -3270,7 +3151,6 @@ mod tests {
         assert!(rt.rows(inl_q).is_empty());
         rt.col(ovf_q, "grp", Value::Integer(888));
     }
-
     #[test]
     fn b90c_document_hash_and_btree_id_coexistence_before_after_checkpoint_reopen() {
         for method in ["HASH", "BTREE"] {
@@ -3309,7 +3189,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b90c_document_id_index_live_update_and_delete_maintenance() {
         for method in ["HASH", "BTREE"] {
@@ -3354,7 +3233,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b90c_document_body_dot_id_and_table_no_spurious_logical_id_fallback() {
         let id = |c: &str, d: bool| projection_identity(&[c.into()], None, false, &[], &[], d);
@@ -3377,7 +3255,6 @@ mod tests {
         ins_doc(&rt, &format!(r#"{{"id":{r_abs},"name":"explicit"}}"#));
         assert_docs(&rt, &format!("body.id = {r_abs}"), &["explicit"]);
     }
-
     #[test]
     fn b105_secondary_index_cache_concurrent_reads_and_invalidation_on_drop_rebuild_checkpoint() {
         let (_dir, _, rt) = b90c_open("b105_sec_cache.rdb", true);

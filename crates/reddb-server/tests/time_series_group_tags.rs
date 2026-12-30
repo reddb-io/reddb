@@ -126,7 +126,6 @@ fn missing_series_is_an_error_but_empty_tags_form_a_null_group() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("host"), Some(&Value::Null));
     assert_eq!(rows[0].get("n"), Some(&Value::Integer(1)));
-
     let dictionary = db
         .db()
         .store()
@@ -161,7 +160,6 @@ fn missing_series_is_an_error_but_empty_tags_form_a_null_group() {
 #[test]
 fn tag_grouping_bounds_dictionary_reads_by_scan_size() {
     use reddb_engine::storage::scan_metrics::capture;
-
     let directory = tempfile::tempdir().unwrap();
     let options = RedDBOptions::persistent(directory.path().join("series.rdb"))
         .with_bounded_disk_residency(true)

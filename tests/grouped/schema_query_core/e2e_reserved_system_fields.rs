@@ -34,9 +34,7 @@ fn assert_reserved_error(message: &str, field: &str, context: &str) {
 #[test]
 fn create_table_rejects_reserved_system_columns() {
     let rt = runtime();
-
     let err = rt.exec_err("CREATE TABLE reserved_rows (rid INT, name TEXT)");
-
     assert_reserved_error(&err.to_string(), "rid", "table 'reserved_rows'");
 }
 
@@ -44,7 +42,6 @@ fn create_table_rejects_reserved_system_columns() {
 fn create_document_rejects_reserved_top_level_body_fields() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT reserved_docs");
-
     let err = EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
@@ -52,7 +49,6 @@ fn create_document_rejects_reserved_top_level_body_fields() {
             ..Default::default()
         })
         .expect_err("reserved document field should fail");
-
     assert_reserved_error(&err.to_string(), "rtenant", "document 'reserved_docs'");
     EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
@@ -67,9 +63,7 @@ fn create_document_rejects_reserved_top_level_body_fields() {
 fn sql_document_insert_reserved_error_names_full_envelope_and_recourse() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT sql_reserved_docs");
-
     let err = rt.exec_err(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"rkind":"runbook"})"#);
-
     assert_eq!(
         err.to_string(),
         "query error: reserved system field 'rkind' cannot be used as a top-level user field in document 'sql_reserved_docs'. Reserved envelope fields are: rid, rcollection, rkind, rtenant, rcreated_at, rupdated_at. Rename the field in the payload before insert or patch."
@@ -80,7 +74,6 @@ fn sql_document_insert_reserved_error_names_full_envelope_and_recourse() {
 fn document_patch_rejects_reserved_top_level_body_fields() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT patch_reserved_docs");
-
     let created = EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "patch_reserved_docs".to_string(),
@@ -88,7 +81,6 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
             ..Default::default()
         })
         .expect("");
-
     let err = EntityUseCases::new(&rt)
         .patch(PatchEntityInput {
             collection: "patch_reserved_docs".to_string(),
@@ -101,7 +93,6 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
             }],
         })
         .expect_err("reserved document patch field should fail");
-
     assert_reserved_error(
         &err.to_string(),
         "rtenant",
@@ -112,7 +103,6 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
 #[test]
 fn graph_payloads_reject_reserved_top_level_properties() {
     let rt = runtime();
-
     let node_err =
         rt.exec_err("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')");
     assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
@@ -132,7 +122,6 @@ fn graph_payloads_reject_reserved_top_level_properties() {
 #[test]
 fn startup_rejects_persisted_table_contract_reserved_columns() {
     let path = persistent_path("reserved_startup");
-
     let mut metadata = {
         let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("");
         rt.exec("CREATE TABLE persisted_rows (name TEXT)");
@@ -165,12 +154,10 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
             .expect("");
         store.persist().expect("");
     }
-
     let err = match RedDBRuntime::with_options(physical_metadata_options(path.path())) {
         Ok(_) => panic!(),
         Err(err) => err,
     };
-
     assert_reserved_error(&err.to_string(), "rcollection", "table 'persisted_rows'");
 }
 

@@ -77,7 +77,6 @@ fn checksum_flip_in_middle_record_truncates_at_corrupt_offset() {
 #[test]
 fn empty_file_recovers_to_empty_state() {
     let data_path = support::temp_db_file("logical-wal-empty");
-
     let spool = LogicalWalSpool::open(data_path.path()).expect("");
     let entries = spool.read_since(0, 100).expect("");
     assert!(entries.is_empty());
@@ -116,7 +115,6 @@ fn first_record_torn_leaves_clean_empty_spool() {
 fn append_is_synced_when_call_returns() {
     let data_path = support::temp_db_file("logical-wal-sync");
     let spool_path = spool_file_path(data_path.path());
-
     let spool = LogicalWalSpool::open(data_path.path()).expect("");
     let before = std::fs::metadata(&spool_path).unwrap().len();
     spool.append(1, b"x").unwrap();

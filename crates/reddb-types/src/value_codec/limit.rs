@@ -130,7 +130,6 @@ impl<'a> Cursor<'a> {
         self.position = end;
         Ok(value)
     }
-
     fn length(&mut self) -> Result<usize, ValueError> {
         let data = &self.data[self.position..];
         let (length, bytes) = read_varint(data)?;
@@ -140,14 +139,12 @@ impl<'a> Cursor<'a> {
         self.position += bytes;
         usize::try_from(length).map_err(|_| ValueError::VarintOverflow)
     }
-
     fn string(&mut self, copies: usize) -> Result<(), ValueError> {
         let length = self.length()?;
         self.take(length)?;
         self.charge_product(length, copies)?;
         self.charge(64)
     }
-
     fn charge_product(&mut self, count: usize, size_bytes: usize) -> Result<(), ValueError> {
         let bytes = count
             .checked_mul(size_bytes)
@@ -157,7 +154,6 @@ impl<'a> Cursor<'a> {
             })?;
         self.charge(bytes)
     }
-
     fn charge(&mut self, bytes: usize) -> Result<(), ValueError> {
         let required_bytes =
             self.used_bytes

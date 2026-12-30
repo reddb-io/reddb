@@ -95,11 +95,9 @@ fn an_event_filter_finds_the_rows_that_where_finds() {
         expected.sort_unstable();
         assert!(!expected.is_empty() && expected.len() < 5);
         assert_eq!(numbers(&events(&db, "q"), "after"), expected);
-
         let sent = run(&db, "EVENTS BACKFILL t TO q").affected_rows as usize;
         assert_eq!(sent, expected.len());
         assert_eq!(numbers(&events(&db, "q"), "after"), expected);
-
         run(&db, "DELETE FROM t WHERE no > 0");
         assert_eq!(numbers(&events(&db, "q"), "before"), expected);
     }
@@ -168,7 +166,6 @@ fn an_inserted_document_sends_an_event() {
         assert!(!serde_json::to_string(&sent[0])
             .expect("")
             .contains("a@example.com"));
-
         run(&db, "BEGIN");
         run(
             &db,

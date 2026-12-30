@@ -51,7 +51,6 @@ impl HttpRequest {
                 break position;
             }
         };
-
         let (method, target, headers) = {
             let head = String::from_utf8_lossy(&buffer[..header_end]);
             let mut lines = head.lines();
@@ -67,7 +66,6 @@ impl HttpRequest {
                 .next()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
                 .to_string();
-
             let mut headers = BTreeMap::new();
             for line in lines {
                 if let Some((name, value)) = line.split_once(':') {
@@ -76,7 +74,6 @@ impl HttpRequest {
             }
             (method, target, headers)
         };
-
         let content_length = headers
             .get("content-length")
             .and_then(|value| value.parse::<usize>().ok())
@@ -88,7 +85,6 @@ impl HttpRequest {
                 "request body exceeds configured limit",
             )
         );
-
         let total_needed = header_end + 4 + content_length;
         while buffer.len() < total_needed {
             let read = stream.read(&mut chunk)?;
@@ -101,10 +97,8 @@ impl HttpRequest {
             );
             buffer.extend_from_slice(&chunk[..read]);
         }
-
         let body = buffer[header_end + 4..total_needed].to_vec();
         let (path, query) = split_target(&target);
-
         Ok(Self {
             method,
             path,
@@ -180,7 +174,6 @@ impl HttpResponse {
         self.write_to(&mut bytes).expect("");
         bytes
     }
-
     pub(crate) fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
         let mut header = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -264,7 +257,6 @@ where
 mod transport_tests {
     use super::*;
     use crate::api::RedDBError;
-
     #[test]
     fn map_runtime_error_covers_each_variant() {
         assert_eq!(map_runtime_error(&RedDBError::not_found("x")).0, 404);
@@ -348,14 +340,12 @@ mod transport_tests {
             507
         );
     }
-
     #[test]
     fn run_use_case_returns_200_with_presented_body() {
         let resp = run_use_case::<i32, _, _>(|| Ok(7), |n| crate::json!({ "count": *n as f64 }));
         assert_eq!(resp.status, 200);
         assert!(String::from_utf8_lossy(&resp.body).contains("\"count\":7"));
     }
-
     #[test]
     fn run_use_case_maps_err_through_helper() {
         let resp = run_use_case::<i32, _, _>(
@@ -365,7 +355,6 @@ mod transport_tests {
         assert_eq!(resp.status, 404);
         assert!(String::from_utf8_lossy(&resp.body).contains("not found"));
     }
-
     #[test]
     fn response_write_handles_short_vectored_writes_without_copying_the_body() {
         struct PartialWriter {
@@ -413,11 +402,9 @@ mod transport_tests {
         assert_eq!(writer.value, response.to_http_bytes());
         assert!(writer.value.ends_with(&response.body));
     }
-
     #[test]
     fn to_http_bytes_emits_extra_header_after_hardcoded_trio() {
         use super::super::header_escape_guard::HeaderEscapeGuard;
-
         let value = HeaderEscapeGuard::header_value("max-age=31536000").unwrap();
         let resp = json_ok("hello").with_header("Strict-Transport-Security", value);
         let bytes = resp.to_http_bytes();
@@ -426,7 +413,6 @@ mod transport_tests {
         assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
-
     #[test]
     fn to_http_bytes_with_no_extra_headers_matches_legacy_framing() {
         let resp = json_ok("hi");
@@ -436,7 +422,6 @@ mod transport_tests {
         assert!(head
             .starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "));
     }
-
     #[test]
     fn to_http_bytes_always_emits_permissive_cors() {
         let head = String::from_utf8_lossy(&json_ok("hi").to_http_bytes()).into_owned();

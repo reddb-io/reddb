@@ -64,7 +64,6 @@ fn render(value: &Json, column: &DefaultColumnType) -> io::Result<String> {
 impl DB for BrowserDb {
     type Error = io::Error;
     type ColumnType = DefaultColumnType;
-
     fn run(&mut self, sql: &str) -> io::Result<DBOutput<Self::ColumnType>> {
         let input = self.child.stdin.as_mut().expect("");
         serde_json::to_writer(&mut *input, sql)?;
@@ -118,7 +117,6 @@ impl DB for BrowserDb {
             .collect::<io::Result<_>>()?;
         Ok(DBOutput::Rows { types, rows })
     }
-
     fn engine_name(&self) -> &str {
         "reddb-browser"
     }

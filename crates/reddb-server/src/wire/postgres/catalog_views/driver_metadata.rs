@@ -104,7 +104,6 @@ impl MetadataQuery {
         {
             return Some(Self::Types);
         }
-
         if normalized
             == "SELECT description FROM pg_catalog.pg_description WHERE objsubid = (SELECT \
             ordinal_position FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA() \
@@ -149,7 +148,6 @@ impl MetadataQuery {
         }
         None
     }
-
     pub(in crate::wire::postgres) fn describe(self) -> Option<Vec<ColumnDescriptor>> {
         let columns: &[(&str, PgOid)] = match self {
             Self::ColumnSummary => &[
@@ -171,7 +169,6 @@ impl MetadataQuery {
                 .collect(),
         )
     }
-
     pub(in crate::wire::postgres) fn arity(self) -> usize {
         match self {
             Self::CurrentDatabase => 0,
@@ -180,7 +177,6 @@ impl MetadataQuery {
             _ => 2,
         }
     }
-
     pub(in crate::wire::postgres) fn read(
         self,
         runtime: &RedDBRuntime,

@@ -40,7 +40,6 @@ impl RedDBRuntime {
             .insert(view.name.clone(), Arc::new(view.clone()));
         Ok(())
     }
-
     pub(super) fn forget_saved_view(&self, name: &str) -> RedDBResult<bool> {
         let saved = stored(&self.db().store())?.contains_key(name);
         if saved {
@@ -48,7 +47,6 @@ impl RedDBRuntime {
         }
         Ok(saved)
     }
-
     pub(super) fn forget_materialized_view(&self, name: &str) -> RedDBResult<()> {
         self.inner.materialized_views.write().remove(name);
         if self.holds_rows_of_a_view(name)? {
@@ -56,7 +54,6 @@ impl RedDBRuntime {
         }
         materialized_view::remove_by_name(&self.db().store(), name)
     }
-
     fn creator_of_a_view(&self) -> Option<MaterializedViewOwner> {
         self.authentication_enabled()?;
         match current_auth_identity() {
@@ -67,7 +64,6 @@ impl RedDBRuntime {
             None => Some(MaterializedViewOwner::System),
         }
     }
-
     pub(super) fn load_saved_views(&self) {
         let views = stored(&self.db().store()).unwrap_or_else(|error| {
             report("red.storage.metadata", error.to_string());
@@ -77,7 +73,6 @@ impl RedDBRuntime {
             self.use_saved_view(&name, &view);
         }
     }
-
     fn use_saved_view(&self, name: &str, view: &SavedView) {
         let Some(definition) = read(name, &view.sql) else {
             return report(name, format!("the definition of view {name} is unreadable"));

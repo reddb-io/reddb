@@ -360,7 +360,6 @@ fn hashable_keys_collide_across_int_text_bool() {
 #[test]
 fn materializes_one_row_per_group_not_per_input() {
     let before = MATERIALIZED_COUNT.load(Ordering::Relaxed);
-
     let plan = ast(
         "bucket",
         vec![
@@ -377,7 +376,6 @@ fn materializes_one_row_per_group_not_per_input() {
             agg_inputs: vec![Value::Integer(i as i64)],
         });
     }
-
     let stream = AggregateQueryPlanner::plan(&plan, VecScan::new(rows)).unwrap();
     assert_eq!(stream.len(), groups);
     let mut by_group: Vec<(i64, i64, f64)> = stream
@@ -392,7 +390,6 @@ fn materializes_one_row_per_group_not_per_input() {
     for (k, n, _s) in &by_group {
         assert_eq!(*n, (total_rows / groups) as i64);
     }
-
     let after = MATERIALIZED_COUNT.load(Ordering::Relaxed);
     let delta = after - before;
     assert!(delta < total_rows / 2);

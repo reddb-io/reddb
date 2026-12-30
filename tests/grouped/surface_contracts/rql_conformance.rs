@@ -37,20 +37,16 @@ fn natural_type(value: &Value) -> CellType {
 impl DB for EngineDb {
     type Error = RedDBError;
     type ColumnType = DefaultColumnType;
-
     fn run(&mut self, sql: &str) -> Result<DBOutput<DefaultColumnType>, RedDBError> {
         let result = self.runtime.execute_query(sql)?;
-
         if result.statement_type != "select" {
             return Ok(DBOutput::StatementComplete(result.affected_rows));
         }
-
         let columns = &result.result.columns;
         let types = columns
             .iter()
             .map(|_| DefaultColumnType::Any)
             .collect::<Vec<_>>();
-
         let rows = result
             .result
             .records
@@ -65,10 +61,8 @@ impl DB for EngineDb {
                     .collect::<Vec<String>>()
             })
             .collect::<Vec<_>>();
-
         Ok(DBOutput::Rows { types, rows })
     }
-
     fn engine_name(&self) -> &str {
         "reddb-server"
     }
@@ -93,7 +87,6 @@ fn conformance_corpus_is_green_against_server_engine() {
     let dir = corpus_dir();
     let files = slt_files(&dir);
     assert!(!files.is_empty());
-
     for file in files {
         let mut runner = Runner::new(|| async { EngineDb::connect() });
         if let Err(err) = runner.run_file(&file) {

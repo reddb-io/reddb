@@ -30,14 +30,12 @@ impl NodeIdentity {
         crate::bail_if!(subject.is_empty(), NodeIdentityError::EmptySubject);
         Ok(Self(subject.to_string()))
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn from_peer_certificate_der(cert: &CertificateDer<'_>) -> Result<Self, NodeIdentityError> {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
             .map_err(|err| NodeIdentityError::CertificateParse(format!("{err:?}")))?;
         Self::from_certificate_subject(parsed.subject().to_string())
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -52,7 +50,6 @@ impl std::fmt::Display for NodeIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn node_identity_rejects_empty_certificate_subjects() {
         assert_eq!(
@@ -60,12 +57,10 @@ mod tests {
             NodeIdentityError::EmptySubject
         );
     }
-
     #[test]
     fn cluster_voter_and_replication_peer_share_node_identity() {
         let voter = ClusterVoterIdentity::from_certificate_subject("CN=node-a").unwrap();
         let replica = ReplicationPeerIdentity::from_certificate_subject("CN=node-a").unwrap();
-
         assert_eq!(voter, replica);
         assert_eq!(voter.as_str(), "CN=node-a");
     }

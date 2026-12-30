@@ -467,7 +467,6 @@ fn aggregate_functions_fold_real_rows_and_ignore_nulls() {
         "INSERT INTO samples (id, n, label) VALUES \
          (1, 1.0, 'a'), (2, 2.0, 'b'), (3, 3.0, 'c'), (4, NULL, NULL)",
     );
-
     let result = exec(
         &rt,
         "SELECT COUNT(*) AS row_count, COUNT(n) AS present, SUM(n) AS total, AVG(n) AS mean, \
@@ -500,7 +499,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         &rt,
         "INSERT INTO places (id, loc) VALUES (1, '38.76,-77.15')",
     );
-
     let cell = reddb::geo::h3::lat_lng_to_cell(38.76, -77.15, 9);
     assert_eq!(
         scalar(&rt, "SELECT H3_INDEX(38.76, -77.15, 9) AS value"),
@@ -510,7 +508,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         scalar(&rt, "SELECT H3_CELL(loc, 9) AS value FROM places"),
         Value::UnsignedInteger(cell)
     );
-
     let parent = reddb::geo::h3::cell_to_parent(cell, 4);
     assert_eq!(
         scalar(
@@ -519,7 +516,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         ),
         Value::UnsignedInteger(parent)
     );
-
     let centre = scalar(&rt, &format!("SELECT H3_TO_LATLNG({cell}) AS value"));
     let Value::Array(centre) = centre else {
         panic!();
@@ -533,21 +529,18 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
     };
     assert!((lat - 38.76).abs() < 0.01);
     assert!((lon + 77.15).abs() < 0.01);
-
     let ring = scalar(&rt, &format!("SELECT H3_RING({cell}, 1) AS value"));
     let Value::Array(ring) = ring else {
         panic!();
     };
     assert_eq!(ring.len(), 7);
     assert!(ring.contains(&Value::UnsignedInteger(cell)));
-
     let inside = exec(
         &rt,
         "SELECT id FROM places WHERE GEO_WITHIN(loc, \
          POLYGON((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05)))",
     );
     assert_eq!(inside.result.records.len(), 1);
-
     let distance = scalar(
         &rt,
         "SELECT GEO_DISTANCE(48.8566, 2.3522, 51.5074, -0.1278) AS value",
@@ -561,7 +554,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         panic!()
     };
     assert!((340.0..350.0).contains(&distance));
-
     let vincenty = scalar(
         &rt,
         "SELECT VINCENTY(48.8566, 2.3522, 51.5074, -0.1278) AS value",
@@ -570,7 +562,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         panic!()
     };
     assert!((340.0..350.0).contains(&vincenty));
-
     let bearing = scalar(&rt, "SELECT GEO_BEARING(0.0, 0.0, 1.0, 0.0) AS value");
     assert_float(&bearing, 0.0, "GEO_BEARING north");
 }
@@ -637,7 +628,6 @@ fn volatile_session_and_password_functions_use_runtime_context() {
     clear_current_tenant();
     clear_current_auth_identity();
     let rt = runtime();
-
     let before_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("")
@@ -656,7 +646,6 @@ fn volatile_session_and_password_functions_use_runtime_context() {
         scalar(&rt, "SELECT CURRENT_DATE() AS value"),
         Value::Date(_)
     ));
-
     exec(&rt, "SET TENANT 'native-functions'");
     exec(
         &rt,
@@ -683,7 +672,6 @@ fn volatile_session_and_password_functions_use_runtime_context() {
         scalar(&rt, "SELECT CURRENT_ROLE() AS value"),
         Value::text("read")
     );
-
     assert_eq!(
         scalar(
             &rt,
@@ -763,7 +751,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         "INSERT INTO rounded (id, f, d, n) VALUES
          (1, 2.345, 2.345, 1250), (2, 2.341, 2.341, 1249), (3, NULL, NULL, NULL)",
     );
-
     for (sql, expected) in [
         ("SELECT ROUND(2.345, 2) AS value", Value::Float(2.35)),
         ("SELECT ROUND(1234, -2) AS value", Value::Integer(1200)),
@@ -816,7 +803,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         .map(|row| row.get("id").cloned())
         .collect();
     assert_eq!(ids, [Some(Value::Integer(2)), Some(Value::Integer(1))]);
-
     for sql in [
         "SELECT ROUND(2.345, 1.5) AS value",
         "SELECT ROUND(f, 1.5) AS value FROM rounded",
@@ -845,7 +831,6 @@ fn json_build_array_preserves_document_numbers_qualified_by_table_or_alias() {
         &rt,
         r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"docs":0,"d":0,"items":[1],"n":18446744073709551615})"#,
     );
-
     for sql in [
         "SELECT JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)) AS value \
          FROM docs WHERE id=2",
@@ -885,14 +870,12 @@ fn json_builders_keep_dotted_document_numbers_distinct_from_objects() {
         JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('v',docs.body.n),'v') = '18446744073709551615' \
         AND JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(body.obj),'0','$decimal') = '18446744073709551615'";
     assert_eq!(exec(&rt, delete_number).affected_rows, 1);
-
     exec(
         &rt,
         r#"INSERT INTO docs DOCUMENT VALUES ({"N":18446744073709551615,"OBJ":18446744073709551615,"obj":{"$decimal":"18446744073709551615"}})"#,
     );
     assert_eq!(exec(&rt, delete_tag).affected_rows, 0);
     assert_eq!(exec(&rt, delete_number).affected_rows, 1);
-
     exec(
         &rt,
         r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"body.n":{"$decimal":"18446744073709551615"}})"#,
@@ -1189,7 +1172,6 @@ fn document_assignments_keep_json_strings_distinct_from_sql_text_columns() {
         let sql = format!("SELECT body.first_item AS value FROM docs WHERE id = {id}");
         assert_eq!(scalar(&rt, &sql), expected);
     }
-
     exec(
         &rt,
         "CREATE TABLE plain (id INTEGER, body JSON, n TEXT, label TEXT)",
@@ -1323,7 +1305,6 @@ fn every_catalog_function_has_a_public_sql_contract() {
     covered.extend(GEOGRAPHIC_FUNCTIONS);
     covered.extend(CONTEXT_FUNCTIONS);
     covered.extend(UUID_FUNCTIONS);
-
     assert_eq!(covered, catalog);
 }
 
@@ -1444,7 +1425,6 @@ fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
         "DELETE FROM t WHERE JSON_EXTRACT_PATH_TEXT(p,'9') NOT BETWEEN 'a' AND JSON_TYPEOF(p)",
     );
     assert_eq!(deleted.affected_rows, 0);
-
     for (predicate, expected) in [
         ("JSON_EXTRACT_PATH_TEXT(p,'9') <> 'a'", Value::Null),
         ("'a' = JSON_EXTRACT_PATH_TEXT(p,'9')", Value::Null),
@@ -1470,7 +1450,6 @@ fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
             assert_eq!(row.get("flag"), Some(&expected));
         }
     }
-
     exec(
         &rt,
         r#"INSERT INTO t (id,p,flag) VALUES (3,'["abc"]',TRUE)"#,

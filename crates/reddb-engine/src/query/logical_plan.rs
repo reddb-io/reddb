@@ -32,7 +32,6 @@ impl CardinalityEstimate {
             confidence: 1.0,
         }
     }
-
     pub fn full_scan(table_size: f64) -> Self {
         Self {
             rows: table_size,
@@ -40,7 +39,6 @@ impl CardinalityEstimate {
             confidence: 1.0,
         }
     }
-
     pub fn with_filter(mut self, filter_selectivity: f64) -> Self {
         self.rows *= filter_selectivity;
         self.selectivity *= filter_selectivity;

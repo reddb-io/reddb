@@ -20,9 +20,7 @@ pub mod vector_search_grammar;
 
 pub trait HardenedParser {
     type Error: std::fmt::Debug + std::fmt::Display;
-
     fn parse(input: &str) -> Result<(), Self::Error>;
-
     fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error>;
 }
 
@@ -30,11 +28,9 @@ pub struct RqlHardenedParser;
 
 impl HardenedParser for RqlHardenedParser {
     type Error = ParseError;
-
     fn parse(input: &str) -> Result<(), Self::Error> {
         parser::parse(input).map(|_| ())
     }
-
     fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
         let mut p = parser::Parser::with_limits(input, limits)?;
         p.parse().map(|_| ())

@@ -62,7 +62,6 @@ fn views_recompute_on_demand_when_graph_changes() {
         .map(|n| make_node(&rt, "g", &format!("a{n}")))
         .collect();
     clique(&rt, "g", &a);
-
     let before = run_view(&rt, "SELECT * FROM g.components");
     assert_eq!(before.records.len(), 3);
     let islands_before: BTreeSet<i64> = before
@@ -75,7 +74,6 @@ fn views_recompute_on_demand_when_graph_changes() {
         .map(|n| make_node(&rt, "g", &format!("b{n}")))
         .collect();
     clique(&rt, "g", &b);
-
     let after = run_view(&rt, "SELECT * FROM g.components");
     assert_eq!(after.records.len(), 5);
     let islands_after: BTreeSet<i64> = after
@@ -95,12 +93,10 @@ fn analytics_config_survives_restart() {
             "CREATE GRAPH g WITH ANALYTICS (communities (using = louvain, resolution = 1.5), components, centrality (using = pagerank, max_iterations = 100))",
         );
     }
-
     let rt = db.open_runtime();
     let contracts = rt.db().collection_contracts();
     let contract = contracts.iter().find(|c| c.name == "g").expect("");
     assert_eq!(contract.analytics_config.len(), 3);
-
     use reddb::catalog::AnalyticsOutput;
     let communities = contract
         .analytics_config
@@ -109,7 +105,6 @@ fn analytics_config_survives_restart() {
         .expect("");
     assert_eq!(communities.algorithm.as_deref(), Some("louvain"));
     assert_eq!(communities.resolution, Some(1.5));
-
     let centrality = contract
         .analytics_config
         .iter()
@@ -135,7 +130,6 @@ fn centrality_using_betweenness_selects_that_algorithm() {
     for leaf in &leaves {
         make_edge(&rt, "g", &hub, leaf);
     }
-
     let view = run_view(&rt, "SELECT * FROM g.centrality");
     assert_eq!(view.columns, vec!["node_id", "score"]);
     let scores: BTreeMap<String, f64> = view
@@ -154,9 +148,7 @@ fn analytics_views_never_appear_in_show_collections() {
     let db = PersistentDbPath::new("issue_800_show_collections");
     let rt = db.open_runtime();
     rt.exec(CREATE_FULL);
-
     let view_names = ["g.communities", "g.components", "g.centrality"];
-
     for sql in ["SHOW COLLECTIONS", "SHOW COLLECTIONS INCLUDING INTERNAL"] {
         let result = rt.exec(sql);
         let names: BTreeSet<String> = result
@@ -181,7 +173,6 @@ fn undeclared_output_is_a_clear_error() {
     let rt = db.open_runtime();
     rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
     make_node(&rt, "g", "x");
-
     let err = rt.exec_err("SELECT * FROM g.communities");
     let message = format!("{err:?}");
     assert!(message.contains("not enabled"));

@@ -204,11 +204,9 @@ pub fn plan_manual_strict_recovery(
     if let Some(desired_id) = desired_successor_id {
         validate_desired_successor_in_spec(desired_id, target_spec)?;
     }
-
     let probe_targets = collect_eligible_remote_targets(spec, joint_new_spec)?;
     let (probed_nodes, unreachable_nodes) =
         probe_eligible_remotes(range_id, old_epoch, &probe_targets, client)?;
-
     let reachable_ids: BTreeSet<String> = probed_nodes
         .iter()
         .map(|probe| probe.node_id.clone())
@@ -218,12 +216,10 @@ pub fn plan_manual_strict_recovery(
         Some(new_spec) => Some(check_spec_recovery_quorum(new_spec, &reachable_ids)?),
         None => None,
     };
-
     verify_no_conflicting_tail_hashes(&probed_nodes)?;
     let successor = select_successor(target_spec, desired_successor_id, &probed_nodes)?;
     let highest = select_highest_donor(&probed_nodes, &successor.node_id);
     verify_highest_covers_known_committed(&probed_nodes, highest)?;
-
     let tail_copy_needed = build_tail_copy_directive(highest, successor);
     let highest_term = highest.term;
     let highest_lsn = highest.durable_lsn;
@@ -234,7 +230,6 @@ pub fn plan_manual_strict_recovery(
         .iter()
         .map(|probe| probe.node_id.clone())
         .collect();
-
     let epoch_seal = EpochSeal {
         range_id,
         old_epoch,
@@ -246,7 +241,6 @@ pub fn plan_manual_strict_recovery(
         successor_node_id: successor.node_id.clone(),
         participating_nodes,
     };
-
     let evidence = RecoveryEvidence {
         probed_nodes,
         unreachable_nodes,
@@ -259,7 +253,6 @@ pub fn plan_manual_strict_recovery(
         joint_new_quorum_reached,
         recovery_quorum_satisfied: true,
     };
-
     assert_eq!(
         epoch_seal.new_epoch,
         old_epoch + 1,
@@ -287,7 +280,6 @@ pub fn plan_manual_strict_recovery(
             "invariant: successor without tail copy must have applied sealed LSN"
         );
     }
-
     Ok(ManualRecoveryPlan {
         epoch_seal,
         tail_copy_needed,
@@ -390,7 +382,6 @@ fn probe_eligible_remotes(
 ) -> Result<(Vec<ReplicaCursorProbe>, Vec<UnreachableReplica>), ManualRecoveryRejection> {
     let mut probed = Vec::with_capacity(targets.len());
     let mut unreachable = Vec::new();
-
     for (expected_node_id, expected_region) in targets {
         match client.probe_replica(expected_node_id, range_id) {
             Err(reason) => unreachable.push(UnreachableReplica {
@@ -449,7 +440,6 @@ fn probe_eligible_remotes(
             }
         }
     }
-
     Ok((probed, unreachable))
 }
 
@@ -511,7 +501,6 @@ fn select_successor<'a>(
         .into_iter()
         .map(|replica| replica.node_id.as_str())
         .collect();
-
     if let Some(desired_id) = desired_successor_id {
         return probed
             .iter()
@@ -521,7 +510,6 @@ fn select_successor<'a>(
                 reason: "desired successor is unreachable or not FullDurable".to_owned(),
             });
     }
-
     probed
         .iter()
         .filter(|probe| target_eligible.contains(probe.node_id.as_str()))
@@ -614,28 +602,23 @@ mod tests {
         ReplicaDescriptor, WriteAckProgress, WriteDurabilityDecision,
     };
     use super::*;
-
     struct MockProbeClient {
         responses: BTreeMap<String, Result<ReplicaCursorProbe, String>>,
     }
-
     impl MockProbeClient {
         fn new() -> Self {
             Self {
                 responses: BTreeMap::new(),
             }
         }
-
         fn insert_ok(&mut self, probe: ReplicaCursorProbe) {
             self.responses.insert(probe.node_id.clone(), Ok(probe));
         }
-
         fn insert_err(&mut self, node_id: &str, err: &str) {
             self.responses
                 .insert(node_id.to_owned(), Err(err.to_owned()));
         }
     }
-
     impl RecoveryProbeClient for MockProbeClient {
         fn probe_replica(
             &self,
@@ -648,11 +631,9 @@ mod tests {
                 .unwrap_or_else(|| Err(format!("node {node_id} unreachable")))
         }
     }
-
     fn hash_for_lsn(lsn: u64) -> [u8; 32] {
         *blake3::hash(&lsn.to_le_bytes()).as_bytes()
     }
-
     fn three_region_spec() -> StrictQuorumSpec {
         StrictQuorumSpec {
             owner_id: "a1".to_owned(),
@@ -670,7 +651,6 @@ mod tests {
             remote_recovery_quorum_min: 2,
         }
     }
-
     fn probe(
         node_id: &str,
         region: &str,
@@ -693,7 +673,6 @@ mod tests {
             gap_free: true,
         }
     }
-
     #[test]
     fn adr0089_exact_a_dead_b_42_c_41_emits_tail_copy_and_epoch_seal() {
         let spec = three_region_spec();
@@ -716,9 +695,7 @@ mod tests {
             41,
             41,
         ));
-
         let plan = plan_manual_strict_recovery(10, 3, &spec, None, Some("c1"), &client).expect("");
-
         assert_eq!(plan.epoch_seal.range_id, 10);
         assert_eq!(plan.epoch_seal.old_epoch, 3);
         assert_eq!(plan.epoch_seal.new_epoch, 4);
@@ -767,7 +744,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn hidden_covering_mirror_control_refuses_to_serve_stale_41() {
         let spec = three_region_spec();
@@ -782,7 +758,6 @@ mod tests {
             41,
             41,
         ));
-
         let rejection = plan_manual_strict_recovery(10, 3, &spec, None, Some("c1"), &client)
             .expect_err("invariant: missing covering mirror b1 must fail closed");
         assert_eq!(
@@ -794,7 +769,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn witness_archive_and_in_memory_probes_are_ignored_and_cannot_satisfy_quorum() {
         let spec = three_region_spec();
@@ -816,7 +790,6 @@ mod tests {
                 41,
                 41,
             ));
-
             let rejection = plan_manual_strict_recovery(10, 3, &spec, None, Some("c1"), &client)
                 .expect_err("invariant: ineligible probe must not count toward recovery quorum");
             assert_eq!(
@@ -844,7 +817,6 @@ mod tests {
             ManualRecoveryRejection::IneligibleSuccessor { node_id, .. } if node_id == "w1"
         ));
     }
-
     #[test]
     fn conflicting_tail_hash_gap_and_epoch_mismatch_fail_closed() {
         let spec = three_region_spec();
@@ -871,7 +843,6 @@ mod tests {
         c_probe.tail_hash_blake3 = *blake3::hash(b"branch-c").as_bytes();
         conflict_client.insert_ok(b_probe.clone());
         conflict_client.insert_ok(c_probe.clone());
-
         assert_eq!(
             plan_manual_strict_recovery(10, 3, &spec, None, None, &conflict_client),
             Err(ManualRecoveryRejection::ConflictingTailHash {
@@ -938,7 +909,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn joint_membership_manual_recovery_requires_both_old_and_new_recovery_quorums() {
         let old_spec = three_region_spec();
@@ -1012,7 +982,6 @@ mod tests {
             })
         );
     }
-
     #[derive(Clone)]
     struct SimWalRecord {
         lsn: u64,
@@ -1021,7 +990,6 @@ mod tests {
         encoded_op_dedup: Vec<u8>,
         chained_tail_hash: [u8; 32],
     }
-
     struct SimNode {
         node_id: String,
         region: String,
@@ -1036,7 +1004,6 @@ mod tests {
         alive: bool,
         reachable_for_recovery: bool,
     }
-
     impl SimNode {
         fn new(node_id: &str, region: &str, durability_class: ReplicaDurabilityClass) -> Self {
             Self {
@@ -1054,13 +1021,11 @@ mod tests {
                 reachable_for_recovery: true,
             }
         }
-
         fn tail_hash(&self) -> [u8; 32] {
             self.wal
                 .last()
                 .map_or([0u8; 32], |entry| entry.chained_tail_hash)
         }
-
         fn append_durable_and_apply(&mut self, entry: SimWalRecord) {
             assert_eq!(entry.lsn, self.durable_lsn + 1);
             let op_rec = decode_record(&entry.encoded_op_dedup).expect("");
@@ -1070,7 +1035,6 @@ mod tests {
             self.term = entry.term;
             self.wal.push(entry);
         }
-
         fn cursor_probe(&self) -> ReplicaCursorProbe {
             ReplicaCursorProbe {
                 node_id: self.node_id.clone(),
@@ -1086,11 +1050,9 @@ mod tests {
             }
         }
     }
-
     struct SimCluster {
         nodes: BTreeMap<String, SimNode>,
     }
-
     impl SimCluster {
         fn new_three_region_with_witness() -> Self {
             let mut nodes = BTreeMap::new();
@@ -1106,15 +1068,12 @@ mod tests {
             }
             Self { nodes }
         }
-
         fn node(&self, id: &str) -> &SimNode {
             self.nodes.get(id).expect("")
         }
-
         fn node_mut(&mut self, id: &str) -> &mut SimNode {
             self.nodes.get_mut(id).expect("")
         }
-
         fn replicate_and_evaluate(
             &mut self,
             spec: &StrictQuorumSpec,
@@ -1142,7 +1101,6 @@ mod tests {
             }
             ack.evaluate()
         }
-
         fn apply_tail_copy_and_seal(&mut self, plan: &ManualRecoveryPlan) {
             if let Some(tail_copy) = &plan.tail_copy_needed {
                 let copied_entries: Vec<SimWalRecord> = self
@@ -1161,7 +1119,6 @@ mod tests {
             successor.epoch = plan.epoch_seal.new_epoch;
             successor.known_committed_lsn = plan.epoch_seal.sealed_lsn;
         }
-
         fn make_wal_entry(
             &self,
             owner_id: &str,
@@ -1199,7 +1156,6 @@ mod tests {
             }
         }
     }
-
     impl RecoveryProbeClient for SimCluster {
         fn probe_replica(
             &self,
@@ -1216,7 +1172,6 @@ mod tests {
             Ok(node.cursor_probe())
         }
     }
-
     #[test]
     fn manual_recovery_discovers_committed_prefix_after_owner_region_kill_and_wan_cut() {
         let mut spec = three_region_spec();
@@ -1226,7 +1181,6 @@ mod tests {
             ReplicaDurabilityClass::Witness,
         ));
         assert_eq!(spec.validate(), Ok(()));
-
         let mut sim = SimCluster::new_three_region_with_witness();
         let d1 = sim.replicate_and_evaluate(
             &spec,
@@ -1301,7 +1255,6 @@ mod tests {
                 .expect(""),
             OpDedupLookup::HitCompleted(outcome) if outcome.applied_lsn == 1
         ));
-
         let op2_id = OperationId::new("op-2", 10_100).expect("");
         let op2_fp = compute_request_fingerprint("ledger", 1, b"debit:-40");
         assert!(matches!(
@@ -1311,7 +1264,6 @@ mod tests {
                 .expect(""),
             OpDedupLookup::HitCompleted(outcome) if outcome.applied_lsn == 2
         ));
-
         let op2_tampered_fp = compute_request_fingerprint("ledger", 1, b"debit:-999");
         assert!(matches!(
             successor
@@ -1320,7 +1272,6 @@ mod tests {
                 .expect(""),
             OpDedupLookup::PayloadMismatch { .. }
         ));
-
         let op3_id = OperationId::new("op-3", 10_200).expect("");
         let op3_fp = compute_request_fingerprint("ledger", 1, b"debit:-25");
         assert_eq!(

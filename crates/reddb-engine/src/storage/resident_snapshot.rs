@@ -22,7 +22,6 @@ impl ResidentStore {
         self.try_excluded_graph_ids(pending_versions, excluded_xids, false)
             .expect("resident projection does not read pages")
     }
-
     pub fn collections_referencing_excluded(
         &self,
         hidden: &HashSet<EntityId>,
@@ -48,7 +47,6 @@ impl ResidentStore {
         }
         referencing
     }
-
     fn try_excluded_graph_ids(
         &self,
         pending_versions: &HashSet<EntityId>,
@@ -77,7 +75,6 @@ impl ResidentStore {
         }
         Ok(hidden)
     }
-
     pub fn from_snapshot(
         bytes: &[u8],
         manager_config: &ManagerConfig,
@@ -147,11 +144,9 @@ impl ResidentStore {
             fn accepts_precompacted_rows(&self) -> bool {
                 true
             }
-
             fn collection(&mut self, name: &str) -> Result<(), String> {
                 self.collection_with_count(name, 1)
             }
-
             fn collection_with_count(
                 &mut self,
                 name: &str,
@@ -183,13 +178,11 @@ impl ResidentStore {
                 self.max_seq_id = 0;
                 Ok(())
             }
-
             fn declared_schema(&mut self, _collection: &str, schema: std::sync::Arc<Vec<String>>) {
                 if let Some(manager) = self.manager.as_ref() {
                     manager.set_column_schema_if_empty_arc(schema);
                 }
             }
-
             fn entity(
                 &mut self,
                 _collection: &str,
@@ -234,17 +227,14 @@ impl ResidentStore {
                 }
                 Ok(())
             }
-
             fn finish_collection(&mut self, _name: &str) -> Result<(), String> {
                 self.flush_current_collection()
             }
-
             fn verified_uuid_table(&mut self, name: &str, signature: [u8; 32]) {
                 if let Some(manager) = self.store.get_collection(name) {
                     manager.remember_verified_uuid(signature);
                 }
             }
-
             fn cross_ref(
                 &mut self,
                 cross_ref: reddb_file::NativeDumpCrossRef,
@@ -256,7 +246,6 @@ impl ResidentStore {
                 );
                 Ok(())
             }
-
             fn auxiliary(&mut self, bytes: &[u8]) -> Result<(), String> {
                 let bytes = crate::catalog::codec::canonicalize_snapshot_contracts(bytes)
                     .map_err(|err| err.to_string())?;
@@ -264,7 +253,6 @@ impl ResidentStore {
                 Ok(())
             }
         }
-
         let store = Self::new();
         let version = visit_snapshot(
             bytes,
@@ -288,7 +276,6 @@ impl ResidentStore {
         );
         Ok((store, version))
     }
-
     fn restore_snapshot_cross_ref(
         &self,
         cross_ref: reddb_file::NativeDumpCrossRef,
@@ -393,7 +380,6 @@ impl ResidentStore {
         ));
         let collections = self.collections.read();
         reddb_file::encode_native_dump_count(&mut buf, collections.len() as u32);
-
         let fv = reddb_file::STORE_VERSION_CURRENT;
         let mut compact = false;
         let mut verified = std::collections::BTreeMap::new();
@@ -476,7 +462,6 @@ impl ResidentStore {
             })
             .sum();
         reddb_file::encode_native_dump_count(&mut buf, total_refs as u32);
-
         let mut ordered_refs: Vec<_> = cross_refs.iter().collect();
         ordered_refs.sort_unstable_by_key(|(source, _)| source.raw());
         for (source_id, refs) in ordered_refs {
@@ -500,10 +485,8 @@ impl ResidentStore {
             let aux = self.aux_metadata.read();
             reddb_file::encode_native_dump_entity_record(&mut buf, auxiliary.unwrap_or(&aux));
         }
-
         reddb_file::native_resume::encode_verified_uuid_tables(&mut buf, &verified);
         before_footer();
-
         let envelope = if self.foreign_keys_required.load(Ordering::Acquire) {
             reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
         } else if compact {
@@ -522,7 +505,6 @@ impl ResidentStore {
 mod tests {
     use super::*;
     use reddb_types::Value;
-
     #[test]
     fn hidden_graph_records_are_found_in_growing_and_sealed_segments_of_any_collection() {
         const OPEN: u64 = 77;
@@ -548,18 +530,15 @@ mod tests {
             node(6, OPEN),
         ])
         .expect("");
-
         let hidden = store.snapshot_excluded_graph_ids(&HashSet::new(), &HashSet::from([OPEN]));
         assert_eq!(hidden, [2, 4, 6].map(EntityId::new).into());
         let pending = HashSet::from([EntityId::new(3)]);
         let hidden = store.snapshot_excluded_graph_ids(&pending, &HashSet::new());
         assert_eq!(hidden, HashSet::from([EntityId::new(3)]));
     }
-
     #[test]
     fn restore_merges_inline_and_trailing_references_without_duplicating_reverse_links() {
         use super::super::entity::CrossRef;
-
         let store = ResidentStore::new();
         let config = ManagerConfig::default();
         let source = EntityId::new(1);
@@ -598,7 +577,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn snapshot_is_stable_after_restoring_collections_and_sealed_rows() {
         let store = ResidentStore::new();
@@ -644,14 +622,12 @@ mod tests {
             assert_eq!(encode(&restored), canonical);
         }
     }
-
     #[test]
     fn b72c_snapshot_restore_aligns_declared_schema_preserves_xid_ttl_and_system_named_rows() {
         use crate::catalog::{CollectionContract, CollectionModel, DeclaredColumnContract};
         use crate::storage::entity::RowData;
         use crate::storage::metadata::MetadataValue;
         use std::sync::Arc;
-
         let store = ResidentStore::new();
         let config = ManagerConfig::default();
         let declared = Arc::new(vec![
@@ -696,7 +672,6 @@ mod tests {
         });
         cfg_entity.ensure_table_logical_id();
         sys.insert(cfg_entity).expect("");
-
         let contract = CollectionContract {
             name: "bench".to_owned(),
             description: None,
@@ -742,10 +717,8 @@ mod tests {
         };
         let aux = crate::catalog::codec::serialize_collection_contracts(&[contract]);
         store.set_aux_metadata(aux);
-
         let bytes = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
         let (restored, _) = ResidentStore::from_snapshot(&bytes, &config, true, 16).expect("");
-
         let restored_bench = restored.get_collection("bench").expect("");
         assert_eq!(restored_bench.count(), ids.len());
         assert_eq!(restored_bench.resident_max_xid(), 77_777);
@@ -764,7 +737,6 @@ mod tests {
             assert_eq!(row.columns[0], Value::Integer(id as i64));
             assert_eq!(row.columns[3], Value::text(format!("note-{id}")));
         }
-
         let restored_sys = restored.get_collection("red.config").expect("");
         let sys_row = restored_sys.get(EntityId::new(500)).expect("");
         assert!(sys_row.data.as_row().expect("").named.is_some());
@@ -776,7 +748,6 @@ mod tests {
             restored_bytes
         );
     }
-
     #[test]
     fn b72c_snapshot_restore_rejects_corrupt_bytes_and_duplicate_entity_ids() {
         let store = ResidentStore::new();

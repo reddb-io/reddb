@@ -14,14 +14,12 @@ impl UnionFind {
             rank: HashMap::new(),
         }
     }
-
     pub fn make_set(&mut self, x: &str) {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.parent.entry(x.to_string()) {
             slot.insert(x.to_string());
             self.rank.insert(x.to_string(), 0);
         }
     }
-
     pub fn find(&mut self, x: &str) -> String {
         let parent = self.parent.get(x).cloned().unwrap_or_else(|| x.to_string());
         if parent != x {
@@ -32,15 +30,12 @@ impl UnionFind {
             x.to_string()
         }
     }
-
     pub fn union(&mut self, x: &str, y: &str) {
         let root_x = self.find(x);
         let root_y = self.find(y);
-
         if root_x == root_y {
             return;
         }
-
         let rank_x = *self.rank.get(&root_x).unwrap_or(&0);
         let rank_y = *self.rank.get(&root_y).unwrap_or(&0);
         if rank_x < rank_y {
@@ -73,14 +68,12 @@ impl ComponentsResult {
     pub fn largest(&self) -> Option<&Component> {
         self.components.first()
     }
-
     pub fn filter_by_size(&self, min_size: usize) -> Vec<&Component> {
         self.components
             .iter()
             .filter(|c| c.size >= min_size)
             .collect()
     }
-
     pub fn component_of(&self, node_id: &str) -> Option<&Component> {
         self.components
             .iter()
@@ -112,7 +105,6 @@ impl ConnectedComponents {
             })
             .collect();
         components.sort_by_key(|b| std::cmp::Reverse(b.size));
-
         let count = components.len();
         ComponentsResult { components, count }
     }

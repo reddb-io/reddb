@@ -25,7 +25,6 @@ fn write_self_signed(dir: &std::path::Path) -> (PathBuf, PathBuf, Vec<u8>) {
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
     let cert_der = cert.der().to_vec();
-
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     std::fs::write(&cert_path, &cert_pem).unwrap();
@@ -143,12 +142,10 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
     let (_dir, tls_cfg, cert_der) = build_tls_config("cross");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-cross");
     let server = RedDBServer::new(runtime).with_http_limiter_cap(cap);
-
     let clear_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let clear_addr = clear_listener.local_addr().unwrap().to_string();
     let tls_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let tls_addr = tls_listener.local_addr().unwrap().to_string();
-
     let s1 = server.clone();
     thread::spawn(move || {
         let _ = s1.serve_on(clear_listener);
@@ -193,11 +190,9 @@ fn tls_handler_deadline_emits_503_then_recovers() {
     let handler_timeout = Duration::from_secs(2);
     let inject_ms: u64 = 6_000;
     let drain_guard = Duration::from_secs(30);
-
     let (_dir, tls_cfg, cert_der) = build_tls_config("deadline");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-deadline");
     let server = RedDBServer::new(runtime).with_handler_timeout(handler_timeout);
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
@@ -206,12 +201,9 @@ fn tls_handler_deadline_emits_503_then_recovers() {
         let _ = server_clone.serve_tls_on(listener, cfg_arc);
     });
     thread::sleep(Duration::from_millis(100));
-
     server.set_test_slow_inject_ms(inject_ms);
-
     let client_cfg = client_config_trusting(&cert_der);
     let (body, elapsed) = timed_tls_get(&addr, Arc::clone(&client_cfg), "/__test/timed-out-query");
-
     assert!(body.starts_with("HTTP/1.1 503"));
     let body_lower = body.to_ascii_lowercase();
     assert!(body_lower.contains("connection: close"));
@@ -233,12 +225,10 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
     let (_dir, tls_cfg, cert_der) = build_tls_config("mixed");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-mixed");
     let server = RedDBServer::new(runtime).with_http_limiter_cap(cap);
-
     let clear_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let clear_addr = clear_listener.local_addr().unwrap().to_string();
     let tls_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let tls_addr = tls_listener.local_addr().unwrap().to_string();
-
     let s1 = server.clone();
     thread::spawn(move || {
         let _ = s1.serve_on(clear_listener);
@@ -249,7 +239,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
         let _ = s2.serve_tls_on(tls_listener, cfg_arc);
     });
     thread::sleep(Duration::from_millis(120));
-
     let client_cfg = client_config_trusting(&cert_der);
     server.set_test_slow_inject_ms(u64::MAX);
     let hold_https = spawn_tls_get(

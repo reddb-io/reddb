@@ -295,7 +295,6 @@ fn infer_comparisons(
 mod tests {
     use super::*;
     use reddb_rql::modes::parse_multi;
-
     #[test]
     fn describe_single_table_parameters_preserves_declared_types() {
         let runtime = RedDBRuntime::mem();

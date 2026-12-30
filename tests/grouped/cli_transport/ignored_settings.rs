@@ -80,12 +80,10 @@ fn the_configuration_file_counts_on_the_first_start() {
         std::fs::write(&file, text).expect("");
     };
     let is_json = |log: &str| log.lines().any(|line| line.starts_with('{'));
-
     write("json", 901);
     let log = log_until(&data, &[("REDDB_CONFIG_FILE", path)], READY);
     assert!(is_json(&log));
     assert!(!log.contains("they win"));
-
     write("pretty", 902);
     let log = log_until(&data, &[("REDDB_CONFIG_FILE", path)], READY);
     assert!(is_json(&log));

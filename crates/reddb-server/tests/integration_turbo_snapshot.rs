@@ -44,7 +44,6 @@ fn standard_layout_keeps_turbo_snapshot_inside_database() {
     let dir = db_dir("standard-writes");
     let path = dir.path().join("data.rdb");
     let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_snap").expect("");
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
@@ -57,7 +56,6 @@ fn standard_layout_keeps_turbo_snapshot_inside_database() {
         rt.exec("VECTOR SEARCH turbo_snap SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("");
     }
-
     assert!(!snap.exists());
 }
 
@@ -65,12 +63,10 @@ fn standard_layout_keeps_turbo_snapshot_inside_database() {
 fn minimal_layout_writes_no_tv_snapshot() {
     let dir = db_dir("minimal-omits");
     let path = dir.path().join("data.rdb");
-
     let standard_path =
         snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_min").expect("");
     let minimal_path = snapshot_path_for(dir.path(), StorageLayout::Minimal, "turbo_min");
     assert!(minimal_path.is_none());
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Minimal),
@@ -83,7 +79,6 @@ fn minimal_layout_writes_no_tv_snapshot() {
         rt.exec("VECTOR SEARCH turbo_min SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("");
     }
-
     assert!(!standard_path.exists());
 }
 
@@ -93,7 +88,6 @@ fn turbo_vectors_recover_without_external_snapshot() {
     let path = dir.path().join("data.rdb");
     let n = BLOCK_LANES + 5;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
@@ -106,10 +100,8 @@ fn turbo_vectors_recover_without_external_snapshot() {
         rt.exec("VECTOR SEARCH turbo_del SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("");
     }
-
     let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_del").unwrap();
     assert!(!snap.exists());
-
     let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
     )
@@ -131,7 +123,6 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
     let path = dir.path().join("data.rdb");
     let n = BLOCK_LANES + 2;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
@@ -144,12 +135,10 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
         rt.exec("VECTOR SEARCH turbo_corrupt SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("");
     }
-
     let snap = snapshot_path_for(dir.path(), StorageLayout::Standard, "turbo_corrupt").unwrap();
     assert!(!snap.exists());
     std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
     std::fs::write(&snap, b"corrupt legacy turbo snapshot").unwrap();
-
     let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
     )

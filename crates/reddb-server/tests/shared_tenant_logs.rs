@@ -46,7 +46,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         write_log_events(&server, &globex, "globex", &[1, 2, 3]);
         assert_packed_log_queries(&server, &acme, "acme", &[1, 2, 3]);
         assert_packed_log_queries(&server, &globex, "globex", &[1, 2, 3]);
-
         primary.exec(
             "CREATE HYPERTABLE machine_events TIME_COLUMN happened_at CHUNK_INTERVAL '1h' NO COLUMNAR"
         );
@@ -69,7 +68,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         assert_packed_blocks(&primary, "shared_logs", 6, 2);
         return;
     }
-
     let dir = tempfile::tempdir().expect("");
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
@@ -82,7 +80,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         .status()
         .expect("");
     assert!(writer.success());
-
     let primary = RedDBRuntime::with_options(primary_options(&primary_path)).expect("");
     assert_packed_blocks(&primary, "shared_logs", 6, 2);
     assert_packed_blocks(&primary, "machine_events", 6, 2);
@@ -103,7 +100,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
         details,
         (1..=3).map(|n| log_text("machine", n)).collect::<Vec<_>>()
     );
-
     let server = RedDBServer::new(primary.clone()).with_auth(Arc::clone(&auth));
     assert_packed_log_queries(&server, &acme, "acme", &[1, 2, 3]);
     assert_packed_log_queries(&server, &globex, "globex", &[1, 2, 3]);
@@ -127,7 +123,6 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
     let replica_http = RedDBServer::new(replica.clone()).with_auth(auth);
     assert_packed_log_queries(&replica_http, &acme, "acme", &[1, 2, 3]);
     assert_packed_log_queries(&replica_http, &globex, "globex", &[1, 2, 3]);
-
     write_log_events(&server, &acme, "acme", &[4]);
     let sent = primary.primary_replication().expect("");
     sent.sync_durable_projections().expect("");
@@ -202,7 +197,6 @@ fn assert_packed_log_queries(server: &RedDBServer, token: &str, tenant: &str, ex
 
 fn assert_packed_blocks(runtime: &RedDBRuntime, collection: &str, rows: usize, blocks: usize) {
     use reddb_file::btree_value_layout::SEALED_SERIES_MAGIC;
-
     let store = runtime.db().store();
     let pager = store.pager().expect("");
     let catalog = pager.read_manifest_page().expect("");
@@ -275,7 +269,6 @@ fn verify_shared_logs(schema_in_backup: bool) {
         assert!(replica.db().store().get_collection("shared_logs").is_none());
         install_schema();
     }
-
     let (auth, [acme, globex]) = log_auth();
     let primary_http = RedDBServer::new(primary.clone()).with_auth(Arc::clone(&auth));
     assert_query_status(
@@ -300,7 +293,6 @@ fn verify_shared_logs(schema_in_backup: bool) {
     );
     assert!((400..500).contains(&status));
     assert_isolated(&primary_http, &acme, &globex);
-
     primary.flush().expect("");
     let applier = LogicalChangeApplier::new(checkpoint_lsn);
     for (_, data) in LogicalWalSpool::open(&primary_path)

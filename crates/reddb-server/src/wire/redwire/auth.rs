@@ -138,17 +138,13 @@ pub fn parse_jwt(token: &str) -> Result<crate::auth::oauth::DecodedJwt, String> 
         base64_url_decode(parts[1]).ok_or_else(|| "payload is not valid base64url".to_string())?;
     let signature = base64_url_decode(parts[2])
         .ok_or_else(|| "signature is not valid base64url".to_string())?;
-
     let header_json: JsonValue =
         serde_json::from_slice(&header_bytes).map_err(|e| format!("header JSON: {e}"))?;
     let payload_json: JsonValue =
         serde_json::from_slice(&payload_bytes).map_err(|e| format!("payload JSON: {e}"))?;
-
     let header = jwt_header_from(&header_json)?;
     let claims = jwt_claims_from(&payload_json);
-
     let signing_input = format!("{}.{}", parts[0], parts[1]).into_bytes();
-
     Ok(crate::auth::oauth::DecodedJwt {
         header,
         claims,
@@ -274,7 +270,6 @@ fn new_session_id() -> String {
 mod tests {
     use super::*;
     use reddb_wire::redwire::handshake::{build_hello_ack, Hello};
-
     #[test]
     fn hello_round_trip() {
         let payload = br#"{"versions":[1],"auth_methods":["bearer","anonymous"],"features":3,"client_name":"reddb-rs/0.1"}"#;
@@ -284,56 +279,47 @@ mod tests {
         assert_eq!(h.features, 3);
         assert_eq!(h.client_name.as_deref(), Some("reddb-rs/0.1"));
     }
-
     #[test]
     fn hello_rejects_empty_methods() {
         let payload = br#"{"versions":[1],"auth_methods":[]}"#;
         assert!(Hello::from_payload(payload).is_err());
     }
-
     #[test]
     fn pick_auth_prefers_anonymous_when_server_has_no_auth_store() {
         let pref = vec!["anonymous".to_string(), "bearer".to_string()];
         assert_eq!(pick_auth_method(&pref, true), Some("anonymous"));
     }
-
     #[test]
     fn pick_auth_picks_bearer_when_anonymous_blocked() {
         let pref = vec!["anonymous".to_string(), "bearer".to_string()];
         assert_eq!(pick_auth_method(&pref, false), Some("bearer"));
     }
-
     #[test]
     fn pick_auth_skips_anonymous_when_server_blocks_it() {
         let pref = vec!["anonymous".to_string()];
         assert_eq!(pick_auth_method(&pref, false), None);
     }
-
     #[test]
     fn pick_auth_returns_none_when_nothing_overlaps() {
         let pref = vec!["kerberos".to_string(), "future-method".to_string()];
         assert_eq!(pick_auth_method(&pref, true), None);
     }
-
     #[test]
     fn anonymous_validates_only_when_store_disabled() {
         let outcome = validate_auth_response("anonymous", &[], None);
         assert!(matches!(outcome, AuthOutcome::Authenticated { .. }));
     }
-
     #[test]
     fn bearer_without_store_refuses() {
         let outcome = validate_auth_response("bearer", br#"{"token":"x"}"#, None);
         assert!(matches!(outcome, AuthOutcome::Refused(_)));
     }
-
     #[test]
     fn hello_ack_omits_topology_field_when_caller_passes_none() {
         let bytes = build_hello_ack(1, "bearer", 0, None);
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(!s.contains("\"topology\""));
     }
-
     #[test]
     fn hello_ack_embeds_topology_field_when_caller_passes_payload() {
         let topo = reddb_wire::topology::Topology {

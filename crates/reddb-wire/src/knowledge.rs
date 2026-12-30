@@ -104,7 +104,6 @@ fn push_topologies(out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn supported_scheme_examples_parse() {
         for scheme in SUPPORTED_SCHEMES {
@@ -112,7 +111,6 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{} {err}", scheme.uri_prefix()));
         }
     }
-
     #[test]
     fn reference_lists_supported_schemes_from_connection_layer() {
         let markdown = connection_reference_markdown();
@@ -121,7 +119,6 @@ mod tests {
             assert!(markdown.contains(&needle));
         }
     }
-
     #[test]
     fn reference_covers_principal_transport_and_topologies() {
         let markdown = connection_reference_markdown();
@@ -131,7 +128,6 @@ mod tests {
             assert!(markdown.contains(topology.name));
         }
     }
-
     #[test]
     fn llms_section_wraps_reference() {
         let section = connection_llms_section();

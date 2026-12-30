@@ -38,12 +38,10 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         );
-
         crate::bail_if!(
             !self.consume_ident_ci("CONFIG")?,
             ParseError::expected(vec!["CONFIG"], self.peek(), self.position(),)
         );
-
         let collection = self.parse_config_collection_name()?;
         let key = if operation == "LIST"
             || (operation == "WATCH"
@@ -55,7 +53,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         match operation.as_str() {
             "PUT" => {
                 let key = key.ok_or_else(|| {
@@ -190,14 +187,12 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn consume_config_tail(&mut self) -> Result<(), ParseError> {
         while !matches!(self.peek(), Token::Eof) {
             self.advance()?;
         }
         Ok(())
     }
-
     pub(crate) fn parse_config_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
         crate::bail_if!(
             !self.consume_ident_ci("CONFIG")?,
@@ -212,7 +207,6 @@ impl<'a> Parser<'a> {
             offset,
         }))
     }
-
     pub(crate) fn parse_config_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
         crate::bail_if!(
             !self.consume_ident_ci("CONFIG")?,
@@ -240,7 +234,6 @@ impl<'a> Parser<'a> {
             from_lsn,
         }))
     }
-
     fn parse_config_list_tail(
         &mut self,
     ) -> Result<(Option<String>, Option<usize>, usize), ParseError> {
@@ -260,13 +253,11 @@ impl<'a> Parser<'a> {
         }
         Ok((prefix, limit, offset))
     }
-
     fn parse_config_collection_name(&mut self) -> Result<String, ParseError> {
         let name = self.collection_name_segment(true)?;
         self.finish_collection_name(name, false)
             .map(|name| name.to_ascii_lowercase())
     }
-
     fn parse_optional_config_tags(&mut self) -> Result<Vec<String>, ParseError> {
         if self.consume_ident_ci("TAGS")? {
             self.parse_kv_tag_list()
@@ -274,7 +265,6 @@ impl<'a> Parser<'a> {
             Ok(Vec::new())
         }
     }
-
     fn parse_config_value_type(&mut self) -> Result<Option<ConfigValueType>, ParseError> {
         let has_with = self.consume(&Token::With)?;
         let has_type = self.consume_ident_ci("TYPE")?;
@@ -306,12 +296,10 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
     use reddb_types::types::Value;
-
     fn expr(input: &str) -> Result<QueryExpr, ParseError> {
         let mut parser = Parser::new(input)?;
         parser.parse_config_command()
     }
-
     #[test]
     fn config_command_covers_dotted_collections_and_schema_type_forms() {
         let QueryExpr::ConfigCommand(ConfigCommand::Put {
@@ -329,7 +317,6 @@ mod tests {
         assert_eq!(value, Value::text("on"));
         assert_eq!(value_type, Some(ConfigValueType::String));
         assert_eq!(tags, vec!["scope:prod".to_string()]);
-
         let QueryExpr::ConfigCommand(ConfigCommand::Rotate {
             collection,
             key,
@@ -343,7 +330,6 @@ mod tests {
         assert_eq!(key, "feature");
         assert_eq!(value_type, Some(ConfigValueType::Bool));
     }
-
     #[test]
     fn config_list_watch_and_invalid_operations_cover_optional_branches() {
         assert!(matches!(
@@ -381,7 +367,6 @@ mod tests {
             }) if operation == "DECR" && collection == "app" && key == "counter"
         ));
     }
-
     #[test]
     fn config_errors_are_reported_before_construction() {
         for sql in [

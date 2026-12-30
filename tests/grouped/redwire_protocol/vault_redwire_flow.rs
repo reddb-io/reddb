@@ -82,7 +82,6 @@ impl Server {
             listener,
         }
     }
-
     async fn connect(&self, authentication: Auth) -> RedWireClient {
         timeout(
             REQUEST_TIMEOUT,
@@ -95,7 +94,6 @@ impl Server {
         .expect("")
         .expect("")
     }
-
     async fn admin(&self) -> RedWireClient {
         self.connect(Auth::Basic {
             user: "admin".into(),
@@ -103,7 +101,6 @@ impl Server {
         })
         .await
     }
-
     async fn tenant_client(&self, tenant: &str, username: &str) -> RedWireClient {
         let session = self
             .auth
@@ -113,7 +110,6 @@ impl Server {
             .expect("");
         self.connect(Auth::Bearer(session.token)).await
     }
-
     async fn wait_for_connections(&self, count: usize) {
         timeout(REQUEST_TIMEOUT, async {
             loop {
@@ -132,7 +128,6 @@ impl Server {
         .await
         .expect("");
     }
-
     async fn stop(mut self) {
         self.wait_for_connections(0).await;
         self.listener.abort();
@@ -490,7 +485,6 @@ async fn wire_admission_preserves_capacity_without_consuming_embedded_pool_slots
 async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() {
     use std::io::Write;
     use std::process::{Command, Stdio};
-
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("password.rdb");
     let mut bootstrap = Command::new(env!("CARGO_BIN_EXE_red"))
@@ -538,7 +532,6 @@ async fn cli_bootstrap_password_sealed_restart_and_unlocked_client_round_trip() 
     );
     admin.close().await.expect("");
     server.stop().await;
-
     let sealed = Server::start(&path, false).await;
     let mut anonymous = sealed.connect(Auth::Anonymous).await;
     assert_eq!(

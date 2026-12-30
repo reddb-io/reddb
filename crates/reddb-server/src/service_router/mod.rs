@@ -34,7 +34,6 @@ pub(crate) async fn serve_tcp_router(
         grpc_server,
         wire_runtime,
     } = config;
-
     listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(listener)?;
     tracing::info!(
@@ -49,7 +48,6 @@ pub(crate) async fn serve_tcp_router(
             tracing::error!(transport = "router", err = %err, "in-process gRPC server exited");
         }
     });
-
     let router = Arc::new(Router::default_tcp());
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -106,11 +104,9 @@ mod tests {
     use super::Protocol;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
-
     async fn classify_opening_bytes(opening: &[u8]) -> Protocol {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
         let addr = listener.local_addr().expect("");
-
         let opening = opening.to_vec();
         let client = tokio::spawn(async move {
             let mut stream = TcpStream::connect(addr).await.expect("");
@@ -118,7 +114,6 @@ mod tests {
             stream.flush().await.expect("");
             stream
         });
-
         let (server_stream, _peer) = listener.accept().await.expect("");
         let protocol = Router::default_tcp()
             .detect(&server_stream)
@@ -127,12 +122,10 @@ mod tests {
         let _client = client.await.expect("");
         protocol
     }
-
     #[tokio::test]
     async fn demux_classifies_h2_preface_as_grpc() {
         assert_eq!(classify_opening_bytes(HTTP_2_PREFACE).await, Protocol::Grpc);
     }
-
     #[tokio::test]
     async fn demux_classifies_http_request_line_as_http() {
         assert_eq!(
@@ -144,7 +137,6 @@ mod tests {
             Protocol::Http
         );
     }
-
     #[tokio::test]
     async fn demux_classifies_redwire_magic_as_wire() {
         assert_eq!(
@@ -152,7 +144,6 @@ mod tests {
             Protocol::Wire
         );
     }
-
     #[tokio::test]
     async fn demux_falls_back_to_wire_for_unknown_binary() {
         assert_eq!(
@@ -160,7 +151,6 @@ mod tests {
             Protocol::Wire
         );
     }
-
     #[tokio::test]
     async fn router_tcp_stream_enables_nodelay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("");

@@ -118,7 +118,6 @@ fn paired_projection_ratio(block: &[u8], projection: &[u32]) -> (Duration, Durat
         let points = points_from_column_block(black_box(block)).expect("row decode");
         black_box(points);
         row_total += start.elapsed();
-
         let start = Instant::now();
         let batch =
             column_batch_from_block(black_box(block), black_box(projection)).expect("batch decode");
@@ -149,7 +148,6 @@ fn bench_range_gap(c: &mut Criterion) {
     let scan = query_column_block_range(&block, start, end).expect("range scan");
     assert!(scan.points.is_empty());
     assert_eq!(scan.granules_scanned, 0);
-
     let mut group = c.benchmark_group("columnar-read/range-gap");
     group.sample_size(10);
     group.bench_function("full-decode-and-filter", |b| {
@@ -182,7 +180,6 @@ fn bench_range_aggregates(c: &mut Criterion) {
         ("narrow", 12_345, 12_444, 100),
         ("wide", 5_000, 119_999, 40_000),
     ];
-
     let mut group = c.benchmark_group("columnar-read/range-aggregates-50k");
     group
         .sample_size(30)
@@ -196,7 +193,6 @@ fn bench_range_aggregates(c: &mut Criterion) {
             sum_column_block_range(&block, start, end).unwrap(),
             sum_points(&baseline.points)
         );
-
         group.bench_function(BenchmarkId::new("count-points", window), |b| {
             b.iter(|| {
                 let scan =

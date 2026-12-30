@@ -42,11 +42,9 @@ impl CompiledFilter {
         compile_into(filter, schema, &mut ops)?;
         Ok(Self { ops })
     }
-
     pub fn op_count(&self) -> usize {
         self.ops.len()
     }
-
     pub fn evaluate(&self, slot: &[Value]) -> bool {
         let mut stack: Vec<bool> = Vec::with_capacity(8);
         for op in &self.ops {
@@ -120,18 +118,15 @@ fn compile_into(
 mod tests {
     use super::*;
     use crate::query::filter::Predicate;
-
     fn schema(cols: &[&str]) -> HashMap<String, usize> {
         cols.iter()
             .enumerate()
             .map(|(i, c)| (c.to_string(), i))
             .collect()
     }
-
     fn slot(values: Vec<Value>) -> Vec<Value> {
         values
     }
-
     #[test]
     fn compile_simple_eq() {
         let s = schema(&["a"]);
@@ -139,7 +134,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert_eq!(c.op_count(), 1);
     }
-
     #[test]
     fn compile_and_two() {
         let s = schema(&["a", "b"]);
@@ -150,7 +144,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert_eq!(c.op_count(), 3);
     }
-
     #[test]
     fn compile_or_three() {
         let s = schema(&["a"]);
@@ -162,7 +155,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert_eq!(c.op_count(), 4);
     }
-
     #[test]
     fn compile_not_wraps_inner() {
         let s = schema(&["a"]);
@@ -173,7 +165,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert_eq!(c.op_count(), 2);
     }
-
     #[test]
     fn compile_unknown_column_errors() {
         let s = schema(&["a"]);
@@ -181,7 +172,6 @@ mod tests {
         let err = CompiledFilter::compile(&f, &s).unwrap_err();
         assert_eq!(err, CompileError::UnknownColumn("missing".to_string()));
     }
-
     #[test]
     fn eval_eq_true() {
         let s = schema(&["age"]);
@@ -192,7 +182,6 @@ mod tests {
         .unwrap();
         assert!(c.evaluate(&slot(vec![Value::Integer(42)])));
     }
-
     #[test]
     fn eval_eq_false() {
         let s = schema(&["age"]);
@@ -203,7 +192,6 @@ mod tests {
         .unwrap();
         assert!(!c.evaluate(&slot(vec![Value::Integer(7)])));
     }
-
     #[test]
     fn eval_and_true_when_all_true() {
         let s = schema(&["a", "b"]);
@@ -214,7 +202,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert!(c.evaluate(&slot(vec![Value::Integer(1), Value::Integer(2)])));
     }
-
     #[test]
     fn eval_and_false_when_one_false() {
         let s = schema(&["a", "b"]);
@@ -225,7 +212,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert!(!c.evaluate(&slot(vec![Value::Integer(1), Value::Integer(99)])));
     }
-
     #[test]
     fn eval_or_true_when_one_true() {
         let s = schema(&["a"]);
@@ -236,7 +222,6 @@ mod tests {
         let c = CompiledFilter::compile(&f, &s).unwrap();
         assert!(c.evaluate(&slot(vec![Value::Integer(2)])));
     }
-
     #[test]
     fn eval_not_flips_result() {
         let s = schema(&["a"]);
@@ -246,7 +231,6 @@ mod tests {
         assert!(!c.evaluate(&slot(vec![Value::Integer(1)])));
         assert!(c.evaluate(&slot(vec![Value::Integer(2)])));
     }
-
     #[test]
     fn eval_is_null_on_null_value() {
         let s = schema(&["a"]);
@@ -254,7 +238,6 @@ mod tests {
         assert!(c.evaluate(&slot(vec![Value::Null])));
         assert!(!c.evaluate(&slot(vec![Value::Integer(1)])));
     }
-
     #[test]
     fn eval_range_predicate() {
         let s = schema(&["age"]);
@@ -271,7 +254,6 @@ mod tests {
         assert!(!c.evaluate(&slot(vec![Value::Integer(10)])));
         assert!(!c.evaluate(&slot(vec![Value::Integer(70)])));
     }
-
     #[test]
     fn eval_nested_and_or_not() {
         let s = schema(&["a", "b", "c"]);
@@ -302,7 +284,6 @@ mod tests {
             Value::Integer(3),
         ])));
     }
-
     #[test]
     fn compiled_matches_legacy_for_simple_filters() {
         let s = schema(&["a", "b"]);
@@ -314,14 +295,12 @@ mod tests {
             Filter::Predicate(Predicate::is_null("a")),
         ]);
         let compiled = CompiledFilter::compile(&f, &s).unwrap();
-
         let cases: Vec<(Vec<Value>, bool)> = vec![
             (vec![Value::Integer(1), Value::Integer(10)], true),
             (vec![Value::Integer(1), Value::Integer(5)], false),
             (vec![Value::Null, Value::Integer(0)], true),
             (vec![Value::Integer(2), Value::Integer(10)], false),
         ];
-
         for (slot_vals, expected) in cases {
             let got_compiled = compiled.evaluate(&slot_vals);
             let row: HashMap<String, Value> = vec!["a", "b"]
@@ -334,7 +313,6 @@ mod tests {
             assert_eq!(got_compiled, expected);
         }
     }
-
     #[test]
     fn compiled_matches_legacy_for_random_filters() {
         let s = schema(&["a", "b", "c"]);
@@ -345,14 +323,12 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             seed
         };
-
         for _ in 0..1000 {
             let n = (next() % 3) as usize;
             let filter = make_random_filter(&mut next, n);
             let Ok(compiled) = CompiledFilter::compile(&filter, &s) else {
                 continue;
             };
-
             let row_vals = vec![
                 Value::Integer((next() % 10) as i64),
                 Value::Integer((next() % 10) as i64),
@@ -363,13 +339,11 @@ mod tests {
                 .zip(row_vals.iter().cloned())
                 .map(|(k, v)| (k.to_string(), v))
                 .collect();
-
             let got_compiled = compiled.evaluate(&row_vals);
             let got_legacy = filter.evaluate(&|c| row.get(c).cloned());
             assert_eq!(got_compiled, got_legacy);
         }
     }
-
     fn make_random_filter(next: &mut impl FnMut() -> u64, depth: usize) -> Filter {
         if depth == 0 {
             let col = ["a", "b", "c"][(next() % 3) as usize];
@@ -395,7 +369,6 @@ mod tests {
             _ => Filter::Not(Box::new(make_random_filter(next, depth - 1))),
         }
     }
-
     #[test]
     fn evaluate_handles_oversized_index_as_null() {
         let s = schema(&["a", "b", "out_of_range"]);
@@ -404,7 +377,6 @@ mod tests {
         let short_slot = vec![Value::Integer(0), Value::Integer(0)];
         assert!(!c.evaluate(&short_slot));
     }
-
     #[test]
     fn empty_filter_returns_true() {
         let s = schema(&["a"]);

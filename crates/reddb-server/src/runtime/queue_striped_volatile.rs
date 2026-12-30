@@ -69,13 +69,11 @@ impl StripeState {
             .first_key_value()
             .map_or(u64::MAX, |((pos, _), _)| *pos)
     }
-
     fn earliest_deadline(&self) -> u64 {
         self.deadlines
             .first_key_value()
             .map_or(u64::MAX, |((dl, _), _)| *dl)
     }
-
     fn insert_ready(&mut self, pos: u64, id: MessageId, max_per_stripe: usize) -> bool {
         if self.leases.contains_key(&id) {
             return true;
@@ -99,7 +97,6 @@ impl StripeState {
             false
         }
     }
-
     fn reclaim_expired(&mut self, now_ns: u64, max_per_stripe: usize) -> bool {
         let mut truncated = false;
         while let Some((&(deadline, msg_id), _)) = self.deadlines.first_key_value() {
@@ -134,7 +131,6 @@ impl PaddedStripe {
             state: Mutex::new(StripeState::default()),
         }
     }
-
     fn sync_head(&self, guard: &StripeState) {
         self.head_position
             .store(guard.head_pos(), Ordering::Relaxed);
@@ -177,12 +173,10 @@ impl QueueStripePool {
             seed_lock: Mutex::new(()),
         }
     }
-
     #[inline]
     fn stripe_idx(&self, message_id: MessageId) -> usize {
         (message_id as usize) & self.stripe_mask
     }
-
     fn mint_delivery_id(&self, stripe_idx: usize, message_id: MessageId) -> DeliveryId {
         let seq = self.delivery_seq.fetch_add(1, Ordering::Relaxed);
         format!(
@@ -190,7 +184,6 @@ impl QueueStripePool {
             self.generation
         )
     }
-
     fn clear(&self) {
         let _seed_guard = self.seed_lock.lock();
         self.seeded.store(false, Ordering::Release);
@@ -206,7 +199,6 @@ impl QueueStripePool {
                 .store(u64::MAX, Ordering::Relaxed);
         }
     }
-
     fn total_tracked_messages(&self) -> usize {
         let mut total = 0usize;
         for stripe in &self.stripes {
@@ -276,7 +268,6 @@ impl QueueVolatileRegistry {
             max_ready_per_queue,
         }
     }
-
     pub(crate) fn is_fanout_delivery_id(delivery_id: &str) -> bool {
         let Some(rest) = delivery_id.strip_prefix(VOLATILE_FANOUT_PREFIX) else {
             return false;
@@ -288,7 +279,6 @@ impl QueueVolatileRegistry {
             && parts.next().is_some_and(valid_lease_suffix)
             && parts.next().is_none()
     }
-
     fn fanout_group_slot(&self, queue: &str, group: &str) -> Arc<Mutex<FanoutGroupVolatileState>> {
         if let Some(existing) = self
             .fanout_groups
@@ -303,7 +293,6 @@ impl QueueVolatileRegistry {
                 .or_insert_with(|| Arc::new(Mutex::new(FanoutGroupVolatileState::default()))),
         )
     }
-
     fn mint_fanout_delivery_id(&self, message_id: MessageId) -> DeliveryId {
         let seq = self.fanout_delivery_seq.fetch_add(1, Ordering::Relaxed);
         format!(
@@ -311,11 +300,9 @@ impl QueueVolatileRegistry {
             self.fanout_generation
         )
     }
-
     pub(crate) fn stripe_count(&self) -> usize {
         self.stripe_count
     }
-
     pub(crate) fn parse_delivery_id(delivery_id: &str) -> Option<(usize, MessageId)> {
         let rest = delivery_id.strip_prefix(VOLATILE_PREFIX)?;
         let mut parts = rest.split('_');
@@ -326,7 +313,6 @@ impl QueueVolatileRegistry {
         }
         Some((stripe, msg_id))
     }
-
     fn pool(&self, queue: &str) -> Arc<QueueStripePool> {
         if let Some(existing) = self.queues.read().get(queue) {
             return Arc::clone(existing);
@@ -339,7 +325,6 @@ impl QueueVolatileRegistry {
             ))
         }))
     }
-
     pub(crate) fn invalidate_queue(&self, queue: &str) {
         if let Some(pool) = self.queues.read().get(queue).cloned() {
             pool.clear();
@@ -355,7 +340,6 @@ impl QueueVolatileRegistry {
             *slot.lock() = FanoutGroupVolatileState::default();
         }
     }
-
     pub(crate) fn invalidate_fanout_group(&self, queue: &str, group: &str) {
         if let Some(slot) = self
             .fanout_groups
@@ -366,7 +350,6 @@ impl QueueVolatileRegistry {
             *slot.lock() = FanoutGroupVolatileState::default();
         }
     }
-
     pub(crate) fn invalidate_all(&self) {
         let pools: Vec<_> = self.queues.read().values().cloned().collect();
         for pool in pools {
@@ -377,7 +360,6 @@ impl QueueVolatileRegistry {
             *slot.lock() = FanoutGroupVolatileState::default();
         }
     }
-
     pub(crate) fn is_seeded(&self, store: &UnifiedStore, queue: &str) -> bool {
         let Some(pool) = self.queues.read().get(queue).cloned() else {
             return false;
@@ -397,7 +379,6 @@ impl QueueVolatileRegistry {
         }
         true
     }
-
     pub(crate) fn seed_queue(
         &self,
         queue: &str,
@@ -433,7 +414,6 @@ impl QueueVolatileRegistry {
         }
         pool.seeded.store(true, Ordering::Release);
     }
-
     pub(crate) fn record_pushed(
         &self,
         queue: &str,
@@ -500,7 +480,6 @@ impl QueueVolatileRegistry {
         }
         let s = pool.stripes.len();
         let home = fnv1a_usize(consumer.as_bytes()) & pool.stripe_mask;
-
         let mut skipped = [false; 16];
         let mut any_skipped = false;
         for (idx, stripe) in pool.stripes.iter().enumerate() {
@@ -516,12 +495,10 @@ impl QueueVolatileRegistry {
                 }
             }
         }
-
         let mut heads: [u64; 16] = [u64::MAX; 16];
         for (idx, slot) in heads.iter_mut().enumerate().take(s) {
             *slot = pool.stripes[idx].head_position.load(Ordering::Relaxed);
         }
-
         let mut claims = Vec::with_capacity(count);
         let max_iters = count.saturating_mul(4).max(s * 4);
         for _ in 0..max_iters {
@@ -642,7 +619,6 @@ impl QueueVolatileRegistry {
         if claims.len() > 1 {
             claims.sort_unstable_by_key(|c| (c.position, c.message_id));
         }
-
         Some(VolatileClaimBatch {
             claims,
             has_delayed: pool.has_delayed.load(Ordering::Relaxed),
@@ -650,7 +626,6 @@ impl QueueVolatileRegistry {
             truncated: pool.truncated.load(Ordering::Relaxed),
         })
     }
-
     pub(crate) fn release_unconsumed_claim(
         &self,
         queue: &str,
@@ -676,7 +651,6 @@ impl QueueVolatileRegistry {
             }
         }
     }
-
     pub(crate) fn resolve_delivery(
         &self,
         queue: &str,
@@ -699,7 +673,6 @@ impl QueueVolatileRegistry {
             .filter(|lease| lease.delivery_id == delivery_id)
             .cloned()
     }
-
     pub(crate) fn validate_ack_by_keys(
         &self,
         queue: &str,
@@ -744,7 +717,6 @@ impl QueueVolatileRegistry {
         }
         Ok(())
     }
-
     pub(crate) fn commit_ack_by_keys(&self, queue: &str, message_ids: &[MessageId]) {
         let Some(pool) = self.queues.read().get(queue).cloned() else {
             return;
@@ -771,7 +743,6 @@ impl QueueVolatileRegistry {
             stripe.sync_head(&st);
         }
     }
-
     pub(crate) fn extend_delivery(
         &self,
         queue: &str,
@@ -801,7 +772,6 @@ impl QueueVolatileRegistry {
         stripe.sync_head(&st);
         Some(updated)
     }
-
     pub(crate) fn nack_delivery(
         &self,
         queue: &str,
@@ -853,7 +823,6 @@ impl QueueVolatileRegistry {
             attempts,
         })
     }
-
     pub(crate) fn pending_entries(
         &self,
         queue: &str,
@@ -878,7 +847,6 @@ impl QueueVolatileRegistry {
         }
         out
     }
-
     pub(crate) fn is_leased(&self, queue: &str, message_id: MessageId, now_ns: u64) -> bool {
         let Some(pool) = self.queues.read().get(queue).cloned() else {
             return false;
@@ -937,7 +905,6 @@ impl QueueVolatileRegistry {
         }
         Some((claims, meta))
     }
-
     pub(crate) fn fanout_release_unconsumed(
         &self,
         queue: &str,
@@ -964,7 +931,6 @@ impl QueueVolatileRegistry {
             st.by_delivery.remove(&removed.delivery_id);
         }
     }
-
     pub(crate) fn fanout_validate_ack_by_keys(
         &self,
         queue: &str,
@@ -999,7 +965,6 @@ impl QueueVolatileRegistry {
         }
         Ok(())
     }
-
     pub(crate) fn fanout_resolve_delivery(
         &self,
         queue: &str,
@@ -1029,7 +994,6 @@ impl QueueVolatileRegistry {
         }
         None
     }
-
     pub(crate) fn fanout_commit_ack_by_keys(
         &self,
         queue: &str,
@@ -1053,7 +1017,6 @@ impl QueueVolatileRegistry {
             st.attempts.remove(&mid);
         }
     }
-
     pub(crate) fn fanout_extend_delivery(
         &self,
         queue: &str,
@@ -1092,7 +1055,6 @@ impl QueueVolatileRegistry {
         }
         None
     }
-
     pub(crate) fn fanout_nack_delivery(
         &self,
         queue: &str,
@@ -1160,7 +1122,6 @@ impl QueueVolatileRegistry {
         }
         None
     }
-
     pub(crate) fn fanout_pending_entries(
         &self,
         queue: &str,
@@ -1240,13 +1201,11 @@ fn fnv1a_usize(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn padded_stripe_is_cache_line_aligned() {
         assert!(std::mem::align_of::<PaddedStripe>() >= 64);
         assert!(std::mem::size_of::<PaddedStripe>() >= 64);
     }
-
     #[test]
     fn stripe_count_scales_as_power_of_two_from_vcpus() {
         assert_eq!(
@@ -1266,7 +1225,6 @@ mod tests {
             16
         );
     }
-
     #[test]
     fn uncontended_claims_preserve_fifo_and_work_steal_across_stripes() {
         let reg = QueueVolatileRegistry::new(3 * GIB, 3.0, DeployProfile::Embedded);
@@ -1276,26 +1234,22 @@ mod tests {
         assert_eq!(c1.claims.len(), 1);
         assert_eq!(c1.claims[0].message_id, 1);
         assert_eq!(c1.claims[0].attempts, 1);
-
         let c2 = reg.claim_batch("q", "g", "c0", 1, 1_000, 10_000).unwrap();
         assert_eq!(c2.claims[0].message_id, 2);
         let rest = reg.claim_batch("q", "g", "c1", 10, 1_000, 10_000).unwrap();
         let ids: Vec<u64> = rest.claims.iter().map(|c| c.message_id).collect();
         assert_eq!(ids, vec![3, 4, 5, 6, 7, 8]);
     }
-
     #[test]
     fn expiry_extend_nack_and_ack_lifecycle_work_without_wal() {
         let reg = QueueVolatileRegistry::new(3 * GIB, 4.0, DeployProfile::Embedded);
         reg.seed_queue("q", vec![(10, 1), (11, 2)], false, false);
-
         let b1 = reg.claim_batch("q", "workers", "c0", 2, 100, 500).unwrap();
         assert_eq!(b1.claims.len(), 2);
         let d10 = b1.claims[0].delivery_id.clone();
         let d11 = b1.claims[1].delivery_id.clone();
         let ext = reg.extend_delivery("q", &d10, 1_200, 200).unwrap();
         assert_eq!(ext.lock_deadline_ns, 1_200);
-
         let reclaimed = reg
             .claim_batch("q", "workers", "c1", 2, 600, 1_600)
             .unwrap();
@@ -1314,7 +1268,6 @@ mod tests {
                 ..
             }
         ));
-
         assert!(reg.resolve_delivery("q", &d11_v2, 603).is_some());
         reg.commit_ack_by_keys("q", &[11]);
         reg.validate_ack_by_keys("q", "workers", &[10], 605)
@@ -1323,7 +1276,6 @@ mod tests {
         assert!(!reg.is_leased("q", 10, 606));
         assert!(reg.pending_entries("q", Some("workers"), 606).is_empty());
     }
-
     #[test]
     fn concurrent_striped_work_stealing_zero_duplicates_zero_loss() {
         let reg = Arc::new(QueueVolatileRegistry::new(
@@ -1334,10 +1286,8 @@ mod tests {
         let total = 2_000u64;
         let ordered: Vec<(u64, u64)> = (1..=total).map(|i| (i, i)).collect();
         reg.seed_queue("qconc", ordered, false, false);
-
         let seen = Arc::new(Mutex::new(HashSet::<u64>::with_capacity(total as usize)));
         let dups = Arc::new(Mutex::new(Vec::<u64>::new()));
-
         let mut handles = Vec::new();
         for cid in 0..8 {
             let r = Arc::clone(&reg);

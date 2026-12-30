@@ -156,7 +156,6 @@ fn classify(query: &QueryExpr) -> (CandidateDisposition, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn validate_candidate_classifies_read_only_select() {
         let candidate =
@@ -164,7 +163,6 @@ mod tests {
         assert!(candidate.is_read_only());
         assert_eq!(candidate.statement_type, "select");
     }
-
     #[test]
     fn validate_candidate_classifies_mutating_delete() {
         let candidate =
@@ -172,13 +170,11 @@ mod tests {
         assert_eq!(candidate.disposition, CandidateDisposition::Mutating);
         assert_eq!(candidate.statement_type, "delete");
     }
-
     #[test]
     fn validate_candidate_rejects_invalid() {
         let err = validate_candidate("this is not valid rql").unwrap_err();
         assert!(err.to_string().contains("invalid RQL candidate"));
     }
-
     #[test]
     fn single_terminator_preserves_literals_and_statement_validation() {
         let candidate = validate_candidate(" SELECT 'a;b' ; ").unwrap();
@@ -192,7 +188,6 @@ mod tests {
             CandidateDisposition::Mutating
         );
     }
-
     #[test]
     fn validate_candidate_rejects_empty() {
         let err = validate_candidate("   ").unwrap_err();

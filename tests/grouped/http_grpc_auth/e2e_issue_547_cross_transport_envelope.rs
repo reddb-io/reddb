@@ -178,7 +178,6 @@ async fn grpc_connector_document_update_reports_and_applies_affected_row() {
         grpc_server.serve_on(grpc_listener).await.expect("");
     });
     await_tcp(grpc_port).await;
-
     let mut client = RedDBClient::connect(&format!("127.0.0.1:{grpc_port}"), None)
         .await
         .expect("");
@@ -190,13 +189,11 @@ async fn grpc_connector_document_update_reports_and_applies_affected_row() {
         .query_reply(r#"INSERT INTO grpc_docs DOCUMENT VALUES ({"name":"doc","score":10})"#)
         .await
         .expect("");
-
     let updated = client
         .query_reply("UPDATE grpc_docs SET score = 42 WHERE name = 'doc'")
         .await
         .expect("");
     assert_eq!(updated.affected_rows, 1);
-
     let selected = client
         .query_reply("SELECT score FROM grpc_docs WHERE name = 'doc'")
         .await

@@ -92,13 +92,10 @@ fn versioned_document_patch_retains_prior_version_for_as_of() {
     set_current_connection_id(60001);
     rt.exec("CREATE DOCUMENT vdoc_hist");
     vcs(&rt).set_versioned("vdoc_hist", true).unwrap();
-
     let rid = insert_doc(&rt, "vdoc_hist", 1);
     let p1 = commit(&rt, 60001, "p1");
-
     patch_doc_a(&rt, "vdoc_hist", rid, 2);
     let _p2 = commit(&rt, 60001, "p2");
-
     assert_eq!(live_a(&rt, "vdoc_hist", rid), Some(2));
     assert_eq!(as_of_a(&rt, "vdoc_hist", rid, &p1), Some(1));
     clear_current_connection_id();
@@ -110,13 +107,10 @@ fn versioned_document_delete_keeps_history_for_as_of() {
     set_current_connection_id(60002);
     rt.exec("CREATE DOCUMENT vdoc_del");
     vcs(&rt).set_versioned("vdoc_del", true).unwrap();
-
     let rid = insert_doc(&rt, "vdoc_del", 1);
     let p1 = commit(&rt, 60002, "p1");
-
     rt.exec(&format!("DELETE FROM vdoc_del WHERE rid = {rid}"));
     let _p2 = commit(&rt, 60002, "p2");
-
     assert_eq!(live_a(&rt, "vdoc_del", rid), None);
     assert_eq!(as_of_a(&rt, "vdoc_del", rid, &p1), Some(1));
     clear_current_connection_id();
@@ -153,14 +147,11 @@ fn non_versioned_document_is_last_writer_wins() {
     let rt = rt();
     set_current_connection_id(60007);
     rt.exec("CREATE DOCUMENT plain_doc");
-
     let rid = insert_doc(&rt, "plain_doc", 1);
     commit(&rt, 60007, "p1");
-
     patch_doc_a(&rt, "plain_doc", rid, 2);
     patch_doc_a(&rt, "plain_doc", rid, 3);
     commit(&rt, 60007, "p2");
-
     assert_eq!(live_a(&rt, "plain_doc", rid), Some(3));
     let count = rt
         .rows(&format!("SELECT body.a FROM plain_doc WHERE rid = {rid}"))

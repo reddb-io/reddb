@@ -486,7 +486,6 @@ impl ParsedDecimal {
         } else if let Some(rest) = s.strip_prefix('+') {
             s = rest;
         }
-
         let (base, exponent) = split_exponent(s)?;
         let (int_part, frac_part) = split_decimal_base(base)?;
         if int_part.is_empty() && frac_part.is_empty() {
@@ -497,7 +496,6 @@ impl ParsedDecimal {
         {
             return None;
         }
-
         let mut digits = String::with_capacity(int_part.len() + frac_part.len());
         digits.push_str(int_part);
         digits.push_str(frac_part);
@@ -512,7 +510,6 @@ impl ParsedDecimal {
             scale,
         })
     }
-
     fn cmp_abs(&self, other: &Self) -> Ordering {
         if self.digits == "0" || other.digits == "0" {
             return (self.digits != "0").cmp(&(other.digits != "0"));
@@ -594,7 +591,6 @@ fn trim_decimal(digits: &mut String, scale: &mut i64) {
 mod tests {
     use super::*;
     use crate::value_codec;
-
     #[test]
     fn exact_decimals_compare_zero_and_exponents_without_expansion() {
         assert_eq!(compare_decimal_text("0", "0.0001"), Some(Ordering::Less));
@@ -611,7 +607,6 @@ mod tests {
             Some(Ordering::Equal)
         );
     }
-
     #[test]
     fn type_tag_delegates_to_registry() {
         let samples: &[Value] = &[
@@ -632,7 +627,6 @@ mod tests {
             assert_eq!(value_type_tag(v), value_codec::type_tag(v));
         }
     }
-
     #[test]
     fn cross_type_total_compare_is_total() {
         let pairs: &[(Value, Value)] = &[
@@ -644,7 +638,6 @@ mod tests {
             assert_ne!(total_compare_values(a, b), Ordering::Equal);
         }
     }
-
     #[test]
     fn same_type_partial_comparisons_cover_registered_orderings() {
         let pairs = [
@@ -673,13 +666,11 @@ mod tests {
             ),
             (Value::Uuid([1; 16]), Value::Uuid([2; 16]), Ordering::Less),
         ];
-
         for (left, right, expected) in pairs {
             assert_eq!(partial_compare_values(&left, &right), Some(expected));
             assert_eq!(total_compare_values(&left, &right), expected);
         }
     }
-
     #[test]
     fn numeric_cross_type_comparisons_use_numeric_value() {
         let pairs = [
@@ -722,12 +713,10 @@ mod tests {
                 Ordering::Greater,
             ),
         ];
-
         for (left, right, expected) in pairs {
             assert_eq!(partial_compare_values(&left, &right), Some(expected));
         }
     }
-
     #[test]
     fn values_compare_by_the_meaning_of_their_types() {
         use Ordering::*;
@@ -798,7 +787,6 @@ mod tests {
             assert_eq!(compare_by_type(&left, &right), None);
         }
     }
-
     #[test]
     fn a_number_next_to_a_moment_has_the_unit_of_its_size() {
         let now = Value::TimestampMs(1_797_992_857_367);
@@ -833,7 +821,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn text_is_read_as_the_type_of_the_column() {
         for (text, target, expected) in [
@@ -886,7 +873,6 @@ mod tests {
         assert!(!is_unreadable(&Value::text("10:00:00.5"), DataType::Time));
         assert!(!is_unreadable(&Value::text("anything"), DataType::Text));
     }
-
     fn samples(target: DataType) -> Option<([&'static str; 2], Option<&'static str>)> {
         Some(match target {
             DataType::Integer | DataType::BigInt => (["9", "10"], Some("many")),
@@ -949,7 +935,6 @@ mod tests {
             | DataType::BlobZstd => return None,
         })
     }
-
     #[test]
     fn every_type_has_a_rule_for_text() {
         let stored = |text: &str, target: DataType| {
@@ -1006,7 +991,6 @@ mod tests {
         }
         assert_eq!(types, 57);
     }
-
     #[test]
     fn a_list_is_read_as_the_type_of_the_column() {
         use Ordering::Equal;
@@ -1046,7 +1030,6 @@ mod tests {
             assert_eq!(is_unreadable(&literal, target), refused);
         }
     }
-
     #[test]
     fn references_and_schedules_compare_by_their_values() {
         use Ordering::*;
@@ -1085,7 +1068,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_number_is_read_as_the_type_of_the_column() {
         for (number, target, expected) in [
@@ -1112,7 +1094,6 @@ mod tests {
             Some(None)
         );
     }
-
     #[test]
     fn a_number_literal_finds_the_moments_of_its_unit() {
         let day_1960 = -315_619_200_000;
@@ -1141,7 +1122,6 @@ mod tests {
             Some(Value::Timestamp(1_748_736_000))
         );
     }
-
     #[test]
     fn equal_values_of_different_types_share_a_number() {
         use DataType::*;
@@ -1169,7 +1149,6 @@ mod tests {
         }
         assert_eq!(shared_number(&Value::text("many"), Integer), None);
     }
-
     #[test]
     fn nan_partial_compare_falls_back_to_total_tag_order() {
         assert_eq!(

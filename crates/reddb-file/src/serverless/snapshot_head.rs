@@ -132,7 +132,6 @@ fn required_u64(object: &JsonMap<String, JsonValue>, field: &str) -> RdbFileResu
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn snapshot_head_round_trips_with_fencing_token() {
         let head = ServerlessSnapshotHead {
@@ -145,16 +144,13 @@ mod tests {
             generation: None,
             claim_id: Some("claim-a".to_string()),
         };
-
         let decoded = decode_serverless_snapshot_head_json(
             &encode_serverless_snapshot_head_json(&head).expect(""),
         )
         .expect("");
-
         assert_eq!(decoded, head);
         assert_eq!(decoded.fencing_token(), (3, 7));
     }
-
     #[test]
     fn generation_head_uses_format_two_and_round_trips() {
         let head = ServerlessSnapshotHead {

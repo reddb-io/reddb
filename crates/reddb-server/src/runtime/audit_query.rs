@@ -20,7 +20,6 @@ impl AuditQuery {
             ..Default::default()
         }
     }
-
     fn matches(&self, ev: &AuditEvent) -> bool {
         if let Some(since) = self.since_ms {
             if ev.ts < since {
@@ -64,7 +63,6 @@ pub fn run_query(active_path: &Path, query: &AuditQuery) -> Vec<AuditEvent> {
     }
     let mut events: Vec<AuditEvent> = Vec::new();
     let parent = active_path.parent().unwrap_or_else(|| Path::new("."));
-
     let mut rotated: Vec<(u128, std::path::PathBuf)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(parent) {
         for entry in rd.flatten() {
@@ -80,7 +78,6 @@ pub fn run_query(active_path: &Path, query: &AuditQuery) -> Vec<AuditEvent> {
         }
     }
     rotated.sort_by_key(|(ts, _)| *ts);
-
     for (_, path) in &rotated {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
@@ -100,11 +97,9 @@ pub fn run_query(active_path: &Path, query: &AuditQuery) -> Vec<AuditEvent> {
         };
         ingest_buffer(&plain, query, &mut events);
     }
-
     if let Ok(active_bytes) = std::fs::read(active_path) {
         ingest_buffer(&active_bytes, query, &mut events);
     }
-
     if events.len() > query.limit {
         let take = query.limit;
         let drop = events.len() - take;
@@ -223,7 +218,6 @@ mod tests {
     use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditLogger, Outcome};
     use std::path::PathBuf;
     use std::time::Duration;
-
     fn temp_path(tag: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
@@ -236,7 +230,6 @@ mod tests {
         p.push("data.rdb");
         p
     }
-
     #[test]
     fn filters_by_principal_and_action_prefix() {
         let data = temp_path("filter");
@@ -257,7 +250,6 @@ mod tests {
                 .build(),
         );
         assert!(logger.wait_idle(Duration::from_secs(2)));
-
         let q = AuditQuery {
             principal: Some("alice".into()),
             action_prefix: Some("auth/".into()),
@@ -269,7 +261,6 @@ mod tests {
         assert!(hits.iter().all(|e| e.principal.as_deref() == Some("alice")));
         assert!(hits.iter().all(|e| e.action.starts_with("auth/")));
     }
-
     #[test]
     fn parse_time_accepts_rfc3339_and_ms() {
         assert_eq!(
@@ -279,7 +270,6 @@ mod tests {
         assert_eq!(parse_time_arg("1709210096789"), Some(1_709_210_096_789));
         assert_eq!(parse_time_arg("not a time"), None);
     }
-
     #[test]
     fn limit_caps_oldest_off() {
         let data = temp_path("limit");

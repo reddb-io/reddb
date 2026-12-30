@@ -62,7 +62,6 @@ fn search_allowed_with_vector_search_grant() {
             {"effect":"allow","actions":["select"],"resources":["table:embeddings","column:embeddings.content"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     })
@@ -80,7 +79,6 @@ fn search_denied_returns_structured_reason() {
             {"effect":"allow","actions":["vector:read"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     }));
@@ -101,7 +99,6 @@ fn search_denied_when_grant_is_on_different_collection() {
             {"effect":"allow","actions":["vector:search"],"resources":["vector:other_vecs"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     }));
@@ -120,7 +117,6 @@ fn search_similar_text_form_uses_vector_search_action() {
             {"effect":"allow","actions":["vector:read"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SEARCH SIMILAR [1.0, 0.0] COLLECTION embeddings LIMIT 1")
     }));
@@ -140,7 +136,6 @@ fn vector_wildcard_grants_search() {
             {"effect":"allow","actions":["select"],"resources":["table:embeddings","column:embeddings.content"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.exec("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1");
     });
@@ -149,7 +144,6 @@ fn vector_wildcard_grants_search() {
 #[test]
 fn search_grant_does_not_unlock_artifact_admin_verbs() {
     use reddb::auth::policies::ResourceRef;
-
     let (_dir, _rt, store) = runtime_with_auth();
     attach_alice_policy(
         &store,
@@ -158,7 +152,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
             {"effect":"allow","actions":["vector:search"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let resource = ResourceRef::new("vector".to_string(), "embeddings".to_string());
     let ctx = reddb::auth::policies::EvalContext {
         principal_is_platform_scoped: true,
@@ -190,7 +183,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
 #[test]
 fn vector_admin_verb_is_independently_grantable() {
     use reddb::auth::policies::ResourceRef;
-
     let (_dir, _rt, store) = runtime_with_auth();
     attach_alice_policy(
         &store,
@@ -199,7 +191,6 @@ fn vector_admin_verb_is_independently_grantable() {
             {"effect":"allow","actions":["vector:admin"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let resource = ResourceRef::new("vector".to_string(), "embeddings".to_string());
     let ctx = reddb::auth::policies::EvalContext {
         principal_is_platform_scoped: true,

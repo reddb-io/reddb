@@ -11,19 +11,14 @@ use reddb_types::Value;
 fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
-
     q.exec("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true");
     q.exec("INSERT INTO events (id, msg) VALUES (1, 'hello')");
     q.exec("ALTER COLLECTION events SET RETENTION 1 s");
-
     std::thread::sleep(std::time::Duration::from_millis(1_100));
-
     let after = q.exec("SELECT id FROM events");
     assert_eq!(after.result.records.len(), 0);
     rt.sweep_retention_tick(1_000);
-
     q.exec("ALTER COLLECTION events UNSET RETENTION");
-
     let after_sweep = q.exec("SELECT id FROM events");
     assert_eq!(after_sweep.result.records.len(), 0);
 }
@@ -41,7 +36,6 @@ fn alter_set_retention_without_timestamp_column_is_rejected() {
 #[test]
 fn retention_policy_persists_across_restart() {
     let path = support::PersistentDbPath::new("retention-policy");
-
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
@@ -56,7 +50,6 @@ fn retention_policy_persists_across_restart() {
         assert_eq!(desc.retention_duration_ms, Some(7 * 86_400_000));
         rt
     };
-
     {
         let rt = support::checkpoint_and_reopen(&path, rt);
         let snapshot = rt.db().catalog_model_snapshot();
@@ -106,7 +99,6 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
     }
     rt.exec("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at");
     rt.exec_err("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time");
-
     let rt = support::checkpoint_and_reopen(&path, rt);
     rt.exec("ALTER COLLECTION business_events SET RETENTION 60 d");
     let result = rt.exec("SELECT id FROM business_events ORDER BY id LIMIT 1");

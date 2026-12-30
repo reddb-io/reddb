@@ -11,18 +11,14 @@ impl Uuid {
     pub fn new_v4() -> Self {
         let mut bytes = [0u8; 16];
         os_random::fill_bytes(&mut bytes).expect("OS CSPRNG unavailable");
-
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
-
         Self(bytes)
     }
-
     pub fn new_v7() -> Self {
         let ms = crate::utils::now_unix_millis();
         let mut rand = [0u8; 10];
         os_random::fill_bytes(&mut rand).expect("OS CSPRNG unavailable");
-
         let mut bytes = [0u8; 16];
         bytes[0] = ((ms >> 40) & 0xFF) as u8;
         bytes[1] = ((ms >> 32) & 0xFF) as u8;
@@ -34,10 +30,8 @@ impl Uuid {
         bytes[7] = rand[1];
         bytes[8] = (rand[2] & 0x3F) | 0x80;
         bytes[9..16].copy_from_slice(&rand[3..10]);
-
         Self(bytes)
     }
-
     pub fn parse_str(s: &str) -> Result<Self, UuidParseError> {
         let normalized: String = s.chars().filter(|&c| c != '-').collect();
         crate::bail_if!(normalized.len() != 32, UuidParseError);
@@ -48,7 +42,6 @@ impl Uuid {
         }
         Ok(Self(bytes))
     }
-
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }

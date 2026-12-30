@@ -101,33 +101,27 @@ impl Database {
             .read()
             .map_err(|_| DatabaseError::LockPoisoned("database state"))
     }
-
     fn state_write(&self) -> Result<RwLockWriteGuard<'_, DbState>, DatabaseError> {
         self.state
             .write()
             .map_err(|_| DatabaseError::LockPoisoned("database state"))
     }
-
     fn pages_since_checkpoint_read(&self) -> Result<RwLockReadGuard<'_, u32>, DatabaseError> {
         self.pages_since_checkpoint
             .read()
             .map_err(|_| DatabaseError::LockPoisoned("pages since checkpoint"))
     }
-
     fn pages_since_checkpoint_write(&self) -> Result<RwLockWriteGuard<'_, u32>, DatabaseError> {
         self.pages_since_checkpoint
             .write()
             .map_err(|_| DatabaseError::LockPoisoned("pages since checkpoint"))
     }
-
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DatabaseError> {
         Self::open_with_config(path, DatabaseConfig::default())
     }
-
     pub fn bgwriter_stats(&self) -> Option<crate::storage::cache::bgwriter::BgWriterStatsSnapshot> {
         self.bgwriter.as_ref().map(|h| h.stats.snapshot())
     }
-
     pub fn open_with_config<P: AsRef<Path>>(
         path: P,
         config: DatabaseConfig,
@@ -181,7 +175,6 @@ impl Database {
                 crate::storage::cache::bgwriter::BgWriterConfig::default(),
             ))
         };
-
         Ok(Self {
             path,
             wal_path,
@@ -193,7 +186,6 @@ impl Database {
             bgwriter,
         })
     }
-
     fn check_open(&self) -> Result<(), DatabaseError> {
         crate::bail_if!(
             *self.state_read()? == DbState::Closed,
@@ -201,20 +193,16 @@ impl Database {
         );
         Ok(())
     }
-
     pub fn begin(&self) -> Result<Transaction, DatabaseError> {
         self.check_open()?;
         Ok(self.tx_manager.begin()?)
     }
-
     pub fn pager(&self) -> &Arc<Pager> {
         &self.pager
     }
-
     pub fn tx_manager(&self) -> &Arc<TransactionManager> {
         &self.tx_manager
     }
-
     pub fn allocate_page(&self, page_type: PageType) -> Result<Page, DatabaseError> {
         self.check_open()?;
         crate::bail_if!(self.config.read_only, DatabaseError::ReadOnly);
@@ -222,30 +210,24 @@ impl Database {
             .allocate_page(page_type)
             .map_err(|e| DatabaseError::Pager(e.to_string()))
     }
-
     pub fn read_page(&self, page_id: u32) -> Result<Page, DatabaseError> {
         self.check_open()?;
         self.pager
             .read_page(page_id)
             .map_err(|e| DatabaseError::Pager(e.to_string()))
     }
-
     pub fn checkpoint(&self) -> Result<CheckpointResult, DatabaseError> {
         self.check_open()?;
         crate::bail_if!(self.config.read_only, DatabaseError::ReadOnly);
-
         let checkpointer = Checkpointer::new(self.config.checkpoint_mode);
         let result = checkpointer.checkpoint(&self.pager, &self.wal_path)?;
         *self.pages_since_checkpoint_write()? = 0;
-
         Ok(result)
     }
-
     pub fn maybe_auto_checkpoint(&self) -> Result<Option<CheckpointResult>, DatabaseError> {
         if self.config.auto_checkpoint_threshold == 0 {
             return Ok(None);
         }
-
         let pages = *self.pages_since_checkpoint_read()?;
         if pages >= self.config.auto_checkpoint_threshold {
             Ok(Some(self.checkpoint()?))
@@ -253,7 +235,6 @@ impl Database {
             Ok(None)
         }
     }
-
     pub fn increment_page_count(&self, count: u32) {
         let mut pages = self
             .pages_since_checkpoint
@@ -261,7 +242,6 @@ impl Database {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *pages = pages.saturating_add(count);
     }
-
     pub fn sync(&self) -> Result<(), DatabaseError> {
         self.check_open()?;
         self.pager
@@ -270,7 +250,6 @@ impl Database {
         self.tx_manager.sync_wal()?;
         Ok(())
     }
-
     pub fn close(self) -> Result<(), DatabaseError> {
         *self.state_write()? = DbState::Closed;
         if self.tx_manager.has_active_transactions() {
@@ -281,32 +260,25 @@ impl Database {
             let _ = checkpointer.checkpoint(&self.pager, &self.wal_path);
         }
         let _ = self.pager.sync();
-
         Ok(())
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn wal_path(&self) -> &Path {
         &self.wal_path
     }
-
     pub fn is_read_only(&self) -> bool {
         self.config.read_only
     }
-
     pub fn page_count(&self) -> u32 {
         self.pager.page_count().unwrap_or(0)
     }
-
     pub fn file_size(&self) -> Result<u64, DatabaseError> {
         self.pager
             .file_size()
             .map_err(|e| DatabaseError::Pager(e.to_string()))
     }
-
     pub fn cache_stats(&self) -> super::page_cache::CacheStats {
         self.pager.cache_stats()
     }
@@ -340,29 +312,23 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
-
     struct TempDbPath(PathBuf);
-
     impl std::ops::Deref for TempDbPath {
         type Target = PathBuf;
-
         fn deref(&self) -> &PathBuf {
             &self.0
         }
     }
-
     impl AsRef<Path> for TempDbPath {
         fn as_ref(&self) -> &Path {
             &self.0
         }
     }
-
     impl Drop for TempDbPath {
         fn drop(&mut self) {
             cleanup(&self.0);
         }
     }
-
     fn temp_db_path() -> TempDbPath {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -370,7 +336,6 @@ mod tests {
             .as_nanos();
         TempDbPath(std::env::temp_dir().join(format!("reddb_engine_test_{}.rdb", timestamp)))
     }
-
     fn cleanup(path: &Path) {
         let _ = fs::remove_file(path);
         let wal_path = reddb_file::layout::engine_wal_path(path);
@@ -379,7 +344,6 @@ mod tests {
             let _ = fs::remove_file(sidecar);
         }
     }
-
     #[test]
     fn test_database_open_create() {
         let path = temp_db_path();
@@ -393,10 +357,8 @@ mod tests {
             let db = Database::open(&path).unwrap();
             assert_eq!(db.page_count(), 67);
         }
-
         cleanup(&path);
     }
-
     #[test]
     fn test_database_transaction() {
         let path = temp_db_path();
@@ -413,15 +375,12 @@ mod tests {
             let read_page = db.read_page(page_id).unwrap();
             assert_eq!(read_page.as_bytes()[100], 0xAB);
         }
-
         cleanup(&path);
     }
-
     #[test]
     fn test_database_crash_recovery() {
         let path = temp_db_path();
         cleanup(&path);
-
         let page_id;
         {
             let db = Database::open(&path).unwrap();
@@ -439,10 +398,8 @@ mod tests {
             let read_page = db.read_page(page_id).unwrap();
             assert_eq!(read_page.as_bytes()[100], 0xCD);
         }
-
         cleanup(&path);
     }
-
     #[test]
     fn test_database_checkpoint() {
         let path = temp_db_path();
@@ -456,7 +413,6 @@ mod tests {
             p1.as_bytes_mut()[100] = 0x11;
             tx1.write_page(page1.page_id(), p1).unwrap();
             tx1.commit().unwrap();
-
             let mut tx2 = db.begin().unwrap();
             let mut p2 = Page::new(PageType::BTreeLeaf, page2.page_id());
             p2.as_bytes_mut()[100] = 0x22;
@@ -471,10 +427,8 @@ mod tests {
             let db = Database::open(&path).unwrap();
             assert!(db.page_count() >= 3);
         }
-
         cleanup(&path);
     }
-
     #[test]
     fn test_database_read_only() {
         let path = temp_db_path();
@@ -493,10 +447,8 @@ mod tests {
             assert!(db.is_read_only());
             assert!(db.allocate_page(PageType::BTreeLeaf).is_err());
         }
-
         cleanup(&path);
     }
-
     #[test]
     fn test_database_multiple_transactions() {
         let path = temp_db_path();
@@ -520,10 +472,8 @@ mod tests {
             assert_eq!(r1.as_bytes()[100], 0x11);
             assert_eq!(r2.as_bytes()[100], 0x22);
         }
-
         cleanup(&path);
     }
-
     #[test]
     fn test_begin_returns_structured_error_when_state_lock_is_poisoned() {
         let path = temp_db_path();
@@ -536,7 +486,6 @@ mod tests {
                 panic!();
             })
             .join();
-
             match db.begin() {
                 Ok(_) => panic!(),
                 Err(err) => {
@@ -544,7 +493,6 @@ mod tests {
                 }
             }
         }
-
         cleanup(&path);
     }
 }

@@ -39,7 +39,6 @@ pub(super) fn indices_snapshot(
     );
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
-
     for status in snapshot.index_statuses {
         if !index_collection_visible(status.collection.as_deref(), visible_collections) {
             continue;
@@ -47,7 +46,6 @@ pub(super) fn indices_snapshot(
         seen.insert((status.collection.clone(), status.name.clone()));
         rows.push(index_status_record(Arc::clone(&schema), status));
     }
-
     for collection in snapshot.collections {
         if !visible_collections.is_none_or(|visible| visible.contains(&collection.name)) {
             continue;
@@ -75,7 +73,6 @@ pub(super) fn indices_snapshot(
             ));
         }
     }
-
     Ok(rows)
 }
 
@@ -90,7 +87,6 @@ pub(super) fn show_indexes_snapshot(
             .collect::<Vec<_>>(),
     );
     let mut rows = Vec::new();
-
     for index in runtime.index_store_ref().list_all_indices() {
         if !collection_is_visible(&index.collection, visible_collections) {
             continue;
@@ -116,7 +112,6 @@ pub(super) fn show_indexes_snapshot(
             ],
         ));
     }
-
     Ok(rows)
 }
 
@@ -182,7 +177,6 @@ pub(super) fn describe_snapshot(
         Query,
         "COLLECTION_NOT_FOUND: {collection}"
     );
-
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
         .iter()
@@ -198,7 +192,6 @@ pub(super) fn describe_snapshot(
         Query,
         "NOT_APPLICABLE: DESCRIBE {collection} has no declared column schema"
     );
-
     let schema = Arc::new(
         DESCRIBE_COLUMNS
             .iter()
@@ -270,7 +263,6 @@ pub(super) fn show_create_snapshot(
         Query,
         "NOT_APPLICABLE: SHOW CREATE TABLE {collection} is only supported for table collections"
     );
-
     let contracts = db.collection_contracts();
     let Some(contract) = contracts
         .iter()
@@ -404,7 +396,6 @@ fn collections_query_needs_column(query: &TableQuery, name: &str) -> bool {
         .order_by
         .iter()
         .any(|order| field_is_column(&order.field, name) || order.expr.is_some());
-
     projection_needs_column
         || filter_needs_column
         || order_needs_column
@@ -424,7 +415,6 @@ fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
         "session_key",
         "session_gap_ms",
     ];
-
     let projection_needs_payload =
         effective_table_projections(query)
             .iter()
@@ -453,7 +443,6 @@ fn collections_query_needs_legacy_payloads(query: &TableQuery) -> bool {
                 .iter()
                 .any(|column| field_is_column(&order.field, column))
     });
-
     projection_needs_payload || filter_needs_payload || order_needs_payload
 }
 
@@ -480,7 +469,6 @@ pub(super) fn collections_snapshot(
     let needs_on_disk_bytes = collections_query_needs_column(query, "on_disk_bytes");
     let needs_entities = collections_query_needs_column(query, "entities");
     let event_sources = std::cell::OnceCell::new();
-
     snapshot
         .collections
         .into_iter()
@@ -641,13 +629,11 @@ pub(super) fn stats_snapshot(
     }
     let snapshot = runtime.try_catalog()?;
     let store = runtime.db().store();
-
     let checkpoint_stats = runtime
         .inner
         .checkpoint_projection_stats
         .snapshot(runtime.cdc_current_lsn());
     let pending_wal_records = runtime.db().embedded_pending_wal_records().unwrap_or(0);
-
     let mut rows = Vec::new();
     append_memory_budget_stats(&mut rows, &schema, runtime, target.as_deref());
     append_scrub_stats(
@@ -666,7 +652,6 @@ pub(super) fn stats_snapshot(
         if !visible_collections.is_none_or(|visible| visible.contains(&collection.name)) {
             continue;
         }
-
         rows.push(stats_row(
             &schema,
             &collection.name,
@@ -713,7 +698,6 @@ pub(super) fn stats_snapshot(
             continue;
         }
         append_consolidation_stats(&mut rows, &schema, store.as_ref(), &collection.name);
-
         match collection.model {
             CollectionModel::TABLE => {
                 append_table_stats(&mut rows, &schema, store.as_ref(), &collection.name)?;
@@ -767,7 +751,6 @@ fn append_scrub_stats(
     if target.is_some_and(|target| target != SCRUB_COLLECTION) {
         return;
     }
-
     rows.push(stats_row(
         schema,
         SCRUB_COLLECTION,
@@ -849,11 +832,9 @@ fn append_memory_budget_stats(
     if target.is_some_and(|target| target != MEMORY_BUDGET_COLLECTION) {
         return;
     }
-
     runtime.refresh_memory_accounting();
     let budget = runtime.memory_budget();
     let accounting = runtime.memory_accounting();
-
     rows.push(stats_row(
         schema,
         MEMORY_BUDGET_COLLECTION,
@@ -945,11 +926,9 @@ fn append_consolidation_thresholds(
         CONSOLIDATION_ENTITIES_PER_TICK, CONSOLIDATION_FRAGMENTATION_RATIO,
         CONSOLIDATION_TOMBSTONE_RATIO,
     };
-
     if target.is_some_and(|target| target != CONSOLIDATION_COLLECTION) {
         return;
     }
-
     rows.push(stats_row(
         schema,
         CONSOLIDATION_COLLECTION,
@@ -983,7 +962,6 @@ fn append_consolidation_stats(
         return;
     };
     let consolidation = manager.stats().consolidation;
-
     for (metric, value) in [
         ("consolidation_runs_started", consolidation.runs_started),
         ("consolidation_runs_completed", consolidation.runs_completed),
@@ -1021,7 +999,6 @@ fn append_table_stats(
     else {
         return Ok(());
     };
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1082,7 +1059,6 @@ fn append_document_stats(
     let mut field_names = std::collections::BTreeSet::new();
     let mut key_counts = BTreeMap::<String, u64>::new();
     let mut type_counts = BTreeMap::<String, BTreeMap<&'static str, u64>>::new();
-
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
@@ -1091,7 +1067,6 @@ fn append_document_stats(
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
-
         row_count += 1;
         for (name, _) in row.iter_fields() {
             if !field_names.contains(name) {
@@ -1106,7 +1081,6 @@ fn append_document_stats(
         let body_fields = stats_row_field(row, column_schema.as_deref().map(Vec::as_slice), "body")
             .and_then(document_body_top_level_fields)
             .unwrap_or_default();
-
         for (name, value) in &body_fields {
             *key_counts.entry(name.clone()).or_default() += 1;
             *type_counts
@@ -1118,7 +1092,6 @@ fn append_document_stats(
         field_names.extend(body_fields.into_iter().map(|(name, _)| name));
         true
     })?;
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1181,7 +1154,6 @@ fn append_document_stats(
             Value::Array(most_common_values(column.mcv.as_ref())),
         ));
     }
-
     for (name, count) in key_counts {
         let coverage = if row_count == 0 {
             0.0
@@ -1220,7 +1192,6 @@ fn append_kv_stats(
     let mut total_key_bytes = 0u64;
     let mut total_value_bytes = 0u64;
     let mut type_counts = BTreeMap::<&'static str, u64>::new();
-
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
@@ -1243,7 +1214,6 @@ fn append_kv_stats(
         }
         true
     })?;
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1288,7 +1258,6 @@ fn append_graph_stats(
     let mut degree = BTreeMap::<String, u64>::new();
     let mut node_labels = BTreeMap::<String, u64>::new();
     let mut edge_labels = BTreeMap::<String, u64>::new();
-
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
@@ -1309,14 +1278,12 @@ fn append_graph_stats(
         }
         true
     })?;
-
     let max_degree = degree.values().copied().max().unwrap_or(0);
     let avg_degree = degree
         .values()
         .sum::<u64>()
         .checked_div(node_count)
         .unwrap_or(0);
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1377,7 +1344,6 @@ fn append_vector_stats(
     let mut vector_count = 0u64;
     let mut observed_dimension = None;
     let mut hybrid_count = 0u64;
-
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
@@ -1392,7 +1358,6 @@ fn append_vector_stats(
         }
         true
     })?;
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1438,7 +1403,6 @@ fn append_queue_stats(
     let mut delivered_count = 0u64;
     let mut acked_count = 0u64;
     let mut max_attempts_seen = 0u64;
-
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
@@ -1461,7 +1425,6 @@ fn append_queue_stats(
         }
         true
     })?;
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1511,7 +1474,6 @@ fn append_timeseries_stats(
     let mut metric_counts = BTreeMap::<String, u64>::new();
     let mut oldest = None::<u64>;
     let mut newest = None::<u64>;
-
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
@@ -1530,7 +1492,6 @@ fn append_timeseries_stats(
         }));
         true
     })?;
-
     rows.push(stats_row(
         schema,
         collection,
@@ -1717,7 +1678,6 @@ pub(super) fn columns_snapshot(
         .iter()
         .map(|contract| (contract.name.as_str(), contract))
         .collect();
-
     let tenant = frame.effective_scope();
     let event_sources = std::cell::OnceCell::new();
     for collection in snapshot.collections {
@@ -1741,7 +1701,6 @@ pub(super) fn columns_snapshot(
         let Some(contract) = contracts_by_name.get(collection.name.as_str()).copied() else {
             continue;
         };
-
         if !contract.declared_columns.is_empty() {
             records.extend(contract.declared_columns.iter().map(|column| {
                 column_record(
@@ -1771,7 +1730,6 @@ pub(super) fn columns_snapshot(
             )?);
         }
     }
-
     if frame.identity().is_some() {
         records.retain(|row| {
             let (Some(Value::Text(collection)), Some(Value::Text(field))) =
@@ -1833,7 +1791,6 @@ fn infer_document_columns(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let mut fields: BTreeMap<String, InferredColumn> = BTreeMap::new();
     let mut document_count = 0usize;
-
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Ok(Vec::new());
     };
@@ -1855,7 +1812,6 @@ fn infer_document_columns(
         {
             return true;
         }
-
         document_count += 1;
         let mut record = |name: &str, value: &Value| {
             let entry = fields.entry(name.to_string()).or_insert(InferredColumn {
@@ -1896,11 +1852,9 @@ fn infer_document_columns(
         manager.try_for_each_newest_base_entity(DOCUMENTS_FOR_COLUMNS, usize::MAX, &mut visit)?;
         manager.for_each_entity(visit);
     }
-
     if document_count == 0 {
         return Ok(Vec::new());
     }
-
     Ok(fields
         .into_iter()
         .map(|(name, inferred)| {
@@ -1930,7 +1884,6 @@ fn infer_document_columns(
 mod scoped_stats_memory_tests {
     use super::*;
     use crate::storage::no_malloc_hot_paths::measure_allocations;
-
     #[test]
     fn memory_budget_stats_do_not_materialize_unrelated_wal_payloads() {
         let directory = tempfile::tempdir().expect("");
@@ -1972,7 +1925,6 @@ mod scoped_stats_memory_tests {
         );
         assert!(measured.allocated_bytes <= baseline.allocated_bytes + 256 * 1024);
     }
-
     #[test]
     fn collection_stats_do_not_clone_unrelated_database_rows() {
         let store = UnifiedStore::new();
@@ -2014,7 +1966,6 @@ mod scoped_stats_memory_tests {
         );
         assert!(measured.allocated_bytes <= baseline.allocated_bytes + 65536);
     }
-
     #[test]
     fn document_observation_does_not_clone_payloads_to_infer_types() {
         let observe = |payload_bytes| {
@@ -2087,7 +2038,6 @@ mod scoped_index_introspection_io_tests {
     use super::*;
     use crate::storage::engine::pager::measure_pager_read_bytes;
     use crate::storage::{EntityId, UnifiedEntity};
-
     #[test]
     fn show_indexes_on_does_not_read_unrelated_collection_payloads() {
         let directory = tempfile::tempdir().expect("");
@@ -2115,7 +2065,6 @@ mod scoped_index_introspection_io_tests {
             }
             runtime.checkpoint().expect("");
         }
-
         let runtime = RedDBRuntime::with_options(options).expect("");
         let (result, read_bytes) =
             measure_pager_read_bytes(|| runtime.exec("SHOW INDEXES ON target"));
@@ -2134,7 +2083,6 @@ mod scoped_collection_introspection_io_tests {
     use crate::storage::engine::pager::measure_pager_read_bytes;
     use crate::storage::no_malloc_hot_paths::measure_allocations;
     use crate::storage::{EntityId, UnifiedEntity};
-
     fn persistent_fixture() -> (tempfile::TempDir, RedDBRuntime) {
         let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("collections.rdb"))
@@ -2161,11 +2109,9 @@ mod scoped_collection_introspection_io_tests {
             }
             runtime.checkpoint().expect("");
         }
-
         let runtime = RedDBRuntime::with_options(options).expect("");
         (directory, runtime)
     }
-
     #[test]
     fn filtered_red_collections_does_not_read_unrelated_collection_pages() {
         let (_directory, runtime) = persistent_fixture();
@@ -2179,7 +2125,6 @@ mod scoped_collection_introspection_io_tests {
         );
         assert!(read_bytes <= 64 * 1024);
     }
-
     #[test]
     fn red_columns_for_one_collection_does_not_read_the_documents_of_others() {
         let directory = tempfile::tempdir().expect("");
@@ -2234,7 +2179,6 @@ mod scoped_collection_introspection_io_tests {
         assert_eq!(names, ["large", "small"]);
         assert!(one * 2 < all);
     }
-
     #[test]
     fn statements_naming_one_table_do_not_read_unrelated_collection_pages() {
         let (_directory, runtime) = persistent_fixture();
@@ -2256,7 +2200,6 @@ mod scoped_collection_introspection_io_tests {
             assert!(error.contains("NOT_APPLICABLE"));
         }
     }
-
     #[test]
     fn unfiltered_red_collections_counts_rows_without_reading_payload_pages() {
         let (_directory, runtime) = persistent_fixture();
@@ -2277,7 +2220,6 @@ mod scoped_collection_introspection_io_tests {
         );
         assert!(read_bytes <= 64 * 1024);
     }
-
     #[test]
     fn projected_red_collections_does_not_measure_unrequested_disk_bytes() {
         let (_directory, runtime) = persistent_fixture();
@@ -2291,7 +2233,6 @@ mod scoped_collection_introspection_io_tests {
         );
         assert!(read_bytes <= 64 * 1024);
     }
-
     #[test]
     fn selected_large_red_collection_bounds_synchronous_disk_accounting() {
         let (_directory, runtime) = persistent_fixture();
@@ -2313,7 +2254,6 @@ mod scoped_collection_introspection_io_tests {
         );
         assert!(read_bytes <= 2 * 1024 * 1024);
     }
-
     #[test]
     fn selected_legacy_collection_still_observes_payload_when_model_is_requested() {
         let (_directory, runtime) = persistent_fixture();

@@ -81,7 +81,6 @@ impl super::keyed_spine::KeyedVersion for VaultEntry {
     fn key(&self) -> &str {
         &self.key
     }
-
     fn version(&self) -> i64 {
         self.version
     }
@@ -145,19 +144,15 @@ impl<'a> KvAtomicOps<'a> {
             tenant: current_tenant(),
         }
     }
-
     fn for_tenant(runtime: &'a RedDBRuntime, tenant: Option<String>) -> Self {
         Self { runtime, tenant }
     }
-
     fn store(&self) -> Arc<UnifiedStore> {
         self.runtime.db().store()
     }
-
     fn vault_lock_key(&self, key: &str) -> String {
         format!("vault/{}/{}", self.tenant.as_deref().unwrap_or(""), key)
     }
-
     fn vault_row_in_scope(&self, row: &RowData) -> bool {
         let tenant = row.get_field("_vault_tenant").and_then(|v| match v {
             Value::Text(t) => Some(t.as_ref()),
@@ -165,7 +160,6 @@ impl<'a> KvAtomicOps<'a> {
         });
         tenant == self.tenant.as_deref()
     }
-
     pub fn set(
         &self,
         model: CollectionModel,
@@ -177,7 +171,6 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<(bool, EntityId)> {
         self.set_inner(model, col, key, value, ttl, &[], nx, vec![])
     }
-
     pub fn set_with_tags(
         &self,
         col: &str,
@@ -189,7 +182,6 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<(bool, EntityId)> {
         self.set_inner(CollectionModel::KV, col, key, value, ttl, tags, nx, vec![])
     }
-
     pub fn set_with_tags_and_metadata(
         &self,
         col: &str,
@@ -202,7 +194,6 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<(bool, EntityId)> {
         self.set_inner(CollectionModel::KV, col, key, value, ttl, tags, nx, meta)
     }
-
     fn with_kv_txn_wal_capture<T>(&self, f: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
         if self.runtime.current_xid().is_some()
             && !UnifiedStore::deferred_store_wal_capture_active()
@@ -212,7 +203,6 @@ impl<'a> KvAtomicOps<'a> {
             f()
         }
     }
-
     fn write_or_commit_xid(&self, collection: &str) -> Xid {
         self.runtime.write_xid(collection).unwrap_or_else(|| {
             let mgr = self.runtime.snapshot_manager();
@@ -221,7 +211,6 @@ impl<'a> KvAtomicOps<'a> {
             xid
         })
     }
-
     fn with_kv_rmw_lock<T>(
         &self,
         model: CollectionModel,
@@ -243,7 +232,6 @@ impl<'a> KvAtomicOps<'a> {
         let _pub = (versioned || in_txn).then(|| store.vault_publication_lock.lock());
         f(&store, versioned, in_txn)
     }
-
     fn with_vault_write_lock<T>(
         &self,
         col: &str,
@@ -262,7 +250,6 @@ impl<'a> KvAtomicOps<'a> {
         self.ensure_declared_model(CollectionModel::VAULT, col)?;
         f(&store)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn set_inner(
         &self,
@@ -301,7 +288,6 @@ impl<'a> KvAtomicOps<'a> {
         let _rmw_guard = rmw.lock();
         self.set_holding_key(model, col, key, value, ttl, tags, nx, meta)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn set_holding_key(
         &self,
@@ -334,7 +320,6 @@ impl<'a> KvAtomicOps<'a> {
             self.with_kv_txn_wal_capture(run)
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn set_unlocked(
         &self,
@@ -353,7 +338,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         let versioned = self.is_versioned_collection(model, col)?;
         self.ensure_keyed_collection(model, col)?;
-
         if model == CollectionModel::VAULT {
             let latest = self.get_vault_entry(col, key)?;
             let was_present = latest.as_ref().is_some_and(|e| !e.tombstone);
@@ -369,7 +353,6 @@ impl<'a> KvAtomicOps<'a> {
             rt.record_vault_watch(op, col, key, &entry, latest.as_ref());
             return Ok((!was_present, entry.id));
         }
-
         self.check_key_write(model, col, key, !nx)?;
         let action = if nx {
             PolicyAction::Select
@@ -385,7 +368,6 @@ impl<'a> KvAtomicOps<'a> {
             rt.inner.kv_stats.incr_puts();
             return Ok((false, existing.unwrap().1));
         }
-
         let before = existing.as_ref().map(|(v, _)| Value::to_json(v));
         let op = if was_present {
             ChangeOperation::Update
@@ -407,9 +389,7 @@ impl<'a> KvAtomicOps<'a> {
         let prior = rows.pop();
         let previous = prior.as_ref().filter(|_| atomic).map(|r| r.id);
         let prior_ver = prior.filter(|_| mvcc);
-
         meta.extend(kv_write_metadata(ttl, tags));
-
         let input = CreateKvInput {
             collection: col.into(),
             key: key.into(),
@@ -475,7 +455,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok((!was_present, output_id))
     }
-
     pub fn get(
         &self,
         model: CollectionModel,
@@ -498,7 +477,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(result.map(|(v, _)| v))
     }
-
     pub fn delete(&self, model: CollectionModel, col: &str, key: &str) -> RedDBResult<bool> {
         let rt = self.runtime;
         reject_red_config_kv(col)?;
@@ -535,7 +513,6 @@ impl<'a> KvAtomicOps<'a> {
             self.with_kv_txn_wal_capture(run)
         }
     }
-
     fn delete_unlocked(
         &self,
         model: CollectionModel,
@@ -578,7 +555,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(true)
     }
-
     fn remove_rows(&self, col: &str, rows: Vec<UnifiedEntity>, ver: bool) -> RedDBResult<bool> {
         let rt = self.runtime;
         if !ver {
@@ -619,7 +595,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(true)
     }
-
     fn delete_existing_for_replace_unlocked(&self, col: &str, id: EntityId) -> RedDBResult<()> {
         let store = self.store();
         if !self
@@ -631,7 +606,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(())
     }
-
     fn persist_updated_entity(
         store: &UnifiedStore,
         manager: &crate::storage::SegmentManager,
@@ -645,7 +619,6 @@ impl<'a> KvAtomicOps<'a> {
             .persist_entities_to_pager(col, std::slice::from_ref(&entity))
             .map_err(RedDBError::internal)
     }
-
     fn tombstone_version(&self, col: &str, entity: UnifiedEntity, xid: Xid) -> RedDBResult<()> {
         let store = self.store();
         let _pub = store.vault_publication_lock.lock();
@@ -665,7 +638,6 @@ impl<'a> KvAtomicOps<'a> {
         store.context_index().remove_entity(id);
         Ok(())
     }
-
     fn restamp_xmin(&self, col: &str, mut entity: UnifiedEntity, xid: Xid) -> RedDBResult<()> {
         let store = self.store();
         let Some(manager) = store.get_collection(col) else {
@@ -674,7 +646,6 @@ impl<'a> KvAtomicOps<'a> {
         entity.set_xmin(xid);
         Self::persist_updated_entity(&store, &manager, col, entity)
     }
-
     fn existing_ttl_ms(&self, col: &str, key: &str) -> RedDBResult<Option<u64>> {
         let Some(entity) = self.get_entity(CollectionModel::KV, col, key)? else {
             return Ok(None);
@@ -685,14 +656,12 @@ impl<'a> KvAtomicOps<'a> {
             .as_ref()
             .and_then(kv_stored_ttl_ms))
     }
-
     fn resolve_ttl(&self, col: &str, key: &str, ttl: Option<u64>) -> RedDBResult<Option<u64>> {
         match ttl {
             Some(ms) => Ok(Some(ms)),
             None => self.existing_ttl_ms(col, key),
         }
     }
-
     fn resident_counter_metadata(
         &self,
         col: &str,
@@ -711,7 +680,6 @@ impl<'a> KvAtomicOps<'a> {
         };
         Ok((tags, ttl))
     }
-
     fn replace_kv_rmw_unlocked(
         &self,
         model: CollectionModel,
@@ -760,7 +728,6 @@ impl<'a> KvAtomicOps<'a> {
             .record_kv_watch_event(op, col, key, id.raw(), before, after);
         Ok(())
     }
-
     pub fn incr(
         &self,
         model: CollectionModel,
@@ -809,7 +776,6 @@ impl<'a> KvAtomicOps<'a> {
         let _guard = rmw_lock.lock();
         self.incr_locked(model, col, key, by, ttl)
     }
-
     pub(super) fn incr_locked(
         &self,
         model: CollectionModel,
@@ -872,7 +838,6 @@ impl<'a> KvAtomicOps<'a> {
         rt.inner.kv_stats.incr_incrs();
         Ok(next)
     }
-
     pub(super) fn try_increment_group(
         &self,
         col: &str,
@@ -977,7 +942,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(Some(values))
     }
-
     pub fn cas(
         &self,
         model: CollectionModel,
@@ -1018,7 +982,6 @@ impl<'a> KvAtomicOps<'a> {
             Ok((true, current))
         })
     }
-
     pub(crate) fn change<E>(
         &self,
         col: &str,
@@ -1053,7 +1016,6 @@ impl<'a> KvAtomicOps<'a> {
             Ok(Some(Ok(id)))
         })
     }
-
     pub fn invalidate_tags(&self, col: &str, tags: &[String]) -> RedDBResult<usize> {
         let rt = self.runtime;
         reject_red_config_kv(col)?;
@@ -1161,11 +1123,9 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(removed)
     }
-
     pub fn tags_for_key(&self, col: &str, key: &str) -> Vec<String> {
         self.try_tags_for_key(col, key).unwrap_or_default()
     }
-
     pub fn try_tags_for_key(&self, col: &str, key: &str) -> RedDBResult<Vec<String>> {
         let rt = self.runtime;
         reject_red_config_kv(col)?;
@@ -1190,11 +1150,9 @@ impl<'a> KvAtomicOps<'a> {
             .map(|m| metadata_string_array(m, "_kv_tags"))
             .unwrap_or_default())
     }
-
     fn ensure_kv_collection(&self, col: &str) -> RedDBResult<()> {
         self.ensure_keyed_collection(CollectionModel::KV, col)
     }
-
     fn ensure_keyed_collection(&self, model: CollectionModel, col: &str) -> RedDBResult<()> {
         let store = self.store();
         if store.get_collection(col).is_some() {
@@ -1225,7 +1183,6 @@ impl<'a> KvAtomicOps<'a> {
             .map(|_| ())
             .map_err(RedDBError::internal)
     }
-
     fn get_entry(
         &self,
         model: CollectionModel,
@@ -1237,7 +1194,6 @@ impl<'a> KvAtomicOps<'a> {
             .record(key)?
             .and_then(|r| r.value.map(|v| (v, r.id))))
     }
-
     pub(super) fn read_latest(&self) -> RedDBResult<Option<CurrentSnapshotGuard>> {
         let Some(mut view) = super::impl_core::capture_current_snapshot() else {
             return Ok(None);
@@ -1254,7 +1210,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(Some(CurrentSnapshotGuard::install(view)))
     }
-
     fn is_versioned_collection(
         &self,
         model: CollectionModel,
@@ -1262,7 +1217,6 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<bool> {
         super::kv_read::is_versioned(self.runtime, model, collection)
     }
-
     fn check_key_write(
         &self,
         model: CollectionModel,
@@ -1272,7 +1226,6 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<()> {
         KvReadResolver::for_keyed_model(self.runtime, model, collection)?.check_write(key, replaces)
     }
-
     fn rows_to_remove(
         &self,
         model: CollectionModel,
@@ -1283,7 +1236,6 @@ impl<'a> KvAtomicOps<'a> {
         KvReadResolver::for_keyed_model(self.runtime, model, collection)?
             .rows_to_remove(key, action)
     }
-
     fn get_entity(
         &self,
         model: CollectionModel,
@@ -1292,7 +1244,6 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<Option<UnifiedEntity>> {
         KvReadResolver::for_keyed_model(self.runtime, model, collection)?.owned_entity(key)
     }
-
     fn latest_kv_entries(
         &self,
         col: &str,
@@ -1333,7 +1284,6 @@ impl<'a> KvAtomicOps<'a> {
         if budget_active {
             super::function_budget::charge(0)?;
         }
-
         if !has_scheduled_expiry {
             let mut entries: BTreeMap<String, UnifiedEntity> = BTreeMap::new();
             super::function_budget::try_scan(
@@ -1360,7 +1310,6 @@ impl<'a> KvAtomicOps<'a> {
             )?;
             return Ok(entries.into_iter().collect());
         }
-
         let mut live_results = Vec::new();
         let mut lower_bound: Option<String> = None;
         let mut pass = 0usize;
@@ -1438,7 +1387,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(live_results)
     }
-
     fn decode_vault_entry(
         &self,
         entity: UnifiedEntity,
@@ -1461,7 +1409,6 @@ impl<'a> KvAtomicOps<'a> {
             self.tenant.clone(),
         ))
     }
-
     fn get_vault_entry(&self, collection: &str, key: &str) -> RedDBResult<Option<VaultEntry>> {
         self.record_vault_read(collection, Some(key))?;
         let mut pending = None;
@@ -1475,7 +1422,6 @@ impl<'a> KvAtomicOps<'a> {
         })?;
         Ok(latest)
     }
-
     fn get_vault_entry_version(
         &self,
         collection: &str,
@@ -1490,13 +1436,11 @@ impl<'a> KvAtomicOps<'a> {
         })?;
         Ok(selected)
     }
-
     fn vault_versions(&self, collection: &str, key: &str) -> RedDBResult<Vec<VaultEntry>> {
         let mut versions = Vec::new();
         self.visit_vault_versions(collection, key, true, |entry| versions.push(entry))?;
         Ok(versions)
     }
-
     fn visit_stored_vault(
         &self,
         col: &str,
@@ -1546,7 +1490,6 @@ impl<'a> KvAtomicOps<'a> {
         }
         Ok(())
     }
-
     fn visit_vault_versions(
         &self,
         col: &str,
@@ -1576,7 +1519,6 @@ impl<'a> KvAtomicOps<'a> {
         self.visit_pending_vault_entries(col, Some(key), visit);
         Ok(())
     }
-
     fn latest_vault_entries(
         &self,
         col: &str,
@@ -1620,7 +1562,6 @@ impl<'a> KvAtomicOps<'a> {
             .filter(|e| prefix.is_none_or(|p| e.key.starts_with(p)))
             .collect())
     }
-
     fn legacy_vault_entry(&self, collection: &str, key: &str) -> RedDBResult<Option<VaultEntry>> {
         if collection != "red.vault" || self.tenant.is_some() || !show_secrets_allows_key(key) {
             return Ok(None);
@@ -1647,7 +1588,6 @@ impl<'a> KvAtomicOps<'a> {
             tenant: None,
         }))
     }
-
     fn append_vault_version(
         &self,
         col: &str,
@@ -1661,7 +1601,6 @@ impl<'a> KvAtomicOps<'a> {
             self.append_vault_version_unlocked(col, key, value, op, tombstone, tags)
         })
     }
-
     fn append_vault_version_unlocked(
         &self,
         col: &str,
@@ -1714,7 +1653,6 @@ impl<'a> KvAtomicOps<'a> {
         super::execution_context::forget_current_secrets();
         stored
     }
-
     fn purge_vault_versions(&self, col: &str, key: &str) -> RedDBResult<usize> {
         crate::bail_if!(
             self.runtime.vcs_is_versioned(col)?,
@@ -1743,7 +1681,6 @@ impl<'a> KvAtomicOps<'a> {
             Ok(purged)
         })
     }
-
     fn ensure_declared_model(&self, model: CollectionModel, collection: &str) -> RedDBResult<()> {
         KvReadResolver::for_keyed_model(self.runtime, model, collection).map(|_| ())
     }
@@ -1777,7 +1714,6 @@ impl RedDBRuntime {
         records.sort_unstable_by_key(|(id, _)| id.raw());
         Ok(records.into_iter().map(|(_, encoded)| encoded).collect())
     }
-
     fn save_vault_collection_contract(&self, col: &str) -> RedDBResult<()> {
         let mut contract = kv_collection_contract(col);
         contract.declared_model = CollectionModel::VAULT;
@@ -1786,7 +1722,6 @@ impl RedDBRuntime {
             .map_err(RedDBError::internal)?;
         db.persist_metadata().map_err(RedDBError::internal)
     }
-
     pub fn import_vault_collection_records(
         &self,
         col: &str,
@@ -1870,7 +1805,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(count)
     }
-
     pub(crate) fn reject_vault_transaction(&self) -> RedDBResult<()> {
         crate::bail_if!(
             self.inner.transaction_state.in_transaction(current_connection_id()),
@@ -1878,7 +1812,6 @@ impl RedDBRuntime {
         );
         Ok(())
     }
-
     fn ensure_default_vault(&self) -> RedDBResult<()> {
         self.provision_default_vault_key()?;
         let lock = self.inner.rmw_locks.lock_for("red.vault", "initialize");
@@ -1892,7 +1825,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn provision_default_vault_key(&self) -> RedDBResult<()> {
         let auth = self.inner.auth_store.read().clone().ok_or_else(|| {
             RedDBError::query("secret storage requires an enabled, unsealed vault")
@@ -1904,7 +1836,6 @@ impl RedDBRuntime {
         auth.ensure_vault_secret_key_result()
             .map_err(RedDBError::query)
     }
-
     pub(crate) fn set_user_secret(&self, key: &str, value: Option<String>) -> RedDBResult<()> {
         self.check_vault_capability("vault:write", "red.vault", key)
             .map_err(RedDBError::Query)?;
@@ -1929,7 +1860,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(())
     }
-
     pub(crate) fn query_secret_value(&self, path: &str) -> RedDBResult<Option<Value>> {
         let (collection, key) = path.split_once('/').unwrap_or(("red.vault", path));
         let (collection, key, owner_tenant) = if collection == "platform" {
@@ -2003,7 +1933,6 @@ impl RedDBRuntime {
         )?;
         Ok(value)
     }
-
     pub(crate) fn show_user_secrets(&self, prefix: Option<&str>) -> RedDBResult<UnifiedResult> {
         self.provision_default_vault_key()?;
         let ops = KvAtomicOps::new(self);
@@ -2067,11 +1996,9 @@ impl RedDBRuntime {
             .sort_by_key(|r| r.get("key").map(Value::display_string));
         Ok(result)
     }
-
     pub(crate) fn seal_vault_value(&self, collection: &str, value: Value) -> RedDBResult<Value> {
         self.seal_vault_value_for_tenant(collection, value, current_tenant().as_deref())
     }
-
     fn seal_vault_value_for_tenant(
         &self,
         collection: &str,
@@ -2091,11 +2018,9 @@ impl RedDBRuntime {
         payload.extend_from_slice(&ciphertext);
         Ok(Value::Secret(payload))
     }
-
     fn vault_key_available(&self, collection: &str) -> bool {
         self.vault_encryption_key(collection).is_ok()
     }
-
     fn vault_encryption_key(&self, collection: &str) -> RedDBResult<[u8; 32]> {
         let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
             RedDBError::query("vault sealed_unavailable: no key provider is configured")
@@ -2111,11 +2036,9 @@ impl RedDBRuntime {
             RedDBError::query("vault sealed_unavailable: cluster vault key is missing")
         })
     }
-
     fn unseal_vault_value(&self, collection: &str, sealed: &Value) -> RedDBResult<Value> {
         self.unseal_vault_value_for_tenant(collection, sealed, current_tenant().as_deref())
     }
-
     fn unseal_vault_value_for_tenant(
         &self,
         collection: &str,
@@ -2177,7 +2100,6 @@ impl RedDBRuntime {
         );
         Ok(value)
     }
-
     pub(crate) fn peek_vault_unsealed(
         &self,
         collection: &str,
@@ -2191,7 +2113,6 @@ impl RedDBRuntime {
         }
         Ok(self.unseal_vault_value(collection, &entry.value).ok())
     }
-
     fn vault_target_resource(collection: &str, key: &str) -> String {
         if collection == "red.vault" {
             format!("red.vault/{}", key.to_ascii_lowercase())
@@ -2199,13 +2120,11 @@ impl RedDBRuntime {
             format!("{collection}.{key}")
         }
     }
-
     fn current_vault_actor() -> String {
         current_auth_identity()
             .map(|(principal, _)| principal)
             .unwrap_or_else(|| "anonymous".to_string())
     }
-
     fn vault_request_id() -> String {
         let conn_id = current_connection_id();
         if conn_id == 0 {
@@ -2214,7 +2133,6 @@ impl RedDBRuntime {
             format!("conn-{conn_id}")
         }
     }
-
     pub(crate) fn check_vault_capability(
         &self,
         action: &str,
@@ -2223,7 +2141,6 @@ impl RedDBRuntime {
     ) -> Result<(), String> {
         self.check_vault_capability_in_tenant(action, collection, key, current_tenant().as_deref())
     }
-
     pub(crate) fn check_vault_capability_in_tenant(
         &self,
         action: &str,
@@ -2291,7 +2208,6 @@ impl RedDBRuntime {
             ))
         }
     }
-
     fn audit_vault(
         &self,
         operation: &str,
@@ -2340,7 +2256,6 @@ impl RedDBRuntime {
         }
         self.audit_log().record_event(b.build());
     }
-
     fn record_vault_watch(
         &self,
         op: ChangeOperation,
@@ -2358,7 +2273,6 @@ impl RedDBRuntime {
             Some(vault_entry_metadata_json(entry)),
         );
     }
-
     fn emit_vault_meta(
         &self,
         col: &str,
@@ -2383,7 +2297,6 @@ impl RedDBRuntime {
             vec![],
         )
     }
-
     fn check_vault_meta(
         &self,
         col: &str,
@@ -2396,7 +2309,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn record_vault_op(
         &self,
@@ -2417,7 +2329,6 @@ impl RedDBRuntime {
         self.audit_vault(name, col, key, ao, reason, entry, true);
         self.emit_vault_control_event(kind, co, action, col, key, reason, entry, extra)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_vault_control_event(
         &self,
@@ -2474,7 +2385,6 @@ impl RedDBRuntime {
             }
         }
         fields.extend(extra);
-
         let event = ControlEvent {
             kind,
             outcome,
@@ -2492,7 +2402,6 @@ impl RedDBRuntime {
             Err(_) => Ok(()),
         }
     }
-
     fn unseal_vault_entry_audited(
         &self,
         col: &str,
@@ -2537,7 +2446,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn resolve_vault_secret_value(&self, col: &str, key: &str) -> RedDBResult<Value> {
         let entry = KvAtomicOps::new(self).get_vault_entry(col, key)?;
         self.unseal_vault_entry_audited(col, key, "vault:reveal", entry)
@@ -2609,7 +2517,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     #[inline]
     fn typed_kv_direct_context_eligible(&self, collection: &str) -> bool {
         let conn_id = current_connection_id();
@@ -2648,7 +2555,6 @@ impl RedDBRuntime {
         }
         true
     }
-
     fn check_typed_kv_access<'a>(
         &self,
         collection: &str,
@@ -2675,7 +2581,6 @@ impl RedDBRuntime {
         }
         Ok(cached)
     }
-
     fn exec_typed_kv_bool(&self, cmd: KvCommand, field: &str) -> RedDBResult<bool> {
         let res = self.execute_prepared_query("", QueryExpr::KvCommand(cmd))?;
         Ok(res
@@ -2685,7 +2590,6 @@ impl RedDBRuntime {
             .and_then(|r| r.get(field))
             .is_some_and(|v| matches!(v, Value::Boolean(true))))
     }
-
     pub fn resolve_typed_kv_collection(
         &self,
         col: &str,
@@ -2702,7 +2606,6 @@ impl RedDBRuntime {
         });
         Ok((ddl_epoch, has_manager, token))
     }
-
     pub fn execute_typed_kv_get(
         &self,
         col: &str,
@@ -2741,7 +2644,6 @@ impl RedDBRuntime {
         self.inner.kv_stats.incr_gets();
         Ok(entry.map(|e| e.value.unwrap_or(Value::Null)))
     }
-
     pub fn execute_typed_kv_put(
         &self,
         col: &str,
@@ -2779,7 +2681,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(created)
     }
-
     pub fn execute_typed_kv_delete(
         &self,
         col: &str,
@@ -2803,7 +2704,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(deleted)
     }
-
     pub fn execute_kv_command(
         &self,
         raw_query: &str,
@@ -2854,7 +2754,6 @@ impl RedDBRuntime {
                 (f, v),
             ])
         };
-
         match cmd {
             Kc::Put {
                 model,
@@ -3218,7 +3117,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn filter_vault_watch_events(
         &self,
         events: RedDBResult<Vec<KvWatchEvent>>,
@@ -3238,7 +3136,6 @@ impl RedDBRuntime {
             .map(vault_filter_watch_event)
             .collect()
     }
-
     pub fn vault_watch_events_since(
         &self,
         collection: &str,
@@ -3250,7 +3147,6 @@ impl RedDBRuntime {
             self.kv_watch_events_since(collection, key, since_lsn, max_count),
         )
     }
-
     pub fn vault_watch_events_since_prefix(
         &self,
         collection: &str,
@@ -3262,7 +3158,6 @@ impl RedDBRuntime {
             self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count),
         )
     }
-
     fn check_kv_invalidate_policy(&self, collection: &str) -> RedDBResult<()> {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
@@ -3297,7 +3192,6 @@ impl RedDBRuntime {
             Err(crate::err!(Query, "principal=`{username}` action=`kv:invalidate` resource=`kv:{collection}` denied by IAM policy"))
         }
     }
-
     pub(crate) fn rehydrate_kv_tags(&self) -> RedDBResult<()> {
         let db = self.db();
         let store = db.store();
@@ -3785,39 +3679,30 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
-
     fn rt() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-
     fn txt(s: impl Into<Arc<str>>) -> Value {
         Value::text(s)
     }
-
     fn int(n: i64) -> Value {
         Value::Integer(n)
     }
-
     fn bv(v: bool) -> Value {
         Value::Boolean(v)
     }
-
     fn run_sql(r: &RedDBRuntime, script: &str) {
         for s in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             r.exec(s);
         }
     }
-
     fn field(r: &RedDBRuntime, sql: &str, col: &str) -> Option<Value> {
         r.exec(sql).result.records[0].get(col).cloned()
     }
-
     fn open(opts: &RedDBOptions) -> RedDBRuntime {
         RedDBRuntime::with_options(opts.clone()).unwrap()
     }
-
     struct Kv<'a>(&'a RedDBRuntime, &'a str);
-
     impl<'a> Kv<'a> {
         fn ops(&self) -> KvAtomicOps<'a> {
             KvAtomicOps::new(self.0)
@@ -3877,11 +3762,9 @@ mod tests {
                 .has_backing()
         }
     }
-
     fn def(r: &RedDBRuntime) -> Kv<'_> {
         Kv(r, "kv_default")
     }
-
     fn run_concurrent(threads: usize, f: impl Fn(usize, &Barrier) + Sync) {
         let barrier = Barrier::new(threads);
         std::thread::scope(|s| {
@@ -3896,7 +3779,6 @@ mod tests {
             }
         });
     }
-
     fn b46_opts(path: &Path, budget: u64) -> RedDBOptions {
         let mut opts = RedDBOptions::persistent(path)
             .with_memory_budget(budget)
@@ -3904,7 +3786,6 @@ mod tests {
         opts.group_commit.window_us_override = Some(0);
         opts
     }
-
     fn assert_ttl_and_daily_tag(r: &RedDBRuntime, key: &str) {
         assert_eq!(
             r.inner.kv_tag_index.tags_for_key("kv_default", key),
@@ -3921,7 +3802,6 @@ mod tests {
             .unwrap();
         assert!(meta.get("_ttl_ms").is_some());
     }
-
     #[test]
     fn limited_kv_lists_match_full_version_selection_across_segments() {
         let r = rt();
@@ -3976,7 +3856,6 @@ mod tests {
             keys("KV LIST bounded_keys")[1..3]
         );
     }
-
     #[test]
     fn limited_kv_lists_do_not_copy_payloads_beyond_the_key_window() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -4015,7 +3894,6 @@ mod tests {
             all.peak_live_bytes, part.peak_live_bytes
         );
     }
-
     #[cfg(unix)]
     #[test]
     fn paged_replacements_batch_value_ttl_and_tags_across_cold_boots() {
@@ -4063,7 +3941,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn keyed_overwrite_and_metadata_share_one_durable_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -4109,7 +3986,6 @@ mod tests {
             vec!["daily".to_string()]
         );
     }
-
     #[test]
     fn kv_get_projection_preserves_metadata_tags_and_missing_envelope() {
         let r = rt();
@@ -4139,7 +4015,6 @@ mod tests {
         }
         assert_eq!(missing.get("tags"), Some(&super::kv_tags_value(&[])));
     }
-
     #[test]
     fn kv_key_lookup_rebuilds_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -4163,7 +4038,6 @@ mod tests {
         kv.set("beta", txt("reused"));
         assert_eq!(kv.get("beta"), Some(txt("reused")));
     }
-
     #[test]
     fn concurrent_put_if_not_exists_has_exactly_one_winner() {
         let r = rt();
@@ -4176,7 +4050,6 @@ mod tests {
         });
         assert_eq!(winners.load(Ordering::Relaxed), 1);
     }
-
     fn run_as(
         r: &RedDBRuntime,
         conn: u64,
@@ -4187,13 +4060,11 @@ mod tests {
         crate::runtime::mvcc::clear_current_connection_id();
         result
     }
-
     fn run_as_sql(r: &RedDBRuntime, conn: u64, script: &str) {
         for s in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             run_as(r, conn, s).expect(s);
         }
     }
-
     fn assert_kv_row<'a>(
         res: &'a crate::runtime::RuntimeQueryResult,
         col: &str,
@@ -4207,11 +4078,9 @@ mod tests {
         assert_eq!(row.get("key"), Some(&txt(key)));
         row
     }
-
     fn counter(r: &RedDBRuntime) -> Option<Value> {
         Kv(r, "counts").get("hits")
     }
-
     fn with_deleted_counter(dir: &Path) -> RedDBRuntime {
         let r = open(&RedDBOptions::persistent(dir.join("data.rdb")));
         run_as_sql(
@@ -4230,7 +4099,6 @@ mod tests {
         assert_eq!(counter(&r), Some(int(10)));
         r
     }
-
     fn check_counter(r: &RedDBRuntime, committed: bool) {
         let value = int(if committed { 1 } else { 11 });
         let mut expected = Vec::new();
@@ -4242,7 +4110,6 @@ mod tests {
         assert_eq!(b83_kv_list_pairs(r, "counts"), expected);
         assert_eq!(b83_sql_select_pairs(r, "counts"), expected);
     }
-
     fn reopen_counter(test: &str, committed: bool, write: impl FnOnce(&RedDBRuntime) -> Value) {
         const CHILD: &str = "REDDB_TEST_COUNTER_COMMIT_DIR";
         if let Some(dir) = std::env::var_os(CHILD) {
@@ -4272,7 +4139,6 @@ mod tests {
             if committed { 1 } else { 2 }
         );
     }
-
     fn increment_hits(r: &RedDBRuntime) -> Value {
         let res = run_as(r, 3, "KV INCR counts.hits").unwrap();
         assert_kv_row(&res, "counts", "hits")
@@ -4280,7 +4146,6 @@ mod tests {
             .unwrap()
             .clone()
     }
-
     #[test]
     fn a_counter_does_not_go_on_from_a_value_that_a_commit_deletes() {
         use std::sync::mpsc::channel;
@@ -4320,7 +4185,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn a_commit_does_not_delete_a_counter_that_somebody_changed_meanwhile() {
         reopen_counter(
@@ -4353,7 +4217,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn rolling_back_a_delete_releases_its_key_but_keeps_earlier_deletes() {
         let dir = tempfile::tempdir().unwrap();
@@ -4377,12 +4240,10 @@ mod tests {
         drop(r);
         assert_eq!(b83_sql_select_pairs(&open(&opts), "counts"), expected);
     }
-
     #[test]
     fn incr_missing_key_initialises_at_by() {
         assert_eq!(def(&rt()).incr("missing", 5), 5);
     }
-
     #[test]
     fn kv_runtime_stats_count_public_ops() {
         let r = rt();
@@ -4401,7 +4262,6 @@ mod tests {
         assert_eq!(stats.cas_success, 1);
         assert_eq!(stats.cas_conflict, 1);
     }
-
     #[test]
     fn kv_invalidate_tags_removes_matching_entries_only() {
         let r = rt();
@@ -4424,7 +4284,6 @@ mod tests {
             Some(Value::Null)
         ));
     }
-
     #[test]
     fn authenticated_kv_watch_and_deletes_apply_row_level_security() {
         let r = rt();
@@ -4454,7 +4313,6 @@ mod tests {
         assert_eq!(kv.get("visible"), None);
         assert_eq!(kv.get("hidden"), Some(txt("hidden")));
     }
-
     #[test]
     fn kv_runtime_stats_count_watch_streams_and_events() {
         let r = rt();
@@ -4470,7 +4328,6 @@ mod tests {
         }
         assert_eq!(r.stats().kv.watch_streams_active, 0);
     }
-
     #[test]
     fn counter_carries_metadata_without_resolving_the_key_again() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -4491,7 +4348,6 @@ mod tests {
         assert!(reused.allocs < repeated.allocs);
         eprintln!("counter metadata, repeated key lookup {repeated:?}, selected RID {reused:?}");
     }
-
     #[test]
     fn counter_reads_tags_and_expiry_from_the_selected_version() {
         let r = rt();
@@ -4509,7 +4365,6 @@ mod tests {
         assert_eq!(kv.ttl("stock"), Some(120_000));
         assert_eq!(kv.tags("stock"), ["current"]);
     }
-
     #[test]
     fn incr_preserves_ttl_and_tags_it_was_not_asked_to_change() {
         let r = rt();
@@ -4517,7 +4372,6 @@ mod tests {
         def(&r).incr("hits", 1);
         assert_ttl_and_daily_tag(&r, "hits");
     }
-
     #[test]
     fn cas_preserves_ttl_and_tags_it_was_not_asked_to_change() {
         let r = rt();
@@ -4526,7 +4380,6 @@ mod tests {
         assert!(kv.cas("flag", Some(&int(1)), int(2)).0);
         assert_ttl_and_daily_tag(&r, "flag");
     }
-
     #[test]
     fn incr_existing_integer_accumulates() {
         let r = rt();
@@ -4535,7 +4388,6 @@ mod tests {
         kv.incr("ctr", 1);
         assert_eq!(kv.incr("ctr", 1), 3);
     }
-
     #[test]
     fn decr_via_negative_by() {
         let r = rt();
@@ -4543,7 +4395,6 @@ mod tests {
         kv.incr("stock", 10);
         assert_eq!(kv.incr("stock", -3), 7);
     }
-
     #[test]
     fn concurrent_incr_single_key_is_atomic() {
         let r = rt();
@@ -4555,7 +4406,6 @@ mod tests {
         });
         assert_eq!(def(&r).get("counter"), Some(int(8 * 1000)));
     }
-
     #[test]
     fn incr_on_string_value_returns_error() {
         let r = rt();
@@ -4577,7 +4427,6 @@ mod tests {
             assert!(!err.contains(&large.to_string()) && !err.contains("4000"));
         }
     }
-
     #[test]
     fn cas_matching_value_succeeds() {
         let r = rt();
@@ -4589,7 +4438,6 @@ mod tests {
         );
         assert_eq!(kv.get("lock"), Some(txt("held")));
     }
-
     #[test]
     fn concurrent_cas_allows_one_success_per_round() {
         const ROUNDS: usize = 100;
@@ -4617,7 +4465,6 @@ mod tests {
         assert_eq!(successes.load(Ordering::SeqCst), ROUNDS);
         assert_eq!(def(&r).get("cas_counter"), Some(int(ROUNDS as i64)));
     }
-
     #[test]
     fn cas_mismatching_value_fails() {
         let r = rt();
@@ -4629,7 +4476,6 @@ mod tests {
         );
         assert_eq!(kv.get("lock"), Some(txt("free")));
     }
-
     #[test]
     fn cas_expect_null_on_missing_key_creates() {
         let r = rt();
@@ -4637,7 +4483,6 @@ mod tests {
         assert_eq!(kv.cas("new_key", None, txt("created")), (true, None));
         assert_eq!(kv.get("new_key"), Some(txt("created")));
     }
-
     #[test]
     fn cas_expect_null_on_existing_key_fails() {
         let r = rt();
@@ -4648,7 +4493,6 @@ mod tests {
             (false, Some(txt("worker-1")))
         );
     }
-
     #[test]
     fn cas_via_sql_roundtrip() {
         let r = rt();
@@ -4662,7 +4506,6 @@ mod tests {
             Some(bv(false))
         );
     }
-
     #[test]
     fn cas_expect_null_via_sql() {
         let r = rt();
@@ -4675,14 +4518,12 @@ mod tests {
             Some(bv(false))
         );
     }
-
     #[test]
     fn incr_via_sql_roundtrip() {
         let r = rt();
         assert_eq!(field(&r, "KV INCR hits", "value"), Some(int(1)));
         assert_eq!(field(&r, "KV INCR hits BY 4", "value"), Some(int(5)));
     }
-
     #[test]
     fn concurrent_self_referential_update_is_atomic() {
         let r = rt();
@@ -4701,7 +4542,6 @@ mod tests {
             Some(int(8 * 100))
         );
     }
-
     #[test]
     fn watch_stream_delivers_key_events_in_lsn_order() {
         let r = rt();
@@ -4724,7 +4564,6 @@ mod tests {
         );
         assert!(events.windows(2).all(|p| p[0].lsn < p[1].lsn));
     }
-
     #[test]
     fn watch_prefix_stream_delivers_matching_events_only() {
         let r = rt();
@@ -4737,7 +4576,6 @@ mod tests {
         assert_eq!(stream.poll_next().unwrap().key, "acct:2");
         assert!(stream.poll_next().is_none());
     }
-
     #[test]
     fn watch_stream_resume_from_lsn_delivers_missed_events_without_duplicates() {
         let r = rt();
@@ -4769,7 +4607,6 @@ mod tests {
         assert!(lsns.windows(2).all(|p| p[0] < p[1]));
         assert!(resumed.poll_next().is_none());
     }
-
     #[test]
     fn watch_stream_slow_consumer_drops_oldest_buffered_events() {
         let r = rt();
@@ -4782,7 +4619,6 @@ mod tests {
         assert_eq!(stream.dropped_event_count(), e.dropped_event_count);
         assert_eq!(r.stats().kv.watch_drops, e.dropped_event_count);
     }
-
     #[test]
     fn watch_stream_idle_timeout_closes_subscription() {
         let r = rt();
@@ -4793,7 +4629,6 @@ mod tests {
         assert!(stream.poll_next().is_none());
         assert_eq!(r.stats().kv.watch_streams_active, 0);
     }
-
     #[test]
     fn watch_stream_does_not_emit_rolled_back_put() {
         let r = rt();
@@ -4801,7 +4636,6 @@ mod tests {
         run_sql(&r, "BEGIN; KV PUT rollback_key = 'dirty'; ROLLBACK");
         assert!(stream.poll_next().is_none());
     }
-
     #[test]
     fn b46_kv_gt_ram_bounded_disk_residency_overwrites_and_cold_reopen() {
         use crate::storage::unified::store::take_republished_collections as take_repub;
@@ -4823,7 +4657,6 @@ mod tests {
             let resident_max = store.config().resident_memory_bytes_max.unwrap();
             let cdc_cap = r.cdc_kv_payload_budget_bytes();
             assert_eq!(cdc_cap, 512 * 1024);
-
             let _ = take_repub();
             for i in 0..total {
                 r.exec(&format!("KV PUT bench_kv.k{i:06} = '{v1}'"));
@@ -4844,7 +4677,6 @@ mod tests {
                 Some(bv(true))
             );
             assert!(take_repub().iter().all(|e| !e.starts_with("bench_kv:")));
-
             r.refresh_memory_accounting();
             let acc = r.memory_accounting();
             let mgr = store.get_collection("bench_kv").unwrap();
@@ -4859,7 +4691,6 @@ mod tests {
         assert!(Kv(&reopened, "bench_kv").backed());
         check(&reopened);
     }
-
     #[test]
     fn b46_kv_gt_ram_json_and_tags_bound_plan_cache_cdc_and_tag_index() {
         let dir = tempfile::tempdir().unwrap();
@@ -4895,7 +4726,6 @@ mod tests {
         tags.sort();
         assert_eq!(tags, vec!["env:prod", "shard:s6"]);
     }
-
     #[test]
     fn b46b_kv_gt_ram_txn_batch_insert_pages_under_memory_cap() {
         use crate::storage::memory_pools::MemoryPool;
@@ -4926,7 +4756,6 @@ mod tests {
             &r,
             "SET CONFIG runtime.result_cache.enabled = false; CREATE KV IF NOT EXISTS bench_kv",
         );
-
         let (batches, batch_size) = (128usize, 64usize);
         let (mut peak_seg, mut peak_live_seg, mut peak_total, mut plan_cache0) =
             (0u64, 0u64, 0u64, 0usize);
@@ -4987,24 +4816,20 @@ mod tests {
         let plan_final = r.inner.query_cache.read().stats().size;
         assert!(plan_final <= 4 && plan_final == plan_cache0);
         check_samples(&r);
-
         drop(store);
         r.checkpoint().unwrap();
         r.graceful_shutdown(true).unwrap();
         drop(r);
-
         let scrub = crate::storage::compact::scrub_paged(&path).unwrap();
         assert!(
             scrub.trees.findings.is_empty()
                 && scrub.assets_verified
                 && scrub.unclassified_pages == 0
         );
-
         let reopened = open(&opts);
         check_samples(&reopened);
         reopened.graceful_shutdown(true).unwrap();
     }
-
     #[test]
     fn b67_kv_expire_1s_anchors_exact_ms_and_never_expires_early() {
         use super::current_unix_ms_u64;
@@ -5014,7 +4839,6 @@ mod tests {
         let before = current_unix_ms_u64();
         r.exec("KV PUT exact_ttl.k1 = 'live_val' EXPIRE 1s");
         let after = current_unix_ms_u64();
-
         let mgr = r.db().store().get_collection("exact_ttl").unwrap();
         let entries = mgr.metadata_expiry_entries();
         assert_eq!(entries.len(), 1);
@@ -5040,18 +4864,15 @@ mod tests {
         assert_eq!(sql_rows.len(), 1);
         assert_eq!(sql_rows[0].get("key"), Some(&txt("k1")));
     }
-
     #[test]
     fn b67_kv_list_limit_1_as_json_and_sql_select_exclude_expired_without_sweeper() {
         use super::{current_unix_ms_u64, Metadata, MetadataValue};
         use crate::storage::engine::BTree;
         use reddb_engine::storage::collection_read::PagedCollection;
-
         let dir = tempfile::tempdir().unwrap();
         let mut r = open(&b83_opts(dir.path(), "b67_list.rdb"));
         r.stop_background_tasks_for_test();
         r.exec("CREATE KV bench_kv");
-
         let expired_ms = current_unix_ms_u64().saturating_sub(2_000);
         let store = r.db().store();
         for i in 0..80usize {
@@ -5064,7 +4885,6 @@ mod tests {
             store.set_metadata("bench_kv", id, meta).unwrap();
         }
         r.exec("KV PUT bench_kv.ttl_z = 'keep'");
-
         let check = |r: &RedDBRuntime| {
             assert_eq!(r.get_kv("bench_kv", "ttl_000").unwrap(), None);
             assert_eq!(
@@ -5089,7 +4909,6 @@ mod tests {
             let obj = json.as_object().unwrap();
             assert_eq!(obj.len(), 1);
             assert_eq!(obj.get("z").and_then(|v| v.as_str()), Some("keep"));
-
             let sql_rows = r.rows("SELECT key, value FROM bench_kv ORDER BY key");
             assert_eq!(sql_rows.len(), 1);
             assert_eq!(sql_rows[0].get("key"), Some(&txt("ttl_z")));
@@ -5121,7 +4940,6 @@ mod tests {
         assert_eq!(rows[0].get("key"), Some(&txt("ttl_000")));
         assert_eq!(rows[0].get("value"), Some(&txt("reborn")));
     }
-
     #[test]
     fn b67_kv_legacy_relative_ttl_and_explicit_renewal_preserved() {
         use super::{kv_stored_ttl_ms, Metadata, MetadataValue};
@@ -5149,7 +4967,6 @@ mod tests {
         let (meta2, exp2) = read_meta(id2);
         assert_eq!(kv_stored_ttl_ms(&meta2), Some(2_000));
         assert!(exp2 >= exp1.saturating_add(15));
-
         r.exec("KV PUT renew_kv.legacy = 'old'");
         let (_, legacy_id) = r.get_kv("renew_kv", "legacy").unwrap().unwrap();
         let mut meta = Metadata::new();
@@ -5158,11 +4975,9 @@ mod tests {
         assert_eq!(r.get_kv("renew_kv", "legacy").unwrap(), None);
         assert!(r.rows("KV LIST renew_kv PREFIX legacy").is_empty());
     }
-
     fn b83_get(r: &RedDBRuntime, col: &str, key: &str) -> Value {
         field(r, &format!("KV GET {col}.{key}"), "value").unwrap_or(Value::Null)
     }
-
     fn b83_pairs(
         records: &[crate::storage::query::unified::UnifiedRecord],
         sort: bool,
@@ -5184,18 +4999,15 @@ mod tests {
         }
         pairs
     }
-
     fn b83_kv_list_pairs(r: &RedDBRuntime, col: &str) -> Vec<(String, Value)> {
         b83_pairs(&r.rows(&format!("KV LIST {col}")), true)
     }
-
     fn b83_sql_select_pairs(r: &RedDBRuntime, col: &str) -> Vec<(String, Value)> {
         b83_pairs(
             &r.rows(&format!("SELECT key, value FROM {col} ORDER BY key")),
             false,
         )
     }
-
     fn b83_exp(r: &RedDBRuntime, col: &str, key: &str) -> Option<u64> {
         let (_, id) = r.get_kv(col, key).unwrap()?;
         let meta = r
@@ -5208,7 +5020,6 @@ mod tests {
             _ => None,
         }
     }
-
     fn b83_check(r: &RedDBRuntime, col: &str, gets: &[(&str, Value)], list: &[(&str, Value)]) {
         for (k, v) in gets {
             assert_eq!(b83_get(r, col, k), *v);
@@ -5220,15 +5031,12 @@ mod tests {
         assert_eq!(b83_kv_list_pairs(r, col), exp);
         assert_eq!(b83_sql_select_pairs(r, col), exp);
     }
-
     fn b83_same(r: &RedDBRuntime, col: &str, pairs: &[(&str, Value)]) {
         b83_check(r, col, pairs, pairs);
     }
-
     fn b83_opts(dir: &Path, file: &str) -> RedDBOptions {
         RedDBOptions::persistent(dir.join(file)).with_memory_budget(128 * 1024 * 1024)
     }
-
     fn b83_reopen<T>(
         dir: &Path,
         file: &str,
@@ -5244,7 +5052,6 @@ mod tests {
         };
         check(&open(&opts), &state);
     }
-
     #[test]
     fn b83_mixed_sql_and_kv_rollback_restores_old_key_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -5287,7 +5094,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn b83_kv_only_put_del_incr_cas_ttl_savepoint_and_batch_insert_rollback_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -5318,7 +5124,6 @@ mod tests {
                 },
             );
         }
-
         b83_reopen(
             dir.path(),
             "b83_savepoint.rdb",
@@ -5349,7 +5154,6 @@ mod tests {
                 );
             },
         );
-
         let after = [("old_key", int(10))];
         b83_reopen(
             dir.path(),
@@ -5393,7 +5197,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn b83_mixed_sql_and_kv_commit_and_autocommit_controls_persist_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -5427,7 +5230,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn b83_concurrent_reader_isolation_during_uncommitted_kv_txn() {
         let r = rt();
@@ -5469,7 +5271,6 @@ mod tests {
         assert_eq!(b83_get(&r, "scratch", "old_key"), txt("before"));
         assert_eq!(b83_get(&r, "scratch", "new_key"), Value::Null);
     }
-
     #[test]
     fn b83_versioned_kv_rollback_parity_and_reopen() {
         let dir = tempfile::tempdir().unwrap();

@@ -29,13 +29,11 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         "bootstrap requires --vault (admin credentials must be sealed in the encrypted vault)"
             .to_string()
     );
-
     crate::bail_if!(
         args.username.trim().is_empty(),
         "username is required (use --username, or set REDDB_USERNAME / REDDB_USERNAME_FILE)"
             .to_string()
     );
-
     let password = resolve_password(&args)?;
     crate::bail_if!(
         password.is_empty(),
@@ -51,7 +49,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         })
         .map_err(|err| format!("storage profile: {err}"))?;
     let runtime = RedDBRuntime::with_options(opts).map_err(|err| format!("open db: {err}"))?;
-
     let pager = runtime
         .db()
         .store()
@@ -62,14 +59,11 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         vault_enabled: true,
         ..AuthConfig::default()
     };
-
     let store = AuthStore::with_vault(config, pager).map_err(|err| format!("open vault: {err}"))?;
-
     if !store.needs_bootstrap() {
         let _ = runtime.checkpoint();
         return Err("already bootstrapped — bootstrap is one-shot and irreversible".into());
     }
-
     let result = store
         .bootstrap(&args.username, &password)
         .map_err(|err| format!("bootstrap: {err}"))?;
@@ -85,12 +79,10 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     store
         .persist_to_vault_result()
         .map_err(|err| format!("persist bootstrap policy: {err}"))?;
-
     let certificate = result.certificate.clone().unwrap_or_default();
     let api_key = result.api_key.key.clone();
     drop(store);
     drop(runtime);
-
     Ok(BootstrapOutcome {
         username: result.user.username,
         api_key,
@@ -154,12 +146,10 @@ pub fn render_success(outcome: &BootstrapOutcome, args: &BootstrapArgs) {
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
-
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
     }
-
     fn restore_env_var(name: &str, value: Option<std::ffi::OsString>) {
         unsafe {
             match value {
@@ -168,7 +158,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn vault_flag_required() {
         let args = BootstrapArgs {
@@ -183,7 +172,6 @@ mod tests {
         let err = run(args).unwrap_err();
         assert!(err.contains("--vault"));
     }
-
     #[test]
     fn resolve_password_reads_file_env() {
         let _guard = env_lock().lock().unwrap();
@@ -207,14 +195,11 @@ mod tests {
             print_certificate: false,
             json: false,
         };
-
         assert_eq!(resolve_password(&args).unwrap(), "from-file");
-
         restore_env_var("REDDB_PASSWORD", old);
         restore_env_var("REDDB_PASSWORD_FILE", old_file);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn json_escape_handles_control_chars() {
         assert_eq!(json_escape("a\"b"), "a\\\"b");

@@ -27,12 +27,10 @@ mod tests {
     use crate::server::route_catalog::{
         RouteAudience, RouteMethod, RouteMiddleware, RouteStability,
     };
-
     #[test]
     fn build_time_discovery_registers_route_files() {
         let catalog = build_discovered_route_catalog().unwrap();
         let route_ids: Vec<&str> = catalog.routes().map(|route| route.id).collect();
-
         assert!(route_ids.contains(&"health.live"));
         assert!(route_ids.contains(&"health.ready"));
         assert!(route_ids.contains(&"health.startup"));
@@ -49,14 +47,12 @@ mod tests {
         assert!(route_ids.contains(&"graph.neighborhood"));
         assert!(route_ids.contains(&"physical.metadata"));
     }
-
     #[test]
     fn every_discovered_http_route_is_an_enumerable_command() {
         let catalog = build_discovered_route_catalog().unwrap();
         let route_ids: Vec<&str> = catalog.routes().map(|route| route.id).collect();
         let commands: Vec<_> = catalog.commands().collect();
         let command_ids: Vec<&str> = commands.iter().map(|command| command.id).collect();
-
         assert_eq!(command_ids, route_ids);
         assert!(commands
             .iter()
@@ -65,7 +61,6 @@ mod tests {
             .iter()
             .all(|command| command.output_shape.is_declared()));
     }
-
     #[test]
     fn every_route_that_changes_a_collection_is_known() {
         const DEFINITION: &[&str] = &[
@@ -130,32 +125,25 @@ mod tests {
         assert_eq!(found, known);
     }
     const STREAMING_SERVED_COMMANDS: &[&str] = &["streams.input", "streams.query.output"];
-
     #[test]
     fn every_discovered_http_command_has_a_handler_binding() {
         let catalog = build_discovered_route_catalog().unwrap();
-
         let unbound: Vec<&str> = catalog
             .commands()
             .filter(|command| command.handler.is_none())
             .map(|command| command.id)
             .collect();
-
         assert_eq!(unbound, STREAMING_SERVED_COMMANDS);
     }
-
     #[test]
     fn discovered_routes_are_matchable() {
         let catalog = build_discovered_route_catalog().unwrap();
         let matched = catalog.find(RouteMethod::Get, "/health/live").unwrap();
-
         assert_eq!(matched.spec.id, "health.live");
     }
-
     #[test]
     fn discovered_ec_dynamic_routes_resolve_through_catalog() {
         let catalog = build_discovered_route_catalog().unwrap();
-
         for (method, path, id) in [
             (RouteMethod::Post, "/ec/orders/total/add", "ops.ec.add"),
             (RouteMethod::Post, "/ec/orders/total/sub", "ops.ec.sub"),
@@ -187,7 +175,6 @@ mod tests {
         let global = catalog.find(RouteMethod::Get, "/ec/status").unwrap();
         assert_eq!(global.spec.id, "ops.ec.status");
     }
-
     #[test]
     fn discovered_geo_routes_resolve_through_catalog() {
         let catalog = build_discovered_route_catalog().unwrap();
@@ -204,7 +191,6 @@ mod tests {
             assert_eq!(matched.spec.id, id);
         }
     }
-
     #[test]
     fn discovered_collection_entity_routes_resolve_with_params() {
         let catalog = build_discovered_route_catalog().unwrap();
@@ -225,7 +211,6 @@ mod tests {
             assert_eq!(matched.params.get("id").map(String::as_str), Some("42"));
         }
     }
-
     #[test]
     fn discovered_collection_dynamic_routes_do_not_shadow_each_other() {
         let catalog = build_discovered_route_catalog().unwrap();
@@ -237,12 +222,10 @@ mod tests {
             bare.params.get("collection").map(String::as_str),
             Some("orders")
         );
-
         let entity = catalog
             .find(RouteMethod::Delete, "/collections/orders/entities/7")
             .expect("");
         assert_eq!(entity.spec.id, "collections.entities.delete");
-
         let tree_drop = catalog
             .find(RouteMethod::Delete, "/collections/orders/trees/hierarchy")
             .expect("");
@@ -251,7 +234,6 @@ mod tests {
             tree_drop.params.get("tree").map(String::as_str),
             Some("hierarchy")
         );
-
         let tree_node = catalog
             .find(
                 RouteMethod::Delete,
@@ -271,11 +253,9 @@ mod tests {
             .expect("");
         assert_eq!(bulk_documents.spec.id, "collections.bulk.documents");
     }
-
     #[test]
     fn discovered_routes_carry_canonical_aliases() {
         let catalog = build_discovered_route_catalog().unwrap();
-
         let auth_login = catalog
             .routes()
             .find(|route| route.id == "auth.login")
@@ -284,7 +264,6 @@ mod tests {
             .aliases
             .iter()
             .any(|alias| alias.pattern == "/v1/auth/login"));
-
         let query = catalog
             .routes()
             .find(|route| route.id == "query.execute")
@@ -293,7 +272,6 @@ mod tests {
             .aliases
             .iter()
             .any(|alias| alias.pattern == "/v1/query"));
-
         let prometheus = catalog
             .routes()
             .find(|route| route.id == "prometheus.query.get")
@@ -302,7 +280,6 @@ mod tests {
             .aliases
             .iter()
             .any(|alias| alias.pattern == "/prometheus/api/v1/query"));
-
         let physical = catalog
             .routes()
             .find(|route| route.id == "physical.metadata")
@@ -311,7 +288,6 @@ mod tests {
             .aliases
             .iter()
             .any(|alias| alias.pattern == "/v1/ops/physical/metadata"));
-
         let graph_job = catalog
             .routes()
             .find(|route| route.id == "graph.jobs.queue")
@@ -321,7 +297,6 @@ mod tests {
             .iter()
             .any(|alias| alias.pattern == "/v1/graph/jobs/queue"));
     }
-
     #[test]
     fn stable_product_routes_have_v1_canonical_entry() {
         let catalog = build_discovered_route_catalog().unwrap();
@@ -354,10 +329,8 @@ mod tests {
             })
             .map(|route| route.id)
             .collect();
-
         assert!(missing.is_empty());
     }
-
     #[test]
     fn readiness_probes_bypass_quota_but_capabilities_do_not() {
         let catalog = build_discovered_route_catalog().unwrap();
@@ -380,7 +353,6 @@ mod tests {
                 .middlewares
                 .contains(&RouteMiddleware::QuotaBypass));
         }
-
         let capabilities = catalog.find(RouteMethod::Get, "/capabilities").expect("");
         assert!(capabilities
             .spec

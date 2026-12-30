@@ -96,7 +96,6 @@ fn http_request(
     stream.write_all(request.as_bytes()).expect("");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("");
-
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
@@ -148,7 +147,6 @@ async fn oauth_jwt_handshake(addr: SocketAddr, jwt: &str) -> (TcpStream, Frame) 
     .await;
     let ack = read_frame(&mut stream).await;
     assert_eq!(ack.kind, MessageKind::HelloAck);
-
     write_frame(
         &mut stream,
         &build_auth_response_frame(2, build_auth_response_oauth_jwt_payload(jwt)).expect(""),
@@ -180,7 +178,6 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
     let authority = build_authority(15 * 60);
     let runtime = build_runtime(authority);
     let addr = start_http(&runtime);
-
     let reply = http_post(
         addr,
         "/auth/browser/login",
@@ -205,7 +202,6 @@ fn browser_login_rejects_bad_password() {
     let authority = build_authority(15 * 60);
     let runtime = build_runtime(authority);
     let addr = start_http(&runtime);
-
     let reply = http_post(
         addr,
         "/auth/browser/login",
@@ -221,7 +217,6 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
     let authority = build_authority(15 * 60);
     let runtime = build_runtime(authority);
     let addr = start_http(&runtime);
-
     let login = http_post(
         addr,
         "/auth/browser/login",
@@ -253,7 +248,6 @@ async fn ws_handshake_accepts_valid_access_token() {
     let authority = build_authority(15 * 60);
     let runtime = build_runtime(Arc::clone(&authority));
     let addr = start_redwire(Arc::clone(&runtime)).await;
-
     let identity = BrowserIdentity {
         username: "alice".to_string(),
         tenant: Some("acme".to_string()),
@@ -263,7 +257,6 @@ async fn ws_handshake_accepts_valid_access_token() {
         .issue(&identity, now_unix_secs())
         .unwrap()
         .access_token;
-
     let (_stream, frame) = oauth_jwt_handshake(addr, &access).await;
     assert_eq!(frame.kind, MessageKind::AuthOk);
     assert!(String::from_utf8_lossy(&frame.payload).contains("alice"));
@@ -274,7 +267,6 @@ async fn ws_handshake_rejects_expired_access_token() {
     let authority = build_authority(15 * 60);
     let runtime = build_runtime(Arc::clone(&authority));
     let addr = start_redwire(Arc::clone(&runtime)).await;
-
     let identity = BrowserIdentity {
         username: "alice".to_string(),
         tenant: None,
@@ -284,7 +276,6 @@ async fn ws_handshake_rejects_expired_access_token() {
         .issue(&identity, now_unix_secs() - 100_000)
         .unwrap()
         .access_token;
-
     let (_stream, frame) = oauth_jwt_handshake(addr, &expired).await;
     assert_eq!(frame.kind, MessageKind::AuthFail);
 }
@@ -314,7 +305,6 @@ async fn established_session_survives_access_token_expiry() {
     let authority = build_authority(2);
     let runtime = build_runtime_open(Arc::clone(&authority));
     let addr = start_redwire(Arc::clone(&runtime)).await;
-
     let identity = BrowserIdentity {
         username: "alice".to_string(),
         tenant: None,
@@ -357,7 +347,6 @@ async fn established_session_survives_access_token_expiry() {
         .expect(""),
     )
     .await;
-
     let ack = read_frame(&mut stream).await;
     assert_eq!(ack.kind, MessageKind::OpenAck);
     let mut saw_chunk = false;
@@ -593,7 +582,6 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(unavailable.status, 503);
     assert!(unavailable.header("Set-Cookie").is_none());
     std::fs::write(east_record, saved).unwrap();
-
     assert_eq!(
         http_post(second.1, "/auth/browser/logout", "", Some(&cookie)).status,
         200
@@ -756,7 +744,6 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         MessageKind::AuthOk
     );
     drop((admitted, other, issuer, verifier, third, fourth));
-
     let _cold = worker(root, "cold", false);
     let wire = wire_addr("cold");
     for token in [&access[..], new_access] {

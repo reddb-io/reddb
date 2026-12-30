@@ -15,7 +15,6 @@ impl Write for CapturedLog {
         self.0.lock().expect("").extend_from_slice(buf);
         Ok(buf.len())
     }
-
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -82,7 +81,6 @@ fn http_shape_boot_path_logs_listener_online() {
     std::fs::create_dir_all(&dir).expect("");
     let config = http_only_config(dir.join("data.rdb"));
     let node = thread::spawn(move || bootstrap_server(config).and_then(|node| node.run()));
-
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut online = false;
     while Instant::now() < deadline {
@@ -97,7 +95,6 @@ fn http_shape_boot_path_logs_listener_online() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-
     let captured = String::from_utf8_lossy(&logs.lock().expect("")).to_string();
     assert!(online);
     let _ = std::fs::remove_dir_all(&dir);

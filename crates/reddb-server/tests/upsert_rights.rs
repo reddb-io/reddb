@@ -127,7 +127,6 @@ fn an_upsert_needs_the_rights_of_the_update() {
         let after = stored(&runtime);
         assert_eq!(after.len(), if allowed { 4 } else { 2 });
         assert_eq!(after == before, !allowed);
-
         let Some((_, assignments)) = action.split_once(" SET ") else {
             continue;
         };
@@ -208,7 +207,6 @@ fn an_upsert_of_an_updated_document_obeys_row_policies_and_masks() {
             r#"INSERT INTO mail DOCUMENT VALUES ({{"id":{id},"owner":"reader","note":"d","email":"z"}}) ON CONFLICT (id) DO UPDATE SET note = {value} RETURNING id, note, email"#
         )
     };
-
     let own = run(&runtime, "reader", &upsert(1, "EXCLUDED.note")).expect("");
     assert_eq!(own.affected_rows, 1);
     let shown = format!("{:?}", own.result.records[0].get("email"));
@@ -218,7 +216,6 @@ fn an_upsert_of_an_updated_document_obeys_row_policies_and_masks() {
     assert!(other.result.records.is_empty());
     let copy = run(&runtime, "reader", &upsert(1, "mail.email")).map(drop);
     assert!(copy.as_ref().is_err_and(|error| error.contains("masked")));
-
     root(&runtime, &["ALTER TABLE mail DISABLE ROW LEVEL SECURITY"]);
     for (id, note) in [(1, "d"), (2, "c")] {
         let found = runtime.exec(&format!(

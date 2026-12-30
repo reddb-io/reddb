@@ -46,17 +46,14 @@ fn fold_dwb_off_default_uses_in_file_zone_without_sidecar() {
     set_fold_dwb_into_wal_enabled(false);
     std::env::remove_var("REDDB_FOLD_DWB_INTO_WAL");
     assert!(!fold_dwb_into_wal_enabled());
-
     let db = support::temp_db_file("fold_dwb_off");
     let path = db.path();
-
     {
         let rt = open_persistent(path);
         rt.exec("CREATE TABLE dwb_off_a (name TEXT)");
         rt.exec("INSERT INTO dwb_off_a (name) VALUES ('a')");
         rt.checkpoint().expect("");
     }
-
     let dwb = dwb_path(path);
     assert!(!dwb.exists());
 }
@@ -64,10 +61,8 @@ fn fold_dwb_off_default_uses_in_file_zone_without_sidecar() {
 #[test]
 fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
     let _g = POLICY_GUARD.lock().unwrap_or_else(|err| err.into_inner());
-
     let db = support::temp_db_file("fold_dwb_on");
     let path = db.path();
-
     set_fold_dwb_into_wal_enabled(true);
     {
         let rt = open_persistent(path);
@@ -75,13 +70,11 @@ fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
         rt.exec("INSERT INTO dwb_on_a (name) VALUES ('alpha')");
         rt.checkpoint().expect("");
     }
-
     assert!(!dwb_path(path).exists());
     {
         let rt = open_persistent(path);
         let _ = rt.exec("SELECT name FROM dwb_on_a");
     }
-
     set_fold_dwb_into_wal_enabled(false);
 }
 
@@ -89,9 +82,7 @@ fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
 fn full_page_image_record_roundtrips_through_wal_file() {
     let dir = support::temp_data_dir("fpi-roundtrip");
     let wal = dir.join("roundtrip.wal");
-
     let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-
     {
         let mut w = WalWriter::open(&wal).expect("");
         w.append(&WalRecord::FullPageImage {
@@ -119,7 +110,6 @@ fn full_page_image_record_roundtrips_through_wal_file() {
         .expect("");
         w.sync().expect("");
     }
-
     let images = WalReader::collect_full_page_images(&wal).expect("");
     assert_eq!(images.len(), 2);
     let (_lsn, image) = images.get(&17).expect("");

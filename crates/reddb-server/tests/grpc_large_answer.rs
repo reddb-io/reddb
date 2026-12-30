@@ -19,7 +19,6 @@ async fn the_client_reads_an_answer_above_4_mib() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("").to_string();
     tokio::spawn(async move { server.serve_on(listener).await.expect("") });
-
     runtime.exec("CREATE TABLE pages (id INT, body TEXT)");
     for id in 0..10 {
         let body = "x".repeat(500_000);
@@ -27,7 +26,6 @@ async fn the_client_reads_an_answer_above_4_mib() {
             "INSERT INTO pages (id, body) VALUES ({id}, '{body}')"
         ));
     }
-
     let mut client = RedDBClient::connect(&address, None).await.expect("");
     let reply = client
         .query_reply("SELECT id, body FROM pages")

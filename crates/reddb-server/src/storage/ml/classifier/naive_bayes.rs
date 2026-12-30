@@ -36,7 +36,6 @@ impl MultinomialNaiveBayes {
             samples_seen: 0,
         }
     }
-
     fn ensure_shape(&mut self, num_features: usize, num_classes: usize) {
         if self.num_features == 0 {
             self.num_features = num_features;
@@ -49,7 +48,6 @@ impl MultinomialNaiveBayes {
             self.num_classes = num_classes;
         }
     }
-
     fn accumulate(&mut self, ex: &TrainingExample) {
         if ex.features.len() != self.num_features {
             return;
@@ -66,7 +64,6 @@ impl MultinomialNaiveBayes {
         }
         self.feature_totals[c] += total;
     }
-
     pub fn to_json(&self) -> String {
         crate::json!({
             "alpha": self.config.alpha as f64,
@@ -96,7 +93,6 @@ impl MultinomialNaiveBayes {
         })
         .to_string_compact()
     }
-
     pub fn from_json(raw: &str) -> Option<Self> {
         let parsed = crate::json::parse_json(raw).ok()?;
         let value = JsonValue::from(parsed);
@@ -160,7 +156,6 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
         }
         self.samples_seen = examples.len() as u64;
     }
-
     fn partial_fit(&mut self, examples: &[TrainingExample]) {
         if examples.is_empty() {
             return;
@@ -173,7 +168,6 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
         }
         self.samples_seen = self.samples_seen.saturating_add(examples.len() as u64);
     }
-
     fn predict(&self, features: &[f32]) -> Option<u32> {
         let probs = self.predict_proba(features);
         if probs.is_empty() {
@@ -189,7 +183,6 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
         }
         Some(best as u32)
     }
-
     fn predict_proba(&self, features: &[f32]) -> Vec<f32> {
         if features.len() != self.num_features || self.num_classes == 0 {
             return Vec::new();
@@ -228,15 +221,12 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
         }
         probs.into_iter().map(|p| p as f32).collect()
     }
-
     fn num_classes(&self) -> usize {
         self.num_classes
     }
-
     fn num_features(&self) -> usize {
         self.num_features
     }
-
     fn samples_seen(&self) -> u64 {
         self.samples_seen
     }
@@ -245,7 +235,6 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn bow_dataset() -> Vec<TrainingExample> {
         vec![
             TrainingExample {
@@ -274,7 +263,6 @@ mod tests {
             },
         ]
     }
-
     #[test]
     fn fit_learns_bow_dataset() {
         let data = bow_dataset();
@@ -284,7 +272,6 @@ mod tests {
             assert_eq!(m.predict(&ex.features), Some(ex.label));
         }
     }
-
     #[test]
     fn partial_fit_equivalent_to_fit_on_full_set() {
         let data = bow_dataset();
@@ -304,7 +291,6 @@ mod tests {
         assert_eq!(full.feature_counts, incremental.feature_counts);
         assert_eq!(full.feature_totals, incremental.feature_totals);
     }
-
     #[test]
     fn partial_fit_is_associative() {
         let data = bow_dataset();
@@ -316,7 +302,6 @@ mod tests {
         assert_eq!(one_shot.class_counts, split.class_counts);
         assert_eq!(one_shot.feature_counts, split.feature_counts);
     }
-
     #[test]
     fn partial_fit_extends_class_count() {
         let mut m = MultinomialNaiveBayes::new(NaiveBayesConfig::default());
@@ -331,7 +316,6 @@ mod tests {
         assert_eq!(m.num_classes(), 3);
         assert_eq!(m.class_counts[1], 0);
     }
-
     #[test]
     fn predict_proba_sums_to_one_and_has_correct_length() {
         let data = bow_dataset();
@@ -343,7 +327,6 @@ mod tests {
         assert!((sum - 1.0).abs() < 1e-4);
         assert!(p[0] > p[1]);
     }
-
     #[test]
     fn json_round_trips() {
         let data = bow_dataset();

@@ -122,14 +122,12 @@ pub enum TtlParseError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn scope() -> Scope<'static> {
         Scope {
             tenant: "acme",
             user: "alice",
         }
     }
-
     fn inputs() -> Inputs<'static> {
         Inputs {
             question: "what is the capital of france?",
@@ -140,7 +138,6 @@ mod tests {
             sources_fingerprint: "abc123",
         }
     }
-
     #[test]
     fn key_is_deterministic_across_calls() {
         let k1 = derive_key(scope(), inputs());
@@ -151,7 +148,6 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
     }
-
     #[test]
     fn no_part_of_a_key_imitates_the_next_one() {
         let key = |tenant, user, question| {
@@ -173,7 +169,6 @@ mod tests {
         let different: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(different.len(), keys.len());
     }
-
     #[test]
     fn key_changes_with_tenant() {
         let a = derive_key(
@@ -192,7 +187,6 @@ mod tests {
         );
         assert_ne!(a, b);
     }
-
     #[test]
     fn key_changes_with_user() {
         let a = derive_key(
@@ -211,7 +205,6 @@ mod tests {
         );
         assert_ne!(a, b);
     }
-
     #[test]
     fn empty_user_is_distinct_from_named_user() {
         let anon = derive_key(
@@ -224,7 +217,6 @@ mod tests {
         let named = derive_key(scope(), inputs());
         assert_ne!(anon, named);
     }
-
     #[test]
     fn key_changes_with_question() {
         let mut i = inputs();
@@ -233,7 +225,6 @@ mod tests {
         let other = derive_key(scope(), i);
         assert_ne!(base, other);
     }
-
     #[test]
     fn key_changes_with_provider() {
         let mut i = inputs();
@@ -242,7 +233,6 @@ mod tests {
         let other = derive_key(scope(), i);
         assert_ne!(base, other);
     }
-
     #[test]
     fn key_changes_with_model() {
         let mut i = inputs();
@@ -251,7 +241,6 @@ mod tests {
         let other = derive_key(scope(), i);
         assert_ne!(base, other);
     }
-
     #[test]
     fn key_changes_with_temperature() {
         let mut i = inputs();
@@ -260,7 +249,6 @@ mod tests {
         let other = derive_key(scope(), i);
         assert_ne!(base, other);
     }
-
     #[test]
     fn key_changes_with_seed() {
         let mut i = inputs();
@@ -269,7 +257,6 @@ mod tests {
         let other = derive_key(scope(), i);
         assert_ne!(base, other);
     }
-
     #[test]
     fn key_changes_with_fingerprint() {
         let mut i = inputs();
@@ -278,7 +265,6 @@ mod tests {
         let other = derive_key(scope(), i);
         assert_ne!(base, other);
     }
-
     #[test]
     fn temperature_none_distinct_from_zero() {
         let mut i = inputs();
@@ -288,7 +274,6 @@ mod tests {
         let zero = derive_key(scope(), i);
         assert_ne!(none, zero);
     }
-
     #[test]
     fn seed_none_distinct_from_zero() {
         let mut i = inputs();
@@ -298,7 +283,6 @@ mod tests {
         let zero = derive_key(scope(), i);
         assert_ne!(none, zero);
     }
-
     #[test]
     fn key_pinned_against_known_value() {
         let scope = Scope {
@@ -319,7 +303,6 @@ mod tests {
             "9b61ded362370ab61427cf8ec441f4c13f38f3b45508ae10f577fa563528cd0e"
         );
     }
-
     #[test]
     fn decide_nocache_always_bypasses() {
         let s = Settings {
@@ -329,7 +312,6 @@ mod tests {
         };
         assert_eq!(decide(Mode::NoCache, s), Decision::Bypass);
     }
-
     #[test]
     fn decide_per_query_cache_wins_over_disabled_setting() {
         let s = Settings::default();
@@ -340,7 +322,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn decide_default_bypass_when_disabled() {
         let s = Settings {
@@ -350,7 +331,6 @@ mod tests {
         };
         assert_eq!(decide(Mode::Default, s), Decision::Bypass);
     }
-
     #[test]
     fn decide_default_bypass_when_no_default_ttl() {
         let s = Settings {
@@ -360,7 +340,6 @@ mod tests {
         };
         assert_eq!(decide(Mode::Default, s), Decision::Bypass);
     }
-
     #[test]
     fn decide_default_uses_setting_ttl_when_enabled_and_ttl_set() {
         let s = Settings {
@@ -375,7 +354,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn decide_per_query_cache_overrides_setting_default() {
         let s = Settings {
@@ -390,64 +368,52 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_ttl_seconds() {
         assert_eq!(parse_ttl("30s").unwrap(), Duration::from_secs(30));
     }
-
     #[test]
     fn parse_ttl_minutes() {
         assert_eq!(parse_ttl("5m").unwrap(), Duration::from_secs(300));
     }
-
     #[test]
     fn parse_ttl_hours() {
         assert_eq!(parse_ttl("2h").unwrap(), Duration::from_secs(7200));
     }
-
     #[test]
     fn parse_ttl_days() {
         assert_eq!(parse_ttl("1d").unwrap(), Duration::from_secs(86_400));
     }
-
     #[test]
     fn parse_ttl_empty_rejected() {
         assert_eq!(parse_ttl(""), Err(TtlParseError::Empty));
     }
-
     #[test]
     fn parse_ttl_zero_rejected() {
         assert_eq!(parse_ttl("0s"), Err(TtlParseError::ZeroTtl));
     }
-
     #[test]
     fn parse_ttl_missing_unit_rejected() {
         assert_eq!(parse_ttl("30"), Err(TtlParseError::MissingUnit));
     }
-
     #[test]
     fn parse_ttl_missing_number_rejected() {
         assert_eq!(parse_ttl("m"), Err(TtlParseError::MissingNumber));
     }
-
     #[test]
     fn parse_ttl_unknown_unit_rejected() {
         assert_eq!(parse_ttl("5x"), Err(TtlParseError::UnknownUnit));
         assert_eq!(parse_ttl("5ms"), Err(TtlParseError::UnknownUnit));
     }
-
     #[test]
     fn parse_ttl_whitespace_rejected() {
         assert_eq!(parse_ttl("5 m"), Err(TtlParseError::UnknownUnit));
         assert_eq!(parse_ttl(" 5m"), Err(TtlParseError::MissingNumber));
     }
-
     #[test]
     fn parse_ttl_negative_rejected() {
         assert_eq!(parse_ttl("-5m"), Err(TtlParseError::MissingNumber));
     }
-
     #[test]
     fn parse_ttl_invalid_number_rejected() {
         assert_eq!(
@@ -455,19 +421,16 @@ mod tests {
             Err(TtlParseError::InvalidNumber)
         );
     }
-
     #[test]
     fn parse_ttl_overflow_on_unit_multiplication() {
         let max_d = u64::MAX / 86_400 + 1;
         let lit = format!("{}d", max_d);
         assert_eq!(parse_ttl(&lit), Err(TtlParseError::Overflow));
     }
-
     #[test]
     fn mode_default_is_inherit() {
         assert_eq!(Mode::default(), Mode::Default);
     }
-
     #[test]
     fn decide_is_deterministic_across_calls() {
         let s = Settings {

@@ -8,11 +8,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<UnifiedEntity>> {
         Ok(None)
     }
-
     pub(super) fn probabilistic_view(&self, _names: &[&str]) -> RedDBResult<ProbabilisticStore> {
         Ok(ProbabilisticStore::new())
     }
-
     pub(super) fn execute_versioned_probabilistic(
         &self,
         _raw_query: &str,

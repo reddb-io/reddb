@@ -538,7 +538,6 @@ fn split_trailing_int_in_literals(query: &str) -> Option<(String, Vec<i64>)> {
     {
         return None;
     }
-
     let mut values = Vec::with_capacity(32);
     for part in inside.split(',') {
         let token = part.trim();
@@ -551,7 +550,6 @@ fn split_trailing_int_in_literals(query: &str) -> Option<(String, Vec<i64>)> {
     if values.is_empty() {
         return None;
     }
-
     let mut template = String::with_capacity(before_in.len() + 5);
     template.push_str(before_in);
     template.push_str(" = $1");
@@ -579,7 +577,6 @@ fn find_quote_or_backslash_swar(bytes: &[u8], start: usize) -> Option<usize> {
     const HI: u64 = 0x8080_8080_8080_8080;
     const QUOTE_MASK: u64 = u64::from_le_bytes([b'\''; 8]);
     const BACKSLASH_MASK: u64 = u64::from_le_bytes([b'\\'; 8]);
-
     let mut pos = start;
     let len = bytes.len();
     while pos + 8 <= len {
@@ -603,20 +600,17 @@ fn find_quote_or_backslash_swar(bytes: &[u8], start: usize) -> Option<usize> {
     }
     None
 }
-
 #[derive(Debug, Clone)]
 pub(super) struct FastLiteralBatchInsert {
     pub(super) table: String,
     pub(super) columns: Vec<String>,
     pub(super) rows: Vec<Vec<Value>>,
 }
-
 thread_local! {
     static PREPARSED_FAST_LITERAL_BATCH_INSERT: std::cell::RefCell<
         Option<(usize, usize, FastLiteralBatchInsert)>,
     > = const { std::cell::RefCell::new(None) };
 }
-
 #[cfg(test)]
 thread_local! {
     static TEST_B114A_PREPARSED_BATCH_INSERT_HITS: std::cell::Cell<usize> =
@@ -624,13 +618,11 @@ thread_local! {
     static TEST_B114A_REPARSE_BATCH_INSERT_HITS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
-
 #[cfg(test)]
 pub(super) fn reset_b114a_batch_insert_counters() {
     TEST_B114A_PREPARSED_BATCH_INSERT_HITS.with(|c| c.set(0));
     TEST_B114A_REPARSE_BATCH_INSERT_HITS.with(|c| c.set(0));
 }
-
 #[cfg(test)]
 pub(super) fn b114a_batch_insert_counters() -> (usize, usize) {
     (
@@ -638,11 +630,9 @@ pub(super) fn b114a_batch_insert_counters() -> (usize, usize) {
         TEST_B114A_REPARSE_BATCH_INSERT_HITS.with(|c| c.get()),
     )
 }
-
 pub(super) struct PreparsedFastBatchInsertGuard {
     prev: Option<(usize, usize, FastLiteralBatchInsert)>,
 }
-
 impl PreparsedFastBatchInsertGuard {
     #[inline]
     pub(super) fn install(sql: &str, parsed: FastLiteralBatchInsert) -> Self {
@@ -653,7 +643,6 @@ impl PreparsedFastBatchInsertGuard {
         Self { prev }
     }
 }
-
 impl Drop for PreparsedFastBatchInsertGuard {
     #[inline]
     fn drop(&mut self) {
@@ -663,7 +652,6 @@ impl Drop for PreparsedFastBatchInsertGuard {
         });
     }
 }
-
 #[inline]
 fn take_preparsed_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
     let key = (sql.as_ptr() as usize, sql.len());
@@ -679,12 +667,10 @@ fn take_preparsed_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatc
         }
     })
 }
-
 pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
-
     let skip_ws = |p: &mut usize| {
         while *p < len && bytes[*p].is_ascii_whitespace() {
             *p += 1;
@@ -712,7 +698,6 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
         *p = end;
         true
     };
-
     skip_ws(&mut pos);
     if !consume_kw(&mut pos, b"INSERT") {
         return None;
@@ -723,13 +708,11 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
     }
     skip_ws(&mut pos);
     let table = consume_ident(&mut pos)?.to_string();
-
     skip_ws(&mut pos);
     if pos >= len || bytes[pos] != b'(' {
         return None;
     }
     pos += 1;
-
     let mut columns = Vec::with_capacity(8);
     loop {
         skip_ws(&mut pos);
@@ -757,11 +740,9 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
         return None;
     }
     skip_ws(&mut pos);
-
     let est_rows =
         ((len.saturating_sub(pos)) / (col_count.saturating_mul(6).max(8))).clamp(1, 1024);
     let mut rows = Vec::with_capacity(est_rows);
-
     loop {
         if pos >= len || bytes[pos] != b'(' {
             return None;
@@ -884,7 +865,6 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
         }
         break;
     }
-
     if rows.is_empty() {
         return None;
     }
@@ -901,7 +881,6 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
         rows,
     })
 }
-
 fn coerce_range_param<'a>(
     param: &'a Value,
     col_type: Option<DataType>,
@@ -943,7 +922,6 @@ fn coerce_range_param<'a>(
         _ => coerce_point_param(param, col_type),
     }
 }
-
 fn fast_output_schema(
     projections: &[Projection],
     out_columns: &mut Vec<String>,
@@ -986,7 +964,6 @@ fn fast_output_schema(
     }
     Some((out_schema, out_has_rid_column))
 }
-
 fn fast_projected_row_schema_without_dup_rid(schema: &[String]) -> Arc<Vec<Arc<str>>> {
     use crate::storage::query::unified::*;
     let mut out: Vec<Arc<str>> = Vec::with_capacity(10 + schema.len());
@@ -1011,7 +988,6 @@ fn fast_projected_row_schema_without_dup_rid(schema: &[String]) -> Arc<Vec<Arc<s
     }
     Arc::new(out)
 }
-
 fn fast_projected_table_row(
     entity: &UnifiedEntity,
     row: &crate::storage::RowData,
@@ -1060,7 +1036,6 @@ fn fast_projected_table_row(
     );
     UnifiedRecord::from_columnar(sys_schema, values)
 }
-
 #[inline]
 fn resolve_fast_table_out_column(
     row_schema: &[String],
@@ -1071,7 +1046,6 @@ fn resolve_fast_table_out_column(
     }
     (column == "rid").then_some(FastTableOutColumn::Rid)
 }
-
 #[inline]
 fn read_fast_table_out_column(
     entity: &UnifiedEntity,
@@ -1084,7 +1058,6 @@ fn read_fast_table_out_column(
         FastTableOutColumn::Rid => Some(Value::UnsignedInteger(entity.logical_id().raw())),
     }
 }
-
 #[inline]
 fn row_col_val<'a>(
     row: &'a crate::storage::unified::RowData,
@@ -1103,7 +1076,6 @@ fn row_col_val<'a>(
     }
     row.get_field(&expected_schema[col_idx])
 }
-
 #[inline]
 fn row_has_extra_named_fields(
     row: &crate::storage::unified::RowData,
@@ -1128,7 +1100,6 @@ fn row_has_extra_named_fields(
             .iter()
             .any(|k| !expected_schema.iter().any(|col| col == k))
 }
-
 #[inline]
 fn intern_fast_doc_root(roots: &mut Vec<String>, name: &str) -> Option<usize> {
     if let Some(pos) = roots.iter().position(|existing| existing == name) {
@@ -1140,7 +1111,6 @@ fn intern_fast_doc_root(roots: &mut Vec<String>, name: &str) -> Option<usize> {
     roots.push(name.to_owned());
     Some(roots.len() - 1)
 }
-
 fn classify_fast_doc_field(
     field: &FieldRef,
     table_name: &str,
@@ -1202,11 +1172,9 @@ fn classify_fast_doc_field(
             tail: rest.to_vec(),
         });
     }
-
     if allow_rid && column == "rid" {
         return Some(FastDocFieldSpec::LogicalId);
     }
-
     match column.as_str() {
         "body" | "metadata" | "rid" | "entity_id" | "row_id" | "rcreated_at" | "rupdated_at"
         | "red_sequence_id" | "rcollection" | "red_collection" | "rkind" | "red_kind"
@@ -1229,13 +1197,11 @@ fn classify_fast_doc_field(
         fallback,
     })
 }
-
 enum FastDocBody<'a> {
     Body(&'a [u8]),
     ModerationHidden,
     Fallback,
 }
-
 #[inline]
 fn borrow_fast_doc_body<'a>(
     entity: &'a UnifiedEntity,
@@ -1304,7 +1270,6 @@ fn borrow_fast_doc_body<'a>(
     } else {
         return FastDocBody::Fallback;
     }
-
     let Some(body) = body_slice else {
         return FastDocBody::Fallback;
     };
@@ -1331,7 +1296,6 @@ fn fast_doc_fallback_value(
         FastDocFallback::Null => Some(Value::Null),
     }
 }
-
 #[inline]
 fn decode_non_secret_borrowed(
     body: &[u8],
@@ -1348,7 +1312,6 @@ fn decode_non_secret_borrowed(
     );
     Ok(borrowed)
 }
-
 #[inline]
 fn decode_owned_doc_value(body: &[u8], off: u32) -> Result<Value, ()> {
     let owned = decode_non_secret_borrowed(body, off)?
@@ -1357,12 +1320,10 @@ fn decode_owned_doc_value(body: &[u8], off: u32) -> Result<Value, ()> {
     crate::bail_if!(matches!(owned, Value::Secret(_)), ());
     Ok(owned)
 }
-
 #[inline]
 fn doc_slot_equals(body: &[u8], off: u32, expected: &Value) -> Result<bool, ()> {
     borrowed_doc_value_eq(decode_non_secret_borrowed(body, off)?, body, expected)
 }
-
 fn resolve_fast_doc_nested_rdoc(rdoc_bytes: &[u8], tail: &[String]) -> Result<Option<Value>, ()> {
     let Some((head, rest)) = tail.split_first() else {
         return Ok(None);
@@ -1387,7 +1348,6 @@ fn resolve_fast_doc_nested_rdoc(rdoc_bytes: &[u8], tail: &[String]) -> Result<Op
         rest,
     )
 }
-
 fn resolve_fast_doc_nested_borrowed(
     root_val: reddb_types::document_body_codec::BorrowedDocValue<'_>,
     body: &[u8],
@@ -1463,7 +1423,6 @@ fn borrowed_doc_value_eq(
         }
     }
 }
-
 #[inline]
 fn fast_doc_field_equals(
     spec: &FastDocFieldSpec,
@@ -1520,7 +1479,6 @@ fn fast_doc_field_equals(
         }
     }
 }
-
 #[inline]
 fn resolve_fast_doc_field_owned(
     spec: &FastDocFieldSpec,
@@ -1558,7 +1516,6 @@ fn resolve_fast_doc_field_owned(
         }
     }
 }
-
 #[inline]
 fn extract_int_value(val: &Value) -> Option<i64> {
     match val {
@@ -1567,7 +1524,6 @@ fn extract_int_value(val: &Value) -> Option<i64> {
         _ => None,
     }
 }
-
 #[inline]
 fn compare_values_ordering(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
@@ -1580,7 +1536,6 @@ fn compare_values_ordering(a: &Value, b: &Value) -> std::cmp::Ordering {
         }
     }
 }
-
 fn coerce_point_param<'a>(
     param: &'a Value,
     col_type: Option<DataType>,
@@ -1621,7 +1576,6 @@ fn coerce_point_param<'a>(
         _ => None,
     }
 }
-
 pub(super) fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
     match val {
         Value::Integer(n) | Value::BigInt(n) => Some(StackHashKey::Bytes8(n.to_le_bytes())),
@@ -1632,19 +1586,16 @@ pub(super) fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
         _ => None,
     }
 }
-
 fn is_plain_rql_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.first().copied().is_some_and(is_fast_ident_start)
         && bytes[1..].iter().copied().all(is_fast_ident_cont)
         && !reddb_rql::lexer::is_keyword_or_special_token(s)
 }
-
 enum SimpleKvOp<'a> {
     Get(&'a str, &'a str),
     Put(&'a str, &'a str, &'a str),
 }
-
 fn parse_simple_kv_query(trimmed: &str) -> Option<SimpleKvOp<'_>> {
     let bytes = trimmed.as_bytes();
     if bytes.len() < 9 || !bytes[..3].eq_ignore_ascii_case(b"KV ") {
@@ -1668,7 +1619,6 @@ fn parse_simple_kv_query(trimmed: &str) -> Option<SimpleKvOp<'_>> {
     }
     None
 }
-
 fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
     let dot = target.find('.')?;
     let collection = &target[..dot];
@@ -1688,7 +1638,6 @@ fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
     }
     Some((collection, raw_key))
 }
-
 fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
     let q = query.trim();
     if !q.starts_with("SELECT") && !q.starts_with("select") {
@@ -1700,7 +1649,6 @@ fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
         .or_else(|| q.find("where _entity_id"))?;
     let after_eq = q[where_pos + WHERE_ID..].trim_start().strip_prefix('=')?;
     let entity_id = after_eq.trim().parse().ok()?;
-
     let head = &q[..where_pos];
     let from_pos = head.find("FROM ").or_else(|| head.find("from "))? + 5;
     let table = head[from_pos..].trim();
@@ -1710,7 +1658,6 @@ fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
     }
     Some((head, table.split_whitespace().next()?, entity_id))
 }
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
@@ -1718,7 +1665,6 @@ thread_local! {
     pub(crate) static FAST_UPDATE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
-
 fn selects_all_columns(head: &str) -> bool {
     let mut words = head.split_whitespace().skip(1);
     words.next() == Some("*")
@@ -1726,7 +1672,6 @@ fn selects_all_columns(head: &str) -> bool {
             .next()
             .is_some_and(|word| word.eq_ignore_ascii_case("FROM"))
 }
-
 #[inline]
 fn fast_cancelled_err<T>() -> Option<RedDBResult<T>> {
     crate::runtime::query_budget::request_cancelled().then(|| {
@@ -1735,7 +1680,6 @@ fn fast_cancelled_err<T>() -> Option<RedDBResult<T>> {
         ))
     })
 }
-
 fn fast_select_result(
     query: &str,
     engine: &'static str,
@@ -1759,7 +1703,6 @@ fn fast_select_result(
         },
     )
 }
-
 fn resolve_plan_cache<P: 'static>(
     cache: &parking_lot::RwLock<HashMap<String, FastPlanCacheEntry<P>>>,
     tls: Option<&'static std::thread::LocalKey<std::cell::RefCell<TlsPlanCache<P>>>>,
@@ -1808,7 +1751,6 @@ fn resolve_plan_cache<P: 'static>(
     }
     Ok(plan)
 }
-
 fn resolve_declared_col_type(
     contract: &crate::physical::CollectionContract,
     col_name: &str,
@@ -1822,7 +1764,6 @@ fn resolve_declared_col_type(
                 .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
         })
 }
-
 fn has_common_unsupported_select_clauses(tq: &reddb_rql::ast::TableQuery) -> bool {
     !matches!(tq.source, None | Some(TableSource::Name(_)))
         || tq.table.is_empty()
@@ -1850,7 +1791,6 @@ fn has_common_unsupported_select_clauses(tq: &reddb_rql::ast::TableQuery) -> boo
             )
         })
 }
-
 fn extract_eq_col_param(expr: &Expr) -> Option<(&str, &str, usize)> {
     let Expr::BinaryOp {
         op: BinOp::Eq,
@@ -1879,7 +1819,6 @@ fn extract_eq_col_param(expr: &Expr) -> Option<(&str, &str, usize)> {
         _ => None,
     }
 }
-
 fn declared_or_manager_schema(
     manager: &SegmentManager,
     contract: &crate::physical::CollectionContract,
@@ -1894,13 +1833,11 @@ fn declared_or_manager_schema(
         )
     })
 }
-
 fn table_schema_matches(manager: &SegmentManager, expected: &Arc<Vec<String>>) -> bool {
     manager
         .column_schema()
         .is_none_or(|cur| Arc::ptr_eq(&cur, expected) || cur.as_slice() == expected.as_slice())
 }
-
 fn project_fast_table_values(
     entity: &UnifiedEntity,
     row: &crate::storage::RowData,
@@ -1923,7 +1860,6 @@ fn project_fast_table_values(
     }
     Some(values)
 }
-
 #[allow(clippy::type_complexity)]
 fn compile_fast_table_projections(
     projections: &[Projection],
@@ -1984,7 +1920,6 @@ fn compile_fast_table_projections(
         projects_all,
     ))
 }
-
 impl RedDBRuntime {
     pub(crate) fn try_fast_kv_command(
         &self,
@@ -2022,7 +1957,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn try_classify_cluster_fast_key<F>(
         &self,
         sql: &str,
@@ -2057,7 +1991,6 @@ impl RedDBRuntime {
                 is_write: true,
             });
         }
-
         if bytes.len() >= 16 && bytes[..6].eq_ignore_ascii_case(b"SELECT") {
             let (plan, value) = if params.len() == 1 {
                 (self.resolve_fast_point_lookup_plan(sql)?, params[0].clone())
@@ -2077,7 +2010,6 @@ impl RedDBRuntime {
                     is_write: false,
                 });
         }
-
         if params.is_empty() {
             let clean = trimmed.trim().trim_end_matches(';').trim_end();
             if clean.contains(';') {
@@ -2096,10 +2028,8 @@ impl RedDBRuntime {
                 }),
             };
         }
-
         None
     }
-
     #[inline]
     fn fast_read_preflight(&self) -> Option<RedDBResult<()>> {
         if !self.fast_point_lookup_context_eligible() {
@@ -2110,7 +2040,6 @@ impl RedDBRuntime {
         }
         Some(Ok(()))
     }
-
     pub(crate) fn try_fast_point_select_inline(
         &self,
         query: &str,
@@ -2130,7 +2059,6 @@ impl RedDBRuntime {
         }
         self.try_fast_param_indexed_lookup(query, params)
     }
-
     pub(crate) fn try_fast_param_indexed_lookup(
         &self,
         query: &str,
@@ -2145,7 +2073,6 @@ impl RedDBRuntime {
         let plan = self.resolve_fast_point_lookup_plan(query)?;
         self.execute_fast_point_lookup_plan(query, &plan, &params[0])
     }
-
     pub(crate) fn try_fast_literal_indexed_lookup(
         &self,
         query: &str,
@@ -2157,7 +2084,6 @@ impl RedDBRuntime {
         let plan = self.resolve_fast_point_lookup_plan(&template)?;
         self.execute_fast_point_lookup_plan(query, &plan, &literal_val)
     }
-
     pub(crate) fn try_fast_param_range_limit_lookup(
         &self,
         query: &str,
@@ -2172,7 +2098,6 @@ impl RedDBRuntime {
         let plan = self.resolve_fast_range_limit_plan(query)?;
         self.execute_fast_range_limit_plan(query, &plan, params)
     }
-
     pub(crate) fn try_fast_literal_in_lookup(
         &self,
         query: &str,
@@ -2230,7 +2155,6 @@ impl RedDBRuntime {
             && super::execution_context::current_auth_principal()
                 .is_some_and(|user| user.tenant.is_none())
     }
-
     fn caller_may_write<'a>(
         &self,
         table: &str,
@@ -2302,7 +2226,6 @@ impl RedDBRuntime {
     fn runtime_cache_id(&self) -> u64 {
         self.inner.runtime_cache_id
     }
-
     fn resolve_fast_point_lookup_plan(&self, template: &str) -> Option<Arc<FastPointLookupPlan>> {
         let (epoch, rt_id) = (self.ddl_epoch(), self.runtime_cache_id());
         resolve_plan_cache(
@@ -2315,7 +2238,6 @@ impl RedDBRuntime {
         )
         .unwrap_or_default()
     }
-
     #[allow(clippy::result_unit_err)]
     pub fn resolve_prepared_fast_select_token(
         &self,
@@ -2340,7 +2262,6 @@ impl RedDBRuntime {
             (plan_epoch, token)
         }))
     }
-
     pub fn try_execute_prepared_fast_select_token(
         &self,
         token: &(dyn std::any::Any + Send + Sync),
@@ -2368,7 +2289,6 @@ impl RedDBRuntime {
             plan.is_document(),
         )))
     }
-
     fn is_fast_select_table_blocked(&self, table: &str, check_masking: bool) -> bool {
         self.inner.views.read().contains_key(table)
             || self.inner.foreign_tables.is_foreign_table(table)
@@ -2381,7 +2301,6 @@ impl RedDBRuntime {
                 .snapshot()
                 .collection_has_timed_visibility(table)
     }
-
     fn is_fast_read_blocked(&self, table: &str) -> bool {
         self.is_rls_enabled(table)
             || self.has_active_masking_for(table)
@@ -2391,7 +2310,6 @@ impl RedDBRuntime {
                 .snapshot()
                 .collection_has_timed_visibility(table)
     }
-
     fn check_dml_write_gates(
         &self,
         table: &str,
@@ -2404,7 +2322,6 @@ impl RedDBRuntime {
         self.check_write(WriteKind::Dml)?;
         CollectionContractGate::check(self, table, kind)
     }
-
     fn plain_insert_contract_blocker(
         &self,
         store: &crate::storage::UnifiedStore,
@@ -2446,7 +2363,6 @@ impl RedDBRuntime {
                 .any(|c| c.generated.is_some() || c.data_type.eq_ignore_ascii_case("secret")))
         .then_some(TableLockReason::Other)
     }
-
     fn compile_fast_point_lookup_plan(
         &self,
         template: &str,
@@ -2477,7 +2393,6 @@ impl RedDBRuntime {
         if param_idx != 0 {
             return None;
         }
-
         let contract = self
             .inner
             .db
@@ -2492,7 +2407,6 @@ impl RedDBRuntime {
         };
         let idx_store = self.index_store_ref();
         let has_explicit_retention = contract.retention_column.is_some();
-
         let (
             filter_col,
             is_unique_index,
@@ -2526,7 +2440,6 @@ impl RedDBRuntime {
             } else {
                 format!("{filter_qualifier}.{filter_raw_col}")
             };
-
             let mut root_names = Vec::new();
             let filter_field = classify_fast_doc_field(
                 &filter_field_ref,
@@ -2663,7 +2576,6 @@ impl RedDBRuntime {
                 out_has_rid_column,
             )
         };
-
         let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
         let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
         let hash_index_gen = idx_store.hash.topology_generation();
@@ -2672,7 +2584,6 @@ impl RedDBRuntime {
         };
         let (collection_mutation, unscoped_mutation) =
             idx_store.collection_mutation_handles(&tq.table);
-
         Some(Ok(Arc::new(FastPointLookupPlan {
             runtime_id,
             ddl_epoch,
@@ -2694,7 +2605,6 @@ impl RedDBRuntime {
             has_explicit_retention,
         })))
     }
-
     fn execute_fast_point_lookup_plan(
         &self,
         query: &str,
@@ -2715,7 +2625,6 @@ impl RedDBRuntime {
                 )
             },
         )?;
-
         Some(Ok(fast_select_result(
             query,
             "runtime-table",
@@ -2724,7 +2633,6 @@ impl RedDBRuntime {
             scanned,
         )))
     }
-
     fn execute_fast_point_lookup_core<T, F>(
         &self,
         plan: &FastPointLookupPlan,
@@ -2754,7 +2662,6 @@ impl RedDBRuntime {
             return None;
         }
         let key = encode_stack_hash_key(coerced.as_ref())?;
-
         let manager = &plan.manager;
         if let FastPointLookupSource::Table {
             expected_row_schema,
@@ -2768,7 +2675,6 @@ impl RedDBRuntime {
                 return None;
             }
         }
-
         let snap_mgr = self.snapshot_manager();
         let row_limit = plan.limit.unwrap_or(usize::MAX);
         let mut project_entity = |entity: &UnifiedEntity| -> Result<Option<T>, ()> {
@@ -2867,13 +2773,11 @@ impl RedDBRuntime {
         let mut records: Vec<T> = Vec::new();
         let mut scanned = 0u64;
         let use_cached_hash = idx_store.hash.topology_generation() == plan.hash_index_gen;
-
         let cur_gen = || {
             plan.collection_mutation
                 .generation()
                 .wrapping_add(plan.unscoped_mutation.generation())
         };
-
         for attempt in 0..max_attempts {
             if !plan.is_unique_index && plan.collection_mutation.has_pending_inserts() {
                 return None;
@@ -2925,7 +2829,6 @@ impl RedDBRuntime {
                 let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
                 #[cfg(not(all(test, not(target_family = "wasm"))))]
                 let sim_hook_active = false;
-
                 if use_cached_hash && !sim_hook_active {
                     let direct = plan
                         .hash_index
@@ -2971,7 +2874,6 @@ impl RedDBRuntime {
                     owned_candidates = Some(owned);
                 }
             }
-
             if !handled_direct_paged {
                 let candidates: &[EntityId] = if let Some(owned) = owned_candidates.as_deref() {
                     owned
@@ -2980,11 +2882,9 @@ impl RedDBRuntime {
                 } else {
                     &stack_ids[..stack_len]
                 };
-
                 records.reserve(candidates.len().min(row_limit).min(4));
                 #[cfg(all(test, not(target_family = "wasm")))]
                 let stale_has_backing_before_loop = manager.has_backing();
-
                 for &id in candidates {
                     if records.len() >= row_limit {
                         break;
@@ -3032,7 +2932,6 @@ impl RedDBRuntime {
                     }
                 }
             }
-
             if fallback {
                 return None;
             }
@@ -3054,7 +2953,6 @@ impl RedDBRuntime {
             }
             return None;
         }
-
         #[cfg(test)]
         {
             FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
@@ -3066,7 +2964,6 @@ impl RedDBRuntime {
         }
         Some((records, scanned))
     }
-
     fn execute_fast_int_in_lookup_plan(
         &self,
         query: &str,
@@ -3107,7 +3004,6 @@ impl RedDBRuntime {
         if manager.has_backing() || !table_schema_matches(&manager, expected_row_schema) {
             return None;
         }
-
         let snap_mgr = self.snapshot_manager();
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         let encoded_keys: Vec<[u8; 8]> = sorted_ints.iter().map(|n| n.to_le_bytes()).collect();
@@ -3126,13 +3022,11 @@ impl RedDBRuntime {
             candidates.sort_unstable();
             candidates.dedup();
         }
-
         let row_limit = plan.limit.unwrap_or(usize::MAX);
         let mut records: Vec<UnifiedRecord> = Vec::with_capacity(candidates.len().min(row_limit));
         let mut seen_logical: Vec<EntityId> = Vec::with_capacity(candidates.len().min(row_limit));
         let mut fallback = false;
         let mut scanned = 0u64;
-
         manager.for_each_id(&candidates, |_, entity| {
             if fallback || records.len() >= row_limit {
                 return;
@@ -3190,7 +3084,6 @@ impl RedDBRuntime {
                 plan.out_has_rid_column,
             ));
         });
-
         if fallback || manager.has_backing() {
             return None;
         }
@@ -3204,7 +3097,6 @@ impl RedDBRuntime {
         if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
             return None;
         }
-
         Some(Ok(fast_select_result(
             query,
             "runtime-table",
@@ -3213,7 +3105,6 @@ impl RedDBRuntime {
             scanned,
         )))
     }
-
     fn resolve_fast_range_limit_plan(&self, template: &str) -> Option<Arc<FastRangeLimitPlan>> {
         resolve_plan_cache(
             &self.inner.fast_range_limit_cache,
@@ -3225,7 +3116,6 @@ impl RedDBRuntime {
         )
         .unwrap_or_default()
     }
-
     fn compile_fast_range_limit_plan(
         &self,
         template: &str,
@@ -3316,7 +3206,6 @@ impl RedDBRuntime {
                 None
             }
         };
-
         let Expr::BinaryOp {
             op: BinOp::And,
             lhs,
@@ -3412,7 +3301,6 @@ impl RedDBRuntime {
         ) {
             return None;
         }
-
         let idx_store = self.index_store_ref();
         let comp_cols = [eq_col.clone(), range_col.clone()];
         let access = if idx_store.sorted.has_composite_index(&tq.table, &comp_cols) {
@@ -3428,14 +3316,12 @@ impl RedDBRuntime {
         } else {
             return None;
         };
-
         let projections = effective_table_projections(&tq);
         if projections.is_empty() {
             return None;
         }
         let (out_columns, out_col_indices, out_schema, out_has_rid_column, _, projects_all) =
             compile_fast_table_projections(&projections, &row_schema, matches_table)?;
-
         Some(Ok(Arc::new(FastRangeLimitPlan {
             table: tq.table,
             access,
@@ -3457,7 +3343,6 @@ impl RedDBRuntime {
             offset,
         })))
     }
-
     fn execute_fast_range_limit_plan(
         &self,
         query: &str,
@@ -3474,7 +3359,6 @@ impl RedDBRuntime {
         let eq_val = coerce_range_param(&params[plan.eq_param_idx], plan.eq_col_type)?;
         let lo_val = coerce_range_param(&params[plan.lo_param_idx], plan.range_col_type)?;
         let hi_val = coerce_range_param(&params[plan.hi_param_idx], plan.range_col_type)?;
-
         let manager = self
             .inner
             .db
@@ -3484,7 +3368,6 @@ impl RedDBRuntime {
         if manager.has_backing() || !table_schema_matches(&manager, &plan.expected_row_schema) {
             return None;
         }
-
         let snap_mgr = self.snapshot_manager();
         let is_quiet = || {
             snap_mgr.is_idle_for_point_read()
@@ -3505,7 +3388,6 @@ impl RedDBRuntime {
                 0,
             )));
         }
-
         let need = plan.offset.saturating_add(plan.limit);
         let mut scanned = 0u64;
         let mut fallback = false;
@@ -3572,7 +3454,6 @@ impl RedDBRuntime {
                 }
             }
         };
-
         let winners: Vec<(Value, Option<Value>, EntityId)> = match &plan.access {
             RangeAccessPlan::CompositeBTree {
                 columns,
@@ -3588,7 +3469,6 @@ impl RedDBRuntime {
                 let mut skip = 0usize;
                 let mut batch = [EntityId::new(0); 64];
                 let mut batch_hits = Vec::with_capacity(64);
-
                 'scan: loop {
                     let window_len = if boundary_val.is_some() {
                         16
@@ -3610,7 +3490,6 @@ impl RedDBRuntime {
                     }
                     skip += copied;
                     batch_hits.clear();
-
                     manager.for_each_id(&batch[..copied], |pos, entity| {
                         if fallback {
                             return;
@@ -3628,7 +3507,6 @@ impl RedDBRuntime {
                         return None;
                     }
                     batch_hits.sort_unstable_by_key(|(pos, _, _, _, _)| *pos);
-
                     for (_, rv, tie, logical, eid) in batch_hits.drain(..) {
                         if seen_logical.contains(&logical) {
                             continue;
@@ -3680,7 +3558,6 @@ impl RedDBRuntime {
                         |slice| candidates.extend_from_slice(slice),
                     )
                     .ok()??;
-
                 let mut matched = Vec::with_capacity(candidates.len().min(need * 2));
                 let mut seen_logical = Vec::with_capacity(candidates.len().min(need * 2));
                 manager.for_each_id(&candidates, |_, entity| {
@@ -3711,7 +3588,6 @@ impl RedDBRuntime {
                 matched
             }
         };
-
         let start = plan.offset.min(winners.len());
         let end = need.min(winners.len());
         let chosen_ids: Vec<EntityId> = winners[start..end].iter().map(|(_, _, id)| *id).collect();
@@ -3764,7 +3640,6 @@ impl RedDBRuntime {
             scanned,
         )))
     }
-
     pub(crate) fn try_fast_entity_lookup(
         &self,
         query: &str,
@@ -3787,14 +3662,11 @@ impl RedDBRuntime {
                 super::record_search::StoredRows::of(&self.inner.db.snapshot(), table_name)
                     .read_owned(entity)
             });
-
         let count = if entity.is_some() { 1u64 } else { 0 };
-
         let records: Vec<UnifiedRecord> = entity
             .and_then(runtime_table_record_from_entity)
             .into_iter()
             .collect();
-
         Some(Ok(fast_select_result(
             query,
             "fast-entity-lookup",
@@ -3803,18 +3675,15 @@ impl RedDBRuntime {
             count,
         )))
     }
-
     pub(super) fn checked_entity_lookup(&self, query: &str) -> Option<String> {
         let (head, table, entity_id) = parse_entity_lookup(query)?;
         (!selects_all_columns(head) || !self.entity_lookup_needs_no_check(table))
             .then(|| format!("{head}WHERE rid = {entity_id}"))
     }
-
     fn entity_lookup_needs_no_check(&self, table: &str) -> bool {
         self.fast_path_base_context_eligible(current_connection_id())
             && !super::rls_injection::rls_is_enabled(self, table)
     }
-
     pub(crate) fn clear_cached_query_plans(&self) {
         self.inner.query_cache.write().clear();
         self.inner.fast_point_lookup_cache.write().clear();
@@ -3822,7 +3691,6 @@ impl RedDBRuntime {
         self.inner.fast_param_insert_cache.write().clear();
         self.inner.fast_param_update_cache.write().clear();
     }
-
     #[inline]
     fn fast_update_preflight(&self, query: &str) -> Option<RedDBResult<()>> {
         let trimmed = query.trim_start();
@@ -3837,7 +3705,6 @@ impl RedDBRuntime {
         }
         Some(Ok(()))
     }
-
     pub(crate) fn try_fast_param_update(
         &self,
         query: &str,
@@ -3855,7 +3722,6 @@ impl RedDBRuntime {
         }
         self.execute_fast_param_update_plan(query, &plan, params)
     }
-
     pub(crate) fn try_fast_literal_point_update(
         &self,
         query: &str,
@@ -3899,7 +3765,6 @@ impl RedDBRuntime {
         }
         self.execute_fast_param_update_plan(query, &plan, &[literal_val])
     }
-
     fn resolve_fast_param_update_plan(&self, sql: &str) -> Option<Arc<FastParamUpdatePlan>> {
         let epoch = self.ddl_epoch();
         resolve_plan_cache(
@@ -3912,7 +3777,6 @@ impl RedDBRuntime {
         )
         .unwrap_or_default()
     }
-
     fn compile_fast_param_update_plan(
         &self,
         sql: &str,
@@ -3989,7 +3853,6 @@ impl RedDBRuntime {
         if !matches_table(t) || c != pk_col {
             return None;
         }
-
         let idx_store = self.index_store_ref();
         let pk_idx = idx_store.find_hash_index_for_column(&uq.table, pk_col)?;
         if !pk_idx.is_hash() {
@@ -4029,7 +3892,6 @@ impl RedDBRuntime {
         };
         let indexed_cols = idx_store.indexed_columns_set_with_parents(&uq.table);
         let unique_rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
-
         let mut max_param_seen = pk_param_idx + 1;
         let mut assignments = Vec::with_capacity(uq.assignment_exprs.len());
         for (idx, (col_name, expr)) in uq.assignment_exprs.iter().enumerate() {
@@ -4108,7 +3970,6 @@ impl RedDBRuntime {
                 rhs,
             });
         }
-
         Some(Ok(Arc::new(FastParamUpdatePlan {
             table: uq.table,
             ddl_epoch,
@@ -4127,7 +3988,6 @@ impl RedDBRuntime {
             statement,
         })))
     }
-
     fn execute_fast_param_update_plan(
         &self,
         query: &str,
@@ -4164,7 +4024,6 @@ impl RedDBRuntime {
         let raw_pk = params.get(plan.pk_param_idx)?;
         let coerced_pk = coerce_point_param(raw_pk, plan.pk_col_type)?;
         let pk_key = encode_stack_hash_key(coerced_pk.as_ref())?;
-
         let constraint_lock =
             crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
                 &plan.manager,
@@ -4177,7 +4036,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-
         enum PkCandidates {
             Stack([EntityId; 4], usize),
             Owned(HashCandidates),
@@ -4216,7 +4074,6 @@ impl RedDBRuntime {
                 .ok()?;
             Some(PkCandidates::Owned(owned))
         };
-
         let pk_gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         let pk_active_before = idx_store.indexed_mutation_active_for(&plan.table);
         let first_cands = probe_pk()?;
@@ -4326,7 +4183,6 @@ impl RedDBRuntime {
         }
         let old_id = live_id?;
         let store = self.inner.db.snapshot().store();
-
         let build_next = |entity: &UnifiedEntity| -> Option<UnifiedEntity> {
             if entity.xmax != 0 || entity.branch_version().is_some() {
                 return None;
@@ -4433,7 +4289,6 @@ impl RedDBRuntime {
                     (cold_entity, next, Some((cold_meta, cold_rev)))
                 }
             };
-
         if let Err(error) = store.ensure_entity_replicable(&new_version) {
             return Some(Err(error.into()));
         }
@@ -4442,7 +4297,6 @@ impl RedDBRuntime {
         } else {
             None
         };
-
         let xid = snap_mgr.begin_listed_in(&plan.table);
         let closes = ClosedVersion {
             id: old_id,
@@ -4467,7 +4321,6 @@ impl RedDBRuntime {
             }
             fields
         };
-
         plan.pk_hash_index
             .adopt_for_update(pk_key.as_bytes(), old_id);
         if !secondary_fields.is_empty() {
@@ -4475,7 +4328,6 @@ impl RedDBRuntime {
                 .hash
                 .paged_overlay_adopt(&plan.table, old_id, &secondary_fields);
         }
-
         #[cfg(test)]
         if let Some(pause) = FAST_UPDATE_READ.take() {
             pause();
@@ -4535,7 +4387,6 @@ impl RedDBRuntime {
             snap_mgr.rollback(xid);
             return Some(Err(error));
         }
-
         #[cfg(test)]
         if let Some(pause) = FAST_UPDATE_LOGGED.take() {
             pause();
@@ -4581,7 +4432,6 @@ impl RedDBRuntime {
         }
         #[cfg(test)]
         FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
-
         #[cfg(test)]
         self.inner
             .short_ways
@@ -4594,7 +4444,6 @@ impl RedDBRuntime {
             "runtime-dml-fast",
         )))
     }
-
     fn log_point_update_with_record(
         &self,
         plan: &FastParamUpdatePlan,
@@ -4649,7 +4498,6 @@ impl RedDBRuntime {
             .and_then(|((), last_lsn)| last_lsn);
         (!replaced).then_some(logged)
     }
-
     pub(crate) fn try_fast_param_insert(
         &self,
         query: &str,
@@ -4676,7 +4524,6 @@ impl RedDBRuntime {
             Err(err) => Some(Err(err)),
         }
     }
-
     pub fn resolve_prepared_fast_insert_token(
         &self,
         sql: &str,
@@ -4690,7 +4537,6 @@ impl RedDBRuntime {
         let token: Arc<dyn std::any::Any + Send + Sync> = plan;
         Some((epoch, token))
     }
-
     pub fn try_execute_prepared_fast_insert_token(
         &self,
         token: &(dyn std::any::Any + Send + Sync),
@@ -4702,7 +4548,6 @@ impl RedDBRuntime {
         let plan = token.downcast_ref::<FastParamInsertPlan>()?;
         self.execute_fast_param_insert_plan_count(plan, params)
     }
-
     fn execute_fast_param_insert_plan_count(
         &self,
         plan: &FastParamInsertPlan,
@@ -4729,7 +4574,6 @@ impl RedDBRuntime {
         if let Err(err) = self.check_dml_write_gates(&plan.table, MutationKind::Insert, true) {
             return Some(Err(err));
         }
-
         let in_tx = self
             .inner
             .transaction_state
@@ -4784,7 +4628,6 @@ impl RedDBRuntime {
         } else {
             run()
         };
-
         #[cfg(test)]
         {
             FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
@@ -4794,7 +4637,6 @@ impl RedDBRuntime {
                 FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
             }
         }
-
         match inserted_res {
             Ok(inserted) => {
                 if inserted > 0 {
@@ -4824,7 +4666,6 @@ impl RedDBRuntime {
         }
         true
     }
-
     pub(crate) fn try_fast_literal_batch_insert(
         &self,
         query: &str,
@@ -4839,7 +4680,6 @@ impl RedDBRuntime {
         if let Some(err) = fast_cancelled_err() {
             return Some(err);
         }
-
         let FastLiteralBatchInsert {
             table,
             columns,
@@ -4864,7 +4704,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-
         let _statement_lock = self.try_fast_write_lock()?;
         let db = self.inner.db.snapshot();
         let contract = db.collection_contract_arc(&table)?;
@@ -4883,7 +4722,6 @@ impl RedDBRuntime {
         if let Err(err) = self.check_dml_write_gates(&table, MutationKind::Insert, false) {
             return Some(Err(err));
         }
-
         let _write = (rows.len() > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
             .then(|| self.begin_active_write(&table, rows.len()));
         if let Err(err) = self.checkpoint_before_statement_for(
@@ -4891,7 +4729,6 @@ impl RedDBRuntime {
         ) {
             return Some(Err(err));
         }
-
         let column_names = db
             .store()
             .get_collection(&table)
@@ -4930,7 +4767,6 @@ impl RedDBRuntime {
             Err(err) => Some(Err(err)),
         }
     }
-
     fn resolve_fast_param_insert_plan(&self, sql: &str) -> Option<Arc<FastParamInsertPlan>> {
         let epoch = self.ddl_epoch();
         resolve_plan_cache(
@@ -4943,7 +4779,6 @@ impl RedDBRuntime {
         )
         .unwrap_or_default()
     }
-
     fn compile_fast_param_insert_plan(
         &self,
         sql: &str,
@@ -4962,7 +4797,6 @@ impl RedDBRuntime {
         }
         let col_count = insert.columns.len();
         let row_count = insert.value_exprs.len();
-
         let mut cells = Vec::with_capacity(row_count.saturating_mul(col_count));
         let mut max_param_idx: Option<usize> = None;
         for row_exprs in &insert.value_exprs {
@@ -5007,7 +4841,6 @@ impl RedDBRuntime {
             })
         }))
     }
-
     pub(super) fn bound_row_insert_plan(
         &self,
         insert: &InsertQuery,
@@ -5031,7 +4864,6 @@ impl RedDBRuntime {
             Ok(plan)
         }
     }
-
     fn plain_insert_plan(
         &self,
         table: &str,
@@ -5067,7 +4899,6 @@ impl RedDBRuntime {
                 Arc::new(stored)
             }
         };
-
         let idx_store = self.index_store_ref();
         let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
         let unique_indexes = idx_store.unique_indexes(table);
@@ -5089,7 +4920,6 @@ impl RedDBRuntime {
         } else {
             None
         };
-
         let needs_auto_id = idx_store.needs_auto_id_index_for_schema(
             table,
             &column_names,
@@ -5121,7 +4951,6 @@ impl RedDBRuntime {
         } else {
             (Vec::new(), Vec::new(), false)
         };
-
         crate::bail_if!(self.ddl_epoch() != ddl_epoch, None);
         let table_arc: Arc<str> = Arc::from(table);
         Ok(FastParamInsertPlan {
@@ -5143,29 +4972,24 @@ impl RedDBRuntime {
             statement: None,
         })
     }
-
     pub(crate) fn invalidate_plan_cache(&self) {
         self.clear_cached_query_plans();
         self.inner.ddl_epoch.fetch_add(1, Ordering::Release);
     }
-
     pub fn ddl_epoch(&self) -> u64 {
         self.inner.ddl_epoch.load(Ordering::Acquire)
     }
-
     pub(crate) fn clear_table_planner_stats(&self, table: &str) {
         let store = self.inner.db.snapshot().store();
         crate::storage::query::planner::stats_catalog::clear_table_stats(store.as_ref(), table);
         self.invalidate_plan_cache();
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
     use std::sync::Barrier;
-
     fn vi(n: i64) -> Value {
         Value::Integer(n)
     }
@@ -5175,7 +4999,6 @@ mod tests {
     fn vt(s: impl Into<Arc<str>>) -> Value {
         Value::text(s)
     }
-
     fn spawn_big<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
     ) -> std::thread::JoinHandle<T> {
@@ -5184,11 +5007,9 @@ mod tests {
             .spawn(f)
             .unwrap()
     }
-
     fn run_big<F: FnOnce() + Send + 'static>(f: F) {
         spawn_big(f).join().unwrap();
     }
-
     fn run_parallel<F: Fn(usize) + Send + Sync + 'static>(
         n: usize,
         barrier: bool,
@@ -5217,7 +5038,6 @@ mod tests {
             h.join().unwrap();
         }
     }
-
     fn grouped_opts(dir: &tempfile::TempDir, name: &str, zero_win: bool) -> RedDBOptions {
         let mut o = RedDBOptions::persistent(dir.path().join(name))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
@@ -5226,45 +5046,37 @@ mod tests {
         }
         o
     }
-
     fn bounded_opts(path: &std::path::Path, budget_mb: u64) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_memory_budget(budget_mb * 1024 * 1024)
             .with_bounded_disk_residency(true)
     }
-
     fn fast_pt(rt: &RedDBRuntime, sql: &str, param: Value) -> RuntimeQueryResult {
         rt.try_fast_param_indexed_lookup(sql, &[param])
             .unwrap()
             .unwrap()
     }
-
     fn assert_len(res: &RuntimeQueryResult, n: usize) {
         assert_eq!(res.result.records.len(), n);
     }
-
     fn assert_fast(res: &RuntimeQueryResult, n: u64) {
         assert_eq!((res.affected_rows, res.engine), (n, "runtime-dml-fast"));
     }
-
     fn assert_col(res: &RuntimeQueryResult, col: &str, want: &Value) {
         assert_eq!(res.result.records[0].get(col), Some(want));
     }
-
     fn assert_row1(res: &RuntimeQueryResult, cols: &[(&str, Value)]) {
         assert_len(res, 1);
         for (c, v) in cols {
             assert_col(res, c, v);
         }
     }
-
     fn assert_disp(res: &RuntimeQueryResult, col: &str, want: impl ToString) {
         assert_eq!(
             res.result.records[0].get(col).unwrap().display_string(),
             want.to_string()
         );
     }
-
     fn assert_cnt(rt: &RedDBRuntime, table: &str, want: i64) {
         assert_col(
             &rt.exec(&format!("SELECT COUNT(*) AS n FROM {table}")),
@@ -5272,17 +5084,14 @@ mod tests {
             &vi(want),
         );
     }
-
     fn assert_uniq_err(err: &RedDBError) {
         let msg = err.to_string().to_ascii_lowercase();
         assert!(msg.contains("unique") || msg.contains("primary") || msg.contains("duplicate"));
     }
-
     fn insert_vals(rt: &RedDBRuntime, head: &str, rows: impl IntoIterator<Item = String>) {
         let joined = rows.into_iter().collect::<Vec<_>>().join(", ");
         rt.exec(&format!("INSERT INTO {head} VALUES {joined}"));
     }
-
     fn param_placeholders(rows: usize, cols: usize) -> String {
         (0..rows)
             .map(|r| {
@@ -5292,7 +5101,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ")
     }
-
     fn sum_i64(rt: &RedDBRuntime, sql: &str, col: &str) -> i64 {
         match rt.exec(sql).result.records[0].get(col) {
             Some(Value::BigInt(v) | Value::Integer(v)) => *v,
@@ -5300,14 +5108,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn fast_indexed_point_lookup_honors_mvcc_ddl_null_and_cancellation() {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE fp_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL)");
         let sql = "SELECT id, title FROM fp_items WHERE id = $1";
         assert_len(&rt.exec_params(sql, &[vb(1)]), 0);
-
         rt.exec("INSERT INTO fp_items (id, org_id, title, payload) VALUES (1, 10, 'alpha', 'p1'), (2, 10, 'beta', 'p2'), (3, 20, 'gamma', 'p3')");
         let r1 = rt.exec_params(sql, &[vb(2)]);
         assert_eq!(r1.result.columns, vec!["id", "title"]);
@@ -5335,15 +5141,12 @@ mod tests {
         );
         assert_len(&rt.exec_params(sql, &[Value::Null]), 0);
         assert_len(&rt.exec_params(sql, &[vb(999)]), 0);
-
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.exec("BEGIN");
         rt.exec("UPDATE fp_items SET title = 'beta-tx' WHERE id = 2");
         assert_col(&rt.exec_params(sql, &[vb(2)]), "title", &vt("beta-tx"));
-
         crate::runtime::mvcc::set_current_connection_id(910_002);
         assert_col(&rt.exec_params(sql, &[vb(2)]), "title", &vt("beta"));
-
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.exec("ROLLBACK");
         crate::runtime::mvcc::clear_current_connection_id();
@@ -5355,7 +5158,6 @@ mod tests {
         let err = rt.execute_query_with_params(sql, &[vb(2)]).unwrap_err();
         assert!(matches!(err, RedDBError::QuotaExceeded(ref m) if m.contains("query_cancelled")));
     }
-
     #[test]
     fn hoisted_bulk_insert_uniqueness_and_medium_group_by_parity() {
         let rt = RedDBRuntime::mem();
@@ -5365,7 +5167,6 @@ mod tests {
         assert!(dup
             .to_string()
             .contains("batch insert violates uniqueness rule"));
-
         for base in (1..=2_000i64).step_by(500) {
             insert_vals(
                 &rt,
@@ -5390,7 +5191,6 @@ mod tests {
             .sum();
         assert_eq!(total, 2_000);
     }
-
     #[test]
     fn sql_table_update_preserves_columnar_schema_and_direct_join_fast_path() {
         let rt = RedDBRuntime::mem();
@@ -5400,7 +5200,6 @@ mod tests {
         rt.exec("INSERT INTO upd_items (id, org_id, score, title) VALUES (1, 1, 100.0, 'a'), (2, 1, 600.0, 'b'), (3, 2, 700.0, 'c')");
         rt.exec("UPDATE upd_items SET score = 800.0 WHERE id = 1");
         rt.exec("UPDATE upd_items SET score = 900.0 WHERE id = 3");
-
         let mgr = rt.db().store().get_collection("upd_items").unwrap();
         let expected_schema = mgr.column_schema().unwrap();
         let mut live_checked = 0usize;
@@ -5449,7 +5248,6 @@ mod tests {
             (Some(&2), Some(&1))
         );
     }
-
     #[test]
     fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
         let rt = RedDBRuntime::mem();
@@ -5462,7 +5260,6 @@ mod tests {
             rt.db().store(),
             rt.locks_to_change("pets"),
         );
-
         let (took, inserted) = std::thread::scope(|scope| {
             let held = locks.lock();
             let checkpoint = scope.spawn(|| {
@@ -5484,7 +5281,6 @@ mod tests {
         assert_eq!(inserted.unwrap().affected_rows, 1);
         assert!(took < std::time::Duration::from_secs(3));
     }
-
     #[test]
     fn fast_point_lookup_stays_lock_free_on_untouched_rows_under_active_writer() {
         let rt = RedDBRuntime::mem();
@@ -5509,7 +5305,6 @@ mod tests {
             t0.elapsed()
         );
     }
-
     #[test]
     fn serverless_paged_vacuum_full_after_updates_and_80pct_delete_shrinks_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5520,7 +5315,6 @@ mod tests {
         let rt = RedDBRuntime::with_options(opts).unwrap();
         rt.exec("CREATE TABLE sv_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)");
         rt.exec("CREATE INDEX sv_items_org_score_idx ON sv_items (org_id, score)");
-
         for base in (1..=2_000i64).step_by(500) {
             insert_vals(
                 &rt,
@@ -5547,7 +5341,6 @@ mod tests {
         assert_cnt(&rt, "sv_items", 400);
         assert!(std::fs::metadata(&db_path).unwrap().len() < size_full);
     }
-
     #[test]
     fn embedded_write_through_concurrent_point_updates_coalesce_and_survive_cold_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -5609,7 +5402,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn batched_boot_seeding_preserves_configs_and_contracts_across_cold_reopen() {
         let check = |rt: &RedDBRuntime, label: &str, check_dur: bool| {
@@ -5646,13 +5438,11 @@ mod tests {
             check(&RedDBRuntime::with_options(opts).unwrap(), label, false);
         }
     }
-
     #[test]
     fn wave3_canonical_key_and_change_event_stay_compact() {
         assert!(std::mem::size_of::<reddb_types::CanonicalKey>() <= 32);
         assert!(std::mem::size_of::<crate::replication::cdc::ChangeEvent>() <= 128);
     }
-
     #[test]
     fn fast_range_limit_with_tie_breaker_matches_full_executor_after_updates() {
         let rt = RedDBRuntime::mem();
@@ -5685,7 +5475,6 @@ mod tests {
         assert!(rt.try_fast_param_range_limit_lookup(sql, &params).is_none());
         rt.exec("ROLLBACK");
     }
-
     #[test]
     fn fast_literal_in_lookup_matches_full_executor_and_rejects_not_in() {
         let rt = RedDBRuntime::mem();
@@ -5735,7 +5524,6 @@ mod tests {
             46,
         );
     }
-
     #[test]
     fn wave4_update_plan_cache_hits_and_bigint_point_update_preserves_columnar() {
         let rt = RedDBRuntime::mem();
@@ -5781,7 +5569,6 @@ mod tests {
             &[("balance", vb(7000))],
         );
     }
-
     #[test]
     fn wave_1_fast_point_lookup_works_on_checkpointed_persistent_table() {
         let (_dir, rt) = RedDBRuntime::temp_persistent("wave_1_backed.rdb");
@@ -5806,7 +5593,6 @@ mod tests {
             .get_collection("users")
             .unwrap()
             .has_backing());
-
         assert_row1(
             &fast_pt(
                 &rt,
@@ -5827,7 +5613,6 @@ mod tests {
             0,
         );
     }
-
     #[test]
     fn wave_1_concurrent_oltp_pk_reads_stay_linearizable_during_updates() {
         let rt = Arc::new(RedDBRuntime::mem());
@@ -5839,7 +5624,6 @@ mod tests {
         );
         let sql = "SELECT id, balance FROM accounts WHERE id = $1";
         assert_len(&fast_pt(&rt, sql, vi(1)), 1);
-
         let stop = Arc::new(AtomicBool::new(false));
         let fast_hits = Arc::new(AtomicUsize::new(0));
         let writers: Vec<_> = (0..2i64)
@@ -5894,7 +5678,6 @@ mod tests {
             fast_hits.load(Ordering::Relaxed)
         );
     }
-
     #[test]
     fn wave_2_fast_kv_command_roundtrip_and_fallback() {
         let rt = RedDBRuntime::mem();
@@ -5931,7 +5714,6 @@ mod tests {
             assert!(rt.try_fast_kv_command(miss).is_none());
         }
     }
-
     #[test]
     fn wave_4a_fast_param_insert_and_fallback() {
         let rt = RedDBRuntime::mem();
@@ -5942,7 +5724,6 @@ mod tests {
             .execute_query_with_params(sql, &[vi(1), vi(900), vt("paid")])
             .is_err());
         assert_fast(&rt.exec_params(sql, &[vi(2), vi(750), vt("open")]), 1);
-
         assert_row1(
             &rt.exec("SELECT id, amount, status FROM fast_orders WHERE id = 2"),
             &[("amount", vb(750)), ("status", vt("open"))],
@@ -5958,7 +5739,6 @@ mod tests {
         );
         assert_eq!((ret.engine, ret.result.records.len()), ("runtime-dml", 1));
     }
-
     #[test]
     fn fast_param_insert_coalesces_concurrent_wal_durable_grouped_commits() {
         let dir = tempfile::tempdir().unwrap();
@@ -5974,7 +5754,6 @@ mod tests {
             "runtime-dml-fast"
         );
         let fsyncs_before = rt.db().store().wal_fsync_count();
-
         const WORKERS: usize = 8;
         const ROWS_PER_WORKER: usize = 16;
         let rt_w = Arc::clone(&rt);
@@ -6005,7 +5784,6 @@ mod tests {
             assert!(burst < (WORKERS * ROWS_PER_WORKER) as u64);
         }
     }
-
     #[test]
     fn pk_striped_fast_param_insert_enforces_exact_single_winner_on_same_pk_race() {
         let dir = tempfile::tempdir().unwrap();
@@ -6056,7 +5834,6 @@ mod tests {
             .execute_query_with_params(sql, &[vi(9999), vt("seed"), vt("dup")])
             .is_err());
     }
-
     #[test]
     fn pk_striped_fast_param_insert_coalesces_under_caller_thread_xlog_flush() {
         let dir = tempfile::tempdir().unwrap();
@@ -6067,7 +5844,6 @@ mod tests {
         let sql = "INSERT INTO ledger_items (id, acct, amount, memo) VALUES ($1, $2, $3, $4)";
         rt.exec_params(sql, &[vi(0), vt("a0"), vi(1), vt("seed")]);
         let fsyncs_before = rt.db().store().wal_fsync_count();
-
         const WORKERS: usize = 8;
         const ROWS_PER_WORKER: usize = 20;
         let rt_w = Arc::clone(&rt);
@@ -6100,7 +5876,6 @@ mod tests {
         #[cfg(debug_assertions)]
         assert!(burst > 0 && burst <= total_writes);
     }
-
     #[test]
     fn fast_literal_batch_insert_handles_100_rows_types_escapes_and_clean_fallbacks() {
         let rt = RedDBRuntime::mem();
@@ -6130,7 +5905,6 @@ mod tests {
             )),
             100,
         );
-
         let r1 = rt.exec("SELECT score, active, note FROM lit_batch WHERE id = 1");
         assert_col(&r1, "note", &vt("it's fast 🚀"));
         assert_col(&r1, "active", &Value::Boolean(false));
@@ -6145,7 +5919,6 @@ mod tests {
         assert_uniq_err(&rt.exec_err(
             "INSERT INTO lit_batch (id, score, active, note) VALUES (50, 1.0, TRUE, 'dup')",
         ));
-
         for sql in [
             "INSERT INTO lit_batch (id, score, active, note) VALUES (101, 12.5, TRUE, 'a\\nb')",
             "INSERT INTO lit_batch (id, note) VALUES (103, 'subset')",
@@ -6164,7 +5937,6 @@ mod tests {
         );
         assert_cnt(&rt, "lit_batch", 103);
     }
-
     #[test]
     fn parallel_distinct_pk_autocommit_updates_coalesce_and_same_pk_increments_are_exact() {
         let dir = tempfile::tempdir().unwrap();
@@ -6222,7 +5994,6 @@ mod tests {
             &vb((WORKERS * INC_ROUNDS) as i64),
         );
     }
-
     #[test]
     fn b34_concurrent_32_writers_and_checkpoint_never_hides_committed_point_reads() {
         run_big(|| {
@@ -6241,7 +6012,6 @@ mod tests {
                 "accounts (id, tenant, balance)",
                 (0..200_i64).map(|id| format!("({id}, 't{}', {})", id % 10, id * 10)),
             );
-
             const WRITERS: usize = 32;
             const SINGLE_PER_WRITER: usize = 32;
             let (stop_readers, reads_done) = (
@@ -6321,7 +6091,6 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn fast_param_insert_supports_multi_row_parameterized_batches() {
         let dir = tempfile::tempdir().unwrap();
@@ -6340,7 +6109,6 @@ mod tests {
         }
         assert_cnt(&RedDBRuntime::with_options(options).unwrap(), "items", 20);
     }
-
     #[test]
     fn try_fast_point_select_inline_hits_for_point_lookup_and_skips_writes_or_scans() {
         let rt = RedDBRuntime::mem();
@@ -6359,7 +6127,6 @@ mod tests {
             .try_fast_point_select_inline("SELECT id, COUNT(*) FROM kv_pts GROUP BY id", &[])
             .is_none());
     }
-
     #[test]
     fn m14_fast_param_update_mixed_oltp_concurrent_readers_and_writers_are_exact() {
         run_big(|| {
@@ -6385,7 +6152,6 @@ mod tests {
                     &rt.exec("UPDATE accounts SET balance = balance + 1 WHERE id = 1"),
                     1,
                 );
-
                 let (stop, reads_done) = (
                     Arc::new(AtomicBool::new(false)),
                     Arc::new(AtomicUsize::new(0)),
@@ -6468,7 +6234,6 @@ mod tests {
             );
         });
     }
-
     #[test]
     fn m14_parallel_multi_row_batch_insert_enforces_pk_uniqueness_and_durability() {
         run_big(|| {
@@ -6545,7 +6310,6 @@ mod tests {
             );
         });
     }
-
     #[test]
     fn m14_fast_param_update_fallbacks_preserve_semantics() {
         let rt = RedDBRuntime::mem();
@@ -6593,7 +6357,6 @@ mod tests {
         );
         assert_col(&rt.exec_params(sel, &[vi(1)]), "balance", &vb(120));
     }
-
     #[cfg(not(target_family = "wasm"))]
     mod m18_b34 {
         use super::*;
@@ -6603,7 +6366,6 @@ mod tests {
         };
         use std::collections::BTreeMap;
         use std::time::Duration;
-
         #[derive(Clone, Debug, Eq, PartialEq)]
         struct ReferenceRow {
             id: i64,
@@ -6615,14 +6377,12 @@ mod tests {
             xmin: u64,
             xmax: u64,
         }
-
         fn as_i64(val: Option<&Value>) -> Result<i64, String> {
             match val {
                 Some(Value::Integer(v) | Value::BigInt(v)) => Ok(*v),
                 other => Err(format!("expected integer value, got {other:?}")),
             }
         }
-
         fn as_u64(val: Option<&Value>) -> Result<u64, String> {
             match val {
                 Some(Value::UnsignedInteger(v)) => Ok(*v),
@@ -6630,14 +6390,12 @@ mod tests {
                 other => Err(format!("expected unsigned integer value, got {other:?}")),
             }
         }
-
         fn as_text(val: Option<&Value>) -> Result<String, String> {
             match val {
                 Some(Value::Text(s)) => Ok(s.to_string()),
                 other => Err(format!("expected text value, got {other:?}")),
             }
         }
-
         fn row_field<'a>(
             row: &'a crate::storage::unified::RowData,
             schema: Option<&[String]>,
@@ -6651,7 +6409,6 @@ mod tests {
                 row.columns.get(pos)
             })
         }
-
         fn capture_reference_snapshot(
             rt: &RedDBRuntime,
             table: &str,
@@ -6688,9 +6445,7 @@ mod tests {
             drop(guard);
             out
         }
-
         struct B34PointLookupOracle;
-
         impl B34PointLookupOracle {
             fn check_lookup(
                 key: i64,
@@ -6756,10 +6511,8 @@ mod tests {
                 Ok(())
             }
         }
-
         const LOOKUP_SQL: &str =
             "SELECT id, tenant, balance, version FROM b34_accounts WHERE id = $1";
-
         fn seed_b34_runtime(path: &std::path::Path) -> (RedDBRuntime, RedDBOptions) {
             let mut options = RedDBOptions::persistent(path)
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
@@ -6774,7 +6527,6 @@ mod tests {
             );
             (rt, options)
         }
-
         fn check_b34(
             key: i64,
             res: &RuntimeQueryResult,
@@ -6783,7 +6535,6 @@ mod tests {
         ) {
             B34PointLookupOracle::check_lookup(key, res, snaps, ctx).unwrap();
         }
-
         fn run_steps(ctrl: &mut ChannelSimController, seq: &[(u8, Point, u16, bool)]) {
             for &(a, p, s, do_park) in seq {
                 if do_park {
@@ -6794,7 +6545,6 @@ mod tests {
                 }
             }
         }
-
         fn sim_setup(
             rt: &Arc<RedDBRuntime>,
             name: &'static str,
@@ -6836,7 +6586,6 @@ mod tests {
             });
             (ctrl, reader, mutator)
         }
-
         #[test]
         fn m18_b34_lookup_across_checkpoint_resident_miss_update_delete_absent_and_reopen() {
             use Point::*;
@@ -7004,7 +6753,6 @@ mod tests {
                 }
             });
         }
-
         #[test]
         fn m18_b34_negative_control_stale_pre_loop_has_backing_and_swapped_row_trip_oracle() {
             use Point::*;
@@ -7055,14 +6803,12 @@ mod tests {
             });
         }
     }
-
     #[test]
     fn b35a_paired_virgin_published_reopened_and_scale4_volume_checkpoints() {
         run_big(|| {
             use crate::storage::unified::hash_index::PublishedPackedPrecheck;
             use crate::storage::unified::store::take_republished_collections;
             use std::time::Instant;
-
             struct CaseSummary {
                 p50_ms: f64,
                 ckpts: u64,
@@ -7093,7 +6839,6 @@ mod tests {
                 rt.stop_background_tasks_for_test();
                 rt.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)");
                 rt.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
-
                 let payload = "p".repeat(160);
                 for b in 0..seed_batches {
                     rt.exec(&batch_sql(b * 100 + 1, &payload));
@@ -7133,7 +6878,6 @@ mod tests {
                     &[(0, 8)],
                     pre_existing
                 ));
-
                 let start_id = seed_batches * 100 + 1;
                 let sqls: Arc<Vec<String>> = Arc::new(
                     (0..total_batches)
@@ -7209,7 +6953,6 @@ mod tests {
                     republished,
                 }
             };
-
             let virgin = run_case("virgin_50b_w4", 160, false, false, 50, 4);
             let published = run_case("published_50b_w4", 160, true, false, 50, 4);
             let reopened = run_case("reopened_50b_w4", 160, true, true, 50, 4);
@@ -7219,7 +6962,6 @@ mod tests {
             assert!(scale4.republished.is_empty() && scale4.ckpts <= 2);
         });
     }
-
     #[test]
     fn m15_slice2_preframed_parallel_batch_differential_checkpoint_and_reopen() {
         run_big(|| {
@@ -7305,7 +7047,6 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn b44_reopen_preserves_fast_pk_lookup_and_declared_schema_alignment() {
         let dir = tempfile::tempdir().unwrap();
@@ -7408,7 +7149,6 @@ mod tests {
             eprintln!("B44 [{label}] before={before_us:.1}us after={after_us:.1}us");
         }
     }
-
     #[test]
     fn m14_published_single_pass_point_read_eliminates_duplicate_primary_btree_lookup() {
         let dir = tempfile::tempdir().unwrap();
@@ -7441,7 +7181,6 @@ mod tests {
         let (fast_res, fast_metrics) =
             reddb_engine::storage::scan_metrics::capture(|| fast_pt(&rt, pk_sql, vi(420)));
         assert_row1(&fast_res, &[("payload", vt("item-payload-0420"))]);
-
         let manager = rt.db().store().get_collection("items").unwrap();
         let pk_idx_name = rt
             .index_store_ref()
@@ -7493,7 +7232,6 @@ mod tests {
         );
         assert_len(&fast_pt(&rt, pk_sql, vi(421)), 0);
         assert_len(&fast_pt(&rt, grp_sql, vi(10)), 5);
-
         let rt_r = Arc::clone(&rt);
         run_parallel(8, false, true, move |tid| {
             for i in 0..200i64 {
@@ -7505,7 +7243,6 @@ mod tests {
             }
         });
     }
-
     #[test]
     fn b72a_txn_prepared_insert_hits_fast_path_persists_and_enforces_mvcc() {
         let dir = tempfile::tempdir().unwrap();
@@ -7546,7 +7283,6 @@ mod tests {
         rt.exec("COMMIT");
         rt.checkpoint().unwrap();
         drop(rt);
-
         let rt2 = RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&db_path).unwrap())
             .unwrap();
         let after_reopen = rt2.exec("SELECT COUNT(*) AS n, SUM(n) AS total FROM items");
@@ -7562,7 +7298,6 @@ mod tests {
         rt2.exec("COMMIT");
         assert_cnt(&rt2, "items", 200);
     }
-
     #[test]
     fn b72a_txn_prepared_insert_pk_conflict_rollback_savepoint_and_readonly() {
         let rt = RedDBRuntime::mem();
@@ -7586,7 +7321,6 @@ mod tests {
         assert_col(&row10, "code", &vt("c-10"));
         assert_col(&row10, "val", &vi(10));
         assert_eq!(fast_param_insert_test_counters(), (50, 50));
-
         rt.exec("ROLLBACK");
         assert_cnt(&rt, "entries", 0);
         rt.exec("BEGIN");
@@ -7596,7 +7330,6 @@ mod tests {
         rt.exec("ROLLBACK TO SAVEPOINT sp_a");
         rt.exec_params(sql, &[vi(20), vt("kept-20"), vi(202)]);
         rt.exec("COMMIT");
-
         let rows = rt.exec("SELECT id, code, val FROM entries ORDER BY id");
         assert_len(&rows, 2);
         assert_eq!(rows.result.records[0].get("code"), Some(&vt("kept-10")));
@@ -7615,7 +7348,6 @@ mod tests {
         );
         rt.exec("ROLLBACK");
     }
-
     #[test]
     fn b72a_txn_prepared_insert_schema_change_invalidation_negative_control() {
         let rt = RedDBRuntime::mem();
@@ -7638,7 +7370,6 @@ mod tests {
         );
         rt.exec("COMMIT");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
-
         assert_row1(
             &rt.exec("SELECT id, val, extra FROM drift WHERE id = 2"),
             &[("val", vt("after-alter")), ("extra", vi(77))],
@@ -7654,7 +7385,6 @@ mod tests {
         rt.exec("COMMIT");
         assert_row1(&rt.exec("SELECT id, val FROM drift"), &[("val", vi(42))]);
     }
-
     #[test]
     fn b80a_document_fast_point_lookup_and_token_guards() {
         let rt = RedDBRuntime::mem();

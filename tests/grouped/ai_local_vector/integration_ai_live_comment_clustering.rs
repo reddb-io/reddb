@@ -89,11 +89,9 @@ fn spawn_reddb_http(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
-
     thread::spawn(move || {
         let _ = server.serve_on(listener);
     });
-
     format!("http://{addr}")
 }
 
@@ -108,7 +106,6 @@ fn http_post_json(url: &str, payload: &JsonValue) -> JsonValue {
         .post(url)
         .header("content-type", "application/json")
         .send(body);
-
     let body = match response {
         Ok(mut resp) => resp.body_mut().read_to_string().expect(""),
         Err(err) => panic!("{url} {err}"),
@@ -127,7 +124,6 @@ fn json_object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
 fn seed_comments(rt: &RedDBRuntime) {
     let entity = EntityUseCases::new(rt);
     let mut inserted = 0usize;
-
     for topic in TOPICS {
         for index in 0..COMMENTS_PER_TOPIC {
             let comment = format!("{} {} {}", topic.keyword, topic.slug, index);
@@ -145,7 +141,6 @@ fn seed_comments(rt: &RedDBRuntime) {
             inserted += 1;
         }
     }
-
     assert_eq!(inserted, TOPICS.len() * COMMENTS_PER_TOPIC);
 }
 
@@ -183,10 +178,8 @@ fn grouped_cluster_prompts(assignments: &[ClusterAssignment]) -> (Vec<i32>, Vec<
             .or_default()
             .push(assignment);
     }
-
     let mut cluster_ids = Vec::with_capacity(by_cluster.len());
     let mut prompts = Vec::with_capacity(by_cluster.len());
-
     for (cluster_id, items) in by_cluster {
         cluster_ids.push(cluster_id);
         let examples = items
@@ -199,7 +192,6 @@ fn grouped_cluster_prompts(assignments: &[ClusterAssignment]) -> (Vec<i32>, Vec<
             "Name this cluster of user comments. Return only one short category_id in lowercase kebab-case.\nExamples:\n{examples}"
         ));
     }
-
     (cluster_ids, prompts)
 }
 
@@ -207,18 +199,15 @@ fn grouped_cluster_prompts(assignments: &[ClusterAssignment]) -> (Vec<i32>, Vec<
 #[ignore = "requires live OpenAI credentials and makes real provider calls"]
 fn live_comment_clustering_calls_real_models() {
     let _env_lock = env_lock().lock().expect("");
-
     let api_key = required_env("REDDB_OPENAI_API_KEY");
     let embedding_model = optional_env("REDDB_OPENAI_EMBEDDING_MODEL")
         .unwrap_or_else(|| "text-embedding-3-small".to_string());
     let prompt_model =
         optional_env("REDDB_OPENAI_PROMPT_MODEL").unwrap_or_else(|| "gpt-4.1-mini".to_string());
-
     let rt = rt();
     seed_comments(&rt);
     let http_base = spawn_reddb_http(rt.clone());
     let query = &rt;
-
     let mut embedding_entries = vec![
         ("provider", JsonValue::String("openai".into())),
         ("model", JsonValue::String(embedding_model.clone())),
@@ -244,7 +233,6 @@ fn live_comment_clustering_calls_real_models() {
         embedding_entries.push(("api_base", JsonValue::String(api_base)));
     }
     embedding_entries.push(("api_key", JsonValue::String(api_key.clone())));
-
     let embeddings = http_post_json(
         &format!("{http_base}/ai/embeddings"),
         &json_object(embedding_entries),
@@ -264,7 +252,6 @@ fn live_comment_clustering_calls_real_models() {
             .unwrap_or(0)
             > 0
     );
-
     let clusters = http_post_json(
         &format!("{http_base}/vectors/cluster"),
         &json_object(vec![
@@ -275,13 +262,10 @@ fn live_comment_clustering_calls_real_models() {
         ]),
     );
     assert_eq!(clusters.get("ok").and_then(JsonValue::as_bool), Some(true));
-
     let assignments = cluster_assignments(&clusters);
     assert_eq!(assignments.len(), 200);
-
     let (cluster_ids, prompts) = grouped_cluster_prompts(&assignments);
     assert_eq!(cluster_ids.len(), TOPIC_COUNT);
-
     let mut prompt_entries = vec![
         ("provider", JsonValue::String("openai".into())),
         ("model", JsonValue::String(prompt_model.clone())),
@@ -294,13 +278,11 @@ fn live_comment_clustering_calls_real_models() {
     if let Some(api_base) = optional_env("REDDB_OPENAI_API_BASE") {
         prompt_entries.push(("api_base", JsonValue::String(api_base)));
     }
-
     let labels = http_post_json(
         &format!("{http_base}/ai/prompt"),
         &json_object(prompt_entries),
     );
     assert_eq!(labels.get("ok").and_then(JsonValue::as_bool), Some(true));
-
     let outputs = labels
         .get("outputs")
         .and_then(JsonValue::as_array)
@@ -313,7 +295,6 @@ fn live_comment_clustering_calls_real_models() {
             .unwrap_or(0)
             > 0
     );
-
     let mut category_by_cluster = BTreeMap::new();
     for (cluster_id, output) in cluster_ids.iter().zip(outputs.iter()) {
         let category_id = output
@@ -325,7 +306,6 @@ fn live_comment_clustering_calls_real_models() {
             .expect("");
         category_by_cluster.insert(*cluster_id, category_id);
     }
-
     for assignment in &assignments {
         let category_id = category_by_cluster.get(&assignment.cluster_id).expect("");
         query
@@ -338,10 +318,8 @@ fn live_comment_clustering_calls_real_models() {
             })
             .expect("");
     }
-
     let grouped = query
         .exec("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC");
-
     let total_rows: i64 = grouped
         .result
         .records
@@ -353,7 +331,6 @@ fn live_comment_clustering_calls_real_models() {
         })
         .sum();
     assert_eq!(total_rows, 200);
-
     let categories = grouped
         .result
         .records
@@ -364,7 +341,6 @@ fn live_comment_clustering_calls_real_models() {
         })
         .collect::<Vec<_>>();
     assert!(!categories.is_empty());
-
     eprintln!("embedding_model={embedding_model}");
     eprintln!("prompt_model={prompt_model}");
     eprintln!("categories={categories:?}");

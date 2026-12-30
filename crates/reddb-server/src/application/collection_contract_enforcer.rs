@@ -53,7 +53,6 @@ fn ensure_collection_model_contract(
     if let Some(contract) = db.collection_contract_arc(collection) {
         return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
     }
-
     let now = implicit_contract_unix_ms();
     db.save_collection_contract(crate::physical::CollectionContract {
         graph_contract: None,
@@ -89,7 +88,6 @@ fn ensure_collection_model_contract(
         retention_duration_ms: None,
         retention_column: None,
         analytical_storage: None,
-
         ai_policy: None,
         stream_config: None,
     })
@@ -117,13 +115,11 @@ fn ensure_vector_dimension_contract(
 
 mod write_adapter {
     use super::*;
-
     pub(crate) struct CollectionContractWriteEnforcer<'a> {
         runtime: &'a crate::RedDBRuntime,
         db: &'a crate::storage::unified::devx::RedDB,
         collection: &'a str,
     }
-
     impl<'a> CollectionContractWriteEnforcer<'a> {
         pub(crate) fn new(
             runtime: &'a crate::RedDBRuntime,
@@ -136,7 +132,6 @@ mod write_adapter {
                 collection,
             }
         }
-
         pub(crate) fn ensure_model(
             &self,
             requested_model: crate::catalog::CollectionModel,
@@ -144,11 +139,9 @@ mod write_adapter {
             self.runtime.refuse_write_to_a_view(self.collection)?;
             ensure_collection_model_contract(self.db, self.collection, requested_model)
         }
-
         pub(crate) fn apply_default_ttl(&self, metadata: &mut Vec<(String, MetadataValue)>) {
             self.default_ttl_plan().apply(metadata);
         }
-
         pub(crate) fn default_ttl_plan(&self) -> DefaultTtlPlan {
             DefaultTtlPlan {
                 ttl_ms: self
@@ -157,15 +150,12 @@ mod write_adapter {
                     .filter(|_| !self.runtime.importing_own_expiry(self.collection)),
             }
         }
-
         pub(crate) fn ensure_vector_dimension(&self, actual_dimension: usize) -> RedDBResult<()> {
             ensure_vector_dimension_contract(self.db, self.collection, actual_dimension)
         }
-
         pub(crate) fn managed_timestamp_value(&self) -> Value {
             Value::UnsignedInteger(current_unix_ms_u64())
         }
-
         pub(crate) fn normalize_insert_fields(
             &self,
             fields: Vec<(String, Value)>,
@@ -177,7 +167,6 @@ mod write_adapter {
                 NormalizeMode::Insert,
             )
         }
-
         pub(crate) fn normalize_update_fields(
             &self,
             fields: Vec<(String, Value)>,
@@ -189,7 +178,6 @@ mod write_adapter {
                 NormalizeMode::Update,
             )
         }
-
         pub(crate) fn enforce_row_uniqueness(
             &self,
             fields: &[(String, Value)],
@@ -197,7 +185,6 @@ mod write_adapter {
         ) -> RedDBResult<()> {
             enforce_row_uniqueness(self.runtime, self.db, self.collection, fields, exclude_id)
         }
-
         pub(crate) fn enforce_updated_row_uniqueness(
             &self,
             fields: &[(String, Value)],
@@ -236,7 +223,6 @@ mod write_adapter {
             }
             Ok(())
         }
-
         pub(crate) fn enforce_updated_rows_differ<'r>(
             &self,
             rows: impl Iterator<Item = (&'r crate::storage::UnifiedEntity, &'r [(String, Value)])>,
@@ -275,7 +261,6 @@ mod write_adapter {
             }
             Ok(())
         }
-
         pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
             self.runtime.has_unique_target(self.collection, target)
                 || self
@@ -287,7 +272,6 @@ mod write_adapter {
                             .any(|rule| uniqueness_columns_match(&rule.columns, target))
                     })
         }
-
         pub(crate) fn row_uniqueness_conflict_id(
             &self,
             fields: &[(String, Value)],
@@ -307,7 +291,6 @@ mod write_adapter {
             self.runtime
                 .unique_conflict_id(self.collection, fields, target)
         }
-
         pub(crate) fn has_row_uniqueness_conflict_with_rows(
             &self,
             fields: &[(String, Value)],
@@ -352,14 +335,12 @@ mod write_adapter {
             .map(|conflict| conflict.is_some())
             .map_err(Into::into)
         }
-
         pub(crate) fn enforce_batch_uniqueness(
             &self,
             rows: &[Vec<(String, Value)>],
         ) -> RedDBResult<()> {
             enforce_row_batch_uniqueness(self.db, self.collection, rows)
         }
-
         pub(crate) fn normalize_and_check_insert_batch(
             &self,
             rows: &mut [crate::runtime::mutation::MutationRow],
@@ -368,11 +349,9 @@ mod write_adapter {
             for row in rows.iter_mut() {
                 default_ttl.apply(&mut row.metadata);
             }
-
             let Some(contract) = self.db.collection_contract_arc(self.collection) else {
                 return Ok(());
             };
-
             let now_ms = current_unix_ms_u64();
             let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
             if let Some(mut normalizer) =
@@ -400,7 +379,6 @@ mod write_adapter {
                     }
                 }
             }
-
             if contract.declared_model != crate::catalog::CollectionModel::TABLE {
                 return Ok(());
             }
@@ -428,7 +406,6 @@ mod write_adapter {
                     )?,
                 );
             }
-
             let manager = self.db.store().get_collection(self.collection);
             let columns: Vec<Vec<String>> = rules.iter().map(|r| r.columns.clone()).collect();
             let snapshot_manager = self.runtime.snapshot_manager();
@@ -448,7 +425,6 @@ mod write_adapter {
                 .iter()
                 .map(|&covered| has_backing && !covered)
                 .collect();
-
             let check_intra_batch = rows.len() > 1;
             let mut batch_seen: Vec<std::collections::HashMap<String, usize>> = if check_intra_batch
             {
@@ -461,7 +437,6 @@ mod write_adapter {
             };
             let mut signatures: Vec<String> = Vec::with_capacity(rules.len().max(1));
             let mut batch_sig_buf = String::new();
-
             for (row_index, row) in rows.iter().enumerate() {
                 for (key_index, rule) in rules.iter().enumerate() {
                     signatures.clear();
@@ -561,7 +536,6 @@ mod write_adapter {
             }
             Ok(())
         }
-
         pub(crate) fn normalize_columnar_single_row_in_place(
             &self,
             schema: &[String],
@@ -569,7 +543,6 @@ mod write_adapter {
         ) -> RedDBResult<bool> {
             self.normalize_columnar_rows_in_place(schema, std::slice::from_mut(row))
         }
-
         pub(crate) fn complete_columnar_rows(
             &self,
             names: &[String],
@@ -594,7 +567,6 @@ mod write_adapter {
                 None => Ok(None),
             }
         }
-
         pub(crate) fn normalize_columnar_rows_in_place(
             &self,
             schema: &[String],
@@ -615,7 +587,6 @@ mod write_adapter {
             }
             Ok(true)
         }
-
         pub(crate) fn normalize_and_check_columnar_batch(
             &self,
             schema: &[String],
@@ -646,7 +617,6 @@ mod write_adapter {
             if self.runtime.vcs_is_versioned(self.collection)? {
                 return Ok(false);
             }
-
             let manager = self.db.store().get_collection(self.collection);
             let has_backing = manager.as_ref().is_some_and(|m| m.has_backing());
             let has_existing_rows = manager
@@ -677,11 +647,9 @@ mod write_adapter {
             if cold_rules.iter().any(|&c| c) {
                 return Ok(false);
             }
-
             let snapshot_manager = has_existing_rows.then(|| self.runtime.snapshot_manager());
             let own_xids = has_existing_rows.then(|| self.runtime.own_transaction_xids());
             let check_intra_batch = rows.len() > 1;
-
             for (key_index, rule) in rules.iter().enumerate() {
                 let slots = &rule_slots[key_index];
                 let single_slot = if slots.len() == 1 { slots[0] } else { None };
@@ -721,7 +689,6 @@ mod write_adapter {
                 let mut signatures: Vec<String> = Vec::with_capacity(slots.len());
                 let mut key_buf: Vec<u8> = Vec::new();
                 let mut stack = [0u8; 16];
-
                 for (row_index, row) in rows.iter().enumerate() {
                     if let Some(slot) = single_slot {
                         let value = row.get(slot);
@@ -956,7 +923,6 @@ mod write_adapter {
             }
             Ok(true)
         }
-
         pub(crate) fn requires_uniqueness_check(&self, modified_columns: &[String]) -> bool {
             row_update_requires_uniqueness_check(self.db, self.collection, modified_columns)
         }
@@ -1052,7 +1018,6 @@ impl RowConstraintLock {
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.serial, &other.serial)
     }
-
     pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
         let outer = !self.serial.is_owned_by_current_thread();
         if outer {
@@ -1068,7 +1033,6 @@ impl RowConstraintLock {
             _serial: serial,
         }
     }
-
     pub(crate) fn lock_pk_stripe(&self, stripe: usize) -> Option<RowConstraintStripeGuard<'_>> {
         if self.serial.is_owned_by_current_thread() {
             return None;
@@ -1084,7 +1048,6 @@ impl RowConstraintLock {
             _stripe_gate: stripe_gate,
         })
     }
-
     pub(crate) fn lock_pk_stripes(&self, stripes: u64) -> Option<RowConstraintStripesGuard<'_>> {
         const { assert!(reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES == 64) };
         if self.serial.is_owned_by_current_thread() {
@@ -1103,15 +1066,12 @@ impl RowConstraintLock {
             _stripe_gate: stripe_gate,
         })
     }
-
     pub(crate) fn lock_for_point_update(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
         (!self.serial.is_owned_by_current_thread()).then(|| self.updates.read())
     }
-
     pub(crate) fn held_by_this_thread(&self) -> bool {
         self.serial.is_owned_by_current_thread()
     }
-
     pub(crate) fn protects(&self, gate: &std::sync::Arc<parking_lot::RwLock<()>>) -> bool {
         std::sync::Arc::ptr_eq(&self.updates, gate)
     }
@@ -1315,19 +1275,16 @@ fn row_update_requires_uniqueness_check(
     if modified_columns.is_empty() {
         return false;
     }
-
     let Some(contract) = db.collection_contract(collection) else {
         return false;
     };
     if contract.declared_model != crate::catalog::CollectionModel::TABLE {
         return false;
     }
-
     let rules = resolved_uniqueness_rules(&contract);
     if rules.is_empty() {
         return false;
     }
-
     rules.iter().any(|rule| {
         rule.columns.iter().any(|column| {
             modified_columns
@@ -1344,7 +1301,6 @@ pub(crate) fn build_row_update_contract_plan(
     let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(None);
     };
-
     Ok(Some(build_row_update_contract_plan_for_contract(
         &contract,
     )?))
@@ -1392,7 +1348,6 @@ mod tests {
     use crate::catalog::{CollectionModel, SchemaMode};
     use crate::physical::ContractOrigin;
     use reddb_types::{ColumnDef, Constraint, ConstraintType, DataType, TableDef};
-
     fn table_contract(schema_mode: SchemaMode) -> CollectionContract {
         let mut table_def = TableDef::new("people");
         table_def
@@ -1409,7 +1364,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn schema_modes_decide_whether_undeclared_row_fields_are_allowed() {
         let cases = [
@@ -1417,16 +1371,13 @@ mod tests {
             (SchemaMode::SemiStructured, true),
             (SchemaMode::Dynamic, true),
         ];
-
         for (mode, allowed) in cases {
             let contract = table_contract(mode);
             let result = CollectionContractEnforcer::new(&contract)
                 .normalize_insert_at(vec![("nickname".to_string(), Value::Text("Al".into()))], 7);
-
             assert_eq!(result.is_ok(), allowed);
         }
     }
-
     #[test]
     fn default_ttl_plan_respects_existing_metadata_and_integer_bounds() {
         let cases = [
@@ -1447,7 +1398,6 @@ mod tests {
                 Some(MetadataValue::Timestamp(i64::MAX as u64 + 1)),
             ),
         ];
-
         for (default_ttl_ms, metadata, expected) in cases {
             let mut contract = table_contract(SchemaMode::Strict);
             contract.default_ttl_ms = default_ttl_ms;
@@ -1455,7 +1405,6 @@ mod tests {
             assert_eq!(plan.map(|(_, value)| value), expected);
         }
     }
-
     #[test]
     fn uniqueness_rules_cover_primary_unique_and_null_edges() {
         let mut contract = table_contract(SchemaMode::Strict);
@@ -1503,13 +1452,11 @@ mod tests {
             ),
             (vec![vec![("id".to_string(), Value::Null)]], false),
         ];
-
         let enforcer = CollectionContractEnforcer::new(&contract);
         for (rows, allowed) in cases {
             assert_eq!(enforcer.enforce_batch_uniqueness(&rows).is_ok(), allowed);
         }
     }
-
     #[test]
     fn uniqueness_verdict_compares_rows_and_excludes_the_updated_entity() {
         let mut contract = table_contract(SchemaMode::Strict);
@@ -1524,11 +1471,9 @@ mod tests {
         };
         let candidate = vec![("id".to_string(), Value::Integer(1))];
         let enforcer = CollectionContractEnforcer::new(&contract);
-
         assert!(enforcer
             .enforce_uniqueness(&candidate, &[existing], None)
             .is_err());
-
         let existing = ContractRow {
             id: crate::storage::EntityId::new(9),
             fields: [("id".to_string(), Value::Integer(1))]
@@ -1543,7 +1488,6 @@ mod tests {
             )
             .is_ok());
     }
-
     #[test]
     fn insert_and_update_normalization_apply_defaults_and_managed_timestamps() {
         let mut contract = table_contract(SchemaMode::Strict);
@@ -1556,7 +1500,6 @@ mod tests {
             ColumnDef::new("updated_at", DataType::UnsignedInteger).not_null(),
         ];
         let enforcer = CollectionContractEnforcer::new(&contract);
-
         let inserted = enforcer.normalize_insert_at(Vec::new(), 100).unwrap();
         assert_eq!(
             inserted,
@@ -1566,7 +1509,6 @@ mod tests {
                 ("updated_at".to_string(), Value::UnsignedInteger(100)),
             ]
         );
-
         let updated = enforcer
             .normalize_update_at(
                 vec![
@@ -1586,7 +1528,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn literal_coercion_edges_return_values_or_verdicts() {
         let cases = [
@@ -1600,7 +1541,6 @@ mod tests {
                 true,
             ),
         ];
-
         for (data_type, value, allowed) in cases {
             let mut contract = table_contract(SchemaMode::Strict);
             contract.table_def.as_mut().expect("").columns =

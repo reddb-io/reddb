@@ -211,7 +211,6 @@ impl MetricsRequestScope {
             .as_ref()
             .is_none_or(|allowed| allowed.contains(name))
     }
-
     fn with_allowed_collections(mut self, allowed_collections: Option<HashSet<String>>) -> Self {
         self.allowed_collections = allowed_collections;
         self
@@ -230,16 +229,13 @@ fn evaluate_metrics_collection_access(
 ) -> bool {
     use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
     use crate::auth::policies::{evaluate, Decision, ResourceRef};
-
     if matches!(scope_decision, Decision::Deny { .. }) {
         return false;
     }
-
     let mut allowed = matches!(
         scope_decision,
         Decision::Allow { .. } | Decision::AdminBypass
     );
-
     let candidates: &[(&str, &str)] = if collection == tenant {
         &[("table", collection), ("collection", collection)]
     } else {
@@ -249,7 +245,6 @@ fn evaluate_metrics_collection_access(
             ("collection", collection),
         ]
     };
-
     for &(kind, name) in candidates {
         let resource = ResourceRef::new(kind, name).with_tenant(tenant.to_string());
         match evaluate(policy_refs, action, &resource, ctx) {
@@ -258,7 +253,6 @@ fn evaluate_metrics_collection_access(
             Decision::DefaultDeny => {}
         }
     }
-
     if allowed {
         true
     } else {
@@ -343,7 +337,6 @@ impl RedDBServer {
             caller,
         ))
     }
-
     fn authorize_metrics_read(
         &self,
         caller: Option<&super::handlers_auth::AuthCaller>,
@@ -351,13 +344,11 @@ impl RedDBServer {
     ) -> RedDBResult<Option<HashSet<String>>> {
         use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
         use crate::auth::policies::{evaluate, Decision, ResourceRef};
-
         if VisitorInsert::active() {
             return Err(RedDBError::ReadOnly(
                 "visitor operation denied by IAM policy".to_string(),
             ));
         }
-
         let Some(auth_store) = self.auth_store.as_ref() else {
             return Ok(None);
         };
@@ -375,7 +366,6 @@ impl RedDBServer {
                 caller.id, caller.role
             )));
         }
-
         let policies = auth_store.effective_policies(&caller.id);
         let policy_refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let ctx = auth_store.eval_context_for_principal(
@@ -392,7 +382,6 @@ impl RedDBServer {
                 scope.tenant
             )));
         }
-
         let metrics_collections: Vec<String> = self
             .runtime
             .db()
@@ -401,7 +390,6 @@ impl RedDBServer {
             .filter(|contract| contract.declared_model == CollectionModel::METRICS)
             .map(|contract| contract.name)
             .collect();
-
         if metrics_collections.is_empty() {
             let allowed = match scope_decision {
                 Decision::Allow { .. } | Decision::AdminBypass => true,
@@ -422,7 +410,6 @@ impl RedDBServer {
                 )))
             };
         }
-
         let mut allowed = HashSet::new();
         for collection in metrics_collections {
             if evaluate_metrics_collection_access(
@@ -446,20 +433,17 @@ impl RedDBServer {
         }
         Ok(Some(allowed))
     }
-
     fn authorize_metrics_write_scope(
         &self,
         caller: Option<&super::handlers_auth::AuthCaller>,
         scope: &MetricsRequestScope,
     ) -> RedDBResult<()> {
         use crate::auth::policies::{evaluate, Decision, ResourceRef};
-
         if VisitorInsert::active() {
             return Err(RedDBError::ReadOnly(
                 "visitor operation denied by IAM policy".to_string(),
             ));
         }
-
         let Some(auth_store) = self.auth_store.as_ref() else {
             return Ok(());
         };
@@ -477,7 +461,6 @@ impl RedDBServer {
                 caller.id, caller.role
             )));
         }
-
         let policies = auth_store.effective_policies(&caller.id);
         let policy_refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let ctx = auth_store.eval_context_for_principal(
@@ -498,7 +481,6 @@ impl RedDBServer {
         }
         Ok(())
     }
-
     fn authorize_metrics_write_collection(
         &self,
         caller: Option<&super::handlers_auth::AuthCaller>,
@@ -506,7 +488,6 @@ impl RedDBServer {
         collection: &str,
     ) -> RedDBResult<()> {
         use crate::auth::policies::{evaluate, ResourceRef};
-
         let Some(auth_store) = self.auth_store.as_ref() else {
             return Ok(());
         };
@@ -524,7 +505,6 @@ impl RedDBServer {
                 caller.id, caller.role
             )));
         }
-
         let policies = auth_store.effective_policies(&caller.id);
         let policy_refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let ctx = auth_store.eval_context_for_principal(
@@ -553,7 +533,6 @@ impl RedDBServer {
             )))
         }
     }
-
     fn prometheus_read_scope(
         &self,
         headers: &BTreeMap<String, String>,
@@ -562,7 +541,6 @@ impl RedDBServer {
         let allowed = self.authorize_metrics_read(caller.as_ref(), &scope)?;
         Ok(scope.with_allowed_collections(allowed))
     }
-
     pub(crate) fn handle_prometheus_labels(
         &self,
         headers: &BTreeMap<String, String>,
@@ -636,7 +614,6 @@ impl RedDBServer {
         let data = JsonValue::Array(values.into_iter().map(JsonValue::String).collect());
         json_response(200, crate::json!({"status": "success", "data": data}))
     }
-
     pub(crate) fn handle_prometheus_query(
         &self,
         headers: &BTreeMap<String, String>,
@@ -657,7 +634,6 @@ impl RedDBServer {
             Ok(expression) => expression,
             Err(err) => return prometheus_error_response(422, "bad_data", err),
         };
-
         let eval_time_ns = match prometheus_optional_param(query, body.as_deref(), "time") {
             Ok(Some(raw)) => match parse_prom_timestamp_ns(&raw) {
                 Ok(time) => Some(time),
@@ -672,7 +648,6 @@ impl RedDBServer {
             Err(err) => prometheus_query_error_response(err),
         }
     }
-
     pub(crate) fn handle_prometheus_query_range(
         &self,
         headers: &BTreeMap<String, String>,
@@ -697,7 +672,6 @@ impl RedDBServer {
             Ok(range) => range,
             Err(err) => return prometheus_error_response(400, "bad_data", err),
         };
-
         let mut window_work_left = MAX_PROM_WINDOW_WORK;
         match self.prometheus_eval_range(expression, range, &scope, &mut window_work_left) {
             Ok(PromRangeEval::Matrix(series)) => prometheus_matrix_response(series),
@@ -705,7 +679,6 @@ impl RedDBServer {
             Err(err) => prometheus_query_error_response(err),
         }
     }
-
     pub(crate) fn handle_prometheus_remote_write(
         &self,
         query: &BTreeMap<String, String>,
@@ -737,7 +710,6 @@ impl RedDBServer {
             }
         }
     }
-
     fn ingest_prometheus_remote_write(
         &self,
         query: &BTreeMap<String, String>,
@@ -774,7 +746,6 @@ impl RedDBServer {
                 scope.namespace = default_namespace.to_string();
             }
         }
-
         if let Some(coord) = self.runtime.cluster_coordinator() {
             let write = reddb_grpc_proto::supervisor::ClusterMetricsWrite {
                 tenant: scope.tenant,
@@ -845,7 +816,6 @@ impl RedDBServer {
                 return Ok(());
             }
         }
-
         let batch = self
             .runtime
             .decode_remote_write(&collection, &scope, &decoded)?;
@@ -920,7 +890,6 @@ impl RedDBServer {
             .enforce_commit_policy_for_policy(commit_lsn, policy)?;
         Ok(())
     }
-
     fn prometheus_instant_vector(
         &self,
         selector: PromSelector,
@@ -972,13 +941,11 @@ impl RedDBServer {
                 },
             )?;
         }
-
         Ok(latest_by_series
             .into_values()
             .filter(|sample| !is_prometheus_stale_marker(sample.value))
             .collect())
     }
-
     fn prometheus_range_matrix(
         &self,
         selector: PromSelector,
@@ -1049,7 +1016,6 @@ impl RedDBServer {
                 )?;
             }
         }
-
         let mut matrix = Vec::new();
         for mut series in samples_by_series.into_values() {
             series.values.sort_by_key(|sample| sample.timestamp_ns);
@@ -1060,7 +1026,6 @@ impl RedDBServer {
         }
         Ok(matrix)
     }
-
     fn prometheus_eval_instant(
         &self,
         expression: PromExpression,
@@ -1115,7 +1080,6 @@ impl RedDBServer {
             }
         }
     }
-
     fn prometheus_eval_range(
         &self,
         expression: PromExpression,
@@ -1172,7 +1136,6 @@ impl RedDBServer {
             }
         }
     }
-
     fn prometheus_range_function_vector(
         &self,
         function: PromRangeFunction,
@@ -1205,7 +1168,6 @@ impl RedDBServer {
         }
         Ok(vector)
     }
-
     fn prometheus_range_function_matrix(
         &self,
         function: PromRangeFunction,
@@ -1244,7 +1206,6 @@ impl RedDBServer {
         }
         Ok(matrix)
     }
-
     fn latest_timestamp_for_selector(
         &self,
         selector: &PromSelector,
@@ -1263,7 +1224,6 @@ impl RedDBServer {
         }
         Ok(latest)
     }
-
     fn prometheus_samples_by_series(
         &self,
         selector: &PromSelector,
@@ -1504,7 +1464,6 @@ fn parse_prom_timestamp_ns(input: &str) -> Result<u64, String> {
     if input.starts_with('-') {
         return Err(invalid());
     }
-
     let Some(nanosecond_digits) = (whole.len() + 9).checked_add_signed(exponent) else {
         return Ok(0);
     };
@@ -1529,7 +1488,6 @@ fn parse_prom_step_ns(input: &str) -> Result<u64, String> {
         }
         return Err("invalid query_range step: step must be positive".to_string());
     }
-
     let split = input
         .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
         .ok_or_else(|| format!("invalid query_range step '{input}'"))?;
@@ -1553,7 +1511,6 @@ fn parse_prom_step_ns(input: &str) -> Result<u64, String> {
 
 fn parse_prom_expression(input: &str) -> Result<PromExpression, String> {
     use PromRangeFunction::OverTime;
-
     let input = input.trim();
     if let Some((left, op, right)) = split_top_level_arithmetic(input, &['+', '-']) {
         return Ok(PromExpression::Arithmetic {
@@ -1619,7 +1576,6 @@ fn parse_prom_expression(input: &str) -> Result<PromExpression, String> {
             });
         }
     }
-
     if input.contains('(') || input.contains(')') || input.contains('[') || input.contains(']') {
         return Err(format!(
             "unsupported PromQL '{input}': expected a selector or a supported function of selector[window]"
@@ -1723,7 +1679,6 @@ fn split_top_level_arithmetic<'a>(
     }
     None
 }
-
 fn parse_prom_aggregate(input: &str) -> Result<Option<PromExpression>, String> {
     for (name, op) in [
         ("sum", PromAggregateOp::Sum),
@@ -1747,7 +1702,6 @@ fn parse_prom_aggregate(input: &str) -> Result<Option<PromExpression>, String> {
                 expression: Box::new(parse_prom_expression(inner)?),
             }));
         }
-
         let (grouping, rest) = if let Some(after) = rest.strip_prefix("by") {
             let (labels, after) = parse_grouping_labels(after.trim_start())?;
             (PromGrouping::By(labels), after)
@@ -1769,7 +1723,6 @@ fn parse_prom_aggregate(input: &str) -> Result<Option<PromExpression>, String> {
     }
     Ok(None)
 }
-
 fn parse_grouping_labels(input: &str) -> Result<(Vec<String>, &str), String> {
     let (inner, after) = parse_parenthesized(input)?;
     let mut labels = Vec::new();
@@ -1785,7 +1738,6 @@ fn parse_grouping_labels(input: &str) -> Result<(Vec<String>, &str), String> {
     }
     Ok((labels, after))
 }
-
 fn parse_parenthesized(input: &str) -> Result<(&str, &str), String> {
     if !input.starts_with('(') {
         return Err("unsupported PromQL: expected parenthesized expression".to_string());
@@ -1818,7 +1770,6 @@ fn parse_parenthesized(input: &str) -> Result<(&str, &str), String> {
     }
     Err("unsupported PromQL: unbalanced parentheses".to_string())
 }
-
 fn parse_range_vector_inner(input: &str) -> Result<(&str, &str), String> {
     let close = input
         .rfind(']')
@@ -1836,7 +1787,6 @@ fn parse_range_vector_inner(input: &str) -> Result<(&str, &str), String> {
     }
     Ok((selector, window))
 }
-
 fn parse_prom_duration_ns(input: &str) -> Result<u64, String> {
     let split = input
         .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
@@ -1858,7 +1808,6 @@ fn parse_prom_duration_ns(input: &str) -> Result<u64, String> {
     };
     Ok((seconds * 1_000_000_000.0).round() as u64)
 }
-
 fn parse_prom_selector(input: &str) -> Result<PromSelector, String> {
     let input = input.trim();
     if input.is_empty() {
@@ -1869,7 +1818,6 @@ fn parse_prom_selector(input: &str) -> Result<PromSelector, String> {
             "unsupported PromQL '{input}': only instant metric selectors are supported"
         ));
     }
-
     let (metric, matcher_text) = match input.find('{') {
         Some(open) => {
             if !input.ends_with('}') {
@@ -1894,7 +1842,6 @@ fn parse_prom_selector(input: &str) -> Result<PromSelector, String> {
         matchers,
     })
 }
-
 fn parse_prom_label_matchers(input: &str) -> Result<Vec<PromLabelMatcher>, String> {
     let mut matchers = Vec::new();
     let mut rest = input.trim();
@@ -1915,7 +1862,6 @@ fn parse_prom_label_matchers(input: &str) -> Result<Vec<PromLabelMatcher>, Strin
             ));
         }
         rest = rest[name_len..].trim_start();
-
         let (op, after_op) = if rest.starts_with("=~") || rest.starts_with("!~") {
             return Err("unsupported PromQL matcher: regex matchers are not supported".to_string());
         } else if let Some(after) = rest.strip_prefix("!=") {
@@ -1935,7 +1881,6 @@ fn parse_prom_label_matchers(input: &str) -> Result<Vec<PromLabelMatcher>, Strin
             op,
             value,
         });
-
         if let Some(after_comma) = rest.strip_prefix(',') {
             rest = after_comma.trim_start();
             if rest.is_empty() {
@@ -1947,14 +1892,12 @@ fn parse_prom_label_matchers(input: &str) -> Result<Vec<PromLabelMatcher>, Strin
     }
     Ok(matchers)
 }
-
 fn parse_quoted_matcher_value(input: &str) -> Result<(String, &str), String> {
     let mut chars = input.char_indices();
     match chars.next() {
         Some((_, '"')) => {}
         _ => return Err("unsupported PromQL matcher: value must be quoted".to_string()),
     }
-
     let mut value = String::new();
     let mut escaped = false;
     for (idx, ch) in chars {
@@ -3241,7 +3184,6 @@ mod prom_timestamp_tests {
             }
         }
     }
-
     #[test]
     fn absent_labels_compare_as_empty_strings() {
         for (op, value, expected) in [
@@ -3259,7 +3201,6 @@ mod prom_timestamp_tests {
             }
         }
     }
-
     #[test]
     fn overlapping_windows_charge_repeated_visits_across_functions() {
         let samples = [1, 2, 3, 4].map(|timestamp_ns| PromRangeValue {
@@ -3285,7 +3226,6 @@ mod prom_timestamp_tests {
             .unwrap();
         assert_eq!(remaining, 0);
     }
-
     #[test]
     fn timestamps_round_only_at_nanosecond_precision() {
         for (input, expected) in [
@@ -3303,7 +3243,6 @@ mod prom_timestamp_tests {
             assert_eq!(parse_prom_timestamp_ns(input), Ok(expected));
         }
     }
-
     #[test]
     fn timestamps_reject_invalid_and_out_of_range_input() {
         for input in [
@@ -3323,13 +3262,11 @@ mod prom_timestamp_tests {
         }
     }
 }
-
 #[cfg(test)]
 mod tenant_scope_tests {
     use super::*;
     use crate::auth::{AuthConfig, AuthStore, Role};
     use std::sync::Arc;
-
     fn server_with_key(tenant: Option<&str>, username: &str, role: Role) -> (RedDBServer, String) {
         let runtime = RedDBRuntime::mem();
         let store = Arc::new(AuthStore::new(AuthConfig::strict()));
@@ -3342,18 +3279,14 @@ mod tenant_scope_tests {
             .key;
         (RedDBServer::new(runtime).with_auth(store), key)
     }
-
     #[test]
     fn tenant_bearer_is_authoritative_over_metrics_header() {
         let (server, key) = server_with_key(Some("acme"), "collector", Role::Admin);
         let mut headers = BTreeMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
-
         let (scope, _) = server.metrics_request_scope(&headers, "default").expect("");
         assert_eq!(scope.tenant, "acme");
-
         headers.insert("x-reddb-tenant".to_string(), "globex".to_string());
         assert!(server.metrics_request_scope(&headers, "default").is_err());
-
         headers.insert("x-reddb-tenant".to_string(), "acme".to_string());
         assert_eq!(
             server
@@ -3364,7 +3297,6 @@ mod tenant_scope_tests {
             "acme"
         );
     }
-
     #[test]
     fn legacy_platform_admin_can_select_metrics_tenant() {
         let (server, key) = server_with_key(None, "root", Role::Admin);
@@ -3381,7 +3313,6 @@ mod tenant_scope_tests {
             "acme"
         );
     }
-
     fn remote_write_payload(metric: &str, value: f64, ts_ms: i64) -> Vec<u8> {
         let req = PromWriteRequest {
             timeseries: vec![PromTimeSeries {
@@ -3405,7 +3336,6 @@ mod tenant_scope_tests {
         let encoded = req.encode_to_vec();
         snap::raw::Encoder::new().compress_vec(&encoded).expect("")
     }
-
     fn remote_write_request(
         collection: &str,
         bearer: &str,
@@ -3437,7 +3367,6 @@ mod tenant_scope_tests {
             body: remote_write_payload(metric, value, ts_ms),
         }
     }
-
     fn promql_request(
         method: &str,
         path: &str,
@@ -3459,7 +3388,6 @@ mod tenant_scope_tests {
             body,
         }
     }
-
     fn server_with_metrics_and_auth(
         enforcement_mode: crate::auth::enforcement_mode::PolicyEnforcementMode,
     ) -> (RedDBServer, Arc<AuthStore>, String) {
@@ -3495,7 +3423,6 @@ mod tenant_scope_tests {
             admin_key,
         )
     }
-
     #[test]
     fn issue_3286_promql_enforces_iam_select_deny_across_tenants_and_default() {
         let (server, store, admin_key) = server_with_metrics_and_auth(
@@ -3597,7 +3524,6 @@ mod tenant_scope_tests {
                 ));
                 assert_eq!(get_res.status, 403);
                 assert!(String::from_utf8_lossy(&get_res.body).contains("\"forbidden\""));
-
                 let post_res = server.route(promql_request(
                     "POST",
                     path,
@@ -3639,7 +3565,6 @@ mod tenant_scope_tests {
             assert_eq!(scalar_res.status, 403);
         }
     }
-
     #[test]
     fn issue_3286_policy_only_mode_denies_promql_without_explicit_deny() {
         let (server, store, admin_key) = server_with_metrics_and_auth(
@@ -3685,7 +3610,6 @@ mod tenant_scope_tests {
                 "insert-only",
             )
             .expect("");
-
         assert_eq!(
             server
                 .route(remote_write_request(
@@ -3725,14 +3649,12 @@ mod tenant_scope_tests {
             assert_eq!(qr.status, 403);
         }
     }
-
     #[test]
     fn issue_3286_table_scoped_policy_blocks_and_filters_metrics_collections() {
         let (server, store, admin_key) = server_with_metrics_and_auth(
             crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
         );
         server.runtime.exec("CREATE METRICS m_secret RETENTION 7 d");
-
         assert_eq!(
             server
                 .route(remote_write_request(
@@ -3828,7 +3750,6 @@ mod tenant_scope_tests {
                 "partial-metrics-read",
             )
             .expect("");
-
         let pub_res = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -3840,7 +3761,6 @@ mod tenant_scope_tests {
         assert_eq!(pub_res.status, 200);
         let pub_body = String::from_utf8_lossy(&pub_res.body);
         assert!(pub_body.contains("\"pub_metric\""));
-
         let metric_names = |key| {
             server.route(promql_request(
                 "GET",
@@ -3856,7 +3776,6 @@ mod tenant_scope_tests {
         assert_eq!(visible.status, 200);
         let body = String::from_utf8_lossy(&visible.body);
         assert!(body.contains("\"pub_metric\"") && !body.contains("sec_metric"));
-
         let sec_res = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -3869,7 +3788,6 @@ mod tenant_scope_tests {
         let sec_body = String::from_utf8_lossy(&sec_res.body);
         assert!(!sec_body.contains("sec_metric") && !sec_body.contains("99"));
     }
-
     #[test]
     fn issue_3286_reader_role_and_remote_write_iam_enforcement() {
         let (server, store, admin_key) = server_with_metrics_and_auth(
@@ -3908,7 +3826,6 @@ mod tenant_scope_tests {
             .create_api_key_in_tenant(Some("A"), "alice", "read", Role::Read)
             .expect("")
             .key;
-
         let get_a = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -4052,7 +3969,6 @@ mod tenant_scope_tests {
                 "allow-cross-metrics-read",
             )
             .expect("");
-
         let cross_a = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -4064,7 +3980,6 @@ mod tenant_scope_tests {
         assert_eq!(cross_a.status, 200);
         let cross_a_body = String::from_utf8_lossy(&cross_a.body);
         assert!(cross_a_body.contains("\"101\"") && !cross_a_body.contains("\"202\""));
-
         let cross_b = server.route(promql_request(
             "GET",
             "/api/v1/query",

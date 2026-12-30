@@ -218,7 +218,6 @@ fn entity_data_json(data: &EntityData) -> JsonValue {
             object.insert("acked".to_string(), JsonValue::Bool(msg.acked));
         }
     }
-
     JsonValue::Object(object)
 }
 
@@ -253,10 +252,8 @@ fn cross_ref_json(cross_ref: &CrossRef) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
-
     use super::*;
-
+    use std::net::{IpAddr, Ipv4Addr};
     #[test]
     fn storage_value_to_json_preserves_exact_numbers() {
         assert_eq!(
@@ -281,7 +278,6 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn keystone_json_is_byte_identical_to_presentation_json() {
         let document_fields = [
@@ -297,7 +293,6 @@ mod tests {
             &mut document_body,
         )
         .expect("");
-
         let corpus = [
             Value::Null,
             Value::Integer(9_007_199_254_740_992),
@@ -332,7 +327,6 @@ mod tests {
             Value::Secret(vec![1, 2, 3]),
             Value::Password("hash".to_string()),
         ];
-
         for value in corpus {
             let legacy = storage_value_to_json(&value).to_string_compact();
             let keystone = value.to_json().to_string_compact();

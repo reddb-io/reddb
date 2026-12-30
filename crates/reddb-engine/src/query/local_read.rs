@@ -125,7 +125,6 @@ impl<F: VfsFile> LocalReadDatabase<F> {
         }
         Ok(Self { store, contracts })
     }
-
     pub fn query(&self, sql: &str) -> Result<ScalarResult, LocalReadError> {
         query_resident(self.store.committed_resident()?, &self.contracts, sql)
     }

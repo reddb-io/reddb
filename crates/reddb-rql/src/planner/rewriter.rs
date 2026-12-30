@@ -29,9 +29,7 @@ pub struct RewriteStats {
 
 pub trait RewriteRule: Send + Sync {
     fn name(&self) -> &str;
-
     fn apply(&self, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr;
-
     fn is_applicable(&self, query: &QueryExpr) -> bool;
 }
 
@@ -49,22 +47,18 @@ impl QueryRewriter {
             Box::new(EliminateDeadCodeRule),
             Box::new(FoldConstantsRule),
         ];
-
         Self {
             rules,
             max_iterations: 10,
         }
     }
-
     pub fn add_rule(&mut self, rule: Box<dyn RewriteRule>) {
         self.rules.push(rule);
     }
-
     pub fn rewrite(&self, query: QueryExpr) -> QueryExpr {
         let mut ctx = RewriteContext::default();
         self.rewrite_with_context(query, &mut ctx)
     }
-
     pub fn rewrite_with_context(
         &self,
         mut query: QueryExpr,
@@ -72,7 +66,6 @@ impl QueryRewriter {
     ) -> QueryExpr {
         for _iteration in 0..self.max_iterations {
             let original = format!("{:?}", query);
-
             for rule in &self.rules {
                 if rule.is_applicable(&query) {
                     query = rule.apply(query, ctx);
@@ -82,7 +75,6 @@ impl QueryRewriter {
                 break;
             }
         }
-
         query
     }
 }
@@ -99,7 +91,6 @@ impl RewriteRule for NormalizeRule {
     fn name(&self) -> &str {
         "Normalize"
     }
-
     fn apply(&self, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
         match query {
             QueryExpr::Table(mut tq) => {
@@ -132,7 +123,6 @@ impl RewriteRule for NormalizeRule {
             other => other,
         }
     }
-
     fn is_applicable(&self, _query: &QueryExpr) -> bool {
         true
     }
@@ -144,7 +134,6 @@ impl RewriteRule for SimplifyFiltersRule {
     fn name(&self) -> &str {
         "SimplifyFilters"
     }
-
     fn apply(&self, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
         match query {
             QueryExpr::Table(mut tq) => {
@@ -181,7 +170,6 @@ impl RewriteRule for SimplifyFiltersRule {
             other => other,
         }
     }
-
     fn is_applicable(&self, query: &QueryExpr) -> bool {
         match query {
             QueryExpr::Table(tq) => effective_table_filter(tq).is_some(),
@@ -200,7 +188,6 @@ impl RewriteRule for PushdownPredicatesRule {
     fn name(&self) -> &str {
         "PushdownPredicates"
     }
-
     fn apply(&self, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
         match query {
             QueryExpr::Join(mut jq) => {
@@ -212,7 +199,6 @@ impl RewriteRule for PushdownPredicatesRule {
             other => other,
         }
     }
-
     fn is_applicable(&self, query: &QueryExpr) -> bool {
         matches!(query, QueryExpr::Join(_))
     }
@@ -224,7 +210,6 @@ impl RewriteRule for EliminateDeadCodeRule {
     fn name(&self) -> &str {
         "EliminateDeadCode"
     }
-
     fn apply(&self, query: QueryExpr, _ctx: &mut RewriteContext) -> QueryExpr {
         match query {
             QueryExpr::Table(mut tq) => {
@@ -238,7 +223,6 @@ impl RewriteRule for EliminateDeadCodeRule {
             other => other,
         }
     }
-
     fn is_applicable(&self, query: &QueryExpr) -> bool {
         matches!(query, QueryExpr::Table(_))
     }
@@ -250,11 +234,9 @@ impl RewriteRule for FoldConstantsRule {
     fn name(&self) -> &str {
         "FoldConstants"
     }
-
     fn apply(&self, query: QueryExpr, _ctx: &mut RewriteContext) -> QueryExpr {
         query
     }
-
     fn is_applicable(&self, _query: &QueryExpr) -> bool {
         true
     }
@@ -301,7 +283,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                     value: Value::Integer(0),
                 };
             }
-
             AstFilter::And(Box::new(left), Box::new(right))
         }
         AstFilter::Or(left, right) => {
@@ -326,7 +307,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                     value: Value::Integer(1),
                 };
             }
-
             AstFilter::Or(Box::new(left), Box::new(right))
         }
         AstFilter::Not(inner) => {
@@ -335,7 +315,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                 ctx.stats.filters_simplified += 1;
                 return *double_inner;
             }
-
             AstFilter::Not(Box::new(inner))
         }
         other => other,
@@ -368,18 +347,15 @@ fn is_always_false(filter: &AstFilter) -> bool {
 mod tests {
     use super::*;
     use crate::ast::{JoinCondition, TableQuery, WindowSpec};
-
     fn make_field(name: &str) -> FieldRef {
         FieldRef::TableColumn {
             table: String::new(),
             column: name.to_string(),
         }
     }
-
     #[test]
     fn test_simplify_and_with_true() {
         let mut ctx = RewriteContext::default();
-
         let filter = AstFilter::And(
             Box::new(AstFilter::Compare {
                 field: make_field("1"),
@@ -392,9 +368,7 @@ mod tests {
                 value: Value::Integer(5),
             }),
         );
-
         let simplified = simplify_filter(filter, &mut ctx);
-
         match simplified {
             AstFilter::Compare { field, .. } => {
                 assert!(matches!(field, FieldRef::TableColumn { column, .. } if column == "x"));
@@ -402,19 +376,15 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn test_simplify_double_not() {
         let mut ctx = RewriteContext::default();
-
         let filter = AstFilter::Not(Box::new(AstFilter::Not(Box::new(AstFilter::Compare {
             field: make_field("x"),
             op: CompareOp::Eq,
             value: Value::Integer(5),
         }))));
-
         let simplified = simplify_filter(filter, &mut ctx);
-
         match simplified {
             AstFilter::Compare { field, .. } => {
                 assert!(matches!(field, FieldRef::TableColumn { column, .. } if column == "x"));
@@ -422,7 +392,6 @@ mod tests {
             _ => panic!(),
         }
     }
-
     #[test]
     fn projection_name_uses_visible_output_name_for_all_projection_shapes() {
         assert_eq!(projection_name(&Projection::All), "*");
@@ -469,7 +438,6 @@ mod tests {
             "rn"
         );
     }
-
     #[test]
     fn normalize_rule_sorts_table_columns_by_output_name() {
         let mut table = TableQuery::new("users");
@@ -478,13 +446,11 @@ mod tests {
             Projection::Function("LOWER:a_alias".to_string(), Vec::new()),
             Projection::Alias("name".to_string(), "m".to_string()),
         ];
-
         let mut ctx = RewriteContext::default();
         let normalized = NormalizeRule.apply(QueryExpr::Table(table), &mut ctx);
         let QueryExpr::Table(table) = normalized else {
             panic!();
         };
-
         assert_eq!(ctx.stats.expressions_normalized, 1);
         assert_eq!(
             table
@@ -495,7 +461,6 @@ mod tests {
             vec!["a_alias", "m", "z"]
         );
     }
-
     #[test]
     fn simplify_filter_covers_or_true_false_and_not_paths() {
         let mut ctx = RewriteContext::default();
@@ -514,7 +479,6 @@ mod tests {
             op: CompareOp::Eq,
             value: Value::Integer(5),
         };
-
         assert_eq!(
             simplify_filter(
                 AstFilter::Or(Box::new(falsehood.clone()), Box::new(predicate.clone())),
@@ -535,7 +499,6 @@ mod tests {
         )));
         assert!(ctx.stats.filters_simplified >= 3);
     }
-
     #[test]
     fn query_rewriter_runs_rules_until_fixed_point_and_exposes_context() {
         let mut table = TableQuery::new("users");
@@ -551,14 +514,12 @@ mod tests {
                 value: Value::Integer(18),
             }),
         ));
-
         let mut ctx = RewriteContext::default();
         let rewritten =
             QueryRewriter::default().rewrite_with_context(QueryExpr::Table(table), &mut ctx);
         let QueryExpr::Table(table) = rewritten else {
             panic!();
         };
-
         assert!(matches!(
             table.filter,
             Some(AstFilter::Compare {
@@ -569,7 +530,6 @@ mod tests {
         ));
         assert!(ctx.stats.filters_simplified >= 1);
     }
-
     #[test]
     fn query_rewriter_recurses_into_join_children_and_tracks_pushdown() {
         let mut left = TableQuery::new("users");
@@ -589,13 +549,11 @@ mod tests {
                 value: Value::Integer(18),
             }),
         ));
-
         let join = JoinQuery::new(
             QueryExpr::Table(left),
             QueryExpr::Table(TableQuery::new("orders")),
             JoinCondition::new(make_field("id"), make_field("user_id")),
         );
-
         let mut ctx = RewriteContext::default();
         let rewritten =
             QueryRewriter::default().rewrite_with_context(QueryExpr::Join(join), &mut ctx);
@@ -605,7 +563,6 @@ mod tests {
         let QueryExpr::Table(left) = join.left.as_ref() else {
             panic!();
         };
-
         assert_eq!(
             left.columns.iter().map(projection_name).collect::<Vec<_>>(),
             vec!["a", "z"]
@@ -620,7 +577,6 @@ mod tests {
         ));
         assert!(ctx.stats.predicates_pushed >= 1);
     }
-
     #[test]
     fn query_rewriter_eliminates_always_true_table_filters() {
         let mut table = TableQuery::new("users");
@@ -629,41 +585,32 @@ mod tests {
             op: CompareOp::Eq,
             value: Value::Integer(1),
         });
-
         let rewritten = QueryRewriter::default().rewrite(QueryExpr::Table(table));
         let QueryExpr::Table(table) = rewritten else {
             panic!();
         };
-
         assert!(table.filter.is_none());
     }
-
     struct CountingRule;
-
     impl RewriteRule for CountingRule {
         fn name(&self) -> &str {
             "CountingRule"
         }
-
         fn apply(&self, query: QueryExpr, ctx: &mut RewriteContext) -> QueryExpr {
             ctx.warnings.push(self.name().to_string());
             query
         }
-
         fn is_applicable(&self, query: &QueryExpr) -> bool {
             matches!(query, QueryExpr::Table(_))
         }
     }
-
     #[test]
     fn custom_rules_can_be_added_after_defaults() {
         let mut rewriter = QueryRewriter::new();
         rewriter.add_rule(Box::new(CountingRule));
-
         let mut ctx = RewriteContext::default();
         let rewritten =
             rewriter.rewrite_with_context(QueryExpr::Table(TableQuery::new("users")), &mut ctx);
-
         assert!(matches!(rewritten, QueryExpr::Table(_)));
         assert!(ctx.warnings.iter().any(|warning| warning == "CountingRule"));
     }

@@ -186,7 +186,6 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
         .expect("");
     candidate.flush().expect("");
     drop(candidate);
-
     for new_id in [4, 5] {
         let promoted = RedDBRuntime::with_options(
             options(&promoted_path).with_replication(ReplicationConfig::primary().with_term(2)),
@@ -293,7 +292,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
         .wait_for_bookmark(&bookmark, Duration::from_millis(20))
         .expect_err("unapplied WAL must time out");
     assert!(timeout.to_string().contains("timed out"));
-
     let (started, start_signal) = tokio::sync::oneshot::channel();
     let (complete, mut result) = tokio::sync::oneshot::channel();
     let mut session = replica.causal_session();
@@ -309,7 +307,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
     assert!(tokio::time::timeout(Duration::from_millis(80), &mut result)
         .await
         .is_err());
-
     let service = tokio::spawn(async move {
         RedDBGrpcServer::new(primary)
             .serve_on(listener)
@@ -327,7 +324,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
         Some("replayed")
     );
     reader.await.expect("");
-
     let missing_prefix = CausalBookmark::new(bookmark.term(), 0);
     let error = replica
         .wait_for_bookmark(&missing_prefix, Duration::ZERO)
@@ -349,7 +345,6 @@ fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
         .execute_query("INSERT INTO causal_items (id, name) VALUES (1, 'committed')")
         .expect("");
     assert!(session.bookmark_token().is_some());
-
     session
         .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
         .expect("");
@@ -358,7 +353,6 @@ fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
         .expect_err("pinned snapshot rejected");
     assert!(error.to_string().contains("fresh snapshot"));
     session.execute_query("ROLLBACK").expect("");
-
     session
         .execute_query("BEGIN ISOLATION LEVEL READ COMMITTED")
         .expect("");
@@ -373,15 +367,12 @@ fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
 fn runtime_persists_timeline_history_for_failover_promotion() {
     let data_path = primary_replica_file::temp_data_path("primary_replica_timeline_history");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let promoted = runtime
         .record_failover_timeline_promotion("replica-a", 42)
         .expect("");
-
     assert_eq!(promoted.current(), Some(reddb_file::TimelineId(2)));
     assert_eq!(promoted.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
-
     let path = runtime.primary_replica_timeline_history_path().expect("");
     assert!(!path.exists());
     let from_disk = runtime
@@ -391,7 +382,6 @@ fn runtime_persists_timeline_history_for_failover_promotion() {
     assert_eq!(from_disk.current(), Some(reddb_file::TimelineId(2)));
     assert_eq!(from_disk.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
     assert_eq!(from_disk.entries[1].reason, "promote replica-a");
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -400,7 +390,6 @@ fn runtime_appends_timeline_history_for_second_failover_promotion() {
     let data_path =
         primary_replica_file::temp_data_path("primary_replica_timeline_second_promotion");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime
         .record_failover_timeline_promotion("replica-a", 42)
@@ -408,7 +397,6 @@ fn runtime_appends_timeline_history_for_second_failover_promotion() {
     let promoted = runtime
         .record_failover_timeline_promotion("replica-b", 77)
         .expect("");
-
     assert_eq!(promoted.current(), Some(reddb_file::TimelineId(3)));
     assert_eq!(promoted.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
     assert_eq!(promoted.ancestor_lsn(reddb_file::TimelineId(3)), Some(77));
@@ -418,7 +406,6 @@ fn runtime_appends_timeline_history_for_second_failover_promotion() {
     assert_eq!(chain.len(), 2);
     assert_eq!(chain[0].timeline, reddb_file::TimelineId(2));
     assert_eq!(chain[1].timeline, reddb_file::TimelineId(3));
-
     let path = runtime.primary_replica_timeline_history_path().expect("");
     assert!(!path.exists());
     let from_disk = runtime
@@ -430,7 +417,6 @@ fn runtime_appends_timeline_history_for_second_failover_promotion() {
     assert_eq!(from_disk.ancestor_lsn(reddb_file::TimelineId(3)), Some(77));
     assert_eq!(from_disk.entries[1].reason, "promote replica-a");
     assert_eq!(from_disk.entries[2].reason, "promote replica-b");
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -439,7 +425,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
     if std::env::var(TIMELINE_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "timeline_before_wal",
         "timeline_after_wal",
@@ -449,7 +434,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
             "primary_replica_timeline_crash_{point}"
         ));
         primary_replica_file::cleanup(&data_path);
-
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime
             .record_failover_timeline_promotion("replica-a", 42)
@@ -459,7 +443,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
             .expect("")
             .expect("");
         drop(runtime);
-
         let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("runtime_timeline_promotion_crash_child")
@@ -470,7 +453,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
             .status()
             .expect("");
         assert_eq!(child.code(), Some(173));
-
         let recovered = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         let history = recovered
             .primary_replica_timeline_history()
@@ -491,7 +473,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
             assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(3)), Some(77));
             assert_eq!(history.entries[2].reason, "promote replica-b");
         }
-
         drop(recovered);
         primary_replica_file::cleanup(&data_path);
     }
@@ -512,7 +493,6 @@ fn runtime_timeline_promotion_crash_child() -> ExitCode {
 fn runtime_persists_rejoin_plan_from_timeline_history_chain() {
     let data_path = primary_replica_file::temp_data_path("primary_replica_rejoin_plan");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     runtime
         .record_failover_timeline_promotion("replica-a", 42)
@@ -520,7 +500,6 @@ fn runtime_persists_rejoin_plan_from_timeline_history_chain() {
     runtime
         .record_failover_timeline_promotion("replica-b", 77)
         .expect("");
-
     let decision = runtime
         .persist_primary_replica_rejoin_plan(reddb_file::TimelineId(1), 60, 40)
         .expect("")
@@ -559,7 +538,6 @@ fn runtime_persists_rejoin_plan_from_timeline_history_chain() {
         "replication.rejoin_rewind_confirmed_timeline"
     )
     .contains("0"));
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -567,14 +545,12 @@ fn runtime_persists_rejoin_plan_from_timeline_history_chain() {
 fn runtime_failover_promotion_fails_closed_on_corrupt_timeline_history() {
     let data_path = primary_replica_file::temp_data_path("primary_replica_timeline_corrupt");
     primary_replica_file::cleanup(&data_path);
-
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let path = runtime.primary_replica_timeline_history_path().expect("");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("");
     }
     fs::write(&path, b"corrupt timeline history").expect("");
-
     let err = match runtime.record_failover_timeline_promotion("replica-a", 42) {
         Ok(_) => panic!(),
         Err(err) => err,
@@ -584,6 +560,5 @@ fn runtime_failover_promotion_fails_closed_on_corrupt_timeline_history() {
         message.contains("timeline") || message.contains("checksum") || message.contains("invalid")
     );
     assert_eq!(fs::read(&path).expect(""), b"corrupt timeline history");
-
     primary_replica_file::cleanup(&data_path);
 }

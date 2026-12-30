@@ -113,7 +113,6 @@ impl Nodes {
     fn run(secret: Option<&str>, check: impl FnOnce(&Nodes) + Send + 'static) {
         Self::run_for(users, secret, check);
     }
-
     fn run_for(
         users: fn() -> Arc<AuthStore>,
         secret: Option<&str>,
@@ -244,7 +243,6 @@ impl Nodes {
         });
         tokio_rt.shutdown_timeout(Duration::from_secs(2));
     }
-
     fn as_user<R>(&self, user: &str, f: impl FnOnce() -> R) -> R {
         set_current_auth_principal(user_id(user), role(user));
         set_anonymous_request(false);
@@ -257,14 +255,12 @@ impl Nodes {
         clear_current_tenant();
         result
     }
-
     fn sql(&self, user: &str, sql: &str) -> RedDBResult<OwnedQueryResult> {
         self.as_user(user, || {
             QueryRequestExecutor::new(&self.runtimes[0], &PreparedRegistry::new())
                 .execute(QueryRequest::sql(sql, vec![]))
         })
     }
-
     fn insert(&self, user: &str, table: &str, column: &str, value: &str) -> RedDBResult<u64> {
         let rows: Vec<_> = (0..ROWS).map(|n| format!("({n}, {value})")).collect();
         let sql = format!(
@@ -273,7 +269,6 @@ impl Nodes {
         );
         self.sql(user, &sql).map(|result| result.affected_rows)
     }
-
     fn prepared(&self, user: &str, table: &str, column: &str, value: &str) -> RedDBResult<u64> {
         let rows: Vec<_> = (1..=ROWS).map(|n| format!("(${n}, {value})")).collect();
         let sql = format!(
@@ -289,12 +284,10 @@ impl Nodes {
                 .map(|result| result.affected_rows)
         })
     }
-
     fn found(&self, user: &str, table: &str, condition: &str) -> usize {
         let sql = format!("SELECT n FROM {table} WHERE {condition}");
         self.sql(user, &sql).unwrap().result.records.len()
     }
-
     fn bulk(&self, user: &str, column: &str, value: &str) -> RedDBResult<u64> {
         let rows = (0..ROWS as i64)
             .map(|n| vec![WireValue::I64(n), WireValue::Text(value.into())])
@@ -309,7 +302,6 @@ impl Nodes {
             )
         })
     }
-
     fn stored(&self, table: &str) -> usize {
         let count = |runtime: &RedDBRuntime| {
             let mut rows = 0;
@@ -322,7 +314,6 @@ impl Nodes {
         };
         self.runtimes.iter().map(count).max().unwrap()
     }
-
     fn assert_refused(&self, table: &str, what: &str, answer: RedDBResult<u64>) {
         let error = answer.expect_err(what).to_string();
         assert!(error.contains("denie") || error.contains("must match active tenant"));

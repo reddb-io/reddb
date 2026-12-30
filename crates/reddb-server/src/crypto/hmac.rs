@@ -9,7 +9,6 @@ impl HmacCtx {
     pub fn new(key: &[u8]) -> Self {
         Self { key: key.to_vec() }
     }
-
     pub fn sha256(&self, message: &[u8]) -> [u8; 32] {
         hmac_sha256(&self.key, message)
     }

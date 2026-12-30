@@ -131,7 +131,6 @@ async fn execute_with_inserts_then_query_with_tuple_selects() {
         )
         .expect("");
     assert_eq!(inserted.affected, 1);
-
     let selected = c
         .query_with("SELECT * FROM exec_params WHERE id = $1", (3i64,))
         .expect("");
@@ -141,12 +140,10 @@ async fn execute_with_inserts_then_query_with_tuple_selects() {
 #[test]
 fn intoparams_supports_unit_slices_arrays_vecs_and_tuples_to_arity_8() {
     use reddb_client::{IntoParams, IntoValue};
-
     assert!(().into_params().is_empty());
     assert_eq!((&[Value::Int(1)]).into_params(), vec![Value::Int(1)]);
     assert_eq!([Value::Int(1), Value::Int(2)].into_params().len(), 2);
     assert_eq!(vec![Value::Int(1)].into_params(), vec![Value::Int(1)]);
-
     let values = (
         1i64,
         true,

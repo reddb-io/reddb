@@ -39,9 +39,7 @@ fn voting_member_streams_directly_even_when_cascade_source_configured() {
     let cfg = ReplicationConfig::replica("http://primary:55055")
         .cascading_from("inter-a", "http://inter-a:55055")
         .with_replica_class(ReplicaClass::Voting);
-
     let (choice, refusal) = cfg.resolved_upstream("voter-1");
-
     assert_eq!(choice, UpstreamChoice::Primary);
     assert_eq!(refusal, Some(CascadeRefusal::VotingMemberDirectOnly));
 }
@@ -50,9 +48,7 @@ fn voting_member_streams_directly_even_when_cascade_source_configured() {
 fn async_read_replica_resolves_to_the_intermediate() {
     let cfg = ReplicationConfig::replica("http://primary:55055")
         .cascading_from("inter-a", "http://inter-a:55055");
-
     let (choice, refusal) = cfg.resolved_upstream("leaf-1");
-
     assert!(refusal.is_none());
     match choice {
         UpstreamChoice::Intermediate(up) => {
@@ -99,7 +95,6 @@ fn bookmark_read_routes_by_visible_frontier_through_the_chain() {
     let primary = PrimaryReplication::new(Some(&path));
     primary.register_replica("inter-a".to_string());
     fill_wal(&primary, 10);
-
     let mut relay = CascadeRelay::new("inter-a");
     relay.record_self_applied(10);
     relay.register_downstream("leaf-1", 0);
@@ -118,7 +113,6 @@ fn intermediate_fan_out_is_one_stream_at_the_primary() {
     let primary = PrimaryReplication::new(Some(&path));
     primary.register_replica("inter-a".to_string());
     fill_wal(&primary, 20);
-
     let mut relay = CascadeRelay::new("inter-a");
     relay.record_self_applied(20);
     for leaf in ["leaf-1", "leaf-2", "leaf-3"] {
@@ -127,7 +121,6 @@ fn intermediate_fan_out_is_one_stream_at_the_primary() {
     relay.record_downstream_ack("leaf-1", 20);
     relay.record_downstream_ack("leaf-2", 15);
     relay.record_downstream_ack("leaf-3", 12);
-
     assert_eq!(primary.replica_count(), 1);
     assert_eq!(relay.downstream_count(), 3);
     assert_eq!(relay.upstream_confirmed_lsn(), 12);
@@ -141,10 +134,8 @@ fn forwarding_works_over_shared_payload_handles() {
     let primary = PrimaryReplication::new(Some(&path));
     primary.register_replica("inter-a".to_string());
     fill_wal(&primary, 5);
-
     let mut relay = CascadeRelay::new("inter-a");
     relay.record_self_applied(3);
-
     let shared: Vec<(u64, Arc<[u8]>)> = primary.wal_buffer.read_since_shared(0, 1000);
     let forwarded = relay.records_to_forward(0, &shared);
     let lsns: Vec<u64> = forwarded.iter().map(|(lsn, _)| *lsn).collect();

@@ -20,7 +20,6 @@ use std::{collections::HashSet, path::PathBuf};
 pub(super) trait StorageStrategy {
     type File: VfsFile;
     type Transaction: StoreView;
-
     fn admit(&self, statement: &QueryExpr) -> Result<()>;
     fn committed_view(&self) -> Result<&dyn StoreView>;
     fn begin_transaction(&self) -> Result<Self::Transaction>;
@@ -61,17 +60,14 @@ impl<F: VfsFile + 'static> PagedStrategy<F> {
             store: PagedFileStore::create(file).map_err(storage_error)?,
         })
     }
-
     pub(super) fn open(file: F) -> Result<Self> {
         Ok(Self {
             store: PagedFileStore::open(file).map_err(storage_error)?,
         })
     }
-
     pub(super) fn cache_pages(&self) -> usize {
         self.store.cache_pages()
     }
-
     fn record(
         &self,
         collection: &str,
@@ -103,7 +99,6 @@ impl<F: VfsFile> ResidentStrategy<F> {
             )?,
         })
     }
-
     pub(super) fn open(file: F, name: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
             store: EmbeddedResidentStore::open(file, name, ManagerConfig::default(), false, 0)?,
@@ -115,19 +110,15 @@ impl<F: VfsFile> ResidentStrategy<F> {
 impl<F: VfsFile> StorageStrategy for ResidentStrategy<F> {
     type File = F;
     type Transaction = ResidentStore;
-
     fn admit(&self, _statement: &QueryExpr) -> Result<()> {
         Ok(())
     }
-
     fn committed_view(&self) -> Result<&dyn StoreView> {
         Ok(self.store.committed_resident()?)
     }
-
     fn begin_transaction(&self) -> Result<Self::Transaction> {
         copy_resident(self.store.committed_resident()?)
     }
-
     fn apply_transaction(
         &self,
         transaction: &Self::Transaction,
@@ -135,11 +126,9 @@ impl<F: VfsFile> StorageStrategy for ResidentStrategy<F> {
     ) -> Result<()> {
         apply(transaction, actions)
     }
-
     fn publish_actions(&mut self, actions: &[StoreWalAction]) -> Result<()> {
         Ok(self.store.publish_actions(actions)?)
     }
-
     fn publish_catalog_actions(
         &mut self,
         actions: &[StoreWalAction],
@@ -150,7 +139,6 @@ impl<F: VfsFile> StorageStrategy for ResidentStrategy<F> {
         staged.set_aux_metadata(catalog);
         Ok(self.store.publish_snapshot(&snapshot(&staged))?)
     }
-
     fn commit_transaction(
         &mut self,
         transaction: &Self::Transaction,
@@ -165,7 +153,6 @@ impl<F: VfsFile> StorageStrategy for ResidentStrategy<F> {
             None => Ok(self.store.publish_actions(actions)?),
         }
     }
-
     fn into_inner(self) -> Self::File {
         self.store.into_inner()
     }
@@ -177,11 +164,9 @@ impl<F: VfsFile + 'static> StoreView for PagedStrategy<F> {
             &self.store.contracts().cloned().collect::<Vec<_>>(),
         ))
     }
-
     fn contains_collection(&self, name: &str) -> Result<bool> {
         self.store.contains_collection(name).map_err(storage_error)
     }
-
     fn scan_collection(
         &self,
         name: &str,
@@ -198,18 +183,15 @@ impl<F: VfsFile + 'static> StoreView for PagedStrategy<F> {
         }
         Ok(())
     }
-
     #[cfg(feature = "full")]
     fn get_entity(&self, collection: &str, id: EntityId) -> Result<Option<UnifiedEntity>> {
         Ok(self.record(collection, id)?.map(|(entity, _)| entity))
     }
-
     fn get_metadata(&self, collection: &str, id: EntityId) -> Result<Option<Metadata>> {
         Ok(self
             .record(collection, id)?
             .and_then(|(_, metadata)| metadata))
     }
-
     fn next_entity_id(&self) -> Result<u64> {
         self.store.next_entity_id().map_err(storage_error)
     }
@@ -219,11 +201,9 @@ impl StoreView for UnavailableTransaction {
     fn aux_metadata(&self) -> Result<Vec<u8>> {
         Err(transactions_unavailable())
     }
-
     fn contains_collection(&self, _name: &str) -> Result<bool> {
         Err(transactions_unavailable())
     }
-
     fn scan_collection(
         &self,
         _name: &str,
@@ -231,16 +211,13 @@ impl StoreView for UnavailableTransaction {
     ) -> Result<()> {
         Err(transactions_unavailable())
     }
-
     #[cfg(feature = "full")]
     fn get_entity(&self, _collection: &str, _id: EntityId) -> Result<Option<UnifiedEntity>> {
         Err(transactions_unavailable())
     }
-
     fn get_metadata(&self, _collection: &str, _id: EntityId) -> Result<Option<Metadata>> {
         Err(transactions_unavailable())
     }
-
     fn next_entity_id(&self) -> Result<u64> {
         Err(transactions_unavailable())
     }
@@ -249,7 +226,6 @@ impl StoreView for UnavailableTransaction {
 impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
     type File = F;
     type Transaction = UnavailableTransaction;
-
     fn admit(&self, statement: &QueryExpr) -> Result<()> {
         crate::bail_if!(
             matches!(statement, QueryExpr::Update(_) | QueryExpr::Delete(_)),
@@ -259,16 +235,13 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
         );
         Ok(())
     }
-
     fn committed_view(&self) -> Result<&dyn StoreView> {
         self.store.check_healthy().map_err(storage_error)?;
         Ok(self)
     }
-
     fn begin_transaction(&self) -> Result<Self::Transaction> {
         Err(transactions_unavailable())
     }
-
     fn apply_transaction(
         &self,
         _transaction: &Self::Transaction,
@@ -276,7 +249,6 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
     ) -> Result<()> {
         Err(transactions_unavailable())
     }
-
     fn publish_actions(&mut self, actions: &[StoreWalAction]) -> Result<()> {
         if actions.is_empty() {
             return Ok(());
@@ -328,7 +300,6 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
             )
             .map_err(storage_error)
     }
-
     fn publish_catalog_actions(
         &mut self,
         actions: &[StoreWalAction],
@@ -348,7 +319,6 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
             .map_err(|_| LocalReadError::Catalog("contract timestamp exceeds u64".into()))?;
         self.store.register(contract, now_ms).map_err(storage_error)
     }
-
     fn commit_transaction(
         &mut self,
         _transaction: &Self::Transaction,
@@ -357,7 +327,6 @@ impl<F: VfsFile + 'static> StorageStrategy for PagedStrategy<F> {
     ) -> Result<()> {
         Err(transactions_unavailable())
     }
-
     fn into_inner(self) -> Self::File {
         self.store.into_inner()
     }

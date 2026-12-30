@@ -241,7 +241,6 @@ mod checkpoint_route_tests {
     use crate::server::RedDBServer;
     use crate::{RedDBOptions, RedDBRuntime};
     use std::collections::BTreeMap;
-
     fn post(server: &RedDBServer, body: &str) -> (u16, String) {
         let response = server.route(HttpRequest {
             method: "POST".to_string(),
@@ -255,7 +254,6 @@ mod checkpoint_route_tests {
             String::from_utf8_lossy(&response.body).into_owned(),
         )
     }
-
     fn local_store(directory: &std::path::Path) -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.join("route.rdb"))
@@ -275,14 +273,12 @@ mod checkpoint_route_tests {
         runtime.exec("UPDATE busy SET score = score + 1 WHERE id < 100");
         runtime
     }
-
     #[test]
     fn the_checkpoint_route_defers_a_scanned_table_only_when_asked() {
         let directory = tempfile::tempdir().expect("");
         let runtime = local_store(directory.path());
         let manager = runtime.db().store().get_collection("busy").expect("");
         let server = RedDBServer::new(runtime);
-
         let (status, body) = post(&server, r#"{"defer_read_collections": "yes"}"#);
         assert_eq!(status, 400);
         let mut resident = std::collections::HashSet::new();
@@ -324,7 +320,6 @@ mod checkpoint_route_tests {
             assert!(!body.contains("deferred_collections"));
         }
     }
-
     #[test]
     fn the_checkpoint_route_says_when_deferral_is_not_available() {
         let directory = tempfile::tempdir().expect("");

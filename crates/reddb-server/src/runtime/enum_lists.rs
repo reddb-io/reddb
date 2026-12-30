@@ -37,7 +37,6 @@ impl<'q> Side<'q> {
             from: From::Table(table),
         }
     }
-
     fn columns(columns: &'q [CreateColumnDef]) -> Self {
         Self {
             table: None,
@@ -148,12 +147,10 @@ impl Lists<'_> {
     fn contract(&self, table: &str) -> Option<Arc<CollectionContract>> {
         self.runtime.db().collection_contract_arc(table)
     }
-
     fn view(&self, name: &str) -> Option<Arc<CreateViewQuery>> {
         let views = self.runtime.inner.views.read();
         views.get(name).cloned()
     }
-
     fn column(&self, side: Side<'_>, column: &str, depth: usize) -> Option<Option<Names>> {
         if depth > MAX_DEPTH {
             return None;
@@ -175,7 +172,6 @@ impl Lists<'_> {
             From::Unknown => None,
         }
     }
-
     fn output(&self, query: &QueryExpr, column: &str, depth: usize) -> Option<Option<Names>> {
         let mut inner = Vec::new();
         sides(query, &mut inner);
@@ -203,7 +199,6 @@ impl Lists<'_> {
             .then(|| self.find(&inner, "", column, depth))
             .flatten()
     }
-
     fn nth_output(&self, query: &QueryExpr, place: usize, depth: usize) -> Option<Names> {
         if depth > MAX_DEPTH {
             return None;
@@ -230,7 +225,6 @@ impl Lists<'_> {
             From::Columns(_) | From::Unknown => None,
         }
     }
-
     fn width(&self, query: &QueryExpr, depth: usize) -> usize {
         let items = items(query);
         if !reads_all_columns(items) || depth > MAX_DEPTH {
@@ -255,7 +249,6 @@ impl Lists<'_> {
             _ => 0,
         }
     }
-
     fn combine(&self, left: &QueryExpr, right: &QueryExpr, depth: usize) -> Option<RedDBError> {
         (0..self.width(left, depth)).find_map(|place| {
             self.compare(
@@ -264,7 +257,6 @@ impl Lists<'_> {
             )
         })
     }
-
     fn find(
         &self,
         scope: &[Side<'_>],
@@ -282,14 +274,12 @@ impl Lists<'_> {
             .filter(|side| qualifier.is_empty() || is_named(side) || is_lost && has_no_name(side))
             .find_map(|side| self.column(*side, column, depth))
     }
-
     fn field(&self, field: &FieldRef, scope: &[Side<'_>], depth: usize) -> Option<Names> {
         let FieldRef::TableColumn { table, column } = field else {
             return None;
         };
         self.find(scope, table, column, depth).flatten()
     }
-
     fn of(&self, expr: &Expr, scope: &[Side<'_>], depth: usize) -> Option<Names> {
         match expr {
             Expr::Column { field, .. } => self.field(field, scope, depth),
@@ -312,7 +302,6 @@ impl Lists<'_> {
             _ => None,
         }
     }
-
     fn compare(&self, left: Option<Names>, right: Option<Names>) -> Option<RedDBError> {
         (!fit(&left?, &right?)).then(|| {
             RedDBError::Query(
@@ -323,7 +312,6 @@ impl Lists<'_> {
             )
         })
     }
-
     fn mixed<'e>(
         &self,
         values: impl Iterator<Item = &'e Expr>,
@@ -334,7 +322,6 @@ impl Lists<'_> {
         let first = lists.next()?;
         lists.find_map(|list| self.compare(Some(first.clone()), Some(list)))
     }
-
     fn pair(
         &self,
         left: &Expr,
@@ -348,7 +335,6 @@ impl Lists<'_> {
         }
         self.compare(self.of(left, scope, depth), self.of(right, scope, depth))
     }
-
     fn copy(&self, table: &str, target: &str, source: Option<Names>) -> Option<RedDBError> {
         let source = source?;
         let target_names = self.column(Side::table(table, None), target, 0)??;
@@ -359,7 +345,6 @@ impl Lists<'_> {
             ))
         })
     }
-
     fn expression(&self, expr: &Expr, scope: &[Side<'_>], depth: usize) -> Option<RedDBError> {
         let mut refusal = None;
         visit_expr(expr, &mut |expr| {
@@ -400,7 +385,6 @@ impl Lists<'_> {
         });
         refusal
     }
-
     fn expressions<'e>(
         &self,
         expressions: impl IntoIterator<Item = &'e Expr>,
@@ -411,7 +395,6 @@ impl Lists<'_> {
             .into_iter()
             .find_map(|expr| self.expression(expr, scope, depth))
     }
-
     fn assignments(
         &self,
         table: &str,
@@ -423,7 +406,6 @@ impl Lists<'_> {
                 .or_else(|| self.expression(value, scope, 0))
         })
     }
-
     fn statement(
         &self,
         statement: &QueryExpr,

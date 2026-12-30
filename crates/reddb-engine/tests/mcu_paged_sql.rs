@@ -25,7 +25,6 @@ impl LimitedMemoryFile {
         file.incremental_sync = true;
         Self(file)
     }
-
     fn reboot(self) -> Self {
         Self(MemoryFile::from_bytes(self.0.durable.into_inner()))
     }
@@ -36,7 +35,6 @@ fn thirty_days_of_minute_measurements_stream_after_reboot() {
     const DAYS: u64 = 30;
     const ROWS: u64 = DAYS * 24 * 60;
     const BATCH: u64 = 128;
-
     let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty()).expect("");
     database
         .query(
@@ -57,7 +55,6 @@ fn thirty_days_of_minute_measurements_stream_after_reboot() {
             )
             .unwrap_or_else(|error| panic!("{start} {end} {error}"));
     }
-
     let file = database.into_inner();
     let logical_bytes = file.file_len().expect("");
     let reopened = PagedLocalDatabase::open(file.reboot()).expect("");
@@ -85,36 +82,28 @@ impl VfsFile for LimitedMemoryFile {
     fn max_read_buffer_bytes(&self) -> usize {
         PAGE_SIZE
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Self)
     }
-
     fn file_len(&self) -> io::Result<u64> {
         self.0.file_len()
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.0.set_len(len)
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         let required = offset.checked_add(len).ok_or(io::ErrorKind::InvalidInput)?;
         self.0.set_len(required)
     }
-
     fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
         self.0.write_all(buffer)
     }
-
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.0.read(buffer)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.0.seek(position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.0.sync_all()
     }
@@ -130,7 +119,6 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
             1_000,
         )
         .expect("");
-
     let values = (0..32)
         .map(|minute| format!("({minute}, {})", 20.0 + f64::from(minute) / 10.0))
         .collect::<Vec<_>>()
@@ -186,7 +174,6 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
             3_000,
         )
         .is_err());
-
     let file = database.into_inner().reboot();
     let mut reopened = PagedLocalDatabase::open(file).expect("");
     assert_eq!(reopened.cache_pages(), 1);
@@ -220,7 +207,6 @@ fn bounded_writer_rejects_catalog_extensions_it_cannot_preserve() {
         .query("CREATE TABLE samples (id BIGINT PRIMARY KEY)", 1_000)
         .expect("");
     let file = database.into_inner();
-
     let pager = Pager::open_owned(
         file,
         "extended.rdb".into(),
@@ -237,7 +223,6 @@ fn bounded_writer_rejects_catalog_extensions_it_cannot_preserve() {
     pager.write_page(1, catalog).expect("");
     pager.sync().expect("");
     let file = pager.into_inner().reboot();
-
     let error = PagedLocalDatabase::open(file).err().expect("");
     assert!(error.to_string().contains("cannot preserve"));
 }

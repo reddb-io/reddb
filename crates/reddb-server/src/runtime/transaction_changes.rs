@@ -25,7 +25,6 @@ impl PendingChanges {
     pub(super) fn received(&self) -> usize {
         self.received
     }
-
     pub(super) fn back_to(&mut self, received: usize) {
         while self.received > received {
             self.received -= 1;
@@ -34,7 +33,6 @@ impl PendingChanges {
             }
         }
     }
-
     fn push(&mut self, change: PendingChange, most: usize) {
         self.received += 1;
         self.rows += change.ids.len();
@@ -71,7 +69,6 @@ impl RedDBRuntime {
         self.keep_change(xid, operation, collection, entity_kind, ids.collect(), None);
         positions
     }
-
     pub(super) fn log_change(
         &self,
         operation: ChangeOperation,
@@ -99,7 +96,6 @@ impl RedDBRuntime {
         );
         self.inner.cdc.reserve(1)
     }
-
     fn keep_change(
         &self,
         xid: u64,
@@ -124,7 +120,6 @@ impl RedDBRuntime {
             .or_default()
             .push(change, self.inner.cdc.max_size());
     }
-
     pub(super) fn log_transaction_changes(&self, connection_id: u64) {
         let Some(pending) = self.inner.pending_changes.lock().remove(&connection_id) else {
             return;
@@ -155,7 +150,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn discard_transaction_changes(&self, connection_id: u64) {
         self.inner.pending_changes.lock().remove(&connection_id);
     }
@@ -167,14 +161,12 @@ mod tests {
     use crate::replication::cdc::ChangeOperation::{self, Delete, Insert, Update};
     use crate::replication::ReplicationConfig;
     use crate::{RedDBOptions, RedDBRuntime};
-
     fn run(rt: &RedDBRuntime, sql: &str) {
         set_current_connection_id(1);
         let result = rt.execute_query(sql);
         clear_current_connection_id();
         result.unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
-
     fn table(options: RedDBOptions, documents: bool) -> RedDBRuntime {
         let rt = RedDBRuntime::with_options(options).expect("");
         if documents {
@@ -187,7 +179,6 @@ mod tests {
         }
         rt
     }
-
     fn insert(documents: bool, ids: &[u64]) -> String {
         let rows: Vec<_> = ids
             .iter()
@@ -199,7 +190,6 @@ mod tests {
         let target = if documents { "DOCUMENT" } else { "(id, name)" };
         format!("INSERT INTO t {target} VALUES {}", rows.join(", "))
     }
-
     fn log(rt: &RedDBRuntime, since: u64) -> Vec<ChangeOperation> {
         let found = rt.cdc_poll(since, 1_000);
         assert!(found.windows(2).all(|pair| pair[0].lsn < pair[1].lsn));
@@ -209,7 +199,6 @@ mod tests {
             .map(|change| change.operation)
             .collect()
     }
-
     #[test]
     fn the_change_log_gets_the_changes_of_a_transaction_with_its_commit() {
         let update = "UPDATE t SET name = 'b' WHERE id = 1";
@@ -252,7 +241,6 @@ mod tests {
                     run(&rt, end);
                     let expected = if end == "COMMIT" { &expected[..] } else { &[] };
                     assert_eq!(log(&rt, since), expected);
-
                     let since = rt.cdc_current_lsn();
                     run(&rt, "UPDATE t SET name = 'c' WHERE id = 2");
                     assert_eq!(log(&rt, since), [Update]);
@@ -260,7 +248,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_transaction_keeps_no_more_changes_than_the_log() {
         let rt = table(RedDBOptions::in_memory().with_cdc_buffer_capacity(4), false);

@@ -32,13 +32,11 @@ fn bools(result: &reddb::runtime::RuntimeQueryResult, column: &str) -> Vec<bool>
 fn test_tree_lifecycle_rebalance_and_delete_subtree() {
     let path = PersistentDbPath::new("tree_lifecycle");
     let rt = path.open_runtime();
-
     let created = exec(
         &rt,
         "CREATE TREE org IN forest ROOT LABEL company TYPE root PROPERTIES {name: 'Acme'} MAX_CHILDREN 2",
     );
     let root_id = uint(&created, "root_id");
-
     let a = exec(
         &rt,
         &format!(
@@ -46,7 +44,6 @@ fn test_tree_lifecycle_rebalance_and_delete_subtree() {
         ),
     );
     let a_id = uint(&a, "node_id");
-
     let b = exec(
         &rt,
         &format!(
@@ -54,32 +51,25 @@ fn test_tree_lifecycle_rebalance_and_delete_subtree() {
         ),
     );
     let b_id = uint(&b, "node_id");
-
     let _c = exec(
         &rt,
         &format!(
             "TREE INSERT INTO forest.org PARENT {b_id} LABEL leaf TYPE member PROPERTIES {{name: 'C'}}"
         ),
     );
-
     let valid_before = exec(&rt, "TREE VALIDATE forest.org");
     assert_eq!(bools(&valid_before, "ok"), vec![true]);
-
     let dry_run = exec(&rt, "TREE REBALANCE forest.org DRY RUN");
     assert!(bools(&dry_run, "changed")
         .into_iter()
         .any(|changed| changed));
-
     let applied = exec(&rt, "TREE REBALANCE forest.org");
     assert!(bools(&applied, "changed")
         .into_iter()
         .any(|changed| changed));
-
     let valid_after = exec(&rt, "TREE VALIDATE forest.org");
     assert_eq!(bools(&valid_after, "ok"), vec![true]);
-
     exec(&rt, &format!("TREE DELETE forest.org NODE {a_id}"));
-
     let valid_after_delete = exec(&rt, "TREE VALIDATE forest.org");
     assert_eq!(bools(&valid_after_delete, "ok"), vec![true]);
 }
@@ -88,7 +78,6 @@ fn test_tree_lifecycle_rebalance_and_delete_subtree() {
 fn test_tree_definition_survives_reopen() {
     let path = PersistentDbPath::new("tree_reopen");
     let rt = path.open_runtime();
-
     let created = exec(
         &rt,
         "CREATE TREE org IN forest ROOT LABEL company TYPE root PROPERTIES {name: 'Acme'} MAX_CHILDREN 3",
@@ -100,12 +89,9 @@ fn test_tree_definition_survives_reopen() {
             "TREE INSERT INTO forest.org PARENT {root_id} LABEL team TYPE branch PROPERTIES {{name: 'A'}}"
         ),
     );
-
     let reopened = checkpoint_and_reopen(&path, rt);
-
     let valid = exec(&reopened, "TREE VALIDATE forest.org");
     assert_eq!(bools(&valid, "ok"), vec![true]);
-
     let inserted = exec(
         &reopened,
         &format!(
@@ -166,7 +152,6 @@ fn a_tree_works_after_a_restart() {
         let sql = format!("TREE INSERT INTO forest.org PARENT {parent} LABEL {label}");
         uint(&exec(rt, &sql), "node_id")
     };
-
     for preset in [
         None,
         Some(StorageDeployPreset::Embedded),
@@ -196,7 +181,6 @@ fn a_tree_works_after_a_restart() {
         rt.checkpoint().expect("");
         copy_folder(&live, &crashed);
         drop(rt);
-
         for folder in [&live, &crashed] {
             let when = format!("{preset:?} {}", folder.display());
             let rt = open(preset, folder);
@@ -214,7 +198,6 @@ fn a_tree_works_after_a_restart() {
             assert_eq!(count(&rt), (whole.0 - left, whole.1 - left));
             rt.checkpoint().expect("");
             drop(rt);
-
             let rt = open(preset, folder);
             is_valid(&rt, &when);
             exec(&rt, "DROP TREE org IN forest");
@@ -226,7 +209,6 @@ fn a_tree_works_after_a_restart() {
 #[test]
 fn test_generic_edge_insert_rejects_reserved_tree_label() {
     let rt = rt();
-
     exec(
         &rt,
         "INSERT INTO forest NODE (label, node_type) VALUES ('left', 'Host')",
@@ -235,7 +217,6 @@ fn test_generic_edge_insert_rejects_reserved_tree_label() {
         &rt,
         "INSERT INTO forest NODE (label, node_type) VALUES ('right', 'Host')",
     );
-
     let ids: Vec<u64> = rt
         .db()
         .store()
@@ -245,9 +226,7 @@ fn test_generic_edge_insert_rejects_reserved_tree_label() {
         .into_iter()
         .map(|entity| entity.id.raw())
         .collect();
-
     assert_eq!(ids.len(), 2);
-
     let err = &rt
         .execute(ExecuteQueryInput {
             query: format!(
@@ -256,6 +235,5 @@ fn test_generic_edge_insert_rejects_reserved_tree_label() {
             ),
         })
         .expect_err("generic edge insert must reject reserved tree label");
-
     assert!(err.to_string().contains("reserved for managed trees"));
 }

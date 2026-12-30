@@ -20,12 +20,10 @@ fn preallocated_file_recovers_and_opens_through_the_canonical_vfs() {
         .expect("");
     provisioned.set_len(CAPACITY).expect("");
     provisioned.write_all(&[0; 4096]).expect("");
-
     let file = FixedCapacityFile::open(provisioned, CAPACITY, FixedFileState::Empty).expect("");
     assert_eq!(file.file_len().expect(""), 0);
     file.reserve(0, CAPACITY).expect("");
     assert!(file.reserve(CAPACITY, 1).is_err());
-
     let mut database = Database::create(file).expect("");
     database
         .query(
@@ -40,7 +38,6 @@ fn preallocated_file_recovers_and_opens_through_the_canonical_vfs() {
         )
         .expect("");
     drop(database);
-
     let reopened = OpenOptions::new()
         .read(true)
         .write(true)
@@ -67,7 +64,6 @@ fn preallocated_file_recovers_and_opens_through_the_canonical_vfs() {
         .query("INSERT INTO measurements VALUES (3, 20.0)", 3)
         .expect("");
     drop(database);
-
     let canonical = StdVfs.open(&path, OpenMode::read_only()).expect("");
     let database = Database::open(canonical).expect("");
     let result = database

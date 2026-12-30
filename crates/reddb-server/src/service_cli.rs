@@ -76,7 +76,6 @@ impl ServerTransport {
             Self::Wire => "wire",
         }
     }
-
     pub const fn default_bind_addr(self) -> &'static str {
         match self {
             Self::Grpc => "127.0.0.1:55055",
@@ -161,11 +160,9 @@ impl SystemdServiceConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
     }
-
     pub fn unit_path(&self) -> PathBuf {
         PathBuf::from(format!("/etc/systemd/system/{}.service", self.service_name))
     }
-
     pub fn first_start_steps(&self) -> Option<String> {
         let cert = self.login_certificate_file.as_ref()?;
         if std::fs::metadata(cert).is_ok_and(|f| f.len() > 0) {
@@ -296,7 +293,6 @@ impl ServerCommandConfig {
             || self.path.as_deref().is_some_and(|p| {
                 crate::server::handlers_admin::load_runtime_readonly(p).unwrap_or(false)
             });
-
         let mut repl = match self.role.as_str() {
             "primary" => ReplicationConfig::primary(),
             "replica" => ReplicationConfig::replica(
@@ -313,7 +309,6 @@ impl ServerCommandConfig {
         }
         opts.replication = repl;
         opts.storage_profile = self.storage_profile.validate()?;
-
         let no_auth = self.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
         let preset = self.bootstrap.resolved_preset_for_options()?;
         if !no_auth {
@@ -396,11 +391,9 @@ impl ServerCommandConfig {
                 );
             }
         }
-
         apply_server_volume_paths(&mut opts);
         Ok(opts)
     }
-
     pub fn enabled_transports(&self) -> Vec<ServerTransport> {
         [
             (ServerTransport::Grpc, &self.grpc_bind_addr),
@@ -496,7 +489,6 @@ fn parse_replication_quorum(
     timeout_ms: Option<&str>,
 ) -> Result<crate::replication::QuorumConfig, String> {
     use crate::replication::QuorumConfig;
-
     let mut config = match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
         None | Some("async") => QuorumConfig::async_commit(),
         Some("sync") => {
@@ -546,7 +538,6 @@ impl BootstrapConfig {
             .or_else(|| env_any(&[BOOTSTRAP_PRESET_ENV, PRESET_ENV]))
             .unwrap_or_else(|| PRESET_SIMPLE.to_string())
     }
-
     fn resolved_preset_for_options(&self) -> Result<String, String> {
         if let Some(path) = self.selected_manifest() {
             if let Some(m) =
@@ -557,19 +548,16 @@ impl BootstrapConfig {
         }
         Ok(self.resolved_preset())
     }
-
     fn selected_manifest(&self) -> Option<PathBuf> {
         self.manifest.clone().or_else(|| {
             env_nonempty(crate::cli::bootstrap_manifest::MANIFEST_ENV).map(PathBuf::from)
         })
     }
-
     fn selected_cert_out(&self) -> Option<PathBuf> {
         self.cert_out
             .clone()
             .or_else(|| env_nonempty(BOOTSTRAP_CERT_OUT_ENV).map(PathBuf::from))
     }
-
     fn auth_bootstrap_input(&self) -> crate::cluster::AuthBootstrapInput {
         use crate::cluster::AuthBootstrapInput;
         if self.selected_manifest().is_some() {
@@ -586,7 +574,6 @@ impl BootstrapConfig {
             AuthBootstrapInput::None
         }
     }
-
     fn explicit_value(value: &Option<String>) -> Option<String> {
         value
             .as_deref()
@@ -594,17 +581,14 @@ impl BootstrapConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     }
-
     fn value_or_env(value: &Option<String>, env: &str) -> Option<String> {
         Self::explicit_value(value).or_else(|| env_nonempty(env))
     }
-
     fn names_admin(&self) -> bool {
         self.admin_username.is_some()
             || self.cloud_head_admin.is_some()
             || self.customer_admin.is_some()
     }
-
     fn production_username(&self) -> Option<String> {
         Self::value_or_env(&self.admin_username, "REDDB_USERNAME")
     }
@@ -665,7 +649,6 @@ fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap
     ] {
         options.metadata.insert(k.to_string(), v);
     }
-
     #[cfg(feature = "backend-s3")]
     {
         let mut backend = S3Backend::new(S3Config {
@@ -694,7 +677,6 @@ fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap
             "backup backend configured from REDDB_BACKUP_* env"
         );
     }
-
     #[cfg(not(feature = "backend-s3"))]
     {
         tracing::warn!(
@@ -749,7 +731,6 @@ fn spawn_backup_tasks_if_configured(
         .and_then(|r| r.parse().ok())
         .unwrap_or(0);
     options.remote_backend.as_ref()?;
-
     let stop = Arc::new(AtomicBool::new(false));
     if pause_on_lag_secs > 0 {
         runtime
@@ -760,7 +741,6 @@ fn spawn_backup_tasks_if_configured(
             "archive-lag pause enabled — engine will transition to read-only after threshold seconds of archiver silence"
         );
     }
-
     let checkpoint_handle = spawn_periodic_task(
         "red-checkpointer",
         true,
@@ -808,13 +788,11 @@ fn spawn_backup_tasks_if_configured(
             },
         )
     }).flatten();
-
     tracing::info!(
         checkpoint_interval_secs = checkpoint_secs,
         wal_flush_interval_secs = wal_secs,
         "backup tasks spawned (checkpointer + WAL archiver)"
     );
-
     Some(BackupTasksHandle {
         stop,
         _checkpoint_handle: checkpoint_handle,
@@ -1055,7 +1033,6 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
         ensure_command_available(cmd)?;
     }
     ensure_executable(&config.binary_path)?;
-
     let unit = format!("{}.service", config.service_name);
     let waits_for_certificate = config.first_start_steps().is_some();
     crate::bail_if!(
@@ -1067,7 +1044,6 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
              and move the data."
         )
     );
-
     let data_dir = config.data_dir();
     let dir = data_dir.to_string_lossy();
     let (u, g) = (config.run_user.as_str(), config.run_group.as_str());
@@ -1327,11 +1303,9 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
     let backup_on_shutdown = std::env::var("RED_BACKUP_ON_SHUTDOWN")
         .ok()
         .is_none_or(|v| is_truthy(&v));
-
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-
         let mut sigterm = match signal(SignalKind::terminate()) {
             Ok(s) => s,
             Err(err) => {
@@ -1353,7 +1327,6 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
                 None
             }
         };
-
         let reload_runtime = runtime.clone();
         tokio::spawn(async move {
             loop {
@@ -1376,7 +1349,6 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
             }
         });
     }
-
     #[cfg(not(unix))]
     {
         tokio::spawn(async move {
@@ -1590,7 +1562,6 @@ fn build_runtime_with_bootstrap(
     if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(target: "reddb::storage::residency", resident_memory_bytes_max = limit, "bounded disk residency enabled");
     }
-
     let no_auth = db_options.no_auth_active();
     let auth_store = if db_options.auth.vault_enabled {
         let pager = runtime
@@ -1787,7 +1758,6 @@ fn apply_preset_from_config(
         tracing::info!("bootstrap state present, skipping preset application");
         return Ok(());
     }
-
     if let Some(path) = bootstrap.selected_manifest() {
         if let Some(mut manifest_bootstrap) =
             crate::cli::bootstrap_manifest::bootstrap_config_from_manifest_file(&path)?
@@ -1816,7 +1786,6 @@ fn apply_preset_from_config(
         tracing::info!("bootstrap manifest applied");
         return Ok(());
     }
-
     apply_named_preset(runtime, auth_store, bootstrap)
 }
 
@@ -1848,7 +1817,6 @@ fn apply_named_preset(
         }
         return Ok(());
     }
-
     let mut cert_out =
         if preset_requires_login(&preset) && auth_store.bootstrap_requires_certificate_delivery() {
             require_bootstrap_certificate_output(bootstrap, &preset)?;
@@ -2195,7 +2163,6 @@ fn apply_regulated_preset(
     auth_store: &Arc<AuthStore>,
 ) -> Result<(), String> {
     use crate::auth::store::{PrincipalRef, PUBLIC_IAM_GROUP};
-
     runtime.query_audit().enable_infrastructure();
     install_guardrail_policy(
         auth_store,
@@ -2284,7 +2251,6 @@ pub(crate) fn merge_telemetry_with_config(
     runtime: &RedDBRuntime,
 ) -> TelemetryConfig {
     use reddb_types::Value;
-
     let store = runtime.db().store();
     let cfg_text = |key| match store.get_config(key) {
         Some(Value::Text(v)) => Some(v.to_string()),
@@ -2328,7 +2294,6 @@ mod telemetry_merge_tests {
     use super::*;
     use crate::telemetry::{LogFormat, TelemetryConfig};
     use std::path::Path;
-
     fn merged_with(
         key: &str,
         val: &str,
@@ -2346,7 +2311,6 @@ mod telemetry_merge_tests {
         tweak(&mut cli);
         merge_telemetry_with_config(cli, &rt)
     }
-
     #[test]
     fn config_log_dir_promoted_when_flag_absent() {
         assert_eq!(
@@ -2356,7 +2320,6 @@ mod telemetry_merge_tests {
             Some(Path::new("/var/log/reddb"))
         );
     }
-
     #[test]
     fn explicit_log_dir_wins_over_config() {
         let m = merged_with("logging.dir", "/var/log/reddb", |c| {
@@ -2365,7 +2328,6 @@ mod telemetry_merge_tests {
         });
         assert_eq!(m.log_dir.as_deref(), Some(Path::new("/custom/dir")));
     }
-
     #[test]
     fn no_log_file_beats_config_log_dir() {
         let m = merged_with("logging.dir", "/var/log/reddb", |c| {
@@ -2374,7 +2336,6 @@ mod telemetry_merge_tests {
         });
         assert!(m.log_dir.is_none());
     }
-
     #[test]
     fn config_format_promoted_on_non_tty_default() {
         assert_eq!(
@@ -2382,7 +2343,6 @@ mod telemetry_merge_tests {
             LogFormat::Pretty
         );
     }
-
     #[test]
     fn explicit_format_wins_over_config() {
         let m = merged_with("logging.format", "pretty", |c| {
@@ -2568,37 +2528,30 @@ mod tests {
     use crate::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use crate::storage::StorageDeployPreset;
     use reddb_types::Value;
-
     struct EnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         clear: fn(),
     }
-
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             (self.clear)();
         }
     }
-
     fn no_auth_env_lock() -> &'static std::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
-
     fn lock_env() -> std::sync::MutexGuard<'static, ()> {
         no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner())
     }
-
     fn set_env(k: &str, v: impl AsRef<std::ffi::OsStr>) {
         unsafe { std::env::set_var(k, v) };
     }
-
     fn set_envs(vars: &[(&str, &str)]) {
         for &(k, v) in vars {
             set_env(k, v);
         }
     }
-
     fn remove_envs(keys: &[&str]) {
         unsafe {
             for &k in keys {
@@ -2606,7 +2559,6 @@ mod tests {
             }
         }
     }
-
     fn remove_env_words(keys: &str) {
         unsafe {
             for k in keys.split_whitespace() {
@@ -2614,7 +2566,6 @@ mod tests {
             }
         }
     }
-
     fn clear_preset_env() {
         remove_envs(&[BOOTSTRAP_PRESET_ENV, PRESET_ENV, BOOTSTRAP_CERT_OUT_ENV]);
         remove_env_words(
@@ -2624,7 +2575,6 @@ mod tests {
              REDDB_CUSTOMER_ADMIN REDDB_CUSTOMER_ADMIN_PASSWORD REDDB_CUSTOMER_ADMIN_PASSWORD_FILE",
         );
     }
-
     fn clear_backup_env() {
         remove_env_words(
             "REDDB_BACKUP_S3_ENDPOINT REDDB_BACKUP_S3_BUCKET REDDB_BACKUP_S3_PREFIX \
@@ -2633,7 +2583,6 @@ mod tests {
              REDDB_BACKUP_PAUSE_ON_LAG_SECS",
         );
     }
-
     fn lock_preset_env() -> EnvGuard {
         let lock = lock_env();
         clear_preset_env();
@@ -2642,7 +2591,6 @@ mod tests {
             clear: clear_preset_env,
         }
     }
-
     fn lock_backup_env() -> EnvGuard {
         let lock = lock_env();
         clear_backup_env();
@@ -2651,7 +2599,6 @@ mod tests {
             clear: clear_backup_env,
         }
     }
-
     fn bootstrap_cert_path(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2659,7 +2606,6 @@ mod tests {
             .as_nanos();
         std::env::temp_dir().join(format!("reddb-{label}-{}-{nanos}.cert", std::process::id()))
     }
-
     fn test_systemd_with(f: impl FnOnce(&mut SystemdServiceConfig)) -> SystemdServiceConfig {
         let mut cfg = SystemdServiceConfig {
             service_name: "reddb".into(),
@@ -2675,7 +2621,6 @@ mod tests {
         f(&mut cfg);
         cfg
     }
-
     fn no_auth_test_config(no_auth: bool) -> ServerCommandConfig {
         ServerCommandConfig {
             path: None,
@@ -2718,14 +2663,12 @@ mod tests {
             bootstrap: BootstrapConfig::default(),
         }
     }
-
     fn fresh_runtime_and_store() -> (RedDBRuntime, Arc<AuthStore>) {
         (
             RedDBRuntime::mem(),
             Arc::new(AuthStore::new(AuthConfig::default())),
         )
     }
-
     fn policy_ok(s: &AuthStore, user: &str, act: &str, kind: &str, res: &str) -> bool {
         let ctx = EvalContext {
             now_ms: 1_700_000_000_000,
@@ -2740,21 +2683,18 @@ mod tests {
             &ctx,
         )
     }
-
     fn assert_auth_flags(o: &RedDBOptions, enabled: bool, req: bool, vault: bool) {
         assert_eq!(
             (o.auth.enabled, o.auth.require_auth, o.auth.vault_enabled),
             (enabled, req, vault)
         );
     }
-
     fn is_bootstrapped(rt: &RedDBRuntime) -> bool {
         rt.db()
             .store()
             .get_config(BOOTSTRAP_COMPLETED_KEY)
             .is_some()
     }
-
     fn exec_as(
         rt: &RedDBRuntime,
         user: &str,
@@ -2765,14 +2705,12 @@ mod tests {
         clear_current_auth_identity();
         res
     }
-
     fn assert_config_text(runtime: &RedDBRuntime, key: &str, expected: &str) {
         match runtime.db().store().get_config(key).unwrap() {
             Value::Text(s) => assert_eq!(s.as_ref(), expected),
             other => panic!("{other:?}"),
         }
     }
-
     fn serverless_vault_runtime(path: PathBuf, auth: AuthConfig) -> (RedDBRuntime, Arc<AuthStore>) {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -2784,7 +2722,6 @@ mod tests {
         let store = Arc::new(AuthStore::with_vault(auth, pager).unwrap());
         (rt, store)
     }
-
     fn try_colliding_bind(
         explicit: bool,
     ) -> (
@@ -2799,7 +2736,6 @@ mod tests {
         drop(held);
         (addr, r, res)
     }
-
     #[test]
     fn server_runtime_receives_the_bootstrapped_auth_authority() {
         let mut opts = RedDBOptions::in_memory();
@@ -2807,7 +2743,6 @@ mod tests {
         let (rt, store, _tel) = build_runtime_with_telemetry(opts, None).unwrap();
         assert!(Arc::ptr_eq(&store, &rt.auth_store().unwrap()));
     }
-
     #[test]
     fn runtime_workers_use_both_cores_on_small_instances() {
         assert_eq!(
@@ -2819,7 +2754,6 @@ mod tests {
             (1, 2, 3)
         );
     }
-
     #[test]
     fn render_systemd_unit_contains_expected_execstart() {
         let unit = render_systemd_unit(&test_systemd_with(|c| {
@@ -2831,7 +2765,6 @@ mod tests {
             assert!(!unit.contains(word));
         }
     }
-
     #[test]
     fn a_unit_with_a_login_names_the_certificate_file() {
         let unit = render_systemd_unit(&test_systemd_with(|c| {
@@ -2844,7 +2777,6 @@ mod tests {
         );
         assert!(lines.contains(&"ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --http-bind 127.0.0.1:5000 --vault --require-auth"));
     }
-
     #[test]
     fn a_service_with_a_login_names_the_first_steps_until_the_certificate_exists() {
         let folder = tempfile::tempdir().unwrap();
@@ -2873,7 +2805,6 @@ mod tests {
         cfg.login_certificate_file = None;
         assert_eq!(cfg.first_start_steps(), None);
     }
-
     #[test]
     fn a_started_service_must_keep_its_process() {
         let active = "MainPID=41\nActiveState=active\n";
@@ -2894,7 +2825,6 @@ mod tests {
             )));
         }
     }
-
     #[test]
     fn systemd_service_config_derives_paths() {
         let cfg = test_systemd_with(|c| {
@@ -2908,7 +2838,6 @@ mod tests {
             PathBuf::from("/etc/systemd/system/reddb-api.service")
         );
     }
-
     #[test]
     fn render_systemd_unit_supports_dual_transport() {
         let unit = render_systemd_unit(&test_systemd_with(|c| {
@@ -2919,7 +2848,6 @@ mod tests {
             unit.contains("--grpc-bind 0.0.0.0:55055") && unit.contains("--http-bind 0.0.0.0:5000")
         );
     }
-
     #[test]
     fn render_systemd_unit_supports_router_mode() {
         let unit = render_systemd_unit(&test_systemd_with(|c| {
@@ -2928,7 +2856,6 @@ mod tests {
         assert!(unit.contains("--bind 127.0.0.1:5050"));
         assert!(!unit.contains("--grpc-bind") && !unit.contains("--http-bind"));
     }
-
     #[test]
     fn explicit_bind_collision_is_fatal() {
         let (addr, r, res) = try_colliding_bind(true);
@@ -2936,7 +2863,6 @@ mod tests {
         assert_eq!((r.active.len(), r.failed.len()), (0, 1));
         assert!(r.failed[0].explicit && r.failed[0].bind_addr == addr);
     }
-
     #[test]
     fn secure_presets_require_certificate_file_delivery() {
         let _g = lock_env();
@@ -2952,7 +2878,6 @@ mod tests {
         };
         assert!(require_bootstrap_certificate_output(&cfg, PRESET_PRODUCTION).is_ok());
     }
-
     #[test]
     fn official_images_enable_persistent_vault_auth() {
         for df in [
@@ -2964,7 +2889,6 @@ mod tests {
             assert!(df.contains("REDDB_VAULT=true") && !df.contains("REDDB_VAULT=false"));
         }
     }
-
     #[test]
     fn completed_required_auth_database_cannot_reenter_bootstrap() {
         let err = ensure_persisted_auth_state(true, true, true).unwrap_err();
@@ -2973,7 +2897,6 @@ mod tests {
         assert!(ensure_persisted_auth_state(true, false, true).is_ok());
         assert!(ensure_persisted_auth_state(true, true, false).is_ok());
     }
-
     #[test]
     fn a_database_with_old_settings_starts_with_required_auth() {
         use crate::storage::{EntityData, EntityId, UnifiedEntity, UnifiedStore};
@@ -3018,7 +2941,6 @@ mod tests {
             rt.flush().unwrap();
         }
     }
-
     #[test]
     fn failed_certificate_delivery_reservation_is_removed() {
         let path = bootstrap_cert_path("failed-reservation");
@@ -3039,7 +2961,6 @@ mod tests {
         drop(out);
         assert!(!path.exists());
     }
-
     #[test]
     fn configured_vault_credentials_do_not_require_certificate_output() {
         use crate::storage::engine::pager::{Pager, PagerConfig};
@@ -3060,7 +2981,6 @@ mod tests {
         check(|c, p| AuthStore::with_vault_passphrase(c, p, "test-passphrase").unwrap());
         check(|c, p| AuthStore::with_vault_certificate(c, p, &"11".repeat(32)).unwrap());
     }
-
     #[test]
     fn required_auth_simple_preset_waits_for_durable_admin() {
         let _g = lock_env();
@@ -3079,11 +2999,9 @@ mod tests {
             .unwrap()
             .is_none());
     }
-
     fn row_count(runtime: &RedDBRuntime) -> usize {
         runtime.rows("SELECT * FROM t").len()
     }
-
     fn server_with_one_row(config: &ServerCommandConfig, checkpoint: bool) {
         let rt = RedDBRuntime::with_options(config.to_db_options().unwrap()).unwrap();
         rt.exec("CREATE TABLE t (id INTEGER)");
@@ -3098,7 +3016,6 @@ mod tests {
             rt.checkpoint().unwrap();
         }
     }
-
     #[test]
     fn temp_dir_env_on_the_data_volume_never_touches_the_database() {
         let _g = lock_env();
@@ -3125,7 +3042,6 @@ mod tests {
         assert_eq!(std::fs::read(&op_file).unwrap(), b"keep me");
         assert!(support.join("logs").join("audit.log").is_file());
     }
-
     fn writable_server_store(checkpoint: bool) -> (tempfile::TempDir, PathBuf) {
         let vol = tempfile::tempdir().unwrap();
         let path = vol.path().join("reddb.rdb");
@@ -3149,7 +3065,6 @@ mod tests {
         }
         (vol, path)
     }
-
     fn assert_offline_output(dest: &std::path::Path) {
         let out = dest.join("reddb.rdb");
         let support = reddb_file::layout::support_dir_for(&out);
@@ -3165,7 +3080,6 @@ mod tests {
         .unwrap();
         assert_eq!(row_count(&rt), 1);
     }
-
     #[test]
     fn compaction_and_recovery_accept_a_writable_server_store() {
         let _g = lock_env();
@@ -3173,7 +3087,6 @@ mod tests {
         let dest = vol.path().join("compacted");
         crate::storage::compact::compact_paged(&path, &dest).unwrap();
         assert_offline_output(&dest);
-
         let (vol, path) = writable_server_store(false);
         let dest = vol.path().join("recovered");
         crate::storage::compact::recover_paged_wal(&path, &dest).unwrap();
@@ -3184,7 +3097,6 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("support logs"));
     }
-
     #[test]
     fn writable_server_slow_query_log_never_lands_in_the_temp_dir() {
         let _g = lock_env();
@@ -3204,7 +3116,6 @@ mod tests {
         assert_eq!(names, [std::ffi::OsString::from("audit.log")]);
         drop(vol);
     }
-
     #[test]
     fn writable_server_keeps_scratch_and_audit_log_on_the_data_volume() {
         let _g = lock_env();
@@ -3224,7 +3135,6 @@ mod tests {
         let stale = scratch.join("reddb-agg-stale");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("spill_0.bin"), b"batch").unwrap();
-
         let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
         assert!(!stale.exists());
         assert_eq!(reddb_file::host::scratch_dir(), scratch);
@@ -3234,11 +3144,9 @@ mod tests {
         assert!(second.to_string().contains("scratch directory"));
         drop(rt);
         assert_ne!(reddb_file::host::scratch_dir(), scratch);
-
         cfg.read_only = true;
         assert_eq!(cfg.to_db_options().unwrap().scratch_dir, None);
     }
-
     #[test]
     fn server_options_preserve_explicit_disk_residency() {
         let _g = lock_env();
@@ -3247,7 +3155,6 @@ mod tests {
         cfg.bounded_disk_residency = true;
         assert!(cfg.to_db_options().unwrap().bounded_disk_residency);
     }
-
     #[test]
     fn replication_term_parser_defaults_and_rejects_unsafe_values() {
         assert_eq!(
@@ -3261,7 +3168,6 @@ mod tests {
                 .contains("positive integer"));
         }
     }
-
     #[test]
     fn replication_quorum_parser_handles_async_sync_regions_timeout_and_rejects_invalid() {
         use crate::replication::quorum::QuorumMode;
@@ -3270,7 +3176,6 @@ mod tests {
         let sq = q(Some("sync"), Some("2"), None, Some("7500")).unwrap();
         assert_eq!(sq.mode, QuorumMode::Sync { min_replicas: 2 });
         assert_eq!(sq.timeout, Some(Duration::from_millis(7500)));
-
         let rq = q(
             Some("regions"),
             None,
@@ -3298,7 +3203,6 @@ mod tests {
             assert!(q(args.0, args.1, args.2, args.3).is_err());
         }
     }
-
     #[test]
     fn ws_allowed_origins_parse_and_wire_with_default_deny() {
         let _g = lock_env();
@@ -3336,7 +3240,6 @@ mod tests {
         );
         remove_envs(&["REDDB_WS_ALLOWED_ORIGINS"]);
     }
-
     #[test]
     fn no_auth_flag_disables_every_auth_knob_and_stamps_metadata() {
         let _g = lock_preset_env();
@@ -3349,7 +3252,6 @@ mod tests {
             Some("true")
         );
     }
-
     #[test]
     fn default_behaviour_without_no_auth_flag_is_unchanged() {
         let _g = lock_env();
@@ -3360,7 +3262,6 @@ mod tests {
                 && opts.auth.vault_enabled
         );
     }
-
     #[test]
     fn no_auth_active_blocks_bootstrap_from_env() {
         let _g = lock_preset_env();
@@ -3372,7 +3273,6 @@ mod tests {
         }
         assert!(store.needs_bootstrap());
     }
-
     #[test]
     fn auth_env_knobs_enable_auth_require_auth_and_vault() {
         let _g = lock_preset_env();
@@ -3385,7 +3285,6 @@ mod tests {
         cfg.vault = false;
         assert_auth_flags(&cfg.to_db_options().unwrap(), true, true, true);
     }
-
     #[test]
     fn production_and_cloud_presets_force_auth_require_auth_and_vault() {
         let _g = lock_preset_env();
@@ -3398,7 +3297,6 @@ mod tests {
             assert!(!opts.no_auth_active());
         }
     }
-
     #[test]
     fn no_auth_env_overrides_preset_forced_auth() {
         let _g = lock_preset_env();
@@ -3412,7 +3310,6 @@ mod tests {
         assert!(opts.no_auth_active());
         assert_auth_flags(&opts, false, false, false);
     }
-
     #[test]
     fn simple_preset_is_default_and_persists_state() {
         let _g = lock_preset_env();
@@ -3437,7 +3334,6 @@ mod tests {
         }
         assert!(store.get_config(BOOTSTRAP_FIRST_ADMIN_KEY).is_none());
     }
-
     #[test]
     fn b140_b415_simple_preset_with_auth_honours_operator_credentials() {
         let _g = lock_preset_env();
@@ -3473,7 +3369,6 @@ mod tests {
             }
         }
     }
-
     fn assert_one_row(rt: &RedDBRuntime, sql: &str, col: Option<(&str, Value)>) {
         let res = rt.exec(sql);
         assert_eq!(res.result.records.len(), 1);
@@ -3481,12 +3376,10 @@ mod tests {
             assert_eq!(res.result.records[0].get(k), Some(&v));
         }
     }
-
     fn assert_managed(rt: &RedDBRuntime, id: &str, kind: &str) {
         let e = rt.config_registry().get_active(id).unwrap();
         assert!(e.managed && e.resource_type == kind);
     }
-
     #[test]
     fn production_preset_creates_first_admin_with_allow_all_policy() {
         let _g = lock_preset_env();
@@ -3516,7 +3409,6 @@ mod tests {
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_PRODUCTION);
         let _ = std::fs::remove_file(cert);
     }
-
     #[test]
     fn bootstrap_preset_env_takes_precedence_over_legacy_preset_env() {
         let _g = lock_preset_env();
@@ -3527,7 +3419,6 @@ mod tests {
         let opts = no_auth_test_config(false).to_db_options().unwrap();
         assert!(opts.control_events.compliance_mode && opts.query_audit.enabled);
     }
-
     #[test]
     fn cloud_preset_creates_system_head_and_customer_admins() {
         let _g = lock_preset_env();
@@ -3544,7 +3435,6 @@ mod tests {
         apply_preset(&rt, &auth).unwrap();
         assert_eq!(auth.get_user(None, "head").unwrap().tenant_id, None);
         assert_eq!(auth.get_user(None, "customer").unwrap().tenant_id, None);
-
         for (u, act, kind, res, allow) in [
             (
                 "customer",
@@ -3587,7 +3477,6 @@ mod tests {
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_CLOUD);
         let _ = std::fs::remove_file(cert);
     }
-
     #[test]
     fn cloud_preset_customer_cannot_disable_head_admin_or_drop_guardrail_policy() {
         let _g = lock_preset_env();
@@ -3603,7 +3492,6 @@ mod tests {
         let (rt, auth) = fresh_runtime_and_store();
         apply_preset_from_config(&rt, &auth, &bs).unwrap();
         rt.set_auth_store(Arc::clone(&auth));
-
         let err = exec_as(&rt, "admin", "ALTER USER red_admin DISABLE")
             .unwrap_err()
             .to_string();
@@ -3622,7 +3510,6 @@ mod tests {
         assert!(!auth.get_user(None, "app_user").unwrap().enabled);
         let _ = bs.cert_out.as_ref().map(std::fs::remove_file);
     }
-
     #[test]
     fn cloud_preset_cli_admin_alias_wins_over_cloud_env_password() {
         let _g = lock_preset_env();
@@ -3642,7 +3529,6 @@ mod tests {
         assert!(auth.authenticate("head", "env-head-pass").is_err());
         let _ = bs.cert_out.as_ref().map(std::fs::remove_file);
     }
-
     #[test]
     fn bootstrap_intent_manifest_matches_cloud_flag_path() {
         let _g = lock_preset_env();
@@ -3662,11 +3548,9 @@ mod tests {
             },
         });
         std::fs::write(&path, ::serde_json::to_vec(&manifest).unwrap()).unwrap();
-
         let mut cfg = no_auth_test_config(false);
         cfg.bootstrap.manifest = Some(path);
         assert_auth_flags(&cfg.to_db_options().unwrap(), true, true, true);
-
         let (rt, auth) = fresh_runtime_and_store();
         apply_preset_from_config(&rt, &auth, &cfg.bootstrap).unwrap();
         auth.authenticate("head", "head-pass").unwrap();
@@ -3676,7 +3560,6 @@ mod tests {
         assert_config_text(&rt, BOOTSTRAP_PRESET_KEY, PRESET_CLOUD);
         apply_preset_from_config(&rt, &auth, &cfg.bootstrap).unwrap();
     }
-
     #[test]
     fn regulated_preset_enables_query_audit_infrastructure_without_rules() {
         let _g = lock_preset_env();
@@ -3701,7 +3584,6 @@ mod tests {
             .query_all(|_| true);
         assert!(rows.is_empty());
     }
-
     #[test]
     fn managed_backup_env_rejects_primary_replica_single_file_storage() {
         let _g = lock_backup_env();
@@ -3718,7 +3600,6 @@ mod tests {
         let err = cfg.to_db_options().unwrap_err();
         assert!(err.contains("managed backup") && err.contains("operational-directory"));
     }
-
     #[test]
     fn lease_only_backend_preserves_primary_replica_single_file_storage() {
         let _g = lock_backup_env();
@@ -3734,7 +3615,6 @@ mod tests {
         );
         remove_envs(&["RED_BACKEND", "RED_REMOTE_KEY"]);
     }
-
     #[test]
     fn regulated_preset_installs_managed_evidence_guardrails_end_to_end() {
         let _g = lock_preset_env();
@@ -3742,12 +3622,10 @@ mod tests {
         let opts = no_auth_test_config(false).to_db_options().unwrap();
         assert!(opts.control_events.compliance_mode && opts.query_audit.enabled);
         assert!(opts.query_audit.rules.is_empty());
-
         let rt = RedDBRuntime::with_options(opts).unwrap();
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         apply_preset(&rt, &auth).unwrap();
         rt.set_auth_store(Arc::clone(&auth));
-
         let pol = REGULATED_PROTECT_MANAGED_POLICY;
         assert!(rt.control_events_require_persistence());
         assert!(rt.query_audit().is_enabled() && rt.query_audit().rules().is_empty());
@@ -3759,7 +3637,6 @@ mod tests {
                 .unwrap()
                 .managed
         );
-
         assert_one_row(
             &rt,
             &format!("SELECT id, managed FROM red.registry WHERE id = '{pol}'"),
@@ -3775,7 +3652,6 @@ mod tests {
             "SELECT action FROM red.control_capabilities WHERE action = 'evidence:export'",
             None,
         );
-
         auth.create_user("alice", "p", Role::Admin).unwrap();
         let allow = Policy::from_json_str(
             r#"{"id":"alice-allow-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
@@ -3788,7 +3664,6 @@ mod tests {
         )
         .unwrap();
         assert!(!policy_ok(&auth, "alice", "policy:drop", "policy", pol));
-
         let err = exec_as(&rt, "alice", &format!("DROP POLICY '{pol}'"))
             .unwrap_err()
             .to_string();
@@ -3798,7 +3673,6 @@ mod tests {
             &format!("SELECT action, resource, outcome FROM red.control_events WHERE action = 'policy:drop' AND resource = 'policy:{pol}'"),
             Some(("outcome", Value::text("denied"))),
         );
-
         let err = exec_as(&rt, "alice", "SET CONFIG audit.enabled = true")
             .unwrap_err()
             .to_string();
@@ -3808,7 +3682,6 @@ mod tests {
             "SELECT action, resource, outcome FROM red.control_events WHERE action = 'config:write' AND resource = 'config:red.config/audit.enabled'",
             Some(("outcome", Value::text("denied"))),
         );
-
         rt.exec("CREATE TABLE regulated_docs (id INT)");
         rt.exec("SELECT * FROM regulated_docs");
         let coll = crate::runtime::query_audit::QUERY_AUDIT_COLLECTION;
@@ -3820,7 +3693,6 @@ mod tests {
             .query_all(|_| true)
             .is_empty());
     }
-
     #[test]
     fn bootstrap_manifest_installs_initial_users_policies_guardrails_and_config() {
         let _g = lock_preset_env();
@@ -3840,17 +3712,14 @@ mod tests {
         )
         .unwrap();
         set_env("REDDB_BOOTSTRAP_MANIFEST", &path);
-
         let (rt, _) = fresh_runtime_and_store();
         let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         apply_preset(&rt, &auth).unwrap();
-
         let users = auth.list_users();
         assert!(users.len() == 1 && users[0].username == "ops" && users[0].tenant_id.is_none());
         assert!(policy_ok(&auth, "ops", "select", "collection", "docs"));
         assert_managed(&rt, "managed-deny-drop", "policy");
         assert_managed(&rt, "red.ai", "config_namespace");
-
         assert_config_text(&rt, "ai.default.provider", "openai");
         let store = rt.db().store();
         let Value::Json(bytes) = store.get_config("ai.openai.default.secret_ref").unwrap() else {
@@ -3866,18 +3735,15 @@ mod tests {
         assert!(store
             .get_config("system.bootstrap.manifest.registry_entries")
             .is_some());
-
         std::fs::remove_file(&path).unwrap();
         let restored = Arc::new(crate::auth::registry::ConfigRegistry::new());
         crate::cli::bootstrap_manifest::rehydrate_manifest_registry(&rt, &restored).unwrap();
         assert!(restored.get_active("managed-deny-drop").is_some());
         assert!(restored.get_active("red.ai").is_some());
-
         let fresh = Arc::new(AuthStore::new(AuthConfig::default()));
         apply_preset(&rt, &fresh).unwrap();
         assert!(fresh.needs_bootstrap());
     }
-
     #[test]
     fn a_manifest_with_a_preset_works_as_option_and_as_variable() {
         let _g = lock_preset_env();
@@ -3887,7 +3753,6 @@ mod tests {
         let manifest = dir.path().join("manifest.json");
         let content = ::serde_json::json!({"bootstrap": {"preset": "production", "admin": {"username": "ops", "password_file": pw}}});
         std::fs::write(&manifest, content.to_string()).unwrap();
-
         for (name, as_var) in [("option", false), ("variable", true)] {
             clear_preset_env();
             let cert_out = dir.path().join(name);
@@ -3908,7 +3773,6 @@ mod tests {
             assert!(auth.authenticate("ops", "hunter2").is_ok() && cert_out.exists());
         }
     }
-
     #[test]
     fn a_manifest_with_an_administrator_needs_a_login() {
         use ::serde_json::json;
@@ -3987,7 +3851,6 @@ mod tests {
             assert!(auth.list_users().is_empty());
         }
     }
-
     #[test]
     fn production_preset_refuses_to_start_without_password() {
         let _g = lock_preset_env();
@@ -4003,7 +3866,6 @@ mod tests {
                 && !cert.exists()
         );
     }
-
     #[test]
     fn re_running_production_after_first_boot_is_a_silent_skip() {
         let _g = lock_preset_env();
@@ -4024,7 +3886,6 @@ mod tests {
         );
         let _ = std::fs::remove_file(cert);
     }
-
     #[test]
     fn unrecognised_preset_value_is_rejected() {
         let _g = lock_preset_env();
@@ -4051,7 +3912,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn no_auth_short_circuits_preset_entirely() {
         let _g = lock_preset_env();
@@ -4068,7 +3928,6 @@ mod tests {
         }
         assert!(auth.needs_bootstrap() && !is_bootstrapped(&rt));
     }
-
     #[test]
     fn implicit_bind_collision_degrades() {
         let (addr, r, res) = try_colliding_bind(false);
@@ -4076,7 +3935,6 @@ mod tests {
         assert_eq!((r.active.len(), r.failed.len()), (0, 1));
         assert!(!r.failed[0].explicit && r.failed[0].bind_addr == addr);
     }
-
     #[test]
     fn b369_a_store_that_cannot_be_used_fails_the_backup() {
         const KEYS: &str = "RED_BACKEND REDDB_REMOTE_BACKEND RED_FS_PATH REDDB_FS_PATH \
@@ -4122,7 +3980,6 @@ mod tests {
         }
         clear();
     }
-
     #[test]
     fn red_backend_nfs_configures_atomic_nfs_backend_for_serverless() {
         let _g = lock_env();

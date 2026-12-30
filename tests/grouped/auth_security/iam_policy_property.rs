@@ -52,7 +52,6 @@ fn attach_policy(store: &AuthStore, user: &str, policy_id: &str, case: &SelectCa
         "actions": ["select"],
         "resources": [format!("table:{TABLE}")]
     })];
-
     if !case.allow_columns.is_empty() {
         statements.push(json!({
             "effect": "allow",
@@ -60,7 +59,6 @@ fn attach_policy(store: &AuthStore, user: &str, policy_id: &str, case: &SelectCa
             "resources": resources_for(&case.allow_columns)
         }));
     }
-
     if !case.deny_columns.is_empty() {
         statements.push(json!({
             "effect": "deny",
@@ -68,7 +66,6 @@ fn attach_policy(store: &AuthStore, user: &str, policy_id: &str, case: &SelectCa
             "resources": resources_for(&case.deny_columns)
         }));
     }
-
     let policy_json = json!({
         "id": policy_id,
         "version": 1,
@@ -141,10 +138,8 @@ fn select_case_strategy() -> impl Strategy<Value = SelectCase> {
 fn denied_select_columns_never_succeed_or_appear() {
     let (rt, store) = runtime_with_auth();
     setup_users_table(&rt);
-
     let mut runner = TestRunner::new(Config::with_cases(CASES));
     let case_index = Cell::new(0usize);
-
     runner
         .run(&select_case_strategy(), |case| {
             let next_index = case_index.get() + 1;
@@ -153,16 +148,13 @@ fn denied_select_columns_never_succeed_or_appear() {
             let policy_id = format!("property-column-select-{next_index}");
             store.create_user(&user, "p", Role::Write).unwrap();
             attach_policy(&store, &user, &policy_id, &case);
-
             let projected = projected_column_indices(&case.projection);
             let denied_projection: BTreeSet<usize> = projected
                 .intersection(&case.deny_columns)
                 .copied()
                 .collect();
             let sql = select_sql(&case.projection);
-
             let result = as_user(&user, || rt.execute_query(&sql));
-
             if !denied_projection.is_empty() {
                 prop_assert!(
                     result.is_err(),
@@ -174,7 +166,6 @@ fn denied_select_columns_never_succeed_or_appear() {
                         "allowed projection failed: case={case:?}, sql={sql}, err={err:?}"
                     ))
                 })?;
-
                 let exposed: BTreeSet<&str> =
                     result.result.columns.iter().map(String::as_str).collect();
                 for index in &case.deny_columns {

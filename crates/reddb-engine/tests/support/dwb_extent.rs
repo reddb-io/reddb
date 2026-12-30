@@ -198,7 +198,6 @@ fn guarded_read_only_open_uses_the_ready_frame_without_consuming_the_source() {
     let mut source = reader.into_inner();
     let old = pager_io::read_page(&mut source, 2, true).expect("");
     assert_eq!(old.read_cell(0).expect("").1, b"before");
-
     let writer = Pager::open_owned(
         source,
         "ready-reader.rdb".into(),

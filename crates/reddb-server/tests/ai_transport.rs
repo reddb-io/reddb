@@ -17,7 +17,6 @@ use free_port::free_port;
 async fn ai_transport_retries_429_and_5xx_then_returns_success() {
     let stub = SequencedStub::start(vec![500, 429, 200]);
     let transport = test_transport(3);
-
     let response = transport
         .request(
             AiHttpRequest::post_json(
@@ -29,12 +28,10 @@ async fn ai_transport_retries_429_and_5xx_then_returns_success() {
         )
         .await
         .expect("");
-
     assert_eq!(response.status_code, 200);
     assert_eq!(response.body, r#"{"ok":true}"#);
     assert_eq!(response.attempt_count, 3);
     assert_eq!(stub.request_count(), 3);
-
     let mut body = String::new();
     reddb_server::runtime::ai::metrics::render_ai_metrics(&mut body);
     assert!(
@@ -51,7 +48,6 @@ async fn ai_transport_retries_429_and_5xx_then_returns_success() {
 async fn ai_transport_error_includes_context_after_retry_exhaustion() {
     let stub = SequencedStub::start(vec![500, 500]);
     let transport = test_transport(2);
-
     let err = transport
         .request(
             AiHttpRequest::post_json(
@@ -63,14 +59,12 @@ async fn ai_transport_error_includes_context_after_retry_exhaustion() {
         )
         .await
         .expect_err("request should fail after retry exhaustion");
-
     assert_eq!(err.provider, "openai");
     assert_eq!(err.status_code, Some(500));
     assert_eq!(err.attempt_count, 2);
     assert_eq!(err.total_wait_ms, 1);
     assert!(err.to_string().contains("provider=openai"));
     assert_eq!(stub.request_count(), 2);
-
     let mut body = String::new();
     reddb_server::runtime::ai::metrics::render_ai_metrics(&mut body);
     assert!(
@@ -83,7 +77,6 @@ async fn ai_transport_error_includes_context_after_retry_exhaustion() {
 async fn ai_transport_retries_connection_refused() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let transport = test_transport(2);
-
     let err = transport
         .request(AiHttpRequest::post_json(
             "anthropic",
@@ -92,7 +85,6 @@ async fn ai_transport_retries_connection_refused() {
         ))
         .await
         .expect_err("connection refused should fail after retries");
-
     assert_eq!(err.provider, "anthropic");
     assert_eq!(err.status_code, None);
     assert_eq!(err.attempt_count, 2);
@@ -163,7 +155,6 @@ impl SequencedStub {
                 .unwrap_or_else(|| *statuses.last().unwrap());
             write_http_response(&mut stream, status);
         });
-
         Self {
             addr,
             shutdown,
@@ -171,11 +162,9 @@ impl SequencedStub {
             handle: Some(handle),
         }
     }
-
     fn addr(&self) -> SocketAddr {
         self.addr
     }
-
     fn request_count(&self) -> usize {
         self.request_count.load(Ordering::Relaxed)
     }

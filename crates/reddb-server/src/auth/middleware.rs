@@ -26,7 +26,6 @@ impl AuthResult {
             source: AuthSource::Password,
         }
     }
-
     pub fn password_principal(principal: UserId, role: Role) -> Self {
         Self::Authenticated {
             principal,
@@ -34,7 +33,6 @@ impl AuthResult {
             source: AuthSource::Password,
         }
     }
-
     pub fn from_cert(id: CertIdentity) -> Self {
         Self::Authenticated {
             principal: UserId::platform(id.username),
@@ -42,7 +40,6 @@ impl AuthResult {
             source: AuthSource::ClientCert,
         }
     }
-
     pub fn from_oauth(id: OAuthIdentity) -> Self {
         Self::Authenticated {
             principal: UserId::from_parts(id.tenant.as_deref(), &id.username),
@@ -50,7 +47,6 @@ impl AuthResult {
             source: AuthSource::Oauth,
         }
     }
-
     pub fn summary(&self) -> String {
         match self {
             Self::Authenticated {
@@ -69,7 +65,6 @@ impl AuthResult {
             Self::Denied(reason) => format!("denied: {reason}"),
         }
     }
-
     pub fn is_authenticated(&self) -> bool {
         matches!(self, Self::Authenticated { .. })
     }
@@ -103,7 +98,6 @@ pub fn check_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_admin_can_do_everything() {
         let auth = AuthResult::Authenticated {
@@ -116,7 +110,6 @@ mod tests {
         assert!(check_permission(&auth, false, true).is_ok());
         assert!(check_permission(&auth, true, true).is_ok());
     }
-
     #[test]
     fn test_write_role_cannot_admin() {
         let auth = AuthResult::Authenticated {
@@ -128,7 +121,6 @@ mod tests {
         assert!(check_permission(&auth, true, false).is_ok());
         assert!(check_permission(&auth, false, true).is_err());
     }
-
     #[test]
     fn test_read_role_cannot_write() {
         let auth = AuthResult::Authenticated {
@@ -140,7 +132,6 @@ mod tests {
         assert!(check_permission(&auth, true, false).is_err());
         assert!(check_permission(&auth, false, true).is_err());
     }
-
     #[test]
     fn test_anonymous_access() {
         let auth = AuthResult::Anonymous;
@@ -148,14 +139,12 @@ mod tests {
         assert!(check_permission(&auth, true, false).is_ok());
         assert!(check_permission(&auth, false, true).is_err());
     }
-
     #[test]
     fn test_denied_always_fails() {
         let auth = AuthResult::Denied("bad token".into());
         assert!(check_permission(&auth, false, false).is_err());
         assert!(check_permission(&auth, true, true).is_err());
     }
-
     #[test]
     fn test_auth_result_summary() {
         let auth = AuthResult::Authenticated {
@@ -165,12 +154,10 @@ mod tests {
         };
         assert!(auth.summary().contains("alice"));
         assert!(auth.is_authenticated());
-
         let anon = AuthResult::Anonymous;
         assert_eq!(anon.summary(), "anonymous");
         assert!(!anon.is_authenticated());
     }
-
     #[test]
     fn oauth_result_preserves_tenant_principal() {
         let auth = AuthResult::from_oauth(OAuthIdentity {

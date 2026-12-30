@@ -6,7 +6,6 @@ use crate::lexer::Token;
 impl<'a> Parser<'a> {
     pub fn parse_hll_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         match self.peek().clone() {
             Token::Add => {
                 self.advance()?;
@@ -58,10 +57,8 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     pub fn parse_sketch_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         match self.peek().clone() {
             Token::Add => {
                 self.advance()?;
@@ -113,10 +110,8 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     pub fn parse_filter_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         match self.peek().clone() {
             Token::Add => {
                 self.advance()?;
@@ -163,7 +158,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     pub fn parse_create_probabilistic(&mut self) -> Result<QueryExpr, ParseError> {
         match self.peek().clone() {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("HLL") => {
@@ -231,7 +225,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     pub fn parse_drop_probabilistic(&mut self) -> Result<QueryExpr, ParseError> {
         match self.peek().clone() {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("HLL") => {
