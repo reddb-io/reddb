@@ -2392,7 +2392,6 @@ mod query_envelope_metadata_tests {
     #[test]
     fn scope_propagates_options_merges_traces_and_restores_nested_and_unwind_state() {
         assert!(current_query_request_options().is_none());
-
         let mut stray = QueryRangeTrace::new();
         stray.record(sample_touch(99, "eu-9"));
         record_query_range_trace(stray);
@@ -2412,7 +2411,6 @@ mod query_envelope_metadata_tests {
         let mut trace_a = QueryRangeTrace::new();
         trace_a.record(sample_touch(10, "eu-1"));
         record_query_range_trace(trace_a);
-
         let inner_opts = QueryRequestOptions {
             operation_id: Some("op-inner".to_string()),
             ..QueryRequestOptions::default()
@@ -2431,7 +2429,6 @@ mod query_envelope_metadata_tests {
             Some(vec![20])
         );
         assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
-
         let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _panic_scope = QueryExecutionMetadataScope::enter(QueryRequestOptions {
                 operation_id: Some("op-panic".to_string()),
@@ -2445,7 +2442,6 @@ mod query_envelope_metadata_tests {
         }));
         assert!(unwind_result.is_err());
         assert_eq!(current_query_request_options(), Some(outer_opts));
-
         let mut trace_b = QueryRangeTrace::new();
         trace_b.record(sample_touch(12, "eu-2"));
         record_query_range_trace(trace_b);

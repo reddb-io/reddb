@@ -1534,6 +1534,7 @@ pub struct CreateVectorQuery {
     pub dimension: usize,
     pub metric: DistanceMetric,
     pub if_not_exists: bool,
+    pub partition_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

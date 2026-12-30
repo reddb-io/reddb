@@ -4761,7 +4761,6 @@ mod tests {
             h.insert("content-type".to_string(), "application/json".to_string());
             h
         };
-
         let default_resp = server.route(HttpRequest {
             method: "POST".to_string(),
             path: "/v1/query".to_string(),
@@ -4774,7 +4773,6 @@ mod tests {
         assert!(!default_body.contains("\"range_trace\""));
         assert!(!default_body.contains("\"freshness\""));
         assert!(crate::runtime::current_query_request_options().is_none());
-
         let mut headers = json_headers();
         headers.insert("x-reddb-operation-id".to_string(), "op-http-1".to_string());
         headers.insert(
@@ -4803,7 +4801,6 @@ mod tests {
             assert_eq!(ok_resp.status, 200, "{path}: {}", body_str(&ok_resp));
             assert!(crate::runtime::current_query_request_options().is_none());
         }
-
         let mut bad_headers = json_headers();
         bad_headers.insert("x-reddb-range-trace".to_string(), "not-a-bool".to_string());
         let bad_header_resp = server.route(HttpRequest {

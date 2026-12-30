@@ -76,6 +76,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             }
             _ => Some(Value::Null),
         },
+        "HISTOGRAM_QUANTILE" | "HISTOGRAM_MEAN" | "HISTOGRAM_COUNT" => {
+            evaluate_histogram_function(name, args).ok()
+        }
         "BIT_LENGTH" => match args.first()? {
             Value::Text(s) => i64::try_from(s.len())
                 .ok()?
@@ -431,6 +434,86 @@ pub fn value_as_f64(value: &Value) -> Option<f64> {
         Value::UnsignedInteger(value) => Some(*value as f64),
         Value::BigInt(value) => Some(*value as f64),
         _ => None,
+    }
+}
+
+fn histogram_numeric_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Float(value) => Some(*value),
+        Value::Integer(value) | Value::BigInt(value) => Some(*value as f64),
+        Value::UnsignedInteger(value) => Some(*value as f64),
+        Value::Decimal(value) => Some(reddb_types::types::decimal_to_f64(*value)),
+        _ => None,
+    }
+}
+
+pub fn evaluate_histogram_function(name: &str, args: &[Value]) -> Result<Value, String> {
+    use super::histogram::ExplicitBucketHistogram;
+    match (name, args) {
+        ("HISTOGRAM_QUANTILE", [state, q_val]) => {
+            let q = match q_val {
+                Value::Null => None,
+                other => {
+                    let q = histogram_numeric_f64(other).ok_or_else(|| {
+                        "HISTOGRAM_QUANTILE requires a finite numeric quantile in 0.0..=1.0"
+                            .to_string()
+                    })?;
+                    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                        return Err(format!(
+                            "HISTOGRAM_QUANTILE: histogram quantile {q} must be finite \
+                             and within 0.0..=1.0"
+                        ));
+                    }
+                    Some(q)
+                }
+            };
+            let hist = match state {
+                Value::Null => return Ok(Value::Null),
+                Value::Blob(bytes) => ExplicitBucketHistogram::decode_binary(bytes)
+                    .map_err(|err| format!("HISTOGRAM_QUANTILE: {err}"))?,
+                _ => {
+                    return Err(
+                        "HISTOGRAM_QUANTILE requires a BLOB RHB1 histogram state".to_string()
+                    )
+                }
+            };
+            let Some(q) = q else {
+                return Ok(Value::Null);
+            };
+            hist.quantile(q)
+                .map(|opt| opt.map_or(Value::Null, Value::Float))
+                .map_err(|err| format!("HISTOGRAM_QUANTILE: {err}"))
+        }
+        ("HISTOGRAM_QUANTILE", _) => {
+            Err("HISTOGRAM_QUANTILE requires 2 arguments (histogram_blob, quantile)".to_string())
+        }
+        ("HISTOGRAM_MEAN", [Value::Null]) => Ok(Value::Null),
+        ("HISTOGRAM_MEAN", [Value::Blob(bytes)]) => {
+            let hist = ExplicitBucketHistogram::decode_binary(bytes)
+                .map_err(|err| format!("HISTOGRAM_MEAN: {err}"))?;
+            Ok(hist.mean().map_or(Value::Null, Value::Float))
+        }
+        ("HISTOGRAM_MEAN", [_]) => {
+            Err("HISTOGRAM_MEAN requires a BLOB RHB1 histogram state".to_string())
+        }
+        ("HISTOGRAM_MEAN", _) => {
+            Err("HISTOGRAM_MEAN requires 1 argument (histogram_blob)".to_string())
+        }
+        ("HISTOGRAM_COUNT", [Value::Null]) => Ok(Value::Null),
+        ("HISTOGRAM_COUNT", [Value::Blob(bytes)]) => {
+            let hist = ExplicitBucketHistogram::decode_binary(bytes)
+                .map_err(|err| format!("HISTOGRAM_COUNT: {err}"))?;
+            let count = i64::try_from(hist.total_count())
+                .map_err(|_| "HISTOGRAM_COUNT: observation count exceeds i64::MAX".to_string())?;
+            Ok(Value::Integer(count))
+        }
+        ("HISTOGRAM_COUNT", [_]) => {
+            Err("HISTOGRAM_COUNT requires a BLOB RHB1 histogram state".to_string())
+        }
+        ("HISTOGRAM_COUNT", _) => {
+            Err("HISTOGRAM_COUNT requires 1 argument (histogram_blob)".to_string())
+        }
+        _ => Err(format!("invalid arguments to {name}")),
     }
 }
 

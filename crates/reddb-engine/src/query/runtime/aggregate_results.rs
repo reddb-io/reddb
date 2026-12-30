@@ -1,6 +1,6 @@
 use crate::query::planning::aggregation::{visible_aggregate_output_name, AggregateRuntimePlan};
 use crate::query::runtime::aggregation::{
-    aggregate_projection_result_with_host, AggregateHost, CompiledAggPlan, SlottedAggState,
+    try_aggregate_projection_result_with_host, AggregateHost, CompiledAggPlan, SlottedAggState,
 };
 use crate::query::runtime::projection::{
     expression_uses_secret, projection_name, projection_uses_secret,
@@ -35,6 +35,9 @@ pub trait AggregateResultHost: AggregateHost {
         record: &UnifiedRecord,
     ) -> Result<Value, Self::Error>;
     fn secret_query_output(&self, value: Value) -> Result<Value, Self::Error>;
+    fn aggregate_error(&self, _message: String) -> Option<Self::Error> {
+        None
+    }
 }
 
 pub struct AggregateResultContext<'a> {
@@ -137,21 +140,33 @@ fn append_group_records<'a, H: AggregateResultHost>(
             }
         }
         for proj in effective_projections {
-            if let Some((result_name, result_val)) =
-                aggregate_projection_result_with_host(host, proj, group.state, agg_plan)
-            {
-                if !columns.contains(&result_name) {
-                    columns.push(result_name.clone());
+            match try_aggregate_projection_result_with_host(host, proj, group.state, agg_plan) {
+                Ok(Some((result_name, result_val))) => {
+                    if !columns.contains(&result_name) {
+                        columns.push(result_name.clone());
+                    }
+                    record.set(&result_name, result_val);
                 }
-                record.set(&result_name, result_val);
+                Ok(None) => {}
+                Err(message) => {
+                    if let Some(error) = host.aggregate_error(message) {
+                        return Err(error);
+                    }
+                }
             }
         }
 
         for proj in &runtime_plan.hidden_aggregates {
-            if let Some((result_name, result_val)) =
-                aggregate_projection_result_with_host(host, proj, group.state, agg_plan)
-            {
-                record.set(&result_name, result_val);
+            match try_aggregate_projection_result_with_host(host, proj, group.state, agg_plan) {
+                Ok(Some((result_name, result_val))) => {
+                    record.set(&result_name, result_val);
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    if let Some(error) = host.aggregate_error(message) {
+                        return Err(error);
+                    }
+                }
             }
         }
 
@@ -191,24 +206,41 @@ fn finish_group_records<H: AggregateResultHost>(
         sensitivity_source,
     } = context;
     let has_group_by = !runtime_plan.group_bindings.is_empty();
+    if let Some(message) = agg_plan.first_histogram_error() {
+        if let Some(error) = host.aggregate_error(message.to_string()) {
+            return Err(error);
+        }
+    }
     let empty_state = SlottedAggState::new(agg_plan);
     if group_count == 0 && !has_group_by {
         let mut record = UnifiedRecord::new();
         for proj in effective_projections {
-            if let Some((result_name, result_val)) =
-                aggregate_projection_result_with_host(host, proj, &empty_state, agg_plan)
-            {
-                if !columns.contains(&result_name) {
-                    columns.push(result_name.clone());
+            match try_aggregate_projection_result_with_host(host, proj, &empty_state, agg_plan) {
+                Ok(Some((result_name, result_val))) => {
+                    if !columns.contains(&result_name) {
+                        columns.push(result_name.clone());
+                    }
+                    record.set(&result_name, result_val);
                 }
-                record.set(&result_name, result_val);
+                Ok(None) => {}
+                Err(message) => {
+                    if let Some(error) = host.aggregate_error(message) {
+                        return Err(error);
+                    }
+                }
             }
         }
         for proj in &runtime_plan.hidden_aggregates {
-            if let Some((result_name, result_val)) =
-                aggregate_projection_result_with_host(host, proj, &empty_state, agg_plan)
-            {
-                record.set(&result_name, result_val);
+            match try_aggregate_projection_result_with_host(host, proj, &empty_state, agg_plan) {
+                Ok(Some((result_name, result_val))) => {
+                    record.set(&result_name, result_val);
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    if let Some(error) = host.aggregate_error(message) {
+                        return Err(error);
+                    }
+                }
             }
         }
         if runtime_plan

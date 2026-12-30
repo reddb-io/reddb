@@ -232,6 +232,11 @@ fn is_scalar_function(name: &str) -> bool {
             | "TDIGEST_STATE"
             | "TDIGEST_MERGE"
             | "TDIGEST_QUANTILE"
+            | "HISTOGRAM_STATE"
+            | "HISTOGRAM_MERGE"
+            | "HISTOGRAM_QUANTILE"
+            | "HISTOGRAM_MEAN"
+            | "HISTOGRAM_COUNT"
             | "MONEY"
             | "MONEY_ASSET"
             | "MONEY_MINOR"
@@ -268,6 +273,8 @@ pub(crate) fn is_aggregate_function(name: &str) -> bool {
             | "HLL_MERGE"
             | "TDIGEST_STATE"
             | "TDIGEST_MERGE"
+            | "HISTOGRAM_STATE"
+            | "HISTOGRAM_MERGE"
     )
 }
 
@@ -1221,6 +1228,8 @@ pub fn is_computed_array_aggregate(expr: &Expr) -> bool {
                     || name.eq_ignore_ascii_case("HLL_MERGE")
                     || name.eq_ignore_ascii_case("TDIGEST_STATE")
                     || name.eq_ignore_ascii_case("TDIGEST_MERGE")
+                    || name.eq_ignore_ascii_case("HISTOGRAM_STATE")
+                    || name.eq_ignore_ascii_case("HISTOGRAM_MERGE")
         ) && is_plain_aggregate_expr(expr)
     };
     let allowed = |expr: &Expr| {
@@ -1993,6 +2002,11 @@ mod tests {
             "LAST",
             "ARRAY_AGG",
             "COUNT_DISTINCT",
+            "HISTOGRAM_STATE",
+            "HISTOGRAM_MERGE",
+            "HISTOGRAM_QUANTILE",
+            "HISTOGRAM_MEAN",
+            "HISTOGRAM_COUNT",
             "MONEY",
             "MONEY_ASSET",
             "MONEY_MINOR",
@@ -2021,6 +2035,8 @@ mod tests {
             "LAST",
             "ARRAY_AGG",
             "COUNT_DISTINCT",
+            "HISTOGRAM_STATE",
+            "HISTOGRAM_MERGE",
         ] {
             assert!(is_aggregate_function(name), "{name}");
         }

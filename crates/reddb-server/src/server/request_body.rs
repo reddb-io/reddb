@@ -79,7 +79,6 @@ pub(crate) fn extract_query_request_with_http_context(
     query_params: &BTreeMap<String, String>,
 ) -> Result<ParsedQueryRequest, HttpResponse> {
     let raw = parse_query_request_body(body)?;
-
     let header_operation_id = parse_header_token(
         headers,
         "x-reddb-operation-id",
@@ -543,7 +542,6 @@ mod tests {
             Some(MAX_BOOKMARK_WAIT_TIMEOUT_MS)
         );
         assert_eq!(parsed.causal_fallback.as_deref(), Some("wait_then_forward"));
-
         for (raw_timeout, expected) in [
             ("0", 0_u64),
             ("15000", 15_000_u64),
@@ -579,7 +577,6 @@ mod tests {
             "rbm2:header".to_string(),
         );
         let empty_query = BTreeMap::new();
-
         for body in [
             br#"{"query":"SELECT 1"}"#.as_slice(),
             b"SELECT 1".as_slice(),
@@ -593,7 +590,6 @@ mod tests {
             assert!(req.range_trace);
             assert_eq!(req.min_bookmark.as_deref(), Some("rbm2:header"));
         }
-
         let mut query_params = BTreeMap::new();
         query_params.insert("range_trace".to_string(), "true".to_string());
         let from_query = expect_parsed(
@@ -605,7 +601,6 @@ mod tests {
             "query range_trace parses",
         );
         assert!(from_query.range_trace);
-
         let mut header_false = BTreeMap::new();
         header_false.insert("x-reddb-range-trace".to_string(), "false".to_string());
         let header_wins = expect_parsed(
@@ -617,7 +612,6 @@ mod tests {
             "header overrides query",
         );
         assert!(!header_wins.range_trace);
-
         let body_override = br#"{
             "query": "SELECT 1",
             "operation_id": "body-op",
@@ -680,7 +674,6 @@ mod tests {
                 .expect_err(&format!("expected 400 for body: {body}"));
             assert_eq!(err.status, 400, "body: {body}");
         }
-
         let valid_body = br#"{"query":"SELECT 1","operation_id":"ok","range_trace":false}"#;
         let bad_header_cases = [
             ("x-reddb-operation-id", "   "),

@@ -233,7 +233,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         out.write_str(",\"freshness\":")?;
         serde_json_to_json_value(freshness.to_json_value()).write_compact_to(out)?;
     }
-
     out.write_str(",\"mode\":")?;
     write_quoted_string(out, query_mode_name(result.mode))?;
 
@@ -248,7 +247,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         out.write_str(",\"range_trace\":")?;
         serde_json_to_json_value(range_trace.to_json_value()).write_compact_to(out)?;
     }
-
     out.write_str(",\"record_count\":")?;
     write_u64(out, records.len() as u64)?;
 
@@ -1734,7 +1732,6 @@ mod descriptor_tests {
             trace_obj.get("recorded_events").and_then(JsonValue::as_u64),
             Some(2)
         );
-
         for partial_meta in [
             QueryEnvelopeMetadata {
                 range_trace: Some(trace),

@@ -17,6 +17,34 @@ fn vault_master_key_ref(collection: &str) -> String {
 }
 
 const MAX_VECTOR_DIMENSION: usize = 65_536;
+const MAX_VECTOR_PARTITION_COLUMNS: usize = 32;
+
+fn validate_vector_partition_by(columns: &[String]) -> RedDBResult<()> {
+    if columns.len() > MAX_VECTOR_PARTITION_COLUMNS {
+        return Err(RedDBError::Query(format!(
+            "VECTOR PARTITION BY supports at most {MAX_VECTOR_PARTITION_COLUMNS} columns, got {}",
+            columns.len()
+        )));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(columns.len());
+    for col in columns {
+        if col.trim().is_empty() {
+            return Err(RedDBError::Query(
+                "VECTOR PARTITION BY column name must not be empty".to_string(),
+            ));
+        }
+        if seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(col))
+        {
+            return Err(RedDBError::Query(format!(
+                "duplicate column '{col}' in VECTOR PARTITION BY"
+            )));
+        }
+        seen.push(col.as_str());
+    }
+    Ok(())
+}
 
 impl RedDBRuntime {
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
@@ -579,6 +607,7 @@ impl RedDBRuntime {
                         .vector_metric
                         .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine),
                     if_not_exists: query.if_not_exists,
+                    partition_by: Vec::new(),
                 };
                 let result = self.execute_create_vector(raw_query, &create)?;
                 if let Some(mut contract) =
@@ -730,6 +759,7 @@ impl RedDBRuntime {
                 query.dimension
             )));
         }
+        validate_vector_partition_by(&query.partition_by)?;
         let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
@@ -755,6 +785,23 @@ impl RedDBRuntime {
             .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !query.partition_by.is_empty() {
+            store.try_set_config_tree(
+                &format!("partition.{}.by", query.name),
+                &crate::serde_json::Value::String("vector_columns".to_string()),
+            )?;
+            store.try_set_config_tree(
+                &format!("partition.{}.columns", query.name),
+                &crate::serde_json::Value::Array(
+                    query
+                        .partition_by
+                        .iter()
+                        .cloned()
+                        .map(crate::serde_json::Value::String)
+                        .collect(),
+                ),
+            )?;
+        }
         self.inner
             .db
             .snapshot()
@@ -776,6 +823,42 @@ impl RedDBRuntime {
             &format!("vector '{}' created", query.name),
             "create",
         ))
+    }
+
+    pub fn vector_partition_by(&self, collection: &str) -> RedDBResult<Vec<String>> {
+        let store = self.inner.db.snapshot().store();
+        let Some(value) = store.try_get_config(&format!("partition.{collection}.columns"))? else {
+            return Ok(Vec::new());
+        };
+        match value {
+            Value::Null => Ok(Vec::new()),
+            Value::Text(raw) => {
+                let parsed = crate::serde_json::from_str::<crate::serde_json::Value>(&raw)
+                    .map_err(|err| {
+                        RedDBError::Internal(format!(
+                            "corrupt partition.{collection}.columns metadata: {err}"
+                        ))
+                    })?;
+                let crate::serde_json::Value::Array(items) = parsed else {
+                    return Err(RedDBError::Internal(format!(
+                        "corrupt partition.{collection}.columns metadata: expected JSON array"
+                    )));
+                };
+                let mut columns = Vec::with_capacity(items.len());
+                for item in items {
+                    let crate::serde_json::Value::String(col) = item else {
+                        return Err(RedDBError::Internal(format!(
+                            "corrupt partition.{collection}.columns metadata: expected string"
+                        )));
+                    };
+                    columns.push(col);
+                }
+                Ok(columns)
+            }
+            other => Err(RedDBError::Internal(format!(
+                "corrupt partition.{collection}.columns metadata: unexpected value {other:?}"
+            ))),
+        }
     }
 
     fn provision_vault_key_material(
@@ -961,13 +1044,26 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropVectorQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.execute_drop_typed_collection(
+        let result = self.execute_drop_typed_collection(
             raw_query,
             &query.name,
             query.if_exists,
             CollectionModel::Vector,
             "vector",
-        )
+        )?;
+        let store = self.inner.db.snapshot().store();
+        let by_key = format!("partition.{}.by", query.name);
+        if store
+            .try_get_config(&by_key)?
+            .as_ref()
+            .and_then(Value::as_text)
+            == Some("vector_columns")
+        {
+            let cols_key = format!("partition.{}.columns", query.name);
+            store.try_set_config_tree(&by_key, &crate::serde_json::Value::Null)?;
+            store.try_set_config_tree(&cols_key, &crate::serde_json::Value::Null)?;
+        }
+        Ok(result)
     }
 
     pub fn execute_drop_document(
@@ -6503,6 +6599,87 @@ mod tests {
                     "{label}: aborted index '{aborted}' must not persist"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn create_vector_partition_by_persists_across_crash_restart_and_clears_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vector_partition_by.rdb");
+        let open_rt = || {
+            RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
+                .expect("open persistent runtime")
+        };
+
+        {
+            let rt = open_rt();
+            rt.execute_query(
+                "CREATE VECTOR agent_memories DIM 4 METRIC cosine PARTITION BY (org_id, space_id)",
+            )
+            .expect("create partitioned vector");
+            rt.execute_query("CREATE VECTOR plain_vecs DIM 4 METRIC l2")
+                .expect("create plain vector");
+
+            assert_eq!(
+                rt.vector_partition_by("agent_memories")
+                    .expect("read partition_by"),
+                vec!["org_id".to_string(), "space_id".to_string()]
+            );
+            assert!(rt
+                .vector_partition_by("plain_vecs")
+                .expect("read plain partition_by")
+                .is_empty());
+
+            assert!(rt
+                .execute_query("CREATE VECTOR bad_empty DIM 4 METRIC cosine PARTITION BY ()")
+                .is_err());
+            assert!(rt
+                .execute_query(
+                    "CREATE VECTOR bad_dup DIM 4 METRIC cosine PARTITION BY (org_id, ORG_ID)"
+                )
+                .is_err());
+        }
+
+        {
+            let rt = open_rt();
+            assert_eq!(
+                rt.vector_partition_by("agent_memories")
+                    .expect("read after crash reopen"),
+                vec!["org_id".to_string(), "space_id".to_string()]
+            );
+            assert!(rt
+                .vector_partition_by("plain_vecs")
+                .expect("read plain after crash reopen")
+                .is_empty());
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        {
+            let rt = open_rt();
+            assert_eq!(
+                rt.vector_partition_by("agent_memories")
+                    .expect("read after checkpoint reopen"),
+                vec!["org_id".to_string(), "space_id".to_string()]
+            );
+            rt.execute_query("DROP VECTOR agent_memories")
+                .expect("drop partitioned vector");
+            assert!(rt
+                .vector_partition_by("agent_memories")
+                .expect("read after drop")
+                .is_empty());
+            rt.checkpoint().expect("checkpoint after drop");
+        }
+
+        {
+            let rt = open_rt();
+            assert!(rt
+                .vector_partition_by("agent_memories")
+                .expect("read after drop reopen")
+                .is_empty());
+            assert!(rt
+                .vector_partition_by("plain_vecs")
+                .expect("plain remains empty")
+                .is_empty());
         }
     }
 }
