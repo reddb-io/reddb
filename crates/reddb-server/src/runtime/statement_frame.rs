@@ -235,6 +235,16 @@ fn statement_kind(query: &str) -> &'static str {
         }
         return "write";
     }
+    if first.eq_ignore_ascii_case("STREAM") {
+        let (second, _) = split_command_word(rest);
+        if second.eq_ignore_ascii_case("READ")
+            || second.eq_ignore_ascii_case("GET")
+            || second.eq_ignore_ascii_case("LEN")
+        {
+            return "read";
+        }
+        return "write";
+    }
     // ASCII-uppercase compare without allocating: SQL keywords are ASCII.
     let mut buf = [0u8; 16];
     let bytes = first.as_bytes();
@@ -760,6 +770,10 @@ impl StatementExecutionFrame {
             // producer push to invalidate the cache, so a cached empty
             // result would hide it. Skip caching entirely.
             && result.statement != "queue_group_read"
+            // `STREAM READ` / `GET OFFSET` / `LEN` reflect live LSO fences,
+            // consumer-group leases, AUTO_COMMIT advances, and retention
+            // trims without routing every state change through the table cache.
+            && result.engine != "runtime-stream"
             // SCRUB is a stateful read too: the background form advances
             // a pacing cursor per tick (a cached tick would replay the
             // summary and never advance), and even a full pass must

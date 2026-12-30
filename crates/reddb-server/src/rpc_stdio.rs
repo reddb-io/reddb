@@ -1830,6 +1830,7 @@ mod tests {
             analytical_storage: None,
 
             ai_policy: None,
+            stream_config: None,
         })
         .expect("save graph contract");
     }

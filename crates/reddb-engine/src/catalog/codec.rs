@@ -86,6 +86,10 @@ pub fn collection_contract_to_persisted(
             .as_ref()
             .map(super::graph::to_persisted),
         ai_policy: contract.ai_policy.as_ref().map(ai_policy_to_persisted),
+        stream_config: contract
+            .stream_config
+            .as_ref()
+            .map(stream_config_to_persisted),
     }
 }
 
@@ -175,6 +179,10 @@ pub fn collection_contract_from_persisted(
             .transpose()
             .map_err(|error| invalid_data(error.to_string()))?,
         ai_policy: contract.ai_policy.map(ai_policy_from_persisted),
+        stream_config: contract
+            .stream_config
+            .map(stream_config_from_persisted)
+            .transpose()?,
     };
     if super::schema::has_contract_expressions(&decoded) {
         super::schema::validate_stored_expressions(&decoded)
@@ -305,6 +313,46 @@ pub fn subscription_descriptor_to_json(
     )
 }
 
+pub fn stream_config_to_persisted(
+    cfg: &crate::catalog::StreamConfig,
+) -> reddb_file::PhysicalStreamConfig {
+    reddb_file::PhysicalStreamConfig {
+        partitions: cfg.partitions,
+        max_events: cfg.max_events,
+        max_bytes: cfg.max_bytes,
+        cleanup_policy: cfg.cleanup_policy.as_str().to_string(),
+        dedup_window_ms: cfg.dedup_window_ms,
+    }
+}
+
+pub fn stream_config_from_persisted(
+    cfg: reddb_file::PhysicalStreamConfig,
+) -> io::Result<crate::catalog::StreamConfig> {
+    if cfg.partitions == 0 || cfg.partitions > crate::catalog::STREAM_PARTITIONS_MAX {
+        return Err(invalid_data(format!(
+            "invalid stream partition count in catalog: {}",
+            cfg.partitions
+        )));
+    }
+    let cleanup_policy = if cfg.cleanup_policy.is_empty() {
+        crate::catalog::StreamCleanupPolicy::Delete
+    } else {
+        crate::catalog::StreamCleanupPolicy::from_str(&cfg.cleanup_policy).ok_or_else(|| {
+            invalid_data(format!(
+                "unsupported stream cleanup policy in catalog: {}",
+                cfg.cleanup_policy
+            ))
+        })?
+    };
+    Ok(crate::catalog::StreamConfig {
+        partitions: cfg.partitions,
+        max_events: cfg.max_events,
+        max_bytes: cfg.max_bytes,
+        cleanup_policy,
+        dedup_window_ms: cfg.dedup_window_ms,
+    })
+}
+
 pub fn subscription_descriptor_to_persisted(
     subscription: &crate::catalog::SubscriptionDescriptor,
 ) -> reddb_file::PhysicalSubscriptionDescriptor {
@@ -312,6 +360,10 @@ pub fn subscription_descriptor_to_persisted(
         name: subscription.name.clone(),
         source: subscription.source.clone(),
         target_queue: subscription.target_queue.clone(),
+        target_kind: match subscription.target_kind {
+            crate::catalog::SubscriptionTargetKind::Queue => None,
+            crate::catalog::SubscriptionTargetKind::Stream => Some("stream".to_string()),
+        },
         ops_filter: subscription
             .ops_filter
             .iter()
@@ -338,11 +390,20 @@ pub fn subscription_descriptor_from_persisted(
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let target_kind = match subscription.target_kind.as_deref() {
+        None => crate::catalog::SubscriptionTargetKind::Queue,
+        Some(raw) => crate::catalog::SubscriptionTargetKind::from_str(raw).ok_or_else(|| {
+            invalid_data(format!(
+                "unsupported subscription target_kind in catalog: {raw}"
+            ))
+        })?,
+    };
 
     Ok(crate::catalog::SubscriptionDescriptor {
         name: subscription.name,
         source: subscription.source,
         target_queue: subscription.target_queue,
+        target_kind,
         ops_filter,
         where_filter: subscription.where_filter,
         redact_fields: subscription.redact_fields,

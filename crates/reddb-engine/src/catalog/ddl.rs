@@ -91,6 +91,7 @@ pub fn collection_contract_from_create_table(
         retention_column: None,
         analytical_storage: None,
         ai_policy: query.ai_policy.clone(),
+        stream_config: None,
     })
 }
 

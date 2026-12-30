@@ -361,6 +361,10 @@ pub(crate) fn join_expr_exposes_field_table(expr: &QueryExpr, table: &str) -> bo
         | QueryExpr::DropQueue(_)
         | QueryExpr::QueueSelect(_)
         | QueryExpr::QueueCommand(_)
+        | QueryExpr::CreateStream(_)
+        | QueryExpr::AlterStream(_)
+        | QueryExpr::DropStream(_)
+        | QueryExpr::StreamCommand(_)
         | QueryExpr::KvCommand(_)
         | QueryExpr::ConfigCommand(_)
         | QueryExpr::CreateTree(_)
@@ -658,6 +662,10 @@ pub(crate) fn query_expr_kind(expr: &QueryExpr) -> &'static str {
         QueryExpr::DropQueue(_) => "drop_queue",
         QueryExpr::QueueSelect(_) => "queue_select",
         QueryExpr::QueueCommand(_) => "queue_command",
+        QueryExpr::CreateStream(_) => "create_stream",
+        QueryExpr::AlterStream(_) => "alter_stream",
+        QueryExpr::DropStream(_) => "drop_stream",
+        QueryExpr::StreamCommand(_) => "stream_command",
         QueryExpr::KvCommand(_) => "kv_command",
         QueryExpr::ConfigCommand(_) => "config_command",
         QueryExpr::CreateTree(_) => "create_tree",

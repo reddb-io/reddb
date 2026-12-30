@@ -95,6 +95,14 @@ pub enum QueryExpr {
     QueueSelect(QueueSelectQuery),
     /// QUEUE subcommand (PUSH, POP, PEEK, LEN, PURGE, GROUP, READ, ACK, NACK)
     QueueCommand(QueueCommand),
+    /// CREATE STREAM [IF NOT EXISTS] name [PARTITIONS n] [RETENTION dur] [MAX_EVENTS n] [MAX_BYTES n] [CLEANUP ...]
+    CreateStream(CreateStreamQuery),
+    /// ALTER STREAM name SET ... | UNSET ...
+    AlterStream(AlterStreamQuery),
+    /// DROP STREAM [IF EXISTS] name
+    DropStream(DropStreamQuery),
+    /// STREAM subcommand (APPEND, APPEND BATCH, READ, COMMIT/SAVE OFFSET, GET OFFSET, SEEK, GROUP, TRIM, LEN)
+    StreamCommand(StreamCommand),
     /// KV subcommand (PUT, GET, DELETE)
     KvCommand(KvCommand),
     /// CONFIG keyed command (PUT, GET, ROTATE, DELETE, HISTORY)
@@ -3392,6 +3400,157 @@ pub enum QueueGroupSeekTarget {
     Offset(u64),
     /// Raw queue position: next read starts at the first message with `position >= target`.
     Position(u64),
+}
+
+pub use reddb_types::catalog::{
+    StreamCleanupPolicy, StreamConfig, SubscriptionTargetKind, STREAM_PARTITIONS_DEFAULT,
+    STREAM_PARTITIONS_MAX,
+};
+
+/// Default `STREAM READ` record limit when omitted.
+pub const STREAM_READ_LIMIT_DEFAULT: usize = 100;
+
+/// Maximum `STREAM READ` record limit per call.
+pub const STREAM_READ_LIMIT_MAX: usize = 100_000;
+
+/// Maximum records in a single `STREAM APPEND BATCH (...)` statement.
+pub const STREAM_BATCH_ENTRIES_MAX: usize = 1_000;
+
+/// `CREATE STREAM [IF NOT EXISTS] name [PARTITIONS n] [RETENTION dur] [MAX_EVENTS n]
+/// [MAX_BYTES size] [CLEANUP DELETE|COMPACT|COMPACT_DELETE] [DEDUP_WINDOW dur] [DESCRIPTION '...']`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateStreamQuery {
+    pub name: String,
+    pub partitions: u32,
+    pub retention_ms: Option<u64>,
+    pub max_events: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub cleanup_policy: StreamCleanupPolicy,
+    pub dedup_window_ms: Option<u64>,
+    pub description: Option<String>,
+    pub if_not_exists: bool,
+}
+
+/// `ALTER STREAM name SET ... | UNSET ...`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlterStreamQuery {
+    pub name: String,
+    pub partitions: Option<u32>,
+    /// `Some(Some(ms))` sets retention; `Some(None)` unsets retention.
+    pub retention_ms: Option<Option<u64>>,
+    pub max_events: Option<Option<u64>>,
+    pub max_bytes: Option<Option<u64>>,
+    pub cleanup_policy: Option<StreamCleanupPolicy>,
+    pub dedup_window_ms: Option<Option<u64>>,
+    pub description: Option<String>,
+}
+
+/// `DROP STREAM [IF EXISTS] name`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropStreamQuery {
+    pub name: String,
+    pub if_exists: bool,
+}
+
+/// Position specifier for `STREAM READ ... FROM ...`, `STREAM SEEK`, and `STREAM GROUP CREATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamOffsetSpec {
+    /// Start at (or seek to) an explicit 1-based partition offset.
+    Offset(u64),
+    /// Earliest retained offset in the partition.
+    Earliest,
+    /// Tail of the partition (only new events appended after this point).
+    Latest,
+    /// First event with `timestamp_ms >= ts`.
+    TimestampMs(u64),
+}
+
+/// One record inside `STREAM APPEND BATCH`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamAppendEntry {
+    pub partition: Option<u32>,
+    pub key: Option<String>,
+    pub headers: Option<Value>,
+    pub dedup_key: Option<String>,
+    pub timestamp_ms: Option<u64>,
+    pub payload: Value,
+}
+
+/// Trimming / compaction action for `STREAM TRIM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamTrimMode {
+    /// Drop all events with `offset < min_offset`.
+    MinOffset(u64),
+    /// Drop oldest events so at most `max_events` remain in the partition.
+    MaxEvents(u64),
+    /// Drop oldest events so estimated retained bytes stay within `max_bytes`.
+    MaxBytes(u64),
+    /// Log-compact the partition, keeping only the latest offset per non-null `key`.
+    Compact,
+}
+
+/// Operational durable-stream commands (`STREAM <verb> ...`, ADR 0090).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamCommand {
+    Append {
+        stream: String,
+        partition: Option<u32>,
+        key: Option<String>,
+        headers: Option<Value>,
+        dedup_key: Option<String>,
+        timestamp_ms: Option<u64>,
+        payload: Value,
+    },
+    AppendBatch {
+        stream: String,
+        entries: Vec<StreamAppendEntry>,
+    },
+    Read {
+        stream: String,
+        partition: Option<u32>,
+        from: Option<StreamOffsetSpec>,
+        group: Option<String>,
+        consumer: Option<String>,
+        limit: usize,
+        max_bytes: Option<u64>,
+        wait_ms: Option<u64>,
+        auto_commit: bool,
+    },
+    CommitOffset {
+        stream: String,
+        group: String,
+        partition: Option<u32>,
+        offset: u64,
+    },
+    GetOffset {
+        stream: String,
+        group: String,
+        partition: Option<u32>,
+    },
+    Seek {
+        stream: String,
+        group: String,
+        partition: Option<u32>,
+        target: StreamOffsetSpec,
+    },
+    GroupCreate {
+        stream: String,
+        group: String,
+        from: StreamOffsetSpec,
+    },
+    GroupDrop {
+        stream: String,
+        group: String,
+    },
+    Trim {
+        stream: String,
+        partition: Option<u32>,
+        mode: StreamTrimMode,
+    },
+    Len {
+        stream: String,
+        partition: Option<u32>,
+    },
 }
 
 /// Queue operation commands

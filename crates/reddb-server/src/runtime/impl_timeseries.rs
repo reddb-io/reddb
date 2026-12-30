@@ -2681,6 +2681,7 @@ fn hypertable_collection_contract(
         analytical_storage: analytical_storage_for(query.columnar, time_key),
 
         ai_policy: None,
+        stream_config: None,
     }
 }
 
@@ -2733,6 +2734,7 @@ fn timeseries_collection_contract(
         analytical_storage: analytical_storage_for(query.columnar, "timestamp"),
 
         ai_policy: None,
+        stream_config: None,
     }
 }
 

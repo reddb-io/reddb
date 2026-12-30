@@ -5098,6 +5098,7 @@ fn kv_collection_contract(name: &str) -> crate::physical::CollectionContract {
         analytical_storage: None,
 
         ai_policy: None,
+        stream_config: None,
     }
 }
 
