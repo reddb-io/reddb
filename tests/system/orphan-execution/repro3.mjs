@@ -1,4 +1,4 @@
-import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
+import { connectRedwire } from '../../../drivers/js-client/src/redwire.js'
 const host = process.argv[2] ?? '127.0.0.1'
 const port = Number(process.argv[3] ?? 15050)
 const durSecs = Number(process.argv[4] ?? 300)

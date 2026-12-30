@@ -1,4 +1,4 @@
-import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
+import { connectRedwire } from '../../../drivers/js-client/src/redwire.js'
 const read = async (port, label, keys) => {
   const c = await connectRedwire({ host: '127.0.0.1', port, clientName: `diag-${label}` })
   for (const key of keys) {

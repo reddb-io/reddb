@@ -1,4 +1,4 @@
-import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
+import { connectRedwire } from '../../../drivers/js-client/src/redwire.js'
 const marker = 'phase3-' + Date.now()
 const payload = JSON.stringify({ marker })
 const w = await connectRedwire({ host: '127.0.0.1', port: 5050, clientName: 'phase3-write' })

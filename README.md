@@ -361,6 +361,8 @@ _Status legend: ✅ supported · ⚠️ partial (known gaps) · ❌ unsupported.
 ## Contributing
 
 Start with the [test guide](./tests/README.md), [development checks](./.github/workflows/README.md) and [Rust style guide](./STYLE.md).
+Use the [Makefile](./Makefile) for common commands. The supporting scripts are grouped by [CI](./scripts/ci/), [release](./scripts/release/), [documentation](./scripts/docs/) and [benchmarking](./scripts/bench/).
+
 [Report a bug](https://github.com/reddb-io/reddb/issues/new) or follow the [security policy](./SECURITY.md)
 to report a vulnerability privately.
 

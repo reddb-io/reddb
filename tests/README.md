@@ -12,6 +12,8 @@ Run commands from the repository root. Start with `make test-fast` for workspace
 | Live servers and clients | [System tests](system/), [Compose profiles](compose/) and [PostgreSQL clients](pgwire_clients/) | `make test-env PROFILE=replica` requires Docker. Individual scripts document their binary or service requirements. |
 | Fault injection and compatibility | [Cluster scenarios](cluster-chaos/) and [primitive compatibility](primitive_compat/) | Follow each suite's setup instructions. These run isolated workloads or compare implementations. |
 
+The [connection loss and replication scripts](system/orphan-execution/) are manual reproductions. They write data and interrupt connections. Use a disposable cluster.
+
 For all workspace integration binaries, use `make test-nextest-e2e` with cargo-nextest installed. See the [test workflow](../.github/workflows/tests.yml) for CI partitions and the [quick checks](../.github/workflows/quick-checks.yml) for tool versions and dependencies.
 
 ## Add a Rust integration test
