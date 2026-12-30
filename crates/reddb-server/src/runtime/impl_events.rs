@@ -92,7 +92,7 @@ impl RedDBRuntime {
                 queue_event_ids(store.as_ref(), &effective_queue)?
             }
             crate::catalog::SubscriptionTargetKind::Stream => {
-                stream_event_ids(store.as_ref(), &effective_queue)?
+                stream_event_ids(store.as_ref(), Some(&snap_ctx), &effective_queue)?
             }
         };
         let subscription_id = subscription_identity(&subscription);
@@ -236,26 +236,37 @@ fn queue_event_ids(store: &UnifiedStore, queue: &str) -> RedDBResult<HashSet<Str
     Ok(ids)
 }
 
-fn stream_event_ids(store: &UnifiedStore, stream: &str) -> RedDBResult<HashSet<String>> {
+fn stream_event_ids(
+    store: &UnifiedStore,
+    snap_ctx: Option<&crate::runtime::impl_core::SnapshotContext>,
+    stream: &str,
+) -> RedDBResult<HashSet<String>> {
     let Some(manager) = store.get_collection(stream) else {
         return Ok(HashSet::new());
     };
+    let shared_schema = manager.column_schema();
+    let shared_slice = shared_schema.as_deref().map(Vec::as_slice);
     let mut ids = HashSet::new();
-    for entity in manager.query_all(|entity| matches!(entity.kind, EntityKind::TableRow { .. })) {
-        let Some(Value::Json(bytes)) = entity
-            .data
-            .as_row()
-            .and_then(|row| row.get_field("payload"))
-        else {
-            continue;
-        };
-        let Ok(json) = crate::json::from_slice::<crate::json::Value>(bytes) else {
-            continue;
-        };
-        if let Some(event_id) = json.get("event_id").and_then(|value| value.as_str()) {
-            ids.insert(event_id.to_string());
-        }
-    }
+    manager.try_scan_for_each(
+        snap_ctx,
+        manager.backing_read_bytes_max().unwrap_or(usize::MAX),
+        |entity| {
+            let Some(event) =
+                crate::runtime::stream_storage_index::decode_stream_entity(entity, shared_slice)
+            else {
+                return true;
+            };
+            let Value::Json(bytes) = &event.payload else {
+                return true;
+            };
+            if let Ok(json) = crate::json::from_slice::<crate::json::Value>(bytes) {
+                if let Some(event_id) = json.get("event_id").and_then(|value| value.as_str()) {
+                    ids.insert(event_id.to_string());
+                }
+            }
+            true
+        },
+    )?;
     Ok(ids)
 }
 

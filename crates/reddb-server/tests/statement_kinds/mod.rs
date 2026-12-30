@@ -240,14 +240,14 @@ kinds!(queue, QUEUES, QueueCommand, {
 
 kinds!(stream, STREAMS, StreamCommand, {
     Append: User ["STREAM APPEND events 'new'"],
-    AppendBatch: User ["STREAM APPEND events BATCH ('new', 'newer')"],
+    AppendBatch: User ["STREAM APPEND BATCH events ('new', 'newer')"],
     Read: User ["STREAM READ events FROM 0 LIMIT 1"],
     CommitOffset: User ["STREAM COMMIT OFFSET events GROUP workers OFFSET 1"],
     GetOffset: User ["STREAM GET OFFSET events GROUP workers"],
     Seek: User ["STREAM SEEK events GROUP workers TO EARLIEST"],
     GroupCreate: User ["STREAM GROUP CREATE events made"],
     GroupDrop: User ["STREAM GROUP DROP events workers"],
-    Trim: User ["STREAM TRIM events MAXLEN 1"],
+    Trim: User ["STREAM TRIM events MAX_EVENTS 1"],
     Len: User ["STREAM LEN events"],
 });
 
