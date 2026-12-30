@@ -148,7 +148,12 @@ pub(super) fn try_evaluate_projection_function(
                     .unwrap_or(name)
                     .to_ascii_uppercase()
                     .as_str(),
-                "CRON" | "CRON_NEXT" | "CRON_OVERLAPS"
+                "CRON"
+                    | "CRON_NEXT"
+                    | "CRON_OVERLAPS"
+                    | "HISTOGRAM_QUANTILE"
+                    | "HISTOGRAM_MEAN"
+                    | "HISTOGRAM_COUNT"
             )
         {
             return try_evaluate_runtime_expr_with_db(db, &expression, source, tables.0, tables.1);
@@ -203,6 +208,9 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                         | "JSONB_TYPEOF"
                         | "JSON_EXTRACT_PATH_TEXT"
                         | "JSONB_EXTRACT_PATH_TEXT"
+                        | "HISTOGRAM_QUANTILE"
+                        | "HISTOGRAM_MEAN"
+                        | "HISTOGRAM_COUNT"
                 ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
                     || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
@@ -412,6 +420,20 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             )
             .map(Some)
             .map_err(crate::RedDBError::Query);
+        }
+        if matches!(
+            name,
+            "HISTOGRAM_QUANTILE" | "HISTOGRAM_MEAN" | "HISTOGRAM_COUNT"
+        ) {
+            return reddb_engine::query::runtime::value_functions::evaluate_histogram_function(
+                name, args,
+            )
+            .map(Some)
+            .map_err(|message| {
+                self.wrong_type
+                    .set(!matches!(args.first(), Some(Value::Blob(_) | Value::Null)));
+                crate::RedDBError::Query(message)
+            });
         }
         if name == "REGEXP_LIKE" {
             use crate::storage::query::evaluator::EvalError;

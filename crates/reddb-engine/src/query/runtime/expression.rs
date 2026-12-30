@@ -319,7 +319,8 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let failed = match &value {
                 None => true,
                 Some(Value::Null) => {
-                    !reddb_rql::known_functions::may_be_null(&upper)
+                    !(reddb_rql::known_functions::may_be_null(&upper)
+                        || matches!(upper.as_str(), "HISTOGRAM_QUANTILE" | "HISTOGRAM_MEAN"))
                         || null_is_a_wrong_type(&upper, &values, &types)
                 }
                 Some(_) => false,
@@ -530,7 +531,14 @@ fn takes(name: &str, types: &[reddb_types::DataType]) -> bool {
 /// Many functions return NULL for an argument of a type that they don't take,
 /// and also when there is nothing to find. Only the first is a failure.
 fn null_is_a_wrong_type(name: &str, arguments: &[Value], types: &[reddb_types::DataType]) -> bool {
-    if matches!(name, "HLL_COUNT" | "TDIGEST_QUANTILE") {
+    if matches!(
+        name,
+        "HLL_COUNT"
+            | "TDIGEST_QUANTILE"
+            | "HISTOGRAM_QUANTILE"
+            | "HISTOGRAM_MEAN"
+            | "HISTOGRAM_COUNT"
+    ) {
         return !matches!(arguments.first(), Some(Value::Blob(_)));
     }
     if name == "JSON_ARRAY_LENGTH" && arguments.len() == 2 {

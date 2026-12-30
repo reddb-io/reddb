@@ -186,6 +186,8 @@ fn is_window_eligible_function(name: &str) -> bool {
             | "HLL_MERGE"
             | "TDIGEST_STATE"
             | "TDIGEST_MERGE"
+            | "HISTOGRAM_STATE"
+            | "HISTOGRAM_MERGE"
     )
 }
 

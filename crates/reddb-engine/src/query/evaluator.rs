@@ -190,6 +190,7 @@ pub enum EvalError {
     InvalidRoundingArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
+    HistogramFailed(String),
     ExistsFailed(String),
     /// Decoding an expression input would exceed the host's read allowance.
     ReadLimitExceeded {
@@ -233,6 +234,7 @@ impl EvalError {
             }
             Self::JsonParseFailed { .. } => "JSON_PARSE failed to parse JSON".to_string(),
             Self::CronFailed(_) => "a CRON function failed".to_string(),
+            Self::HistogramFailed(_) => "a HISTOGRAM function failed".to_string(),
             Self::ExistsFailed(_) => "a nested SELECT failed".to_string(),
             // These name types, functions and columns.
             Self::UnknownColumn(_)
@@ -284,6 +286,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "invalid numeric result in {function}: {reason}")
             }
             EvalError::CronFailed(message) => f.write_str(message),
+            EvalError::HistogramFailed(message) => f.write_str(message),
             EvalError::ExistsFailed(message) => f.write_str(message),
             EvalError::JsonParseFailed { reason } => {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
@@ -1078,6 +1081,16 @@ fn eval_function(
                 args: arg_values.iter().map(Value::data_type).collect(),
             }),
         };
+    }
+    if matches!(
+        sql_name.as_str(),
+        "HISTOGRAM_QUANTILE" | "HISTOGRAM_MEAN" | "HISTOGRAM_COUNT"
+    ) {
+        return super::runtime::value_functions::evaluate_histogram_function(
+            &sql_name,
+            &arg_values,
+        )
+        .map_err(EvalError::HistogramFailed);
     }
     if sql_name == "__COLLATE_C" {
         return match arg_values.as_slice() {
@@ -2386,5 +2399,144 @@ mod tests {
             evaluate(&expr, &empty_row()).unwrap(),
             Value::Text(Arc::from("foobar"))
         );
+    }
+
+    #[test]
+    fn histogram_scalar_functions_validate_and_preserve_empty_nulls() {
+        use super::super::runtime::histogram::ExplicitBucketHistogram;
+
+        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: name.to_string(),
+            args,
+            span: Span::synthetic(),
+        };
+
+        // Empty histogram returns NULL for quantile/mean (never 0.0) and 0 for count.
+        let empty = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("empty hist");
+        let empty_blob = Value::Blob(empty.encode_binary());
+        assert_eq!(
+            evaluate(
+                &call(
+                    "HISTOGRAM_QUANTILE",
+                    vec![lit(empty_blob.clone()), lit(Value::Float(0.5))]
+                ),
+                &empty_row(),
+            )
+            .expect("empty quantile"),
+            Value::Null
+        );
+        assert_eq!(
+            evaluate(
+                &call("HISTOGRAM_MEAN", vec![lit(empty_blob.clone())]),
+                &empty_row()
+            )
+            .expect("empty mean"),
+            Value::Null
+        );
+        assert_eq!(
+            evaluate(
+                &call("HISTOGRAM_COUNT", vec![lit(empty_blob.clone())]),
+                &empty_row()
+            )
+            .expect("empty count"),
+            Value::Integer(0)
+        );
+
+        // NULL inputs propagate NULL.
+        assert_eq!(
+            evaluate(
+                &call(
+                    "HISTOGRAM_QUANTILE",
+                    vec![lit(Value::Null), lit(Value::Float(0.5))]
+                ),
+                &empty_row(),
+            )
+            .expect("null blob quantile"),
+            Value::Null
+        );
+        assert_eq!(
+            evaluate(
+                &call("HISTOGRAM_MEAN", vec![lit(Value::Null)]),
+                &empty_row()
+            )
+            .expect("null mean"),
+            Value::Null
+        );
+        assert_eq!(
+            evaluate(
+                &call("HISTOGRAM_COUNT", vec![lit(Value::Null)]),
+                &empty_row()
+            )
+            .expect("null count"),
+            Value::Null
+        );
+
+        // Populated histogram returns exact mean, count, and interpolated quantile.
+        let mut populated =
+            ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("populated hist");
+        for obs in [5.0, 10.0, 30.0, 80.0] {
+            populated.observe(obs).expect("observe");
+        }
+        let blob = Value::Blob(populated.encode_binary());
+        assert_eq!(
+            evaluate(
+                &call("HISTOGRAM_COUNT", vec![lit(blob.clone())]),
+                &empty_row()
+            )
+            .expect("count"),
+            Value::Integer(4)
+        );
+        assert_eq!(
+            evaluate(
+                &call("HISTOGRAM_MEAN", vec![lit(blob.clone())]),
+                &empty_row()
+            )
+            .expect("mean"),
+            Value::Float(31.25)
+        );
+        assert_eq!(
+            evaluate(
+                &call(
+                    "HISTOGRAM_QUANTILE",
+                    vec![lit(blob.clone()), lit(Value::Float(0.5))]
+                ),
+                &empty_row(),
+            )
+            .expect("p50"),
+            Value::Float(populated.quantile(0.5).expect("q").expect("some"))
+        );
+
+        // Fail-closed on corrupt RHB1 bytes, out-of-range q, NaN q, and non-blob inputs.
+        let corrupt = Value::Blob(b"NOPE_BAD_HIST".to_vec());
+        for bad_expr in [
+            call(
+                "HISTOGRAM_QUANTILE",
+                vec![lit(corrupt.clone()), lit(Value::Float(0.5))],
+            ),
+            call("HISTOGRAM_MEAN", vec![lit(corrupt.clone())]),
+            call("HISTOGRAM_COUNT", vec![lit(corrupt)]),
+            call(
+                "HISTOGRAM_QUANTILE",
+                vec![lit(blob.clone()), lit(Value::Float(-0.01))],
+            ),
+            call(
+                "HISTOGRAM_QUANTILE",
+                vec![lit(blob.clone()), lit(Value::Float(1.01))],
+            ),
+            call(
+                "HISTOGRAM_QUANTILE",
+                vec![lit(blob), lit(Value::Float(f64::NAN))],
+            ),
+            call("HISTOGRAM_MEAN", vec![lit(Value::Integer(7))]),
+            call("HISTOGRAM_COUNT", vec![lit(Value::Text(Arc::from("x")))]),
+        ] {
+            assert!(
+                matches!(
+                    evaluate(&bad_expr, &empty_row()),
+                    Err(EvalError::HistogramFailed(_))
+                ),
+                "expected HistogramFailed for {bad_expr:?}"
+            );
+        }
     }
 }
