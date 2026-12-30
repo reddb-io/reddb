@@ -98,6 +98,7 @@ macro_rules! exact_function_cases {
         $case!("JSON_EXTRACT_TEXT", "SELECT JSON_EXTRACT_TEXT('{\"a\":\"x\"}', '$.a') AS value", Value::text("x"));
         $case!("CONTAINS", "SELECT CONTAINS('{\"tags\":[\"red\",\"db\"]}', 'db') AS value", Value::Boolean(true));
         $case!("JSON_SET", "SELECT JSON_SET('{\"a\":1}', '$.b', 'x') AS value", Value::Json(br#"{"a":1,"b":"x"}"#.to_vec()));
+        $case!("JSON_REMOVE", "SELECT JSON_REMOVE('{\"a\":1,\"b\":2}', '$.b') AS value", Value::Json(br#"{"a":1}"#.to_vec()));
         $case!("JSON_ARRAY_LENGTH", "SELECT JSON_ARRAY_LENGTH('[1,2,3]') AS value", Value::Integer(3));
         $case!("JSON_TYPEOF", "SELECT JSON_TYPEOF('{\"a\":1}') AS value", Value::text("object"));
         $case!("JSONB_TYPEOF", "SELECT JSONB_TYPEOF(CAST('[1,2]' AS JSONB)) AS value", Value::text("array"));

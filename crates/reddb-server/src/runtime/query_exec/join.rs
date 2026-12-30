@@ -2313,6 +2313,7 @@ fn try_execute_direct_table_radix_join(
     let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
         c.declared_model == crate::catalog::CollectionModel::TABLE
             && !c.declared_columns.is_empty()
+            && !crate::runtime::virtual_columns::contract_has_virtual_generated_columns(c)
             && !c
                 .declared_columns
                 .iter()
@@ -2835,6 +2836,7 @@ fn try_execute_direct_table_join_aggregate(
     let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
         c.declared_model == crate::catalog::CollectionModel::TABLE
             && !c.declared_columns.is_empty()
+            && !crate::runtime::virtual_columns::contract_has_virtual_generated_columns(c)
             && !c
                 .declared_columns
                 .iter()

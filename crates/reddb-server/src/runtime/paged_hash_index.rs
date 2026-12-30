@@ -1996,17 +1996,22 @@ impl RuntimeHashIndex {
             tagged.dedup_by_key(|(id, _)| *id);
         }
 
-        let mut verified: Vec<UnifiedEntity> = Vec::with_capacity(tagged.len().min(row_limit));
+        let mut verified: Vec<UnifiedEntity> = Vec::with_capacity(if bounded_stop {
+            tagged.len().min(row_limit)
+        } else {
+            tagged.len()
+        });
         let mut retained_bytes = 0usize;
         for (id, is_published) in tagged {
             enum MultiOutcome {
+                Replaced,
                 Fallback,
                 Matched(UnifiedEntity),
                 Skipped,
             }
             let resident = manager.get_with(id, |entity| {
                 if is_published && replaced(entity) {
-                    Ok(MultiOutcome::Fallback)
+                    Ok(MultiOutcome::Replaced)
                 } else if matches(entity)? {
                     if bounded_stop {
                         match runtime
@@ -2025,7 +2030,8 @@ impl RuntimeHashIndex {
                 }
             });
             match resident {
-                Some(Ok(MultiOutcome::Fallback)) => return Ok(after_replaced(id)),
+                Some(Ok(MultiOutcome::Replaced)) => return Ok(after_replaced(id)),
+                Some(Ok(MultiOutcome::Fallback)) => return Ok(UnfencedEntities::Fallback),
                 Some(Ok(MultiOutcome::Matched(entity))) => {
                     retained_bytes = retained_bytes.saturating_add(
                         crate::storage::unified::memory_size::entity_bytes(&entity),
@@ -2034,7 +2040,7 @@ impl RuntimeHashIndex {
                         return Ok(UnfencedEntities::Fallback);
                     }
                     verified.push(entity);
-                    if verified.len() >= row_limit {
+                    if bounded_stop && verified.len() >= row_limit {
                         break;
                     }
                 }
@@ -2066,7 +2072,7 @@ impl RuntimeHashIndex {
                                 return Ok(UnfencedEntities::Fallback);
                             }
                             verified.push(entity);
-                            if verified.len() >= row_limit {
+                            if bounded_stop && verified.len() >= row_limit {
                                 break;
                             }
                         }
@@ -2081,6 +2087,9 @@ impl RuntimeHashIndex {
                     None => return Ok(UnfencedEntities::Fallback),
                 },
             }
+        }
+        if self.generation.0.load(Ordering::Acquire) != generation {
+            return Ok(UnfencedEntities::Retry);
         }
         for entity in &verified {
             if !visit(entity) {
