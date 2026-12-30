@@ -2464,11 +2464,7 @@ mod tests {
         assert!(is_on_disk(&runtime, "memory"));
         assert_eq!(reached(&runtime, Some(&["disk"]), 20), ["far", "near"]);
 
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::strict()));
         const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         const DENY: &str =
             r#",{"effect":"deny","actions":["select"],"resources":["collection:memory"]}"#;

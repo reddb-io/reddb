@@ -2072,11 +2072,7 @@ mod tests {
         ] {
             rt.execute_query(sql).expect(sql);
         }
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         for user in ["plain", "expiring", "future_deny", "windowed", "grouped"] {
             store.create_user(user, "pw", Role::Write).expect(user);
         }

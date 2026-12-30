@@ -1,4 +1,5 @@
 use crate::runtime_ext::as_user;
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -87,7 +88,7 @@ fn denied_create_table_returns_structured_ui_safe_reason() {
 #[test]
 fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     let (rt, store, _dir) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE accounts (id INT)").unwrap();
+    rt.exec("CREATE TABLE accounts (id INT)");
     attach(
         &store,
         "alice-alter-and-deny",
@@ -117,8 +118,7 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
 #[test]
 fn denied_create_index_returns_structured_reason_on_the_indexed_table() {
     let (rt, store, _dir) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE orders (id INT, status TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT, status TEXT)");
     attach(
         &store,
         "alice-select-only",

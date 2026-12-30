@@ -42,9 +42,12 @@ use super::aggregate::{base_function_name, is_aggregate_function, NativeAggregat
 use super::{is_universal_query_source, project_runtime_record_with_db, TableQuery};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::fast_hash::FastHashMap;
+use crate::runtime::function_budget;
 use crate::runtime::join_filter::{
     evaluate_runtime_filter_result_with_db, resolve_runtime_field, with_absent_fields,
 };
+use crate::runtime::query_budget::QueryCancellationHandle;
+use crate::runtime::record_search::StoredRows;
 use crate::runtime::runtime_table_record_from_entity_ref;
 use crate::RedDB;
 
@@ -224,92 +227,57 @@ enum ResidentDocBorrow<'a> {
     NeedFullDecode,
 }
 
-#[inline]
 fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorrow<'_> {
+    use ResidentDocBorrow as R;
     let EntityKind::TableRow { row_id, .. } = &entity.kind else {
-        return ResidentDocBorrow::NeedFullDecode;
+        return R::NeedFullDecode;
     };
     let EntityData::Row(row) = &entity.data else {
-        return ResidentDocBorrow::NeedFullDecode;
+        return R::NeedFullDecode;
     };
     if entity.has_aux()
         && (!entity.embeddings().is_empty()
             || !entity.cross_refs().is_empty()
             || entity.branch_version().is_some())
     {
-        return ResidentDocBorrow::NeedFullDecode;
+        return R::NeedFullDecode;
     }
-
-    let mut body_slice: Option<&[u8]> = None;
-    let mut moderation_hidden = false;
-
-    if let Some(named) = &row.named {
-        if named.is_empty() || named.len() > 2 {
-            return ResidentDocBorrow::NeedFullDecode;
+    let (mut body_slice, mut mod_hidden) = (None, false);
+    let mut inspect = |name: &str, val: &Value| match (name, val) {
+        ("body", Value::Json(b))
+            if body_slice.is_none() && b.starts_with(document_body_codec::MAGIC) =>
+        {
+            body_slice = Some(b.as_slice());
+            true
         }
-        for (name, val) in named.iter() {
-            if name == "body" {
-                match val {
-                    Value::Json(bytes) if bytes.starts_with(document_body_codec::MAGIC) => {
-                        body_slice = Some(bytes.as_slice());
-                    }
-                    _ => return ResidentDocBorrow::NeedFullDecode,
-                }
-            } else if name == MODERATION_STATUS_FIELD {
-                match val {
-                    Value::Text(status)
-                        if status.as_ref() == MODERATION_STATUS_PENDING
-                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
-                    {
-                        moderation_hidden = true;
-                    }
-                    _ => return ResidentDocBorrow::NeedFullDecode,
-                }
-            } else {
-                return ResidentDocBorrow::NeedFullDecode;
-            }
+        (MODERATION_STATUS_FIELD, Value::Text(s))
+            if matches!(
+                s.as_ref(),
+                MODERATION_STATUS_PENDING | MODERATION_STATUS_REJECTED
+            ) =>
+        {
+            mod_hidden = true;
+            true
         }
-    } else if let Some(schema) = &row.schema {
-        if schema.is_empty() || schema.len() > 2 || row.columns.len() != schema.len() {
-            return ResidentDocBorrow::NeedFullDecode;
-        }
-        for (name, val) in schema.iter().zip(row.columns.iter()) {
-            if name == "body" {
-                if body_slice.is_some() {
-                    return ResidentDocBorrow::NeedFullDecode;
-                }
-                match val {
-                    Value::Json(bytes) if bytes.starts_with(document_body_codec::MAGIC) => {
-                        body_slice = Some(bytes.as_slice());
-                    }
-                    _ => return ResidentDocBorrow::NeedFullDecode,
-                }
-            } else if name == MODERATION_STATUS_FIELD {
-                match val {
-                    Value::Text(status)
-                        if status.as_ref() == MODERATION_STATUS_PENDING
-                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
-                    {
-                        moderation_hidden = true;
-                    }
-                    _ => return ResidentDocBorrow::NeedFullDecode,
-                }
-            } else {
-                return ResidentDocBorrow::NeedFullDecode;
-            }
-        }
-    } else {
-        return ResidentDocBorrow::NeedFullDecode;
-    }
-
-    let Some(body) = body_slice else {
-        return ResidentDocBorrow::NeedFullDecode;
+        _ => false,
     };
-    if moderation_hidden {
-        return ResidentDocBorrow::ModerationHidden;
+    let ok = if let Some(named) = &row.named {
+        !named.is_empty() && named.len() <= 2 && named.iter().all(|(k, v)| inspect(k, v))
+    } else if let Some(schema) = &row.schema {
+        !schema.is_empty()
+            && schema.len() <= 2
+            && row.columns.len() == schema.len()
+            && schema.iter().zip(&row.columns).all(|(k, v)| inspect(k, v))
+    } else {
+        false
+    };
+    let Some(body) = body_slice.filter(|_| ok) else {
+        return R::NeedFullDecode;
+    };
+    if mod_hidden {
+        return R::ModerationHidden;
     }
-
-    ResidentDocBorrow::Document(BorrowedDocumentEnvelope {
+    R::Document(BorrowedDocumentEnvelope {
         id: entity.id,
         logical_id: entity.logical_id(),
         row_id: *row_id,
@@ -323,28 +291,28 @@ fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorro
 }
 
 fn resident_contractless_sample_is_rdoc_document(manager: &SegmentManager) -> bool {
-    if let Some(Some(is_doc)) = manager.with_growing_read(|seg| {
+    let is_doc = |e: &UnifiedEntity| {
+        matches!(
+            borrow_resident_document_envelope(e),
+            ResidentDocBorrow::Document(_)
+        )
+    };
+    if let Some(Some(hit)) = manager.with_growing_read(|seg| {
         let mut sample = None;
-        seg.for_each_fast(|entity| {
-            sample = Some(matches!(
-                borrow_resident_document_envelope(entity),
-                ResidentDocBorrow::Document(_)
-            ));
+        seg.for_each_fast(|e| {
+            sample = Some(is_doc(e));
             false
         });
         sample
     }) {
-        return is_doc;
+        return hit;
     }
-    let mut is_doc = false;
-    manager.scan_for_each(None, |entity| {
-        is_doc = matches!(
-            borrow_resident_document_envelope(entity),
-            ResidentDocBorrow::Document(_)
-        );
+    let mut hit = false;
+    manager.scan_for_each(None, |e| {
+        hit = is_doc(e);
         false
     });
-    is_doc
+    hit
 }
 
 pub(super) fn can_use_borrowed_document_scan(
@@ -358,7 +326,7 @@ pub(super) fn can_use_borrowed_document_scan(
         || query.expand.is_some()
         || query.sessionize.is_some()
         || is_universal_query_source(table_name)
-        || crate::runtime::function_budget::stored_function_active()
+        || function_budget::stored_function_active()
         || crate::runtime::masking::active_table_has_masking(table_name)
         || crate::runtime::execution_context::current_tenant().is_some()
         || db.collection_has_timed_visibility(table_name)
@@ -399,7 +367,7 @@ struct DocRootRegistry {
 
 impl DocRootRegistry {
     fn intern(&mut self, name: &str) -> Option<usize> {
-        if let Some(pos) = self.names.iter().position(|existing| existing == name) {
+        if let Some(pos) = self.names.iter().position(|e| e == name) {
             return Some(pos);
         }
         if self.names.len() >= MAX_DOC_ROOT_FIELDS {
@@ -414,29 +382,213 @@ impl DocRootRegistry {
     }
 }
 
+struct DocFieldCompiler<'a> {
+    table: &'a str,
+    alias: &'a str,
+    roots: DocRootRegistry,
+}
+
+impl<'a> DocFieldCompiler<'a> {
+    fn new(table: &'a str, alias: &'a str) -> Self {
+        Self {
+            table,
+            alias,
+            roots: DocRootRegistry::default(),
+        }
+    }
+
+    fn classify(&mut self, field: &FieldRef) -> Option<DocFieldSource> {
+        use DocEnvField as E;
+        use DocFieldSource as S;
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if column.is_empty() {
+            return None;
+        }
+        let dotted = if !table.is_empty()
+            && !runtime_table_context_matches(table, Some(self.table), Some(self.alias))
+        {
+            (!table.eq_ignore_ascii_case("metadata")).then(|| format!("{table}.{column}"))?
+        } else if column.contains(['.', '[']) {
+            (!column.starts_with("metadata.")).then(|| column.clone())?
+        } else {
+            return match column.as_str() {
+                "body" | "metadata" => None,
+                "rid" | "entity_id" => Some(S::Envelope(E::LogicalId)),
+                "row_id" => Some(S::Envelope(E::RowId)),
+                "rcreated_at" => Some(S::Envelope(E::CreatedAt)),
+                "rupdated_at" => Some(S::Envelope(E::UpdatedAt)),
+                "red_sequence_id" => Some(S::Envelope(E::SequenceId)),
+                "rcollection" | "red_collection" => Some(S::Envelope(E::Collection)),
+                "rkind" | "red_kind" => Some(S::Envelope(E::Kind)),
+                col => {
+                    let fallback = match col {
+                        "id" => Some(E::LogicalId),
+                        "created_at" => Some(E::CreatedAt),
+                        "updated_at" => Some(E::UpdatedAt),
+                        "collection" => Some(E::Collection),
+                        "kind" => Some(E::Kind),
+                        "tenant" | "rtenant" => Some(E::Null),
+                        _ => None,
+                    };
+                    Some(S::TopLevel {
+                        root_slot: self.roots.intern(col)?,
+                        fallback,
+                    })
+                }
+            };
+        };
+        let mut segs = parse_runtime_document_path(&dotted).into_iter();
+        let first = segs.next()?;
+        if first.eq_ignore_ascii_case("metadata") {
+            return None;
+        }
+        let through_body = first == "body";
+        let root = if through_body {
+            segs.next()?
+        } else if segs.as_slice().is_empty() {
+            return None;
+        } else {
+            first
+        };
+        Some(S::NestedPath {
+            literal_slot: self.roots.intern(&dotted)?,
+            root_slot: self.roots.intern(&root)?,
+            body_root: through_body.then_some(root),
+            tail: segs.map(CompiledDocumentSegment::from).collect(),
+        })
+    }
+
+    fn compile_filter(&mut self, filter: &Filter, depth: usize) -> Option<DocFilterNode> {
+        use DocFilterNode as N;
+        if depth > 24 {
+            return None;
+        }
+        match filter {
+            Filter::And(l, r) => Some(N::And(
+                Box::new(self.compile_filter(l, depth + 1)?),
+                Box::new(self.compile_filter(r, depth + 1)?),
+            )),
+            Filter::Or(l, r) => Some(N::Or(
+                Box::new(self.compile_filter(l, depth + 1)?),
+                Box::new(self.compile_filter(r, depth + 1)?),
+            )),
+            Filter::Not(n) => Some(N::Not(Box::new(self.compile_filter(n, depth + 1)?))),
+            Filter::Compare { field, op, value } if !matches!(value, Value::Secret(_)) => {
+                Some(N::Compare {
+                    field: self.classify(field)?,
+                    op: *op,
+                    value: value.clone(),
+                })
+            }
+            Filter::Between { field, low, high }
+                if !matches!(low, Value::Secret(_)) && !matches!(high, Value::Secret(_)) =>
+            {
+                Some(N::Between {
+                    field: self.classify(field)?,
+                    low: low.clone(),
+                    high: high.clone(),
+                })
+            }
+            Filter::In { field, values }
+                if !values.iter().any(|v| matches!(v, Value::Secret(_))) =>
+            {
+                Some(N::InList {
+                    field: self.classify(field)?,
+                    values: values.clone(),
+                })
+            }
+            Filter::Like {
+                field,
+                pattern: arg,
+            }
+            | Filter::StartsWith { field, prefix: arg }
+            | Filter::EndsWith { field, suffix: arg }
+            | Filter::Contains {
+                field,
+                substring: arg,
+            } => {
+                let op = match filter {
+                    Filter::Like { .. } => DocTextOp::Like,
+                    Filter::StartsWith { .. } => DocTextOp::StartsWith,
+                    Filter::EndsWith { .. } => DocTextOp::EndsWith,
+                    Filter::Contains { .. } => DocTextOp::Contains,
+                    _ => unreachable!(),
+                };
+                Some(N::TextMatch {
+                    field: self.classify(field)?,
+                    op,
+                    arg: arg.clone(),
+                })
+            }
+            Filter::IsNull(field) | Filter::IsNotNull(field) => Some(N::NullCheck {
+                field: self.classify(field)?,
+                expect_null: matches!(filter, Filter::IsNull(_)),
+            }),
+            Filter::CompareExpr {
+                lhs: Expr::Literal { value, .. },
+                op: CompareOp::Eq,
+                rhs,
+            } if !matches!(value, Value::Secret(_) | Value::Array(_)) => {
+                let Expr::Column { field, .. } = rhs.any_array_operand()? else {
+                    return None;
+                };
+                Some(N::EqualAny {
+                    field: self.classify(field)?,
+                    needle: value.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn compile_opt_filter(&mut self, filter: Option<&Filter>) -> Option<Option<DocFilterNode>> {
+        match filter {
+            Some(f) => self.compile_filter(f, 0).map(Some),
+            None => Some(None),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DocFieldFallback {
-    None,
+enum DocEnvField {
     LogicalId,
+    RowId,
     CreatedAt,
     UpdatedAt,
+    SequenceId,
     Collection,
     Kind,
     Null,
 }
 
+impl DocEnvField {
+    fn resolve<'a>(
+        self,
+        doc: &BorrowedDocumentEnvelope<'a>,
+        table: &'a str,
+    ) -> BorrowedDocValue<'a> {
+        use BorrowedDocValue as BV;
+        match self {
+            Self::LogicalId => BV::UnsignedInteger(doc.logical_id.raw()),
+            Self::RowId => BV::UnsignedInteger(doc.row_id),
+            Self::CreatedAt => BV::UnsignedInteger(doc.created_at),
+            Self::UpdatedAt => BV::UnsignedInteger(doc.updated_at),
+            Self::SequenceId => BV::UnsignedInteger(doc.sequence_id),
+            Self::Collection => BV::Text(table),
+            Self::Kind => BV::Text("document"),
+            Self::Null => BV::Null,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum DocFieldSource {
-    SystemEntityId,
-    SystemRowId,
-    SystemCreatedAt,
-    SystemUpdatedAt,
-    SystemSequenceId,
-    SystemCollection,
-    SystemKind,
+    Envelope(DocEnvField),
     TopLevel {
         root_slot: usize,
-        fallback: DocFieldFallback,
+        fallback: Option<DocEnvField>,
     },
     NestedPath {
         literal_slot: usize,
@@ -444,90 +596,6 @@ enum DocFieldSource {
         body_root: Option<String>,
         tail: Vec<CompiledDocumentSegment>,
     },
-}
-
-fn classify_doc_field(
-    field: &FieldRef,
-    table_name: &str,
-    table_alias: &str,
-    roots: &mut DocRootRegistry,
-) -> Option<DocFieldSource> {
-    let FieldRef::TableColumn { table, column } = field else {
-        return None;
-    };
-    if column.is_empty() {
-        return None;
-    }
-    let dotted_path: Option<String> = if !table.is_empty()
-        && !runtime_table_context_matches(table.as_str(), Some(table_name), Some(table_alias))
-    {
-        if table.eq_ignore_ascii_case("metadata") {
-            return None;
-        }
-        Some(format!("{table}.{column}"))
-    } else if column.contains(['.', '[']) {
-        if column.starts_with("metadata.") {
-            return None;
-        }
-        Some(column.clone())
-    } else {
-        None
-    };
-
-    if let Some(path) = dotted_path {
-        let mut segments = parse_runtime_document_path(&path).into_iter();
-        let first = segments.next()?;
-        if first.eq_ignore_ascii_case("metadata") {
-            return None;
-        }
-        let through_body = first == "body";
-        let root = if through_body {
-            segments.next()?
-        } else if segments.as_slice().is_empty() {
-            return None;
-        } else {
-            first
-        };
-        return Some(DocFieldSource::NestedPath {
-            literal_slot: roots.intern(&path)?,
-            root_slot: roots.intern(&root)?,
-            body_root: through_body.then_some(root),
-            tail: segments.map(CompiledDocumentSegment::from).collect(),
-        });
-    }
-    match column.as_str() {
-        "body" | "metadata" => return None,
-        "rid" | "entity_id" => return Some(DocFieldSource::SystemEntityId),
-        "row_id" => return Some(DocFieldSource::SystemRowId),
-        "rcreated_at" => return Some(DocFieldSource::SystemCreatedAt),
-        "rupdated_at" => return Some(DocFieldSource::SystemUpdatedAt),
-        "red_sequence_id" => return Some(DocFieldSource::SystemSequenceId),
-        "rcollection" | "red_collection" => return Some(DocFieldSource::SystemCollection),
-        "rkind" | "red_kind" => return Some(DocFieldSource::SystemKind),
-        "rtenant" => {
-            let root_slot = roots.intern("rtenant")?;
-            return Some(DocFieldSource::TopLevel {
-                root_slot,
-                fallback: DocFieldFallback::Null,
-            });
-        }
-        _ => {}
-    }
-
-    let fallback = match column.as_str() {
-        "id" => DocFieldFallback::LogicalId,
-        "created_at" => DocFieldFallback::CreatedAt,
-        "updated_at" => DocFieldFallback::UpdatedAt,
-        "collection" => DocFieldFallback::Collection,
-        "kind" => DocFieldFallback::Kind,
-        "tenant" => DocFieldFallback::Null,
-        _ => DocFieldFallback::None,
-    };
-    let root_slot = roots.intern(column.as_str())?;
-    Some(DocFieldSource::TopLevel {
-        root_slot,
-        fallback,
-    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -545,7 +613,6 @@ enum ResolvedDocValue<'a> {
 }
 
 impl<'a> ResolvedDocValue<'a> {
-    #[inline]
     fn to_owned_value(self, body: &[u8]) -> Result<Option<Value>, DocBodyError> {
         match self {
             Self::Absent | Self::BailSecret => Ok(None),
@@ -554,51 +621,45 @@ impl<'a> ResolvedDocValue<'a> {
         }
     }
 
-    #[inline]
     fn to_exact_sum_input(self, body: &[u8]) -> Result<Option<DocSumInput>, DocBodyError> {
-        let from_value = |v: &Value| match v {
-            Value::Integer(n) | Value::BigInt(n) => Some(DocSumInput::Int(i128::from(*n))),
-            Value::UnsignedInteger(u) => Some(DocSumInput::Int(i128::from(*u))),
-            Value::Boolean(b) => Some(DocSumInput::Int(i128::from(*b))),
-            Value::Float(f) => Some(DocSumInput::Float(*f)),
-            Value::Decimal(raw) => {
-                Some(DocSumInput::Float(reddb_types::types::decimal_to_f64(*raw)))
-            }
+        use BorrowedDocValue as BV;
+        use DocSumInput as S;
+        let from_val = |v: &Value| match v {
+            Value::Integer(n) | Value::BigInt(n) => Some(S::Int(i128::from(*n))),
+            Value::UnsignedInteger(u) => Some(S::Int(i128::from(*u))),
+            Value::Boolean(b) => Some(S::Int(i128::from(*b))),
+            Value::Float(f) => Some(S::Float(*f)),
+            Value::Decimal(r) => Some(S::Float(reddb_types::types::decimal_to_f64(*r))),
             _ => None,
         };
         match self {
             Self::Absent | Self::BailSecret => Ok(None),
-            Self::Owned(v) => Ok(from_value(&v)),
+            Self::Owned(v) => Ok(from_val(&v)),
             Self::Borrowed(b) => match b {
-                BorrowedDocValue::Integer(n) | BorrowedDocValue::BigInt(n) => {
-                    Ok(Some(DocSumInput::Int(i128::from(n))))
-                }
-                BorrowedDocValue::UnsignedInteger(u) => Ok(Some(DocSumInput::Int(i128::from(u)))),
-                BorrowedDocValue::Bool(b) => Ok(Some(DocSumInput::Int(i128::from(b)))),
-                BorrowedDocValue::Float(f) => Ok(Some(DocSumInput::Float(f))),
-                BorrowedDocValue::Null
-                | BorrowedDocValue::Text(_)
-                | BorrowedDocValue::Json(_)
-                | BorrowedDocValue::Secret { .. } => Ok(None),
-                BorrowedDocValue::Other { offset } => {
+                BV::Integer(n) | BV::BigInt(n) => Ok(Some(S::Int(i128::from(n)))),
+                BV::UnsignedInteger(u) => Ok(Some(S::Int(i128::from(u)))),
+                BV::Bool(b) => Ok(Some(S::Int(i128::from(b)))),
+                BV::Float(f) => Ok(Some(S::Float(f))),
+                BV::Null | BV::Text(_) | BV::Json(_) | BV::Secret { .. } => Ok(None),
+                BV::Other { offset } => {
                     let v = decode_value_at_offset(body, offset)?;
                     Ok(match &v {
-                        Value::DecimalText(s) => s.parse::<f64>().ok().map(DocSumInput::Float),
-                        other => from_value(other),
+                        Value::DecimalText(s) => s.parse::<f64>().ok().map(S::Float),
+                        other => from_val(other),
                     })
                 }
             },
         }
     }
 
-    #[inline]
     fn is_non_null(&self) -> bool {
-        match self {
-            Self::Absent | Self::BailSecret => false,
-            Self::Borrowed(BorrowedDocValue::Null) => false,
-            Self::Owned(Value::Null) => false,
-            Self::Borrowed(_) | Self::Owned(_) => true,
-        }
+        !matches!(
+            self,
+            Self::Absent
+                | Self::BailSecret
+                | Self::Borrowed(BorrowedDocValue::Null)
+                | Self::Owned(Value::Null)
+        )
     }
 }
 
@@ -676,6 +737,15 @@ fn compact_json_text_eq(raw: &[u8], key: &str, expected: &str) -> Option<bool> {
 }
 
 #[inline]
+fn wrap_nested_value(val: Option<Value>) -> ResolvedDocValue<'static> {
+    match val {
+        Some(Value::Secret(_)) => ResolvedDocValue::BailSecret,
+        Some(v) => ResolvedDocValue::Owned(v),
+        None => ResolvedDocValue::Absent,
+    }
+}
+
+#[inline]
 fn resolve_nested_from_borrowed(
     root_val: BorrowedDocValue<'_>,
     body: &[u8],
@@ -690,11 +760,7 @@ fn resolve_nested_from_borrowed(
             let Ok(json) = reddb_types::json::from_slice::<JsonValue>(bytes) else {
                 return Ok(ResolvedDocValue::Absent);
             };
-            Ok(match resolve_document_json_path(&json, tail) {
-                Some(Value::Secret(_)) => ResolvedDocValue::BailSecret,
-                Some(v) => ResolvedDocValue::Owned(v),
-                None => ResolvedDocValue::Absent,
-            })
+            Ok(wrap_nested_value(resolve_document_json_path(&json, tail)))
         }
         BorrowedDocValue::Text(raw) => {
             let trimmed = raw.trim_start();
@@ -702,11 +768,7 @@ fn resolve_nested_from_borrowed(
                 let Ok(json) = reddb_types::json::from_str::<JsonValue>(raw) else {
                     return Ok(ResolvedDocValue::Absent);
                 };
-                Ok(match resolve_document_json_path(&json, tail) {
-                    Some(Value::Secret(_)) => ResolvedDocValue::BailSecret,
-                    Some(v) => ResolvedDocValue::Owned(v),
-                    None => ResolvedDocValue::Absent,
-                })
+                Ok(wrap_nested_value(resolve_document_json_path(&json, tail)))
             } else {
                 Ok(ResolvedDocValue::Absent)
             }
@@ -716,11 +778,7 @@ fn resolve_nested_from_borrowed(
             if matches!(owned, Value::Secret(_)) {
                 return Ok(ResolvedDocValue::BailSecret);
             }
-            Ok(match resolve_document_value_path(&owned, tail) {
-                Some(Value::Secret(_)) => ResolvedDocValue::BailSecret,
-                Some(v) => ResolvedDocValue::Owned(v),
-                None => ResolvedDocValue::Absent,
-            })
+            Ok(wrap_nested_value(resolve_document_value_path(&owned, tail)))
         }
         _ => Ok(ResolvedDocValue::Absent),
     }
@@ -773,57 +831,25 @@ fn resolve_doc_field<'a>(
     table_name: &'a str,
 ) -> Result<ResolvedDocValue<'a>, DocBodyError> {
     match source {
-        DocFieldSource::SystemEntityId => Ok(ResolvedDocValue::Borrowed(
-            BorrowedDocValue::UnsignedInteger(doc.logical_id.raw()),
-        )),
-        DocFieldSource::SystemRowId => Ok(ResolvedDocValue::Borrowed(
-            BorrowedDocValue::UnsignedInteger(doc.row_id),
-        )),
-        DocFieldSource::SystemCreatedAt => Ok(ResolvedDocValue::Borrowed(
-            BorrowedDocValue::UnsignedInteger(doc.created_at),
-        )),
-        DocFieldSource::SystemUpdatedAt => Ok(ResolvedDocValue::Borrowed(
-            BorrowedDocValue::UnsignedInteger(doc.updated_at),
-        )),
-        DocFieldSource::SystemSequenceId => Ok(ResolvedDocValue::Borrowed(
-            BorrowedDocValue::UnsignedInteger(doc.sequence_id),
-        )),
-        DocFieldSource::SystemCollection => Ok(ResolvedDocValue::Borrowed(BorrowedDocValue::Text(
-            table_name,
-        ))),
-        DocFieldSource::SystemKind => Ok(ResolvedDocValue::Borrowed(BorrowedDocValue::Text(
-            "document",
-        ))),
+        DocFieldSource::Envelope(env) => {
+            Ok(ResolvedDocValue::Borrowed(env.resolve(doc, table_name)))
+        }
         DocFieldSource::TopLevel {
             root_slot,
             fallback,
         } => {
             if let Some(off) = offsets[*root_slot] {
                 let val = decode_borrowed_value_at_offset(doc.body, off)?;
-                if matches!(val, BorrowedDocValue::Secret { .. }) {
-                    return Ok(ResolvedDocValue::BailSecret);
-                }
-                return Ok(ResolvedDocValue::Borrowed(val));
+                return Ok(if matches!(val, BorrowedDocValue::Secret { .. }) {
+                    ResolvedDocValue::BailSecret
+                } else {
+                    ResolvedDocValue::Borrowed(val)
+                });
             }
-            match fallback {
-                DocFieldFallback::None => Ok(ResolvedDocValue::Absent),
-                DocFieldFallback::LogicalId => Ok(ResolvedDocValue::Borrowed(
-                    BorrowedDocValue::UnsignedInteger(doc.logical_id.raw()),
-                )),
-                DocFieldFallback::CreatedAt => Ok(ResolvedDocValue::Borrowed(
-                    BorrowedDocValue::UnsignedInteger(doc.created_at),
-                )),
-                DocFieldFallback::UpdatedAt => Ok(ResolvedDocValue::Borrowed(
-                    BorrowedDocValue::UnsignedInteger(doc.updated_at),
-                )),
-                DocFieldFallback::Collection => Ok(ResolvedDocValue::Borrowed(
-                    BorrowedDocValue::Text(table_name),
-                )),
-                DocFieldFallback::Kind => Ok(ResolvedDocValue::Borrowed(BorrowedDocValue::Text(
-                    "document",
-                ))),
-                DocFieldFallback::Null => Ok(ResolvedDocValue::Borrowed(BorrowedDocValue::Null)),
-            }
+            Ok(match fallback {
+                Some(env) => ResolvedDocValue::Borrowed(env.resolve(doc, table_name)),
+                None => ResolvedDocValue::Absent,
+            })
         }
         DocFieldSource::NestedPath {
             literal_slot,
@@ -851,6 +877,14 @@ fn resolve_doc_field<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DocTextOp {
+    Like,
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
 #[derive(Debug, Clone)]
 enum DocFilterNode {
     And(Box<DocFilterNode>, Box<DocFilterNode>),
@@ -874,24 +908,15 @@ enum DocFilterNode {
         field: DocFieldSource,
         needle: Value,
     },
-    Like {
+    TextMatch {
         field: DocFieldSource,
-        pattern: String,
+        op: DocTextOp,
+        arg: String,
     },
-    StartsWith {
+    NullCheck {
         field: DocFieldSource,
-        prefix: String,
+        expect_null: bool,
     },
-    EndsWith {
-        field: DocFieldSource,
-        suffix: String,
-    },
-    Contains {
-        field: DocFieldSource,
-        substring: String,
-    },
-    IsNull(DocFieldSource),
-    IsNotNull(DocFieldSource),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,151 +927,68 @@ enum FilterVerdict {
     BailSecret,
 }
 
-impl DocFilterNode {
-    fn compile(
-        filter: &Filter,
-        table_name: &str,
-        table_alias: &str,
-        roots: &mut DocRootRegistry,
-        depth: usize,
-    ) -> Option<Self> {
-        if depth > 24 {
-            return None;
+impl FilterVerdict {
+    #[inline]
+    fn from_bool(matched: bool) -> Self {
+        if matched {
+            Self::True
+        } else {
+            Self::False
         }
-        match filter {
-            Filter::And(l, r) => Some(Self::And(
-                Box::new(Self::compile(l, table_name, table_alias, roots, depth + 1)?),
-                Box::new(Self::compile(r, table_name, table_alias, roots, depth + 1)?),
-            )),
-            Filter::Or(l, r) => Some(Self::Or(
-                Box::new(Self::compile(l, table_name, table_alias, roots, depth + 1)?),
-                Box::new(Self::compile(r, table_name, table_alias, roots, depth + 1)?),
-            )),
-            Filter::Not(inner) => Some(Self::Not(Box::new(Self::compile(
-                inner,
-                table_name,
-                table_alias,
-                roots,
-                depth + 1,
-            )?))),
-            Filter::Compare { field, op, value } => {
-                if matches!(value, Value::Secret(_)) {
-                    return None;
+    }
+}
+
+impl DocFilterNode {
+    fn matches_doc(
+        &self,
+        doc: &BorrowedDocumentEnvelope<'_>,
+        offsets: &[Option<u32>],
+        table: &str,
+        observed: Option<&DocumentScanCounters>,
+    ) -> Result<bool, Option<RedDBError>> {
+        match self.evaluate(doc, offsets, table) {
+            Ok(FilterVerdict::True) => Ok(true),
+            Ok(FilterVerdict::False | FilterVerdict::Unknown) => {
+                if let Some(c) = observed {
+                    c.rejected.fetch_add(1, AtomicOrdering::Relaxed);
                 }
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::Compare {
-                    field: src,
-                    op: *op,
-                    value: value.clone(),
-                })
+                Ok(false)
             }
-            Filter::Between { field, low, high } => {
-                if matches!(low, Value::Secret(_)) || matches!(high, Value::Secret(_)) {
-                    return None;
-                }
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::Between {
-                    field: src,
-                    low: low.clone(),
-                    high: high.clone(),
-                })
-            }
-            Filter::In { field, values } => {
-                if values.iter().any(|v| matches!(v, Value::Secret(_))) {
-                    return None;
-                }
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::InList {
-                    field: src,
-                    values: values.clone(),
-                })
-            }
-            Filter::Like { field, pattern } => {
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::Like {
-                    field: src,
-                    pattern: pattern.clone(),
-                })
-            }
-            Filter::StartsWith { field, prefix } => {
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::StartsWith {
-                    field: src,
-                    prefix: prefix.clone(),
-                })
-            }
-            Filter::EndsWith { field, suffix } => {
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::EndsWith {
-                    field: src,
-                    suffix: suffix.clone(),
-                })
-            }
-            Filter::Contains { field, substring } => {
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::Contains {
-                    field: src,
-                    substring: substring.clone(),
-                })
-            }
-            Filter::IsNull(field) => {
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::IsNull(src))
-            }
-            Filter::IsNotNull(field) => {
-                let src = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::IsNotNull(src))
-            }
-            Filter::CompareExpr {
-                lhs: Expr::Literal { value, .. },
-                op: CompareOp::Eq,
-                rhs,
-            } if !matches!(value, Value::Secret(_) | Value::Array(_)) => {
-                let Expr::Column { field, .. } = rhs.any_array_operand()? else {
-                    return None;
-                };
-                let field = classify_doc_field(field, table_name, table_alias, roots)?;
-                Some(Self::EqualAny {
-                    field,
-                    needle: value.clone(),
-                })
-            }
-            Filter::CompareFields { .. } | Filter::CompareExpr { .. } => None,
+            Ok(FilterVerdict::BailSecret) | Err(_) => Err(None),
         }
     }
 
-    #[inline]
     fn evaluate(
         &self,
         doc: &BorrowedDocumentEnvelope<'_>,
         offsets: &[Option<u32>],
-        table_name: &str,
+        table: &str,
     ) -> Result<FilterVerdict, DocBodyError> {
+        use BorrowedDocValue as BV;
+        use FilterVerdict as FV;
+        use ResolvedDocValue as RV;
         match self {
             Self::And(l, r) | Self::Or(l, r) => {
                 let decisive = if matches!(self, Self::And(..)) {
-                    FilterVerdict::False
+                    FV::False
                 } else {
-                    FilterVerdict::True
+                    FV::True
                 };
-                let left = l.evaluate(doc, offsets, table_name)?;
-                if left == decisive || left == FilterVerdict::BailSecret {
+                let left = l.evaluate(doc, offsets, table)?;
+                if left == decisive || left == FV::BailSecret {
                     return Ok(left);
                 }
-                let right = r.evaluate(doc, offsets, table_name)?;
-                if left == FilterVerdict::Unknown
-                    && right != decisive
-                    && right != FilterVerdict::BailSecret
-                {
-                    return Ok(FilterVerdict::Unknown);
+                let right = r.evaluate(doc, offsets, table)?;
+                if left == FV::Unknown && right != decisive && right != FV::BailSecret {
+                    return Ok(FV::Unknown);
                 }
                 Ok(right)
             }
-            Self::Not(inner) => match inner.evaluate(doc, offsets, table_name)? {
-                FilterVerdict::True => Ok(FilterVerdict::False),
-                FilterVerdict::False => Ok(FilterVerdict::True),
-                other => Ok(other),
-            },
+            Self::Not(inner) => Ok(match inner.evaluate(doc, offsets, table)? {
+                FV::True => FV::False,
+                FV::False => FV::True,
+                other => other,
+            }),
             Self::Compare { field, op, value } => {
                 if let (
                     DocFieldSource::NestedPath {
@@ -1062,34 +1004,25 @@ impl DocFilterNode {
                     if let ([key], None, Some(off)) =
                         (tail.as_slice(), offsets[*literal_slot], offsets[*root_slot])
                     {
-                        if let BorrowedDocValue::Json(bytes) =
-                            decode_borrowed_value_at_offset(doc.body, off)?
-                        {
-                            if let Some(equal) = compact_json_text_eq(bytes, key.as_ref(), expected)
-                            {
-                                return Ok(if equal {
-                                    FilterVerdict::True
-                                } else {
-                                    FilterVerdict::False
-                                });
+                        if let BV::Json(bytes) = decode_borrowed_value_at_offset(doc.body, off)? {
+                            if let Some(eq) = compact_json_text_eq(bytes, key.as_ref(), expected) {
+                                return Ok(FV::from_bool(eq));
                             }
                         }
                     }
                 }
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
+                let resolved = resolve_doc_field(field, doc, offsets, table)?;
                 compare_resolved_value(&resolved, doc.body, *op, value)
             }
             Self::Between { field, low, high } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
+                let resolved = resolve_doc_field(field, doc, offsets, table)?;
                 match compare_resolved_value(&resolved, doc.body, CompareOp::Ge, low)? {
-                    FilterVerdict::True => {
-                        compare_resolved_value(&resolved, doc.body, CompareOp::Le, high)
-                    }
+                    FV::True => compare_resolved_value(&resolved, doc.body, CompareOp::Le, high),
                     other => Ok(other),
                 }
             }
             Self::EqualAny { field, needle } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
+                let resolved = resolve_doc_field(field, doc, offsets, table)?;
                 let through_body = matches!(
                     field,
                     DocFieldSource::NestedPath { literal_slot, body_root: Some(_), .. }
@@ -1098,143 +1031,57 @@ impl DocFilterNode {
                 evaluate_doc_equal_any(needle, resolved, doc.body, through_body)
             }
             Self::InList { field, values } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                if matches!(resolved, ResolvedDocValue::BailSecret) {
-                    return Ok(FilterVerdict::BailSecret);
-                }
-                if matches!(resolved, ResolvedDocValue::Absent) {
-                    return Ok(FilterVerdict::False);
+                let resolved = resolve_doc_field(field, doc, offsets, table)?;
+                match resolved {
+                    RV::BailSecret => return Ok(FV::BailSecret),
+                    RV::Absent => return Ok(FV::False),
+                    _ => {}
                 }
                 for rhs in values {
                     match compare_resolved_value(&resolved, doc.body, CompareOp::Eq, rhs)? {
-                        FilterVerdict::True => return Ok(FilterVerdict::True),
-                        FilterVerdict::False => {}
+                        FV::True => return Ok(FV::True),
+                        FV::False => {}
                         other => return Ok(other),
                     }
                 }
-                Ok(FilterVerdict::False)
+                Ok(FV::False)
             }
-            Self::Like { field, pattern } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if like_matches(s, pattern) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
+            Self::TextMatch { field, op, arg } => {
+                let match_str = |s: &str| match op {
+                    DocTextOp::Like => like_matches(s, arg),
+                    DocTextOp::StartsWith => s.starts_with(arg.as_str()),
+                    DocTextOp::EndsWith => s.ends_with(arg.as_str()),
+                    DocTextOp::Contains => s.contains(arg.as_str()),
+                };
+                match resolve_doc_field(field, doc, offsets, table)? {
+                    RV::BailSecret => Ok(FV::BailSecret),
+                    RV::Absent => Ok(FV::False),
+                    RV::Borrowed(BV::Text(s)) => Ok(FV::from_bool(match_str(s))),
                     other => {
                         let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
+                            return Ok(FV::False);
                         };
-                        let matched = runtime_value_text_cow(&v)
-                            .is_some_and(|s| like_matches(s.as_ref(), pattern));
-                        Ok(if matched {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
+                        let matched = match op {
+                            DocTextOp::Contains => doc_value_contains(&v, arg),
+                            _ => runtime_value_text_cow(&v).is_some_and(|s| match_str(&s)),
+                        };
+                        Ok(FV::from_bool(matched))
                     }
                 }
             }
-            Self::StartsWith { field, prefix } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if s.starts_with(prefix.as_str()) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
+            Self::NullCheck { field, expect_null } => {
+                match resolve_doc_field(field, doc, offsets, table)? {
+                    RV::BailSecret => Ok(FV::BailSecret),
+                    RV::Absent | RV::Borrowed(BV::Null) | RV::Owned(Value::Null) => {
+                        Ok(FV::from_bool(*expect_null))
                     }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        let matched = runtime_value_text_cow(&v)
-                            .is_some_and(|s| s.starts_with(prefix.as_str()));
-                        Ok(if matched {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
+                    _ => Ok(FV::from_bool(!*expect_null)),
                 }
             }
-            Self::EndsWith { field, suffix } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if s.ends_with(suffix.as_str()) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        let matched = runtime_value_text_cow(&v)
-                            .is_some_and(|s| s.ends_with(suffix.as_str()));
-                        Ok(if matched {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                }
-            }
-            Self::Contains { field, substring } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if s.contains(substring.as_str()) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        Ok(if doc_value_contains(&v, substring) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                }
-            }
-            Self::IsNull(field) => match resolve_doc_field(field, doc, offsets, table_name)? {
-                ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                ResolvedDocValue::Absent
-                | ResolvedDocValue::Borrowed(BorrowedDocValue::Null)
-                | ResolvedDocValue::Owned(Value::Null) => Ok(FilterVerdict::True),
-                _ => Ok(FilterVerdict::False),
-            },
-            Self::IsNotNull(field) => match resolve_doc_field(field, doc, offsets, table_name)? {
-                ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                ResolvedDocValue::Absent
-                | ResolvedDocValue::Borrowed(BorrowedDocValue::Null)
-                | ResolvedDocValue::Owned(Value::Null) => Ok(FilterVerdict::False),
-                _ => Ok(FilterVerdict::True),
-            },
         }
     }
 }
 
-#[inline]
 fn fold_text_any(state: FilterVerdict, needle: &Value, item: Option<&[u8]>) -> FilterVerdict {
     match (state, needle, item) {
         (FilterVerdict::True, _, _) => FilterVerdict::True,
@@ -1275,38 +1122,40 @@ fn evaluate_doc_equal_any(
     through_body: bool,
 ) -> Result<FilterVerdict, DocBodyError> {
     use reddb_engine::query::runtime::values::{equal_any, runtime_values_equal};
+    use BorrowedDocValue as BV;
+    use FilterVerdict as FV;
+    use ResolvedDocValue as RV;
 
     let array = match resolved {
-        ResolvedDocValue::BailSecret
-        | ResolvedDocValue::Borrowed(BorrowedDocValue::Secret { .. })
-        | ResolvedDocValue::Owned(Value::Secret(_)) => return Ok(FilterVerdict::BailSecret),
-        ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes)) => {
+        RV::BailSecret | RV::Borrowed(BV::Secret { .. }) | RV::Owned(Value::Secret(_)) => {
+            return Ok(FV::BailSecret);
+        }
+        RV::Borrowed(BV::Json(bytes)) => {
             if let Some(verdict) = compact_json_text_any(bytes, needle) {
                 return Ok(verdict);
             }
             reddb_engine::query::runtime::values::decode_json_array(bytes).unwrap_or(Value::Null)
         }
-        ResolvedDocValue::Borrowed(BorrowedDocValue::Other { offset }) => {
+        RV::Borrowed(BV::Other { offset }) => {
             if matches!(needle, Value::Text(_) | Value::Null) {
-                let verdict = document_body_codec::fold_text_array_at_offset(
+                if let Some(v) = document_body_codec::fold_text_array_at_offset(
                     body,
                     offset,
-                    FilterVerdict::False,
+                    FV::False,
                     |state, item| fold_text_any(state, needle, item.map(str::as_bytes)),
-                )?;
-                if let Some(verdict) = verdict {
-                    return Ok(verdict);
+                )? {
+                    return Ok(v);
                 }
             }
             let value = decode_value_at_offset(body, offset)?;
             match &value {
-                Value::Secret(_) => return Ok(FilterVerdict::BailSecret),
-                Value::Array(items) if items.iter().any(|v| matches!(v, Value::Secret(_))) => {
-                    return Ok(FilterVerdict::BailSecret);
+                Value::Secret(_) => return Ok(FV::BailSecret),
+                Value::Array(xs) if xs.iter().any(|v| matches!(v, Value::Secret(_))) => {
+                    return Ok(FV::BailSecret);
                 }
-                Value::Array(items)
+                Value::Array(xs)
                     if !through_body
-                        || items.iter().all(|v| {
+                        || xs.iter().all(|v| {
                             matches!(v, Value::Null | Value::Text(_) | Value::Boolean(_))
                         }) =>
                 {
@@ -1315,25 +1164,23 @@ fn evaluate_doc_equal_any(
                 Value::Array(_) | Value::Vector(_) if through_body => {
                     resolve_runtime_document_json_path(&value.to_json(), &[]).unwrap_or(Value::Null)
                 }
-                _ => return Ok(FilterVerdict::Unknown),
+                _ => return Ok(FV::Unknown),
             }
         }
-        ResolvedDocValue::Owned(value) => value,
-        _ => return Ok(FilterVerdict::Unknown),
+        RV::Owned(value) => value,
+        _ => return Ok(FV::Unknown),
     };
-    let result = equal_any(needle, &array, |left, right| {
-        crate::bail_if!(matches!(right, Value::Secret(_)), ());
-        Ok(runtime_values_equal(left, right))
+    let res = equal_any(needle, &array, |l, r| {
+        crate::bail_if!(matches!(r, Value::Secret(_)), ());
+        Ok(runtime_values_equal(l, r))
     });
-    Ok(match result {
-        Ok(Some(true)) => FilterVerdict::True,
-        Ok(Some(false)) => FilterVerdict::False,
-        Ok(None) => FilterVerdict::Unknown,
-        Err(()) => FilterVerdict::BailSecret,
+    Ok(match res {
+        Ok(Some(b)) => FV::from_bool(b),
+        Ok(None) => FV::Unknown,
+        Err(()) => FV::BailSecret,
     })
 }
 
-#[inline]
 fn apply_ord(ord: Ordering, op: CompareOp) -> bool {
     match op {
         CompareOp::Eq => ord == Ordering::Equal,
@@ -1345,7 +1192,6 @@ fn apply_ord(ord: Ordering, op: CompareOp) -> bool {
     }
 }
 
-#[inline]
 fn compare_i64_u64(a: i64, b: u64) -> Ordering {
     if a < 0 {
         Ordering::Less
@@ -1354,78 +1200,53 @@ fn compare_i64_u64(a: i64, b: u64) -> Ordering {
     }
 }
 
-#[inline]
-fn compare_u64_i64(a: u64, b: i64) -> Ordering {
-    if b < 0 {
-        Ordering::Greater
-    } else {
-        a.cmp(&(b as u64))
-    }
-}
-
-#[inline]
 fn compare_resolved_value(
     lhs: &ResolvedDocValue<'_>,
     body: &[u8],
     op: CompareOp,
     rhs: &Value,
 ) -> Result<FilterVerdict, DocBodyError> {
+    use BorrowedDocValue as BV;
+    use Value as V;
     let matched = match lhs {
         ResolvedDocValue::BailSecret => return Ok(FilterVerdict::BailSecret),
         ResolvedDocValue::Absent => false,
         ResolvedDocValue::Owned(v) => compare_runtime_values(v, rhs, op, &|_| None),
         ResolvedDocValue::Borrowed(b) => match (b, rhs) {
-            (BorrowedDocValue::Secret { .. }, _) => return Ok(FilterVerdict::BailSecret),
-            (BorrowedDocValue::Null, _) => match op {
-                CompareOp::Eq => matches!(rhs, Value::Null),
-                CompareOp::Ne => !matches!(rhs, Value::Null),
-                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => false,
+            (BV::Secret { .. }, _) => return Ok(FilterVerdict::BailSecret),
+            (BV::Null, _) => match op {
+                CompareOp::Eq => matches!(rhs, V::Null),
+                CompareOp::Ne => !matches!(rhs, V::Null),
+                _ => false,
             },
-            (
-                BorrowedDocValue::Integer(a) | BorrowedDocValue::BigInt(a),
-                Value::Integer(b) | Value::BigInt(b),
-            ) => apply_ord(a.cmp(b), op),
-            (BorrowedDocValue::UnsignedInteger(a), Value::Integer(b) | Value::BigInt(b)) => {
-                apply_ord(compare_u64_i64(*a, *b), op)
-            }
-            (
-                BorrowedDocValue::Integer(a) | BorrowedDocValue::BigInt(a),
-                Value::UnsignedInteger(b),
-            ) => apply_ord(compare_i64_u64(*a, *b), op),
-            (BorrowedDocValue::UnsignedInteger(a), Value::UnsignedInteger(b)) => {
+            (BV::Integer(a) | BV::BigInt(a), V::Integer(b) | V::BigInt(b)) => {
                 apply_ord(a.cmp(b), op)
             }
-            (BorrowedDocValue::Float(a), Value::Float(b)) => match op {
+            (BV::UnsignedInteger(a), V::Integer(b) | V::BigInt(b)) => {
+                apply_ord(compare_i64_u64(*b, *a).reverse(), op)
+            }
+            (BV::Integer(a) | BV::BigInt(a), V::UnsignedInteger(b)) => {
+                apply_ord(compare_i64_u64(*a, *b), op)
+            }
+            (BV::UnsignedInteger(a), V::UnsignedInteger(b)) => apply_ord(a.cmp(b), op),
+            (BV::Float(a), V::Float(b)) => match op {
                 CompareOp::Eq => *a == *b,
                 CompareOp::Ne => *a != *b,
                 _ => a.partial_cmp(b).is_some_and(|ord| apply_ord(ord, op)),
             },
-            (BorrowedDocValue::Text(a), Value::Text(b)) => apply_ord((*a).cmp(b.as_ref()), op),
-            (BorrowedDocValue::Bool(a), Value::Boolean(b))
-                if matches!(op, CompareOp::Eq | CompareOp::Ne) =>
-            {
-                if op == CompareOp::Eq {
-                    *a == *b
-                } else {
-                    *a != *b
-                }
+            (BV::Text(a), V::Text(b)) => apply_ord((*a).cmp(b.as_ref()), op),
+            (BV::Bool(a), V::Boolean(b)) if matches!(op, CompareOp::Eq | CompareOp::Ne) => {
+                (op == CompareOp::Eq) == (*a == *b)
             }
-            (other, _) => {
-                let owned = other.to_owned_value(body)?;
-                compare_runtime_values(&owned, rhs, op, &|_| None)
-            }
+            (other, _) => compare_runtime_values(&other.to_owned_value(body)?, rhs, op, &|_| None),
         },
     };
-    Ok(if matched {
-        FilterVerdict::True
-    } else {
-        FilterVerdict::False
-    })
+    Ok(FilterVerdict::from_bool(matched))
 }
 
 fn doc_value_contains(value: &Value, needle: &str) -> bool {
     match value {
-        Value::Array(values) => values.iter().any(|item| doc_value_contains(item, needle)),
+        Value::Array(vs) => vs.iter().any(|item| doc_value_contains(item, needle)),
         Value::Json(bytes) => {
             reddb_types::json::from_slice::<JsonValue>(bytes)
                 .ok()
@@ -1438,13 +1259,10 @@ fn doc_value_contains(value: &Value, needle: &str) -> bool {
 
 fn doc_json_value_contains(value: &JsonValue, needle: &str) -> bool {
     match value {
-        JsonValue::Array(values) => values
-            .iter()
-            .any(|item| doc_json_value_contains(item, needle)),
-        JsonValue::String(v) => v == needle,
+        JsonValue::Array(vs) => vs.iter().any(|item| doc_json_value_contains(item, needle)),
+        JsonValue::String(v) | JsonValue::Decimal(v) => v == needle,
         JsonValue::Integer(v) => v.to_string() == needle,
         JsonValue::Number(v) => v.to_string() == needle,
-        JsonValue::Decimal(v) => v == needle,
         JsonValue::Bool(v) => v.to_string() == needle,
         JsonValue::Null | JsonValue::Object(_) => false,
     }
@@ -1452,7 +1270,7 @@ fn doc_json_value_contains(value: &JsonValue, needle: &str) -> bool {
 
 fn materialize_borrowed_document_record(
     doc: &BorrowedDocumentEnvelope<'_>,
-    table_name: &str,
+    table: &str,
     projected_roots: Option<&[&str]>,
     body_slots: &[usize],
     projection: Option<&DirectDocProjection>,
@@ -1469,43 +1287,46 @@ fn materialize_borrowed_document_record(
     } else {
         None
     };
-    if let Some(counts) = observed.filter(|_| body.is_some() || projected_roots.is_none()) {
-        counts.fully_decoded.fetch_add(1, AtomicOrdering::Relaxed);
+    if let Some(c) = observed.filter(|_| body.is_some() || projected_roots.is_none()) {
+        c.fully_decoded.fetch_add(1, AtomicOrdering::Relaxed);
     }
     if projected_roots.is_none() || body.is_some() {
-        let mut row = whole_document_record(doc, table_name, body)?;
-        if let Some(record) = &mut row {
-            record.set_document_numbers(numbers);
+        let mut row = whole_document_record(doc, table, body)?;
+        if let Some(rec) = &mut row {
+            rec.set_document_numbers(numbers);
         }
         return Ok(row);
     }
-    if let Some(projection) = projection {
-        if let Some(row) = projection.read(doc.body, &offsets)? {
+    if let Some(plan) = projection {
+        if let Some(row) = plan.read(doc.body, &offsets)? {
             return Ok(Some(row));
         }
     }
-    let mut record =
-        UnifiedRecord::with_capacity(12 + projected_roots.map_or(8, |cols| cols.len()));
-    let col_val = Value::text(table_name);
-    let kind_val = Value::text("document");
-    record.set_arc(sys_key_rid(), Value::UnsignedInteger(doc.logical_id.raw()));
-    record.set_arc(sys_key_rcollection(), col_val.clone());
-    record.set_arc(sys_key_rkind(), kind_val.clone());
-    record.set_arc(sys_key_rtenant(), Value::Null);
-    record.set_arc(
-        sys_key_rcreated_at(),
+    let mut rec = UnifiedRecord::with_capacity(12 + projected_roots.map_or(8, <[&str]>::len));
+    let (col_v, kind_v) = (Value::text(table), Value::text("document"));
+    let (c_at, u_at) = (
         Value::UnsignedInteger(doc.created_at),
-    );
-    record.set_arc(
-        sys_key_rupdated_at(),
         Value::UnsignedInteger(doc.updated_at),
     );
-    record.set_arc_if_absent(sys_key_collection(), col_val);
-    record.set_arc_if_absent(sys_key_kind(), kind_val);
-    record.set_arc_if_absent(sys_key_tenant(), Value::Null);
-    record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(doc.created_at));
-    record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(doc.updated_at));
-
+    for (k, v) in [
+        (sys_key_rid(), Value::UnsignedInteger(doc.logical_id.raw())),
+        (sys_key_rcollection(), col_v.clone()),
+        (sys_key_rkind(), kind_v.clone()),
+        (sys_key_rtenant(), Value::Null),
+        (sys_key_rcreated_at(), c_at.clone()),
+        (sys_key_rupdated_at(), u_at.clone()),
+    ] {
+        rec.set_arc(k, v);
+    }
+    for (k, v) in [
+        (sys_key_collection(), col_v),
+        (sys_key_kind(), kind_v),
+        (sys_key_tenant(), Value::Null),
+        (sys_key_created_at(), c_at),
+        (sys_key_updated_at(), u_at),
+    ] {
+        rec.set_arc_if_absent(k, v);
+    }
     if let Some(cols) = projected_roots {
         for (idx, &col_name) in cols.iter().enumerate() {
             if let Some(off) = offsets[idx] {
@@ -1513,50 +1334,51 @@ fn materialize_borrowed_document_record(
                 if matches!(borrowed, BorrowedDocValue::Secret { .. }) {
                     return Ok(None);
                 }
-                let val = borrowed.to_owned_value(doc.body)?;
-                record.set(col_name, val);
+                rec.set(col_name, borrowed.to_owned_value(doc.body)?);
             }
         }
     }
-    Ok(Some(record))
+    Ok(Some(rec))
 }
 
 fn whole_document_record(
     doc: &BorrowedDocumentEnvelope<'_>,
-    table_name: &str,
+    table: &str,
     body: Option<Value>,
 ) -> Result<Option<UnifiedRecord>, DocBodyError> {
-    let mut record = reddb_engine::query::records::RowRecordBuilder::with_capacity(20);
-    let collection = Value::text(table_name);
-    let kind = Value::text("document");
-    let created_at = Value::UnsignedInteger(doc.created_at);
-    let updated_at = Value::UnsignedInteger(doc.updated_at);
-    record.push("rid", Value::UnsignedInteger(doc.logical_id.raw()));
-    record.push("rcollection", collection.clone());
-    record.push("rkind", kind.clone());
-    record.push("rtenant", Value::Null);
-    record.push("rcreated_at", created_at.clone());
-    record.push("rupdated_at", updated_at.clone());
-    record.push("collection", collection);
-    record.push("kind", kind);
-    record.push("tenant", Value::Null);
-    record.push("created_at", created_at);
-    record.push("updated_at", updated_at);
-    if let Some(body) = body {
-        record.push("body", body);
+    let mut rec = reddb_engine::query::records::RowRecordBuilder::with_capacity(20);
+    let (col_v, kind_v) = (Value::text(table), Value::text("document"));
+    let (c_at, u_at) = (
+        Value::UnsignedInteger(doc.created_at),
+        Value::UnsignedInteger(doc.updated_at),
+    );
+    for (k, v) in [
+        ("rid", Value::UnsignedInteger(doc.logical_id.raw())),
+        ("rcollection", col_v.clone()),
+        ("rkind", kind_v.clone()),
+        ("rtenant", Value::Null),
+        ("rcreated_at", c_at.clone()),
+        ("rupdated_at", u_at.clone()),
+        ("collection", col_v),
+        ("kind", kind_v),
+        ("tenant", Value::Null),
+        ("created_at", c_at),
+        ("updated_at", u_at),
+    ] {
+        rec.push(k, v);
     }
-    let mut decode_err: Option<DocBodyError> = None;
-    let mut saw_secret = false;
+    if let Some(body) = body {
+        rec.push("body", body);
+    }
+    let (mut decode_err, mut saw_secret) = (None, false);
     visit_field_offsets_with_dict(doc.body, None, |name, off| {
         if decode_err.is_some() || saw_secret {
             return;
         }
         match decode_borrowed_value_at_offset(doc.body, off) {
-            Ok(BorrowedDocValue::Secret { .. }) => {
-                saw_secret = true;
-            }
-            Ok(borrowed) => match borrowed.to_owned_value(doc.body) {
-                Ok(val) => record.push(name, val),
+            Ok(BorrowedDocValue::Secret { .. }) => saw_secret = true,
+            Ok(b) => match b.to_owned_value(doc.body) {
+                Ok(val) => rec.push(name, val),
                 Err(err) => decode_err = Some(err),
             },
             Err(err) => decode_err = Some(err),
@@ -1565,10 +1387,7 @@ fn whole_document_record(
     if let Some(err) = decode_err {
         return Err(err);
     }
-    if saw_secret {
-        return Ok(None);
-    }
-    Ok(Some(record.finish()))
+    Ok((!saw_secret).then(|| rec.finish()))
 }
 
 fn entity_record_contains_secret_on_cols(record: &UnifiedRecord, cols: Option<&[String]>) -> bool {
@@ -1788,17 +1607,11 @@ pub(super) fn try_scan_paged_document_records(
     if !can_use_borrowed_document_scan(db, manager, query, table_name) {
         return Ok(None);
     }
-
-    let mut filter_roots = DocRootRegistry::default();
-    let compiled_filter = match filter {
-        Some(f) => match DocFilterNode::compile(f, table_name, table_alias, &mut filter_roots, 0) {
-            Some(node) => Some(node),
-            None => return Ok(None),
-        },
-        None => None,
+    let mut compiler = DocFieldCompiler::new(table_name, table_alias);
+    let Some(compiled_filter) = compiler.compile_opt_filter(filter) else {
+        return Ok(None);
     };
-
-    let want_projected_roots: Option<Vec<String>> = if select_cols.is_empty()
+    let want_proj = if select_cols.is_empty()
         || select_cols
             .iter()
             .any(|c| c.eq_ignore_ascii_case("body") || c.contains('.'))
@@ -1808,22 +1621,24 @@ pub(super) fn try_scan_paged_document_records(
     } else {
         Some(select_cols.to_vec())
     };
-
-    let records = execute_borrowed_document_select_core(
+    let observed = scan_metrics::active().then(DocumentScanCounters::default);
+    let ctx = DocScanCtx::new(
         db,
         manager,
         table_name,
         table_alias,
         filter,
+        snapshot,
+        observed.as_ref(),
+    );
+    ctx.select_core(
         compiled_filter.as_ref(),
-        &filter_roots,
-        want_projected_roots.as_deref(),
+        &compiler.roots,
+        want_proj.as_deref(),
         &[],
         None,
         limit,
-        snapshot,
-    )?;
-    Ok(records)
+    )
 }
 
 pub(super) fn try_execute_paged_document_path_select(
@@ -1841,65 +1656,59 @@ pub(super) fn try_execute_paged_document_path_select(
     if !can_use_borrowed_document_scan(db, &manager, query, table_name) {
         return Ok(None);
     }
-
-    let mut filter_roots = DocRootRegistry::default();
-    let compiled_filter = match effective_filter {
-        Some(f) => match DocFilterNode::compile(f, table_name, table_alias, &mut filter_roots, 0) {
-            Some(node) => Some(node),
-            None => return Ok(None),
-        },
-        None => None,
+    let mut compiler = DocFieldCompiler::new(table_name, table_alias);
+    let Some(compiled_filter) = compiler.compile_opt_filter(effective_filter) else {
+        return Ok(None);
     };
-
     let order_by = super::table::resolve_order_by_projection_aliases(
         &query.order_by,
         effective_projections,
         table_name,
         table_alias,
     );
-    let needed_roots = collect_needed_select_roots(
+    let needed = collect_needed_select_roots(
         effective_projections,
         &order_by,
         table_name,
         table_alias,
         uses_document_projection,
     );
-    let (projected_roots, body_slots, projection) = match &needed_roots {
-        Some(roots) => (
-            Some(roots.names.as_slice()),
-            roots.body_slots.as_slice(),
-            roots.projection.as_ref(),
+    let (proj_roots, body_slots, projection) = match &needed {
+        Some(r) => (
+            Some(r.names.as_slice()),
+            r.body_slots.as_slice(),
+            r.projection.as_ref(),
         ),
         None => (None, &[][..], None),
     };
-
-    let explicit_limit = query.limit;
-    let scan_limit = match (query.offset, explicit_limit) {
+    let scan_limit = match (query.offset, query.limit) {
         _ if !query.order_by.is_empty() => usize::MAX,
         (Some(off), Some(lim)) => (off as usize).saturating_add(lim as usize),
         (None, Some(lim)) => lim as usize,
         _ => usize::MAX,
     };
-
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let Some(mut records) = execute_borrowed_document_select_core(
+    let observed = scan_metrics::active().then(DocumentScanCounters::default);
+    let ctx = DocScanCtx::new(
         db,
         &manager,
         table_name,
         table_alias,
         effective_filter,
+        snapshot.as_ref(),
+        observed.as_ref(),
+    );
+    let Some(mut records) = ctx.select_core(
         compiled_filter.as_ref(),
-        &filter_roots,
-        projected_roots,
+        &compiler.roots,
+        proj_roots,
         body_slots,
         projection,
         scan_limit,
-        snapshot.as_ref(),
     )?
     else {
         return Ok(None);
     };
-
     if !query.order_by.is_empty() {
         crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
         super::super::join_filter::try_sort_or_top_k_records_with_db(
@@ -1912,19 +1721,12 @@ pub(super) fn try_execute_paged_document_path_select(
             Some(table_alias),
         )?;
     }
-
     if let Some(offset) = query.offset {
-        let offset = offset as usize;
-        if offset < records.len() {
-            records = records.into_iter().skip(offset).collect();
-        } else {
-            records.clear();
-        }
+        records.drain(..(offset as usize).min(records.len()));
     }
-    if let Some(limit) = explicit_limit {
+    if let Some(limit) = query.limit {
         records.truncate(limit as usize);
     }
-
     if !matches!(effective_projections, [Projection::All]) {
         for record in &mut records {
             if let Some(plan) = projection {
@@ -1947,676 +1749,652 @@ pub(super) fn try_execute_paged_document_path_select(
             )?;
         }
     }
-
     Ok(Some(records))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
 struct WorkerSelectAcc {
     chunks: Vec<(usize, Vec<UnifiedRecord>)>,
-    current_chunk: usize,
-    current_rows: Vec<UnifiedRecord>,
-    scanned: u32,
+    len: usize,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl WorkerSelectAcc {
-    fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            current_chunk: usize::MAX,
-            current_rows: Vec::new(),
-            scanned: 0,
-        }
-    }
-
-    #[inline]
     fn push(&mut self, chunk_idx: usize, rec: UnifiedRecord) {
-        if self.current_chunk != chunk_idx {
-            if !self.current_rows.is_empty() {
-                let finished = std::mem::take(&mut self.current_rows);
-                self.chunks.push((self.current_chunk, finished));
+        self.len += 1;
+        if let Some((c, rows)) = self.chunks.last_mut() {
+            if *c == chunk_idx {
+                rows.push(rec);
+                return;
             }
-            self.current_chunk = chunk_idx;
         }
-        self.current_rows.push(rec);
-    }
-
-    fn finish(mut self) -> Vec<(usize, Vec<UnifiedRecord>)> {
-        if !self.current_rows.is_empty() {
-            let finished = std::mem::take(&mut self.current_rows);
-            self.chunks.push((self.current_chunk, finished));
-        }
-        self.chunks
+        self.chunks.push((chunk_idx, vec![rec]));
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn flatten_worker_select_chunks(worker_accs: Vec<WorkerSelectAcc>) -> Vec<UnifiedRecord> {
-    let mut all_chunks: Vec<(usize, Vec<UnifiedRecord>)> = Vec::new();
-    let mut total_rows = 0usize;
-    for acc in worker_accs {
-        for (cidx, rows) in acc.finish() {
-            total_rows += rows.len();
-            all_chunks.push((cidx, rows));
-        }
+fn flatten_worker_select_chunks(mut accs: Vec<WorkerSelectAcc>) -> Vec<UnifiedRecord> {
+    if accs.len() == 1 && accs[0].chunks.len() <= 1 {
+        return accs
+            .pop()
+            .unwrap()
+            .chunks
+            .pop()
+            .map_or_else(Vec::new, |(_, rows)| rows);
     }
-    all_chunks.sort_by_key(|(cidx, _)| *cidx);
-    let mut records = Vec::with_capacity(total_rows);
-    for (_, mut rows) in all_chunks {
+    let total: usize = accs.iter().map(|a| a.len).sum();
+    let mut chunks: Vec<_> = accs.into_iter().flat_map(|a| a.chunks).collect();
+    chunks.sort_by_key(|(cidx, _)| *cidx);
+    let mut records = Vec::with_capacity(total);
+    for (_, mut rows) in chunks {
         records.append(&mut rows);
     }
     records
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_borrowed_document_select_core(
-    db: &RedDB,
-    manager: &Arc<SegmentManager>,
-    table_name: &str,
-    table_alias: &str,
-    raw_filter: Option<&Filter>,
-    compiled_filter: Option<&DocFilterNode>,
-    filter_roots: &DocRootRegistry,
-    projected_roots: Option<&[String]>,
-    body_slots: &[usize],
-    projection: Option<&DirectDocProjection>,
-    limit: usize,
-    snapshot: Option<&SnapshotContext>,
-) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
-    cancel.check()?;
-    let budget_active = crate::runtime::function_budget::active();
-    if budget_active {
-        crate::runtime::function_budget::charge(0)?;
+#[cfg(not(target_family = "wasm"))]
+struct ParallelAbort<'a> {
+    cancel: &'a QueryCancellationHandle,
+    bail: AtomicBool,
+    err: parking_lot::Mutex<Option<RedDBError>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a> ParallelAbort<'a> {
+    fn new(cancel: &'a QueryCancellationHandle) -> Self {
+        Self {
+            cancel,
+            bail: AtomicBool::new(false),
+            err: parking_lot::Mutex::new(None),
+        }
     }
 
-    let filter_root_strs = filter_roots.as_str_slice();
-    let observed = scan_metrics::active().then(DocumentScanCounters::default);
-    let proj_root_strs: Option<Vec<&str>> =
-        projected_roots.map(|cols| cols.iter().map(String::as_str).collect());
+    fn is_bailed(&self) -> bool {
+        self.bail.load(AtomicOrdering::Acquire)
+    }
 
-    let workers = resolve_doc_scan_workers(db, manager);
-    let use_parallel = !cfg!(target_family = "wasm")
-        && limit == usize::MAX
-        && (!budget_active || manager.has_backing())
-        && !crate::runtime::function_budget::stored_function_active()
-        && workers > 1
-        && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
-    let eval_borrowed_select =
-        |doc: &BorrowedDocumentEnvelope<'_>| -> Result<Option<UnifiedRecord>, ()> {
-            if let Some(cf) = compiled_filter {
-                let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-                crate::bail_if!(
-                    resolve_field_offsets_last_wins(
-                        doc.body,
-                        None,
-                        &filter_root_strs,
-                        &mut offsets
-                    )
-                    .is_err(),
-                    ()
-                );
-                match cf.evaluate(doc, &offsets, table_name) {
-                    Ok(FilterVerdict::False | FilterVerdict::Unknown) => {
-                        if let Some(counts) = &observed {
-                            counts.rejected.fetch_add(1, AtomicOrdering::Relaxed);
+    fn trip(&self, err: Option<RedDBError>) {
+        if let Some(err) = err {
+            self.err.lock().get_or_insert(err);
+        }
+        self.bail.store(true, AtomicOrdering::Release);
+    }
+
+    fn step_eval(
+        &self,
+        scanned: &mut u32,
+        run: impl FnOnce() -> Result<bool, Option<RedDBError>>,
+    ) -> bool {
+        if self.is_bailed() {
+            return false;
+        }
+        if self.cancel.is_active() && (*scanned & 255) == 0 {
+            if let Err(err) = self.cancel.check() {
+                self.trip(Some(err));
+                return false;
+            }
+        }
+        *scanned = scanned.wrapping_add(1);
+        match run() {
+            Ok(keep) => keep,
+            Err(err) => {
+                self.trip(err);
+                false
+            }
+        }
+    }
+
+    fn finish(self) -> RedDBResult<bool> {
+        if let Some(err) = self.err.into_inner() {
+            return Err(err);
+        }
+        Ok(!self.bail.load(AtomicOrdering::Acquire))
+    }
+}
+
+struct SeqScanGuard<'a> {
+    cancel: &'a QueryCancellationHandle,
+    budget_active: bool,
+    scanned: u32,
+    bail: bool,
+    abort_err: Option<RedDBError>,
+}
+
+impl<'a> SeqScanGuard<'a> {
+    fn new(cancel: &'a QueryCancellationHandle, budget_active: bool) -> Self {
+        Self {
+            cancel,
+            budget_active,
+            scanned: 0,
+            bail: false,
+            abort_err: None,
+        }
+    }
+
+    fn step(
+        &mut self,
+        at_limit: bool,
+        run: impl FnOnce() -> Result<bool, Option<RedDBError>>,
+    ) -> bool {
+        if at_limit {
+            return false;
+        }
+        if self.budget_active {
+            if let Err(err) = function_budget::charge(1) {
+                self.abort_err = Some(err);
+                return false;
+            }
+        }
+        if self.cancel.is_active() && (self.scanned & 255) == 0 {
+            if let Err(err) = self.cancel.check() {
+                self.abort_err = Some(err);
+                return false;
+            }
+        }
+        self.scanned = self.scanned.wrapping_add(1);
+        match run() {
+            Ok(keep) => keep,
+            Err(Some(err)) => {
+                self.abort_err = Some(err);
+                false
+            }
+            Err(None) => {
+                self.bail = true;
+                false
+            }
+        }
+    }
+
+    fn finish(self) -> RedDBResult<bool> {
+        if let Some(err) = self.abort_err {
+            return Err(err);
+        }
+        if self.budget_active {
+            function_budget::charge(0)?;
+        }
+        Ok(!self.bail)
+    }
+}
+
+struct DocScanCtx<'a> {
+    db: &'a RedDB,
+    manager: &'a Arc<SegmentManager>,
+    table: &'a str,
+    alias: &'a str,
+    raw_filter: Option<&'a Filter>,
+    snapshot: Option<&'a SnapshotContext>,
+    observed: Option<&'a DocumentScanCounters>,
+}
+
+impl<'a> DocScanCtx<'a> {
+    fn new(
+        db: &'a RedDB,
+        manager: &'a Arc<SegmentManager>,
+        table: &'a str,
+        alias: &'a str,
+        raw_filter: Option<&'a Filter>,
+        snapshot: Option<&'a SnapshotContext>,
+        observed: Option<&'a DocumentScanCounters>,
+    ) -> Self {
+        Self {
+            db,
+            manager,
+            table,
+            alias,
+            raw_filter,
+            snapshot,
+            observed,
+        }
+    }
+
+    fn finish_scan<A>(
+        &self,
+        ok: bool,
+        metrics: BorrowedDocumentScanMetrics,
+        accs: Vec<A>,
+    ) -> Option<Vec<A>> {
+        if !ok {
+            return None;
+        }
+        record_completed_scan(metrics, self.observed);
+        Some(accs)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn run_resident_parallel<A, FMake, FEval>(
+        &self,
+        workers: usize,
+        cancel: &QueryCancellationHandle,
+        make_acc: &FMake,
+        eval_resident: &FEval,
+    ) -> RedDBResult<Option<Option<Vec<A>>>>
+    where
+        A: Send,
+        FMake: Fn() -> A + Sync,
+        FEval: Fn(
+                &mut A,
+                usize,
+                &UnifiedEntity,
+                &mut BorrowedDocumentScanMetrics,
+            ) -> Result<bool, Option<RedDBError>>
+            + Sync,
+    {
+        let seg_ids = self.manager.segment_ids();
+        if seg_ids.len() == 1 {
+            let only_seg_id = seg_ids[0];
+            let abort = ParallelAbort::new(cancel);
+            let (abort_ref, snapshot) = (&abort, self.snapshot);
+            let out = self.manager.with_growing_read(|seg| {
+                if seg.id() != only_seg_id || !seg.state().is_writable() {
+                    return None;
+                }
+                let mut rows: Vec<&UnifiedEntity> = Vec::with_capacity(seg.live_entity_count());
+                rows.extend(UnifiedSegment::iter(seg));
+                let active = workers
+                    .min(rows.len().div_ceil(RESIDENT_DOC_MORSEL_ROWS))
+                    .max(1);
+                let next_chunk = AtomicUsize::new(0);
+                let (next_ref, slice) = (&next_chunk, rows.as_slice());
+                let run_worker = || -> (A, BorrowedDocumentScanMetrics) {
+                    let (mut acc, mut local_m, mut scanned) =
+                        (make_acc(), BorrowedDocumentScanMetrics::default(), 0u32);
+                    while !abort_ref.is_bailed() {
+                        let cidx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                        let start = cidx.saturating_mul(RESIDENT_DOC_MORSEL_ROWS);
+                        if start >= slice.len() {
+                            break;
                         }
-                        return Ok(None);
+                        let end = (start + RESIDENT_DOC_MORSEL_ROWS).min(slice.len());
+                        for &entity in &slice[start..end] {
+                            if !abort_ref.step_eval(&mut scanned, || {
+                                if !SegmentManager::scan_entity_visible(snapshot, entity) {
+                                    local_m.invisible_rows += 1;
+                                    Ok(true)
+                                } else {
+                                    eval_resident(&mut acc, cidx, entity, &mut local_m)
+                                }
+                            }) {
+                                break;
+                            }
+                        }
                     }
-                    Ok(FilterVerdict::True) => {}
-                    Ok(FilterVerdict::BailSecret) | Err(_) => return Err(()),
+                    (acc, local_m)
+                };
+                let outs = if active >= 2 {
+                    std::thread::scope(|scope| {
+                        let hs: Vec<_> = (1..active).map(|_| scope.spawn(run_worker)).collect();
+                        let mut v = Vec::with_capacity(active);
+                        v.push(run_worker());
+                        for h in hs {
+                            v.push(h.join().expect("resident doc scan worker"));
+                        }
+                        v
+                    })
+                } else {
+                    vec![run_worker()]
+                };
+                let mut total_m = BorrowedDocumentScanMetrics {
+                    workers_used: active,
+                    ..Default::default()
+                };
+                let mut accs = Vec::with_capacity(outs.len());
+                for (acc, m) in outs {
+                    total_m.merge_from(m);
+                    accs.push(acc);
+                }
+                Some((accs, total_m))
+            });
+            if let Some(Some((accs, metrics))) = out {
+                if !self.manager.has_backing() {
+                    return Ok(Some(self.finish_scan(abort.finish()?, metrics, accs)));
                 }
             }
-            match materialize_borrowed_document_record(
-                doc,
-                table_name,
-                proj_root_strs.as_deref(),
-                body_slots,
-                projection,
-                observed.as_ref(),
-            ) {
-                Ok(Some(rec)) => {
-                    if let Some(counts) = &observed {
-                        counts.materialized.fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    Ok(Some(rec))
-                }
-                Ok(None) | Err(_) => Err(()),
+        } else if !seg_ids.is_empty() {
+            let abort = ParallelAbort::new(cancel);
+            let abort_ref = &abort;
+            let (accs, mut metrics, _) = self.manager.scan_fold_parallel_mut(
+                self.snapshot,
+                || {
+                    (
+                        vec![make_acc()],
+                        BorrowedDocumentScanMetrics::default(),
+                        0u32,
+                    )
+                },
+                |(accs, local_m, scanned), entity| {
+                    abort_ref
+                        .step_eval(scanned, || eval_resident(&mut accs[0], 0, entity, local_m));
+                },
+                |(mut a_accs, mut a_m, a_s), (mut b_accs, b_m, b_s)| {
+                    a_accs.append(&mut b_accs);
+                    a_m.merge_from(b_m);
+                    (a_accs, a_m, a_s.wrapping_add(b_s))
+                },
+            );
+            if !self.manager.has_backing() {
+                metrics.workers_used = workers.min(seg_ids.len()).max(1);
+                return Ok(Some(self.finish_scan(abort.finish()?, metrics, accs)));
             }
-        };
-    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
-    let eval_entity_fallback =
-        |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
-            if let Some(counts) = &observed {
-                counts.used_fallback.store(true, AtomicOrdering::Relaxed);
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_scan<A, FMake, FAtLimit, FBorrowed, FFallbackRec>(
+        &self,
+        secret_cols: Option<&[String]>,
+        allow_resident_par: bool,
+        allow_paged_par: bool,
+        make_acc: FMake,
+        at_limit: FAtLimit,
+        on_borrowed: FBorrowed,
+        on_fallback_record: FFallbackRec,
+    ) -> RedDBResult<Option<Vec<A>>>
+    where
+        A: Send,
+        FMake: Fn() -> A + Sync,
+        FAtLimit: Fn(&A) -> bool,
+        FBorrowed: Fn(&mut A, usize, &BorrowedDocumentEnvelope<'_>) -> Result<bool, Option<RedDBError>>
+            + Sync,
+        FFallbackRec: Fn(&mut A, usize, &UnifiedEntity, UnifiedRecord) -> Result<bool, Option<RedDBError>>
+            + Sync,
+    {
+        let cancel = QueryCancellationHandle::capture();
+        cancel.check()?;
+        let budget_active = function_budget::active();
+        if budget_active {
+            function_budget::charge(0)?;
+        }
+        let workers = resolve_doc_scan_workers(self.db, self.manager);
+        let can_parallel = !cfg!(target_family = "wasm")
+            && !function_budget::stored_function_active()
+            && workers > 1
+            && self
+                .snapshot
+                .is_none_or(|c| c.serializable_reader.is_none());
+        let _ = (can_parallel, allow_resident_par, allow_paged_par);
+
+        let (make_acc, on_borrowed, on_fallback_record) =
+            (&make_acc, &on_borrowed, &on_fallback_record);
+        let stored = StoredRows::of(self.db, self.table);
+        let stored_ref = &stored;
+
+        let eval_fallback = |acc: &mut A,
+                             cidx: usize,
+                             entity: &UnifiedEntity|
+         -> Result<bool, Option<RedDBError>> {
+            if let Some(c) = self.observed {
+                c.used_fallback.store(true, AtomicOrdering::Relaxed);
             }
-            let prepared = stored.read(entity);
+            let prepared = stored_ref.read(entity);
             let entity = prepared.as_ref();
             if matches!(prepared, std::borrow::Cow::Owned(_)) {
                 match borrow_resident_document_envelope(entity) {
-                    ResidentDocBorrow::Document(doc) => {
-                        return eval_borrowed_select(&doc).map_err(|()| None);
-                    }
-                    ResidentDocBorrow::ModerationHidden => return Ok(None),
+                    ResidentDocBorrow::Document(doc) => return on_borrowed(acc, cidx, &doc),
+                    ResidentDocBorrow::ModerationHidden => return Ok(true),
                     ResidentDocBorrow::NeedFullDecode => {}
                 }
             }
             let Some(record) = runtime_table_record_from_entity_ref(entity) else {
-                return Ok(None);
+                return Ok(true);
             };
-            if let Some(counts) = &observed {
-                counts.entity_rows.fetch_add(1, AtomicOrdering::Relaxed);
+            if let Some(c) = self.observed {
+                c.entity_rows.fetch_add(1, AtomicOrdering::Relaxed);
             }
             crate::bail_if!(
-                entity_record_contains_secret_on_cols(&record, projected_roots),
+                entity_record_contains_secret_on_cols(&record, secret_cols),
                 None
             );
-            if let Some(f) = raw_filter {
+            if let Some(f) = self.raw_filter {
                 match evaluate_runtime_filter_result_with_db(
-                    Some(db),
+                    Some(self.db),
                     &record,
                     f,
-                    Some(table_name),
-                    Some(table_alias),
+                    Some(self.table),
+                    Some(self.alias),
                 ) {
                     Ok(true) => {}
-                    Ok(false) => return Ok(None),
+                    Ok(false) => return Ok(true),
                     Err(err) => return Err(Some(err)),
                 }
             }
-            let out_rec = match projected_roots {
-                Some(cols) if body_slots.is_empty() && !cols.is_empty() => {
-                    let mut proj = reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
-                        entity,
-                        cols,
-                    )
-                    .unwrap_or(record);
-                    proj.remove_column("body");
-                    proj
-                }
-                _ => record,
-            };
-            Ok(Some(out_rec))
+            on_fallback_record(acc, cidx, entity, record)
         };
-    let eval_resident_entity = |entity: &UnifiedEntity,
-                                metrics: &mut BorrowedDocumentScanMetrics|
-     -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
-        match borrow_resident_document_envelope(entity) {
-            ResidentDocBorrow::Document(doc) => {
-                metrics.overlay_rows += 1;
-                metrics.borrowed_rows += 1;
-                eval_borrowed_select(&doc).map_err(|()| None)
-            }
-            ResidentDocBorrow::ModerationHidden => {
-                metrics.moderation_hidden_rows += 1;
-                Ok(None)
-            }
-            ResidentDocBorrow::NeedFullDecode => {
-                metrics.overlay_rows += 1;
-                metrics.fallback_entity_rows += 1;
-                eval_entity_fallback(entity)
-            }
-        }
-    };
-    if !manager.has_backing() {
-        #[cfg(not(target_family = "wasm"))]
-        if use_parallel {
-            let seg_ids = manager.segment_ids();
-            if seg_ids.len() == 1 {
-                let only_seg_id = seg_ids[0];
-                let bail_flag = AtomicBool::new(false);
-                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
-                    parking_lot::Mutex::new(None);
-                let cancel_ref = &cancel;
-                let bail_ref = &bail_flag;
-                let cancel_err_ref = &cancel_err;
+        let eval_fallback = &eval_fallback;
 
-                let resident_out = manager.with_growing_read(|seg| {
-                    if seg.id() != only_seg_id || !seg.state().is_writable() {
-                        return None;
-                    }
-                    let mut rows: Vec<&UnifiedEntity> = Vec::with_capacity(seg.live_entity_count());
-                    rows.extend(UnifiedSegment::iter(seg));
-                    let total_chunks = rows.len().div_ceil(RESIDENT_DOC_MORSEL_ROWS);
-                    let active_workers = workers.min(total_chunks).max(1);
-                    let next_chunk = AtomicUsize::new(0);
-                    let next_chunk_ref = &next_chunk;
-                    let rows_slice = rows.as_slice();
-
-                    let run_worker = || -> (WorkerSelectAcc, BorrowedDocumentScanMetrics) {
-                        let mut acc = WorkerSelectAcc::new();
-                        let mut local_metrics = BorrowedDocumentScanMetrics::default();
-                        loop {
-                            if bail_ref.load(AtomicOrdering::Acquire) {
-                                break;
-                            }
-                            let chunk_idx = next_chunk_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                            let start = chunk_idx.saturating_mul(RESIDENT_DOC_MORSEL_ROWS);
-                            if start >= rows_slice.len() {
-                                break;
-                            }
-                            let end = (start + RESIDENT_DOC_MORSEL_ROWS).min(rows_slice.len());
-                            for &entity in &rows_slice[start..end] {
-                                if bail_ref.load(AtomicOrdering::Acquire) {
-                                    break;
-                                }
-                                if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
-                                    if let Err(err) = cancel_ref.check() {
-                                        let mut slot = cancel_err_ref.lock();
-                                        if slot.is_none() {
-                                            *slot = Some(err);
-                                        }
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        break;
-                                    }
-                                }
-                                acc.scanned = acc.scanned.wrapping_add(1);
-                                if !SegmentManager::scan_entity_visible(snapshot, entity) {
-                                    local_metrics.invisible_rows += 1;
-                                    continue;
-                                }
-                                match eval_resident_entity(entity, &mut local_metrics) {
-                                    Ok(Some(rec)) => acc.push(chunk_idx, rec),
-                                    Ok(None) => {}
-                                    Err(Some(err)) => {
-                                        let mut slot = cancel_err_ref.lock();
-                                        if slot.is_none() {
-                                            *slot = Some(err);
-                                        }
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        break;
-                                    }
-                                    Err(None) => {
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        (acc, local_metrics)
-                    };
-
-                    let worker_outputs = if active_workers >= 2 {
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(active_workers - 1);
-                            for _ in 1..active_workers {
-                                handles.push(scope.spawn(run_worker));
-                            }
-                            let caller_out = run_worker();
-                            let mut outs = Vec::with_capacity(active_workers);
-                            outs.push(caller_out);
-                            for handle in handles {
-                                outs.push(handle.join().expect("resident doc select worker"));
-                            }
-                            outs
-                        })
-                    } else {
-                        vec![run_worker()]
-                    };
-
-                    let mut total_metrics = BorrowedDocumentScanMetrics {
-                        workers_used: active_workers,
-                        ..Default::default()
-                    };
-                    let mut accs = Vec::with_capacity(worker_outputs.len());
-                    for (acc, local_m) in worker_outputs {
-                        total_metrics.merge_from(local_m);
-                        accs.push(acc);
-                    }
-                    Some((accs, total_metrics))
-                });
-
-                if let Some(Some((worker_accs, metrics))) = resident_out {
-                    if !manager.has_backing() {
-                        if let Some(err) = cancel_err.into_inner() {
-                            return Err(err);
-                        }
-                        if bail_flag.load(AtomicOrdering::Acquire) {
-                            return Ok(None);
-                        }
-                        record_completed_scan(metrics, observed.as_ref());
-                        return Ok(Some(flatten_worker_select_chunks(worker_accs)));
-                    }
+        let eval_resident = |acc: &mut A,
+                             cidx: usize,
+                             entity: &UnifiedEntity,
+                             m: &mut BorrowedDocumentScanMetrics|
+         -> Result<bool, Option<RedDBError>> {
+            match borrow_resident_document_envelope(entity) {
+                ResidentDocBorrow::Document(doc) => {
+                    m.overlay_rows += 1;
+                    m.borrowed_rows += 1;
+                    on_borrowed(acc, cidx, &doc)
                 }
-            } else if !seg_ids.is_empty() {
-                let bail_flag = AtomicBool::new(false);
-                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
-                    parking_lot::Mutex::new(None);
-                let cancel_ref = &cancel;
-                let bail_ref = &bail_flag;
-                let cancel_err_ref = &cancel_err;
-
-                let (records, mut metrics, _) = manager.scan_fold_parallel_mut(
-                    snapshot,
-                    || {
-                        (
-                            Vec::<UnifiedRecord>::new(),
-                            BorrowedDocumentScanMetrics::default(),
-                            0u32,
-                        )
-                    },
-                    |(recs, local_metrics, scanned), entity| {
-                        if bail_ref.load(AtomicOrdering::Acquire) {
-                            return;
-                        }
-                        if cancel_ref.is_active() && (*scanned & 255) == 0 {
-                            if let Err(err) = cancel_ref.check() {
-                                let mut slot = cancel_err_ref.lock();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                bail_ref.store(true, AtomicOrdering::Release);
-                                return;
-                            }
-                        }
-                        *scanned = scanned.wrapping_add(1);
-                        match eval_resident_entity(entity, local_metrics) {
-                            Ok(Some(rec)) => recs.push(rec),
-                            Ok(None) => {}
-                            Err(Some(err)) => {
-                                let mut slot = cancel_err_ref.lock();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                bail_ref.store(true, AtomicOrdering::Release);
-                            }
-                            Err(None) => {
-                                bail_ref.store(true, AtomicOrdering::Release);
-                            }
-                        }
-                    },
-                    |(mut a_recs, mut a_m, a_s), (mut b_recs, b_m, b_s)| {
-                        a_recs.append(&mut b_recs);
-                        a_m.merge_from(b_m);
-                        (a_recs, a_m, a_s.wrapping_add(b_s))
-                    },
-                );
-
-                if !manager.has_backing() {
-                    if let Some(err) = cancel_err.into_inner() {
-                        return Err(err);
-                    }
-                    if bail_flag.load(AtomicOrdering::Acquire) {
-                        return Ok(None);
-                    }
-                    metrics.workers_used = workers.min(seg_ids.len()).max(1);
-                    record_completed_scan(metrics, observed.as_ref());
-                    return Ok(Some(records));
+                ResidentDocBorrow::ModerationHidden => {
+                    m.moderation_hidden_rows += 1;
+                    Ok(true)
+                }
+                ResidentDocBorrow::NeedFullDecode => {
+                    m.overlay_rows += 1;
+                    m.fallback_entity_rows += 1;
+                    eval_fallback(acc, cidx, entity)
                 }
             }
-        }
-        if !manager.has_backing() {
-            let mut records: Vec<UnifiedRecord> = Vec::new();
-            let mut metrics = BorrowedDocumentScanMetrics {
-                workers_used: 1,
-                ..Default::default()
-            };
-            let mut bail = false;
-            let mut abort_err: Option<RedDBError> = None;
-            let mut scanned = 0u32;
+        };
+        let eval_resident = &eval_resident;
 
-            manager.scan_for_each(snapshot, |entity| {
-                if records.len() >= limit {
-                    return false;
-                }
-                if budget_active {
-                    if let Err(err) = crate::runtime::function_budget::charge(1) {
-                        abort_err = Some(err);
-                        return false;
-                    }
-                }
-                if cancel.is_active() && (scanned & 255) == 0 {
-                    if let Err(err) = cancel.check() {
-                        abort_err = Some(err);
-                        return false;
-                    }
-                }
-                scanned = scanned.wrapping_add(1);
-                match eval_resident_entity(entity, &mut metrics) {
-                    Ok(Some(rec)) => {
-                        records.push(rec);
-                        records.len() < limit
-                    }
-                    Ok(None) => true,
-                    Err(Some(err)) => {
-                        abort_err = Some(err);
-                        false
-                    }
-                    Err(None) => {
-                        bail = true;
-                        false
-                    }
-                }
-            });
-
-            if !manager.has_backing() {
-                if let Some(err) = abort_err {
-                    return Err(err);
-                }
-                if budget_active {
-                    crate::runtime::function_budget::charge(0)?;
-                }
-                if bail {
-                    return Ok(None);
-                }
-                record_completed_scan(metrics, observed.as_ref());
-                return Ok(Some(records));
-            }
-        }
-        if let Some(counts) = &observed {
-            counts.discard_resident_attempt();
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    if use_parallel {
-        let bail_flag = AtomicBool::new(false);
-        let cancel_err: parking_lot::Mutex<Option<RedDBError>> = parking_lot::Mutex::new(None);
-        let cancel_ref = &cancel;
-        let bail_ref = &bail_flag;
-        let cancel_err_ref = &cancel_err;
-
-        let (worker_accs, metrics) = manager
-            .try_scan_borrowed_documents_parallel(
-                snapshot,
-                usize::MAX,
-                workers,
-                DOC_MORSEL_LEAVES,
-                WorkerSelectAcc::new,
-                |acc, chunk_idx, item| {
-                    if bail_ref.load(AtomicOrdering::Acquire) {
-                        return false;
-                    }
-                    if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
-                        if let Err(err) = cancel_ref.check() {
-                            let mut slot = cancel_err_ref.lock();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            bail_ref.store(true, AtomicOrdering::Release);
-                            return false;
-                        }
-                    }
-                    acc.scanned = acc.scanned.wrapping_add(1);
-
-                    match item {
-                        BorrowedDocumentScanItem::Borrowed(doc) => {
-                            match eval_borrowed_select(&doc) {
-                                Ok(Some(rec)) => {
-                                    acc.push(chunk_idx, rec);
-                                    true
-                                }
-                                Ok(None) => true,
-                                Err(()) => {
-                                    bail_ref.store(true, AtomicOrdering::Release);
-                                    false
-                                }
-                            }
-                        }
-                        BorrowedDocumentScanItem::Entity(entity) => {
-                            if !db.entity_visible_in_collection_at_read(table_name, manager, entity)
-                            {
-                                return true;
-                            }
-                            match borrow_resident_document_envelope(entity) {
-                                ResidentDocBorrow::Document(doc) => {
-                                    match eval_borrowed_select(&doc) {
-                                        Ok(Some(rec)) => {
-                                            acc.push(chunk_idx, rec);
-                                            true
-                                        }
-                                        Ok(None) => true,
-                                        Err(()) => {
-                                            bail_ref.store(true, AtomicOrdering::Release);
-                                            false
-                                        }
-                                    }
-                                }
-                                ResidentDocBorrow::ModerationHidden => true,
-                                ResidentDocBorrow::NeedFullDecode => {
-                                    match eval_entity_fallback(entity) {
-                                        Ok(Some(rec)) => {
-                                            acc.push(chunk_idx, rec);
-                                            true
-                                        }
-                                        Ok(None) => true,
-                                        Err(Some(err)) => {
-                                            let mut slot = cancel_err_ref.lock();
-                                            if slot.is_none() {
-                                                *slot = Some(err);
-                                            }
-                                            bail_ref.store(true, AtomicOrdering::Release);
-                                            false
-                                        }
-                                        Err(None) => {
-                                            bail_ref.store(true, AtomicOrdering::Release);
-                                            false
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-            )
-            .map_err(RedDBError::from)?;
-
-        if let Some(err) = cancel_err.into_inner() {
-            return Err(err);
-        }
-        if bail_flag.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        cancel.check()?;
-        record_completed_scan(metrics, observed.as_ref());
-        return Ok(Some(flatten_worker_select_chunks(worker_accs)));
-    }
-    let mut records: Vec<UnifiedRecord> = Vec::new();
-    let mut bail = false;
-    let mut abort_err: Option<RedDBError> = None;
-    let mut scanned = 0u32;
-
-    let metrics = manager
-        .try_scan_borrowed_documents(snapshot, usize::MAX, |item| {
-            if records.len() >= limit {
-                return false;
-            }
-            if budget_active {
-                if let Err(err) = crate::runtime::function_budget::charge(1) {
-                    abort_err = Some(err);
-                    return false;
-                }
-            }
-            if cancel.is_active() && (scanned & 255) == 0 {
-                if let Err(err) = cancel.check() {
-                    abort_err = Some(err);
-                    return false;
-                }
-            }
-            scanned = scanned.wrapping_add(1);
-
+        let eval_paged = |acc: &mut A,
+                          cidx: usize,
+                          item: BorrowedDocumentScanItem<'_>|
+         -> Result<bool, Option<RedDBError>> {
             match item {
-                BorrowedDocumentScanItem::Borrowed(doc) => match eval_borrowed_select(&doc) {
-                    Ok(Some(rec)) => {
-                        records.push(rec);
-                        records.len() < limit
-                    }
-                    Ok(None) => true,
-                    Err(()) => {
-                        bail = true;
-                        false
-                    }
-                },
+                BorrowedDocumentScanItem::Borrowed(doc) => on_borrowed(acc, cidx, &doc),
                 BorrowedDocumentScanItem::Entity(entity) => {
-                    if !db.entity_visible_in_collection_at_read(table_name, manager, entity) {
-                        return true;
+                    if !self.db.entity_visible_in_collection_at_read(
+                        self.table,
+                        self.manager,
+                        entity,
+                    ) {
+                        return Ok(true);
                     }
                     match borrow_resident_document_envelope(entity) {
-                        ResidentDocBorrow::Document(doc) => match eval_borrowed_select(&doc) {
-                            Ok(Some(rec)) => {
-                                records.push(rec);
-                                records.len() < limit
-                            }
-                            Ok(None) => true,
-                            Err(()) => {
-                                bail = true;
-                                false
-                            }
-                        },
-                        ResidentDocBorrow::ModerationHidden => true,
-                        ResidentDocBorrow::NeedFullDecode => match eval_entity_fallback(entity) {
-                            Ok(Some(rec)) => {
-                                records.push(rec);
-                                records.len() < limit
-                            }
-                            Ok(None) => true,
-                            Err(Some(err)) => {
-                                abort_err = Some(err);
-                                false
-                            }
-                            Err(None) => {
-                                bail = true;
-                                false
-                            }
-                        },
+                        ResidentDocBorrow::Document(doc) => on_borrowed(acc, cidx, &doc),
+                        ResidentDocBorrow::ModerationHidden => Ok(true),
+                        ResidentDocBorrow::NeedFullDecode => eval_fallback(acc, cidx, entity),
                     }
                 }
             }
-        })
-        .map_err(RedDBError::from)?;
+        };
 
-    if let Some(err) = abort_err {
-        return Err(err);
+        if !self.manager.has_backing() {
+            #[cfg(not(target_family = "wasm"))]
+            if can_parallel && allow_resident_par && !budget_active {
+                if let Some(done) =
+                    self.run_resident_parallel(workers, &cancel, make_acc, eval_resident)?
+                {
+                    return Ok(done);
+                }
+            }
+            if !self.manager.has_backing() {
+                let mut acc = make_acc();
+                let mut metrics = BorrowedDocumentScanMetrics {
+                    workers_used: 1,
+                    ..Default::default()
+                };
+                let mut guard = SeqScanGuard::new(&cancel, budget_active);
+                self.manager.scan_for_each(self.snapshot, |entity| {
+                    guard.step(at_limit(&acc), || {
+                        eval_resident(&mut acc, 0, entity, &mut metrics)
+                    })
+                });
+                if !self.manager.has_backing() {
+                    return Ok(self.finish_scan(guard.finish()?, metrics, vec![acc]));
+                }
+            }
+            if let Some(c) = self.observed {
+                c.discard_resident_attempt();
+            }
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if can_parallel && allow_paged_par {
+            let abort = ParallelAbort::new(&cancel);
+            let abort_ref = &abort;
+            let (worker_accs, metrics) = self
+                .manager
+                .try_scan_borrowed_documents_parallel(
+                    self.snapshot,
+                    usize::MAX,
+                    workers,
+                    DOC_MORSEL_LEAVES,
+                    || (make_acc(), 0u32),
+                    |(acc, scanned), cidx, item| {
+                        abort_ref.step_eval(scanned, || eval_paged(acc, cidx, item))
+                    },
+                )
+                .map_err(RedDBError::from)?;
+            if !abort.finish()? {
+                return Ok(None);
+            }
+            cancel.check()?;
+            let accs = worker_accs.into_iter().map(|(acc, _)| acc).collect();
+            return Ok(self.finish_scan(true, metrics, accs));
+        }
+
+        let mut acc = make_acc();
+        let mut guard = SeqScanGuard::new(&cancel, budget_active);
+        let metrics = self
+            .manager
+            .try_scan_borrowed_documents(self.snapshot, usize::MAX, |item| {
+                guard.step(at_limit(&acc), || eval_paged(&mut acc, 0, item))
+            })
+            .map_err(RedDBError::from)?;
+        Ok(self.finish_scan(guard.finish()?, metrics, vec![acc]))
     }
-    if budget_active {
-        crate::runtime::function_budget::charge(0)?;
+
+    fn select_core(
+        &self,
+        compiled_filter: Option<&DocFilterNode>,
+        filter_roots: &DocRootRegistry,
+        projected_roots: Option<&[String]>,
+        body_slots: &[usize],
+        projection: Option<&DirectDocProjection>,
+        limit: usize,
+    ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+        let plan = DocSelectPlan {
+            table: self.table,
+            compiled_filter,
+            filter_roots: filter_roots.as_str_slice(),
+            proj_roots: projected_roots.map(|cols| cols.iter().map(String::as_str).collect()),
+            raw_proj_roots: projected_roots,
+            body_slots,
+            projection,
+            limit,
+            observed: self.observed,
+        };
+        let Some(accs) = self.run_scan(
+            projected_roots,
+            limit == usize::MAX,
+            limit == usize::MAX,
+            WorkerSelectAcc::default,
+            |acc| acc.len >= limit,
+            |acc, cidx, doc| plan.eval_borrowed(acc, cidx, doc),
+            |acc, cidx, entity, rec| plan.eval_fallback(acc, cidx, entity, rec),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(flatten_worker_select_chunks(accs)))
     }
-    if bail {
-        return Ok(None);
+}
+
+struct DocSelectPlan<'a> {
+    table: &'a str,
+    compiled_filter: Option<&'a DocFilterNode>,
+    filter_roots: Vec<&'a str>,
+    proj_roots: Option<Vec<&'a str>>,
+    raw_proj_roots: Option<&'a [String]>,
+    body_slots: &'a [usize],
+    projection: Option<&'a DirectDocProjection>,
+    limit: usize,
+    observed: Option<&'a DocumentScanCounters>,
+}
+
+impl<'a> DocSelectPlan<'a> {
+    fn eval_borrowed(
+        &self,
+        acc: &mut WorkerSelectAcc,
+        cidx: usize,
+        doc: &BorrowedDocumentEnvelope<'_>,
+    ) -> Result<bool, Option<RedDBError>> {
+        if let Some(cf) = self.compiled_filter {
+            let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
+            crate::bail_if!(
+                resolve_field_offsets_last_wins(doc.body, None, &self.filter_roots, &mut offsets)
+                    .is_err(),
+                None
+            );
+            if !cf.matches_doc(doc, &offsets, self.table, self.observed)? {
+                return Ok(true);
+            }
+        }
+        match materialize_borrowed_document_record(
+            doc,
+            self.table,
+            self.proj_roots.as_deref(),
+            self.body_slots,
+            self.projection,
+            self.observed,
+        ) {
+            Ok(Some(rec)) => {
+                if let Some(c) = self.observed {
+                    c.materialized.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                acc.push(cidx, rec);
+                Ok(acc.len < self.limit)
+            }
+            Ok(None) | Err(_) => Err(None),
+        }
     }
-    record_completed_scan(metrics, observed.as_ref());
-    Ok(Some(records))
+
+    fn eval_fallback(
+        &self,
+        acc: &mut WorkerSelectAcc,
+        cidx: usize,
+        entity: &UnifiedEntity,
+        record: UnifiedRecord,
+    ) -> Result<bool, Option<RedDBError>> {
+        let out = match self.raw_proj_roots {
+            Some(cols) if self.body_slots.is_empty() && !cols.is_empty() => {
+                let mut proj =
+                    reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
+                        entity, cols,
+                    )
+                    .unwrap_or(record);
+                proj.remove_column("body");
+                proj
+            }
+            _ => record,
+        };
+        acc.push(cidx, out);
+        Ok(acc.len < self.limit)
+    }
 }
 
 #[derive(Debug, Clone)]
 enum DocAggOp {
-    CountOnly {
-        slot_idx: usize,
-        field: DocFieldSource,
-    },
-    SumCount {
-        slot_idx: usize,
-        field: DocFieldSource,
-    },
-    SumCountSq {
-        slot_idx: usize,
-        field: DocFieldSource,
-    },
-    MinMax {
-        slot: ProjSlot,
-        field: DocFieldSource,
-    },
+    CountOnly(usize, DocFieldSource),
+    SumCount(usize, bool, DocFieldSource),
+    MinMax(ProjSlot, DocFieldSource),
+}
+
+impl DocAggOp {
+    fn field(&self) -> &DocFieldSource {
+        match self {
+            Self::CountOnly(_, f) | Self::SumCount(_, _, f) | Self::MinMax(_, f) => f,
+        }
+    }
 }
 
 pub(super) enum PagedDocumentAggOutcome {
@@ -2627,21 +2405,59 @@ pub(super) enum PagedDocumentAggOutcome {
     Fallback,
 }
 
-struct WorkerDocAggTable<'p> {
+struct GroupStore<'p> {
     agg_plan: &'p CompiledAggPlan,
+    max_groups: usize,
+    groups: Vec<(Vec<Value>, SlottedAggState)>,
+}
+
+impl<'p> GroupStore<'p> {
+    fn alloc(&mut self, values: Vec<Value>) -> Option<usize> {
+        if self.groups.len() >= self.max_groups {
+            return None;
+        }
+        let idx = self.groups.len();
+        self.groups
+            .push((values, SlottedAggState::new(self.agg_plan)));
+        Some(idx)
+    }
+
+    fn opt(&mut self, slot: &mut Option<usize>, val: Value) -> Option<usize> {
+        if let Some(idx) = *slot {
+            return Some(idx);
+        }
+        let idx = self.alloc(vec![val])?;
+        *slot = Some(idx);
+        Some(idx)
+    }
+
+    fn map<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
+        &mut self,
+        map: &mut HashMap<K, usize, S>,
+        key: K,
+        vals: Vec<Value>,
+    ) -> Option<usize> {
+        if let Some(&idx) = map.get(&key) {
+            return Some(idx);
+        }
+        let idx = self.alloc(vals)?;
+        map.insert(key, idx);
+        Some(idx)
+    }
+}
+
+struct WorkerDocAggTable<'p> {
+    store: GroupStore<'p>,
     scalar_count: bool,
     group_count: usize,
-    max_groups: usize,
     matched_count: u64,
     scalar_state: SlottedAggState,
-    groups: Vec<(Vec<Value>, SlottedAggState)>,
     null_idx: Option<usize>,
     bool_idx: [Option<usize>; 2],
     int_idx: FastHashMap<i64, usize>,
     uint_idx: FastHashMap<u64, usize>,
     str_idx: FastHashMap<Arc<str>, usize>,
     key_idx: HashMap<AggregateGroupKey, usize>,
-    scanned: u32,
 }
 
 impl<'p> WorkerDocAggTable<'p> {
@@ -2651,144 +2467,75 @@ impl<'p> WorkerDocAggTable<'p> {
         group_count: usize,
         max_groups: usize,
     ) -> Self {
-        let scalar_state = SlottedAggState::new(agg_plan);
         Self {
-            agg_plan,
+            store: GroupStore {
+                agg_plan,
+                max_groups,
+                groups: Vec::new(),
+            },
             scalar_count,
             group_count,
-            max_groups,
             matched_count: 0,
-            scalar_state,
-            groups: Vec::new(),
+            scalar_state: SlottedAggState::new(agg_plan),
             null_idx: None,
             bool_idx: [None, None],
             int_idx: FastHashMap::default(),
             uint_idx: FastHashMap::default(),
             str_idx: FastHashMap::default(),
             key_idx: HashMap::new(),
-            scanned: 0,
         }
     }
 
-    #[inline]
+    fn get_or_insert_text(&mut self, s: &str) -> Option<&mut SlottedAggState> {
+        let idx = match self.str_idx.get(s) {
+            Some(&idx) => idx,
+            None => {
+                let arc: Arc<str> = Arc::from(s);
+                let idx = self.store.alloc(vec![Value::Text(Arc::clone(&arc))])?;
+                self.str_idx.insert(arc, idx);
+                idx
+            }
+        };
+        Some(&mut self.store.groups[idx].1)
+    }
+
     fn get_or_insert_single_borrowed(
         &mut self,
         val: ResolvedDocValue<'_>,
         body: &[u8],
     ) -> Result<Option<&mut SlottedAggState>, DocBodyError> {
-        match val {
-            ResolvedDocValue::BailSecret => Ok(None),
-            ResolvedDocValue::Absent
-            | ResolvedDocValue::Borrowed(BorrowedDocValue::Null)
-            | ResolvedDocValue::Owned(Value::Null) => {
-                if let Some(idx) = self.null_idx {
-                    return Ok(Some(&mut self.groups[idx].1));
-                }
-                if self.groups.len() >= self.max_groups {
-                    return Ok(None);
-                }
-                let idx = self.groups.len();
-                self.null_idx = Some(idx);
-                self.groups
-                    .push((vec![Value::Null], SlottedAggState::new(self.agg_plan)));
-                Ok(Some(&mut self.groups[idx].1))
+        use BorrowedDocValue as BV;
+        use ResolvedDocValue as RV;
+        use Value as V;
+        let idx = match val {
+            RV::BailSecret => return Ok(None),
+            RV::Absent | RV::Borrowed(BV::Null) | RV::Owned(V::Null) => {
+                self.store.opt(&mut self.null_idx, V::Null)
             }
-            ResolvedDocValue::Borrowed(BorrowedDocValue::Bool(b))
-            | ResolvedDocValue::Owned(Value::Boolean(b)) => {
-                let slot = usize::from(b);
-                if let Some(idx) = self.bool_idx[slot] {
-                    return Ok(Some(&mut self.groups[idx].1));
-                }
-                if self.groups.len() >= self.max_groups {
-                    return Ok(None);
-                }
-                let idx = self.groups.len();
-                self.bool_idx[slot] = Some(idx);
-                self.groups
-                    .push((vec![Value::Boolean(b)], SlottedAggState::new(self.agg_plan)));
-                Ok(Some(&mut self.groups[idx].1))
+            RV::Borrowed(BV::Bool(b)) | RV::Owned(V::Boolean(b)) => self
+                .store
+                .opt(&mut self.bool_idx[usize::from(b)], V::Boolean(b)),
+            RV::Borrowed(BV::Integer(n) | BV::BigInt(n))
+            | RV::Owned(V::Integer(n) | V::BigInt(n)) => {
+                self.store.map(&mut self.int_idx, n, vec![V::Integer(n)])
             }
-            ResolvedDocValue::Borrowed(BorrowedDocValue::Integer(n))
-            | ResolvedDocValue::Borrowed(BorrowedDocValue::BigInt(n))
-            | ResolvedDocValue::Owned(Value::Integer(n))
-            | ResolvedDocValue::Owned(Value::BigInt(n)) => {
-                if let Some(&idx) = self.int_idx.get(&n) {
-                    return Ok(Some(&mut self.groups[idx].1));
-                }
-                if self.groups.len() >= self.max_groups {
-                    return Ok(None);
-                }
-                let idx = self.groups.len();
-                self.int_idx.insert(n, idx);
-                self.groups
-                    .push((vec![Value::Integer(n)], SlottedAggState::new(self.agg_plan)));
-                Ok(Some(&mut self.groups[idx].1))
-            }
-            ResolvedDocValue::Borrowed(BorrowedDocValue::UnsignedInteger(u))
-            | ResolvedDocValue::Owned(Value::UnsignedInteger(u)) => {
-                if let Some(&idx) = self.uint_idx.get(&u) {
-                    return Ok(Some(&mut self.groups[idx].1));
-                }
-                if self.groups.len() >= self.max_groups {
-                    return Ok(None);
-                }
-                let idx = self.groups.len();
-                self.uint_idx.insert(u, idx);
-                self.groups.push((
-                    vec![Value::UnsignedInteger(u)],
-                    SlottedAggState::new(self.agg_plan),
-                ));
-                Ok(Some(&mut self.groups[idx].1))
-            }
-            ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                if let Some(&idx) = self.str_idx.get(s) {
-                    return Ok(Some(&mut self.groups[idx].1));
-                }
-                if self.groups.len() >= self.max_groups {
-                    return Ok(None);
-                }
-                let idx = self.groups.len();
-                let arc: Arc<str> = Arc::from(s);
-                self.str_idx.insert(Arc::clone(&arc), idx);
-                self.groups
-                    .push((vec![Value::Text(arc)], SlottedAggState::new(self.agg_plan)));
-                Ok(Some(&mut self.groups[idx].1))
-            }
-            ResolvedDocValue::Owned(Value::Text(s)) => {
-                if let Some(&idx) = self.str_idx.get(s.as_ref()) {
-                    return Ok(Some(&mut self.groups[idx].1));
-                }
-                if self.groups.len() >= self.max_groups {
-                    return Ok(None);
-                }
-                let idx = self.groups.len();
-                let arc: Arc<str> = Arc::from(s.as_ref());
-                self.str_idx.insert(Arc::clone(&arc), idx);
-                self.groups
-                    .push((vec![Value::Text(arc)], SlottedAggState::new(self.agg_plan)));
-                Ok(Some(&mut self.groups[idx].1))
-            }
+            RV::Borrowed(BV::UnsignedInteger(u)) | RV::Owned(V::UnsignedInteger(u)) => self
+                .store
+                .map(&mut self.uint_idx, u, vec![V::UnsignedInteger(u)]),
+            RV::Borrowed(BV::Text(s)) => return Ok(self.get_or_insert_text(s)),
+            RV::Owned(V::Text(ref s)) => return Ok(self.get_or_insert_text(s)),
             other => {
-                let owned = other.to_owned_value(body)?.unwrap_or(Value::Null);
-                Ok(self.get_or_insert_multi(vec![owned]))
+                let owned = other.to_owned_value(body)?.unwrap_or(V::Null);
+                return Ok(self.get_or_insert_multi(vec![owned]));
             }
-        }
+        };
+        Ok(idx.map(|i| &mut self.store.groups[i].1))
     }
 
-    #[inline]
     fn get_or_insert_multi(&mut self, values: Vec<Value>) -> Option<&mut SlottedAggState> {
         let key = build_aggregate_group_key(&values);
-        if let Some(&idx) = self.key_idx.get(&key) {
-            return Some(&mut self.groups[idx].1);
-        }
-        if self.groups.len() >= self.max_groups {
-            return None;
-        }
-        let idx = self.groups.len();
-        self.key_idx.insert(key, idx);
-        self.groups
-            .push((values, SlottedAggState::new(self.agg_plan)));
-        Some(&mut self.groups[idx].1)
+        let idx = self.store.map(&mut self.key_idx, key, values)?;
+        Some(&mut self.store.groups[idx].1)
     }
 
     fn into_groups(self) -> (Vec<(Vec<Value>, SlottedAggState)>, u64) {
@@ -2796,12 +2543,222 @@ impl<'p> WorkerDocAggTable<'p> {
             return (Vec::new(), self.matched_count);
         }
         if self.group_count == 0 {
-            if self.scalar_state.count == 0 {
-                return (Vec::new(), 0);
-            }
-            return (vec![(Vec::new(), self.scalar_state)], self.matched_count);
+            return if self.scalar_state.count == 0 {
+                (Vec::new(), 0)
+            } else {
+                (vec![(Vec::new(), self.scalar_state)], self.matched_count)
+            };
         }
-        (self.groups, self.matched_count)
+        (self.store.groups, self.matched_count)
+    }
+}
+
+fn merge_worker_agg_tables(
+    worker_accs: Vec<WorkerDocAggTable<'_>>,
+    scalar_count: bool,
+    max_groups: usize,
+) -> PagedDocumentAggOutcome {
+    if worker_accs.len() == 1 {
+        let (groups, matched_count) = worker_accs.into_iter().next().unwrap().into_groups();
+        return PagedDocumentAggOutcome::Handled {
+            groups,
+            matched_count,
+        };
+    }
+    if scalar_count {
+        return PagedDocumentAggOutcome::Handled {
+            groups: Vec::new(),
+            matched_count: worker_accs.iter().map(|a| a.matched_count).sum(),
+        };
+    }
+    let mut merged: HashMap<AggregateGroupKey, (Vec<Value>, SlottedAggState)> = HashMap::new();
+    let mut total_matched = 0u64;
+    for acc in worker_accs {
+        let (part_groups, part_matched) = acc.into_groups();
+        total_matched += part_matched;
+        for (gvals, state) in part_groups {
+            let key = if gvals.is_empty() {
+                Vec::new()
+            } else {
+                build_aggregate_group_key(&gvals)
+            };
+            let cur_len = merged.len();
+            match merged.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    occ.get_mut().1.merge_with_host(&NativeAggregateHost, state);
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    if cur_len >= max_groups {
+                        return PagedDocumentAggOutcome::Fallback;
+                    }
+                    vac.insert((gvals, state));
+                }
+            }
+        }
+    }
+    PagedDocumentAggOutcome::Handled {
+        groups: merged.into_values().collect(),
+        matched_count: total_matched,
+    }
+}
+
+struct DocAggPlan<'a> {
+    db: &'a RedDB,
+    table: &'a str,
+    alias: &'a str,
+    root_strs: Vec<&'a str>,
+    compiled_filter: Option<&'a DocFilterNode>,
+    group_sources: &'a [DocFieldSource],
+    group_field_refs: &'a [FieldRef],
+    agg_ops: &'a [DocAggOp],
+    agg_fallback_fields: &'a [(ProjSlot, FieldRef)],
+    scalar_count: bool,
+    observed: Option<&'a DocumentScanCounters>,
+}
+
+impl<'a> DocAggPlan<'a> {
+    fn eval_borrowed(
+        &self,
+        acc: &mut WorkerDocAggTable<'_>,
+        doc: &BorrowedDocumentEnvelope<'_>,
+    ) -> Result<bool, Option<RedDBError>> {
+        let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
+        crate::bail_if!(
+            !self.root_strs.is_empty()
+                && resolve_field_offsets_last_wins(doc.body, None, &self.root_strs, &mut offsets)
+                    .is_err(),
+            None
+        );
+        if let Some(cf) = self.compiled_filter {
+            if !cf.matches_doc(doc, &offsets, self.table, self.observed)? {
+                return Ok(true);
+            }
+        }
+        if let Some(c) = self.observed {
+            c.aggregated.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        if self.scalar_count {
+            acc.matched_count += 1;
+            return Ok(true);
+        }
+        let state = match self.group_sources {
+            [] => &mut acc.scalar_state,
+            [only] => {
+                let gval = resolve_doc_field(only, doc, &offsets, self.table).map_err(|_| None)?;
+                acc.get_or_insert_single_borrowed(gval, doc.body)
+                    .map_err(|_| None)?
+                    .ok_or(None)?
+            }
+            many => {
+                let mut gvals = Vec::with_capacity(many.len());
+                for src in many {
+                    let r = resolve_doc_field(src, doc, &offsets, self.table).map_err(|_| None)?;
+                    crate::bail_if!(matches!(r, ResolvedDocValue::BailSecret), None);
+                    gvals.push(
+                        r.to_owned_value(doc.body)
+                            .map_err(|_| None)?
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                acc.get_or_insert_multi(gvals).ok_or(None)?
+            }
+        };
+        state.count += 1;
+        for op in self.agg_ops {
+            let resolved =
+                resolve_doc_field(op.field(), doc, &offsets, self.table).map_err(|_| None)?;
+            crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
+            match op {
+                DocAggOp::CountOnly(slot_idx, _) => {
+                    if resolved.is_non_null() {
+                        state.count_only[*slot_idx] += 1;
+                    }
+                }
+                DocAggOp::SumCount(slot_idx, with_sq, _) => {
+                    if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
+                        let n = match input {
+                            DocSumInput::Int(v) => {
+                                state.add_sum_int_sample(*slot_idx, v);
+                                v as f64
+                            }
+                            DocSumInput::Float(f) => {
+                                state.add_sum_float_sample(*slot_idx, f);
+                                f
+                            }
+                        };
+                        if *with_sq {
+                            state.sum_squares[*slot_idx] += n * n;
+                        }
+                    }
+                }
+                DocAggOp::MinMax(slot, _) => {
+                    if let Some(v) = resolved.to_owned_value(doc.body).map_err(|_| None)? {
+                        state.accumulate(&NativeAggregateHost, slot, v);
+                    }
+                }
+            }
+        }
+        acc.matched_count += 1;
+        Ok(true)
+    }
+
+    fn eval_fallback(
+        &self,
+        acc: &mut WorkerDocAggTable<'_>,
+        record: UnifiedRecord,
+    ) -> Result<bool, Option<RedDBError>> {
+        if self.scalar_count {
+            acc.matched_count += 1;
+            return Ok(true);
+        }
+        let record = with_absent_fields(
+            Some(self.db),
+            &record,
+            Some(self.table),
+            Some(self.alias),
+            |visit| {
+                for f in self
+                    .group_field_refs
+                    .iter()
+                    .chain(self.agg_fallback_fields.iter().map(|(_, f)| f))
+                {
+                    visit(f);
+                }
+            },
+        );
+        let state = match self.group_field_refs {
+            [] => &mut acc.scalar_state,
+            [only] => {
+                let v = resolve_runtime_field(&record, only, Some(self.table), Some(self.alias))
+                    .unwrap_or(Value::Null);
+                crate::bail_if!(matches!(v, Value::Secret(_)), None);
+                acc.get_or_insert_single_borrowed(ResolvedDocValue::Owned(v), &[])
+                    .map_err(|_| None)?
+                    .ok_or(None)?
+            }
+            many => {
+                let mut gvals = Vec::with_capacity(many.len());
+                for fref in many {
+                    let v =
+                        resolve_runtime_field(&record, fref, Some(self.table), Some(self.alias))
+                            .unwrap_or(Value::Null);
+                    crate::bail_if!(matches!(v, Value::Secret(_)), None);
+                    gvals.push(v);
+                }
+                acc.get_or_insert_multi(gvals).ok_or(None)?
+            }
+        };
+        state.count += 1;
+        for (slot, fref) in self.agg_fallback_fields {
+            if let Some(v) =
+                resolve_runtime_field(&record, fref, Some(self.table), Some(self.alias))
+            {
+                crate::bail_if!(matches!(v, Value::Secret(_)), None);
+                state.accumulate(&NativeAggregateHost, slot, v);
+            }
+        }
+        acc.matched_count += 1;
+        Ok(true)
     }
 }
 
@@ -2821,48 +2778,39 @@ pub(super) fn try_accumulate_paged_document_aggregate(
     max_groups: usize,
     snapshot: Option<&SnapshotContext>,
 ) -> RedDBResult<PagedDocumentAggOutcome> {
-    if !can_use_borrowed_document_scan(db, manager, query, table_name) {
-        return Ok(PagedDocumentAggOutcome::Fallback);
+    use PagedDocumentAggOutcome::Fallback;
+    if !can_use_borrowed_document_scan(db, manager, query, table_name)
+        || effective_group_by.len() > MAX_DOC_GROUP_COLS
+        || aggregate_filters.iter().any(Option::is_some)
+    {
+        return Ok(Fallback);
     }
-    if effective_group_by.len() > MAX_DOC_GROUP_COLS {
-        return Ok(PagedDocumentAggOutcome::Fallback);
-    }
-    if aggregate_filters.iter().any(Option::is_some) {
-        return Ok(PagedDocumentAggOutcome::Fallback);
-    }
-    let mut all_roots = DocRootRegistry::default();
-    let compiled_filter = match effective_filter {
-        Some(f) => match DocFilterNode::compile(f, table_name, table_alias, &mut all_roots, 0) {
-            Some(node) => Some(node),
-            None => return Ok(PagedDocumentAggOutcome::Fallback),
-        },
-        None => None,
+    let mut compiler = DocFieldCompiler::new(table_name, table_alias);
+    let Some(compiled_filter) = compiler.compile_opt_filter(effective_filter) else {
+        return Ok(Fallback);
     };
-
-    let mut group_sources: Vec<DocFieldSource> = Vec::with_capacity(effective_group_by.len());
-    let mut group_field_refs: Vec<FieldRef> = Vec::with_capacity(effective_group_by.len());
+    let mut group_sources = Vec::with_capacity(effective_group_by.len());
+    let mut group_field_refs = Vec::with_capacity(effective_group_by.len());
     for binding in effective_group_by {
         let Expr::Column { field, .. } = &binding.expression else {
-            return Ok(PagedDocumentAggOutcome::Fallback);
+            return Ok(Fallback);
         };
-        let Some(src) = classify_doc_field(field, table_name, table_alias, &mut all_roots) else {
-            return Ok(PagedDocumentAggOutcome::Fallback);
+        let Some(src) = compiler.classify(field) else {
+            return Ok(Fallback);
         };
         group_sources.push(src);
         group_field_refs.push(field.clone());
     }
 
-    let mut agg_ops: Vec<DocAggOp> = Vec::new();
-    let mut agg_fallback_fields: Vec<(ProjSlot, FieldRef)> = Vec::new();
+    let (mut agg_ops, mut agg_fallback_fields) = (Vec::new(), Vec::new());
     for (proj_idx, proj) in all_aggregate_projections.iter().enumerate() {
         let Projection::Function(func, args) = proj else {
             continue;
         };
-        let func_name = base_function_name(func);
-        if !is_aggregate_function(func_name) {
+        if !is_aggregate_function(base_function_name(func)) {
             continue;
         }
-        let Some(slot) = agg_plan.proj_slots.get(proj_idx) else {
+        let Some(&slot) = agg_plan.proj_slots.get(proj_idx) else {
             continue;
         };
         if matches!(slot, ProjSlot::CountStar | ProjSlot::Shared) {
@@ -2876,711 +2824,63 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                     column: col.clone(),
                 }
             }
-            _ => return Ok(PagedDocumentAggOutcome::Fallback),
+            _ => return Ok(Fallback),
         };
-        let Some(src) = classify_doc_field(&arg_field, table_name, table_alias, &mut all_roots)
-        else {
-            return Ok(PagedDocumentAggOutcome::Fallback);
+        let Some(src) = compiler.classify(&arg_field) else {
+            return Ok(Fallback);
         };
-        match slot {
-            ProjSlot::CountOnly(idx) => {
-                agg_ops.push(DocAggOp::CountOnly {
-                    slot_idx: *idx,
-                    field: src,
-                });
-                agg_fallback_fields.push((*slot, arg_field));
-            }
-            ProjSlot::SumCount(idx) => {
-                agg_ops.push(DocAggOp::SumCount {
-                    slot_idx: *idx,
-                    field: src,
-                });
-                agg_fallback_fields.push((*slot, arg_field));
-            }
-            ProjSlot::SumCountSq(idx) => {
-                agg_ops.push(DocAggOp::SumCountSq {
-                    slot_idx: *idx,
-                    field: src,
-                });
-                agg_fallback_fields.push((*slot, arg_field));
-            }
-            ProjSlot::Min(_) | ProjSlot::Max(_) => {
-                agg_ops.push(DocAggOp::MinMax {
-                    slot: *slot,
-                    field: src,
-                });
-                agg_fallback_fields.push((*slot, arg_field));
-            }
-            _ => return Ok(PagedDocumentAggOutcome::Fallback),
-        }
+        let op = match slot {
+            ProjSlot::CountOnly(idx) => DocAggOp::CountOnly(idx, src),
+            ProjSlot::SumCount(idx) => DocAggOp::SumCount(idx, false, src),
+            ProjSlot::SumCountSq(idx) => DocAggOp::SumCount(idx, true, src),
+            ProjSlot::Min(_) | ProjSlot::Max(_) => DocAggOp::MinMax(slot, src),
+            _ => return Ok(Fallback),
+        };
+        agg_ops.push(op);
+        agg_fallback_fields.push((slot, arg_field));
     }
 
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
-    cancel.check()?;
-    let budget_active = crate::runtime::function_budget::active();
-    if budget_active {
-        crate::runtime::function_budget::charge(0)?;
-    }
-
-    let root_strs = all_roots.as_str_slice();
     let observed = scan_metrics::active().then(DocumentScanCounters::default);
     let group_count = group_sources.len();
-    let workers = resolve_doc_scan_workers(db, manager);
-
-    let process_borrowed_doc = |acc: &mut WorkerDocAggTable<'_>,
-                                doc: &BorrowedDocumentEnvelope<'_>|
-     -> Result<bool, Option<RedDBError>> {
-        let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-        crate::bail_if!(
-            !root_strs.is_empty()
-                && resolve_field_offsets_last_wins(doc.body, None, &root_strs, &mut offsets)
-                    .is_err(),
-            None
-        );
-        if let Some(cf) = compiled_filter.as_ref() {
-            match cf.evaluate(doc, &offsets, table_name) {
-                Ok(FilterVerdict::False | FilterVerdict::Unknown) => {
-                    if let Some(counts) = &observed {
-                        counts.rejected.fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    return Ok(true);
-                }
-                Ok(FilterVerdict::True) => {}
-                Ok(FilterVerdict::BailSecret) | Err(_) => return Err(None),
-            }
-        }
-        if let Some(counts) = &observed {
-            counts.aggregated.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        if scalar_count {
-            acc.matched_count += 1;
-            return Ok(true);
-        }
-        let state: &mut SlottedAggState = if group_count == 0 {
-            &mut acc.scalar_state
-        } else if group_count == 1 {
-            let gval = resolve_doc_field(&group_sources[0], doc, &offsets, table_name)
-                .map_err(|_| None)?;
-            match acc
-                .get_or_insert_single_borrowed(gval, doc.body)
-                .map_err(|_| None)?
-            {
-                Some(st) => st,
-                None => return Err(None),
-            }
-        } else {
-            let mut gvals = Vec::with_capacity(group_count);
-            for src in &group_sources {
-                let resolved =
-                    resolve_doc_field(src, doc, &offsets, table_name).map_err(|_| None)?;
-                crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
-                let owned = resolved
-                    .to_owned_value(doc.body)
-                    .map_err(|_| None)?
-                    .unwrap_or(Value::Null);
-                gvals.push(owned);
-            }
-            match acc.get_or_insert_multi(gvals) {
-                Some(st) => st,
-                None => return Err(None),
-            }
-        };
-
-        state.count += 1;
-        for op in &agg_ops {
-            match op {
-                DocAggOp::CountOnly { slot_idx, field } => {
-                    let resolved =
-                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
-                    if resolved.is_non_null() {
-                        state.count_only[*slot_idx] += 1;
-                    }
-                }
-                DocAggOp::SumCount { slot_idx, field } => {
-                    let resolved =
-                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
-                    if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
-                        match input {
-                            DocSumInput::Int(v) => state.add_sum_int_sample(*slot_idx, v),
-                            DocSumInput::Float(f) => state.add_sum_float_sample(*slot_idx, f),
-                        }
-                    }
-                }
-                DocAggOp::SumCountSq { slot_idx, field } => {
-                    let resolved =
-                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
-                    if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
-                        let n = match input {
-                            DocSumInput::Int(v) => {
-                                state.add_sum_int_sample(*slot_idx, v);
-                                v as f64
-                            }
-                            DocSumInput::Float(f) => {
-                                state.add_sum_float_sample(*slot_idx, f);
-                                f
-                            }
-                        };
-                        state.sum_squares[*slot_idx] += n * n;
-                    }
-                }
-                DocAggOp::MinMax { slot, field } => {
-                    let resolved =
-                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
-                    crate::bail_if!(matches!(resolved, ResolvedDocValue::BailSecret), None);
-                    if let Some(v) = resolved.to_owned_value(doc.body).map_err(|_| None)? {
-                        state.accumulate(&NativeAggregateHost, slot, v);
-                    }
-                }
-            }
-        }
-        acc.matched_count += 1;
-        Ok(true)
-    };
-    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
-    let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
-                                   entity: &UnifiedEntity|
-     -> Result<bool, Option<RedDBError>> {
-        if let Some(counts) = &observed {
-            counts.used_fallback.store(true, AtomicOrdering::Relaxed);
-        }
-        let prepared = stored.read(entity);
-        let entity = prepared.as_ref();
-        if matches!(prepared, std::borrow::Cow::Owned(_)) {
-            match borrow_resident_document_envelope(entity) {
-                ResidentDocBorrow::Document(doc) => return process_borrowed_doc(acc, &doc),
-                ResidentDocBorrow::ModerationHidden => return Ok(true),
-                ResidentDocBorrow::NeedFullDecode => {}
-            }
-        }
-        let Some(record) = runtime_table_record_from_entity_ref(entity) else {
-            return Ok(true);
-        };
-        if let Some(counts) = &observed {
-            counts.entity_rows.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        crate::bail_if!(entity_record_contains_secret_on_cols(&record, None), None);
-        if let Some(f) = effective_filter {
-            match evaluate_runtime_filter_result_with_db(
-                Some(db),
-                &record,
-                f,
-                Some(table_name),
-                Some(table_alias),
-            ) {
-                Ok(true) => {}
-                Ok(false) => return Ok(true),
-                Err(err) => return Err(Some(err)),
-            }
-        }
-        if scalar_count {
-            acc.matched_count += 1;
-            return Ok(true);
-        }
-        let record = with_absent_fields(
-            Some(db),
-            &record,
-            Some(table_name),
-            Some(table_alias),
-            |visit| {
-                let aggregated = agg_fallback_fields.iter().map(|(_, field)| field);
-                for field in group_field_refs.iter().chain(aggregated) {
-                    visit(field);
-                }
-            },
-        );
-        let state = if group_count == 0 {
-            &mut acc.scalar_state
-        } else {
-            let mut gvals = Vec::with_capacity(group_count);
-            for fref in &group_field_refs {
-                let v = resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
-                    .unwrap_or(Value::Null);
-                crate::bail_if!(matches!(v, Value::Secret(_)), None);
-                gvals.push(v);
-            }
-            if gvals.len() == 1 {
-                let single = gvals.pop().unwrap_or(Value::Null);
-                match acc
-                    .get_or_insert_single_borrowed(ResolvedDocValue::Owned(single), &[])
-                    .map_err(|_| None)?
-                {
-                    Some(st) => st,
-                    None => return Err(None),
-                }
-            } else {
-                match acc.get_or_insert_multi(gvals) {
-                    Some(st) => st,
-                    None => return Err(None),
-                }
-            }
-        };
-        state.count += 1;
-        for (slot, fref) in &agg_fallback_fields {
-            if let Some(v) =
-                resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
-            {
-                crate::bail_if!(matches!(v, Value::Secret(_)), None);
-                state.accumulate(&NativeAggregateHost, slot, v);
-            }
-        }
-        acc.matched_count += 1;
-        Ok(true)
-    };
-
-    let process_resident_entity = |acc: &mut WorkerDocAggTable<'_>,
-                                   entity: &UnifiedEntity,
-                                   metrics: &mut BorrowedDocumentScanMetrics|
-     -> Result<bool, Option<RedDBError>> {
-        match borrow_resident_document_envelope(entity) {
-            ResidentDocBorrow::Document(doc) => {
-                metrics.overlay_rows += 1;
-                metrics.borrowed_rows += 1;
-                process_borrowed_doc(acc, &doc)
-            }
-            ResidentDocBorrow::ModerationHidden => {
-                metrics.moderation_hidden_rows += 1;
-                Ok(true)
-            }
-            ResidentDocBorrow::NeedFullDecode => {
-                metrics.overlay_rows += 1;
-                metrics.fallback_entity_rows += 1;
-                process_entity_fallback(acc, entity)
-            }
-        }
-    };
-
-    let process_item = |acc: &mut WorkerDocAggTable<'_>,
-                        item: BorrowedDocumentScanItem<'_>|
-     -> Result<bool, Option<RedDBError>> {
-        match item {
-            BorrowedDocumentScanItem::Borrowed(doc) => process_borrowed_doc(acc, &doc),
-            BorrowedDocumentScanItem::Entity(entity) => {
-                if !db.entity_visible_in_collection_at_read(table_name, manager, entity) {
-                    return Ok(true);
-                }
-                match borrow_resident_document_envelope(entity) {
-                    ResidentDocBorrow::Document(doc) => process_borrowed_doc(acc, &doc),
-                    ResidentDocBorrow::ModerationHidden => Ok(true),
-                    ResidentDocBorrow::NeedFullDecode => process_entity_fallback(acc, entity),
-                }
-            }
-        }
-    };
-
-    #[cfg(not(target_family = "wasm"))]
-    let merge_worker_agg_tables =
-        |worker_accs: Vec<WorkerDocAggTable<'_>>| -> PagedDocumentAggOutcome {
-            if scalar_count {
-                let total_matched: u64 = worker_accs.iter().map(|a| a.matched_count).sum();
-                return PagedDocumentAggOutcome::Handled {
-                    groups: Vec::new(),
-                    matched_count: total_matched,
-                };
-            }
-
-            let mut merged: HashMap<AggregateGroupKey, (Vec<Value>, SlottedAggState)> =
-                HashMap::new();
-            let mut total_matched = 0u64;
-            for acc in worker_accs {
-                let (part_groups, part_matched) = acc.into_groups();
-                total_matched += part_matched;
-                for (gvals, state) in part_groups {
-                    let key = if gvals.is_empty() {
-                        Vec::new()
-                    } else {
-                        build_aggregate_group_key(&gvals)
-                    };
-                    let current_len = merged.len();
-                    match merged.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(mut occ) => {
-                            occ.get_mut().1.merge_with_host(&NativeAggregateHost, state);
-                        }
-                        std::collections::hash_map::Entry::Vacant(vac) => {
-                            if current_len >= max_groups {
-                                return PagedDocumentAggOutcome::Fallback;
-                            }
-                            vac.insert((gvals, state));
-                        }
-                    }
-                }
-            }
-            PagedDocumentAggOutcome::Handled {
-                groups: merged.into_values().collect(),
-                matched_count: total_matched,
-            }
-        };
-
-    let use_parallel = !cfg!(target_family = "wasm")
-        && !crate::runtime::function_budget::stored_function_active()
-        && workers > 1
-        && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
-    if !manager.has_backing() {
-        #[cfg(not(target_family = "wasm"))]
-        if use_parallel && !budget_active {
-            let seg_ids = manager.segment_ids();
-            if seg_ids.len() == 1 {
-                let only_seg_id = seg_ids[0];
-                let bail_flag = AtomicBool::new(false);
-                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
-                    parking_lot::Mutex::new(None);
-                let cancel_ref = &cancel;
-                let bail_ref = &bail_flag;
-                let cancel_err_ref = &cancel_err;
-
-                let resident_out = manager.with_growing_read(|seg| {
-                    if seg.id() != only_seg_id || !seg.state().is_writable() {
-                        return None;
-                    }
-                    let mut rows: Vec<&UnifiedEntity> = Vec::with_capacity(seg.live_entity_count());
-                    rows.extend(UnifiedSegment::iter(seg));
-                    let total_chunks = rows.len().div_ceil(RESIDENT_DOC_MORSEL_ROWS);
-                    let active_workers = workers.min(total_chunks).max(1);
-                    let next_chunk = AtomicUsize::new(0);
-                    let next_chunk_ref = &next_chunk;
-                    let rows_slice = rows.as_slice();
-
-                    let run_worker = || -> (WorkerDocAggTable<'_>, BorrowedDocumentScanMetrics) {
-                        let mut acc =
-                            WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
-                        let mut local_metrics = BorrowedDocumentScanMetrics::default();
-                        loop {
-                            if bail_ref.load(AtomicOrdering::Acquire) {
-                                break;
-                            }
-                            let chunk_idx = next_chunk_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                            let start = chunk_idx.saturating_mul(RESIDENT_DOC_MORSEL_ROWS);
-                            if start >= rows_slice.len() {
-                                break;
-                            }
-                            let end = (start + RESIDENT_DOC_MORSEL_ROWS).min(rows_slice.len());
-                            for &entity in &rows_slice[start..end] {
-                                if bail_ref.load(AtomicOrdering::Acquire) {
-                                    break;
-                                }
-                                if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
-                                    if let Err(err) = cancel_ref.check() {
-                                        let mut slot = cancel_err_ref.lock();
-                                        if slot.is_none() {
-                                            *slot = Some(err);
-                                        }
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        break;
-                                    }
-                                }
-                                acc.scanned = acc.scanned.wrapping_add(1);
-                                if !SegmentManager::scan_entity_visible(snapshot, entity) {
-                                    local_metrics.invisible_rows += 1;
-                                    continue;
-                                }
-                                match process_resident_entity(&mut acc, entity, &mut local_metrics)
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) => break,
-                                    Err(Some(err)) => {
-                                        let mut slot = cancel_err_ref.lock();
-                                        if slot.is_none() {
-                                            *slot = Some(err);
-                                        }
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        break;
-                                    }
-                                    Err(None) => {
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        (acc, local_metrics)
-                    };
-
-                    let worker_outputs = if active_workers >= 2 {
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(active_workers - 1);
-                            for _ in 1..active_workers {
-                                handles.push(scope.spawn(run_worker));
-                            }
-                            let caller_out = run_worker();
-                            let mut outs = Vec::with_capacity(active_workers);
-                            outs.push(caller_out);
-                            for handle in handles {
-                                outs.push(handle.join().expect("resident doc agg worker"));
-                            }
-                            outs
-                        })
-                    } else {
-                        vec![run_worker()]
-                    };
-
-                    let mut total_metrics = BorrowedDocumentScanMetrics {
-                        workers_used: active_workers,
-                        ..Default::default()
-                    };
-                    let mut accs = Vec::with_capacity(worker_outputs.len());
-                    for (acc, local_m) in worker_outputs {
-                        total_metrics.merge_from(local_m);
-                        accs.push(acc);
-                    }
-                    Some((accs, total_metrics))
-                });
-
-                if let Some(Some((worker_accs, metrics))) = resident_out {
-                    if !manager.has_backing() {
-                        if let Some(err) = cancel_err.into_inner() {
-                            return Err(err);
-                        }
-                        if bail_flag.load(AtomicOrdering::Acquire) {
-                            return Ok(PagedDocumentAggOutcome::Fallback);
-                        }
-                        record_completed_scan(metrics, observed.as_ref());
-                        return Ok(merge_worker_agg_tables(worker_accs));
-                    }
-                }
-            } else if !seg_ids.is_empty() {
-                let bail_flag = AtomicBool::new(false);
-                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
-                    parking_lot::Mutex::new(None);
-                let cancel_ref = &cancel;
-                let bail_ref = &bail_flag;
-                let cancel_err_ref = &cancel_err;
-
-                let (worker_accs, mut metrics) = manager.scan_fold_parallel_mut(
-                    snapshot,
-                    || {
-                        (
-                            vec![WorkerDocAggTable::new(
-                                agg_plan,
-                                scalar_count,
-                                group_count,
-                                max_groups,
-                            )],
-                            BorrowedDocumentScanMetrics::default(),
-                        )
-                    },
-                    |(accs, local_metrics), entity| {
-                        if bail_ref.load(AtomicOrdering::Acquire) {
-                            return;
-                        }
-                        let acc = &mut accs[0];
-                        if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
-                            if let Err(err) = cancel_ref.check() {
-                                let mut slot = cancel_err_ref.lock();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                bail_ref.store(true, AtomicOrdering::Release);
-                                return;
-                            }
-                        }
-                        acc.scanned = acc.scanned.wrapping_add(1);
-                        match process_resident_entity(acc, entity, local_metrics) {
-                            Ok(_) => {}
-                            Err(Some(err)) => {
-                                let mut slot = cancel_err_ref.lock();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                bail_ref.store(true, AtomicOrdering::Release);
-                            }
-                            Err(None) => {
-                                bail_ref.store(true, AtomicOrdering::Release);
-                            }
-                        }
-                    },
-                    |(mut a_accs, mut a_m), (mut b_accs, b_m)| {
-                        a_accs.append(&mut b_accs);
-                        a_m.merge_from(b_m);
-                        (a_accs, a_m)
-                    },
-                );
-
-                if !manager.has_backing() {
-                    if let Some(err) = cancel_err.into_inner() {
-                        return Err(err);
-                    }
-                    if bail_flag.load(AtomicOrdering::Acquire) {
-                        return Ok(PagedDocumentAggOutcome::Fallback);
-                    }
-                    metrics.workers_used = workers.min(seg_ids.len()).max(1);
-                    record_completed_scan(metrics, observed.as_ref());
-                    return Ok(merge_worker_agg_tables(worker_accs));
-                }
-            }
-        }
-        if !manager.has_backing() {
-            let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
-            let mut metrics = BorrowedDocumentScanMetrics {
-                workers_used: 1,
-                ..Default::default()
-            };
-            let mut bail = false;
-            let mut abort_err: Option<RedDBError> = None;
-
-            manager.scan_for_each(snapshot, |entity| {
-                if budget_active {
-                    if let Err(err) = crate::runtime::function_budget::charge(1) {
-                        abort_err = Some(err);
-                        return false;
-                    }
-                }
-                if cancel.is_active() && (acc.scanned & 255) == 0 {
-                    if let Err(err) = cancel.check() {
-                        abort_err = Some(err);
-                        return false;
-                    }
-                }
-                acc.scanned = acc.scanned.wrapping_add(1);
-                match process_resident_entity(&mut acc, entity, &mut metrics) {
-                    Ok(keep) => keep,
-                    Err(Some(err)) => {
-                        abort_err = Some(err);
-                        false
-                    }
-                    Err(None) => {
-                        bail = true;
-                        false
-                    }
-                }
-            });
-
-            if !manager.has_backing() {
-                if let Some(err) = abort_err {
-                    return Err(err);
-                }
-                if budget_active {
-                    crate::runtime::function_budget::charge(0)?;
-                }
-                if bail {
-                    return Ok(PagedDocumentAggOutcome::Fallback);
-                }
-                record_completed_scan(metrics, observed.as_ref());
-                let (groups, matched_count) = acc.into_groups();
-                return Ok(PagedDocumentAggOutcome::Handled {
-                    groups,
-                    matched_count,
-                });
-            }
-        }
-        if let Some(counts) = &observed {
-            counts.discard_resident_attempt();
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    if use_parallel
-        && group_count == 0
+    let allow_paged_par = group_count == 0
         && agg_ops
             .iter()
-            .all(|op| matches!(op, DocAggOp::CountOnly { .. }))
-    {
-        let bail_flag = AtomicBool::new(false);
-        let cancel_err: parking_lot::Mutex<Option<RedDBError>> = parking_lot::Mutex::new(None);
-        let cancel_ref = &cancel;
-        let bail_ref = &bail_flag;
-        let cancel_err_ref = &cancel_err;
-
-        let (worker_accs, metrics) = manager
-            .try_scan_borrowed_documents_parallel(
-                snapshot,
-                usize::MAX,
-                workers,
-                DOC_MORSEL_LEAVES,
-                || WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups),
-                |acc, _chunk_idx, item| {
-                    if bail_ref.load(AtomicOrdering::Acquire) {
-                        return false;
-                    }
-                    if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
-                        if let Err(err) = cancel_ref.check() {
-                            let mut slot = cancel_err_ref.lock();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            bail_ref.store(true, AtomicOrdering::Release);
-                            return false;
-                        }
-                    }
-                    acc.scanned = acc.scanned.wrapping_add(1);
-                    match process_item(acc, item) {
-                        Ok(keep) => keep,
-                        Err(Some(err)) => {
-                            let mut slot = cancel_err_ref.lock();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            bail_ref.store(true, AtomicOrdering::Release);
-                            false
-                        }
-                        Err(None) => {
-                            bail_ref.store(true, AtomicOrdering::Release);
-                            false
-                        }
-                    }
-                },
-            )
-            .map_err(RedDBError::from)?;
-
-        if let Some(err) = cancel_err.into_inner() {
-            return Err(err);
-        }
-        if bail_flag.load(AtomicOrdering::Acquire) {
-            return Ok(PagedDocumentAggOutcome::Fallback);
-        }
-        cancel.check()?;
-        record_completed_scan(metrics, observed.as_ref());
-        return Ok(merge_worker_agg_tables(worker_accs));
-    }
-    let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
-    let mut bail = false;
-    let mut abort_err: Option<RedDBError> = None;
-
-    let metrics = manager
-        .try_scan_borrowed_documents(snapshot, usize::MAX, |item| {
-            if budget_active {
-                if let Err(err) = crate::runtime::function_budget::charge(1) {
-                    abort_err = Some(err);
-                    return false;
-                }
-            }
-            if cancel.is_active() && (acc.scanned & 255) == 0 {
-                if let Err(err) = cancel.check() {
-                    abort_err = Some(err);
-                    return false;
-                }
-            }
-            acc.scanned = acc.scanned.wrapping_add(1);
-            match process_item(&mut acc, item) {
-                Ok(keep) => keep,
-                Err(Some(err)) => {
-                    abort_err = Some(err);
-                    false
-                }
-                Err(None) => {
-                    bail = true;
-                    false
-                }
-            }
-        })
-        .map_err(RedDBError::from)?;
-
-    if let Some(err) = abort_err {
-        return Err(err);
-    }
-    if budget_active {
-        crate::runtime::function_budget::charge(0)?;
-    }
-    if bail {
-        return Ok(PagedDocumentAggOutcome::Fallback);
-    }
-    record_completed_scan(metrics, observed.as_ref());
-    let (groups, matched_count) = acc.into_groups();
-    Ok(PagedDocumentAggOutcome::Handled {
-        groups,
-        matched_count,
-    })
+            .all(|op| matches!(op, DocAggOp::CountOnly(..)));
+    let plan = DocAggPlan {
+        db,
+        table: table_name,
+        alias: table_alias,
+        root_strs: compiler.roots.as_str_slice(),
+        compiled_filter: compiled_filter.as_ref(),
+        group_sources: &group_sources,
+        group_field_refs: &group_field_refs,
+        agg_ops: &agg_ops,
+        agg_fallback_fields: &agg_fallback_fields,
+        scalar_count,
+        observed: observed.as_ref(),
+    };
+    let ctx = DocScanCtx::new(
+        db,
+        manager,
+        table_name,
+        table_alias,
+        effective_filter,
+        snapshot,
+        observed.as_ref(),
+    );
+    let Some(accs) = ctx.run_scan(
+        None,
+        true,
+        allow_paged_par,
+        || WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups),
+        |_| false,
+        |acc, _, doc| plan.eval_borrowed(acc, doc),
+        |acc, _, _, rec| plan.eval_fallback(acc, rec),
+    )?
+    else {
+        return Ok(Fallback);
+    };
+    Ok(merge_worker_agg_tables(accs, scalar_count, max_groups))
 }
 
 #[cfg(test)]
@@ -3592,13 +2892,60 @@ mod tests {
     };
     use crate::runtime::{RedDBOptions, RedDBRuntime};
     use crate::storage::doc_bitmap_cache::{
-        doc_bitmap_override_lock, ScopedDocBitmapCacheOverride,
+        doc_bitmap_override_lock, try_scan_document_collection_with_bitmap, DocBitmapScanOutcome,
+        ScopedDocBitmapCacheOverride,
     };
     use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+    use reddb_engine::query::runtime::values::{equal_any, runtime_values_equal};
+    use reddb_engine::storage::scan_metrics::CountScan;
     use reddb_types::document_body_codec;
     use reddb_types::key_dictionary::KeyDictionary;
     use std::collections::{BTreeMap, HashMap as StdHashMap};
     use std::time::Instant;
+
+    type BorrowOv = ScopedBorrowedDocScanOverride;
+    type WorkersOv = ScopedResidentDocWorkersOverride;
+    type BmpOv = ScopedDocBitmapCacheOverride;
+
+    fn last_metrics() -> Option<BorrowedDocumentScanMetrics> {
+        take_last_borrowed_doc_scan_metrics()
+    }
+    const VN: Value = Value::Null;
+    fn vi(n: i64) -> Value {
+        Value::Integer(n)
+    }
+    fn vu(n: u64) -> Value {
+        Value::UnsignedInteger(n)
+    }
+    fn vb(b: bool) -> Value {
+        Value::Boolean(b)
+    }
+    fn vf(x: f64) -> Value {
+        Value::Float(x)
+    }
+    fn va(v: Vec<Value>) -> Value {
+        Value::Array(v)
+    }
+    fn vt(s: impl Into<String>) -> Value {
+        Value::text(s.into())
+    }
+    fn vj(b: impl AsRef<[u8]>) -> Value {
+        Value::Json(b.as_ref().to_vec())
+    }
+    fn org_tier(org: u64, tier: u64) -> Value {
+        vj(format!(r#"{{"org":"org_{org}","tier":{tier}}}"#))
+    }
+
+    fn cmp_score(op: CompareOp, v: i64) -> Filter {
+        Filter::Compare {
+            field: FieldRef::TableColumn {
+                table: String::new(),
+                column: "score".into(),
+            },
+            op,
+            value: vi(v),
+        }
+    }
 
     fn record_to_map(rec: &UnifiedRecord) -> BTreeMap<String, Value> {
         rec.iter_fields()
@@ -3606,15 +2953,21 @@ mod tests {
             .collect()
     }
 
-    fn assert_records_eq(actual: &[UnifiedRecord], expected: &[UnifiedRecord], context: &str) {
+    fn assert_records_eq(actual: &[UnifiedRecord], expected: &[UnifiedRecord]) {
         assert_eq!(actual.len(), expected.len());
-        for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+        for (a, e) in actual.iter().zip(expected) {
             let a_map = record_to_map(a);
             let mut e_map = record_to_map(e);
-            if !a_map.contains_key("body") && e_map.contains_key("body") {
+            if !a_map.contains_key("body") {
                 e_map.remove("body");
             }
             assert_eq!(a_map, e_map);
+        }
+    }
+
+    fn assert_fields(row: &UnifiedRecord, expected: &[(&str, Value)]) {
+        for (k, v) in expected {
+            assert_eq!(row.get(k), Some(v));
         }
     }
 
@@ -3626,101 +2979,270 @@ mod tests {
         }
     }
 
-    fn make_paged_runtime() -> (tempfile::TempDir, RedDBRuntime) {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("b42-doc-scan.rdb");
-        let opts = RedDBOptions::persistent(&path)
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true)
-            .with_auto_checkpoint(0);
-        let mut runtime = RedDBRuntime::with_options(opts).expect("");
-        runtime.stop_background_tasks_for_test();
-        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
-        (dir, runtime)
+    struct DocScanGuard {
+        _borrowed: Option<BorrowOv>,
+        _bmp: BmpOv,
+        _bmp_lock: std::sync::MutexGuard<'static, ()>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl DocScanGuard {
+        fn lock(bmp: bool, bor: Option<bool>) -> Self {
+            let (_lock, _bmp_lock) = (
+                borrowed_doc_scan_override_lock(),
+                doc_bitmap_override_lock(),
+            );
+            Self {
+                _borrowed: bor.map(BorrowOv::force),
+                _bmp: BmpOv::force(bmp),
+                _bmp_lock,
+                _lock,
+            }
+        }
+    }
+
+    struct DocFixture {
+        rt: RedDBRuntime,
+        _dir: tempfile::TempDir,
+        _guard: Option<DocScanGuard>,
+        col: &'static str,
+    }
+
+    impl DocFixture {
+        fn new(bounded: bool, col: &'static str, guard: Option<(bool, Option<bool>)>) -> Self {
+            let _guard = guard.map(|(bmp, bor)| DocScanGuard::lock(bmp, bor));
+            let _dir = tempfile::tempdir().unwrap();
+            let (file, mb) = if bounded {
+                ("b42-doc-scan.rdb", 64)
+            } else {
+                ("b42b-resident-doc-scan.rdb", 256)
+            };
+            let opts = RedDBOptions::persistent(_dir.path().join(file))
+                .with_memory_budget(mb * 1024 * 1024)
+                .with_bounded_disk_residency(bounded)
+                .with_auto_checkpoint(0);
+            let mut rt = RedDBRuntime::with_options(opts).unwrap();
+            rt.stop_background_tasks_for_test();
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            if !col.is_empty() {
+                rt.exec(&format!("CREATE DOCUMENT {col}"));
+            }
+            Self {
+                rt,
+                _dir,
+                _guard,
+                col,
+            }
+        }
+
+        fn paged(col: &'static str) -> Self {
+            Self::new(true, col, Some((false, None)))
+        }
+        fn paged_forced(col: &'static str, bmp: bool) -> Self {
+            Self::new(true, col, Some((bmp, Some(true))))
+        }
+        fn resident(col: &'static str) -> Self {
+            Self::new(false, col, Some((false, None)))
+        }
+        fn resident_forced(col: &'static str) -> Self {
+            Self::new(false, col, Some((false, Some(true))))
+        }
+        fn exec(&self, sql: &str) {
+            self.rt.exec(sql);
+        }
+        fn checkpoint(&self) {
+            self.rt.checkpoint().unwrap();
+        }
+        fn mgr(&self) -> Arc<SegmentManager> {
+            self.rt.db().store().get_collection(self.col).unwrap()
+        }
+
+        fn query(&self, sql: &str) -> Vec<UnifiedRecord> {
+            self.rt.invalidate_result_cache();
+            self.rt.inner.query_cache.write().clear();
+            self.rt.execute_query(sql).expect(sql).result.records
+        }
+
+        fn run_as(&self, borrowed: bool, sql: &str) -> Vec<UnifiedRecord> {
+            let _ov = BorrowOv::force(borrowed);
+            self.query(sql)
+        }
+
+        fn run_off_both(&self, sql: &str) -> Vec<UnifiedRecord> {
+            let (_off, _bmp) = (BorrowOv::force(false), BmpOv::force(false));
+            self.query(sql)
+        }
+
+        fn write_raw(&self, col: &str, id: u64, fields: StdHashMap<String, Value>, update: bool) {
+            let mgr = self.rt.db().store().get_collection(col).unwrap();
+            let mut row = RowData::new(Vec::new());
+            row.named = Some(Box::new(fields));
+            let kind = EntityKind::TableRow {
+                table: Arc::from(col),
+                row_id: id,
+            };
+            let entity = UnifiedEntity::new(EntityId::new(id), kind, EntityData::Row(row));
+            if update {
+                mgr.update(entity).unwrap();
+            } else {
+                mgr.insert(entity).unwrap();
+            }
+        }
+
+        fn put_in(
+            &self,
+            col: &str,
+            id: u64,
+            body_fields: &[(&str, Value)],
+            extra: &[(&str, Value)],
+            update: bool,
+        ) {
+            let refs: Vec<(&str, &Value)> = body_fields.iter().map(|(k, v)| (*k, v)).collect();
+            let mut body = Vec::new();
+            document_body_codec::encode(&refs, &mut body).unwrap();
+            let mut map = StdHashMap::with_capacity(1 + extra.len());
+            map.insert("body".into(), Value::Json(body));
+            for (k, v) in extra {
+                map.insert((*k).into(), v.clone());
+            }
+            self.write_raw(col, id, map, update);
+        }
+
+        fn put(&self, id: u64, fields: &[(&str, Value)]) {
+            self.put_in(self.col, id, fields, &[], false);
+        }
+        fn put1(&self, id: u64, k: &str, v: Value) {
+            self.put(id, &[(k, v)]);
+        }
+        fn put2(&self, id: u64, k1: &str, v1: Value, k2: &str, v2: Value) {
+            self.put(id, &[(k1, v1), (k2, v2)]);
+        }
+        fn put3(&self, id: u64, k1: &str, v1: Value, k2: &str, v2: Value, k3: &str, v3: Value) {
+            self.put(id, &[(k1, v1), (k2, v2), (k3, v3)]);
+        }
+        fn put_extra(&self, id: u64, fields: &[(&str, Value)], extra: &[(&str, Value)]) {
+            self.put_in(self.col, id, fields, extra, false);
+        }
+        fn upsert(&self, id: u64, fields: &[(&str, Value)]) {
+            self.put_in(self.col, id, fields, &[], true);
+        }
+
+        fn parity(&self, sql: &str) -> (Vec<UnifiedRecord>, BorrowedDocumentScanMetrics) {
+            let expected = self.run_as(false, sql);
+            let _on = BorrowOv::force(true);
+            let _ = last_metrics();
+            let actual = self.query(sql);
+            let m = last_metrics().expect(sql);
+            assert_records_eq(&actual, &expected);
+            (actual, m)
+        }
+
+        fn check_explain(&self, sql: &str, exp: &[(&str, Value)], null_children: bool) {
+            let rows = self.query(sql);
+            assert_fields(&rows[0], exp);
+            if null_children {
+                for child in &rows[1..] {
+                    for (name, _) in exp {
+                        assert_eq!(child.get(name), Some(&VN));
+                    }
+                }
+            }
+        }
+
+        fn selective(&self, sql: &str) -> Vec<UnifiedRecord> {
+            let (rows, m) = self.parity(sql);
+            assert!(m.borrowed_rows > 0);
+            rows
+        }
+
+        fn timed(
+            &self,
+            sql: &str,
+            borrowed: bool,
+        ) -> (
+            Vec<UnifiedRecord>,
+            f64,
+            Option<BorrowedDocumentScanMetrics>,
+            u64,
+        ) {
+            let _ov = BorrowOv::force(borrowed);
+            let _ = last_metrics();
+            let before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
+            let t0 = Instant::now();
+            let res = self.query(sql);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let clones = reddb_engine::storage::page_cache::owned_page_clone_hits_total()
+                .saturating_sub(before);
+            (res, ms, last_metrics(), clones)
+        }
+
+        fn probe_bitmap(&self, filter: &Filter, borrowed: bool) -> (DocBitmapScanOutcome, u64) {
+            let db = self.rt.db();
+            let mgr = db.store().get_collection(self.col).unwrap();
+            let mut counters = CountScan::default();
+            let out = try_scan_document_collection_with_bitmap(
+                &db,
+                &mgr,
+                self.col,
+                self.col,
+                filter,
+                None,
+                usize::MAX,
+                true,
+                borrowed,
+                Some(&mut counters),
+                |_| true,
+            )
+            .unwrap();
+            (out, counters.decoded)
+        }
+    }
+
+    fn expected_equal_any(needle: &Value, array: &Value) -> FilterVerdict {
+        match equal_any(needle, array, |a, b| {
+            Ok::<_, ()>(runtime_values_equal(a, b))
+        })
+        .unwrap()
+        {
+            Some(b) => FilterVerdict::from_bool(b),
+            None => FilterVerdict::Unknown,
+        }
     }
 
     #[test]
     fn b159_plain_document_projection_respects_contract_and_body_precedence() {
-        let (_dir, rt) = make_resident_runtime();
-        rt.exec("CREATE DOCUMENT declared_docs");
-        let db = rt.db();
+        let f = DocFixture::new(false, "declared_docs", None);
+        let db = f.rt.db();
         db.store().create_collection("untyped_rows").unwrap();
+        let body = br#"{"score":42,"profile":{"name":"alice"}}"#.to_vec();
         for table in ["declared_docs", "untyped_rows"] {
-            let body = br#"{"score":42,"profile":{"name":"alice"}}"#.to_vec();
-            insert_raw_document_entity(
-                &rt,
+            f.write_raw(
                 table,
                 87,
-                StdHashMap::from([
-                    ("body".to_string(), Value::Json(body.clone())),
-                    ("score".to_string(), Value::Integer(1)),
-                ]),
+                StdHashMap::from([("body".into(), vj(&body)), ("score".into(), vi(1))]),
+                false,
             );
-            let manager = db.store().get_collection(table).unwrap();
-            let entity = manager.get(EntityId::new(87)).unwrap();
-            let prepared = crate::runtime::record_search::StoredRows::of(&db, table).read(&entity);
-            let record = runtime_table_record_from_entity_ref(&prepared).unwrap();
+            let ent = db
+                .store()
+                .get_collection(table)
+                .unwrap()
+                .get(EntityId::new(87))
+                .unwrap();
+            let prep = StoredRows::of(&db, table).read(&ent);
+            let rec = runtime_table_record_from_entity_ref(&prep).unwrap();
             if table == "declared_docs" {
-                assert_eq!(record.get("score"), Some(&Value::Integer(42)));
-                assert!(matches!(record.get("profile"), Some(Value::Json(_))));
+                assert_eq!(rec.get("score"), Some(&vi(42)));
+                assert!(matches!(rec.get("profile"), Some(Value::Json(_))));
             } else {
-                assert!(matches!(prepared, std::borrow::Cow::Borrowed(_)));
-                assert_eq!(record.get("score"), Some(&Value::Integer(1)));
-                assert!(record.get("profile").is_none());
+                assert!(matches!(prep, std::borrow::Cow::Borrowed(_)));
+                assert_eq!(rec.get("score"), Some(&vi(1)));
+                assert!(rec.get("profile").is_none());
             }
             assert_eq!(
-                entity.data.as_row().unwrap().get_field("body"),
-                Some(&Value::Json(body))
+                ent.data.as_row().unwrap().get_field("body"),
+                Some(&vj(&body))
             );
         }
-    }
-
-    fn insert_raw_document_entity(
-        runtime: &RedDBRuntime,
-        collection: &str,
-        id: u64,
-        fields: StdHashMap<String, Value>,
-    ) {
-        let db = runtime.db();
-        let manager = db.store().get_collection(collection).expect("");
-        let mut row = RowData::new(Vec::new());
-        row.named = Some(Box::new(fields));
-        let entity = UnifiedEntity::new(
-            EntityId::new(id),
-            EntityKind::TableRow {
-                table: Arc::from(collection),
-                row_id: id,
-            },
-            EntityData::Row(row),
-        );
-        manager.insert(entity).expect("");
-    }
-
-    fn upsert_raw_document_entity(
-        runtime: &RedDBRuntime,
-        collection: &str,
-        id: u64,
-        fields: StdHashMap<String, Value>,
-    ) {
-        let db = runtime.db();
-        let manager = db.store().get_collection(collection).expect("");
-        let mut row = RowData::new(Vec::new());
-        row.named = Some(Box::new(fields));
-        let entity = UnifiedEntity::new(
-            EntityId::new(id),
-            EntityKind::TableRow {
-                table: Arc::from(collection),
-                row_id: id,
-            },
-            EntityData::Row(row),
-        );
-        manager.update(entity).expect("");
-    }
-
-    fn query_records(runtime: &RedDBRuntime, sql: &str) -> Vec<UnifiedRecord> {
-        runtime.invalidate_result_cache();
-        runtime.inner.query_cache.write().clear();
-        runtime.execute_query(sql).expect(sql).result.records
     }
 
     #[test]
@@ -3759,14 +3281,6 @@ mod tests {
         }
     }
 
-    fn insert_scan_fixture(rt: &RedDBRuntime, id: u64, fields: &[(&str, &Value)]) {
-        let mut body = Vec::new();
-        document_body_codec::encode(fields, &mut body).expect("");
-        let mut map = StdHashMap::new();
-        map.insert("body".into(), Value::Json(body));
-        insert_raw_document_entity(rt, "catalog_fixture_rows", id, map);
-    }
-
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn paged_scans_with_a_request_deadline_count_worker_reads_and_observe_cancellation() {
@@ -3775,186 +3289,160 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         use std::time::Duration;
 
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let _enabled = ScopedBorrowedDocScanOverride::force(true);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
-        let padding = Value::text("d".repeat(320));
+        let f = DocFixture::paged_forced("catalog_fixture_rows", false);
+        let (pad, meta) = (vt("d".repeat(320)), vj(br#"{"org":"team"}"#));
         for i in 1..=1024 {
-            insert_scan_fixture(
-                &rt,
+            let ten = vt(format!("group{}", i % 5));
+            f.put(
                 i,
                 &[
-                    ("n", &Value::Integer(i as i64)),
-                    ("tenant", &Value::text(format!("group{}", i % 5))),
-                    ("meta", &Value::Json(br#"{"org":"team"}"#.to_vec())),
-                    ("padding", &padding),
+                    ("n", vi(i as i64)),
+                    ("tenant", ten),
+                    ("meta", meta.clone()),
+                    ("padding", pad.clone()),
                 ],
             );
         }
-        rt.checkpoint().unwrap();
-        let request = RequestCancellation::new();
-        let _installed = request.install();
+        f.checkpoint();
+        let req = RequestCancellation::new();
+        let _installed = req.install();
         let limits = ResourceLimits {
             max_query_duration: Some(Duration::from_secs(60)),
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
         let _budget = Scope::enter(&limits, &slots).unwrap();
-        let select = "SELECT n FROM catalog_fixture_rows WHERE meta.org = 'team'";
-        let aggregate =
+        let sel = "SELECT n FROM catalog_fixture_rows WHERE meta.org = 'team'";
+        let agg =
             "SELECT COUNT(*) AS c FROM catalog_fixture_rows WHERE meta.org = 'team' AND n > 12";
-        let grouped = "SELECT tenant, COUNT(*) AS c FROM catalog_fixture_rows WHERE n > 12 GROUP BY tenant ORDER BY tenant";
-        for sql in [select, aggregate, grouped] {
-            let _serial = ScopedResidentDocWorkersOverride::force(1);
-            let _ = query_records(&rt, sql);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let (expected, serial) = scan_metrics::capture(|| query_records(&rt, sql));
-            let serial_scan = take_last_borrowed_doc_scan_metrics().expect(sql);
-            assert!(serial_scan.leaf_visits >= 8);
-            assert!(serial.logical_page_reads >= serial_scan.leaf_visits);
-            let _parallel = ScopedResidentDocWorkersOverride::force(4);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let (actual, parallel) = scan_metrics::capture(|| query_records(&rt, sql));
-            let metrics = take_last_borrowed_doc_scan_metrics().expect(sql);
-            assert_eq!(metrics.workers_used > 1, sql != grouped);
-            assert_eq!(serial_scan.leaf_visits, metrics.leaf_visits);
-            assert!(parallel.logical_page_reads >= metrics.leaf_visits);
-            assert_eq!(parallel.document_scan.unwrap().scanned, 1024);
-            assert_records_eq(&actual, &expected, sql);
+        let grp = "SELECT tenant, COUNT(*) AS c FROM catalog_fixture_rows WHERE n > 12 GROUP BY tenant ORDER BY tenant";
+        for sql in [sel, agg, grp] {
+            let _serial = WorkersOv::force(1);
+            let _ = f.query(sql);
+            let _ = last_metrics();
+            let (expected, ser) = scan_metrics::capture(|| f.query(sql));
+            let ser_m = last_metrics().expect(sql);
+            assert!(ser_m.leaf_visits >= 8 && ser.logical_page_reads >= ser_m.leaf_visits);
+            let _parallel = WorkersOv::force(4);
+            let _ = last_metrics();
+            let (actual, par) = scan_metrics::capture(|| f.query(sql));
+            let m = last_metrics().expect(sql);
+            assert_eq!(m.workers_used > 1, sql != grp);
+            assert_eq!(ser_m.leaf_visits, m.leaf_visits);
+            assert!(par.logical_page_reads >= m.leaf_visits);
+            assert_eq!(par.document_scan.unwrap().scanned, 1024);
+            assert_records_eq(&actual, &expected);
         }
-        let _parallel = ScopedResidentDocWorkersOverride::force(4);
-        let _ = take_last_borrowed_doc_scan_metrics();
-        assert_eq!(query_records(&rt, &format!("{select} LIMIT 5")).len(), 5);
-        assert_eq!(
-            take_last_borrowed_doc_scan_metrics().unwrap().workers_used,
-            1
-        );
-        request.cancel();
-        let failure = rt.execute_query(select).err().expect("");
-        assert!(failure.to_string().contains("query_cancelled"));
+        let _parallel = WorkersOv::force(4);
+        let _ = last_metrics();
+        assert_eq!(f.query(&format!("{sel} LIMIT 5")).len(), 5);
+        assert_eq!(last_metrics().unwrap().workers_used, 1);
+        req.cancel();
+        assert!(f
+            .rt
+            .execute_query(sel)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("query_cancelled"));
     }
 
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn paged_ties_and_floating_sums_match_sequential_order_with_an_overlay() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let _enabled = ScopedBorrowedDocScanOverride::force(true);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
-        let padding = Value::text("z".repeat(320));
+        let f = DocFixture::paged_forced("catalog_fixture_rows", false);
+        let (pad, team, other) = (
+            vt("z".repeat(320)),
+            vj(br#"{"org":"team"}"#),
+            vj(br#"{"org":"other"}"#),
+        );
         for i in 1..=1024 {
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("n", &Value::Integer(i as i64)),
-                    ("rank_key", &Value::Integer(1)),
-                    ("x", &Value::Float(if i == 1024 { 1e16 } else { 0.0 })),
-                    (
-                        "meta",
-                        &Value::Json(if i == 1 || i == 1024 {
-                            br#"{"org":"team"}"#.to_vec()
-                        } else {
-                            br#"{"org":"other"}"#.to_vec()
-                        }),
-                    ),
-                    ("padding", &padding),
-                ],
-                &mut body,
-            )
-            .unwrap();
-            let mut fields = StdHashMap::from([("body".to_string(), Value::Json(body))]);
-            if i == 1 {
-                fields.insert("envelope_extra".to_string(), Value::Boolean(true));
-            }
-            insert_raw_document_entity(&rt, "catalog_fixture_rows", i, fields);
+            let extra = if i == 1 {
+                &[("envelope_extra", vb(true))][..]
+            } else {
+                &[]
+            };
+            let meta = if i == 1 || i == 1024 {
+                team.clone()
+            } else {
+                other.clone()
+            };
+            let x = vf(if i == 1024 { 1e16 } else { 0.0 });
+            let fields = [
+                ("n", vi(i as i64)),
+                ("rank_key", vi(1)),
+                ("x", x),
+                ("meta", meta),
+                ("padding", pad.clone()),
+            ];
+            f.put_extra(i, &fields, extra);
         }
-        rt.checkpoint().unwrap();
-        for (i, x) in [(1025, -1e16), (1026, 1.0)] {
-            insert_scan_fixture(
-                &rt,
-                i,
-                &[("x", &Value::Float(x)), ("n", &Value::Integer(i as i64))],
-            );
-        }
+        f.checkpoint();
+        f.put2(1025, "x", vf(-1e16), "n", vi(1025));
+        f.put2(1026, "x", vf(1.0), "n", vi(1026));
         let tied =
             "SELECT n FROM catalog_fixture_rows WHERE meta.org = 'team' ORDER BY rank_key LIMIT 1";
         let sum = "SELECT SUM(x) AS total FROM catalog_fixture_rows WHERE n > 0";
         for sql in [tied, sum] {
-            let _serial = ScopedResidentDocWorkersOverride::force(1);
-            let expected = query_records(&rt, sql);
+            let _serial = WorkersOv::force(1);
+            let expected = f.query(sql);
             assert_eq!(expected.len(), 1);
-            let _parallel = ScopedResidentDocWorkersOverride::force(4);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let actual = query_records(&rt, sql);
-            assert_records_eq(&actual, &expected, sql);
-            let metrics = take_last_borrowed_doc_scan_metrics().expect(sql);
+            let _parallel = WorkersOv::force(4);
+            let _ = last_metrics();
+            let actual = f.query(sql);
+            assert_records_eq(&actual, &expected);
+            let m = last_metrics().expect(sql);
             if sql == tied {
-                assert!(metrics.workers_used > 1);
-                assert!(metrics.fallback_entity_rows > 0);
+                assert!(m.workers_used > 1 && m.fallback_entity_rows > 0);
             } else {
-                assert_eq!(metrics.workers_used, 1);
+                assert_eq!(m.workers_used, 1);
             }
         }
     }
 
     #[test]
     fn a_user_kind_does_not_hide_the_document_from_body_predicates() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT orders");
-        rt.exec(
+        let f = DocFixture::paged("orders");
+        f.exec(
             r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"kind":"purchase","tags":["premium"]})"#,
         );
         for paged in [false, true] {
             if paged {
-                rt.checkpoint().unwrap();
+                f.checkpoint();
             }
-            let rows = check_selective_document_rows(
-                &rt,
+            let rows = f.selective(
                 "SELECT body.kind AS item_kind FROM orders WHERE 'premium' = ANY(body.tags)",
             );
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].get("item_kind"), Some(&Value::text("purchase")));
+            assert_eq!(rows[0].get("item_kind"), Some(&vt("purchase")));
         }
     }
 
     #[test]
     fn explicit_body_fields_do_not_pick_up_envelope_values() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT orders");
-        rt.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#);
+        let f = DocFixture::paged("orders");
+        f.exec(r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#);
         for paged in [false, true] {
             if paged {
-                rt.checkpoint().unwrap();
+                f.checkpoint();
             }
-            let rows = check_selective_document_rows(&rt,
-                "SELECT body.kind AS item_kind, body.collection AS category, body.created_at AS created, \
-                 body.customer.name AS buyer FROM orders WHERE body.kind IS NULL");
+            let rows = f.selective("SELECT body.kind AS item_kind, body.collection AS category, body.created_at AS created, body.customer.name AS buyer FROM orders WHERE body.kind IS NULL");
             assert_eq!(rows.len(), 1);
-            for column in ["item_kind", "category", "created"] {
-                assert_eq!(rows[0].get(column), Some(&Value::Null));
-            }
-            assert_eq!(rows[0].get("buyer"), Some(&Value::text("Ana")));
+            assert_fields(
+                &rows[0],
+                &[
+                    ("item_kind", VN),
+                    ("category", VN),
+                    ("created", VN),
+                    ("buyer", vt("Ana")),
+                ],
+            );
         }
     }
 
     #[test]
     fn document_path_projection_sorts_mixed_rows_without_returning_hidden_fields() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT orders");
+        let f = DocFixture::paged("orders");
         for json in [
             r#"{"n":1,"rank_key":5,"items":[{"sku":"B"},{"sku":"x"}]}"#,
             r#"{"n":2,"rank_key":1,"items":[{"sku":"A"}]}"#,
@@ -3963,59 +3451,43 @@ mod tests {
             r#"{"n":5,"rank_key":2,"items":[{"sku":null}]}"#,
             r#"{"n":6,"rank_key":4,"items":[{"sku":"A"}]}"#,
         ] {
-            rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"));
+            f.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"));
         }
         for paged in [false, true] {
             if paged {
-                rt.checkpoint().unwrap();
+                f.checkpoint();
             }
-            let rows = check_selective_document_rows(
-                &rt,
-                "SELECT body.n AS rank_key, items[0].sku AS code FROM orders \
-                 WHERE body.n > 0 ORDER BY body.rank_key",
-            );
-            assert_eq!(rows.len(), 6);
-            for (row, (id, code)) in rows.iter().zip([
+            let rows = f.selective("SELECT body.n AS rank_key, items[0].sku AS code FROM orders WHERE body.n > 0 ORDER BY body.rank_key");
+            let exp = [
                 (2, Some("A")),
                 (5, None),
                 (4, Some("D")),
                 (6, Some("A")),
                 (1, Some("B")),
                 (3, None),
-            ]) {
+            ];
+            assert_eq!(rows.len(), 6);
+            for (row, (id, code)) in rows.iter().zip(exp) {
                 assert_eq!(row.field_count(), 2);
-                assert_eq!(row.get("rank_key"), Some(&Value::Integer(id)));
-                assert_eq!(
-                    row.get("code"),
-                    Some(&code.map(Value::text).unwrap_or(Value::Null))
-                );
+                assert_eq!(row.get("rank_key"), Some(&vi(id)));
+                assert_eq!(row.get("code"), Some(&code.map(vt).unwrap_or(VN)));
             }
-            let limited = check_selective_document_rows(
-                &rt,
-                "SELECT body.n AS order_no, items[0].sku AS code FROM orders \
-                 WHERE body.n > 0 ORDER BY code ASC NULLS LAST, order_no DESC LIMIT 2",
-            );
-            assert_eq!(limited.len(), 2);
-            assert_eq!(limited[0].get("order_no"), Some(&Value::Integer(6)));
-            assert_eq!(limited[1].get("order_no"), Some(&Value::Integer(2)));
+            let lim = f.selective("SELECT body.n AS order_no, items[0].sku AS code FROM orders WHERE body.n > 0 ORDER BY code ASC NULLS LAST, order_no DESC LIMIT 2");
+            assert_eq!(lim.len(), 2);
+            assert_eq!(lim[0].get("order_no"), Some(&vi(6)));
+            assert_eq!(lim[1].get("order_no"), Some(&vi(2)));
         }
     }
 
     #[test]
     fn filtered_document_aliases_sort_by_the_resolved_source_before_paging() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT orders");
-        for (n, sort_code, owner) in [(3, 10, "M"), (2, 20, "M"), (4, 40, "R"), (1, 30, "M")] {
-            rt.exec(&format!(
-                r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"sort_code":{sort_code},"owner":{{"name":"{owner}"}},"items":[{{"sku":"A{n}"}}]}})"#
-            ));
+        let f = DocFixture::paged("orders");
+        for (n, sc, owner) in [(3, 10, "M"), (2, 20, "M"), (4, 40, "R"), (1, 30, "M")] {
+            f.exec(&format!(r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"sort_code":{sc},"owner":{{"name":"{owner}"}},"items":[{{"sku":"A{n}"}}]}})"#));
         }
         for paged in [false, true] {
             if paged {
-                rt.checkpoint().unwrap();
+                f.checkpoint();
             }
             for (order, expected) in [
                 ("sort_code", vec![1, 2, 3]),
@@ -4023,196 +3495,134 @@ mod tests {
                 ("sort_code DESC LIMIT 2", vec![3, 2]),
                 ("sort_code LIMIT 1 OFFSET 1", vec![2]),
             ] {
-                let sql = format!(
-                    "SELECT body.n AS sort_code FROM orders WHERE body.owner.name = 'M' ORDER BY {order}"
-                );
-                let rows = check_selective_document_rows(&rt, &sql);
+                let sql = format!("SELECT body.n AS sort_code FROM orders WHERE body.owner.name = 'M' ORDER BY {order}");
+                let rows = f.selective(&sql);
                 assert_eq!(rows.len(), expected.len());
-                for (row, value) in rows.iter().zip(expected) {
-                    assert_eq!(row.get("sort_code"), Some(&Value::Integer(value)));
+                for (row, val) in rows.iter().zip(expected) {
+                    assert_eq!(row.get("sort_code"), Some(&vi(val)));
                 }
             }
-            let rows = check_selective_document_rows(&rt,
-                "SELECT JSON_EXTRACT_TEXT(body, '$.items[0].sku') AS sku FROM orders WHERE body.n = 1");
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].get("sku"), Some(&Value::text("A1")));
-            let rows = check_selective_document_rows(
-                &rt,
-                "SELECT body.n AS sort_code, JSON_EXTRACT_TEXT(body, '$.items[0].sku') AS sku \
-                 FROM orders WHERE body.owner.name = 'M' ORDER BY sort_code DESC LIMIT 1",
-            );
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].get("sku"), Some(&Value::text("A3")));
+            for (sql, sku) in [
+                ("SELECT JSON_EXTRACT_TEXT(body, '$.items[0].sku') AS sku FROM orders WHERE body.n = 1", "A1"),
+                ("SELECT body.n AS sort_code, JSON_EXTRACT_TEXT(body, '$.items[0].sku') AS sku FROM orders WHERE body.owner.name = 'M' ORDER BY sort_code DESC LIMIT 1", "A3"),
+            ] {
+                let rows = f.selective(sql);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("sku"), Some(&vt(sku)));
+            }
         }
-    }
-
-    fn check_selective_document_rows(rt: &RedDBRuntime, sql: &str) -> Vec<UnifiedRecord> {
-        let expected = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            query_records(rt, sql)
-        };
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let _ = take_last_borrowed_doc_scan_metrics();
-        let actual = query_records(rt, sql);
-        assert_records_eq(&actual, &expected, sql);
-        assert!(take_last_borrowed_doc_scan_metrics().is_some_and(|m| m.borrowed_rows > 0));
-        actual
     }
 
     #[test]
     fn explain_analyze_document_counts_are_scoped_to_the_completed_scan() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
+        let f = DocFixture::paged("catalog_fixture_rows");
         for (i, org) in ["acme", "other", "other"].iter().enumerate() {
-            let profile = format!(r#"{{"org":"{org}"}}"#);
-            insert_scan_fixture(
-                &rt,
+            f.put2(
                 i as u64 + 1,
-                &[
-                    ("doc_id", &Value::Integer(i as i64)),
-                    ("profile", &Value::Json(profile.into_bytes())),
-                ],
+                "doc_id",
+                vi(i as i64),
+                "profile",
+                vj(format!(r#"{{"org":"{org}"}}"#)),
             );
         }
-        rt.checkpoint().unwrap();
+        f.checkpoint();
         let select = "EXPLAIN ANALYZE SELECT doc_id FROM catalog_fixture_rows WHERE profile.org = 'acme' ORDER BY doc_id";
         {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            for (sql, materialized, fully_decoded, rejected) in [
+            let _on = BorrowOv::force(true);
+            for (sql, mat, full, rej) in [
                 (select, 1, 0, 2),
                 ("EXPLAIN ANALYZE SELECT JSON_EXTRACT_TEXT(body, '$.profile.org') AS org FROM catalog_fixture_rows WHERE profile.org = 'acme'", 1, 1, 2),
                 ("EXPLAIN ANALYZE SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE profile.org = 'acme'", 0, 0, 2),
                 ("EXPLAIN ANALYZE SELECT doc_id FROM catalog_fixture_rows WHERE profile.org = 'missing'", 0, 0, 3),
             ] {
-                let rows = query_records(&rt, sql);
-                let root = &rows[0];
-                for (name, expected) in [
-                    ("borrowed_document_scan", Value::Boolean(true)),
-                    ("documents_scanned", Value::UnsignedInteger(3)),
-                    ("documents_materialized", Value::UnsignedInteger(materialized)),
-                    ("documents_fully_decoded", Value::UnsignedInteger(fully_decoded)),
-                    ("documents_rejected_before_materialization", Value::UnsignedInteger(rejected)),
-                ] {
-                    assert_eq!(root.get(name), Some(&expected));
-                    for child in &rows[1..] {
-                        assert_eq!(child.get(name), Some(&Value::Null));
-                    }
-                }
+                f.check_explain(
+                    sql,
+                    &[
+                        ("borrowed_document_scan", vb(true)),
+                        ("documents_scanned", vu(3)),
+                        ("documents_materialized", vu(mat)),
+                        ("documents_fully_decoded", vu(full)),
+                        ("documents_rejected_before_materialization", vu(rej)),
+                    ],
+                    true,
+                );
             }
         }
-        {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let rows = query_records(&rt, select);
-            assert_eq!(
-                rows[0].get("borrowed_document_scan"),
-                Some(&Value::Boolean(false))
-            );
-            assert_eq!(
-                rows[0].get("documents_scanned"),
-                Some(&Value::UnsignedInteger(3))
-            );
-            assert_eq!(rows[0].get("documents_fully_decoded"), Some(&Value::Null));
-        }
-        rt.exec("CREATE TABLE ordinary_rows (n INT)");
-        let rows = query_records(&rt, "EXPLAIN ANALYZE SELECT n FROM ordinary_rows");
-        assert!(rows[0].get("documents_scanned").is_none());
+        let off = f.run_as(false, select);
+        assert_fields(
+            &off[0],
+            &[
+                ("borrowed_document_scan", vb(false)),
+                ("documents_scanned", vu(3)),
+                ("documents_fully_decoded", VN),
+            ],
+        );
+        f.exec("CREATE TABLE ordinary_rows (n INT)");
+        assert!(f.query("EXPLAIN ANALYZE SELECT n FROM ordinary_rows")[0]
+            .get("documents_scanned")
+            .is_none());
     }
 
     #[test]
     fn explain_analyze_document_count_examines_matches_and_rejections() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_resident_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
+        let f = DocFixture::resident_forced("catalog_fixture_rows");
         for (id, tag) in [(1, "premium"), (2, "basic")] {
-            insert_scan_fixture(&rt, id, &[("tags", &Value::Array(vec![Value::text(tag)]))]);
-            let rows = query_records(
-                &rt,
+            f.put1(id, "tags", va(vec![vt(tag)]));
+            f.check_explain(
                 "EXPLAIN ANALYZE SELECT COUNT(*) FROM catalog_fixture_rows WHERE 'premium' = ANY(body.tags)",
+                &[("rows_examined", vu(id)), ("documents_scanned", vu(id)), ("rows_matched", vu(1)), ("resident_rows", VN), ("decoded_rows", VN)],
+                false,
             );
-            let root = &rows[0];
-            for name in ["rows_examined", "documents_scanned"] {
-                assert_eq!(root.get(name), Some(&Value::UnsignedInteger(id)));
-            }
-            assert_eq!(root.get("rows_matched"), Some(&Value::UnsignedInteger(1)));
-            assert_eq!(root.get("resident_rows"), Some(&Value::Null));
-            assert_eq!(root.get("decoded_rows"), Some(&Value::Null));
         }
     }
 
     #[test]
     fn explain_analyze_document_entity_fallback_counts_each_row_once() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_resident_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
-        let mut body = Vec::new();
-        document_body_codec::encode(&[("score", &Value::Integer(2))], &mut body).unwrap();
-        insert_raw_document_entity(
-            &rt,
-            "catalog_fixture_rows",
+        let f = DocFixture::resident_forced("catalog_fixture_rows");
+        f.put_extra(
             1,
-            StdHashMap::from([
-                ("body".into(), Value::Json(body)),
-                ("score".into(), Value::Integer(1)),
-                ("other".into(), Value::Integer(5)),
-            ]),
+            &[("score", vi(2))],
+            &[("score", vi(1)), ("other", vi(5))],
         );
         for (count, borrowed) in [(1, false), (2, true)] {
             if borrowed {
-                insert_scan_fixture(&rt, 2, &[("score", &Value::Integer(3))]);
+                f.put1(2, "score", vi(3));
             }
-            let rows = query_records(
-                &rt,
+            f.check_explain(
                 "EXPLAIN ANALYZE SELECT score FROM catalog_fixture_rows WHERE body.score > 0",
+                &[
+                    ("borrowed_document_scan", vb(borrowed)),
+                    ("documents_scanned", vu(count)),
+                    ("documents_materialized", vu(count)),
+                    ("documents_fully_decoded", VN),
+                ],
+                false,
             );
-            for (name, expected) in [
-                ("borrowed_document_scan", Value::Boolean(borrowed)),
-                ("documents_scanned", Value::UnsignedInteger(count)),
-                ("documents_materialized", Value::UnsignedInteger(count)),
-                ("documents_fully_decoded", Value::Null),
-            ] {
-                assert_eq!(rows[0].get(name), Some(&expected));
-            }
         }
     }
 
     #[test]
     fn explain_analyze_document_metrics_respect_row_level_security() {
-        let (_dir, rt) = make_resident_runtime();
-        rt.exec("CREATE DOCUMENT private_docs");
-        rt.exec("ALTER COLLECTION private_docs ENABLE ROW LEVEL SECURITY");
+        let f = DocFixture::new(false, "private_docs", None);
+        f.exec("ALTER COLLECTION private_docs ENABLE ROW LEVEL SECURITY");
+        let nulls = [
+            ("borrowed_document_scan", VN),
+            ("documents_scanned", VN),
+            ("documents_materialized", VN),
+            ("documents_fully_decoded", VN),
+            ("documents_rejected_before_materialization", VN),
+        ];
         for sql in [
             "EXPLAIN ANALYZE SELECT * FROM private_docs",
             "EXPLAIN ANALYZE SELECT COUNT(*) AS n FROM private_docs",
         ] {
-            let rows = query_records(&rt, sql);
-            for field in [
-                "borrowed_document_scan",
-                "documents_scanned",
-                "documents_materialized",
-                "documents_fully_decoded",
-                "documents_rejected_before_materialization",
-            ] {
-                assert_eq!(rows[0].get(field), Some(&Value::Null));
-            }
+            f.check_explain(sql, &nulls, false);
         }
     }
 
     #[test]
     fn b147c_nested_sql_matches_canonical_select_and_count() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
+        let f = DocFixture::paged("catalog_fixture_rows");
         for (i, raw) in [
             r#"{"org":"org_7","active":true}"#,
             r#"{"org":"other"}"#,
@@ -4228,90 +3638,30 @@ mod tests {
         .iter()
         .enumerate()
         {
-            insert_scan_fixture(
-                &rt,
-                i as u64 + 1,
-                &[
-                    ("doc_id", &Value::Integer(i as i64)),
-                    ("profile", &Value::Json(raw.as_bytes().to_vec())),
-                ],
-            );
+            f.put2(i as u64 + 1, "doc_id", vi(i as i64), "profile", vj(raw));
         }
-        rt.checkpoint().expect("");
+        f.checkpoint();
         for sql in [
             "SELECT doc_id FROM catalog_fixture_rows WHERE profile.org = 'org_7' ORDER BY doc_id",
             "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE profile.org = 'org_7'",
         ] {
-            let expected = {
-                let _off = ScopedBorrowedDocScanOverride::force(false);
-                query_records(&rt, sql)
-            };
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let actual = query_records(&rt, sql);
-            assert_records_eq(&actual, &expected, sql);
-            assert_eq!(
-                take_last_borrowed_doc_scan_metrics()
-                    .expect("")
-                    .borrowed_rows,
-                10
-            );
+            assert_eq!(f.parity(sql).1.borrowed_rows, 10);
         }
     }
 
     #[test]
     fn b725_a_range_of_large_numbers_does_not_decode_the_undecided_documents() {
-        use crate::storage::doc_bitmap_cache::{
-            try_scan_document_collection_with_bitmap, DocBitmapScanOutcome,
-        };
-        use reddb_engine::storage::scan_metrics::CountScan;
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _btc = ScopedDocBitmapCacheOverride::force(true);
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
+        let f = DocFixture::paged_forced("catalog_fixture_rows", true);
         for i in 0..1000i64 {
-            insert_scan_fixture(
-                &rt,
-                i as u64 + 1,
-                &[
-                    ("score", &Value::Integer(i)),
-                    ("name", &Value::text(format!("n{i}"))),
-                ],
-            );
+            f.put2(i as u64 + 1, "score", vi(i), "name", vt(format!("n{i}")));
         }
-        rt.checkpoint().expect("");
-        let db = rt.db();
-        let manager = db.store().get_collection("catalog_fixture_rows").expect("");
+        f.checkpoint();
         let probe = |low: i64, borrowed: bool| {
-            let bound = |op, value| {
-                Box::new(Filter::Compare {
-                    field: FieldRef::TableColumn {
-                        table: String::new(),
-                        column: "score".into(),
-                    },
-                    op,
-                    value: Value::Integer(value),
-                })
-            };
-            let filter = Filter::And(bound(CompareOp::Ge, low), bound(CompareOp::Lt, low + 10));
-            let mut counters = CountScan::default();
-            let outcome = try_scan_document_collection_with_bitmap(
-                &db,
-                &manager,
-                "catalog_fixture_rows",
-                "catalog_fixture_rows",
-                &filter,
-                None,
-                usize::MAX,
-                true,
-                borrowed,
-                Some(&mut counters),
-                |_| true,
-            )
-            .expect("");
-            (outcome, counters.decoded)
+            let flt = Filter::And(
+                Box::new(cmp_score(CompareOp::Ge, low)),
+                Box::new(cmp_score(CompareOp::Lt, low + 10)),
+            );
+            f.probe_bitmap(&flt, borrowed)
         };
         for _ in 0..2 {
             probe(13, true);
@@ -4322,24 +3672,13 @@ mod tests {
             (DocBitmapScanOutcome::FallbackToRowScan, 0)
         );
         assert_eq!(probe(300, false), (DocBitmapScanOutcome::Handled, 744));
-        let mut body = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("score", &Value::Integer(305)),
-                ("name", &Value::text("n7")),
-            ],
-            &mut body,
-        )
-        .expect("");
-        let mut changed = StdHashMap::new();
-        changed.insert("body".into(), Value::Json(body));
-        upsert_raw_document_entity(&rt, "catalog_fixture_rows", 8, changed);
+        f.upsert(8, &[("score", vi(305)), ("name", vt("n7"))]);
         let by_name = |sql: &str| {
-            let mut rows = query_records(&rt, sql);
+            let mut rows = f.query(sql);
             rows.sort_by_key(|row| format!("{:?}", row.get("name")));
             rows
         };
-        for (condition, rows, borrowed) in [
+        for (cond, n_rows, borrowed) in [
             ("score >= 13 AND score < 23", 10, false),
             ("score >= 250 AND score < 260", 10, true),
             ("score >= 300 AND score < 310", 11, true),
@@ -4347,353 +3686,166 @@ mod tests {
             ("score = 3 OR score = 700", 2, true),
             ("NOT (score < 300 OR score >= 310)", 11, true),
         ] {
-            let sql = format!("SELECT name, score FROM catalog_fixture_rows WHERE {condition}");
-            let count = format!("SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {condition}");
-            let (expected, expected_count) = {
-                let _off = ScopedBorrowedDocScanOverride::force(false);
-                let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-                (by_name(&sql), query_records(&rt, &count))
+            let sql = format!("SELECT name, score FROM catalog_fixture_rows WHERE {cond}");
+            let count = format!("SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {cond}");
+            let (exp, exp_c) = {
+                let (_off, _bmp) = (BorrowOv::force(false), BmpOv::force(false));
+                (by_name(&sql), f.query(&count))
             };
-            assert_eq!(expected.len(), rows);
+            assert_eq!(exp.len(), n_rows);
             for _ in 0..3 {
-                assert_records_eq(&by_name(&sql), &expected, &sql);
+                assert_records_eq(&by_name(&sql), &exp);
             }
-            let _ = take_last_borrowed_doc_scan_metrics();
-            assert_records_eq(&by_name(&sql), &expected, &sql);
-            let scan = take_last_borrowed_doc_scan_metrics();
-            assert_eq!(scan.is_some(), borrowed);
-            assert_records_eq(&query_records(&rt, &count), &expected_count, &count);
+            let _ = last_metrics();
+            assert_records_eq(&by_name(&sql), &exp);
+            assert_eq!(last_metrics().is_some(), borrowed);
+            assert_records_eq(&f.query(&count), &exp_c);
         }
     }
 
     #[test]
     fn b147a_wide_scores_prune_decodes_and_unknown_scores_use_borrowed_scan() {
-        use crate::storage::doc_bitmap_cache::{
-            try_scan_document_collection_with_bitmap, DocBitmapScanOutcome,
-        };
-        use reddb_engine::storage::scan_metrics::CountScan;
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _btc = ScopedDocBitmapCacheOverride::force(true);
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
+        let f = DocFixture::paged_forced("catalog_fixture_rows", true);
         for i in 0..1000i64 {
-            let other = if i < 600 {
-                Value::Float(7.5)
-            } else {
-                Value::Integer(42)
-            };
-            insert_scan_fixture(
-                &rt,
+            f.put2(
                 i as u64 + 1,
-                &[("score", &Value::Integer(i)), ("other", &other)],
+                "score",
+                vi(i),
+                "other",
+                if i < 600 { vf(7.5) } else { vi(42) },
             );
         }
-        rt.checkpoint().expect("");
-        let db = rt.db();
-        let manager = db.store().get_collection("catalog_fixture_rows").expect("");
-        let probe = |name: &str, observed: &mut CountScan| {
-            let filter = Filter::Compare {
-                field: FieldRef::TableColumn {
-                    table: String::new(),
-                    column: name.into(),
-                },
-                op: CompareOp::Lt,
-                value: Value::Integer(10),
-            };
-            try_scan_document_collection_with_bitmap(
-                &db,
-                &manager,
-                "catalog_fixture_rows",
-                "catalog_fixture_rows",
-                &filter,
-                None,
-                usize::MAX,
-                true,
-                true,
-                Some(observed),
-                |_| true,
-            )
-            .expect("")
-        };
+        f.checkpoint();
+        let filter = cmp_score(CompareOp::Lt, 10);
         for _ in 0..2 {
-            probe("score", &mut CountScan::default());
+            f.probe_bitmap(&filter, true);
         }
-        let mut counters = CountScan::default();
-        assert_eq!(probe("score", &mut counters), DocBitmapScanOutcome::Handled);
-        assert_eq!(counters.decoded, 10);
-        let sql = "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE other < 10";
-        let expected = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-            query_records(&rt, sql)
-        };
-        for _ in 0..4 {
-            query_records(&rt, sql);
-        }
-        let _ = take_last_borrowed_doc_scan_metrics();
-        assert_records_eq(&query_records(&rt, sql), &expected, sql);
         assert_eq!(
-            take_last_borrowed_doc_scan_metrics()
-                .expect("")
-                .borrowed_rows,
-            1000
+            f.probe_bitmap(&filter, true),
+            (DocBitmapScanOutcome::Handled, 10)
         );
+        let sql = "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE other < 10";
+        let expected = f.run_off_both(sql);
+        for _ in 0..4 {
+            f.query(sql);
+        }
+        let _ = last_metrics();
+        assert_records_eq(&f.query(sql), &expected);
+        assert_eq!(last_metrics().unwrap().borrowed_rows, 1000);
     }
 
     #[test]
     fn duplicate_keys_preserve_last_wins_precedence_for_filter_and_aggregate() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let f = DocFixture::paged("dup_docs");
+        f.put3(1, "score", vi(10), "tenant", vt("east"), "score", vi(90));
+        f.put3(2, "score", vi(90), "tenant", vt("east"), "score", vi(10));
+        f.put2(3, "score", vi(60), "tenant", vt("west"));
+        f.checkpoint();
 
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT dup_docs");
-        let fixtures: [(u64, &[(&str, Value)]); 3] = [
-            (
-                1,
-                &[
-                    ("score", Value::Integer(10)),
-                    ("tenant", Value::text("east")),
-                    ("score", Value::Integer(90)),
-                ],
-            ),
-            (
-                2,
-                &[
-                    ("score", Value::Integer(90)),
-                    ("tenant", Value::text("east")),
-                    ("score", Value::Integer(10)),
-                ],
-            ),
-            (
-                3,
-                &[
-                    ("score", Value::Integer(60)),
-                    ("tenant", Value::text("west")),
-                ],
-            ),
-        ];
-        for (id, pairs) in fixtures {
-            let refs: Vec<(&str, &Value)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
-            let mut body = Vec::new();
-            document_body_codec::encode(&refs, &mut body).expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            insert_raw_document_entity(&runtime, "dup_docs", id, map);
+        let canonical = f.run_as(false, "SELECT * FROM dup_docs ORDER BY rid");
+        assert_eq!(canonical.len(), 3);
+        for (r, s) in canonical.iter().zip([90, 10, 60]) {
+            assert_eq!(r.get("score"), Some(&vi(s)));
         }
-        runtime.checkpoint().expect("");
-
-        let sql_select = "SELECT rid, score, tenant FROM dup_docs WHERE score >= 50 ORDER BY rid";
-        let sql_agg = "SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM dup_docs WHERE score >= 50 GROUP BY tenant ORDER BY tenant";
-        let canonical_rows = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            query_records(&runtime, "SELECT * FROM dup_docs ORDER BY rid")
-        };
-        assert_eq!(canonical_rows.len(), 3);
-        assert_eq!(canonical_rows[0].get("score"), Some(&Value::Integer(90)));
-        assert_eq!(canonical_rows[1].get("score"), Some(&Value::Integer(10)));
-        assert_eq!(canonical_rows[2].get("score"), Some(&Value::Integer(60)));
-        let expected_filtered: Vec<&UnifiedRecord> = canonical_rows
+        let exp_filt: Vec<_> = canonical
             .iter()
-            .filter(|row| matches!(row.get("score"), Some(Value::Integer(s)) if *s >= 50))
+            .filter(|r| matches!(r.get("score"), Some(Value::Integer(s)) if *s >= 50))
             .collect();
 
-        let (actual_select, m_select, actual_agg, m_agg) = {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let s = query_records(&runtime, sql_select);
-            let ms = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| {
-                let mgr = runtime.db().store().get_collection("dup_docs").unwrap();
-                panic!(
-                    "{} {} {:?}",
-                    mgr.has_backing(),
-                    mgr.count(),
-                    runtime
-                        .db()
-                        .collection_contract("dup_docs")
-                        .map(|c| c.declared_model)
-                );
-            });
-            let a = query_records(&runtime, sql_agg);
-            let ma = take_last_borrowed_doc_scan_metrics().expect("");
+        let (sel, ms, agg, ma) = {
+            let _on = BorrowOv::force(true);
+            let _ = last_metrics();
+            let s =
+                f.query("SELECT rid, score, tenant FROM dup_docs WHERE score >= 50 ORDER BY rid");
+            let ms = last_metrics().unwrap();
+            let a = f.query("SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM dup_docs WHERE score >= 50 GROUP BY tenant ORDER BY tenant");
+            let ma = last_metrics().unwrap();
             (s, ms, a, ma)
         };
-
-        assert_eq!(actual_select.len(), 2);
-        assert_eq!(actual_select.len(), expected_filtered.len());
-        for (actual, expected) in actual_select.iter().zip(expected_filtered.iter()) {
+        assert_eq!((sel.len(), sel.len(), agg.len()), (2, exp_filt.len(), 2));
+        for (a, e) in sel.iter().zip(exp_filt) {
             for col in ["rid", "score", "tenant"] {
-                assert_eq!(actual.get(col), expected.get(col));
+                assert_eq!(a.get(col), e.get(col));
             }
         }
-        assert_eq!(
-            actual_select[0].get("rid"),
-            Some(&Value::UnsignedInteger(1))
-        );
-        assert_eq!(actual_select[0].get("score"), Some(&Value::Integer(90)));
-        assert_eq!(
-            actual_select[1].get("rid"),
-            Some(&Value::UnsignedInteger(3))
-        );
-        assert_eq!(actual_select[1].get("score"), Some(&Value::Integer(60)));
-        assert_eq!(actual_agg.len(), 2);
-        assert_eq!(actual_agg[0].get("tenant"), Some(&Value::text("east")));
-        assert_eq!(actual_agg[0].get("cnt"), Some(&Value::Integer(1)));
-        assert_eq!(actual_agg[0].get("total"), Some(&Value::Integer(90)));
-        assert_eq!(actual_agg[1].get("tenant"), Some(&Value::text("west")));
-        assert_eq!(actual_agg[1].get("cnt"), Some(&Value::Integer(1)));
-        assert_eq!(actual_agg[1].get("total"), Some(&Value::Integer(60)));
-        assert_eq!(m_select.borrowed_rows, 3);
-        assert_eq!(m_select.owned_hot_page_clones, 0);
-        assert_eq!(m_agg.borrowed_rows, 3);
-        assert_eq!(m_agg.owned_hot_page_clones, 0);
+        for (r, (rid, s)) in sel.iter().zip([(1, 90), (3, 60)]) {
+            assert_fields(r, &[("rid", vu(rid)), ("score", vi(s))]);
+        }
+        for (r, (t, c, tot)) in agg.iter().zip([("east", 1, 90), ("west", 1, 60)]) {
+            assert_fields(r, &[("tenant", vt(t)), ("cnt", vi(c)), ("total", vi(tot))]);
+        }
+        for m in [ms, ma] {
+            assert_eq!((m.borrowed_rows, m.owned_hot_page_clones), (3, 0));
+        }
     }
 
     #[test]
     fn body_vs_envelope_field_collision_falls_back_cleanly_with_exact_precedence() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT collide_docs");
-        let mut body1 = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("score", &Value::Integer(80)),
-                ("tenant", &Value::text("t1")),
-            ],
-            &mut body1,
-        )
-        .expect("");
-        let mut map1 = StdHashMap::new();
-        map1.insert("body".to_string(), Value::Json(body1));
-        insert_raw_document_entity(&runtime, "collide_docs", 1, map1);
-        let mut body2 = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("score", &Value::Integer(90)),
-                ("tenant", &Value::text("t1")),
-            ],
-            &mut body2,
-        )
-        .expect("");
-        let mut map2 = StdHashMap::new();
-        map2.insert("body".to_string(), Value::Json(body2));
-        map2.insert("score".to_string(), Value::Integer(10));
-        map2.insert("env_only".to_string(), Value::Integer(7));
-        insert_raw_document_entity(&runtime, "collide_docs", 2, map2);
-
-        runtime.checkpoint().expect("");
-
-        let sql_select =
-            "SELECT rid, score, env_only FROM collide_docs WHERE score >= 50 ORDER BY rid";
-        let sql_agg =
-            "SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM collide_docs WHERE score >= 50 GROUP BY tenant";
-
-        let expected_select = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            query_records(&runtime, sql_select)
-        };
-        let expected_agg = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            query_records(&runtime, sql_agg)
-        };
-
-        let (actual_select, actual_agg, metrics) = {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let s = query_records(&runtime, sql_select);
-            let a = query_records(&runtime, sql_agg);
-            let m = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| {
-                let mgr = runtime.db().store().get_collection("collide_docs").unwrap();
-                panic!(
-                    "{} {} {:?}",
-                    mgr.has_backing(),
-                    mgr.count(),
-                    runtime
-                        .db()
-                        .collection_contract("collide_docs")
-                        .map(|c| c.declared_model)
-                );
-            });
-            (s, a, m)
-        };
-
-        assert_eq!(actual_select.len(), 2);
-        assert_eq!(actual_select[1].get("score"), Some(&Value::Integer(90)));
-        assert_eq!(actual_select[1].get("env_only"), Some(&Value::Integer(7)));
-        assert_records_eq(&actual_select, &expected_select, "collide_docs select");
-        assert_records_eq(&actual_agg, &expected_agg, "collide_docs agg");
-        assert_eq!(metrics.borrowed_rows, 1);
-        assert_eq!(metrics.fallback_entity_rows, 1);
+        let f = DocFixture::paged("collide_docs");
+        f.put2(1, "score", vi(80), "tenant", vt("t1"));
+        f.put_extra(
+            2,
+            &[("score", vi(90)), ("tenant", vt("t1"))],
+            &[("score", vi(10)), ("env_only", vi(7))],
+        );
+        f.checkpoint();
+        let (sel, _) = f
+            .parity("SELECT rid, score, env_only FROM collide_docs WHERE score >= 50 ORDER BY rid");
+        let (_, m) = f.parity("SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM collide_docs WHERE score >= 50 GROUP BY tenant");
+        assert_eq!(sel.len(), 2);
+        assert_fields(&sel[1], &[("score", vi(90)), ("env_only", vi(7))]);
+        assert_eq!((m.borrowed_rows, m.fallback_entity_rows), (1, 1));
     }
 
     #[test]
     fn dictionary_encoded_bodies_work_end_to_end_and_preserve_last_wins() {
         let mut dict = KeyDictionary::new();
         let mut dict_body = Vec::new();
+        let entries = [
+            ("score", &vi(15)),
+            ("tenant", &vt("eu")),
+            ("rare_tag", &vt("first")),
+            ("score", &vi(85)),
+            ("rare_tag", &vt("second")),
+        ];
         document_body_codec::encode_with_dictionary(
-            &[
-                ("score", &Value::Integer(15)),
-                ("tenant", &Value::text("eu")),
-                ("rare_tag", &Value::text("first")),
-                ("score", &Value::Integer(85)),
-                ("rare_tag", &Value::text("second")),
-            ],
+            &entries,
             &mut dict,
             |k| matches!(k, "score" | "tenant"),
             &mut dict_body,
         )
-        .expect("");
-
-        let mut offsets = [None; 3];
+        .unwrap();
+        let mut off = [None; 3];
         document_body_codec::resolve_field_offsets_last_wins(
             &dict_body,
             Some(&dict),
             &["score", "tenant", "rare_tag"],
-            &mut offsets,
+            &mut off,
         )
-        .expect("");
+        .unwrap();
         assert_eq!(
-            decode_borrowed_value_at_offset(&dict_body, offsets[0].unwrap()),
+            decode_borrowed_value_at_offset(&dict_body, off[0].unwrap()),
             Ok(BorrowedDocValue::Integer(85))
         );
         assert_eq!(
-            decode_borrowed_value_at_offset(&dict_body, offsets[1].unwrap()),
+            decode_borrowed_value_at_offset(&dict_body, off[1].unwrap()),
             Ok(BorrowedDocValue::Text("eu"))
         );
         assert_eq!(
-            decode_borrowed_value_at_offset(&dict_body, offsets[2].unwrap()),
+            decode_borrowed_value_at_offset(&dict_body, off[2].unwrap()),
             Ok(BorrowedDocValue::Text("second"))
         );
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT dict_docs");
-        let mut map = StdHashMap::new();
-        map.insert("body".to_string(), Value::Json(dict_body));
-        insert_raw_document_entity(&runtime, "dict_docs", 1, map);
-        runtime.checkpoint().expect("");
 
-        let expected = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            query_records(
-                &runtime,
-                "SELECT COUNT(*) AS n FROM dict_docs WHERE score >= 50",
-            )
-        };
-        let actual = {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            query_records(
-                &runtime,
-                "SELECT COUNT(*) AS n FROM dict_docs WHERE score >= 50",
-            )
-        };
-        assert_records_eq(&actual, &expected, "dict_docs fallback");
+        let f = DocFixture::paged("dict_docs");
+        f.write_raw(
+            "dict_docs",
+            1,
+            StdHashMap::from([("body".into(), vj(&dict_body))]),
+            false,
+        );
+        f.checkpoint();
+        let sql = "SELECT COUNT(*) AS n FROM dict_docs WHERE score >= 50";
+        assert_records_eq(&f.run_as(true, sql), &f.run_as(false, sql));
     }
 
     #[test]
@@ -4701,180 +3853,104 @@ mod tests {
         if crate::runtime::ran_page_counter_test_in_child() {
             return;
         }
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT nested_docs");
-
+        let f = DocFixture::paged("nested_docs");
+        let pad = vt("p".repeat(120));
         for i in 1u64..=300 {
-            let org = format!("org_{}", i % 6);
-            let tier = (i % 5) as i64;
-            let score_val = if i % 4 == 0 {
-                Value::UnsignedInteger((i % 200) + 1)
+            let score = if i % 4 == 0 {
+                vu((i % 200) + 1)
             } else if i % 11 == 0 {
-                Value::Null
+                VN
             } else {
-                Value::Integer((i % 200) as i64)
+                vi((i % 200) as i64)
             };
-            let balance_val = if i % 7 == 0 {
-                Value::UnsignedInteger(i * 10)
+            let bal = if i % 7 == 0 {
+                vu(i * 10)
             } else if i % 13 == 0 {
-                Value::Null
+                VN
             } else {
-                Value::Integer((i as i64) * 10 - 500)
+                vi((i as i64) * 10 - 500)
             };
-            let meta_json = format!(r#"{{"org":"{org}","tier":{tier}}}"#).into_bytes();
-            let pad = "p".repeat(120);
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("score", &score_val),
-                    ("risk", &Value::Integer((i % 250) as i64)),
-                    ("tenant", &Value::text(format!("t_{}", i % 8))),
-                    ("balance", &balance_val),
-                    ("meta", &Value::Json(meta_json)),
-                    ("pad", &Value::text(pad)),
-                ],
-                &mut body,
-            )
-            .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            insert_raw_document_entity(&runtime, "nested_docs", i, map);
+            let doc = [
+                ("score", score),
+                ("risk", vi((i % 250) as i64)),
+                ("tenant", vt(format!("t_{}", i % 8))),
+                ("balance", bal),
+                ("meta", org_tier(i % 6, i % 5)),
+                ("pad", pad.clone()),
+            ];
+            f.put(i, &doc);
         }
-        runtime.checkpoint().expect("");
-        let mut upd_body = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("score", &Value::Integer(111)),
-                ("risk", &Value::Integer(10)),
-                ("tenant", &Value::text("t_0")),
-                ("balance", &Value::Integer(9999)),
-                (
-                    "meta",
-                    &Value::Json(br#"{"org":"org_1","tier":4}"#.to_vec()),
-                ),
-            ],
-            &mut upd_body,
-        )
-        .expect("");
-        let mut upd_map = StdHashMap::new();
-        upd_map.insert("body".to_string(), Value::Json(upd_body));
-        upsert_raw_document_entity(&runtime, "nested_docs", 5, upd_map);
-
-        let mut ins_body = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("score", &Value::Integer(120)),
-                ("risk", &Value::Integer(20)),
-                ("tenant", &Value::text("t_1")),
-                ("balance", &Value::Integer(500)),
-                (
-                    "meta",
-                    &Value::Json(br#"{"org":"org_1","tier":3}"#.to_vec()),
-                ),
-            ],
-            &mut ins_body,
-        )
-        .expect("");
-        let mut ins_map = StdHashMap::new();
-        ins_map.insert("body".to_string(), Value::Json(ins_body));
-        insert_raw_document_entity(&runtime, "nested_docs", 301, ins_map);
-
-        let queries = [
+        f.checkpoint();
+        for (id, s, r, t, b, tier, upd) in [
+            (5, 111, 10, "t_0", 9999, 4, true),
+            (301, 120, 20, "t_1", 500, 3, false),
+        ] {
+            let doc = [
+                ("score", vi(s)),
+                ("risk", vi(r)),
+                ("tenant", vt(t)),
+                ("balance", vi(b)),
+                ("meta", org_tier(1, tier)),
+            ];
+            f.put_in("nested_docs", id, &doc, &[], upd);
+        }
+        for sql in [
             "SELECT rid, tenant, score, meta.org FROM nested_docs WHERE meta.org = 'org_1' AND meta.tier >= 2 ORDER BY rid",
             "SELECT rid, score FROM nested_docs WHERE score >= 22 AND score < 162 AND risk < 191 ORDER BY rid LIMIT 25",
             "SELECT tenant, COUNT(*) AS cnt, COUNT(balance) AS nn, SUM(balance) AS total FROM nested_docs WHERE score >= 22 AND score < 162 AND risk < 191 GROUP BY tenant ORDER BY tenant",
             "SELECT meta.org, COUNT(*) AS cnt, SUM(balance) AS total FROM nested_docs WHERE meta.tier >= 1 GROUP BY meta.org ORDER BY meta.org",
             "SELECT COUNT(*) AS cnt FROM nested_docs WHERE body.meta.org = 'org_1'",
-        ];
-
-        for sql in queries {
-            let expected = {
-                let _off = ScopedBorrowedDocScanOverride::force(false);
-                query_records(&runtime, sql)
-            };
-            let (actual, metrics) = {
-                let _on = ScopedBorrowedDocScanOverride::force(true);
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let res = query_records(&runtime, sql);
-                let m = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| panic!("{sql}"));
-                (res, m)
-            };
-            assert_records_eq(&actual, &expected, sql);
-            assert_eq!(metrics.owned_hot_page_clones, 0);
-            assert_eq!(metrics.fallback_entity_rows, 0);
-            assert!(metrics.leaf_visits > 0);
-            assert!(metrics.borrowed_rows > 0);
+        ] {
+            let (_, m) = f.parity(sql);
+            assert_eq!((m.owned_hot_page_clones, m.fallback_entity_rows), (0, 0));
+            assert!(m.leaf_visits > 0 && m.borrowed_rows > 0);
         }
     }
 
     #[test]
     fn rls_policy_forces_ordinary_full_record_handling() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT rls_docs");
+        let f = DocFixture::paged("rls_docs");
         for i in 1u64..=40 {
             let owner = if i % 2 == 0 { "alice" } else { "bob" };
-            let sql = format!(
+            f.exec(&format!(
                 r#"INSERT INTO rls_docs DOCUMENT VALUES ({{"owner":"{owner}","score":{i}}})"#
-            );
-            runtime.exec(&sql);
+            ));
         }
-        runtime.checkpoint().expect("");
-
-        runtime.exec("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY");
-        runtime.exec("CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')");
+        f.checkpoint();
+        f.exec("ALTER COLLECTION rls_docs ENABLE ROW LEVEL SECURITY");
+        f.exec("CREATE POLICY alice_only ON rls_docs FOR SELECT USING (owner = 'alice')");
 
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw").expect("");
+        auth.bootstrap("admin", "admin-pw").unwrap();
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("analyst", "analyst-pw", Role::Read)
-            .expect("");
-        runtime.set_auth_store(auth);
+            .unwrap();
+        f.rt.set_auth_store(auth);
 
-        let _auth_guard = AuthResetGuard;
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let _ = take_last_borrowed_doc_scan_metrics();
+        let (_auth_guard, _on) = (AuthResetGuard, BorrowOv::force(true));
+        let _ = last_metrics();
         set_anonymous_request(false);
-        set_current_auth_identity("analyst".to_string(), Role::Read);
-        let rows = query_records(
-            &runtime,
-            "SELECT owner, COUNT(*) AS cnt FROM rls_docs GROUP BY owner",
-        );
+        set_current_auth_identity("analyst".into(), Role::Read);
+        let rows = f.query("SELECT owner, COUNT(*) AS cnt FROM rls_docs GROUP BY owner");
         clear_current_auth_identity();
-        assert!(take_last_borrowed_doc_scan_metrics().is_none());
+        assert!(last_metrics().is_none());
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get("owner"), Some(&Value::text("alice")));
-        assert_eq!(rows[0].get("cnt"), Some(&Value::Integer(20)));
+        assert_fields(&rows[0], &[("owner", vt("alice")), ("cnt", vi(20))]);
     }
 
     #[test]
     fn masked_with_policy_forces_ordinary_full_record_handling() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT masked_docs");
+        let f = DocFixture::paged("masked_docs");
         for i in 1u64..=20 {
-            let email = format!("user{i}@secret.io");
-            let mut body = Vec::new();
-            document_body_codec::encode(&[("score", &Value::Integer(i as i64))], &mut body)
-                .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            map.insert("email".to_string(), Value::text(email));
-            map.insert("score".to_string(), Value::Integer(i as i64));
-            insert_raw_document_entity(&runtime, "masked_docs", i, map);
+            let email = vt(format!("user{i}@secret.io"));
+            f.put_extra(
+                i,
+                &[("score", vi(i as i64))],
+                &[("email", email), ("score", vi(i as i64))],
+            );
         }
-        runtime.checkpoint().expect("");
-        let mut contract = runtime.db().collection_contract("masked_docs").expect("");
+        f.checkpoint();
+        let mut contract = f.rt.db().collection_contract("masked_docs").unwrap();
         contract
             .declared_columns
             .push(reddb_engine::catalog::DeclaredColumnContract {
@@ -4883,28 +3959,22 @@ mod tests {
                 masking: Some(reddb_types::catalog::ColumnMaskingFunction::Email),
                 ..Default::default()
             });
-        runtime
-            .db()
+        f.rt.db()
             .save_collection_contract(contract.clone())
-            .expect("");
-        runtime.sync_table_masking_from_contract(&contract);
+            .unwrap();
+        f.rt.sync_table_masking_from_contract(&contract);
 
-        let _auth_guard = AuthResetGuard;
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let _ = take_last_borrowed_doc_scan_metrics();
+        let (_auth_guard, _on) = (AuthResetGuard, BorrowOv::force(true));
+        let _ = last_metrics();
         clear_current_auth_identity();
         set_anonymous_request(true);
-        let rows = query_records(
-            &runtime,
-            "SELECT email FROM masked_docs WHERE score <= 5 ORDER BY score",
-        );
+        let rows = f.query("SELECT email FROM masked_docs WHERE score <= 5 ORDER BY score");
         set_anonymous_request(false);
-        assert!(take_last_borrowed_doc_scan_metrics().is_none());
+        assert!(last_metrics().is_none());
         assert_eq!(rows.len(), 5);
         for row in &rows {
-            let email = match row.get("email") {
-                Some(Value::Text(s)) => s.as_ref(),
-                other => panic!("{other:?}"),
+            let Value::Text(email) = row.get("email").unwrap() else {
+                panic!("{row:?}");
             };
             assert!(email.contains("***") && !email.starts_with("user"));
         }
@@ -4915,109 +3985,60 @@ mod tests {
         if crate::runtime::ran_page_counter_test_in_child() {
             return;
         }
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_paged_runtime();
-        runtime.exec("CREATE DOCUMENT wide_docs");
-
+        let f = DocFixture::paged("wide_docs");
         const ROWS: u64 = 2_400;
-        let pad_a = "a".repeat(28);
-        let pad_b = "b".repeat(28);
-        let pad_c = "c".repeat(28);
+        let (pa, pb, pc) = (vt("a".repeat(28)), vt("b".repeat(28)), vt("c".repeat(28)));
         for i in 1..=ROWS {
-            let score = ((i * 37) % 240) as i64;
-            let risk = ((i * 53) % 250) as i64;
-            let tenant = format!("t_{}", i % 8);
-            let balance = ((i * 19) % 10_000) as i64 - 2_000;
-            let meta = format!(r#"{{"org":"org_{}","tier":{}}}"#, i % 16, i % 5).into_bytes();
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("score", &Value::Integer(score)),
-                    ("risk", &Value::Integer(risk)),
-                    ("tenant", &Value::text(tenant)),
-                    ("balance", &Value::Integer(balance)),
-                    ("meta", &Value::Json(meta)),
-                    ("f01", &Value::text(pad_a.clone())),
-                    ("f02", &Value::text(pad_b.clone())),
-                    ("f03", &Value::text(pad_c.clone())),
-                    ("f04", &Value::Integer((i % 97) as i64)),
-                    ("f05", &Value::Integer((i % 89) as i64)),
-                    ("f06", &Value::Boolean(i % 2 == 0)),
-                    ("f07", &Value::Float((i as f64) * 0.25)),
-                ],
-                &mut body,
-            )
-            .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            insert_raw_document_entity(&runtime, "wide_docs", i, map);
+            let doc = [
+                ("score", vi(((i * 37) % 240) as i64)),
+                ("risk", vi(((i * 53) % 250) as i64)),
+                ("tenant", vt(format!("t_{}", i % 8))),
+                ("balance", vi(((i * 19) % 10_000) as i64 - 2_000)),
+                ("meta", org_tier(i % 16, i % 5)),
+                ("f01", pa.clone()),
+                ("f02", pb.clone()),
+                ("f03", pc.clone()),
+                ("f04", vi((i % 97) as i64)),
+                ("f05", vi((i % 89) as i64)),
+                ("f06", vb(i % 2 == 0)),
+                ("f07", vf((i as f64) * 0.25)),
+            ];
+            f.put(i, &doc);
         }
-        runtime.checkpoint().expect("");
+        f.checkpoint();
 
         let sql_group = "SELECT tenant, COUNT(*) AS cnt, COUNT(balance) AS nn, SUM(balance) AS total FROM wide_docs WHERE score >= 22 AND score < 162 AND risk < 191 GROUP BY tenant ORDER BY tenant";
         let sql_nested =
             "SELECT rid, id, tenant, score FROM wide_docs WHERE meta.org = 'org_3' ORDER BY rid";
-        let _ = query_records(&runtime, sql_group);
-        let (stock_group, stock_group_ms, stock_group_clones) = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let clones_before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_group);
-            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            let clones = reddb_engine::storage::page_cache::owned_page_clone_hits_total()
-                .saturating_sub(clones_before);
-            (res, elapsed, clones)
-        };
-        let (stock_nested, stock_nested_ms, stock_nested_clones) = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let clones_before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_nested);
-            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            let clones = reddb_engine::storage::page_cache::owned_page_clone_hits_total()
-                .saturating_sub(clones_before);
-            (res, elapsed, clones)
-        };
-        let (fast_group, fast_group_ms, m_group) = {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_group);
-            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            let m = take_last_borrowed_doc_scan_metrics().expect("");
-            (res, elapsed, m)
-        };
-        let (fast_nested, fast_nested_ms, m_nested) = {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_nested);
-            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            let m = take_last_borrowed_doc_scan_metrics().expect("");
-            (res, elapsed, m)
-        };
+        let _ = f.query(sql_group);
+        let (stock_g, stock_g_ms, _, stock_g_clones) = f.timed(sql_group, false);
+        let (stock_n, stock_n_ms, _, stock_n_clones) = f.timed(sql_nested, false);
+        let (fast_g, fast_g_ms, mg, _) = f.timed(sql_group, true);
+        let (fast_n, fast_n_ms, mn, _) = f.timed(sql_nested, true);
+        let (mg, mn) = (mg.unwrap(), mn.unwrap());
 
-        assert_records_eq(&fast_group, &stock_group, "wide_docs group");
-        assert_records_eq(&fast_nested, &stock_nested, "wide_docs nested");
-        assert_eq!(m_group.borrowed_rows, ROWS);
-        assert_eq!(m_group.owned_hot_page_clones, 0);
-        assert_eq!(m_group.fallback_entity_rows, 0);
-        assert!(m_group.leaf_visits >= 10);
-        assert_eq!(m_nested.borrowed_rows, ROWS);
-        assert_eq!(m_nested.owned_hot_page_clones, 0);
-        assert!(stock_group_clones > 0);
-        let manager = runtime.db().store().get_collection("wide_docs").expect("");
-        let (worker_sums, par_metrics) = manager
+        assert_records_eq(&fast_g, &stock_g);
+        assert_records_eq(&fast_n, &stock_n);
+        assert_eq!(
+            (
+                mg.borrowed_rows,
+                mg.owned_hot_page_clones,
+                mg.fallback_entity_rows
+            ),
+            (ROWS, 0, 0)
+        );
+        assert!(mg.leaf_visits >= 10 && stock_g_clones > 0);
+        assert_eq!((mn.borrowed_rows, mn.owned_hot_page_clones), (ROWS, 0));
+
+        let (worker_sums, pm) = f
+            .mgr()
             .try_scan_borrowed_documents_parallel(
                 None,
                 usize::MAX,
                 4,
                 2,
                 || (0u64, 0i128),
-                |acc, _chunk, item| {
+                |acc, _, item| {
                     if let BorrowedDocumentScanItem::Borrowed(doc) = item {
                         let mut off = [None; 3];
                         resolve_field_offsets_last_wins(
@@ -5026,36 +4047,26 @@ mod tests {
                             &["score", "risk", "balance"],
                             &mut off,
                         )
-                        .expect("");
-                        let s = match decode_borrowed_value_at_offset(doc.body, off[0].unwrap())
-                            .expect("")
-                        {
-                            BorrowedDocValue::Integer(n) => n,
-                            _ => unreachable!(),
-                        };
-                        let r = match decode_borrowed_value_at_offset(doc.body, off[1].unwrap())
-                            .expect("")
-                        {
-                            BorrowedDocValue::Integer(n) => n,
-                            _ => unreachable!(),
-                        };
-                        if (22..162).contains(&s) && r < 191 {
-                            acc.0 += 1;
-                            if let BorrowedDocValue::Integer(b) =
-                                decode_borrowed_value_at_offset(doc.body, off[2].unwrap())
-                                    .expect("")
+                        .unwrap();
+                        let int_at =
+                            |k| match decode_borrowed_value_at_offset(doc.body, off[k].unwrap())
+                                .unwrap()
                             {
-                                acc.1 += i128::from(b);
-                            }
+                                BorrowedDocValue::Integer(n) => n,
+                                _ => unreachable!(),
+                            };
+                        if (22..162).contains(&int_at(0)) && int_at(1) < 191 {
+                            acc.0 += 1;
+                            acc.1 += i128::from(int_at(2));
                         }
                     }
                     true
                 },
             )
-            .expect("");
-        let par_rows: u64 = worker_sums.iter().map(|(c, _)| *c).sum();
-        let par_sum: i128 = worker_sums.iter().map(|(_, s)| *s).sum();
-        let sql_rows: u64 = fast_group
+            .unwrap();
+        let par_rows: u64 = worker_sums.iter().map(|x| x.0).sum();
+        let par_sum: i128 = worker_sums.iter().map(|x| x.1).sum();
+        let sql_rows: u64 = fast_g
             .iter()
             .map(|r| match r.get("cnt") {
                 Some(Value::Integer(n)) => *n as u64,
@@ -5063,108 +4074,61 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        let sql_sum: i128 = fast_group
+        let sql_sum: i128 = fast_g
             .iter()
             .map(|r| match r.get("total") {
                 Some(Value::Integer(n)) => i128::from(*n),
-                Some(Value::Float(f)) => *f as i128,
+                Some(Value::Float(v)) => *v as i128,
                 _ => 0,
             })
             .sum();
-        assert_eq!(par_rows, sql_rows);
-        assert_eq!(par_sum, sql_sum);
-        assert!(par_metrics.workers_used >= 2);
-        assert_eq!(par_metrics.owned_hot_page_clones, 0);
-        assert_eq!(par_metrics.borrowed_rows, ROWS);
+        assert_eq!((par_rows, par_sum), (sql_rows, sql_sum));
+        assert!(pm.workers_used >= 2);
+        assert_eq!((pm.owned_hot_page_clones, pm.borrowed_rows), (0, ROWS));
 
         eprintln!(
-            "[B-42 microbench {ROWS} wide docs, {} leaves] GROUP BY: stock={stock_group_ms:.2}ms (clones={stock_group_clones}) vs borrowed={fast_group_ms:.2}ms (clones={}, workers={}, speedup={:.2}x) | NESTED meta.org: stock={stock_nested_ms:.2}ms (clones={stock_nested_clones}) vs borrowed={fast_nested_ms:.2}ms (clones={}, workers={}, speedup={:.2}x) | 4-worker parallel morsels: workers={}, clones={}",
-            m_group.leaf_visits,
-            m_group.owned_hot_page_clones,
-            m_group.workers_used,
-            stock_group_ms / fast_group_ms.max(0.001),
-            m_nested.owned_hot_page_clones,
-            m_nested.workers_used,
-            stock_nested_ms / fast_nested_ms.max(0.001),
-            par_metrics.workers_used,
-            par_metrics.owned_hot_page_clones,
+            "[B-42 microbench {ROWS} wide docs, {} leaves] GROUP BY: stock={stock_g_ms:.2}ms (clones={stock_g_clones}) vs borrowed={fast_g_ms:.2}ms (clones={}, workers={}, speedup={:.2}x) | NESTED meta.org: stock={stock_n_ms:.2}ms (clones={stock_n_clones}) vs borrowed={fast_n_ms:.2}ms (clones={}, workers={}, speedup={:.2}x) | 4-worker parallel morsels: workers={}, clones={}",
+            mg.leaf_visits, mg.owned_hot_page_clones, mg.workers_used, stock_g_ms / fast_g_ms.max(0.001),
+            mn.owned_hot_page_clones, mn.workers_used, stock_n_ms / fast_n_ms.max(0.001), pm.workers_used, pm.owned_hot_page_clones,
         );
-    }
-
-    fn make_resident_runtime() -> (tempfile::TempDir, RedDBRuntime) {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("b42b-resident-doc-scan.rdb");
-        let opts = RedDBOptions::persistent(&path)
-            .with_memory_budget(256 * 1024 * 1024)
-            .with_bounded_disk_residency(false)
-            .with_auto_checkpoint(0);
-        let mut runtime = RedDBRuntime::with_options(opts).expect("");
-        runtime.stop_background_tasks_for_test();
-        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
-        (dir, runtime)
     }
 
     #[test]
     fn b42b_resident_document_parity_filters_aggregates_nested_mvcc_and_fallbacks() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_resident_runtime();
-        runtime.exec("CREATE DOCUMENT res_docs");
-
-        for i in 1u64..=320 {
-            let region = format!("reg_{}", i % 6);
-            let score = if i % 13 == 0 {
-                Value::Null
-            } else if i % 5 == 0 {
-                Value::UnsignedInteger((i * 17) % 100)
-            } else {
-                Value::Integer(((i * 17) % 100) as i64)
-            };
-            let amount = if i % 11 == 0 {
-                Value::Null
-            } else {
-                Value::Integer(((i * 29) % 5_000) as i64 - 500)
-            };
-            let profile = format!(r#"{{"org":"org_{}","tier":{}}}"#, i % 8, i % 5).into_bytes();
-            let doc_id_val = Value::Integer(i as i64);
-            let region_val = Value::text(region);
-            let profile_val = Value::Json(profile);
-            let mut body = Vec::new();
-            let pairs: Vec<(&str, &Value)> = vec![
-                ("doc_id", &doc_id_val),
-                ("region", &region_val),
-                ("score", &score),
-                ("amount", &amount),
-                ("profile", &profile_val),
+        let f = DocFixture::resident("res_docs");
+        let put_res = |i: u64, score: Value, amt: Value, tier: u64, extra: &[(&str, Value)]| {
+            let doc = [
+                ("doc_id", vi(i as i64)),
+                ("region", vt(format!("reg_{}", i % 6))),
+                ("score", score),
+                ("amount", amt),
+                ("profile", org_tier(i % 8, tier)),
             ];
-            document_body_codec::encode(&pairs, &mut body).expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            if i == 19 {
-                map.insert("score".to_string(), Value::Integer(1));
-                map.insert("env_tag".to_string(), Value::text("envelope"));
-            }
-            if i == 23 {
-                map.insert(
-                    MODERATION_STATUS_FIELD.to_string(),
-                    Value::text(MODERATION_STATUS_PENDING),
-                );
-            }
-            if i == 29 {
-                map.insert(
-                    MODERATION_STATUS_FIELD.to_string(),
-                    Value::text(MODERATION_STATUS_REJECTED),
-                );
-            }
-            if i == 31 {
-                map.insert(MODERATION_STATUS_FIELD.to_string(), Value::text(""));
-            }
-            insert_raw_document_entity(&runtime, "res_docs", i, map);
+            f.put_extra(i, &doc, extra);
+        };
+        for i in 1u64..=320 {
+            let score = if i % 13 == 0 {
+                VN
+            } else if i % 5 == 0 {
+                vu((i * 17) % 100)
+            } else {
+                vi(((i * 17) % 100) as i64)
+            };
+            let amt = if i % 11 == 0 {
+                VN
+            } else {
+                vi(((i * 29) % 5_000) as i64 - 500)
+            };
+            let extra: Vec<(&str, Value)> = match i {
+                19 => vec![("score", vi(1)), ("env_tag", vt("envelope"))],
+                23 => vec![(MODERATION_STATUS_FIELD, vt(MODERATION_STATUS_PENDING))],
+                29 => vec![(MODERATION_STATUS_FIELD, vt(MODERATION_STATUS_REJECTED))],
+                31 => vec![(MODERATION_STATUS_FIELD, vt(""))],
+                _ => vec![],
+            };
+            put_res(i, score, amt, i % 5, &extra);
         }
-
-        let mgr = runtime.db().store().get_collection("res_docs").expect("");
+        let mgr = f.mgr();
         assert!(!mgr.has_backing());
 
         let queries = [
@@ -5181,198 +4145,102 @@ mod tests {
             "SELECT doc_id FROM res_docs WHERE doc_id IN (23, 29, 31) ORDER BY doc_id",
             "SELECT * FROM res_docs WHERE doc_id = 31",
         ];
-        for forced_workers in [1usize, 4usize] {
-            let _w = ScopedResidentDocWorkersOverride::force(forced_workers);
+        for w in [1usize, 4usize] {
+            let _w = WorkersOv::force(w);
             for sql in queries {
-                let expected = {
-                    let _off = ScopedBorrowedDocScanOverride::force(false);
-                    query_records(&runtime, sql)
-                };
-                let (actual, metrics) = {
-                    let _on = ScopedBorrowedDocScanOverride::force(true);
-                    let _ = take_last_borrowed_doc_scan_metrics();
-                    let res = query_records(&runtime, sql);
-                    let m = take_last_borrowed_doc_scan_metrics()
-                        .unwrap_or_else(|| panic!("{forced_workers} {sql}"));
-                    (res, m)
-                };
-                assert_records_eq(&actual, &expected, sql);
-                assert_eq!(metrics.owned_hot_page_clones, 0);
-                assert!(metrics.borrowed_rows > 0);
-                assert_eq!(metrics.fallback_entity_rows, 2);
+                let (_, m) = f.parity(sql);
+                assert_eq!((m.owned_hot_page_clones, m.fallback_entity_rows), (0, 2));
+                assert!(m.borrowed_rows > 0);
             }
         }
         {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _w = ScopedResidentDocWorkersOverride::force(2);
-            let before = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
-            runtime.exec("BEGIN");
-            runtime
-                .exec(
-                    r#"INSERT INTO res_docs DOCUMENT VALUES ({"doc_id":999,"region":"reg_0","score":99,"amount":100})"#,
-                );
-            let during = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
-            assert_ne!(during[0].get("cnt"), before[0].get("cnt"));
-            runtime.exec("ROLLBACK");
-            let after = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
-            assert_eq!(after[0].get("cnt"), before[0].get("cnt"));
+            let (_on, _w) = (BorrowOv::force(true), WorkersOv::force(2));
+            let before = f.query("SELECT COUNT(*) AS cnt FROM res_docs");
+            f.exec("BEGIN");
+            f.exec(r#"INSERT INTO res_docs DOCUMENT VALUES ({"doc_id":999,"region":"reg_0","score":99,"amount":100})"#);
+            assert_ne!(
+                f.query("SELECT COUNT(*) AS cnt FROM res_docs")[0].get("cnt"),
+                before[0].get("cnt")
+            );
+            f.exec("ROLLBACK");
+            assert_eq!(
+                f.query("SELECT COUNT(*) AS cnt FROM res_docs")[0].get("cnt"),
+                before[0].get("cnt")
+            );
         }
-        mgr.force_seal().expect("");
-        for i in 321u64..=420 {
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("doc_id", &Value::Integer(i as i64)),
-                    ("region", &Value::text(format!("reg_{}", i % 6))),
-                    ("score", &Value::Integer((i % 100) as i64)),
-                    ("amount", &Value::Integer(100)),
-                    (
-                        "profile",
-                        &Value::Json(format!(r#"{{"org":"org_{}","tier":3}}"#, i % 8).into_bytes()),
-                    ),
-                ],
-                &mut body,
-            )
-            .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            insert_raw_document_entity(&runtime, "res_docs", i, map);
-        }
-        mgr.force_seal().expect("");
-        for i in 421u64..=460 {
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("doc_id", &Value::Integer(i as i64)),
-                    ("region", &Value::text(format!("reg_{}", i % 6))),
-                    ("score", &Value::Integer((i % 100) as i64)),
-                    ("amount", &Value::Integer(200)),
-                    (
-                        "profile",
-                        &Value::Json(format!(r#"{{"org":"org_{}","tier":4}}"#, i % 8).into_bytes()),
-                    ),
-                ],
-                &mut body,
-            )
-            .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            insert_raw_document_entity(&runtime, "res_docs", i, map);
+        for (range, amt, tier) in [(321u64..=420, 100i64, 3), (421u64..=460, 200i64, 4)] {
+            mgr.force_seal().unwrap();
+            for i in range {
+                put_res(i, vi((i % 100) as i64), vi(amt), tier, &[]);
+            }
         }
         assert!(mgr.segment_ids().len() >= 3);
-        for sql in [
-            "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM res_docs GROUP BY region ORDER BY region",
-            "SELECT doc_id, score FROM res_docs WHERE score < 15 ORDER BY doc_id",
-            "SELECT profile.org, COUNT(*) AS cnt FROM res_docs WHERE profile.tier >= 3 GROUP BY profile.org ORDER BY profile.org",
-        ] {
-            let expected = {
-                let _off = ScopedBorrowedDocScanOverride::force(false);
-                query_records(&runtime, sql)
-            };
-            let (actual, metrics) = {
-                let _on = ScopedBorrowedDocScanOverride::force(true);
-                let _w = ScopedResidentDocWorkersOverride::force(4);
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let res = query_records(&runtime, sql);
-                let m = take_last_borrowed_doc_scan_metrics().expect("");
-                (res, m)
-            };
-            assert_records_eq(&actual, &expected, sql);
-            assert!(metrics.borrowed_rows >= 450);
-            assert_eq!(metrics.owned_hot_page_clones, 0);
-        }
-        runtime.exec("CREATE DOCUMENT dup_res_docs");
-        let mut dup_body = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("doc_id", &Value::Integer(1)),
-                ("score", &Value::Integer(5)),
-                ("score", &Value::Integer(88)),
-            ],
-            &mut dup_body,
-        )
-        .expect("");
-        let mut dup_map = StdHashMap::new();
-        dup_map.insert("body".to_string(), Value::Json(dup_body));
-        insert_raw_document_entity(&runtime, "dup_res_docs", 1, dup_map);
         {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _w = ScopedResidentDocWorkersOverride::force(2);
-            let canonical = query_records(&runtime, "SELECT * FROM dup_res_docs");
-            assert_eq!(canonical[0].get("score"), Some(&Value::Integer(88)));
-            let lt10 = query_records(
-                &runtime,
-                "SELECT COUNT(*) AS cnt FROM dup_res_docs WHERE score < 10",
-            );
-            assert_eq!(lt10[0].get("cnt"), Some(&Value::Integer(0)));
-            let gt50 = query_records(
-                &runtime,
-                "SELECT doc_id, score FROM dup_res_docs WHERE score > 50",
-            );
-            assert_eq!(gt50.len(), 1);
-            assert_eq!(gt50[0].get("score"), Some(&Value::Integer(88)));
+            let _w = WorkersOv::force(4);
+            for sql in [
+                "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM res_docs GROUP BY region ORDER BY region",
+                "SELECT doc_id, score FROM res_docs WHERE score < 15 ORDER BY doc_id",
+                "SELECT profile.org, COUNT(*) AS cnt FROM res_docs WHERE profile.tier >= 3 GROUP BY profile.org ORDER BY profile.org",
+            ] {
+                let (_, m) = f.parity(sql);
+                assert!(m.borrowed_rows >= 450 && m.owned_hot_page_clones == 0);
+            }
         }
-        runtime.exec("CREATE DOCUMENT secret_res_docs");
-        let mut sec_body = Vec::new();
-        document_body_codec::encode(
-            &[
-                ("score", &Value::Integer(42)),
-                ("token", &Value::Secret(b"top-secret".to_vec())),
-            ],
-            &mut sec_body,
-        )
-        .expect("");
-        let mut sec_map = StdHashMap::new();
-        sec_map.insert("body".to_string(), Value::Json(sec_body));
-        insert_raw_document_entity(&runtime, "secret_res_docs", 1, sec_map);
+        f.exec("CREATE DOCUMENT dup_res_docs");
+        f.put_in(
+            "dup_res_docs",
+            1,
+            &[("doc_id", vi(1)), ("score", vi(5)), ("score", vi(88))],
+            &[],
+            false,
+        );
         {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let res = runtime.execute_query("SELECT token FROM secret_res_docs WHERE score = 42");
-            let _ = res;
-            assert!(take_last_borrowed_doc_scan_metrics().is_none());
+            let (_on, _w) = (BorrowOv::force(true), WorkersOv::force(2));
+            assert_eq!(
+                f.query("SELECT * FROM dup_res_docs")[0].get("score"),
+                Some(&vi(88))
+            );
+            assert_eq!(
+                f.query("SELECT COUNT(*) AS cnt FROM dup_res_docs WHERE score < 10")[0].get("cnt"),
+                Some(&vi(0))
+            );
+            let gt50 = f.query("SELECT doc_id, score FROM dup_res_docs WHERE score > 50");
+            assert_eq!((gt50.len(), gt50[0].get("score")), (1, Some(&vi(88))));
+        }
+        f.exec("CREATE DOCUMENT secret_res_docs");
+        f.put_in(
+            "secret_res_docs",
+            1,
+            &[
+                ("score", vi(42)),
+                ("token", Value::Secret(b"top-secret".to_vec())),
+            ],
+            &[],
+            false,
+        );
+        {
+            let _on = BorrowOv::force(true);
+            let _ = last_metrics();
+            let _ =
+                f.rt.execute_query("SELECT token FROM secret_res_docs WHERE score = 42");
+            assert!(last_metrics().is_none());
         }
     }
 
     #[test]
     fn b42c_contractless_replica_resident_document_uses_borrowed_scan_safely() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_resident_runtime();
-        let store = runtime.db().store();
-        let doc_mgr = store.get_or_create_collection("replica_docs");
-        assert!(runtime.db().collection_contract("replica_docs").is_none());
+        let f = DocFixture::new(false, "", Some((false, None)));
+        let store = f.rt.db().store();
+        let _ = store.get_or_create_collection("replica_docs");
+        assert!(f.rt.db().collection_contract("replica_docs").is_none());
         for i in 1u64..=120 {
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("doc_id", &Value::Integer(i as i64)),
-                    ("region", &Value::text(format!("r_{}", i % 4))),
-                    ("score", &Value::Integer((i % 50) as i64)),
-                    (
-                        "profile",
-                        &Value::Json(format!(r#"{{"org":"o_{}"}}"#, i % 5).into_bytes()),
-                    ),
-                ],
-                &mut body,
-            )
-            .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            let mut row = RowData::new(Vec::new());
-            row.named = Some(Box::new(map));
-            doc_mgr
-                .insert(UnifiedEntity::new(
-                    EntityId::new(i),
-                    EntityKind::TableRow {
-                        table: Arc::from("replica_docs"),
-                        row_id: i,
-                    },
-                    EntityData::Row(row),
-                ))
-                .expect("");
+            let doc = [
+                ("doc_id", vi(i as i64)),
+                ("region", vt(format!("r_{}", i % 4))),
+                ("score", vi((i % 50) as i64)),
+                ("profile", vj(format!(r#"{{"org":"o_{}"}}"#, i % 5))),
+            ];
+            f.put_in("replica_docs", i, &doc, &[], false);
         }
         for sql in [
             "SELECT COUNT(*) AS cnt FROM replica_docs WHERE score < 10",
@@ -5381,429 +4249,229 @@ mod tests {
             "SELECT doc_id, profile.org FROM replica_docs WHERE profile.org = 'o_2' ORDER BY doc_id",
             "SELECT doc_id, score FROM replica_docs ORDER BY doc_id LIMIT 15",
         ] {
-            let expected = {
-                let _off = ScopedBorrowedDocScanOverride::force(false);
-                query_records(&runtime, sql)
-            };
-            let (actual, metrics) = {
-                let _on = ScopedBorrowedDocScanOverride::force(true);
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let res = query_records(&runtime, sql);
-                let m = take_last_borrowed_doc_scan_metrics()
-                    .unwrap_or_else(|| panic!("{sql}"));
-                (res, m)
-            };
-            assert_records_eq(&actual, &expected, sql);
-            assert_eq!(metrics.borrowed_rows, 120);
-            assert_eq!(metrics.fallback_entity_rows, 0);
+            let (_, m) = f.parity(sql);
+            assert_eq!((m.borrowed_rows, m.fallback_entity_rows), (120, 0));
         }
-        let tbl_mgr = store.get_or_create_collection("replica_tbl");
+        let _ = store.get_or_create_collection("replica_tbl");
         for i in 1u64..=40 {
-            let mut map = StdHashMap::new();
-            map.insert("id".to_string(), Value::Integer(i as i64));
-            map.insert("val".to_string(), Value::Integer((i * 10) as i64));
-            let mut row = RowData::new(Vec::new());
-            row.named = Some(Box::new(map));
-            tbl_mgr
-                .insert(UnifiedEntity::new(
-                    EntityId::new(i),
-                    EntityKind::TableRow {
-                        table: Arc::from("replica_tbl"),
-                        row_id: i,
-                    },
-                    EntityData::Row(row),
-                ))
-                .expect("");
+            let m = StdHashMap::from([
+                ("id".into(), vi(i as i64)),
+                ("val".into(), vi((i * 10) as i64)),
+            ]);
+            f.write_raw("replica_tbl", i, m, false);
         }
-        {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let rows = query_records(
-                &runtime,
-                "SELECT id, val FROM replica_tbl WHERE id <= 5 ORDER BY id",
-            );
-            assert_eq!(rows.len(), 5);
-            assert!(take_last_borrowed_doc_scan_metrics().is_none());
-        }
+        let _on = BorrowOv::force(true);
+        let _ = last_metrics();
+        assert_eq!(
+            f.query("SELECT id, val FROM replica_tbl WHERE id <= 5 ORDER BY id")
+                .len(),
+            5
+        );
+        assert!(last_metrics().is_none());
     }
 
     #[test]
     fn b42b_resident_morsel_parallel_scaling_and_speedup_24500_docs() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-
-        let (_dir, runtime) = make_resident_runtime();
-        runtime.exec("CREATE DOCUMENT scale_docs");
-
+        let f = DocFixture::resident("scale_docs");
         const ROWS: u64 = 24_500;
-        let pad_a = "a".repeat(32);
-        let pad_b = "b".repeat(32);
-        let pad_c = "c".repeat(32);
-        let mgr = runtime.db().store().get_collection("scale_docs").expect("");
+        let (pa, pb, pc) = (vt("a".repeat(32)), vt("b".repeat(32)), vt("c".repeat(32)));
         for i in 1..=ROWS {
-            let score = ((i * 37) % 100) as i64;
-            let region = format!("reg_{}", i % 8);
-            let amount = ((i * 19) % 10_000) as i64 - 2_000;
-            let profile = format!(r#"{{"org":"org_{}","tier":{}}}"#, i % 16, i % 5).into_bytes();
-            let mut body = Vec::new();
-            document_body_codec::encode(
-                &[
-                    ("doc_id", &Value::Integer(i as i64)),
-                    ("score", &Value::Integer(score)),
-                    ("region", &Value::text(region)),
-                    ("amount", &Value::Integer(amount)),
-                    ("profile", &Value::Json(profile)),
-                    ("f01", &Value::text(pad_a.clone())),
-                    ("f02", &Value::text(pad_b.clone())),
-                    ("f03", &Value::text(pad_c.clone())),
-                    ("f04", &Value::Integer((i % 97) as i64)),
-                    ("f05", &Value::Boolean(i % 2 == 0)),
-                ],
-                &mut body,
-            )
-            .expect("");
-            let mut map = StdHashMap::new();
-            map.insert("body".to_string(), Value::Json(body));
-            let mut row = RowData::new(Vec::new());
-            row.named = Some(Box::new(map));
-            mgr.insert(UnifiedEntity::new(
-                EntityId::new(i),
-                EntityKind::TableRow {
-                    table: Arc::from("scale_docs"),
-                    row_id: i,
-                },
-                EntityData::Row(row),
-            ))
-            .expect("");
+            let doc = [
+                ("doc_id", vi(i as i64)),
+                ("score", vi(((i * 37) % 100) as i64)),
+                ("region", vt(format!("reg_{}", i % 8))),
+                ("amount", vi(((i * 19) % 10_000) as i64 - 2_000)),
+                ("profile", org_tier(i % 16, i % 5)),
+                ("f01", pa.clone()),
+                ("f02", pb.clone()),
+                ("f03", pc.clone()),
+                ("f04", vi((i % 97) as i64)),
+                ("f05", vb(i % 2 == 0)),
+            ];
+            f.put(i, &doc);
         }
-        assert!(!mgr.has_backing());
-        assert_eq!(mgr.segment_ids().len(), 1);
+        let mgr = f.mgr();
+        assert!(!mgr.has_backing() && mgr.segment_ids().len() == 1);
 
         let sql_group = "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM scale_docs GROUP BY region ORDER BY region";
         let sql_count = "SELECT COUNT(*) AS cnt FROM scale_docs WHERE score < 10";
         let sql_nested = "SELECT doc_id, region, score, profile.org FROM scale_docs WHERE profile.org = 'org_3' ORDER BY doc_id";
 
-        let (stock_group, stock_group_ms) = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_group);
-            (res, t0.elapsed().as_secs_f64() * 1000.0)
-        };
-        let (stock_count, stock_count_ms) = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_count);
-            (res, t0.elapsed().as_secs_f64() * 1000.0)
-        };
-        let (stock_nested, stock_nested_ms) = {
-            let _off = ScopedBorrowedDocScanOverride::force(false);
-            let t0 = Instant::now();
-            let res = query_records(&runtime, sql_nested);
-            (res, t0.elapsed().as_secs_f64() * 1000.0)
-        };
+        let (stock_g, stock_g_ms, _, _) = f.timed(sql_group, false);
+        let (stock_c, stock_c_ms, _, _) = f.timed(sql_count, false);
+        let (stock_n, stock_n_ms, _, _) = f.timed(sql_nested, false);
 
-        let mut group_timings = Vec::new();
-        let mut count_timings = Vec::new();
-        let mut nested_timings = Vec::new();
+        let bench_3 =
+            |sql: &str, expected: &[UnifiedRecord], workers: usize, strict: bool| -> f64 {
+                let (mut runs, mut res, mut m) = (
+                    Vec::with_capacity(3),
+                    Vec::new(),
+                    BorrowedDocumentScanMetrics::default(),
+                );
+                for _ in 0..3 {
+                    let (r, ms, metrics, _) = f.timed(sql, true);
+                    (res, m) = (r, metrics.unwrap());
+                    runs.push(ms);
+                }
+                runs.sort_by(|a, b| a.total_cmp(b));
+                assert_records_eq(&res, expected);
+                assert_eq!((m.borrowed_rows, m.workers_used), (ROWS, workers));
+                if strict {
+                    assert_eq!((m.fallback_entity_rows, m.owned_hot_page_clones), (0, 0));
+                }
+                runs[1]
+            };
 
-        for workers in [1usize, 2, 4, 8] {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _w = ScopedResidentDocWorkersOverride::force(workers);
-            let _ = query_records(&runtime, sql_group);
-            let mut g_runs = Vec::with_capacity(3);
-            let mut g_res = Vec::new();
-            let mut g_m = BorrowedDocumentScanMetrics::default();
-            for _ in 0..3 {
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let t0 = Instant::now();
-                g_res = query_records(&runtime, sql_group);
-                g_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
-                g_m = take_last_borrowed_doc_scan_metrics().expect("");
-            }
-            g_runs.sort_by(|a, b| a.total_cmp(b));
-            assert_records_eq(&g_res, &stock_group, "scale_docs group");
-            assert_eq!(g_m.borrowed_rows, ROWS);
-            assert_eq!(g_m.fallback_entity_rows, 0);
-            assert_eq!(g_m.owned_hot_page_clones, 0);
-            assert_eq!(g_m.workers_used, workers);
-            group_timings.push((workers, g_runs[1]));
-
-            let mut c_runs = Vec::with_capacity(3);
-            let mut c_res = Vec::new();
-            let mut c_m = BorrowedDocumentScanMetrics::default();
-            for _ in 0..3 {
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let t0 = Instant::now();
-                c_res = query_records(&runtime, sql_count);
-                c_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
-                c_m = take_last_borrowed_doc_scan_metrics().expect("");
-            }
-            c_runs.sort_by(|a, b| a.total_cmp(b));
-            assert_records_eq(&c_res, &stock_count, "scale_docs count");
-            assert_eq!(c_m.borrowed_rows, ROWS);
-            assert_eq!(c_m.workers_used, workers);
-            count_timings.push((workers, c_runs[1]));
-
-            let mut n_runs = Vec::with_capacity(3);
-            let mut n_res = Vec::new();
-            let mut n_m = BorrowedDocumentScanMetrics::default();
-            for _ in 0..3 {
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let t0 = Instant::now();
-                n_res = query_records(&runtime, sql_nested);
-                n_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
-                n_m = take_last_borrowed_doc_scan_metrics().expect("");
-            }
-            n_runs.sort_by(|a, b| a.total_cmp(b));
-            assert_records_eq(&n_res, &stock_nested, "scale_docs nested");
-            assert_eq!(n_m.borrowed_rows, ROWS);
-            assert_eq!(n_m.workers_used, workers);
-            nested_timings.push((workers, n_runs[1]));
+        let (mut gt, mut ct, mut nt) = (Vec::new(), Vec::new(), Vec::new());
+        for w in [1usize, 2, 4, 8] {
+            let (_on, _w) = (BorrowOv::force(true), WorkersOv::force(w));
+            let _ = f.query(sql_group);
+            gt.push(bench_3(sql_group, &stock_g, w, true));
+            ct.push(bench_3(sql_count, &stock_c, w, false));
+            nt.push(bench_3(sql_nested, &stock_n, w, false));
         }
         {
-            let _on = ScopedBorrowedDocScanOverride::force(true);
-            let _w = ScopedResidentDocWorkersOverride::force(0);
-            runtime.hardware_governor().evaluate_sample(
-                crate::utils::hardware_governor::HostPressureSample {
-                    memory_psi: Some(crate::utils::hardware_governor::PsiMetric {
-                        full_avg10: 50.0,
-                        ..Default::default()
-                    }),
+            use crate::utils::hardware_governor::{
+                HardwareGreedMode, HostPressureSample, PsiMetric,
+            };
+            let (_on, _w) = (BorrowOv::force(true), WorkersOv::force(0));
+            let sample = HostPressureSample {
+                memory_psi: Some(PsiMetric {
+                    full_avg10: 50.0,
                     ..Default::default()
-                },
-                0.95,
-                2.0,
-            );
-            assert_eq!(
-                runtime.hardware_governor().mode(),
-                crate::utils::hardware_governor::HardwareGreedMode::Yielding
-            );
-            let _ = take_last_borrowed_doc_scan_metrics();
-            let _ = query_records(&runtime, sql_group);
-            let ym = take_last_borrowed_doc_scan_metrics().expect("");
-            assert_eq!(ym.workers_used, 1);
+                }),
+                ..Default::default()
+            };
+            f.rt.hardware_governor().evaluate_sample(sample, 0.95, 2.0);
+            assert_eq!(f.rt.hardware_governor().mode(), HardwareGreedMode::Yielding);
+            let _ = last_metrics();
+            let _ = f.query(sql_group);
+            assert_eq!(last_metrics().unwrap().workers_used, 1);
         }
 
         eprintln!(
-            "[B-42b resident 24,500 docs] GROUP BY: stock={stock_group_ms:.2}ms vs 1t={:.2}ms ({:.1}x) / 2t={:.2}ms ({:.1}x) / 4t={:.2}ms ({:.1}x) / 8t={:.2}ms ({:.1}x) | COUNT WHERE: stock={stock_count_ms:.2}ms vs 1t={:.2}ms / 2t={:.2}ms / 4t={:.2}ms / 8t={:.2}ms | NESTED profile.org: stock={stock_nested_ms:.2}ms vs 1t={:.2}ms / 2t={:.2}ms / 4t={:.2}ms / 8t={:.2}ms",
-            group_timings[0].1,
-            stock_group_ms / group_timings[0].1.max(0.001),
-            group_timings[1].1,
-            stock_group_ms / group_timings[1].1.max(0.001),
-            group_timings[2].1,
-            stock_group_ms / group_timings[2].1.max(0.001),
-            group_timings[3].1,
-            stock_group_ms / group_timings[3].1.max(0.001),
-            count_timings[0].1,
-            count_timings[1].1,
-            count_timings[2].1,
-            count_timings[3].1,
-            nested_timings[0].1,
-            nested_timings[1].1,
-            nested_timings[2].1,
-            nested_timings[3].1,
+            "[B-42b resident 24,500 docs] GROUP BY: stock={stock_g_ms:.2}ms vs 1t={:.2}ms ({:.1}x) / 2t={:.2}ms ({:.1}x) / 4t={:.2}ms ({:.1}x) / 8t={:.2}ms ({:.1}x) | COUNT WHERE: stock={stock_c_ms:.2}ms vs 1t={:.2}ms / 2t={:.2}ms / 4t={:.2}ms / 8t={:.2}ms | NESTED profile.org: stock={stock_n_ms:.2}ms vs 1t={:.2}ms / 2t={:.2}ms / 4t={:.2}ms / 8t={:.2}ms",
+            gt[0], stock_g_ms / gt[0].max(0.001), gt[1], stock_g_ms / gt[1].max(0.001),
+            gt[2], stock_g_ms / gt[2].max(0.001), gt[3], stock_g_ms / gt[3].max(0.001),
+            ct[0], ct[1], ct[2], ct[3], nt[0], nt[1], nt[2], nt[3],
         );
     }
 
     #[test]
     fn b90b_document_id_fallback_to_logical_id_only_when_body_lacks_id() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _on = ScopedBorrowedDocScanOverride::force(true);
-        let _bitmap_lock = doc_bitmap_override_lock();
-        let _bitmap_off = ScopedDocBitmapCacheOverride::force(false);
-
+        let _g = DocScanGuard::lock(false, Some(true));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("b90b_doc_id.rdb");
         let open = || {
-            let rt = RedDBRuntime::with_options(
-                RedDBOptions::persistent(&path)
-                    .with_storage_profile(
-                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                    )
-                    .unwrap(),
-            )
-            .unwrap();
+            let preset =
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection();
+            let opts = RedDBOptions::persistent(&path)
+                .with_storage_profile(preset)
+                .unwrap();
+            let rt = RedDBRuntime::with_options(opts).unwrap();
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt
         };
-
-        let (alpha_rid, first_rid, null_id_rid) = {
+        let rid_of = |rt: &RedDBRuntime, sql: &str| match rt.rows(sql)[0].get("rid") {
+            Some(Value::UnsignedInteger(n)) => *n,
+            Some(Value::Integer(n)) => *n as u64,
+            other => panic!("{other:?}"),
+        };
+        let chk = |rt: &RedDBRuntime, tbl: &str, pred: &str, exp: Option<&str>| {
+            let rows = rt.rows(&format!("SELECT name FROM {tbl} WHERE {pred}"));
+            match exp {
+                Some(name) => assert_eq!((rows.len(), rows[0].get("name")), (1, Some(&vt(name)))),
+                None => assert_eq!(rows.len(), 0),
+            }
+        };
+        let verify = |rt: &RedDBRuntime, a: u64, f: u64, n: u64, full: bool| {
+            let _ = last_metrics();
+            chk(
+                rt,
+                "docs_no_id",
+                &format!("id BETWEEN {a} AND {a}"),
+                Some("alpha"),
+            );
+            assert!(last_metrics().unwrap().borrowed_rows >= 2);
+            chk(
+                rt,
+                "docs_with_id",
+                &format!("id BETWEEN {f} AND {f}"),
+                Some("second"),
+            );
+            chk(rt, "docs_with_id", &format!("id BETWEEN {n} AND {n}"), None);
+            if full {
+                chk(rt, "docs_no_id", &format!("id = {a}"), Some("alpha"));
+                chk(
+                    rt,
+                    "docs_no_id",
+                    &format!("body.id BETWEEN {a} AND {a}"),
+                    None,
+                );
+                chk(rt, "docs_with_id", "id BETWEEN 50 AND 50", Some("first"));
+                chk(rt, "docs_with_id", &format!("id = {f}"), Some("second"));
+                chk(rt, "docs_with_id", &format!("id = {n}"), None);
+            }
+        };
+        let (a, f_rid, n) = {
             let rt = open();
             rt.exec("CREATE DOCUMENT docs_no_id");
             rt.exec(r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"alpha","score":10})"#);
             rt.exec(r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"beta","score":20})"#);
-            let alpha_row = rt.exec("SELECT rid FROM docs_no_id WHERE name = 'alpha'");
-            let alpha_rid = match alpha_row.result.records[0].get("rid") {
-                Some(Value::UnsignedInteger(n)) => *n,
-                Some(Value::Integer(n)) => *n as u64,
-                other => panic!("{other:?}"),
-            };
+            let a = rid_of(&rt, "SELECT rid FROM docs_no_id WHERE name = 'alpha'");
             rt.exec("CREATE DOCUMENT docs_with_id");
             rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#);
-            let first_row = rt.exec("SELECT rid FROM docs_with_id WHERE name = 'first'");
-            let first_rid = match first_row.result.records[0].get("rid") {
-                Some(Value::UnsignedInteger(n)) => *n,
-                Some(Value::Integer(n)) => *n as u64,
-                other => panic!("{other:?}"),
-            };
+            let f_rid = rid_of(&rt, "SELECT rid FROM docs_with_id WHERE name = 'first'");
             rt.exec(&format!(
-                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({{"id":{first_rid},"name":"second"}})"#
+                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({{"id":{f_rid},"name":"second"}})"#
             ));
             rt.exec(r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":null,"name":"null_id"})"#);
-            let null_row = rt.exec("SELECT rid FROM docs_with_id WHERE name = 'null_id'");
-            let null_id_rid = match null_row.result.records[0].get("rid") {
-                Some(Value::UnsignedInteger(n)) => *n,
-                Some(Value::Integer(n)) => *n as u64,
-                other => panic!("{other:?}"),
-            };
-
-            let verify = |rt: &RedDBRuntime, phase: &str| {
-                let hit_plain = rt.exec(&format!(
-                    "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
-                ));
-                assert_eq!(hit_plain.result.records.len(), 1);
-                assert_eq!(
-                    hit_plain.result.records[0].get("name"),
-                    Some(&Value::text("alpha"))
-                );
-                let _ = take_last_borrowed_doc_scan_metrics();
-                let hit_borrowed = rt.exec(&format!(
-                    "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
-                ));
-                assert_eq!(hit_borrowed.result.records.len(), 1);
-                assert_eq!(
-                    hit_borrowed.result.records[0].get("name"),
-                    Some(&Value::text("alpha"))
-                );
-                let m = take_last_borrowed_doc_scan_metrics().expect("");
-                assert!(m.borrowed_rows >= 2);
-                let body_miss = rt.exec(&format!(
-                    "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
-                ));
-                assert_eq!(body_miss.result.records.len(), 0);
-                let by_50 = rt.exec("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50");
-                assert_eq!(by_50.result.records.len(), 1);
-                assert_eq!(
-                    by_50.result.records[0].get("name"),
-                    Some(&Value::text("first"))
-                );
-                for sql in [
-                    format!("SELECT name FROM docs_with_id WHERE id = {first_rid}"),
-                    format!(
-                        "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
-                    ),
-                ] {
-                    let by_collision = rt.exec(&sql);
-                    assert_eq!(by_collision.result.records.len(), 1);
-                    assert_eq!(
-                        by_collision.result.records[0].get("name"),
-                        Some(&Value::text("second"))
-                    );
-                }
-                for sql in [
-                    format!("SELECT name FROM docs_with_id WHERE id = {null_id_rid}"),
-                    format!(
-                        "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
-                    ),
-                ] {
-                    let by_null_rid = rt.exec(&sql);
-                    assert_eq!(
-                        by_null_rid.result.records.len(),
-                        0);
-                }
-            };
-
-            verify(&rt, "resident_live");
+            let n = rid_of(&rt, "SELECT rid FROM docs_with_id WHERE name = 'null_id'");
+            verify(&rt, a, f_rid, n, true);
             rt.checkpoint().unwrap();
-            verify(&rt, "post_checkpoint");
-            (alpha_rid, first_rid, null_id_rid)
+            verify(&rt, a, f_rid, n, true);
+            (a, f_rid, n)
         };
-        let reopened = open();
-        let _ = take_last_borrowed_doc_scan_metrics();
-        let hit = reopened.exec(&format!(
-            "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
-        ));
-        assert_eq!(hit.result.records.len(), 1);
-        assert_eq!(
-            hit.result.records[0].get("name"),
-            Some(&Value::text("alpha"))
-        );
-        let m = take_last_borrowed_doc_scan_metrics().expect("");
-        assert!(m.borrowed_rows >= 2);
-
-        let by_collision = reopened.exec(&format!(
-            "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
-        ));
-        assert_eq!(by_collision.result.records.len(), 1);
-        assert_eq!(
-            by_collision.result.records[0].get("name"),
-            Some(&Value::text("second"))
-        );
-
-        let by_null_rid = reopened.exec(&format!(
-            "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
-        ));
-        assert_eq!(by_null_rid.result.records.len(), 0);
+        verify(&open(), a, f_rid, n, false);
     }
 
     #[test]
     fn borrowed_document_any_and_indexed_comparisons_match_sql() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
-        let item = |price| Value::Json(format!(r#"{{"price":{price}}}"#).into_bytes());
-        for (index, (tags, items)) in [
-            (
-                Value::Array(vec![Value::text("cor1")]),
-                Value::Array(vec![item(101)]),
-            ),
-            (
-                Value::Array(vec![Value::text("cor10")]),
-                Value::Json(br#"[{"price":201}]"#.to_vec()),
-            ),
-            (Value::Array(vec![]), Value::Array(vec![])),
-            (
-                Value::Array(vec![Value::Null]),
-                Value::Json(br#"[{"price":101}]"#.to_vec()),
-            ),
-            (
-                Value::Array(vec![Value::Null, Value::text("cor1")]),
-                Value::Array(vec![item(100), item(200)]),
-            ),
-            (Value::Null, Value::Null),
-            (Value::text("cor1"), Value::Null),
-            (
-                Value::Array(vec![Value::Integer(7)]),
-                Value::Array(vec![item(110)]),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = index + 1;
-            insert_scan_fixture(
-                &rt,
-                id as u64,
-                &[
-                    ("doc_id", &Value::Integer(id as i64)),
-                    ("tags", &tags),
-                    ("items", &items),
-                ],
+        let f = DocFixture::paged("catalog_fixture_rows");
+        let item = |p| vj(format!(r#"{{"price":{p}}}"#));
+        let cases = [
+            (va(vec![vt("cor1")]), va(vec![item(101)])),
+            (va(vec![vt("cor10")]), vj(br#"[{"price":201}]"#)),
+            (va(vec![]), va(vec![])),
+            (va(vec![VN]), vj(br#"[{"price":101}]"#)),
+            (va(vec![VN, vt("cor1")]), va(vec![item(100), item(200)])),
+            (VN, VN),
+            (vt("cor1"), VN),
+            (va(vec![vi(7)]), va(vec![item(110)])),
+        ];
+        for (idx, (tags, items)) in cases.into_iter().enumerate() {
+            f.put3(
+                idx as u64 + 1,
+                "doc_id",
+                vi(idx as i64 + 1),
+                "tags",
+                tags,
+                "items",
+                items,
             );
         }
-        insert_scan_fixture(&rt, 9, &[("doc_id", &Value::Integer(9))]);
-        rt.checkpoint().expect("");
-        for prefix in ["", "body."] {
-            let any = format!("'cor1' = ANY({prefix}tags)");
-            let price = format!("{prefix}items[0].price > 100");
-            for (predicate, ids) in [
+        f.put1(9, "doc_id", vi(9));
+        f.checkpoint();
+        for pfx in ["", "body."] {
+            let (any, price) = (
+                format!("'cor1' = ANY({pfx}tags)"),
+                format!("{pfx}items[0].price > 100"),
+            );
+            for (pred, ids) in [
                 (any.clone(), vec![1, 5]),
                 (format!("NOT ({any})"), vec![2, 3, 8]),
-                (format!("NOT (NULL = ANY({prefix}tags))"), vec![3]),
-                (format!("7 = ANY({prefix}tags)"), vec![8]),
+                (format!("NOT (NULL = ANY({pfx}tags))"), vec![3]),
+                (format!("7 = ANY({pfx}tags)"), vec![8]),
                 (format!("{any} OR doc_id = 4"), vec![1, 4, 5]),
                 (format!("NOT ({any} OR doc_id = 2)"), vec![3, 8]),
                 (
@@ -5812,29 +4480,23 @@ mod tests {
                 ),
                 (price.clone(), vec![1, 2, 4, 8]),
                 (format!("{any} AND {price}"), vec![1]),
-                (format!("{prefix}items[1].price > 100"), vec![5]),
+                (format!("{pfx}items[1].price > 100"), vec![5]),
             ] {
-                let sql = format!(
-                    "SELECT doc_id FROM catalog_fixture_rows WHERE {predicate} ORDER BY doc_id"
-                );
-                let actual = check_selective_document_rows(&rt, &sql);
-                assert_eq!(
-                    actual
-                        .iter()
-                        .map(|row| row.get("doc_id").cloned())
-                        .collect::<Vec<_>>(),
-                    ids.into_iter()
-                        .map(|id| Some(Value::Integer(id)))
-                        .collect::<Vec<_>>()
-                );
+                let sql =
+                    format!("SELECT doc_id FROM catalog_fixture_rows WHERE {pred} ORDER BY doc_id");
+                let actual: Vec<_> = f
+                    .selective(&sql)
+                    .into_iter()
+                    .map(|r| r.get("doc_id").cloned())
+                    .collect();
+                let exp: Vec<_> = ids.into_iter().map(|id| Some(vi(id))).collect();
+                assert_eq!(actual, exp);
             }
         }
     }
 
     #[test]
     fn borrowed_document_any_matches_json_decoder_and_validates_suffixes() {
-        use reddb_engine::query::runtime::values::{equal_any, runtime_values_equal};
-
         for (raw, compact) in [
             ("[]", true),
             ("[null]", true),
@@ -5853,33 +4515,15 @@ mod tests {
             (r#"["cor1","unterminated]"#, false),
             (r#""cor1""#, false),
         ] {
-            let bytes = raw.as_bytes();
-            let array = Value::Json(bytes.to_vec());
-            for needle in [
-                Value::text("cor1"),
-                Value::text(""),
-                Value::text("café"),
-                Value::Null,
-                Value::Integer(7),
-            ] {
-                let expected = match equal_any(&needle, &array, |a, b| {
-                    Ok::<_, ()>(runtime_values_equal(a, b))
-                })
-                .unwrap()
-                {
-                    Some(true) => FilterVerdict::True,
-                    Some(false) => FilterVerdict::False,
-                    None => FilterVerdict::Unknown,
-                };
-                let fast = compact_json_text_any(bytes, &needle);
+            let (bytes, array) = (raw.as_bytes(), vj(raw));
+            for needle in [vt("cor1"), vt(""), vt("café"), VN, vi(7)] {
+                let exp = expected_equal_any(&needle, &array);
+                let fast = (compact && !matches!(needle, Value::Integer(_))).then_some(exp);
+                assert_eq!(compact_json_text_any(bytes, &needle), fast);
+                let res = ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes));
                 assert_eq!(
-                    fast,
-                    (compact && !matches!(needle, Value::Integer(_))).then_some(expected)
-                );
-                let resolved = ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes));
-                assert_eq!(
-                    evaluate_doc_equal_any(&needle, resolved, &[], false).unwrap(),
-                    expected
+                    evaluate_doc_equal_any(&needle, res, &[], false).unwrap(),
+                    exp
                 );
             }
         }
@@ -5887,12 +4531,8 @@ mod tests {
 
     #[test]
     fn borrowed_document_any_json_arrays_and_count() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
-        for (index, tags) in [
+        let f = DocFixture::paged("catalog_fixture_rows");
+        for (idx, tags) in [
             r#"["cor10"]"#,
             r#"["cor1","cor1"]"#,
             r#"[null,"cor\u0031"]"#,
@@ -5904,116 +4544,94 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            insert_scan_fixture(
-                &rt,
-                index as u64 + 1,
-                &[
-                    ("tags", &Value::Json(tags.as_bytes().to_vec())),
-                    (
-                        "profile",
-                        &Value::Json(format!(r#"{{"tags":{tags}}}"#).into_bytes()),
-                    ),
-                ],
+            f.put2(
+                idx as u64 + 1,
+                "tags",
+                vj(tags),
+                "profile",
+                vj(format!(r#"{{"tags":{tags}}}"#)),
             );
         }
-        rt.checkpoint().expect("");
+        f.checkpoint();
         for field in ["tags", "body.tags", "profile.tags", "body.profile.tags"] {
-            for predicate in [
+            for pred in [
                 format!("'cor1' = ANY({field})"),
                 format!("NOT ('cor1' = ANY({field}))"),
             ] {
-                let sql =
-                    format!("SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {predicate}");
-                let actual = check_selective_document_rows(&rt, &sql);
-                assert_eq!(actual.len(), 1);
-                assert_eq!(actual[0].get("n"), Some(&Value::Integer(2)));
+                let rows = f.selective(&format!(
+                    "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {pred}"
+                ));
+                assert_eq!((rows.len(), rows[0].get("n")), (1, Some(&vi(2))));
             }
         }
     }
 
     #[test]
     fn borrowed_document_any_respects_literal_keys_and_body_key_case() {
-        let _lock = borrowed_doc_scan_override_lock();
-        let _bmp_lock = doc_bitmap_override_lock();
-        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
-        let (_dir, rt) = make_paged_runtime();
-        rt.exec("CREATE DOCUMENT catalog_fixture_rows");
-        let hit = Value::Array(vec![Value::text("premium")]);
-        let miss = Value::Array(vec![Value::text("regular")]);
-        for (index, mut fields) in [
-            vec![("Tags", &hit)],
-            vec![("Tags", &hit), ("tags", &miss)],
-            vec![("tags", &hit), ("Tags", &miss)],
-            vec![("tags", &hit), ("body.tags", &miss)],
-            vec![("tags", &miss), ("body.tags", &hit)],
-            vec![("Tags", &miss), ("TAGS", &hit)],
-            vec![("Tags", &hit), ("TAGS", &miss)],
-            vec![("tags", &hit), ("body.tags", &Value::Null)],
+        let f = DocFixture::paged("catalog_fixture_rows");
+        let (hit, miss) = (va(vec![vt("premium")]), va(vec![vt("regular")]));
+        for (idx, mut fields) in [
+            vec![("Tags", hit.clone())],
+            vec![("Tags", hit.clone()), ("tags", miss.clone())],
+            vec![("tags", hit.clone()), ("Tags", miss.clone())],
+            vec![("tags", hit.clone()), ("body.tags", miss.clone())],
+            vec![("tags", miss.clone()), ("body.tags", hit.clone())],
+            vec![("Tags", miss.clone()), ("TAGS", hit.clone())],
+            vec![("Tags", hit.clone()), ("TAGS", miss.clone())],
+            vec![("tags", hit.clone()), ("body.tags", VN)],
         ]
         .into_iter()
         .enumerate()
         {
-            let id = Value::Integer(index as i64 + 1);
-            fields.push(("doc_id", &id));
-            insert_scan_fixture(&rt, index as u64 + 1, &fields);
+            fields.push(("doc_id", vi(idx as i64 + 1)));
+            f.put(idx as u64 + 1, &fields);
         }
-        rt.checkpoint().unwrap();
-        for (predicate, ids) in [
+        f.checkpoint();
+        for (pred, ids) in [
             ("'premium' = ANY(body.tags)", vec![1, 3, 5, 6]),
             ("NOT ('premium' = ANY(body.tags))", vec![2, 4, 7]),
             ("'premium' = ANY(tags)", vec![3, 4, 8]),
             ("NOT ('premium' = ANY(tags))", vec![2, 5]),
         ] {
-            let sql = format!(
-                "SELECT doc_id FROM catalog_fixture_rows WHERE {predicate} ORDER BY doc_id"
-            );
-            let actual = check_selective_document_rows(&rt, &sql);
+            let sql =
+                format!("SELECT doc_id FROM catalog_fixture_rows WHERE {pred} ORDER BY doc_id");
+            let actual = f.selective(&sql);
             assert_eq!(actual.len(), ids.len());
             for (row, id) in actual.iter().zip(ids) {
-                assert_eq!(row.get("doc_id"), Some(&Value::Integer(id)));
+                assert_eq!(row.get("doc_id"), Some(&vi(id)));
             }
         }
     }
 
     #[test]
     fn borrowed_document_any_preserves_three_valued_truth() {
-        use reddb_engine::query::runtime::values::{equal_any, runtime_values_equal};
-
         for items in [
             vec![],
-            vec![Value::Null],
-            vec![Value::text("cor10")],
-            vec![Value::Null, Value::text("cor1")],
-            vec![Value::text("cor1"), Value::Null],
-            vec![Value::text("cor10"), Value::Null],
-            vec![Value::text("cor1"), Value::Integer(7)],
-            vec![Value::text("x".repeat(8192)), Value::Null],
+            vec![VN],
+            vec![vt("cor10")],
+            vec![VN, vt("cor1")],
+            vec![vt("cor1"), VN],
+            vec![vt("cor10"), VN],
+            vec![vt("cor1"), vi(7)],
+            vec![vt("x".repeat(8192)), VN],
         ] {
-            let array = Value::Array(items);
+            let array = va(items);
             let mut bytes = Vec::new();
             document_body_codec::encode(&[("tags", &array)], &mut bytes).unwrap();
-            let mut offsets = [None];
-            resolve_field_offsets_last_wins(&bytes, None, &["tags"], &mut offsets).unwrap();
-            let borrowed = decode_borrowed_value_at_offset(&bytes, offsets[0].unwrap()).unwrap();
-            for needle in [Value::text("cor1"), Value::Null, Value::Integer(7)] {
-                let expected = match equal_any(&needle, &array, |lhs, rhs| {
-                    Ok::<_, ()>(runtime_values_equal(lhs, rhs))
-                })
-                .unwrap()
-                {
-                    Some(true) => FilterVerdict::True,
-                    Some(false) => FilterVerdict::False,
-                    None => FilterVerdict::Unknown,
-                };
+            let mut off = [None];
+            resolve_field_offsets_last_wins(&bytes, None, &["tags"], &mut off).unwrap();
+            let bor = decode_borrowed_value_at_offset(&bytes, off[0].unwrap()).unwrap();
+            for needle in [vt("cor1"), VN, vi(7)] {
+                let exp = expected_equal_any(&needle, &array);
                 for through_body in [false, true] {
-                    let actual = evaluate_doc_equal_any(
+                    let got = evaluate_doc_equal_any(
                         &needle,
-                        ResolvedDocValue::Borrowed(borrowed),
+                        ResolvedDocValue::Borrowed(bor),
                         &bytes,
                         through_body,
                     )
                     .unwrap();
-                    assert_eq!(actual, expected);
+                    assert_eq!(got, exp);
                 }
             }
         }

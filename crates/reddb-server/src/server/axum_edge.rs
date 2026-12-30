@@ -1694,11 +1694,9 @@ mod tests {
                 (Some("::1"), false, 200),
                 (Some("::ffff:127.0.0.1"), false, 200),
             ] {
-                let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
-                    enabled: true,
-                    require_auth: true,
-                    ..crate::auth::AuthConfig::default()
-                }));
+                let auth = Arc::new(crate::auth::AuthStore::new(
+                    crate::auth::AuthConfig::strict(),
+                ));
                 let runtime = crate::runtime::RedDBRuntime::mem();
                 let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
                 let mut request = axum::http::Request::builder()
@@ -1732,11 +1730,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b172_http_policies_use_the_socket_address() {
         use crate::server::header_escape_guard::HeaderEscapeGuard;
-        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..crate::auth::AuthConfig::default()
-        }));
+        let auth = Arc::new(crate::auth::AuthStore::new(
+            crate::auth::AuthConfig::strict(),
+        ));
         let runtime = crate::runtime::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");

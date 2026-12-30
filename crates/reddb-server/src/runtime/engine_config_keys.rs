@@ -245,11 +245,7 @@ mod tests {
     }
 
     fn install_auth(runtime: &RedDBRuntime, policies: bool) {
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (user, tenant, role) in [ANN, VIC, CHIEF, PLAIN, ROOT] {
             auth.create_user_in_tenant(tenant, user, "pw", role)
                 .expect("");
@@ -624,11 +620,7 @@ mod tests {
             }"#,
         )
         .expect("");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
         let runtime = open();
         apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &manifest).expect("");

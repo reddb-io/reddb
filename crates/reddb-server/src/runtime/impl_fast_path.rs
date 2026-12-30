@@ -19,12 +19,10 @@ use crate::storage::unified::EntityId;
 use crate::storage::{Metadata, SegmentManager, UnifiedEntity};
 use reddb_engine::catalog::enforcement::InsertNormalizer;
 use reddb_engine::query::records::{projected_row_schema, projected_table_row};
-use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource,
-};
+use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, Projection, QueryExpr, TableSource};
 use reddb_rql::ast::{InsertQuery, SelectItem};
 use reddb_rql::modes::QueryMode;
-use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
+use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::{DataType, Value};
 use std::sync::atomic::Ordering;
 
@@ -33,23 +31,24 @@ const FAST_IN_LITERAL_MAX: usize = 256;
 const FAST_RANGE_LIMIT_MAX_WINDOW: usize = 4096;
 const FAST_DOC_MAX_ROOTS: usize = 16;
 
-#[derive(Clone)]
-pub(super) struct FastPointLookupCacheEntry {
+pub(crate) struct FastPlanCacheEntry<P> {
     epoch: u64,
-    plan: Option<Arc<FastPointLookupPlan>>,
+    plan: Option<Arc<P>>,
 }
 
-#[derive(Clone)]
-pub(super) struct FastRangeLimitCacheEntry {
-    epoch: u64,
-    plan: Option<Arc<FastRangeLimitPlan>>,
+impl<P> Clone for FastPlanCacheEntry<P> {
+    fn clone(&self) -> Self {
+        Self {
+            epoch: self.epoch,
+            plan: self.plan.clone(),
+        }
+    }
 }
 
-#[derive(Clone)]
-pub(super) struct FastParamInsertCacheEntry {
-    epoch: u64,
-    plan: Option<Arc<FastParamInsertPlan>>,
-}
+pub(super) type FastPointLookupCacheEntry = FastPlanCacheEntry<FastPointLookupPlan>;
+pub(super) type FastRangeLimitCacheEntry = FastPlanCacheEntry<FastRangeLimitPlan>;
+pub(super) type FastParamInsertCacheEntry = FastPlanCacheEntry<FastParamInsertPlan>;
+pub(crate) type FastParamUpdateCacheEntry = FastPlanCacheEntry<FastParamUpdatePlan>;
 
 enum FastInsertCell {
     Param(usize),
@@ -73,11 +72,6 @@ pub(crate) enum ClusterFastKey {
         key: String,
         is_write: bool,
     },
-}
-
-pub(crate) struct FastParamUpdateCacheEntry {
-    epoch: u64,
-    plan: Option<Arc<FastParamUpdatePlan>>,
 }
 
 #[derive(Clone)]
@@ -685,79 +679,7 @@ fn take_preparsed_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatc
     })
 }
 
-struct CollectBatchInsertSink {
-    table: String,
-    columns: Vec<String>,
-    rows: Vec<Vec<Value>>,
-    current_row: Vec<Value>,
-}
-
-impl CollectBatchInsertSink {
-    fn new() -> Self {
-        Self {
-            table: String::new(),
-            columns: Vec::with_capacity(8),
-            rows: Vec::new(),
-            current_row: Vec::new(),
-        }
-    }
-    #[inline]
-    fn set_table(&mut self, table: &str) {
-        self.table = table.to_string();
-    }
-    #[inline]
-    fn push_column(&mut self, col: &str) {
-        self.columns.push(col.to_string());
-    }
-    #[inline]
-    fn reserve_rows(&mut self, est_rows: usize) {
-        self.rows.reserve(est_rows);
-    }
-    #[inline]
-    fn begin_row(&mut self, col_count: usize) {
-        self.current_row = Vec::with_capacity(col_count);
-    }
-    #[inline]
-    fn push_str_slice(&mut self, s: &str) {
-        self.current_row.push(Value::text(s));
-    }
-    #[inline]
-    fn push_owned_string(&mut self, s: String) {
-        self.current_row.push(Value::text(s));
-    }
-    #[inline]
-    fn push_i64(&mut self, n: i64) {
-        self.current_row.push(Value::Integer(n));
-    }
-    #[inline]
-    fn push_f64(&mut self, f: f64) {
-        self.current_row.push(Value::Float(f));
-    }
-    #[inline]
-    fn push_null(&mut self) {
-        self.current_row.push(Value::Null);
-    }
-    #[inline]
-    fn push_bool(&mut self, b: bool) {
-        self.current_row.push(Value::Boolean(b));
-    }
-    #[inline]
-    fn end_row(&mut self) {
-        let row = std::mem::take(&mut self.current_row);
-        self.rows.push(row);
-    }
-    #[inline]
-    fn finish(self) -> FastLiteralBatchInsert {
-        FastLiteralBatchInsert {
-            table: self.table,
-            columns: self.columns,
-            rows: self.rows,
-        }
-    }
-}
-
 pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
-    let mut sink = CollectBatchInsertSink::new();
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -799,7 +721,7 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
         return None;
     }
     skip_ws(&mut pos);
-    sink.set_table(consume_ident(&mut pos)?);
+    let table = consume_ident(&mut pos)?.to_string();
 
     skip_ws(&mut pos);
     if pos >= len || bytes[pos] != b'(' {
@@ -807,19 +729,16 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
     }
     pos += 1;
 
-    let mut col_count = 0usize;
+    let mut columns = Vec::with_capacity(8);
     loop {
         skip_ws(&mut pos);
-        sink.push_column(consume_ident(&mut pos)?);
-        col_count += 1;
+        columns.push(consume_ident(&mut pos)?.to_string());
         skip_ws(&mut pos);
         if pos >= len {
             return None;
         }
         match bytes[pos] {
-            b',' => {
-                pos += 1;
-            }
+            b',' => pos += 1,
             b')' => {
                 pos += 1;
                 break;
@@ -827,6 +746,7 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
             _ => return None,
         }
     }
+    let col_count = columns.len();
     if col_count == 0 {
         return None;
     }
@@ -839,15 +759,14 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
 
     let est_rows =
         ((len.saturating_sub(pos)) / (col_count.saturating_mul(6).max(8))).clamp(1, 1024);
-    sink.reserve_rows(est_rows);
-    let mut row_count = 0usize;
+    let mut rows = Vec::with_capacity(est_rows);
 
     loop {
         if pos >= len || bytes[pos] != b'(' {
             return None;
         }
         pos += 1;
-        sink.begin_row(col_count);
+        let mut current_row = Vec::with_capacity(col_count);
         for col_idx in 0..col_count {
             skip_ws(&mut pos);
             if pos >= len {
@@ -874,110 +793,88 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
                             continue;
                         }
                         pos = hit + 1;
-                        match escaped {
+                        let val = match escaped {
                             Some(mut buf) => {
                                 buf.push_str(&sql[seg_start..hit]);
-                                sink.push_owned_string(buf);
+                                Value::text(buf)
                             }
-                            None => sink.push_str_slice(&sql[seg_start..hit]),
-                        }
+                            None => Value::text(&sql[seg_start..hit]),
+                        };
+                        current_row.push(val);
                         break;
                     }
                 }
                 b'0'..=b'9' | b'-' | b'+' => {
                     let num_start = pos;
-                    if bytes[pos] == b'-' || bytes[pos] == b'+' {
-                        pos += 1;
-                        if pos >= len || !bytes[pos].is_ascii_digit() {
-                            return None;
+                    let eat_digits = |p: &mut usize| -> bool {
+                        let s = *p;
+                        while *p < len && bytes[*p].is_ascii_digit() {
+                            *p += 1;
                         }
-                    }
-                    while pos < len && bytes[pos].is_ascii_digit() {
+                        *p > s
+                    };
+                    if matches!(bytes[pos], b'-' | b'+') {
                         pos += 1;
+                    }
+                    if !eat_digits(&mut pos) {
+                        return None;
                     }
                     let mut is_float = false;
                     if pos < len && bytes[pos] == b'.' {
                         is_float = true;
                         pos += 1;
-                        if pos >= len || !bytes[pos].is_ascii_digit() {
+                        if !eat_digits(&mut pos) {
                             return None;
-                        }
-                        while pos < len && bytes[pos].is_ascii_digit() {
-                            pos += 1;
                         }
                     }
-                    if pos < len && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                    if pos < len && matches!(bytes[pos], b'e' | b'E') {
                         is_float = true;
                         pos += 1;
-                        if pos < len && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                        if pos < len && matches!(bytes[pos], b'+' | b'-') {
                             pos += 1;
                         }
-                        if pos >= len || !bytes[pos].is_ascii_digit() {
+                        if !eat_digits(&mut pos) {
                             return None;
-                        }
-                        while pos < len && bytes[pos].is_ascii_digit() {
-                            pos += 1;
                         }
                     }
                     if pos < len && !is_fast_value_delim(bytes[pos]) {
                         return None;
                     }
                     let slice = &sql[num_start..pos];
-                    if is_float {
+                    let val = if is_float {
                         let f: f64 = slice.parse().ok()?;
-                        if !f.is_finite() {
-                            return None;
-                        }
-                        sink.push_f64(f);
+                        f.is_finite().then_some(Value::Float(f))?
                     } else {
-                        let n: i64 = slice.parse().ok()?;
-                        sink.push_i64(n);
+                        Value::Integer(slice.parse().ok()?)
+                    };
+                    current_row.push(val);
+                }
+                b'N' | b'n' | b'T' | b't' | b'F' | b'f' => {
+                    let (kw, val): (&[u8], Value) = match bytes[pos] {
+                        b'N' | b'n' => (b"NULL", Value::Null),
+                        b'T' | b't' => (b"TRUE", Value::Boolean(true)),
+                        _ => (b"FALSE", Value::Boolean(false)),
+                    };
+                    let end = pos + kw.len();
+                    if end > len
+                        || !bytes[pos..end].eq_ignore_ascii_case(kw)
+                        || (end < len && !is_fast_value_delim(bytes[end]))
+                    {
+                        return None;
                     }
-                }
-                b'N' | b'n'
-                    if pos + 4 <= len
-                        && bytes[pos..pos + 4].eq_ignore_ascii_case(b"NULL")
-                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4])) =>
-                {
-                    pos += 4;
-                    sink.push_null();
-                }
-                b'T' | b't'
-                    if pos + 4 <= len
-                        && bytes[pos..pos + 4].eq_ignore_ascii_case(b"TRUE")
-                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4])) =>
-                {
-                    pos += 4;
-                    sink.push_bool(true);
-                }
-                b'F' | b'f'
-                    if pos + 5 <= len
-                        && bytes[pos..pos + 5].eq_ignore_ascii_case(b"FALSE")
-                        && (pos + 5 == len || is_fast_value_delim(bytes[pos + 5])) =>
-                {
-                    pos += 5;
-                    sink.push_bool(false);
+                    pos = end;
+                    current_row.push(val);
                 }
                 _ => return None,
             }
             skip_ws(&mut pos);
-            if pos >= len {
+            let expected = if col_idx + 1 < col_count { b',' } else { b')' };
+            if pos >= len || bytes[pos] != expected {
                 return None;
             }
-            if col_idx + 1 < col_count {
-                if bytes[pos] != b',' {
-                    return None;
-                }
-                pos += 1;
-            } else {
-                if bytes[pos] != b')' {
-                    return None;
-                }
-                pos += 1;
-            }
+            pos += 1;
         }
-        sink.end_row();
-        row_count += 1;
+        rows.push(current_row);
         skip_ws(&mut pos);
         if pos < len && bytes[pos] == b',' {
             pos += 1;
@@ -987,7 +884,7 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
         break;
     }
 
-    if row_count == 0 {
+    if rows.is_empty() {
         return None;
     }
     if pos < len && bytes[pos] == b';' {
@@ -997,7 +894,11 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
     if pos != len {
         return None;
     }
-    Some(sink.finish())
+    Some(FastLiteralBatchInsert {
+        table,
+        columns,
+        rows,
+    })
 }
 
 fn coerce_range_param<'a>(
@@ -1086,29 +987,26 @@ fn fast_output_schema(
 }
 
 fn fast_projected_row_schema_without_dup_rid(schema: &[String]) -> Arc<Vec<Arc<str>>> {
+    use crate::storage::query::unified::*;
     let mut out: Vec<Arc<str>> = Vec::with_capacity(10 + schema.len());
-    for name in schema {
-        out.push(Arc::from(name.as_str()));
-    }
-    out.push(crate::storage::query::unified::sys_key_rcollection());
-    out.push(crate::storage::query::unified::sys_key_rkind());
-    out.push(crate::storage::query::unified::sys_key_rtenant());
-    out.push(crate::storage::query::unified::sys_key_rcreated_at());
-    out.push(crate::storage::query::unified::sys_key_rupdated_at());
-    if !schema.iter().any(|name| name == "collection") {
-        out.push(crate::storage::query::unified::sys_key_collection());
-    }
-    if !schema.iter().any(|name| name == "kind") {
-        out.push(crate::storage::query::unified::sys_key_kind());
-    }
-    if !schema.iter().any(|name| name == "tenant") {
-        out.push(crate::storage::query::unified::sys_key_tenant());
-    }
-    if !schema.iter().any(|name| name == "created_at") {
-        out.push(crate::storage::query::unified::sys_key_created_at());
-    }
-    if !schema.iter().any(|name| name == "updated_at") {
-        out.push(crate::storage::query::unified::sys_key_updated_at());
+    out.extend(schema.iter().map(|name| Arc::from(name.as_str())));
+    out.extend([
+        sys_key_rcollection(),
+        sys_key_rkind(),
+        sys_key_rtenant(),
+        sys_key_rcreated_at(),
+        sys_key_rupdated_at(),
+    ]);
+    for (name, key) in [
+        ("collection", sys_key_collection()),
+        ("kind", sys_key_kind()),
+        ("tenant", sys_key_tenant()),
+        ("created_at", sys_key_created_at()),
+        ("updated_at", sys_key_updated_at()),
+    ] {
+        if !schema.iter().any(|col| col == name) {
+            out.push(key);
+        }
     }
     Arc::new(out)
 }
@@ -1346,77 +1244,61 @@ fn borrow_fast_doc_body<'a>(
     use reddb_engine::storage::visibility::{
         MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING, MODERATION_STATUS_REJECTED,
     };
-    if !matches!(entity.kind, EntityKind::TableRow { .. }) {
-        return FastDocBody::Fallback;
-    }
-    if entity.has_aux()
-        && (!entity.embeddings().is_empty()
-            || !entity.cross_refs().is_empty()
-            || entity.branch_version().is_some())
+    if !matches!(entity.kind, EntityKind::TableRow { .. })
+        || (entity.has_aux()
+            && (!entity.embeddings().is_empty()
+                || !entity.cross_refs().is_empty()
+                || entity.branch_version().is_some()))
     {
         return FastDocBody::Fallback;
     }
-    let mut body_slice: Option<&[u8]> = None;
+    let mut body_slice: Option<&'a [u8]> = None;
     let mut moderation_hidden = false;
+    let mut inspect = |name: &str, val: &'a Value| -> bool {
+        if name == "body" {
+            if body_slice.is_some() {
+                return false;
+            }
+            match val {
+                Value::Json(bytes)
+                    if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
+                {
+                    body_slice = Some(bytes.as_slice());
+                    true
+                }
+                _ => false,
+            }
+        } else if name == MODERATION_STATUS_FIELD {
+            match val {
+                Value::Text(status)
+                    if status.as_ref() == MODERATION_STATUS_PENDING
+                        || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                {
+                    moderation_hidden = true;
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    };
 
     if let Some(named) = &row.named {
-        if named.is_empty() || named.len() > 2 {
+        if named.is_empty() || named.len() > 2 || !named.iter().all(|(k, v)| inspect(k.as_str(), v))
+        {
             return FastDocBody::Fallback;
-        }
-        for (name, val) in named.iter() {
-            if name == "body" {
-                match val {
-                    Value::Json(bytes)
-                        if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
-                    {
-                        body_slice = Some(bytes.as_slice());
-                    }
-                    _ => return FastDocBody::Fallback,
-                }
-            } else if name == MODERATION_STATUS_FIELD {
-                match val {
-                    Value::Text(status)
-                        if status.as_ref() == MODERATION_STATUS_PENDING
-                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
-                    {
-                        moderation_hidden = true;
-                    }
-                    _ => return FastDocBody::Fallback,
-                }
-            } else {
-                return FastDocBody::Fallback;
-            }
         }
     } else if let Some(schema) = &row.schema {
-        if schema.is_empty() || schema.len() > 2 || row.columns.len() != schema.len() {
+        if schema.is_empty()
+            || schema.len() > 2
+            || row.columns.len() != schema.len()
+            || !schema
+                .iter()
+                .zip(row.columns.iter())
+                .all(|(k, v)| inspect(k.as_str(), v))
+        {
             return FastDocBody::Fallback;
-        }
-        for (name, val) in schema.iter().zip(row.columns.iter()) {
-            if name == "body" {
-                if body_slice.is_some() {
-                    return FastDocBody::Fallback;
-                }
-                match val {
-                    Value::Json(bytes)
-                        if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
-                    {
-                        body_slice = Some(bytes.as_slice());
-                    }
-                    _ => return FastDocBody::Fallback,
-                }
-            } else if name == MODERATION_STATUS_FIELD {
-                match val {
-                    Value::Text(status)
-                        if status.as_ref() == MODERATION_STATUS_PENDING
-                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
-                    {
-                        moderation_hidden = true;
-                    }
-                    _ => return FastDocBody::Fallback,
-                }
-            } else {
-                return FastDocBody::Fallback;
-            }
         }
     } else {
         return FastDocBody::Fallback;
@@ -1426,9 +1308,10 @@ fn borrow_fast_doc_body<'a>(
         return FastDocBody::Fallback;
     };
     if moderation_hidden {
-        return FastDocBody::ModerationHidden;
+        FastDocBody::ModerationHidden
+    } else {
+        FastDocBody::Body(body)
     }
-    FastDocBody::Body(body)
 }
 
 #[inline]
@@ -1448,6 +1331,37 @@ fn fast_doc_fallback_value(
     }
 }
 
+#[inline]
+fn decode_non_secret_borrowed(
+    body: &[u8],
+    off: u32,
+) -> Result<reddb_types::document_body_codec::BorrowedDocValue<'_>, ()> {
+    let borrowed = reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
+        .map_err(|_| ())?;
+    crate::bail_if!(
+        matches!(
+            borrowed,
+            reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+        ),
+        ()
+    );
+    Ok(borrowed)
+}
+
+#[inline]
+fn decode_owned_doc_value(body: &[u8], off: u32) -> Result<Value, ()> {
+    let owned = decode_non_secret_borrowed(body, off)?
+        .to_owned_value(body)
+        .map_err(|_| ())?;
+    crate::bail_if!(matches!(owned, Value::Secret(_)), ());
+    Ok(owned)
+}
+
+#[inline]
+fn doc_slot_equals(body: &[u8], off: u32, expected: &Value) -> Result<bool, ()> {
+    borrowed_doc_value_eq(decode_non_secret_borrowed(body, off)?, body, expected)
+}
+
 fn resolve_fast_doc_nested_rdoc(rdoc_bytes: &[u8], tail: &[String]) -> Result<Option<Value>, ()> {
     let Some((head, rest)) = tail.split_first() else {
         return Ok(None);
@@ -1463,23 +1377,14 @@ fn resolve_fast_doc_nested_rdoc(rdoc_bytes: &[u8], tail: &[String]) -> Result<Op
     let Some(val_off) = off[0] else {
         return Ok(None);
     };
-    let borrowed =
-        reddb_types::document_body_codec::decode_borrowed_value_at_offset(rdoc_bytes, val_off)
-            .map_err(|_| ())?;
-    crate::bail_if!(
-        matches!(
-            borrowed,
-            reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
-        ),
-        ()
-    );
     if rest.is_empty() {
-        let owned = borrowed.to_owned_value(rdoc_bytes).map_err(|_| ())?;
-        crate::bail_if!(matches!(owned, Value::Secret(_)), ());
-        Ok(Some(owned))
-    } else {
-        resolve_fast_doc_nested_borrowed(borrowed, rdoc_bytes, rest)
+        return decode_owned_doc_value(rdoc_bytes, val_off).map(Some);
     }
+    resolve_fast_doc_nested_borrowed(
+        decode_non_secret_borrowed(rdoc_bytes, val_off)?,
+        rdoc_bytes,
+        rest,
+    )
 }
 
 fn resolve_fast_doc_nested_borrowed(
@@ -1491,30 +1396,29 @@ fn resolve_fast_doc_nested_borrowed(
         resolve_runtime_document_json_path, resolve_runtime_document_path_from_value,
     };
     use reddb_types::document_body_codec::BorrowedDocValue;
+    let resolve_json =
+        |json: reddb_types::json::Value| match resolve_runtime_document_json_path(&json, tail) {
+            Some(Value::Secret(_)) => Err(()),
+            other => Ok(other),
+        };
     match root_val {
         BorrowedDocValue::Secret { .. } => Err(()),
         BorrowedDocValue::Json(bytes) => {
             if bytes.starts_with(reddb_types::document_body_codec::MAGIC) {
                 return resolve_fast_doc_nested_rdoc(bytes, tail);
             }
-            let Ok(json) = reddb_types::json::from_slice::<reddb_types::json::Value>(bytes) else {
+            let Ok(json) = reddb_types::json::from_slice(bytes) else {
                 return Ok(None);
             };
-            match resolve_runtime_document_json_path(&json, tail) {
-                Some(Value::Secret(_)) => Err(()),
-                other => Ok(other),
-            }
+            resolve_json(json)
         }
         BorrowedDocValue::Text(raw) => {
             let trimmed = raw.trim_start();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                let Ok(json) = reddb_types::json::from_str::<reddb_types::json::Value>(raw) else {
+                let Ok(json) = reddb_types::json::from_str(raw) else {
                     return Ok(None);
                 };
-                match resolve_runtime_document_json_path(&json, tail) {
-                    Some(Value::Secret(_)) => Err(()),
-                    other => Ok(other),
-                }
+                resolve_json(json)
             } else {
                 Ok(None)
             }
@@ -1579,10 +1483,7 @@ fn fast_doc_field_equals(
             fallback,
         } => {
             if let Some(off) = offsets[*root_slot] {
-                let borrowed =
-                    reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
-                        .map_err(|_| ())?;
-                return borrowed_doc_value_eq(borrowed, body, expected);
+                return doc_slot_equals(body, off, expected);
             }
             let Some(val) = fast_doc_fallback_value(*fallback, entity, table_name) else {
                 return Ok(false);
@@ -1598,15 +1499,8 @@ fn fast_doc_field_equals(
             root_slot,
             tail,
         } => {
-            if let Some(lit_slot) = literal_slot {
-                if let Some(off) = offsets[*lit_slot] {
-                    let borrowed =
-                        reddb_types::document_body_codec::decode_borrowed_value_at_offset(
-                            body, off,
-                        )
-                        .map_err(|_| ())?;
-                    return borrowed_doc_value_eq(borrowed, body, expected);
-                }
+            if let Some(off) = literal_slot.and_then(|s| offsets[s]) {
+                return doc_slot_equals(body, off, expected);
             }
             let Some(off) = offsets[*root_slot] else {
                 return Ok(false);
@@ -1639,47 +1533,19 @@ fn resolve_fast_doc_field_owned(
         FastDocFieldSpec::TopLevel {
             root_slot,
             fallback,
-        } => {
-            if let Some(off) = offsets[*root_slot] {
-                let borrowed =
-                    reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
-                        .map_err(|_| ())?;
-                crate::bail_if!(
-                    matches!(
-                        borrowed,
-                        reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
-                    ),
-                    ()
-                );
-                let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
-                crate::bail_if!(matches!(owned, Value::Secret(_)), ());
-                return Ok(owned);
+        } => match offsets[*root_slot] {
+            Some(off) => decode_owned_doc_value(body, off),
+            None => {
+                Ok(fast_doc_fallback_value(*fallback, entity, table_name).unwrap_or(Value::Null))
             }
-            Ok(fast_doc_fallback_value(*fallback, entity, table_name).unwrap_or(Value::Null))
-        }
+        },
         FastDocFieldSpec::NestedPath {
             literal_slot,
             root_slot,
             tail,
         } => {
-            if let Some(lit_slot) = literal_slot {
-                if let Some(off) = offsets[*lit_slot] {
-                    let borrowed =
-                        reddb_types::document_body_codec::decode_borrowed_value_at_offset(
-                            body, off,
-                        )
-                        .map_err(|_| ())?;
-                    crate::bail_if!(
-                        matches!(
-                            borrowed,
-                            reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
-                        ),
-                        ()
-                    );
-                    let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
-                    crate::bail_if!(matches!(owned, Value::Secret(_)), ());
-                    return Ok(owned);
-                }
+            if let Some(off) = literal_slot.and_then(|s| offsets[s]) {
+                return decode_owned_doc_value(body, off);
             }
             let Some(off) = offsets[*root_slot] else {
                 return Ok(Value::Null);
@@ -1768,14 +1634,38 @@ pub(super) fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
 
 fn is_plain_rql_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    bytes.first().copied().is_some_and(is_fast_ident_start)
+        && bytes[1..].iter().copied().all(is_fast_ident_cont)
         && !reddb_rql::lexer::is_keyword_or_special_token(s)
+}
+
+enum SimpleKvOp<'a> {
+    Get(&'a str, &'a str),
+    Put(&'a str, &'a str, &'a str),
+}
+
+fn parse_simple_kv_query(trimmed: &str) -> Option<SimpleKvOp<'_>> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 9 || !bytes[..3].eq_ignore_ascii_case(b"KV ") {
+        return None;
+    }
+    let rest = trimmed[3..].trim_start();
+    let rest_bytes = rest.as_bytes();
+    if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"GET ") {
+        let (collection, key) = parse_simple_kv_target(rest[4..].trim())?;
+        return Some(SimpleKvOp::Get(collection, key));
+    }
+    if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"PUT ") {
+        let body = rest[4..].trim();
+        let eq_pos = body.find('=')?;
+        let (collection, key) = parse_simple_kv_target(body[..eq_pos].trim())?;
+        let val_part = body[eq_pos + 1..].trim();
+        let inner = val_part.strip_prefix('\'')?.strip_suffix('\'')?;
+        if !inner.contains('\'') && !inner.contains('\\') {
+            return Some(SimpleKvOp::Put(collection, key, inner));
+        }
+    }
+    None
 }
 
 fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
@@ -1836,64 +1726,300 @@ fn selects_all_columns(head: &str) -> bool {
             .is_some_and(|word| word.eq_ignore_ascii_case("FROM"))
 }
 
+#[inline]
+fn fast_cancelled_err<T>() -> Option<RedDBResult<T>> {
+    crate::runtime::query_budget::request_cancelled().then(|| {
+        Err(RedDBError::quota(
+            "duration:query_cancelled:request_deadline",
+        ))
+    })
+}
+
+fn fast_select_result(
+    query: &str,
+    engine: &str,
+    columns: Vec<String>,
+    records: Vec<UnifiedRecord>,
+    rows_scanned: u64,
+) -> RuntimeQueryResult {
+    RuntimeQueryResult::select(
+        query.to_string(),
+        QueryMode::Sql,
+        "select",
+        engine,
+        UnifiedResult {
+            columns,
+            records,
+            stats: crate::storage::query::unified::QueryStats {
+                rows_scanned,
+                ..Default::default()
+            },
+            pre_serialized_json: None,
+        },
+    )
+}
+
+fn resolve_plan_cache<P: 'static>(
+    cache: &parking_lot::RwLock<HashMap<String, FastPlanCacheEntry<P>>>,
+    tls: Option<&'static std::thread::LocalKey<std::cell::RefCell<TlsPlanCache<P>>>>,
+    rt_id: u64,
+    epoch: u64,
+    key: &str,
+    compile: impl FnOnce() -> Option<Result<Arc<P>, ()>>,
+) -> Result<Option<Arc<P>>, ()> {
+    if let Some(tls) = tls {
+        if let Some(hit) = tls.with(|c| c.borrow().get(rt_id, epoch, key)) {
+            return Ok(hit);
+        }
+    }
+    {
+        let guard = cache.read();
+        if let Some(entry) = guard.get(key) {
+            if entry.epoch == epoch {
+                let plan = entry.plan.clone();
+                if let Some(tls) = tls {
+                    tls.with(|c| c.borrow_mut().insert(rt_id, epoch, key, plan.as_ref()));
+                }
+                return Ok(plan);
+            }
+        }
+    }
+    let plan = match compile() {
+        Some(Ok(plan)) => Some(plan),
+        Some(Err(())) => return Err(()),
+        None => None,
+    };
+    {
+        let mut guard = cache.write();
+        if guard.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !guard.contains_key(key) {
+            guard.clear();
+        }
+        guard.insert(
+            key.to_string(),
+            FastPlanCacheEntry {
+                epoch,
+                plan: plan.clone(),
+            },
+        );
+    }
+    if let Some(tls) = tls {
+        tls.with(|c| c.borrow_mut().insert(rt_id, epoch, key, plan.as_ref()));
+    }
+    Ok(plan)
+}
+
+fn resolve_declared_col_type(
+    contract: &crate::physical::CollectionContract,
+    col_name: &str,
+) -> Option<DataType> {
+    contract
+        .declared_columns
+        .iter()
+        .find(|c| c.name == col_name)
+        .and_then(|c| {
+            DataType::from_sql_name(&c.data_type)
+                .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
+        })
+}
+
+fn has_common_unsupported_select_clauses(tq: &reddb_rql::ast::TableQuery) -> bool {
+    !matches!(tq.source, None | Some(TableSource::Name(_)))
+        || tq.table.is_empty()
+        || tq.table.eq_ignore_ascii_case("any")
+        || tq.table.starts_with("red.")
+        || tq.table.starts_with("information_schema.")
+        || tq.table.starts_with("pg_")
+        || !tq.group_by.is_empty()
+        || !tq.group_by_exprs.is_empty()
+        || tq.having.is_some()
+        || tq.having_expr.is_some()
+        || tq.offset_param.is_some()
+        || tq.limit_param.is_some()
+        || tq.distinct
+        || !tq.distinct_on.is_empty()
+        || tq.expand.is_some()
+        || tq.as_of.is_some()
+        || tq.sessionize.is_some()
+        || !tq.grouping_sets.is_empty()
+        || tq.select_items.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Expr { expr, .. }
+                    if reddb_rql::sql_lowering::expr_contains_parameter(expr)
+            )
+        })
+}
+
+fn extract_eq_col_param(expr: &Expr) -> Option<(&str, &str, usize)> {
+    let Expr::BinaryOp {
+        op: BinOp::Eq,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    match (lhs.as_ref(), rhs.as_ref()) {
+        (
+            Expr::Column {
+                field: FieldRef::TableColumn { table, column },
+                ..
+            },
+            Expr::Parameter { index, .. },
+        )
+        | (
+            Expr::Parameter { index, .. },
+            Expr::Column {
+                field: FieldRef::TableColumn { table, column },
+                ..
+            },
+        ) => Some((table.as_str(), column.as_str(), *index)),
+        _ => None,
+    }
+}
+
+fn declared_or_manager_schema(
+    manager: &SegmentManager,
+    contract: &crate::physical::CollectionContract,
+) -> Arc<Vec<String>> {
+    manager.column_schema().unwrap_or_else(|| {
+        Arc::new(
+            contract
+                .declared_columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect(),
+        )
+    })
+}
+
+fn table_schema_matches(manager: &SegmentManager, expected: &Arc<Vec<String>>) -> bool {
+    manager
+        .column_schema()
+        .is_none_or(|cur| Arc::ptr_eq(&cur, expected) || cur.as_slice() == expected.as_slice())
+}
+
+fn project_fast_table_values(
+    entity: &UnifiedEntity,
+    row: &crate::storage::RowData,
+    expected_row_schema: &Arc<Vec<String>>,
+    out_col_indices: &[FastTableOutColumn],
+    projects_all: bool,
+    capacity: usize,
+) -> Option<Vec<Value>> {
+    if projects_all && row_has_extra_named_fields(row, expected_row_schema) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(capacity);
+    for &out_col in out_col_indices {
+        values.push(read_fast_table_out_column(
+            entity,
+            row,
+            expected_row_schema,
+            out_col,
+        )?);
+    }
+    Some(values)
+}
+
+#[allow(clippy::type_complexity)]
+fn compile_fast_table_projections(
+    projections: &[Projection],
+    row_schema: &[String],
+    matches_table: impl Fn(&str) -> bool,
+) -> Option<(
+    Vec<String>,
+    Vec<FastTableOutColumn>,
+    Arc<Vec<Arc<str>>>,
+    bool,
+    usize,
+    bool,
+)> {
+    let mut out_columns = Vec::with_capacity(projections.len());
+    let mut out_col_indices = Vec::with_capacity(projections.len());
+    for proj in projections {
+        match proj {
+            Projection::All => {
+                for (si, col_name) in row_schema.iter().enumerate() {
+                    out_columns.push(col_name.clone());
+                    out_col_indices.push(FastTableOutColumn::RowCol(si));
+                }
+            }
+            Projection::Column(col) | Projection::Alias(col, _)
+                if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
+            {
+                out_col_indices.push(resolve_fast_table_out_column(row_schema, col)?);
+                let name = match proj {
+                    Projection::Alias(_, alias) => alias.clone(),
+                    _ => col.clone(),
+                };
+                out_columns.push(name);
+            }
+            Projection::Field(FieldRef::TableColumn { table, column }, alias)
+                if matches_table(table) && !column.contains('.') && !column.starts_with('_') =>
+            {
+                out_col_indices.push(resolve_fast_table_out_column(row_schema, column)?);
+                let label = alias
+                    .clone()
+                    .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
+                out_columns.push(label);
+            }
+            _ => return None,
+        }
+    }
+    let user_col_count = out_columns.len();
+    let (out_schema, out_has_rid_column) =
+        fast_output_schema(projections, &mut out_columns, |idx| {
+            matches!(out_col_indices.get(idx), Some(FastTableOutColumn::Rid))
+        })?;
+    let projects_all = matches!(projections, [Projection::All]);
+    Some((
+        out_columns,
+        out_col_indices,
+        out_schema,
+        out_has_rid_column,
+        user_col_count,
+        projects_all,
+    ))
+}
+
 impl RedDBRuntime {
     pub(crate) fn try_fast_kv_command(
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if !self.fast_point_lookup_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::quota(
-                "duration:query_cancelled:request_deadline",
-            )));
+        if let Err(err) = self.fast_read_preflight()? {
+            return Some(Err(err));
         }
         let trimmed = query.trim().trim_end_matches(';').trim_end();
-        let bytes = trimmed.as_bytes();
-        if bytes.len() < 9 || !bytes[..3].eq_ignore_ascii_case(b"KV ") {
-            return None;
-        }
-        let rest = trimmed[3..].trim_start();
-        let rest_bytes = rest.as_bytes();
-        if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"GET ") {
-            let target = rest[4..].trim();
-            let (collection, key) = parse_simple_kv_target(target)?;
-            let cmd = reddb_rql::ast::KvCommand::Get {
-                model: crate::catalog::CollectionModel::KV,
-                collection: collection.to_string(),
-                key: key.to_string(),
-            };
-            return Some(self.execute_kv_command(query, &cmd));
-        }
-        if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"PUT ") {
-            let body = rest[4..].trim();
-            let eq_pos = body.find('=')?;
-            let target = body[..eq_pos].trim();
-            let (collection, key) = parse_simple_kv_target(target)?;
-            let val_part = body[eq_pos + 1..].trim();
-            if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'') {
-                let inner = &val_part[1..val_part.len() - 1];
-                if !inner.contains('\'') && !inner.contains('\\') {
-                    if let Err(err) = self.checkpoint_before_statement_for(
-                        super::memory_admission::WritePaceScope::Collection(collection),
-                    ) {
-                        return Some(Err(err));
-                    }
-                    let cmd = reddb_rql::ast::KvCommand::Put {
-                        model: crate::catalog::CollectionModel::KV,
-                        collection: collection.to_string(),
-                        key: key.to_string(),
-                        value: Value::text(inner.to_string()),
-                        ttl_ms: None,
-                        tags: Vec::new(),
-                        if_not_exists: false,
-                    };
-                    return Some(self.execute_kv_command(query, &cmd));
+        match parse_simple_kv_query(trimmed)? {
+            SimpleKvOp::Get(collection, key) => {
+                let cmd = reddb_rql::ast::KvCommand::Get {
+                    model: CollectionModel::KV,
+                    collection: collection.to_string(),
+                    key: key.to_string(),
+                };
+                Some(self.execute_kv_command(query, &cmd))
+            }
+            SimpleKvOp::Put(collection, key, inner) => {
+                if let Err(err) = self.checkpoint_before_statement_for(
+                    super::memory_admission::WritePaceScope::Collection(collection),
+                ) {
+                    return Some(Err(err));
                 }
+                let cmd = reddb_rql::ast::KvCommand::Put {
+                    model: CollectionModel::KV,
+                    collection: collection.to_string(),
+                    key: key.to_string(),
+                    value: Value::text(inner.to_string()),
+                    ttl_ms: None,
+                    tags: Vec::new(),
+                    if_not_exists: false,
+                };
+                Some(self.execute_kv_command(query, &cmd))
             }
         }
-        None
     }
 
     pub(crate) fn try_classify_cluster_fast_key<F>(
@@ -1932,73 +2058,56 @@ impl RedDBRuntime {
         }
 
         if bytes.len() >= 16 && bytes[..6].eq_ignore_ascii_case(b"SELECT") {
-            if params.len() == 1 {
-                let plan = self.resolve_fast_point_lookup_plan(sql)?;
-                let shard_col = shard_col_lookup(&plan.table);
-                if plan
-                    .filter_column_name()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
-                {
-                    return Some(ClusterFastKey::TableValue {
-                        table: plan.table.clone(),
-                        value: params[0].clone(),
-                        is_write: false,
-                    });
-                }
-                return None;
-            }
-            if params.is_empty() {
+            let (plan, value) = if params.len() == 1 {
+                (self.resolve_fast_point_lookup_plan(sql)?, params[0].clone())
+            } else if params.is_empty() {
                 let (template, literal_val) = split_trailing_int_eq_literal(sql)?;
-                let plan = self.resolve_fast_point_lookup_plan(&template)?;
-                let shard_col = shard_col_lookup(&plan.table);
-                if plan
-                    .filter_column_name()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
-                {
-                    return Some(ClusterFastKey::TableValue {
-                        table: plan.table.clone(),
-                        value: literal_val,
-                        is_write: false,
-                    });
-                }
+                (self.resolve_fast_point_lookup_plan(&template)?, literal_val)
+            } else {
                 return None;
-            }
+            };
+            let shard_col = shard_col_lookup(&plan.table);
+            return plan
+                .filter_column_name()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
+                .then(|| ClusterFastKey::TableValue {
+                    table: plan.table.clone(),
+                    value,
+                    is_write: false,
+                });
         }
 
-        if params.is_empty() && bytes.len() >= 9 && bytes[..3].eq_ignore_ascii_case(b"KV ") {
+        if params.is_empty() {
             let clean = trimmed.trim().trim_end_matches(';').trim_end();
             if clean.contains(';') {
                 return None;
             }
-            let rest = clean[3..].trim_start();
-            let rest_bytes = rest.as_bytes();
-            if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"GET ") {
-                let (collection, key) = parse_simple_kv_target(rest[4..].trim())?;
-                return Some(ClusterFastKey::KvKey {
+            return match parse_simple_kv_query(clean)? {
+                SimpleKvOp::Get(collection, key) => Some(ClusterFastKey::KvKey {
                     collection: collection.to_string(),
                     key: key.to_string(),
                     is_write: false,
-                });
-            }
-            if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"PUT ") {
-                let body = rest[4..].trim();
-                let eq_pos = body.find('=')?;
-                let (collection, key) = parse_simple_kv_target(body[..eq_pos].trim())?;
-                let val_part = body[eq_pos + 1..].trim();
-                if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'') {
-                    let inner = &val_part[1..val_part.len() - 1];
-                    if !inner.contains('\'') && !inner.contains('\\') {
-                        return Some(ClusterFastKey::KvKey {
-                            collection: collection.to_string(),
-                            key: key.to_string(),
-                            is_write: true,
-                        });
-                    }
-                }
-            }
+                }),
+                SimpleKvOp::Put(collection, key, _) => Some(ClusterFastKey::KvKey {
+                    collection: collection.to_string(),
+                    key: key.to_string(),
+                    is_write: true,
+                }),
+            };
         }
 
         None
+    }
+
+    #[inline]
+    fn fast_read_preflight(&self) -> Option<RedDBResult<()>> {
+        if !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
+        }
+        Some(Ok(()))
     }
 
     pub(crate) fn try_fast_point_select_inline(
@@ -2029,13 +2138,8 @@ impl RedDBRuntime {
         if params.len() != 1 {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            )));
+        if let Err(err) = self.fast_read_preflight()? {
+            return Some(Err(err));
         }
         let plan = self.resolve_fast_point_lookup_plan(query)?;
         self.execute_fast_point_lookup_plan(query, &plan, &params[0])
@@ -2045,13 +2149,8 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if !self.fast_point_lookup_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            )));
+        if let Err(err) = self.fast_read_preflight()? {
+            return Some(Err(err));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
         let plan = self.resolve_fast_point_lookup_plan(&template)?;
@@ -2066,13 +2165,8 @@ impl RedDBRuntime {
         if params.len() != 3 {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            )));
+        if let Err(err) = self.fast_read_preflight()? {
+            return Some(Err(err));
         }
         let plan = self.resolve_fast_range_limit_plan(query)?;
         self.execute_fast_range_limit_plan(query, &plan, params)
@@ -2082,13 +2176,8 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if !self.fast_point_lookup_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::QuotaExceeded(
-                "duration:query_cancelled:request_deadline".to_string(),
-            )));
+        if let Err(err) = self.fast_read_preflight()? {
+            return Some(Err(err));
         }
         let (template, mut ints) = split_trailing_int_in_literals(query)?;
         let plan = self.resolve_fast_point_lookup_plan(&template)?;
@@ -2214,75 +2303,18 @@ impl RedDBRuntime {
     }
 
     fn resolve_fast_point_lookup_plan(&self, template: &str) -> Option<Arc<FastPointLookupPlan>> {
-        let epoch = self.ddl_epoch();
-        let rt_id = self.runtime_cache_id();
-        if let Some(hit) = TLS_POINT_LOOKUP_PLANS.with(|c| c.borrow().get(rt_id, epoch, template)) {
-            return hit;
-        }
-        {
-            let cache = self.inner.fast_point_lookup_cache.read();
-            if let Some(entry) = cache.get(template) {
-                if entry.epoch == epoch {
-                    let plan = entry.plan.clone();
-                    TLS_POINT_LOOKUP_PLANS
-                        .with(|c| c.borrow_mut().insert(rt_id, epoch, template, plan.as_ref()));
-                    return plan;
-                }
-            }
-        }
-        self.resolve_fast_point_lookup_plan_uncached(template, epoch, rt_id)
-            .unwrap_or_default()
+        let (epoch, rt_id) = (self.ddl_epoch(), self.runtime_cache_id());
+        resolve_plan_cache(
+            &self.inner.fast_point_lookup_cache,
+            Some(&TLS_POINT_LOOKUP_PLANS),
+            rt_id,
+            epoch,
+            template,
+            || self.compile_fast_point_lookup_plan(template, epoch, rt_id),
+        )
+        .unwrap_or_default()
     }
 
-    fn resolve_fast_point_lookup_plan_uncached(
-        &self,
-        template: &str,
-        epoch: u64,
-        rt_id: u64,
-    ) -> Result<Option<Arc<FastPointLookupPlan>>, ()> {
-        enum CompileOutcome {
-            Eligible(Arc<FastPointLookupPlan>),
-            Ineligible,
-            RetryLater,
-        }
-        let outcome = match self.compile_fast_point_lookup_plan(template, epoch, rt_id) {
-            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
-            Some(Err(())) => CompileOutcome::RetryLater,
-            None => CompileOutcome::Ineligible,
-        };
-        match outcome {
-            CompileOutcome::RetryLater => Err(()),
-            CompileOutcome::Eligible(plan) => {
-                let mut cache = self.inner.fast_point_lookup_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
-                    cache.clear();
-                }
-                cache.insert(
-                    template.to_string(),
-                    FastPointLookupCacheEntry {
-                        epoch,
-                        plan: Some(Arc::clone(&plan)),
-                    },
-                );
-                TLS_POINT_LOOKUP_PLANS
-                    .with(|c| c.borrow_mut().insert(rt_id, epoch, template, Some(&plan)));
-                Ok(Some(plan))
-            }
-            CompileOutcome::Ineligible => {
-                let mut cache = self.inner.fast_point_lookup_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
-                    cache.clear();
-                }
-                cache.insert(
-                    template.to_string(),
-                    FastPointLookupCacheEntry { epoch, plan: None },
-                );
-                TLS_POINT_LOOKUP_PLANS
-                    .with(|c| c.borrow_mut().insert(rt_id, epoch, template, None));
-                Ok(None)
-            }
-        }
-    }
     #[allow(clippy::result_unit_err)]
     pub fn resolve_prepared_fast_select_token(
         &self,
@@ -2292,38 +2324,20 @@ impl RedDBRuntime {
         if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
             return Ok(None);
         }
-        let epoch = self.ddl_epoch();
-        let rt_id = self.runtime_cache_id();
-        if let Some(hit) = TLS_POINT_LOOKUP_PLANS.with(|c| c.borrow().get(rt_id, epoch, sql)) {
-            return Ok(hit.map(|plan| {
-                let plan_epoch = plan.ddl_epoch;
-                let token: Arc<dyn std::any::Any + Send + Sync> = plan;
-                (plan_epoch, token)
-            }));
-        }
-        {
-            let cache = self.inner.fast_point_lookup_cache.read();
-            if let Some(entry) = cache.get(sql) {
-                if entry.epoch == epoch {
-                    let plan = entry.plan.clone();
-                    TLS_POINT_LOOKUP_PLANS
-                        .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, plan.as_ref()));
-                    return Ok(plan.map(|plan| {
-                        let plan_epoch = plan.ddl_epoch;
-                        let token: Arc<dyn std::any::Any + Send + Sync> = plan;
-                        (plan_epoch, token)
-                    }));
-                }
-            }
-        }
-        match self.resolve_fast_point_lookup_plan_uncached(sql, epoch, rt_id)? {
-            Some(plan) => {
-                let plan_epoch = plan.ddl_epoch;
-                let token: Arc<dyn std::any::Any + Send + Sync> = plan;
-                Ok(Some((plan_epoch, token)))
-            }
-            None => Ok(None),
-        }
+        let (epoch, rt_id) = (self.ddl_epoch(), self.runtime_cache_id());
+        let plan = resolve_plan_cache(
+            &self.inner.fast_point_lookup_cache,
+            Some(&TLS_POINT_LOOKUP_PLANS),
+            rt_id,
+            epoch,
+            sql,
+            || self.compile_fast_point_lookup_plan(sql, epoch, rt_id),
+        )?;
+        Ok(plan.map(|plan| {
+            let plan_epoch = plan.ddl_epoch;
+            let token: Arc<dyn std::any::Any + Send + Sync> = plan;
+            (plan_epoch, token)
+        }))
     }
 
     pub fn try_execute_prepared_fast_select_token(
@@ -2331,13 +2345,11 @@ impl RedDBRuntime {
         token: &(dyn std::any::Any + Send + Sync),
         params: &[Value],
     ) -> Option<RedDBResult<(Arc<[Arc<str>]>, Vec<Vec<Value>>, bool)>> {
-        if params.len() != 1 || !self.fast_point_lookup_context_eligible() {
+        if params.len() != 1 {
             return None;
         }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::quota(
-                "duration:query_cancelled:request_deadline",
-            )));
+        if let Err(err) = self.fast_read_preflight()? {
+            return Some(Err(err));
         }
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
         if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
@@ -2356,62 +2368,102 @@ impl RedDBRuntime {
         )))
     }
 
+    fn is_fast_select_table_blocked(&self, table: &str, check_masking: bool) -> bool {
+        self.inner.views.read().contains_key(table)
+            || self.inner.foreign_tables.is_foreign_table(table)
+            || self.is_rls_enabled(table)
+            || (check_masking && self.has_active_masking_for(table))
+            || self.vcs_is_versioned(table).unwrap_or(true)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(table)
+    }
+
+    fn is_fast_read_blocked(&self, table: &str) -> bool {
+        self.is_rls_enabled(table)
+            || self.has_active_masking_for(table)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(table)
+    }
+
+    fn check_dml_write_gates(
+        &self,
+        table: &str,
+        kind: MutationKind,
+        in_tx: bool,
+    ) -> RedDBResult<()> {
+        if in_tx {
+            self.check_transaction_write()?;
+        }
+        self.check_write(WriteKind::Dml)?;
+        CollectionContractGate::check(self, table, kind)
+    }
+
+    fn plain_insert_contract_blocker(
+        &self,
+        store: &crate::storage::UnifiedStore,
+        table: &str,
+        contract: &crate::physical::CollectionContract,
+    ) -> Option<TableLockReason> {
+        crate::bail_if!(!contract.subscriptions.is_empty(), TableLockReason::Events);
+        crate::bail_if!(
+            self.tenant_column(table).is_some()
+                || crate::runtime::rls_injection::rls_is_enabled(self, table),
+            TableLockReason::Policy
+        );
+        crate::bail_if!(
+            self.vcs_is_versioned(table).unwrap_or(true),
+            TableLockReason::Versioned
+        );
+        crate::bail_if!(
+            contract.declared_columns.iter().any(|c| c.check.is_some()),
+            TableLockReason::Check
+        );
+        crate::bail_if!(
+            contract.table_def.as_ref().is_some_and(|td| {
+                td.columns
+                    .iter()
+                    .any(|c| c.metadata.contains_key("identity_generation"))
+            }),
+            TableLockReason::Identity
+        );
+        (contract.declared_model != CollectionModel::TABLE
+            || contract.is_ledger()
+            || contract.timestamps_enabled
+            || contract.default_ttl_ms.is_some()
+            || self
+                .collection_moderate_policy(table)
+                .is_some_and(|p| p.sync_gate)
+            || crate::runtime::signed_writes_kind::try_is_signed(store, table).unwrap_or(true)
+            || contract
+                .declared_columns
+                .iter()
+                .any(|c| c.generated.is_some() || c.data_type.eq_ignore_ascii_case("secret")))
+        .then_some(TableLockReason::Other)
+    }
+
     fn compile_fast_point_lookup_plan(
         &self,
         template: &str,
         ddl_epoch: u64,
         runtime_id: u64,
     ) -> Option<Result<Arc<FastPointLookupPlan>, ()>> {
-        let trimmed = template.trim();
-        let head = trimmed.get(..6)?;
-        if !head.eq_ignore_ascii_case("SELECT") {
+        if !template.trim().get(..6)?.eq_ignore_ascii_case("SELECT") {
             return None;
         }
-        let parsed = reddb_rql::modes::parse_multi(template).ok()?;
-        let QueryExpr::Table(tq) = parsed else {
+        let QueryExpr::Table(tq) = reddb_rql::modes::parse_multi(template).ok()? else {
             return None;
         };
-        if !matches!(tq.source, None | Some(TableSource::Name(_))) {
-            return None;
-        }
-        if tq.table.is_empty()
-            || tq.table.eq_ignore_ascii_case("any")
-            || tq.table.starts_with("red.")
-            || tq.table.starts_with("information_schema.")
-            || tq.table.starts_with("pg_")
-        {
-            return None;
-        }
-        if !tq.group_by.is_empty()
-            || !tq.group_by_exprs.is_empty()
-            || tq.having.is_some()
-            || tq.having_expr.is_some()
+        if has_common_unsupported_select_clauses(&tq)
             || !tq.order_by.is_empty()
             || tq.offset.is_some()
-            || tq.offset_param.is_some()
-            || tq.limit_param.is_some()
-            || tq.distinct
-            || !tq.distinct_on.is_empty()
-            || tq.expand.is_some()
-            || tq.as_of.is_some()
-            || tq.sessionize.is_some()
-            || !tq.grouping_sets.is_empty()
-        {
-            return None;
-        }
-        if matches!(tq.limit, Some(0)) {
-            return None;
-        }
-        if self.inner.views.read().contains_key(&tq.table)
-            || self.inner.foreign_tables.is_foreign_table(&tq.table)
-            || self.is_rls_enabled(&tq.table)
-            || self.has_active_masking_for(&tq.table)
-            || self.vcs_is_versioned(&tq.table).unwrap_or(true)
-            || self
-                .inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(&tq.table)
+            || matches!(tq.limit, Some(0))
+            || self.is_fast_select_table_blocked(&tq.table, true)
         {
             return None;
         }
@@ -2420,42 +2472,9 @@ impl RedDBRuntime {
         let matches_table = |qualifier: &str| -> bool {
             qualifier.is_empty() || qualifier == table_name || table_alias == Some(qualifier)
         };
-        let (filter_qualifier, filter_raw_col) = if let Some(expr) = tq.where_expr.as_ref() {
-            match expr {
-                Expr::BinaryOp {
-                    op: BinOp::Eq,
-                    lhs,
-                    rhs,
-                    ..
-                } => match (lhs.as_ref(), rhs.as_ref()) {
-                    (
-                        Expr::Column {
-                            field: FieldRef::TableColumn { table, column },
-                            ..
-                        },
-                        Expr::Parameter { index: 0, .. },
-                    )
-                    | (
-                        Expr::Parameter { index: 0, .. },
-                        Expr::Column {
-                            field: FieldRef::TableColumn { table, column },
-                            ..
-                        },
-                    ) => (table.as_str(), column.as_str()),
-                    _ => return None,
-                },
-                _ => return None,
-            }
-        } else if let Some(Filter::Compare { .. }) = effective_table_filter(&tq) {
-            return None;
-        } else {
-            return None;
-        };
-        if tq
-            .select_items
-            .iter()
-            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
-        {
+        let (filter_qualifier, filter_raw_col, param_idx) =
+            extract_eq_col_param(tq.where_expr.as_ref()?)?;
+        if param_idx != 0 {
             return None;
         }
 
@@ -2468,14 +2487,22 @@ impl RedDBRuntime {
         if projections.is_empty() {
             return None;
         }
-        let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection(&tq.table) else {
+        let Some(manager) = self.inner.db.snapshot().store().get_collection(&tq.table) else {
             return Some(Err(()));
         };
         let idx_store = self.index_store_ref();
         let has_explicit_retention = contract.retention_column.is_some();
 
-        if contract.declared_model == CollectionModel::Document {
+        let (
+            filter_col,
+            is_unique_index,
+            source,
+            filter_col_type,
+            out_columns,
+            out_col_names,
+            out_schema,
+            out_has_rid_column,
+        ) = if contract.declared_model == CollectionModel::Document {
             if contract
                 .declared_columns
                 .iter()
@@ -2487,19 +2514,20 @@ impl RedDBRuntime {
                 table: filter_qualifier.to_string(),
                 column: filter_raw_col.to_string(),
             };
-            let filter_col_name = if matches_table(filter_qualifier) {
-                if filter_raw_col.is_empty() || filter_raw_col.starts_with('_') {
+            let filter_col_name = if filter_raw_col.is_empty() {
+                return None;
+            } else if matches_table(filter_qualifier) {
+                if filter_raw_col.starts_with('_') {
                     return None;
                 }
                 filter_raw_col.to_string()
+            } else if filter_qualifier.starts_with('_') {
+                return None;
             } else {
-                if filter_qualifier.starts_with('_') || filter_raw_col.is_empty() {
-                    return None;
-                }
                 format!("{filter_qualifier}.{filter_raw_col}")
             };
 
-            let mut root_names: Vec<String> = Vec::new();
+            let mut root_names = Vec::new();
             let filter_field = classify_fast_doc_field(
                 &filter_field_ref,
                 table_name,
@@ -2507,73 +2535,45 @@ impl RedDBRuntime {
                 &mut root_names,
                 false,
             )?;
-
-            let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col_name)?;
-            let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
-            let hash_index_gen = idx_store.hash.topology_generation();
-            let Some(hash_index) = idx_store.hash.index_handle(&tq.table, &hash_index_name) else {
-                return Some(Err(()));
-            };
-            let (collection_mutation, unscoped_mutation) =
-                idx_store.collection_mutation_handles(&tq.table);
-
             let mut out_columns = Vec::with_capacity(projections.len());
             let mut out_fields = Vec::with_capacity(projections.len());
             for proj in &projections {
-                match proj {
-                    Projection::All => return None,
-                    Projection::Column(col)
+                let (field_ref, label) = match proj {
+                    Projection::Column(col) | Projection::Alias(col, _)
                         if !col.starts_with("LIT:") && !col.starts_with('_') =>
                     {
-                        let field_ref = FieldRef::TableColumn {
-                            table: String::new(),
-                            column: col.clone(),
+                        let label = match proj {
+                            Projection::Alias(_, alias) => alias.clone(),
+                            _ => col.clone(),
                         };
-                        let spec = classify_fast_doc_field(
-                            &field_ref,
-                            table_name,
-                            table_alias,
-                            &mut root_names,
-                            true,
-                        )?;
-                        out_columns.push(col.clone());
-                        out_fields.push(spec);
-                    }
-                    Projection::Alias(col, alias)
-                        if !col.starts_with("LIT:") && !col.starts_with('_') =>
-                    {
-                        let field_ref = FieldRef::TableColumn {
-                            table: String::new(),
-                            column: col.clone(),
-                        };
-                        let spec = classify_fast_doc_field(
-                            &field_ref,
-                            table_name,
-                            table_alias,
-                            &mut root_names,
-                            true,
-                        )?;
-                        out_columns.push(alias.clone());
-                        out_fields.push(spec);
+                        (
+                            FieldRef::TableColumn {
+                                table: String::new(),
+                                column: col.clone(),
+                            },
+                            label,
+                        )
                     }
                     Projection::Field(field_ref @ FieldRef::TableColumn { column, .. }, alias)
                         if !column.starts_with('_') =>
                     {
-                        let spec = classify_fast_doc_field(
-                            field_ref,
-                            table_name,
-                            table_alias,
-                            &mut root_names,
-                            true,
-                        )?;
-                        let label = alias
-                            .clone()
-                            .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
-                        out_columns.push(label);
-                        out_fields.push(spec);
+                        (
+                            field_ref.clone(),
+                            alias.clone().unwrap_or_else(|| {
+                                reddb_engine::query::labels::projection_name(proj)
+                            }),
+                        )
                     }
                     _ => return None,
-                }
+                };
+                out_fields.push(classify_fast_doc_field(
+                    &field_ref,
+                    table_name,
+                    table_alias,
+                    &mut root_names,
+                    true,
+                )?);
+                out_columns.push(label);
             }
             let (out_schema, out_has_rid_column) =
                 fast_output_schema(&projections, &mut out_columns, |idx| {
@@ -2584,82 +2584,41 @@ impl RedDBRuntime {
                 .map(|c| Arc::from(c.as_str()))
                 .collect::<Vec<_>>()
                 .into();
-
-            return Some(Ok(Arc::new(FastPointLookupPlan {
-                runtime_id,
-                ddl_epoch,
-                table: tq.table,
-                hash_index_name,
-                is_unique_index: idx.unique,
-                source: FastPointLookupSource::Document {
+            (
+                filter_col_name.clone(),
+                false,
+                FastPointLookupSource::Document {
                     filter_col_name,
                     root_names,
                     filter_field,
                     out_fields,
                 },
-                filter_col_type: None,
+                None,
                 out_columns,
                 out_col_names,
                 out_schema,
                 out_has_rid_column,
-                limit: tq.limit.map(|l| l as usize),
-                manager,
-                hash_index,
-                hash_index_gen,
-                collection_mutation,
-                unscoped_mutation,
-                has_explicit_retention,
-            })));
-        }
-
-        if contract.declared_model != CollectionModel::TABLE
-            || contract.declared_columns.is_empty()
-            || contract.declared_columns.iter().any(|c| {
-                c.data_type.eq_ignore_ascii_case("secret")
-                    || c.masking.is_some()
-                    || c.generated.as_ref().is_some_and(|expr| expr.is_virtual())
-            })
-        {
-            return None;
-        }
-        if !matches_table(filter_qualifier)
-            || filter_raw_col.contains('.')
-            || filter_raw_col.starts_with('_')
-        {
-            return None;
-        }
-        let filter_col = filter_raw_col.to_string();
-
-        let row_schema = manager.column_schema().unwrap_or_else(|| {
-            Arc::new(
-                contract
-                    .declared_columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect(),
             )
-        });
-        let filter_col_idx = row_schema.iter().position(|c| c == &filter_col)?;
-        let filter_col_type = contract
-            .declared_columns
-            .iter()
-            .find(|c| c.name == filter_col)
-            .and_then(|c| {
-                DataType::from_sql_name(&c.data_type)
-                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
-            });
-
-        let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
-        let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
-        let hash_index_gen = idx_store.hash.topology_generation();
-        let Some(hash_index) = idx_store.hash.index_handle(&tq.table, &hash_index_name) else {
-            return Some(Err(()));
-        };
-        let (collection_mutation, unscoped_mutation) =
-            idx_store.collection_mutation_handles(&tq.table);
-        let schema_epoch = manager.column_schema_epoch();
-        let is_unique_column = idx.unique
-            || contract.table_def.as_ref().is_some_and(|td| {
+        } else {
+            if contract.declared_model != CollectionModel::TABLE
+                || contract.declared_columns.is_empty()
+                || contract.declared_columns.iter().any(|c| {
+                    c.data_type.eq_ignore_ascii_case("secret")
+                        || c.masking.is_some()
+                        || c.generated.as_ref().is_some_and(|expr| expr.is_virtual())
+                })
+                || !matches_table(filter_qualifier)
+                || filter_raw_col.contains('.')
+                || filter_raw_col.starts_with('_')
+            {
+                return None;
+            }
+            let filter_col = filter_raw_col.to_string();
+            let row_schema = declared_or_manager_schema(&manager, &contract);
+            let filter_col_idx = row_schema.iter().position(|c| c == &filter_col)?;
+            let filter_col_type = resolve_declared_col_type(&contract, &filter_col);
+            let schema_epoch = manager.column_schema_epoch();
+            let is_unique_column = contract.table_def.as_ref().is_some_and(|td| {
                 (td.primary_key.len() == 1 && td.primary_key[0] == filter_col)
                     || td.constraints.iter().any(|c| {
                         matches!(
@@ -2674,71 +2633,53 @@ impl RedDBRuntime {
                         .iter()
                         .any(|i| i.unique && i.columns.len() == 1 && i.columns[0] == filter_col)
             });
+            let (
+                out_columns,
+                out_col_indices,
+                out_schema,
+                out_has_rid_column,
+                user_col_count,
+                projects_all,
+            ) = compile_fast_table_projections(&projections, &row_schema, matches_table)?;
+            let out_col_names: Arc<[Arc<str>]> = out_columns[..user_col_count]
+                .iter()
+                .map(|c| Arc::from(c.as_str()))
+                .collect::<Vec<_>>()
+                .into();
+            (
+                filter_col,
+                is_unique_column,
+                FastPointLookupSource::Table {
+                    filter_col_idx,
+                    out_col_indices,
+                    expected_row_schema: row_schema,
+                    projects_all,
+                    schema_epoch,
+                },
+                filter_col_type,
+                out_columns,
+                out_col_names,
+                out_schema,
+                out_has_rid_column,
+            )
+        };
 
-        let mut out_columns = Vec::with_capacity(projections.len());
-        let mut out_col_indices = Vec::with_capacity(projections.len());
-        for proj in &projections {
-            match proj {
-                Projection::All => {
-                    for (si, col_name) in row_schema.iter().enumerate() {
-                        out_columns.push(col_name.clone());
-                        out_col_indices.push(FastTableOutColumn::RowCol(si));
-                    }
-                }
-                Projection::Column(col)
-                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
-                {
-                    let out_col = resolve_fast_table_out_column(&row_schema, col)?;
-                    out_columns.push(col.clone());
-                    out_col_indices.push(out_col);
-                }
-                Projection::Alias(col, alias)
-                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
-                {
-                    let out_col = resolve_fast_table_out_column(&row_schema, col)?;
-                    out_columns.push(alias.clone());
-                    out_col_indices.push(out_col);
-                }
-                Projection::Field(FieldRef::TableColumn { table, column }, alias)
-                    if matches_table(table)
-                        && !column.contains('.')
-                        && !column.starts_with('_') =>
-                {
-                    let out_col = resolve_fast_table_out_column(&row_schema, column)?;
-                    let label = alias
-                        .clone()
-                        .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
-                    out_columns.push(label);
-                    out_col_indices.push(out_col);
-                }
-                _ => return None,
-            }
-        }
-        let user_col_count = out_columns.len();
-        let (out_schema, out_has_rid_column) =
-            fast_output_schema(&projections, &mut out_columns, |idx| {
-                matches!(out_col_indices.get(idx), Some(FastTableOutColumn::Rid))
-            })?;
-        let out_col_names: Arc<[Arc<str>]> = out_columns[..user_col_count]
-            .iter()
-            .map(|c| Arc::from(c.as_str()))
-            .collect::<Vec<_>>()
-            .into();
-        let projects_all = matches!(projections.as_slice(), [Projection::All]);
+        let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
+        let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
+        let hash_index_gen = idx_store.hash.topology_generation();
+        let Some(hash_index) = idx_store.hash.index_handle(&tq.table, &hash_index_name) else {
+            return Some(Err(()));
+        };
+        let (collection_mutation, unscoped_mutation) =
+            idx_store.collection_mutation_handles(&tq.table);
 
         Some(Ok(Arc::new(FastPointLookupPlan {
             runtime_id,
             ddl_epoch,
             table: tq.table,
             hash_index_name,
-            is_unique_index: is_unique_column,
-            source: FastPointLookupSource::Table {
-                filter_col_idx,
-                out_col_indices,
-                expected_row_schema: row_schema,
-                projects_all,
-                schema_epoch,
-            },
+            is_unique_index: idx.unique || is_unique_index,
+            source,
             filter_col_type,
             out_columns,
             out_col_names,
@@ -2775,20 +2716,12 @@ impl RedDBRuntime {
             },
         )?;
 
-        Some(Ok(RuntimeQueryResult::select(
-            query.to_string(),
-            QueryMode::Sql,
-            "select",
+        Some(Ok(fast_select_result(
+            query,
             "runtime-table",
-            UnifiedResult {
-                columns: plan.out_columns.clone(),
-                records,
-                stats: crate::storage::query::unified::QueryStats {
-                    rows_scanned: scanned,
-                    ..Default::default()
-                },
-                pre_serialized_json: None,
-            },
+            plan.out_columns.clone(),
+            records,
+            scanned,
         )))
     }
 
@@ -2829,14 +2762,10 @@ impl RedDBRuntime {
             ..
         } = &plan.source
         {
-            if manager.column_schema_epoch() != *schema_epoch {
-                if let Some(current_schema) = manager.column_schema() {
-                    if !Arc::ptr_eq(&current_schema, expected_row_schema)
-                        && current_schema.as_slice() != expected_row_schema.as_slice()
-                    {
-                        return None;
-                    }
-                }
+            if manager.column_schema_epoch() != *schema_epoch
+                && !table_schema_matches(manager, expected_row_schema)
+            {
+                return None;
             }
         }
 
@@ -2861,14 +2790,8 @@ impl RedDBRuntime {
                     projects_all,
                     ..
                 } => {
-                    crate::bail_if!(
-                        *projects_all && row_has_extra_named_fields(row, expected_row_schema),
-                        ()
-                    );
-                    let Some(filter_val) = row_col_val(row, expected_row_schema, *filter_col_idx)
-                    else {
-                        return Err(());
-                    };
+                    let filter_val =
+                        row_col_val(row, expected_row_schema, *filter_col_idx).ok_or(())?;
                     if !crate::runtime::join_filter::compare_runtime_values(
                         filter_val,
                         coerced.as_ref(),
@@ -2876,15 +2799,15 @@ impl RedDBRuntime {
                     ) {
                         return Ok(None);
                     }
-                    let mut values = Vec::with_capacity(values_capacity);
-                    for &out_col in out_col_indices {
-                        let Some(v) =
-                            read_fast_table_out_column(entity, row, expected_row_schema, out_col)
-                        else {
-                            return Err(());
-                        };
-                        values.push(v);
-                    }
+                    let values = project_fast_table_values(
+                        entity,
+                        row,
+                        expected_row_schema,
+                        out_col_indices,
+                        *projects_all,
+                        values_capacity,
+                    )
+                    .ok_or(())?;
                     Ok(Some(build_row(entity, row, values)))
                 }
                 FastPointLookupSource::Document {
@@ -2945,18 +2868,18 @@ impl RedDBRuntime {
         let mut scanned = 0u64;
         let use_cached_hash = idx_store.hash.topology_generation() == plan.hash_index_gen;
 
+        let cur_gen = || {
+            plan.collection_mutation
+                .generation()
+                .wrapping_add(plan.unscoped_mutation.generation())
+        };
+
         for attempt in 0..max_attempts {
-            let gen_before = if !plan.is_unique_index {
-                if plan.collection_mutation.has_pending_inserts() {
-                    return None;
-                }
-                plan.collection_mutation
-                    .generation()
-                    .wrapping_add(plan.unscoped_mutation.generation())
-            } else if attempt > 0 {
-                plan.collection_mutation
-                    .generation()
-                    .wrapping_add(plan.unscoped_mutation.generation())
+            if !plan.is_unique_index && plan.collection_mutation.has_pending_inserts() {
+                return None;
+            }
+            let gen_before = if !plan.is_unique_index || attempt > 0 {
+                cur_gen()
             } else {
                 0
             };
@@ -2964,16 +2887,17 @@ impl RedDBRuntime {
             let mut stack_len = 0usize;
             let mut spill_ids: Option<Vec<EntityId>> = None;
             let mut owned_candidates: Option<HashCandidates> = None;
+            let capture = |slice: &[EntityId]| {
+                if slice.len() <= stack_ids.len() {
+                    stack_ids[..slice.len()].copy_from_slice(slice);
+                    stack_len = slice.len();
+                } else {
+                    spill_ids = Some(slice.to_vec());
+                }
+            };
             let resident_ok = if use_cached_hash {
                 plan.hash_index
-                    .lookup_resident_with(key.as_bytes(), |slice| {
-                        if slice.len() <= stack_ids.len() {
-                            stack_ids[..slice.len()].copy_from_slice(slice);
-                            stack_len = slice.len();
-                        } else {
-                            spill_ids = Some(slice.to_vec());
-                        }
-                    })
+                    .lookup_resident_with(key.as_bytes(), capture)
             } else {
                 idx_store
                     .hash
@@ -2981,14 +2905,7 @@ impl RedDBRuntime {
                         &plan.table,
                         &plan.hash_index_name,
                         key.as_bytes(),
-                        |slice| {
-                            if slice.len() <= stack_ids.len() {
-                                stack_ids[..slice.len()].copy_from_slice(slice);
-                                stack_len = slice.len();
-                            } else {
-                                spill_ids = Some(slice.to_vec());
-                            }
-                        },
+                        capture,
                     )
                     .ok()?
             };
@@ -3122,10 +3039,7 @@ impl RedDBRuntime {
             if plan.is_unique_index && !records.is_empty() {
                 break;
             }
-            let gen_after = plan
-                .collection_mutation
-                .generation()
-                .wrapping_add(plan.unscoped_mutation.generation());
+            let gen_after = cur_gen();
             let clean_read = snap_mgr.is_idle_for_point_read()
                 && !plan.collection_mutation.has_pending_inserts()
                 && !plan.collection_mutation.is_active()
@@ -3172,14 +3086,7 @@ impl RedDBRuntime {
         else {
             return None;
         };
-        if self.is_rls_enabled(&plan.table)
-            || self.has_active_masking_for(&plan.table)
-            || self
-                .inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(&plan.table)
-        {
+        if self.is_fast_read_blocked(&plan.table) {
             return None;
         }
         let idx_store = self.index_store_ref();
@@ -3188,24 +3095,17 @@ impl RedDBRuntime {
         }
         match plan.filter_col_type {
             Some(DataType::Integer | DataType::BigInt) | None => {}
-            Some(DataType::UnsignedInteger) => {
-                if sorted_ints[0] < 0 {
-                    return None;
-                }
-            }
+            Some(DataType::UnsignedInteger) if sorted_ints[0] >= 0 => {}
             _ => return None,
         }
-        let store = self.inner.db.snapshot().store();
-        let manager = store.get_collection(&plan.table)?;
-        if manager.has_backing() {
+        let manager = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(&plan.table)?;
+        if manager.has_backing() || !table_schema_matches(&manager, expected_row_schema) {
             return None;
-        }
-        if let Some(current_schema) = manager.column_schema() {
-            if !Arc::ptr_eq(&current_schema, expected_row_schema)
-                && current_schema.as_slice() != expected_row_schema.as_slice()
-            {
-                return None;
-            }
         }
 
         let snap_mgr = self.snapshot_manager();
@@ -3256,10 +3156,6 @@ impl RedDBRuntime {
                 fallback = true;
                 return;
             };
-            if *projects_all && row_has_extra_named_fields(row, expected_row_schema) {
-                fallback = true;
-                return;
-            }
             let Some(filter_val) = row_col_val(row, expected_row_schema, *filter_col_idx) else {
                 fallback = true;
                 return;
@@ -3275,15 +3171,17 @@ impl RedDBRuntime {
                 return;
             }
             seen_logical.push(logical);
-            let mut values = Vec::with_capacity(plan.out_schema.len());
-            for &out_col in out_col_indices {
-                let Some(v) = read_fast_table_out_column(entity, row, expected_row_schema, out_col)
-                else {
-                    fallback = true;
-                    return;
-                };
-                values.push(v);
-            }
+            let Some(values) = project_fast_table_values(
+                entity,
+                row,
+                expected_row_schema,
+                out_col_indices,
+                *projects_all,
+                plan.out_schema.len(),
+            ) else {
+                fallback = true;
+                return;
+            };
             records.push(fast_projected_table_row(
                 entity,
                 row,
@@ -3307,71 +3205,25 @@ impl RedDBRuntime {
             return None;
         }
 
-        Some(Ok(RuntimeQueryResult::select(
-            query.to_string(),
-            QueryMode::Sql,
-            "select",
+        Some(Ok(fast_select_result(
+            query,
             "runtime-table",
-            UnifiedResult {
-                columns: plan.out_columns.clone(),
-                records,
-                stats: crate::storage::query::unified::QueryStats {
-                    rows_scanned: scanned,
-                    ..Default::default()
-                },
-                pre_serialized_json: None,
-            },
+            plan.out_columns.clone(),
+            records,
+            scanned,
         )))
     }
 
     fn resolve_fast_range_limit_plan(&self, template: &str) -> Option<Arc<FastRangeLimitPlan>> {
-        let epoch = self.ddl_epoch();
-        {
-            let cache = self.inner.fast_range_limit_cache.read();
-            if let Some(entry) = cache.get(template) {
-                if entry.epoch == epoch {
-                    return entry.plan.clone();
-                }
-            }
-        }
-        enum CompileOutcome {
-            Eligible(Arc<FastRangeLimitPlan>),
-            Ineligible,
-            RetryLater,
-        }
-        let outcome = match self.compile_fast_range_limit_plan(template) {
-            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
-            Some(Err(())) => CompileOutcome::RetryLater,
-            None => CompileOutcome::Ineligible,
-        };
-        match outcome {
-            CompileOutcome::RetryLater => None,
-            CompileOutcome::Eligible(plan) => {
-                let mut cache = self.inner.fast_range_limit_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
-                    cache.clear();
-                }
-                cache.insert(
-                    template.to_string(),
-                    FastRangeLimitCacheEntry {
-                        epoch,
-                        plan: Some(Arc::clone(&plan)),
-                    },
-                );
-                Some(plan)
-            }
-            CompileOutcome::Ineligible => {
-                let mut cache = self.inner.fast_range_limit_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
-                    cache.clear();
-                }
-                cache.insert(
-                    template.to_string(),
-                    FastRangeLimitCacheEntry { epoch, plan: None },
-                );
-                None
-            }
-        }
+        resolve_plan_cache(
+            &self.inner.fast_range_limit_cache,
+            None,
+            self.runtime_cache_id(),
+            self.ddl_epoch(),
+            template,
+            || self.compile_fast_range_limit_plan(template),
+        )
+        .unwrap_or_default()
     }
 
     fn compile_fast_range_limit_plan(
@@ -3379,54 +3231,20 @@ impl RedDBRuntime {
         template: &str,
     ) -> Option<Result<Arc<FastRangeLimitPlan>, ()>> {
         let trimmed = template.trim();
-        let head = trimmed.get(..6)?;
-        if !head.eq_ignore_ascii_case("SELECT") {
+        if !trimmed.get(..6)?.eq_ignore_ascii_case("SELECT") {
             return None;
         }
-        let parsed = reddb_rql::modes::parse_multi(template).ok()?;
-        let QueryExpr::Table(tq) = parsed else {
+        let QueryExpr::Table(tq) = reddb_rql::modes::parse_multi(template).ok()? else {
             return None;
         };
-        if !matches!(tq.source, None | Some(TableSource::Name(_))) {
-            return None;
-        }
-        if tq.table.is_empty()
-            || tq.table.eq_ignore_ascii_case("any")
-            || tq.table.starts_with("red.")
-            || tq.table.starts_with("information_schema.")
-            || tq.table.starts_with("pg_")
-        {
-            return None;
-        }
-        if !tq.group_by.is_empty()
-            || !tq.group_by_exprs.is_empty()
-            || tq.having.is_some()
-            || tq.having_expr.is_some()
-            || tq.offset_param.is_some()
-            || tq.limit_param.is_some()
-            || tq.distinct
-            || !tq.distinct_on.is_empty()
-            || tq.expand.is_some()
-            || tq.as_of.is_some()
-            || tq.sessionize.is_some()
-            || !tq.grouping_sets.is_empty()
-        {
+        if has_common_unsupported_select_clauses(&tq) {
             return None;
         }
         let limit = usize::try_from(tq.limit?).ok()?;
         let offset = usize::try_from(tq.offset.unwrap_or(0)).ok()?;
-        if limit == 0 || offset.saturating_add(limit) > FAST_RANGE_LIMIT_MAX_WINDOW {
-            return None;
-        }
-        if self.inner.views.read().contains_key(&tq.table)
-            || self.inner.foreign_tables.is_foreign_table(&tq.table)
-            || self.is_rls_enabled(&tq.table)
-            || self.vcs_is_versioned(&tq.table).unwrap_or(true)
-            || self
-                .inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(&tq.table)
+        if limit == 0
+            || offset.saturating_add(limit) > FAST_RANGE_LIMIT_MAX_WINDOW
+            || self.is_fast_select_table_blocked(&tq.table, false)
         {
             return None;
         }
@@ -3435,36 +3253,20 @@ impl RedDBRuntime {
         let matches_table = |qualifier: &str| -> bool {
             qualifier.is_empty() || qualifier == table_name || table_alias == Some(qualifier)
         };
+        let is_plain_col =
+            |t: &str, c: &str| matches_table(t) && !c.contains('.') && !c.starts_with('_');
         let extract_col = |expr: &Expr| -> Option<String> {
             match expr {
                 Expr::Column {
                     field: FieldRef::TableColumn { table, column },
                     ..
-                } if matches_table(table) && !column.contains('.') && !column.starts_with('_') => {
-                    Some(column.clone())
-                }
+                } if is_plain_col(table, column) => Some(column.clone()),
                 _ => None,
             }
         };
         let extract_eq_param = |expr: &Expr| -> Option<(String, usize)> {
-            let Expr::BinaryOp {
-                op: BinOp::Eq,
-                lhs,
-                rhs,
-                ..
-            } = expr
-            else {
-                return None;
-            };
-            match (lhs.as_ref(), rhs.as_ref()) {
-                (col_expr, Expr::Parameter { index, .. })
-                | (Expr::Parameter { index, .. }, col_expr)
-                    if *index < 3 =>
-                {
-                    Some((extract_col(col_expr)?, *index))
-                }
-                _ => None,
-            }
+            let (t, c, idx) = extract_eq_col_param(expr)?;
+            (idx < 3 && is_plain_col(t, c)).then(|| (c.to_string(), idx))
         };
         let extract_between_params = |expr: &Expr| -> Option<(String, usize, usize)> {
             let inner = match expr {
@@ -3540,58 +3342,28 @@ impl RedDBRuntime {
         {
             return None;
         }
+        let order_col = |o: &reddb_rql::ast::OrderByClause| -> Option<&str> {
+            if o.expr.is_some() {
+                return None;
+            }
+            match &o.field {
+                FieldRef::TableColumn { table, column } if is_plain_col(table, column) => {
+                    Some(column.as_str())
+                }
+                _ => None,
+            }
+        };
         let (descending, tie_break_col) = match tq.order_by.as_slice() {
             [] => (false, None),
-            [primary] => {
-                if primary.expr.is_some() {
-                    return None;
-                }
-                let FieldRef::TableColumn { table, column } = &primary.field else {
-                    return None;
-                };
-                if !matches_table(table) || column != &range_col {
-                    return None;
-                }
+            [primary] if order_col(primary) == Some(range_col.as_str()) => {
                 (!primary.ascending, None)
             }
-            [primary, secondary] => {
-                if primary.expr.is_some() || secondary.expr.is_some() {
-                    return None;
-                }
-                let FieldRef::TableColumn {
-                    table: t1,
-                    column: c1,
-                } = &primary.field
-                else {
-                    return None;
-                };
-                let FieldRef::TableColumn {
-                    table: t2,
-                    column: c2,
-                } = &secondary.field
-                else {
-                    return None;
-                };
-                if !matches_table(t1)
-                    || c1 != &range_col
-                    || !matches_table(t2)
-                    || c2.contains('.')
-                    || c2.starts_with('_')
-                {
-                    return None;
-                }
-                (!primary.ascending, Some((c2.clone(), secondary.ascending)))
-            }
+            [primary, secondary] if order_col(primary) == Some(range_col.as_str()) => (
+                !primary.ascending,
+                Some((order_col(secondary)?.to_string(), secondary.ascending)),
+            ),
             _ => return None,
         };
-        if tq
-            .select_items
-            .iter()
-            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
-        {
-            return None;
-        }
-
         let contract = self
             .inner
             .db
@@ -3613,33 +3385,15 @@ impl RedDBRuntime {
         if manager.has_backing() {
             return None;
         }
-        let row_schema = manager.column_schema().unwrap_or_else(|| {
-            Arc::new(
-                contract
-                    .declared_columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect(),
-            )
-        });
+        let row_schema = declared_or_manager_schema(&manager, &contract);
         let eq_col_idx = row_schema.iter().position(|c| c == &eq_col)?;
         let range_col_idx = row_schema.iter().position(|c| c == &range_col)?;
         let tie_break = match tie_break_col {
             Some((col, asc)) => Some((row_schema.iter().position(|c| c == &col)?, asc)),
             None => None,
         };
-        let resolve_col_type = |col_name: &str| {
-            contract
-                .declared_columns
-                .iter()
-                .find(|c| c.name == col_name)
-                .and_then(|c| {
-                    DataType::from_sql_name(&c.data_type)
-                        .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
-                })
-        };
-        let eq_col_type = resolve_col_type(&eq_col);
-        let range_col_type = resolve_col_type(&range_col);
+        let eq_col_type = resolve_declared_col_type(&contract, &eq_col);
+        let range_col_type = resolve_declared_col_type(&contract, &range_col);
         if !matches!(
             range_col_type,
             Some(
@@ -3669,50 +3423,8 @@ impl RedDBRuntime {
         if projections.is_empty() {
             return None;
         }
-        let mut out_columns = Vec::with_capacity(projections.len());
-        let mut out_col_indices = Vec::with_capacity(projections.len());
-        for proj in &projections {
-            match proj {
-                Projection::All => {
-                    for (si, col_name) in row_schema.iter().enumerate() {
-                        out_columns.push(col_name.clone());
-                        out_col_indices.push(FastTableOutColumn::RowCol(si));
-                    }
-                }
-                Projection::Column(col)
-                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
-                {
-                    let out_col = resolve_fast_table_out_column(&row_schema, col)?;
-                    out_columns.push(col.clone());
-                    out_col_indices.push(out_col);
-                }
-                Projection::Alias(col, alias)
-                    if !col.contains('.') && !col.starts_with("LIT:") && !col.starts_with('_') =>
-                {
-                    let out_col = resolve_fast_table_out_column(&row_schema, col)?;
-                    out_columns.push(alias.clone());
-                    out_col_indices.push(out_col);
-                }
-                Projection::Field(FieldRef::TableColumn { table, column }, alias)
-                    if matches_table(table)
-                        && !column.contains('.')
-                        && !column.starts_with('_') =>
-                {
-                    let out_col = resolve_fast_table_out_column(&row_schema, column)?;
-                    let label = alias
-                        .clone()
-                        .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
-                    out_columns.push(label);
-                    out_col_indices.push(out_col);
-                }
-                _ => return None,
-            }
-        }
-        let (out_schema, out_has_rid_column) =
-            fast_output_schema(&projections, &mut out_columns, |idx| {
-                matches!(out_col_indices.get(idx), Some(FastTableOutColumn::Rid))
-            })?;
-        let projects_all = matches!(projections.as_slice(), [Projection::All]);
+        let (out_columns, out_col_indices, out_schema, out_has_rid_column, _, projects_all) =
+            compile_fast_table_projections(&projections, &row_schema, matches_table)?;
 
         Some(Ok(Arc::new(FastRangeLimitPlan {
             table: tq.table,
@@ -3742,14 +3454,7 @@ impl RedDBRuntime {
         plan: &FastRangeLimitPlan,
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if self.is_rls_enabled(&plan.table)
-            || self.has_active_masking_for(&plan.table)
-            || self
-                .inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(&plan.table)
-        {
+        if self.is_fast_read_blocked(&plan.table) {
             return None;
         }
         let idx_store = self.index_store_ref();
@@ -3760,48 +3465,105 @@ impl RedDBRuntime {
         let lo_val = coerce_range_param(&params[plan.lo_param_idx], plan.range_col_type)?;
         let hi_val = coerce_range_param(&params[plan.hi_param_idx], plan.range_col_type)?;
 
-        let store = self.inner.db.snapshot().store();
-        let manager = store.get_collection(&plan.table)?;
-        if manager.has_backing() {
+        let manager = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(&plan.table)?;
+        if manager.has_backing() || !table_schema_matches(&manager, &plan.expected_row_schema) {
             return None;
-        }
-        if let Some(current_schema) = manager.column_schema() {
-            if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
-                && current_schema.as_slice() != plan.expected_row_schema.as_slice()
-            {
-                return None;
-            }
         }
 
         let snap_mgr = self.snapshot_manager();
-        if !snap_mgr.is_idle_for_point_read()
-            || idx_store.indexed_mutation_active_for(&plan.table)
-            || idx_store.has_pending_insert_publications(&plan.table)
-        {
+        let is_quiet = || {
+            snap_mgr.is_idle_for_point_read()
+                && !idx_store.indexed_mutation_active_for(&plan.table)
+                && !idx_store.has_pending_insert_publications(&plan.table)
+        };
+        if !is_quiet() {
             return None;
         }
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         if compare_values_ordering(lo_val.as_ref(), hi_val.as_ref()) == std::cmp::Ordering::Greater
         {
-            return Some(Ok(RuntimeQueryResult::select(
-                query.to_string(),
-                QueryMode::Sql,
-                "select",
+            return Some(Ok(fast_select_result(
+                query,
                 "runtime-table",
-                UnifiedResult {
-                    columns: plan.out_columns.clone(),
-                    stats: crate::storage::query::unified::QueryStats::default(),
-                    ..Default::default()
-                },
+                plan.out_columns.clone(),
+                Vec::new(),
+                0,
             )));
         }
 
         let need = plan.offset.saturating_add(plan.limit);
         let mut scanned = 0u64;
         let mut fallback = false;
-        let mut records: Vec<UnifiedRecord> = Vec::with_capacity(plan.limit);
+        let eval_range_entity = |entity: &UnifiedEntity| -> Result<
+            Option<(Value, Option<Value>, EntityId, EntityId)>,
+            (),
+        > {
+            let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
+            else {
+                return Err(());
+            };
+            if !visible
+                || !self
+                    .inner
+                    .db
+                    .snapshot()
+                    .entity_visible_at_read(&plan.table, entity)
+            {
+                return Ok(None);
+            }
+            let row = entity.data.as_row().ok_or(())?;
+            let eq_field = row_col_val(row, &plan.expected_row_schema, plan.eq_col_idx).ok_or(())?;
+            if !crate::runtime::join_filter::compare_runtime_values(
+                eq_field,
+                eq_val.as_ref(),
+                CompareOp::Eq,
+            ) {
+                return Ok(None);
+            }
+            let rv = row_col_val(row, &plan.expected_row_schema, plan.range_col_idx).ok_or(())?;
+            if rv.is_null()
+                || compare_values_ordering(rv, lo_val.as_ref()) == std::cmp::Ordering::Less
+                || compare_values_ordering(rv, hi_val.as_ref()) == std::cmp::Ordering::Greater
+            {
+                return Ok(None);
+            }
+            let tie = match plan.tie_break {
+                Some((ci, _)) => {
+                    let tv = row_col_val(row, &plan.expected_row_schema, ci).ok_or(())?;
+                    crate::bail_if!(tv.is_null(), ());
+                    Some(tv.clone())
+                }
+                None => None,
+            };
+            Ok(Some((rv.clone(), tie, entity.logical_id(), entity.id)))
+        };
+        let cmp_winners = |desc: bool, tie_asc: bool| {
+            move |a: &(Value, Option<Value>, EntityId), b: &(Value, Option<Value>, EntityId)| {
+                let primary = compare_values_ordering(&a.0, &b.0);
+                let primary = if desc { primary.reverse() } else { primary };
+                if primary != std::cmp::Ordering::Equal {
+                    return primary;
+                }
+                match (&a.1, &b.1) {
+                    (Some(ta), Some(tb)) => {
+                        let ord = compare_values_ordering(ta, tb);
+                        if tie_asc {
+                            ord
+                        } else {
+                            ord.reverse()
+                        }
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                }
+            }
+        };
 
-        match &plan.access {
+        let winners: Vec<(Value, Option<Value>, EntityId)> = match &plan.access {
             RangeAccessPlan::CompositeBTree {
                 columns,
                 descending,
@@ -3810,14 +3572,12 @@ impl RedDBRuntime {
                 let lo_key = crate::runtime::index_store::value_to_sorted_key(lo_val.as_ref())?;
                 let hi_key = crate::runtime::index_store::value_to_sorted_key(hi_val.as_ref())?;
                 let prefix = [eq_key];
-                let mut winners: Vec<(Value, Option<Value>, EntityId)> =
-                    Vec::with_capacity(need.min(64) + 8);
-                let mut seen_logical: Vec<EntityId> = Vec::with_capacity(need.min(64) + 8);
+                let mut winners = Vec::with_capacity(need.min(64) + 8);
+                let mut seen_logical = Vec::with_capacity(need.min(64) + 8);
                 let mut boundary_val: Option<Value> = None;
                 let mut skip = 0usize;
                 let mut batch = [EntityId::new(0); 64];
-                let mut batch_hits: Vec<(usize, Value, Option<Value>, EntityId, EntityId)> =
-                    Vec::with_capacity(64);
+                let mut batch_hits = Vec::with_capacity(64);
 
                 'scan: loop {
                     let window_len = if boundary_val.is_some() {
@@ -3846,68 +3606,13 @@ impl RedDBRuntime {
                             return;
                         }
                         scanned += 1;
-                        let Some(visible) =
-                            snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
-                        else {
-                            fallback = true;
-                            return;
-                        };
-                        if !visible
-                            || !self
-                                .inner
-                                .db
-                                .snapshot()
-                                .entity_visible_at_read(&plan.table, entity)
-                        {
-                            return;
-                        }
-                        let Some(row) = entity.data.as_row() else {
-                            fallback = true;
-                            return;
-                        };
-                        let Some(eq_field) =
-                            row_col_val(row, &plan.expected_row_schema, plan.eq_col_idx)
-                        else {
-                            fallback = true;
-                            return;
-                        };
-                        if !crate::runtime::join_filter::compare_runtime_values(
-                            eq_field,
-                            eq_val.as_ref(),
-                            CompareOp::Eq,
-                        ) {
-                            return;
-                        }
-                        let Some(rv) =
-                            row_col_val(row, &plan.expected_row_schema, plan.range_col_idx)
-                        else {
-                            fallback = true;
-                            return;
-                        };
-                        if rv.is_null()
-                            || compare_values_ordering(rv, lo_val.as_ref())
-                                == std::cmp::Ordering::Less
-                            || compare_values_ordering(rv, hi_val.as_ref())
-                                == std::cmp::Ordering::Greater
-                        {
-                            return;
-                        }
-                        let tie = match plan.tie_break {
-                            Some((ci, _)) => {
-                                let Some(tv) = row_col_val(row, &plan.expected_row_schema, ci)
-                                else {
-                                    fallback = true;
-                                    return;
-                                };
-                                if tv.is_null() {
-                                    fallback = true;
-                                    return;
-                                }
-                                Some(tv.clone())
+                        match eval_range_entity(entity) {
+                            Ok(Some((rv, tie, logical, eid))) => {
+                                batch_hits.push((pos, rv, tie, logical, eid));
                             }
-                            None => None,
-                        };
-                        batch_hits.push((pos, rv.clone(), tie, entity.logical_id(), entity.id));
+                            Ok(None) => {}
+                            Err(()) => fallback = true,
+                        }
                     });
                     if fallback {
                         return None;
@@ -3943,80 +3648,12 @@ impl RedDBRuntime {
                         break;
                     }
                 }
-
                 if let Some((_, tie_asc)) = plan.tie_break {
                     if winners.len() > 1 {
-                        let desc = *descending;
-                        winners.sort_by(|a, b| {
-                            let primary = compare_values_ordering(&a.0, &b.0);
-                            let primary = if desc { primary.reverse() } else { primary };
-                            if primary != std::cmp::Ordering::Equal {
-                                return primary;
-                            }
-                            match (&a.1, &b.1) {
-                                (Some(ta), Some(tb)) => {
-                                    let ord = compare_values_ordering(ta, tb);
-                                    if tie_asc {
-                                        ord
-                                    } else {
-                                        ord.reverse()
-                                    }
-                                }
-                                _ => std::cmp::Ordering::Equal,
-                            }
-                        });
+                        winners.sort_by(cmp_winners(*descending, tie_asc));
                     }
                 }
-
-                let start = plan.offset.min(winners.len());
-                let end = need.min(winners.len());
-                let chosen_ids: Vec<EntityId> =
-                    winners[start..end].iter().map(|(_, _, id)| *id).collect();
-                let mut materialized: Vec<(usize, UnifiedRecord)> =
-                    Vec::with_capacity(chosen_ids.len());
-                manager.for_each_id(&chosen_ids, |pos, entity| {
-                    if fallback {
-                        return;
-                    }
-                    let Some(row) = entity.data.as_row() else {
-                        fallback = true;
-                        return;
-                    };
-                    if plan.projects_all
-                        && row_has_extra_named_fields(row, &plan.expected_row_schema)
-                    {
-                        fallback = true;
-                        return;
-                    }
-                    let mut values = Vec::with_capacity(plan.out_schema.len());
-                    for &out_col in &plan.out_col_indices {
-                        let Some(v) = read_fast_table_out_column(
-                            entity,
-                            row,
-                            &plan.expected_row_schema,
-                            out_col,
-                        ) else {
-                            fallback = true;
-                            return;
-                        };
-                        values.push(v);
-                    }
-                    materialized.push((
-                        pos,
-                        fast_projected_table_row(
-                            entity,
-                            row,
-                            Arc::clone(&plan.out_schema),
-                            values,
-                            plan.out_has_rid_column,
-                        ),
-                    ));
-                });
-                if fallback || materialized.len() != chosen_ids.len() {
-                    return None;
-                }
-                materialized.sort_unstable_by_key(|(pos, _)| *pos);
-                records.extend(materialized.into_iter().map(|(_, rec)| rec));
+                winners
             }
             RangeAccessPlan::EqHashTopK {
                 hash_index_name,
@@ -4024,7 +3661,7 @@ impl RedDBRuntime {
             } => {
                 let eq_hash_key = encode_stack_hash_key(eq_val.as_ref())?;
                 let mut candidates = Vec::new();
-                let resident_ok = idx_store
+                idx_store
                     .hash
                     .lookup_resident_with(
                         &plan.table,
@@ -4032,188 +3669,89 @@ impl RedDBRuntime {
                         eq_hash_key.as_bytes(),
                         |slice| candidates.extend_from_slice(slice),
                     )
-                    .ok()?;
-                resident_ok?;
+                    .ok()??;
 
-                let mut matched: Vec<(Value, Option<Value>, EntityId)> =
-                    Vec::with_capacity(candidates.len().min(need * 2));
-                let mut seen_logical: Vec<EntityId> =
-                    Vec::with_capacity(candidates.len().min(need * 2));
+                let mut matched = Vec::with_capacity(candidates.len().min(need * 2));
+                let mut seen_logical = Vec::with_capacity(candidates.len().min(need * 2));
                 manager.for_each_id(&candidates, |_, entity| {
                     if fallback {
                         return;
                     }
                     scanned += 1;
-                    let Some(visible) =
-                        snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
-                    else {
-                        fallback = true;
-                        return;
-                    };
-                    if !visible
-                        || !self
-                            .inner
-                            .db
-                            .snapshot()
-                            .entity_visible_at_read(&plan.table, entity)
-                    {
-                        return;
-                    }
-                    let Some(row) = entity.data.as_row() else {
-                        fallback = true;
-                        return;
-                    };
-                    let Some(eq_field) =
-                        row_col_val(row, &plan.expected_row_schema, plan.eq_col_idx)
-                    else {
-                        fallback = true;
-                        return;
-                    };
-                    if !crate::runtime::join_filter::compare_runtime_values(
-                        eq_field,
-                        eq_val.as_ref(),
-                        CompareOp::Eq,
-                    ) {
-                        return;
-                    }
-                    let Some(rv) = row_col_val(row, &plan.expected_row_schema, plan.range_col_idx)
-                    else {
-                        fallback = true;
-                        return;
-                    };
-                    if rv.is_null()
-                        || compare_values_ordering(rv, lo_val.as_ref()) == std::cmp::Ordering::Less
-                        || compare_values_ordering(rv, hi_val.as_ref())
-                            == std::cmp::Ordering::Greater
-                    {
-                        return;
-                    }
-                    let logical = entity.logical_id();
-                    if seen_logical.contains(&logical) {
-                        return;
-                    }
-                    seen_logical.push(logical);
-                    let tie = match plan.tie_break {
-                        Some((ci, _)) => {
-                            let Some(tv) = row_col_val(row, &plan.expected_row_schema, ci) else {
-                                fallback = true;
-                                return;
-                            };
-                            if tv.is_null() {
-                                fallback = true;
-                                return;
+                    match eval_range_entity(entity) {
+                        Ok(Some((rv, tie, logical, eid))) => {
+                            if !seen_logical.contains(&logical) {
+                                seen_logical.push(logical);
+                                matched.push((rv, tie, eid));
                             }
-                            Some(tv.clone())
                         }
-                        None => None,
-                    };
-                    matched.push((rv.clone(), tie, entity.id));
+                        Ok(None) => {}
+                        Err(()) => fallback = true,
+                    }
                 });
                 if fallback {
                     return None;
                 }
-                let desc = *descending;
-                let tie_asc = plan.tie_break.map(|(_, asc)| asc).unwrap_or(true);
-                let cmp = |a: &(Value, Option<Value>, EntityId),
-                           b: &(Value, Option<Value>, EntityId)| {
-                    let primary = compare_values_ordering(&a.0, &b.0);
-                    let primary = if desc { primary.reverse() } else { primary };
-                    if primary != std::cmp::Ordering::Equal {
-                        return primary;
-                    }
-                    match (&a.1, &b.1) {
-                        (Some(ta), Some(tb)) => {
-                            let ord = compare_values_ordering(ta, tb);
-                            if tie_asc {
-                                ord
-                            } else {
-                                ord.reverse()
-                            }
-                        }
-                        _ => std::cmp::Ordering::Equal,
-                    }
-                };
+                let cmp = cmp_winners(*descending, plan.tie_break.map_or(true, |(_, asc)| asc));
                 if matched.len() > need {
-                    matched.select_nth_unstable_by(need, cmp);
+                    matched.select_nth_unstable_by(need, &cmp);
                     matched.truncate(need);
                 }
                 matched.sort_by(cmp);
-
-                let start = plan.offset.min(matched.len());
-                let end = need.min(matched.len());
-                let chosen_ids: Vec<EntityId> =
-                    matched[start..end].iter().map(|(_, _, id)| *id).collect();
-                let mut materialized: Vec<(usize, UnifiedRecord)> =
-                    Vec::with_capacity(chosen_ids.len());
-                manager.for_each_id(&chosen_ids, |pos, entity| {
-                    if fallback {
-                        return;
-                    }
-                    let Some(row) = entity.data.as_row() else {
-                        fallback = true;
-                        return;
-                    };
-                    if plan.projects_all
-                        && row_has_extra_named_fields(row, &plan.expected_row_schema)
-                    {
-                        fallback = true;
-                        return;
-                    }
-                    let mut values = Vec::with_capacity(plan.out_schema.len());
-                    for &out_col in &plan.out_col_indices {
-                        let Some(v) = read_fast_table_out_column(
-                            entity,
-                            row,
-                            &plan.expected_row_schema,
-                            out_col,
-                        ) else {
-                            fallback = true;
-                            return;
-                        };
-                        values.push(v);
-                    }
-                    materialized.push((
-                        pos,
-                        fast_projected_table_row(
-                            entity,
-                            row,
-                            Arc::clone(&plan.out_schema),
-                            values,
-                            plan.out_has_rid_column,
-                        ),
-                    ));
-                });
-                if fallback || materialized.len() != chosen_ids.len() {
-                    return None;
-                }
-                materialized.sort_unstable_by_key(|(pos, _)| *pos);
-                records.extend(materialized.into_iter().map(|(_, rec)| rec));
+                matched
             }
-        }
+        };
 
-        if manager.has_backing()
-            || !snap_mgr.is_idle_for_point_read()
-            || idx_store.indexed_mutation_active_for(&plan.table)
-            || idx_store.has_pending_insert_publications(&plan.table)
+        let start = plan.offset.min(winners.len());
+        let end = need.min(winners.len());
+        let chosen_ids: Vec<EntityId> = winners[start..end].iter().map(|(_, _, id)| *id).collect();
+        let mut materialized: Vec<(usize, UnifiedRecord)> = Vec::with_capacity(chosen_ids.len());
+        manager.for_each_id(&chosen_ids, |pos, entity| {
+            if fallback {
+                return;
+            }
+            let Some(row) = entity.data.as_row() else {
+                fallback = true;
+                return;
+            };
+            let Some(values) = project_fast_table_values(
+                entity,
+                row,
+                &plan.expected_row_schema,
+                &plan.out_col_indices,
+                plan.projects_all,
+                plan.out_schema.len(),
+            ) else {
+                fallback = true;
+                return;
+            };
+            materialized.push((
+                pos,
+                fast_projected_table_row(
+                    entity,
+                    row,
+                    Arc::clone(&plan.out_schema),
+                    values,
+                    plan.out_has_rid_column,
+                ),
+            ));
+        });
+        if fallback
+            || materialized.len() != chosen_ids.len()
+            || manager.has_backing()
+            || !is_quiet()
             || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
         {
             return None;
         }
-
-        Some(Ok(RuntimeQueryResult::select(
-            query.to_string(),
-            QueryMode::Sql,
-            "select",
+        materialized.sort_unstable_by_key(|(pos, _)| *pos);
+        let records = materialized.into_iter().map(|(_, rec)| rec).collect();
+        Some(Ok(fast_select_result(
+            query,
             "runtime-table",
-            UnifiedResult {
-                columns: plan.out_columns.clone(),
-                records,
-                stats: crate::storage::query::unified::QueryStats {
-                    rows_scanned: scanned,
-                    ..Default::default()
-                },
-                pre_serialized_json: None,
-            },
+            plan.out_columns.clone(),
+            records,
+            scanned,
         )))
     }
 
@@ -4247,19 +3785,12 @@ impl RedDBRuntime {
             .into_iter()
             .collect();
 
-        Some(Ok(RuntimeQueryResult::select(
-            query.to_string(),
-            QueryMode::Sql,
-            "select",
+        Some(Ok(fast_select_result(
+            query,
             "fast-entity-lookup",
-            UnifiedResult {
-                records,
-                stats: crate::storage::query::unified::QueryStats {
-                    rows_scanned: count,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            Vec::new(),
+            records,
+            count,
         )))
     }
 
@@ -4282,6 +3813,21 @@ impl RedDBRuntime {
         self.inner.fast_param_update_cache.write().clear();
     }
 
+    #[inline]
+    fn fast_update_preflight(&self, query: &str) -> Option<RedDBResult<()>> {
+        let trimmed = query.trim_start();
+        if trimmed.len() < 16
+            || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE")
+            || !self.fast_param_update_context_eligible()
+        {
+            return None;
+        }
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
+        }
+        Some(Ok(()))
+    }
+
     pub(crate) fn try_fast_param_update(
         &self,
         query: &str,
@@ -4290,17 +3836,8 @@ impl RedDBRuntime {
         if params.is_empty() {
             return None;
         }
-        let trimmed = query.trim_start();
-        if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
-            return None;
-        }
-        if !self.fast_param_update_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::quota(
-                "duration:query_cancelled:request_deadline",
-            )));
+        if let Err(err) = self.fast_update_preflight(query)? {
+            return Some(Err(err));
         }
         let plan = self.resolve_fast_param_update_plan(query)?;
         if params.len() != plan.expected_param_count {
@@ -4313,17 +3850,8 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        let trimmed = query.trim_start();
-        if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
-            return None;
-        }
-        if !self.fast_param_update_context_eligible() {
-            return None;
-        }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::quota(
-                "duration:query_cancelled:request_deadline",
-            )));
+        if let Err(err) = self.fast_update_preflight(query)? {
+            return Some(Err(err));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
         let set_pos = template.to_ascii_uppercase().find(" SET ")?;
@@ -4364,62 +3892,15 @@ impl RedDBRuntime {
 
     fn resolve_fast_param_update_plan(&self, sql: &str) -> Option<Arc<FastParamUpdatePlan>> {
         let epoch = self.ddl_epoch();
-        let rt_id = self.runtime_cache_id();
-        if let Some(hit) = TLS_PARAM_UPDATE_PLANS.with(|c| c.borrow().get(rt_id, epoch, sql)) {
-            return hit;
-        }
-        {
-            let cache = self.inner.fast_param_update_cache.read();
-            if let Some(entry) = cache.get(sql) {
-                if entry.epoch == epoch {
-                    let plan = entry.plan.clone();
-                    TLS_PARAM_UPDATE_PLANS
-                        .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, plan.as_ref()));
-                    return plan;
-                }
-            }
-        }
-        enum CompileOutcome {
-            Eligible(Arc<FastParamUpdatePlan>),
-            Ineligible,
-            RetryLater,
-        }
-        let outcome = match self.compile_fast_param_update_plan(sql, epoch) {
-            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
-            Some(Err(())) => CompileOutcome::RetryLater,
-            None => CompileOutcome::Ineligible,
-        };
-        match outcome {
-            CompileOutcome::RetryLater => None,
-            CompileOutcome::Eligible(plan) => {
-                let mut cache = self.inner.fast_param_update_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
-                    cache.clear();
-                }
-                cache.insert(
-                    sql.to_string(),
-                    FastParamUpdateCacheEntry {
-                        epoch,
-                        plan: Some(Arc::clone(&plan)),
-                    },
-                );
-                TLS_PARAM_UPDATE_PLANS
-                    .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, Some(&plan)));
-                Some(plan)
-            }
-            CompileOutcome::Ineligible => {
-                let mut cache = self.inner.fast_param_update_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
-                    cache.clear();
-                }
-                cache.insert(
-                    sql.to_string(),
-                    FastParamUpdateCacheEntry { epoch, plan: None },
-                );
-                TLS_PARAM_UPDATE_PLANS.with(|c| c.borrow_mut().insert(rt_id, epoch, sql, None));
-                None
-            }
-        }
+        resolve_plan_cache(
+            &self.inner.fast_param_update_cache,
+            Some(&TLS_PARAM_UPDATE_PLANS),
+            self.runtime_cache_id(),
+            epoch,
+            sql,
+            || self.compile_fast_param_update_plan(sql, epoch),
+        )
+        .unwrap_or_default()
     }
 
     fn compile_fast_param_update_plan(
@@ -4446,22 +3927,16 @@ impl RedDBRuntime {
         {
             return None;
         }
-        if self.inner.views.read().contains_key(&uq.table)
-            || self.inner.foreign_tables.is_foreign_table(&uq.table)
-            || self.is_rls_enabled(&uq.table)
+        if self.is_fast_select_table_blocked(&uq.table, false)
             || self.tenant_column(&uq.table).is_some()
             || self
                 .collection_moderate_policy(&uq.table)
                 .is_some_and(|p| p.sync_gate)
-            || self.vcs_is_versioned(&uq.table).unwrap_or(true)
             || self.needs_constraint_publication(&uq.table)
         {
             return None;
         }
         let db = self.inner.db.snapshot();
-        if db.collection_has_timed_visibility(&uq.table) {
-            return None;
-        }
         let contract = db.collection_contract_arc(&uq.table)?;
         if contract.declared_model != CollectionModel::TABLE
             || !contract.subscriptions.is_empty()
@@ -4498,40 +3973,12 @@ impl RedDBRuntime {
             return Some(Err(()));
         };
         let pk_col_idx = row_schema.iter().position(|c| c == pk_col)?;
-        let pk_col_type = contract
-            .declared_columns
-            .iter()
-            .find(|c| &c.name == pk_col)
-            .and_then(|c| {
-                DataType::from_sql_name(&c.data_type)
-                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
-            });
+        let pk_col_type = resolve_declared_col_type(&contract, pk_col);
         let matches_table = |q: &str| q.is_empty() || q.eq_ignore_ascii_case(&uq.table);
-        let pk_param_idx: usize = match uq.where_expr.as_ref()? {
-            Expr::BinaryOp {
-                op: reddb_rql::ast::BinOp::Eq,
-                lhs,
-                rhs,
-                ..
-            } => match (lhs.as_ref(), rhs.as_ref()) {
-                (
-                    Expr::Column {
-                        field: FieldRef::TableColumn { table, column },
-                        ..
-                    },
-                    Expr::Parameter { index, .. },
-                )
-                | (
-                    Expr::Parameter { index, .. },
-                    Expr::Column {
-                        field: FieldRef::TableColumn { table, column },
-                        ..
-                    },
-                ) if matches_table(table) && column == pk_col => *index,
-                _ => return None,
-            },
-            _ => return None,
-        };
+        let (t, c, pk_param_idx) = extract_eq_col_param(uq.where_expr.as_ref()?)?;
+        if !matches_table(t) || c != pk_col {
+            return None;
+        }
 
         let idx_store = self.index_store_ref();
         let pk_idx = idx_store.find_hash_index_for_column(&uq.table, pk_col)?;
@@ -4622,16 +4069,7 @@ impl RedDBRuntime {
                     let src_slot = row_schema.iter().position(|c| c == column)?;
                     match rhs.as_ref() {
                         Expr::Literal {
-                            value: Value::Integer(d),
-                            ..
-                        } => FastUpdateRhs::ColAddDelta {
-                            col_slot: src_slot,
-                            delta_param: None,
-                            delta_lit: *d,
-                            subtract,
-                        },
-                        Expr::Literal {
-                            value: Value::BigInt(d),
+                            value: Value::Integer(d) | Value::BigInt(d),
                             ..
                         } => FastUpdateRhs::ColAddDelta {
                             col_slot: src_slot,
@@ -4703,15 +4141,14 @@ impl RedDBRuntime {
         {
             return None;
         }
-        if let Err(err) = self.check_write(WriteKind::Dml) {
-            return Some(Err(err));
-        }
-        if let Err(err) = CollectionContractGate::check(self, &plan.table, MutationKind::Update) {
-            return Some(Err(err));
-        }
-        if let Err(err) = self.checkpoint_before_statement_for(
-            super::memory_admission::WritePaceScope::Collection(&plan.table),
-        ) {
+        if let Err(err) = self
+            .check_dml_write_gates(&plan.table, MutationKind::Update, false)
+            .and_then(|()| {
+                self.checkpoint_before_statement_for(
+                    super::memory_admission::WritePaceScope::Collection(&plan.table),
+                )
+            })
+        {
             return Some(Err(err));
         }
         let raw_pk = params.get(plan.pk_param_idx)?;
@@ -4842,28 +4279,18 @@ impl RedDBRuntime {
                     ok
                 }
                 None => {
-                    if let Some((cached_id, ref cached_entity, _, cached_rev)) = cached_cold {
-                        if cached_id == id && plan.manager.is_cold_unchanged(id, cached_rev) {
-                            is_live(cached_entity)
-                        } else {
-                            cached_cold = None;
-                            match plan
-                                .manager
-                                .try_get_cold_with_metadata(id, usize::MAX)
-                                .ok()
-                                .flatten()
-                            {
-                                Some((entity, meta, rev)) => {
-                                    let ok = is_live(&entity);
-                                    if ok {
-                                        cached_cold = Some((id, entity, meta, rev));
-                                    }
-                                    ok
-                                }
-                                None => false,
-                            }
+                    let hit = match cached_cold {
+                        Some((cid, ref ent, _, crev))
+                            if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
+                        {
+                            Some(is_live(ent))
                         }
-                    } else {
+                        _ => {
+                            cached_cold = None;
+                            None
+                        }
+                    };
+                    hit.unwrap_or_else(|| {
                         match plan
                             .manager
                             .try_get_cold_with_metadata(id, usize::MAX)
@@ -4879,7 +4306,7 @@ impl RedDBRuntime {
                             }
                             None => false,
                         }
-                    }
+                    })
                 }
             };
             if matched {
@@ -4934,8 +4361,7 @@ impl RedDBRuntime {
             for assign in &plan.assignments {
                 let computed = match &assign.rhs {
                     FastUpdateRhs::Param(pi) => {
-                        let raw = params.get(*pi)?;
-                        coerce_point_param(raw, assign.col_type)?.into_owned()
+                        coerce_point_param(params.get(*pi)?, assign.col_type)?.into_owned()
                     }
                     FastUpdateRhs::Literal(v) => {
                         coerce_point_param(v, assign.col_type)?.into_owned()
@@ -4948,8 +4374,7 @@ impl RedDBRuntime {
                     } => {
                         let delta: i64 = match delta_param {
                             Some(pi) => match params.get(*pi)? {
-                                Value::Integer(d) => *d,
-                                Value::BigInt(d) => *d,
+                                Value::Integer(d) | Value::BigInt(d) => *d,
                                 _ => return None,
                             },
                             None => *delta_lit,
@@ -5288,18 +4713,10 @@ impl RedDBRuntime {
         if params.len() != plan.expected_param_count {
             return None;
         }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::quota(
-                "duration:query_cancelled:request_deadline",
-            )));
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
         }
-        if let Err(err) = self.check_transaction_write() {
-            return Some(Err(err));
-        }
-        if let Err(err) = self.check_write(WriteKind::Dml) {
-            return Some(Err(err));
-        }
-        if let Err(err) = CollectionContractGate::check(self, &plan.table, MutationKind::Insert) {
+        if let Err(err) = self.check_dml_write_gates(&plan.table, MutationKind::Insert, true) {
             return Some(Err(err));
         }
 
@@ -5317,60 +4734,45 @@ impl RedDBRuntime {
                 return Some(Err(err));
             }
         }
+        let eval_row = |cells: &[FastInsertCell]| -> Option<Vec<Value>> {
+            let mut row = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let val = match cell {
+                    FastInsertCell::Param(idx) => params.get(*idx)?,
+                    FastInsertCell::Literal(val) => val,
+                };
+                row.push(val.clone());
+            }
+            Some(row)
+        };
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&plan.table);
         let _table_lock = InsertTableLock::because(plan.table_lock);
-        let inserted_res = if plan.row_count == 1 {
-            let mut row = Vec::with_capacity(plan.cells.len());
-            for cell in &plan.cells {
-                match cell {
-                    FastInsertCell::Param(idx) => {
-                        let val = params.get(*idx)?;
-                        row.push(val.clone());
-                    }
-                    FastInsertCell::Literal(val) => row.push(val.clone()),
-                }
-            }
-            if in_tx {
-                self.with_deferred_store_wal_if_transaction(|| {
-                    self.create_single_row_columnar_fast(plan, row, false)
-                })
-            } else {
-                self.create_single_row_columnar_fast(plan, row, false)
-            }
-            .map(|(inserted, _)| inserted)
+        let mut single_row = None;
+        let mut batch_rows = Vec::new();
+        if plan.row_count == 1 {
+            single_row = Some(eval_row(&plan.cells)?);
         } else {
             let col_count = plan.given_columns.len();
-            let mut rows = Vec::with_capacity(plan.row_count);
+            batch_rows = Vec::with_capacity(plan.row_count);
             for chunk in plan.cells.chunks_exact(col_count) {
-                let mut row = Vec::with_capacity(col_count);
-                for cell in chunk {
-                    match cell {
-                        FastInsertCell::Param(idx) => {
-                            let val = params.get(*idx)?;
-                            row.push(val.clone());
-                        }
-                        FastInsertCell::Literal(val) => row.push(val.clone()),
-                    }
-                }
-                rows.push(row);
+                batch_rows.push(eval_row(chunk)?);
             }
-            if in_tx {
-                self.with_deferred_store_wal_if_transaction(|| {
-                    self.create_rows_batch_columnar_count(
-                        plan.table.clone(),
-                        Arc::clone(&plan.given_columns),
-                        rows,
-                        plan.suppress_events,
-                    )
-                })
-            } else {
-                self.create_rows_batch_columnar_count(
-                    plan.table.clone(),
-                    Arc::clone(&plan.given_columns),
-                    rows,
-                    plan.suppress_events,
-                )
-            }
+        }
+        let run = || match single_row {
+            Some(row) => self
+                .create_single_row_columnar_fast(plan, row, false)
+                .map(|(inserted, _)| inserted),
+            None => self.create_rows_batch_columnar_count(
+                plan.table.clone(),
+                Arc::clone(&plan.given_columns),
+                batch_rows,
+                plan.suppress_events,
+            ),
+        };
+        let inserted_res = if in_tx {
+            self.with_deferred_store_wal_if_transaction(run)
+        } else {
+            run()
         };
 
         #[cfg(test)]
@@ -5424,10 +4826,8 @@ impl RedDBRuntime {
         if !self.can_preparse_fast_literal_batch_insert() {
             return None;
         }
-        if crate::runtime::query_budget::request_cancelled() {
-            return Some(Err(RedDBError::quota(
-                "duration:query_cancelled:request_deadline",
-            )));
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
         }
 
         let FastLiteralBatchInsert {
@@ -5458,48 +4858,19 @@ impl RedDBRuntime {
         let _statement_lock = self.try_fast_write_lock()?;
         let db = self.inner.db.snapshot();
         let contract = db.collection_contract_arc(&table)?;
-        if contract.declared_model != CollectionModel::TABLE
-            || contract.is_ledger()
-            || contract.timestamps_enabled
-            || contract.default_ttl_ms.is_some()
-            || !contract.subscriptions.is_empty()
-            || self.tenant_column(&table).is_some()
-            || crate::runtime::rls_injection::rls_is_enabled(self, &table)
-            || self
-                .collection_moderate_policy(&table)
-                .is_some_and(|p| p.sync_gate)
-            || self.vcs_is_versioned(&table).unwrap_or(true)
-            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), &table)
-                .unwrap_or(true)
-        {
-            return None;
-        }
-        if contract.declared_columns.len() != columns.len()
+        if self
+            .plain_insert_contract_blocker(&db.store(), &table, &contract)
+            .is_some()
+            || contract.declared_columns.len() != columns.len()
             || !contract
                 .declared_columns
                 .iter()
                 .zip(&columns)
-                .all(|(declared, col)| {
-                    declared.name == *col
-                        && declared.generated.is_none()
-                        && declared.check.is_none()
-                        && !declared.data_type.eq_ignore_ascii_case("secret")
-                })
+                .all(|(declared, col)| declared.name == *col)
         {
             return None;
         }
-        if contract.table_def.as_ref().is_some_and(|td| {
-            td.columns
-                .iter()
-                .any(|c| c.metadata.contains_key("identity_generation"))
-        }) {
-            return None;
-        }
-
-        if let Err(err) = self.check_write(WriteKind::Dml) {
-            return Some(Err(err));
-        }
-        if let Err(err) = CollectionContractGate::check(self, &table, MutationKind::Insert) {
+        if let Err(err) = self.check_dml_write_gates(&table, MutationKind::Insert, false) {
             return Some(Err(err));
         }
 
@@ -5552,64 +4923,15 @@ impl RedDBRuntime {
 
     fn resolve_fast_param_insert_plan(&self, sql: &str) -> Option<Arc<FastParamInsertPlan>> {
         let epoch = self.ddl_epoch();
-        let rt_id = self.runtime_cache_id();
-        if let Some(hit) = TLS_PARAM_INSERT_PLANS.with(|c| c.borrow().get(rt_id, epoch, sql)) {
-            return hit;
-        }
-        {
-            let cache = self.inner.fast_param_insert_cache.read();
-            if let Some(entry) = cache.get(sql) {
-                if entry.epoch == epoch {
-                    let plan = entry.plan.clone();
-                    TLS_PARAM_INSERT_PLANS
-                        .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, plan.as_ref()));
-                    return plan;
-                }
-            }
-        }
-        enum CompileOutcome {
-            Eligible(Arc<FastParamInsertPlan>),
-            Ineligible,
-            RetryLater,
-        }
-        let outcome = match self.compile_fast_param_insert_plan(sql, epoch) {
-            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
-            Some(Err(())) => CompileOutcome::RetryLater,
-            None => CompileOutcome::Ineligible,
-        };
-        match outcome {
-            CompileOutcome::RetryLater => None,
-            CompileOutcome::Eligible(plan) => {
-                let mut cache = self.inner.fast_param_insert_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
-                    cache.clear();
-                }
-                cache.insert(
-                    sql.to_string(),
-                    FastParamInsertCacheEntry {
-                        epoch,
-                        plan: Some(Arc::clone(&plan)),
-                    },
-                );
-                drop(cache);
-                TLS_PARAM_INSERT_PLANS
-                    .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, Some(&plan)));
-                Some(plan)
-            }
-            CompileOutcome::Ineligible => {
-                let mut cache = self.inner.fast_param_insert_cache.write();
-                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
-                    cache.clear();
-                }
-                cache.insert(
-                    sql.to_string(),
-                    FastParamInsertCacheEntry { epoch, plan: None },
-                );
-                drop(cache);
-                TLS_PARAM_INSERT_PLANS.with(|c| c.borrow_mut().insert(rt_id, epoch, sql, None));
-                None
-            }
-        }
+        resolve_plan_cache(
+            &self.inner.fast_param_insert_cache,
+            Some(&TLS_PARAM_INSERT_PLANS),
+            self.runtime_cache_id(),
+            epoch,
+            sql,
+            || self.compile_fast_param_insert_plan(sql, epoch),
+        )
+        .unwrap_or_default()
     }
 
     fn compile_fast_param_insert_plan(
@@ -5712,48 +5034,10 @@ impl RedDBRuntime {
         let Some(contract) = db.collection_contract_arc(table) else {
             return Err(None);
         };
-        crate::bail_if!(
-            !contract.subscriptions.is_empty(),
-            Some(TableLockReason::Events)
-        );
-        crate::bail_if!(
-            self.tenant_column(table).is_some()
-                || crate::runtime::rls_injection::rls_is_enabled(self, table),
-            Some(TableLockReason::Policy)
-        );
-        crate::bail_if!(
-            self.vcs_is_versioned(table).unwrap_or(true),
-            Some(TableLockReason::Versioned)
-        );
+        if let Some(reason) = self.plain_insert_contract_blocker(&db.store(), table, &contract) {
+            return Err(Some(reason));
+        }
         let declared_columns = &contract.declared_columns;
-        crate::bail_if!(
-            declared_columns.iter().any(|column| column.check.is_some()),
-            Some(TableLockReason::Check)
-        );
-        crate::bail_if!(
-            contract.table_def.as_ref().is_some_and(|definition| {
-                definition
-                    .columns
-                    .iter()
-                    .any(|c| c.metadata.contains_key("identity_generation"))
-            }),
-            Some(TableLockReason::Identity)
-        );
-        crate::bail_if!(
-            contract.declared_model != CollectionModel::TABLE
-                || contract.is_ledger()
-                || contract.timestamps_enabled
-                || contract.default_ttl_ms.is_some()
-                || self
-                    .collection_moderate_policy(table)
-                    .is_some_and(|p| p.sync_gate)
-                || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), table)
-                    .unwrap_or(true)
-                || declared_columns.iter().any(|column| {
-                    column.generated.is_some() || column.data_type.eq_ignore_ascii_case("secret")
-                }),
-            Some(TableLockReason::Other)
-        );
         let given_columns = Arc::new(columns.to_vec());
         let column_names = if declared_columns
             .iter()
@@ -5869,34 +5153,160 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+    use std::sync::Barrier;
+
+    fn vi(n: i64) -> Value {
+        Value::Integer(n)
+    }
+    fn vb(n: i64) -> Value {
+        Value::BigInt(n)
+    }
+    fn vt(s: impl Into<String>) -> Value {
+        Value::text(s)
+    }
+
+    fn spawn_big<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+    }
+
+    fn run_big<F: FnOnce() + Send + 'static>(f: F) {
+        spawn_big(f).join().unwrap();
+    }
+
+    fn run_parallel<F: Fn(usize) + Send + Sync + 'static>(
+        n: usize,
+        barrier: bool,
+        big: bool,
+        f: F,
+    ) {
+        let f = Arc::new(f);
+        let b = barrier.then(|| Arc::new(Barrier::new(n)));
+        let hs: Vec<_> = (0..n)
+            .map(|i| {
+                let (f, b) = (Arc::clone(&f), b.clone());
+                let work = move || {
+                    if let Some(b) = b {
+                        b.wait();
+                    }
+                    f(i);
+                };
+                if big {
+                    spawn_big(work)
+                } else {
+                    std::thread::spawn(work)
+                }
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    }
+
+    fn grouped_opts(dir: &tempfile::TempDir, name: &str, zero_win: bool) -> RedDBOptions {
+        let mut o = RedDBOptions::persistent(dir.path().join(name))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        if zero_win {
+            o.group_commit.window_us_override = Some(0);
+        }
+        o
+    }
+
+    fn bounded_opts(path: &std::path::Path, budget_mb: usize) -> RedDBOptions {
+        RedDBOptions::persistent(path)
+            .with_memory_budget(budget_mb * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+    }
+
+    fn fast_pt(rt: &RedDBRuntime, sql: &str, param: Value) -> RuntimeQueryResult {
+        rt.try_fast_param_indexed_lookup(sql, &[param])
+            .unwrap()
+            .unwrap()
+    }
+
+    fn assert_len(res: &RuntimeQueryResult, n: usize) {
+        assert_eq!(res.result.records.len(), n);
+    }
+
+    fn assert_fast(res: &RuntimeQueryResult, n: u64) {
+        assert_eq!(
+            (res.affected_rows, res.engine.as_str()),
+            (n, "runtime-dml-fast")
+        );
+    }
+
+    fn assert_col(res: &RuntimeQueryResult, col: &str, want: &Value) {
+        assert_eq!(res.result.records[0].get(col), Some(want));
+    }
+
+    fn assert_row1(res: &RuntimeQueryResult, cols: &[(&str, Value)]) {
+        assert_len(res, 1);
+        for (c, v) in cols {
+            assert_col(res, c, v);
+        }
+    }
+
+    fn assert_disp(res: &RuntimeQueryResult, col: &str, want: impl ToString) {
+        assert_eq!(
+            res.result.records[0].get(col).unwrap().display_string(),
+            want.to_string()
+        );
+    }
+
+    fn assert_cnt(rt: &RedDBRuntime, table: &str, want: i64) {
+        assert_col(
+            &rt.exec(&format!("SELECT COUNT(*) AS n FROM {table}")),
+            "n",
+            &vi(want),
+        );
+    }
+
+    fn assert_uniq_err(err: &RedDBError) {
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(msg.contains("unique") || msg.contains("primary") || msg.contains("duplicate"));
+    }
+
+    fn insert_vals(rt: &RedDBRuntime, head: &str, rows: impl IntoIterator<Item = String>) {
+        let joined = rows.into_iter().collect::<Vec<_>>().join(", ");
+        rt.exec(&format!("INSERT INTO {head} VALUES {joined}"));
+    }
+
+    fn param_placeholders(rows: usize, cols: usize) -> String {
+        (0..rows)
+            .map(|r| {
+                let ps: Vec<String> = (1..=cols).map(|c| format!("${}", r * cols + c)).collect();
+                format!("({})", ps.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn sum_i64(rt: &RedDBRuntime, sql: &str, col: &str) -> i64 {
+        match rt.exec(sql).result.records[0].get(col) {
+            Some(Value::BigInt(v) | Value::Integer(v)) => *v,
+            Some(Value::Float(v)) => *v as i64,
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn fast_indexed_point_lookup_honors_mvcc_ddl_null_and_cancellation() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
-        rt.exec(
-            "CREATE TABLE fp_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL)",
-        );
-        let empty = rt.exec_params(
-            "SELECT id, title FROM fp_items WHERE id = $1",
-            &[Value::BigInt(1)],
-        );
-        assert!(empty.result.records.is_empty());
-
-        rt.exec(
-            "INSERT INTO fp_items (id, org_id, title, payload) VALUES \
-             (1, 10, 'alpha', 'p1'), (2, 10, 'beta', 'p2'), (3, 20, 'gamma', 'p3')",
-        );
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE fp_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL)");
         let sql = "SELECT id, title FROM fp_items WHERE id = $1";
-        let r1 = rt.exec_params(sql, &[Value::BigInt(2)]);
+        assert_len(&rt.exec_params(sql, &[vb(1)]), 0);
+
+        rt.exec("INSERT INTO fp_items (id, org_id, title, payload) VALUES (1, 10, 'alpha', 'p1'), (2, 10, 'beta', 'p2'), (3, 20, 'gamma', 'p3')");
+        let r1 = rt.exec_params(sql, &[vb(2)]);
         assert_eq!(r1.result.columns, vec!["id", "title"]);
-        assert_eq!(r1.result.records.len(), 1);
-        assert_eq!(r1.result.records[0].get("id"), Some(&Value::BigInt(2)));
-        assert_eq!(
-            r1.result.records[0].get("title"),
-            Some(&Value::text("beta"))
-        );
+        assert_row1(&r1, &[("id", vb(2)), ("title", vt("beta"))]);
         let star = rt.exec("SELECT * FROM fp_items WHERE id = 2");
-        assert_eq!(star.result.records.len(), 1);
+        assert_len(&star, 1);
         for key in [
             "rid",
             "rtenant",
@@ -5906,94 +5316,63 @@ mod tests {
             "updated_at",
         ] {
             assert!(star.result.columns.iter().any(|name| name == key));
-            let value = star.result.records[0].get(key).expect("");
-            assert_eq!(r1.result.records[0].get(key), Some(value));
+            assert_eq!(
+                r1.result.records[0].get(key),
+                Some(star.result.records[0].get(key).unwrap())
+            );
         }
-        let r2 = rt.exec_params(sql, &[Value::Integer(3)]);
-        assert_eq!(
-            r2.result.records[0].get("title"),
-            Some(&Value::text("gamma"))
+        assert_col(&rt.exec_params(sql, &[vi(3)]), "title", &vt("gamma"));
+        assert_row1(
+            &rt.exec("SELECT id, title FROM fp_items WHERE id = 1"),
+            &[("title", vt("alpha"))],
         );
-        let lit = rt.exec("SELECT id, title FROM fp_items WHERE id = 1");
-        assert_eq!(lit.result.records.len(), 1);
-        assert_eq!(
-            lit.result.records[0].get("title"),
-            Some(&Value::text("alpha"))
-        );
-        let null_res = rt.exec_params(sql, &[Value::Null]);
-        assert!(null_res.result.records.is_empty());
-        let miss = rt.exec_params(sql, &[Value::BigInt(999)]);
-        assert!(miss.result.records.is_empty());
+        assert_len(&rt.exec_params(sql, &[Value::Null]), 0);
+        assert_len(&rt.exec_params(sql, &[vb(999)]), 0);
+
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.exec("BEGIN");
         rt.exec("UPDATE fp_items SET title = 'beta-tx' WHERE id = 2");
-        let own = rt.exec_params(sql, &[Value::BigInt(2)]);
-        assert_eq!(
-            own.result.records[0].get("title"),
-            Some(&Value::text("beta-tx"))
-        );
+        assert_col(&rt.exec_params(sql, &[vb(2)]), "title", &vt("beta-tx"));
 
         crate::runtime::mvcc::set_current_connection_id(910_002);
-        let other = rt.exec_params(sql, &[Value::BigInt(2)]);
-        assert_eq!(
-            other.result.records[0].get("title"),
-            Some(&Value::text("beta"))
-        );
+        assert_col(&rt.exec_params(sql, &[vb(2)]), "title", &vt("beta"));
 
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.exec("ROLLBACK");
         crate::runtime::mvcc::clear_current_connection_id();
         rt.exec("DELETE FROM fp_items WHERE id = 1");
-        let after_del = rt.exec("SELECT id, title FROM fp_items WHERE id = 1");
-        assert!(after_del.result.records.is_empty());
+        assert_len(&rt.exec("SELECT id, title FROM fp_items WHERE id = 1"), 0);
         let cancel = crate::runtime::query_budget::RequestCancellation::new();
         cancel.cancel();
         let _scope = cancel.install();
-        let err = rt
-            .execute_query_with_params(sql, &[Value::BigInt(2)])
-            .expect_err("cancelled fast point lookup must fail");
-        assert!(matches!(
-            err,
-            RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")
-        ));
+        let err = rt.execute_query_with_params(sql, &[vb(2)]).unwrap_err();
+        assert!(matches!(err, RedDBError::QuotaExceeded(ref m) if m.contains("query_cancelled")));
     }
 
     #[test]
     fn hoisted_bulk_insert_uniqueness_and_medium_group_by_parity() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
-        rt.exec(
-            "CREATE TABLE gb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
-        );
-        let dup_batch = rt
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE gb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)");
+        let dup = rt
             .exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (1, 1, 10.0), (1, 2, 20.0)");
-        assert!(dup_batch
+        assert!(dup
             .to_string()
             .contains("batch insert violates uniqueness rule"));
 
         for base in (1..=2_000i64).step_by(500) {
-            let mut vals = Vec::with_capacity(500);
-            for i in base..=(base + 499).min(2_000) {
-                let org_id = (i % 50) + 1;
-                let score = (i % 100) as f64;
-                vals.push(format!("({i}, {org_id}, {score:.1})"));
-            }
-            rt.exec(&format!(
-                "INSERT INTO gb_items (id, org_id, score) VALUES {}",
-                vals.join(", ")
-            ));
+            insert_vals(
+                &rt,
+                "gb_items (id, org_id, score)",
+                (base..=(base + 499).min(2_000))
+                    .map(|i| format!("({i}, {}, {:.1})", (i % 50) + 1, (i % 100) as f64)),
+            );
         }
-        let dup_existing =
-            rt.exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)");
-        assert!(
-            dup_existing.to_string().to_lowercase().contains("unique")
-                || dup_existing.to_string().to_lowercase().contains("primary")
+        assert_uniq_err(
+            &rt.exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)"),
         );
-        let res = rt.exec(
-            "SELECT org_id, COUNT(*) AS cnt, SUM(score) AS sum_s, AVG(score) AS avg_s \
-                 FROM gb_items GROUP BY org_id",
-        );
-        assert_eq!(res.result.records.len(), 50);
-        let total_cnt: i64 = res
+        let res = rt.exec("SELECT org_id, COUNT(*) AS cnt, SUM(score) AS sum_s, AVG(score) AS avg_s FROM gb_items GROUP BY org_id");
+        assert_len(&res, 50);
+        let total: i64 = res
             .result
             .records
             .iter()
@@ -6002,40 +5381,28 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .sum();
-        assert_eq!(total_cnt, 2_000);
+        assert_eq!(total, 2_000);
     }
 
     #[test]
     fn sql_table_update_preserves_columnar_schema_and_direct_join_fast_path() {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE upd_orgs (id BIGINT PRIMARY KEY, plan VARCHAR(32) NOT NULL)");
-        rt.exec(
-            "CREATE TABLE upd_items (\
-                id BIGINT PRIMARY KEY, \
-                org_id BIGINT NOT NULL, \
-                score DOUBLE PRECISION NOT NULL, \
-                title VARCHAR(128) NOT NULL\
-            )",
-        );
+        rt.exec("CREATE TABLE upd_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title VARCHAR(128) NOT NULL)");
         rt.exec("INSERT INTO upd_orgs (id, plan) VALUES (1, 'pro'), (2, 'enterprise')");
-        rt.exec(
-            "INSERT INTO upd_items (id, org_id, score, title) VALUES \
-             (1, 1, 100.0, 'a'), (2, 1, 600.0, 'b'), (3, 2, 700.0, 'c')",
-        );
+        rt.exec("INSERT INTO upd_items (id, org_id, score, title) VALUES (1, 1, 100.0, 'a'), (2, 1, 600.0, 'b'), (3, 2, 700.0, 'c')");
         rt.exec("UPDATE upd_items SET score = 800.0 WHERE id = 1");
         rt.exec("UPDATE upd_items SET score = 900.0 WHERE id = 3");
 
-        let store = rt.db().store();
-        let mgr = store.get_collection("upd_items").expect("");
-        let expected_schema = mgr.column_schema().expect("");
+        let mgr = rt.db().store().get_collection("upd_items").unwrap();
+        let expected_schema = mgr.column_schema().unwrap();
         let mut live_checked = 0usize;
         mgr.scan_for_each(None, |entity| {
             if entity.xmax != 0 {
                 return true;
             }
-            let row = entity.data.as_row().expect("");
-            assert!(row.named.is_none());
-            assert!(row.get_field("key").is_none());
+            let row = entity.data.as_row().unwrap();
+            assert!(row.named.is_none() && row.get_field("key").is_none());
             assert!(row
                 .schema
                 .as_ref()
@@ -6044,58 +5411,55 @@ mod tests {
             true
         });
         assert_eq!(live_checked, 3);
-        let fast = rt
-            .try_fast_param_indexed_lookup(
+        assert_row1(
+            &fast_pt(
+                &rt,
                 "SELECT id, score, title FROM upd_items WHERE id = $1",
-                &[Value::BigInt(1)],
-            )
-            .expect("")
-            .expect("");
-        assert_eq!(fast.result.records.len(), 1);
+                vb(1),
+            ),
+            &[("score", Value::Float(800.0))],
+        );
+        let join = rt.exec("SELECT o.plan AS plan, COUNT(*) AS cnt, AVG(i.score) AS avg_s FROM upd_items i INNER JOIN upd_orgs o ON i.org_id = o.id WHERE i.score > 500.0 GROUP BY o.plan");
+        assert_len(&join, 2);
+        let by_plan: std::collections::HashMap<String, i64> = join
+            .result
+            .records
+            .iter()
+            .map(|rec| {
+                let plan = match rec.get("plan") {
+                    Some(Value::Text(s)) => s.to_string(),
+                    other => panic!("{other:?}"),
+                };
+                let cnt = match rec.get("cnt") {
+                    Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+                    other => panic!("{other:?}"),
+                };
+                (plan, cnt)
+            })
+            .collect();
         assert_eq!(
-            fast.result.records[0].get("score"),
-            Some(&Value::Float(800.0))
+            (by_plan.get("pro"), by_plan.get("enterprise")),
+            (Some(&2), Some(&1))
         );
-        let join = rt.exec(
-            "SELECT o.plan AS plan, COUNT(*) AS cnt, AVG(i.score) AS avg_s \
-                 FROM upd_items i INNER JOIN upd_orgs o ON i.org_id = o.id \
-                 WHERE i.score > 500.0 GROUP BY o.plan",
-        );
-        assert_eq!(join.result.records.len(), 2);
-        let mut by_plan = std::collections::HashMap::new();
-        for rec in &join.result.records {
-            let plan = match rec.get("plan") {
-                Some(Value::Text(s)) => s.to_string(),
-                other => panic!("{other:?}"),
-            };
-            let cnt = match rec.get("cnt") {
-                Some(Value::Integer(n)) => *n,
-                Some(Value::BigInt(n)) => *n,
-                other => panic!("{other:?}"),
-            };
-            by_plan.insert(plan, cnt);
-        }
-        assert_eq!(by_plan.get("pro"), Some(&2));
-        assert_eq!(by_plan.get("enterprise"), Some(&1));
     }
 
     #[test]
     fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE owners (id BIGINT PRIMARY KEY)");
-        rt.exec(
-            "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
-        );
+        rt.exec("CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))");
         rt.exec("INSERT INTO owners (id) VALUES (1)");
         assert!(rt.needs_constraint_publication("pets"));
-        let index_store = rt.index_store_ref();
-        let store = rt.db().store();
-        let locks = rt.locks_to_change("pets");
+        let (index_store, store, locks) = (
+            rt.index_store_ref(),
+            rt.db().store(),
+            rt.locks_to_change("pets"),
+        );
 
         let (took, inserted) = std::thread::scope(|scope| {
             let held = locks.lock();
             let checkpoint = scope.spawn(|| {
-                let _gate = index_store.admit_checkpoint().expect("");
+                let _gate = index_store.admit_checkpoint().unwrap();
                 let _fence = store.vault_publication_lock.lock();
             });
             let started = std::time::Instant::now();
@@ -6107,10 +5471,10 @@ mod tests {
             let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
             let took = started.elapsed();
             drop(held);
-            checkpoint.join().expect("");
+            checkpoint.join().unwrap();
             (took, inserted)
         });
-        assert_eq!(inserted.expect("").affected_rows, 1);
+        assert_eq!(inserted.unwrap().affected_rows, 1);
         assert!(took < std::time::Duration::from_secs(3));
     }
 
@@ -6120,19 +5484,10 @@ mod tests {
         rt.exec("CREATE TABLE conc_pk (id BIGINT PRIMARY KEY, name TEXT)");
         rt.exec("INSERT INTO conc_pk (id, name) VALUES (1, 'one'), (2, 'two')");
         let sql = "SELECT id, name FROM conc_pk WHERE id = $1";
-        let warm = rt
-            .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
-            .expect("")
-            .expect("");
-        assert_eq!(warm.result.records.len(), 1);
+        assert_len(&fast_pt(&rt, sql, vb(2)), 1);
         let snap_mgr = rt.snapshot_manager();
         let active_xid = snap_mgr.begin();
-        let hit = rt
-            .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
-            .expect("")
-            .expect("");
-        assert_eq!(hit.result.records.len(), 1);
-        assert_eq!(hit.result.records[0].get("name"), Some(&Value::text("two")));
+        assert_row1(&fast_pt(&rt, sql, vb(2)), &[("name", vt("two"))]);
         let snap_mgr_bg = Arc::clone(&snap_mgr);
         let t0 = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
@@ -6140,7 +5495,7 @@ mod tests {
             snap_mgr_bg.commit(active_xid);
         });
         assert!(snap_mgr.await_real_writers_of("conc_pk", std::time::Duration::from_secs(2)));
-        handle.join().expect("");
+        handle.join().unwrap();
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(500),
             "{:?}",
@@ -6150,40 +5505,30 @@ mod tests {
 
     #[test]
     fn serverless_paged_vacuum_full_after_updates_and_80pct_delete_shrinks_file() {
-        let tmp = tempfile::tempdir().expect("");
+        let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("svl_vac.rdb");
-        let opts = crate::RedDBOptions::persistent(&db_path)
+        let opts = RedDBOptions::persistent(&db_path)
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-            .expect("");
-        let rt = RedDBRuntime::with_options(opts).expect("");
-
-        rt.exec(
-            "CREATE TABLE sv_items (\
-                id BIGINT PRIMARY KEY, \
-                org_id BIGINT NOT NULL, \
-                score DOUBLE PRECISION NOT NULL, \
-                payload TEXT NOT NULL\
-            )",
-        );
+            .unwrap();
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        rt.exec("CREATE TABLE sv_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)");
         rt.exec("CREATE INDEX sv_items_org_score_idx ON sv_items (org_id, score)");
 
         for base in (1..=2_000i64).step_by(500) {
-            let mut vals = Vec::with_capacity(500);
-            for i in base..=(base + 499) {
-                vals.push(format!(
-                    "({i}, {}, {:.1}, 'payload-record-number-{i}-padding-for-multi-page-btree')",
-                    (i % 50) + 1,
-                    (i % 1000) as f64
-                ));
-            }
-            rt.exec(&format!(
-                "INSERT INTO sv_items (id, org_id, score, payload) VALUES {}",
-                vals.join(", ")
-            ));
+            insert_vals(
+                &rt,
+                "sv_items (id, org_id, score, payload)",
+                (base..=(base + 499)).map(|i| {
+                    format!(
+                        "({i}, {}, {:.1}, 'payload-record-number-{i}-padding-for-multi-page-btree')",
+                        (i % 50) + 1,
+                        (i % 1000) as f64
+                    )
+                }),
+            );
         }
         rt.exec("VACUUM FULL");
-        let size_full = std::fs::metadata(&db_path).expect("").len();
-
+        let size_full = std::fs::metadata(&db_path).unwrap().len();
         for i in 1..=30i64 {
             rt.exec(&format!(
                 "UPDATE sv_items SET score = {}.5 WHERE id = {i}",
@@ -6192,97 +5537,86 @@ mod tests {
         }
         rt.exec("DELETE FROM sv_items WHERE id > 400");
         rt.exec("VACUUM FULL");
-
-        let cnt = rt.exec("SELECT COUNT(*) AS cnt FROM sv_items");
-        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(400)));
-
-        let size_after = std::fs::metadata(&db_path).expect("").len();
-        assert!(size_after < size_full);
+        assert_cnt(&rt, "sv_items", 400);
+        assert!(std::fs::metadata(&db_path).unwrap().len() < size_full);
     }
 
     #[test]
     fn embedded_write_through_concurrent_point_updates_coalesce_and_survive_cold_reopen() {
-        let dir = tempfile::tempdir().expect("");
-        let db_path = dir.path().join("embedded_concurrent_upd.rdb");
-        let opts = RedDBOptions::persistent(&db_path);
-
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("embedded_concurrent_upd.rdb"));
         {
-            let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).expect(""));
-            rt.exec(
-                "CREATE TABLE emb_items (\
-                    id BIGINT PRIMARY KEY, \
-                    org_id BIGINT NOT NULL, \
-                    score DOUBLE PRECISION NOT NULL, \
-                    note TEXT NOT NULL\
-                )",
-            );
+            let rt = Arc::new(RedDBRuntime::with_options(opts.clone()).unwrap());
+            rt.exec("CREATE TABLE emb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, note TEXT NOT NULL)");
             rt.exec("CREATE INDEX emb_items_org_idx ON emb_items (org_id)");
-            let mut vals = Vec::with_capacity(200);
-            for i in 1..=200i64 {
-                vals.push(format!("({i}, {}, {i}.0, 'init-{i}')", (i % 10) + 1));
-            }
-            rt.exec(&format!(
-                "INSERT INTO emb_items (id, org_id, score, note) VALUES {}",
-                vals.join(", ")
-            ));
-            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut handles = Vec::new();
-            for w in 0..2i64 {
-                let rt = Arc::clone(&rt);
-                handles.push(std::thread::spawn(move || {
-                    let start = w * 100 + 1;
-                    for id in start..(start + 100) {
-                        rt.exec(&format!(
-                            "UPDATE emb_items SET score = {}.5, note = 'upd-{id}' WHERE id = {id}",
-                            id * 10
-                        ));
-                    }
-                }));
-            }
-            let mut reader_handles = Vec::new();
-            for r in 0..2i64 {
-                let rt = Arc::clone(&rt);
-                let done = Arc::clone(&done);
-                reader_handles.push(std::thread::spawn(move || {
-                    let mut reads = 0usize;
-                    while !done.load(std::sync::atomic::Ordering::Acquire) {
-                        let id = ((reads as i64 + r * 37) % 200) + 1;
-                        let res = rt.exec(&format!(
-                            "SELECT id, score, note FROM emb_items WHERE id = {id}"
-                        ));
-                        assert_eq!(res.result.records.len(), 1);
-                        reads += 1;
-                    }
-                    assert!(reads > 0);
-                }));
-            }
-            for h in handles {
-                h.join().expect("");
-            }
-            done.store(true, std::sync::atomic::Ordering::Release);
-            for h in reader_handles {
-                h.join().expect("");
+            insert_vals(
+                &rt,
+                "emb_items (id, org_id, score, note)",
+                (1..=200i64).map(|i| format!("({i}, {}, {i}.0, 'init-{i}')", (i % 10) + 1)),
+            );
+            let done = Arc::new(AtomicBool::new(false));
+            let readers: Vec<_> = (0..2i64)
+                .map(|r| {
+                    let (rt, done) = (Arc::clone(&rt), Arc::clone(&done));
+                    std::thread::spawn(move || {
+                        let mut reads = 0usize;
+                        while !done.load(Ordering::Acquire) {
+                            let id = ((reads as i64 + r * 37) % 200) + 1;
+                            assert_len(
+                                &rt.exec(&format!(
+                                    "SELECT id, score, note FROM emb_items WHERE id = {id}"
+                                )),
+                                1,
+                            );
+                            reads += 1;
+                        }
+                        assert!(reads > 0);
+                    })
+                })
+                .collect();
+            let rt_w = Arc::clone(&rt);
+            run_parallel(2, false, false, move |w| {
+                let start = (w as i64) * 100 + 1;
+                for id in start..(start + 100) {
+                    rt_w.exec(&format!(
+                        "UPDATE emb_items SET score = {}.5, note = 'upd-{id}' WHERE id = {id}",
+                        id * 10
+                    ));
+                }
+            });
+            done.store(true, Ordering::Release);
+            for h in readers {
+                h.join().unwrap();
             }
         }
-        let rt = RedDBRuntime::with_options(opts).expect("");
+        let rt = RedDBRuntime::with_options(opts).unwrap();
         for id in [1i64, 50, 100, 101, 150, 200] {
-            let res = rt.exec(&format!(
-                "SELECT score, note FROM emb_items WHERE id = {id}"
-            ));
-            assert_eq!(res.result.records.len(), 1);
-            assert_eq!(
-                res.result.records[0].get("score"),
-                Some(&Value::Float((id * 10) as f64 + 0.5))
-            );
-            assert_eq!(
-                res.result.records[0].get("note"),
-                Some(&Value::text(format!("upd-{id}")))
+            assert_row1(
+                &rt.exec(&format!(
+                    "SELECT score, note FROM emb_items WHERE id = {id}"
+                )),
+                &[
+                    ("score", Value::Float((id * 10) as f64 + 0.5)),
+                    ("note", vt(format!("upd-{id}"))),
+                ],
             );
         }
     }
 
     #[test]
     fn batched_boot_seeding_preserves_configs_and_contracts_across_cold_reopen() {
+        let check = |rt: &RedDBRuntime, label: &str, check_dur: bool| {
+            let store = rt.db().store();
+            assert_eq!(store.get_config("storage.deploy.profile"), Some(vt(label)));
+            assert!(store.get_config("ai.max_embedding_inputs").is_some());
+            assert!(store.get_config("vcs.default_branch").is_some());
+            if check_dur {
+                assert!(store.get_config("durability.mode").is_some());
+            }
+            for sys_col in ["red.config", "red.vault", "red.control_events"] {
+                assert!(rt.db().collection_contract(sys_col).is_some());
+            }
+        };
         for (label, preset) in [
             ("embedded", None),
             (
@@ -6290,47 +5624,19 @@ mod tests {
                 Some(crate::storage::StorageDeployPreset::Serverless),
             ),
         ] {
-            let dir = tempfile::tempdir().expect("");
-            let db_path = dir.path().join(format!("boot_{label}.rdb"));
-            let mut opts = RedDBOptions::persistent(&db_path);
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = RedDBOptions::persistent(dir.path().join(format!("boot_{label}.rdb")));
             if let Some(p) = preset {
-                opts = opts.with_storage_profile(p.selection()).expect("");
+                opts = opts.with_storage_profile(p.selection()).unwrap();
             }
             {
-                let rt = RedDBRuntime::with_options(opts.clone()).expect("");
-                assert_eq!(
-                    rt.db().store().get_config("storage.deploy.profile"),
-                    Some(Value::text(label))
+                check(
+                    &RedDBRuntime::with_options(opts.clone()).unwrap(),
+                    label,
+                    true,
                 );
-                assert!(rt
-                    .db()
-                    .store()
-                    .get_config("ai.max_embedding_inputs")
-                    .is_some());
-                assert!(rt.db().store().get_config("vcs.default_branch").is_some());
-                assert!(rt.db().store().get_config("durability.mode").is_some());
-                for sys_col in ["red.config", "red.vault", "red.control_events"] {
-                    assert!(rt.db().collection_contract(sys_col).is_some());
-                }
             }
-            let reopened = RedDBRuntime::with_options(opts).expect("");
-            assert_eq!(
-                reopened.db().store().get_config("storage.deploy.profile"),
-                Some(Value::text(label))
-            );
-            assert!(reopened
-                .db()
-                .store()
-                .get_config("ai.max_embedding_inputs")
-                .is_some());
-            assert!(reopened
-                .db()
-                .store()
-                .get_config("vcs.default_branch")
-                .is_some());
-            for sys_col in ["red.config", "red.vault", "red.control_events"] {
-                assert!(reopened.db().collection_contract(sys_col).is_some());
-            }
+            check(&RedDBRuntime::with_options(opts).unwrap(), label, false);
         }
     }
 
@@ -6343,9 +5649,7 @@ mod tests {
     #[test]
     fn fast_range_limit_with_tie_breaker_matches_full_executor_after_updates() {
         let rt = RedDBRuntime::mem();
-        rt.exec(
-            "CREATE TABLE items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)",
-        );
+        rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, title TEXT NOT NULL)");
         rt.exec("CREATE INDEX items_org_score_idx ON items (org_id, score)");
         for i in 1..=120i64 {
             let score = ((i % 25) as f64) * 10.0 + 50.0;
@@ -6356,26 +5660,16 @@ mod tests {
         rt.exec("UPDATE items SET score = 260.0, title = 'updated-10' WHERE id = 10");
         rt.exec("DELETE FROM items WHERE id IN (2, 15, 25)");
         let sql = "SELECT id, title, score FROM items WHERE org_id = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC, id ASC LIMIT 12 OFFSET 5";
-        let params = [Value::BigInt(7), Value::Float(100.0), Value::Float(270.0)];
+        let params = [vb(7), Value::Float(100.0), Value::Float(270.0)];
         let fast = rt
             .try_fast_param_range_limit_lookup(sql, &params)
-            .expect("")
-            .expect("");
+            .unwrap()
+            .unwrap();
         assert!(fast.result.stats.rows_scanned < 90);
-
-        let full = rt
-            .exec(
-                "SELECT id, title, score FROM items WHERE org_id = 7 AND score BETWEEN 100.0 AND 270.0 ORDER BY score DESC, id ASC LIMIT 12 OFFSET 5",
-            );
+        let full = rt.exec("SELECT id, title, score FROM items WHERE org_id = 7 AND score BETWEEN 100.0 AND 270.0 ORDER BY score DESC, id ASC LIMIT 12 OFFSET 5");
         assert_eq!(fast.result.records.len(), full.result.records.len());
-        assert_eq!(fast.result.records.len(), 12);
-        for (idx, (f_rec, e_rec)) in fast
-            .result
-            .records
-            .iter()
-            .zip(full.result.records.iter())
-            .enumerate()
-        {
+        assert_len(&fast, 12);
+        for (f_rec, e_rec) in fast.result.records.iter().zip(full.result.records.iter()) {
             for col in ["id", "title", "score"] {
                 assert_eq!(f_rec.get(col), e_rec.get(col));
             }
@@ -6388,9 +5682,7 @@ mod tests {
     #[test]
     fn fast_literal_in_lookup_matches_full_executor_and_rejects_not_in() {
         let rt = RedDBRuntime::mem();
-        rt.exec(
-            "CREATE TABLE items (id BIGINT PRIMARY KEY, title TEXT NOT NULL, score DOUBLE PRECISION NOT NULL)",
-        );
+        rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, title TEXT NOT NULL, score DOUBLE PRECISION NOT NULL)");
         for i in 1..=50i64 {
             rt.exec(&format!(
                 "INSERT INTO items (id, title, score) VALUES ({i}, 't-{i}', {}.5)",
@@ -6399,8 +5691,12 @@ mod tests {
         }
         rt.exec("UPDATE items SET title = 'changed-12' WHERE id = 12");
         rt.exec("DELETE FROM items WHERE id = 20");
-        let in_sql = "SELECT id, title FROM items WHERE id IN (3, 12, 12, 20, 35, 999, 1)";
-        let fast = rt.try_fast_literal_in_lookup(in_sql).expect("").expect("");
+        let fast = rt
+            .try_fast_literal_in_lookup(
+                "SELECT id, title FROM items WHERE id IN (3, 12, 12, 20, 35, 999, 1)",
+            )
+            .unwrap()
+            .unwrap();
         let mut fast_rows: Vec<(i64, String)> = fast
             .result
             .records
@@ -6418,32 +5714,32 @@ mod tests {
         assert_eq!(
             fast_rows,
             vec![
-                (1, "t-1".to_string()),
-                (3, "t-3".to_string()),
-                (12, "changed-12".to_string()),
-                (35, "t-35".to_string()),
+                (1, "t-1".into()),
+                (3, "t-3".into()),
+                (12, "changed-12".into()),
+                (35, "t-35".into())
             ]
         );
         assert!(rt
             .try_fast_literal_in_lookup("SELECT id, title FROM items WHERE id NOT IN (1, 2, 3)")
             .is_none());
-        let not_in = rt.exec("SELECT id FROM items WHERE id NOT IN (1, 2, 3)");
-        assert_eq!(not_in.result.records.len(), 46);
+        assert_len(
+            &rt.exec("SELECT id FROM items WHERE id NOT IN (1, 2, 3)"),
+            46,
+        );
     }
 
     #[test]
     fn wave4_update_plan_cache_hits_and_bigint_point_update_preserves_columnar() {
         let rt = RedDBRuntime::mem();
-        rt.exec(
-            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
-        );
+        rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)");
         for id in 1..=20i64 {
             rt.exec(&format!(
                 "INSERT INTO accounts (id, balance, note) VALUES ({id}, {}, 'n-{id}')",
                 id * 100
             ));
         }
-        let manager = rt.db().store().get_collection("accounts").expect("");
+        let manager = rt.db().store().get_collection("accounts").unwrap();
         let mut columnar_rows = 0usize;
         manager.for_each_entity(|e| {
             if let crate::storage::EntityData::Row(row) = &e.data {
@@ -6464,15 +5760,18 @@ mod tests {
             "UPDATE accounts SET balance = 7000 WHERE (id = 7)",
         );
         assert_eq!(binds.len(), 2);
-        let cache = rt.inner.query_cache.read();
-        let cached = cache.peek(&shape).expect("");
-        assert_eq!(cached.parameter_count, 2);
-        drop(cache);
-        let check = rt.exec("SELECT balance FROM accounts WHERE id = 7");
-        assert_eq!(check.result.records.len(), 1);
         assert_eq!(
-            check.result.records[0].get("balance"),
-            Some(&Value::BigInt(7000))
+            rt.inner
+                .query_cache
+                .read()
+                .peek(&shape)
+                .unwrap()
+                .parameter_count,
+            2
+        );
+        assert_row1(
+            &rt.exec("SELECT balance FROM accounts WHERE id = 7"),
+            &[("balance", vb(7000))],
         );
     }
 
@@ -6482,141 +5781,105 @@ mod tests {
         rt.exec(
             "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score INT NOT NULL)",
         );
-        let values = (1..=25i64)
+        let values: Vec<String> = (1..=25i64)
             .map(|id| format!("({id}, 'u-{id}', {})", id * 10))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let inserted = rt.exec(&format!(
-            "INSERT INTO users (id, name, score) VALUES {values}"
-        ));
-        assert_eq!(inserted.affected_rows, 25);
-
-        rt.checkpoint().expect("");
-
-        let mgr = rt.db().store().get_collection("users").expect("");
-        assert!(mgr.has_backing());
-
-        let hit = rt
-            .try_fast_param_indexed_lookup(
-                "SELECT id, name, score FROM users WHERE id = $1",
-                &[Value::Integer(17)],
-            )
-            .expect("")
-            .expect("");
-        assert_eq!(hit.result.records.len(), 1);
+            .collect();
         assert_eq!(
-            hit.result.records[0].get("name"),
-            Some(&Value::text("u-17"))
+            rt.exec(&format!(
+                "INSERT INTO users (id, name, score) VALUES {}",
+                values.join(", ")
+            ))
+            .affected_rows,
+            25
+        );
+        rt.checkpoint().unwrap();
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("users")
+            .unwrap()
+            .has_backing());
+
+        assert_row1(
+            &fast_pt(
+                &rt,
+                "SELECT id, name, score FROM users WHERE id = $1",
+                vi(17),
+            ),
+            &[("name", vt("u-17"))],
         );
         rt.exec("UPDATE users SET score = 999 WHERE id = 17");
         rt.exec("DELETE FROM users WHERE id = 5");
-
-        let updated = rt
-            .try_fast_param_indexed_lookup(
-                "SELECT id, score FROM users WHERE id = $1",
-                &[Value::Integer(17)],
-            )
-            .expect("")
-            .expect("");
-        assert_eq!(
-            updated.result.records[0].get("score"),
-            Some(&Value::Integer(999))
+        assert_col(
+            &fast_pt(&rt, "SELECT id, score FROM users WHERE id = $1", vi(17)),
+            "score",
+            &vi(999),
         );
-
-        let deleted = rt
-            .try_fast_param_indexed_lookup(
-                "SELECT id FROM users WHERE id = $1",
-                &[Value::Integer(5)],
-            )
-            .expect("")
-            .expect("");
-        assert!(deleted.result.records.is_empty());
+        assert_len(
+            &fast_pt(&rt, "SELECT id FROM users WHERE id = $1", vi(5)),
+            0,
+        );
     }
 
     #[test]
     fn wave_1_concurrent_oltp_pk_reads_stay_linearizable_during_updates() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let rt = std::sync::Arc::new(RedDBRuntime::mem());
-        rt.exec(
-            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
+        let rt = Arc::new(RedDBRuntime::mem());
+        rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)");
+        insert_vals(
+            &rt,
+            "accounts (id, balance, note)",
+            (1..=64i64).map(|id| format!("({id}, 100, 'init-{id}')")),
         );
-        let vals = (1..=64i64)
-            .map(|id| format!("({id}, 100, 'init-{id}')"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        rt.exec(&format!(
-            "INSERT INTO accounts (id, balance, note) VALUES {vals}"
-        ));
-        let warm = rt
-            .try_fast_param_indexed_lookup(
-                "SELECT id, balance FROM accounts WHERE id = $1",
-                &[Value::Integer(1)],
-            )
-            .expect("")
-            .expect("");
-        assert_eq!(warm.result.records.len(), 1);
+        let sql = "SELECT id, balance FROM accounts WHERE id = $1";
+        assert_len(&fast_pt(&rt, sql, vi(1)), 1);
 
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let fast_hits = std::sync::Arc::new(AtomicUsize::new(0));
-
-        let mut writers = Vec::new();
-        for t in 0..2i64 {
-            let rt_w = std::sync::Arc::clone(&rt);
-            let stop_w = std::sync::Arc::clone(&stop);
-            writers.push(std::thread::spawn(move || {
-                let mut iter = 0i64;
-                while !stop_w.load(Ordering::Relaxed) && iter < 150 {
-                    let id = ((iter * 7 + t * 13) % 64) + 1;
-                    let bal = 100 + iter + 1;
-                    rt_w.exec(&format!(
-                        "UPDATE accounts SET balance = {bal} WHERE id = {id}"
-                    ));
-                    iter += 1;
-                }
-            }));
-        }
-
-        let mut readers = Vec::new();
-        for t in 0..4i64 {
-            let rt_r = std::sync::Arc::clone(&rt);
-            let stop_r = std::sync::Arc::clone(&stop);
-            let hits_r = std::sync::Arc::clone(&fast_hits);
-            readers.push(std::thread::spawn(move || {
-                for iter in 0..400i64 {
-                    if stop_r.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let id = ((iter * 11 + t * 5) % 64) + 1;
-                    let res = match rt_r.try_fast_param_indexed_lookup(
-                        "SELECT id, balance FROM accounts WHERE id = $1",
-                        &[Value::Integer(id)],
-                    ) {
-                        Some(r) => {
-                            hits_r.fetch_add(1, Ordering::Relaxed);
-                            r.expect("")
+        let stop = Arc::new(AtomicBool::new(false));
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let writers: Vec<_> = (0..2i64)
+            .map(|t| {
+                let (rt_w, stop_w) = (Arc::clone(&rt), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    for iter in 0..150i64 {
+                        if stop_w.load(Ordering::Relaxed) {
+                            break;
                         }
-                        None => rt_r.exec_params(
-                            "SELECT id, balance FROM accounts WHERE id = $1",
-                            &[Value::Integer(id)],
-                        ),
-                    };
-                    assert_eq!(res.result.records.len(), 1);
-                    let got_id =
-                        extract_int_value(res.result.records[0].get("id").unwrap()).unwrap();
-                    let got_bal =
-                        extract_int_value(res.result.records[0].get("balance").unwrap()).unwrap();
-                    assert_eq!(got_id, id);
-                    assert!(got_bal >= 100);
+                        let id = ((iter * 7 + t * 13) % 64) + 1;
+                        rt_w.exec(&format!(
+                            "UPDATE accounts SET balance = {} WHERE id = {id}",
+                            100 + iter + 1
+                        ));
+                    }
+                })
+            })
+            .collect();
+        let (rt_r, stop_r, hits_r) = (Arc::clone(&rt), Arc::clone(&stop), Arc::clone(&fast_hits));
+        run_parallel(4, false, false, move |t| {
+            for iter in 0..400i64 {
+                if stop_r.load(Ordering::Relaxed) {
+                    break;
                 }
-            }));
-        }
-
-        for r in readers {
-            r.join().expect("");
-        }
+                let id = ((iter * 11 + (t as i64) * 5) % 64) + 1;
+                let res = match rt_r.try_fast_param_indexed_lookup(sql, &[vi(id)]) {
+                    Some(r) => {
+                        hits_r.fetch_add(1, Ordering::Relaxed);
+                        r.unwrap()
+                    }
+                    None => rt_r.exec_params(sql, &[vi(id)]),
+                };
+                assert_len(&res, 1);
+                assert_eq!(
+                    extract_int_value(res.result.records[0].get("id").unwrap()).unwrap(),
+                    id
+                );
+                assert!(
+                    extract_int_value(res.result.records[0].get("balance").unwrap()).unwrap()
+                        >= 100
+                );
+            }
+        });
         stop.store(true, Ordering::Relaxed);
         for w in writers {
-            w.join().expect("");
+            w.join().unwrap();
         }
         assert!(
             fast_hits.load(Ordering::Relaxed) > 1000,
@@ -6629,54 +5892,37 @@ mod tests {
     fn wave_2_fast_kv_command_roundtrip_and_fallback() {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV cache_kv");
-        let put_plain = rt
-            .try_fast_kv_command("KV PUT cache_kv.user_42 = 'hello-plain'")
-            .expect("")
-            .expect("");
-        assert_eq!(put_plain.affected_rows, 1);
-
-        let get_plain = rt
-            .try_fast_kv_command("KV GET cache_kv.user_42")
-            .expect("")
-            .expect("");
-        assert_eq!(get_plain.result.records.len(), 1);
-        assert_eq!(
-            get_plain.result.records[0].get("value"),
-            Some(&Value::text("hello-plain"))
-        );
-        let put_res = rt
-            .try_fast_kv_command("KV PUT cache_kv.'user:42' = 'hello-world'")
-            .expect("")
-            .expect("");
-        assert_eq!(put_res.affected_rows, 1);
-
-        let get_res = rt
-            .try_fast_kv_command("KV GET cache_kv.'user:42'")
-            .expect("")
-            .expect("");
-        assert_eq!(get_res.result.records.len(), 1);
-        assert_eq!(
-            get_res.result.records[0].get("value"),
-            Some(&Value::text("hello-world"))
-        );
-        assert!(rt
-            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'v'")
-            .is_none());
-        assert!(rt
-            .try_fast_kv_command("KV PUT conf_kv_del.k = 'v'")
-            .is_none());
-        assert!(rt.try_fast_kv_command("KV GET conf_kv_del.k").is_none());
-
+        for (k, v) in [("user_42", "hello-plain"), ("'user:42'", "hello-world")] {
+            assert_eq!(
+                rt.try_fast_kv_command(&format!("KV PUT cache_kv.{k} = '{v}'"))
+                    .unwrap()
+                    .unwrap()
+                    .affected_rows,
+                1
+            );
+            let get = rt
+                .try_fast_kv_command(&format!("KV GET cache_kv.{k}"))
+                .unwrap()
+                .unwrap();
+            assert_len(&get, 1);
+            assert_col(&get, "value", &vt(v));
+        }
+        for miss in [
+            "KV PUT cache_kv.user:42 = 'v'",
+            "KV PUT conf_kv_del.k = 'v'",
+            "KV GET conf_kv_del.k",
+        ] {
+            assert!(rt.try_fast_kv_command(miss).is_none());
+        }
         rt.exec("KV PUT conf_kv_del.k = 'v'");
-        let del = rt.exec("KV DELETE conf_kv_del.k");
-        assert_eq!(del.affected_rows, 1);
-        assert!(rt
-            .try_fast_kv_command("KV PUT cache_kv.user_42 = 'v' TTL 60s")
-            .is_none());
-        assert!(rt
-            .try_fast_kv_command("KV PUT cache_kv.user_42 = 'it\\'s'")
-            .is_none());
-        assert!(rt.try_fast_kv_command("KV GET a.b.c").is_none());
+        assert_eq!(rt.exec("KV DELETE conf_kv_del.k").affected_rows, 1);
+        for miss in [
+            "KV PUT cache_kv.user_42 = 'v' TTL 60s",
+            "KV PUT cache_kv.user_42 = 'it\\'s'",
+            "KV GET a.b.c",
+        ] {
+            assert!(rt.try_fast_kv_command(miss).is_none());
+        }
     }
 
     #[test]
@@ -6684,623 +5930,411 @@ mod tests {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE fast_orders (id BIGINT PRIMARY KEY, amount BIGINT, status TEXT)");
         let sql = "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3)";
-        let first = rt.exec_params(
-            sql,
-            &[Value::Integer(1), Value::Integer(500), Value::text("paid")],
-        );
-        assert_eq!(first.affected_rows, 1);
-        assert_eq!(first.engine, "runtime-dml-fast");
-        let dup = rt.execute_query_with_params(
-            sql,
-            &[Value::Integer(1), Value::Integer(900), Value::text("paid")],
-        );
-        assert!(dup.is_err());
+        assert_fast(&rt.exec_params(sql, &[vi(1), vi(500), vt("paid")]), 1);
+        assert!(rt
+            .execute_query_with_params(sql, &[vi(1), vi(900), vt("paid")])
+            .is_err());
+        assert_fast(&rt.exec_params(sql, &[vi(2), vi(750), vt("open")]), 1);
 
-        let second = rt.exec_params(
-            sql,
-            &[Value::Integer(2), Value::Integer(750), Value::text("open")],
-        );
-        assert_eq!(second.affected_rows, 1);
-        assert_eq!(second.engine, "runtime-dml-fast");
-
-        let read = rt.exec("SELECT id, amount, status FROM fast_orders WHERE id = 2");
-        assert_eq!(read.result.records.len(), 1);
-        assert_eq!(
-            read.result.records[0].get("amount"),
-            Some(&Value::BigInt(750))
-        );
-        assert_eq!(
-            read.result.records[0].get("status"),
-            Some(&Value::text("open"))
+        assert_row1(
+            &rt.exec("SELECT id, amount, status FROM fast_orders WHERE id = 2"),
+            &[("amount", vb(750)), ("status", vt("open"))],
         );
         rt.exec("CREATE UNIQUE INDEX idx_fast_orders_status ON fast_orders (status)");
-        let dup_unique = rt.execute_query_with_params(
-            sql,
-            &[Value::Integer(3), Value::Integer(100), Value::text("open")],
-        );
-        assert!(dup_unique.is_err());
-        let bad_params = rt.execute_query_with_params(sql, &[Value::Integer(4)]);
-        assert!(bad_params.is_err());
-        let with_ret = rt.exec_params(
+        assert!(rt
+            .execute_query_with_params(sql, &[vi(3), vi(100), vt("open")])
+            .is_err());
+        assert!(rt.execute_query_with_params(sql, &[vi(4)]).is_err());
+        let ret = rt.exec_params(
             "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3) RETURNING id",
-            &[Value::Integer(4), Value::Integer(123), Value::text("new")],
+            &[vi(4), vi(123), vt("new")],
         );
-        assert_eq!(with_ret.engine, "runtime-dml");
-        assert_eq!(with_ret.result.records.len(), 1);
+        assert_eq!(
+            (ret.engine.as_str(), ret.result.records.len()),
+            ("runtime-dml", 1)
+        );
     }
 
     #[test]
     fn fast_param_insert_coalesces_concurrent_wal_durable_grouped_commits() {
-        let dir = tempfile::tempdir().expect("");
-        let db_path = dir.path().join("fast_param_grouped.rdb");
-        let options = crate::RedDBOptions::persistent(&db_path)
-            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+        let dir = tempfile::tempdir().unwrap();
+        let options = grouped_opts(&dir, "fast_param_grouped.rdb", false)
             .with_group_commit_window_ms(5)
             .with_group_commit_max_statements(32);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
-        rt.exec(
-            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
-        );
+        let rt = Arc::new(RedDBRuntime::with_options(options).unwrap());
+        rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)");
         let sql = "INSERT INTO accounts (id, tenant, balance, payload) VALUES ($1, $2, $3, $4)";
-        let warm = rt.exec_params(
-            sql,
-            &[
-                Value::Integer(0),
-                Value::text("t0"),
-                Value::Integer(100),
-                Value::text("seed"),
-            ],
+        assert_eq!(
+            rt.exec_params(sql, &[vi(0), vt("t0"), vi(100), vt("seed")])
+                .engine,
+            "runtime-dml-fast"
         );
-        assert_eq!(warm.engine, "runtime-dml-fast");
         let fsyncs_before = rt.db().store().wal_fsync_count();
 
         const WORKERS: usize = 8;
         const ROWS_PER_WORKER: usize = 16;
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
-        let mut handles = Vec::with_capacity(WORKERS);
-        for w in 0..WORKERS {
-            let rt_w = std::sync::Arc::clone(&rt);
-            let barrier_w = std::sync::Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_w.wait();
-                for i in 0..ROWS_PER_WORKER {
-                    let id = (w * 1000 + i + 1) as i64;
-                    let res = rt_w.exec_params(
+        let rt_w = Arc::clone(&rt);
+        run_parallel(WORKERS, true, false, move |w| {
+            for i in 0..ROWS_PER_WORKER {
+                let id = (w * 1000 + i + 1) as i64;
+                assert_fast(
+                    &rt_w.exec_params(
                         sql,
                         &[
-                            Value::Integer(id),
-                            Value::text(format!("tenant-{w}")),
-                            Value::Integer(id * 10),
-                            Value::text("x".repeat(64)),
+                            vi(id),
+                            vt(format!("tenant-{w}")),
+                            vi(id * 10),
+                            vt("x".repeat(64)),
                         ],
-                    );
-                    assert_eq!(res.affected_rows, 1);
-                    assert_eq!(res.engine, "runtime-dml-fast");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("");
-        }
-        let burst_fsyncs = rt
+                    ),
+                    1,
+                );
+            }
+        });
+        let burst = rt
             .db()
             .store()
             .wal_fsync_count()
             .saturating_sub(fsyncs_before);
-
-        let count_res = rt.exec("SELECT COUNT(*) AS cnt FROM accounts");
-        assert_eq!(
-            count_res.result.records[0].get("cnt"),
-            Some(&Value::Integer((1 + WORKERS * ROWS_PER_WORKER) as i64))
-        );
-        let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
-        if burst_fsyncs > 0 {
-            assert!(burst_fsyncs < total_writes);
+        assert_cnt(&rt, "accounts", (1 + WORKERS * ROWS_PER_WORKER) as i64);
+        if burst > 0 {
+            assert!(burst < (WORKERS * ROWS_PER_WORKER) as u64);
         }
     }
 
     #[test]
     fn pk_striped_fast_param_insert_enforces_exact_single_winner_on_same_pk_race() {
-        let dir = tempfile::tempdir().expect("");
-        let options = crate::RedDBOptions::persistent(dir.path().join("race_items.rdb"))
-            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            RedDBRuntime::with_options(grouped_opts(&dir, "race_items.rdb", false)).unwrap(),
+        );
         rt.exec("CREATE TABLE race_items (id BIGINT PRIMARY KEY, worker TEXT, payload TEXT)");
         let sql = "INSERT INTO race_items (id, worker, payload) VALUES ($1, $2, $3)";
-        let warm = rt.exec_params(
-            sql,
-            &[Value::Integer(0), Value::text("seed"), Value::text("ok")],
+        assert_eq!(
+            rt.exec_params(sql, &[vi(0), vt("seed"), vt("ok")]).engine,
+            "runtime-dml-fast"
         );
-        assert_eq!(warm.engine, "runtime-dml-fast");
-
         const WORKERS: usize = 8;
         const ROUNDS: usize = 24;
         for round in 1..=ROUNDS {
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
-            let winners = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let losers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut handles = Vec::with_capacity(WORKERS);
-            for w in 0..WORKERS {
-                let rt_w = std::sync::Arc::clone(&rt);
-                let barrier_w = std::sync::Arc::clone(&barrier);
-                let winners_w = std::sync::Arc::clone(&winners);
-                let losers_w = std::sync::Arc::clone(&losers);
-                handles.push(std::thread::spawn(move || {
-                    barrier_w.wait();
-                    match rt_w.execute_query_with_params(
-                        sql,
-                        &[
-                            Value::Integer(round as i64),
-                            Value::text(format!("r{round}-w{w}")),
-                            Value::text("payload"),
-                        ],
-                    ) {
-                        Ok(res) => {
-                            assert_eq!(res.affected_rows, 1);
-                            winners_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        Err(err) => {
-                            let msg = err.to_string().to_ascii_lowercase();
-                            assert!(msg.contains("unique") || msg.contains("primary key"));
-                            losers_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
+            let (winners, losers) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (rt_w, w_c, l_c) = (Arc::clone(&rt), Arc::clone(&winners), Arc::clone(&losers));
+            run_parallel(WORKERS, true, false, move |w| {
+                match rt_w.execute_query_with_params(
+                    sql,
+                    &[
+                        vi(round as i64),
+                        vt(format!("r{round}-w{w}")),
+                        vt("payload"),
+                    ],
+                ) {
+                    Ok(res) => {
+                        assert_eq!(res.affected_rows, 1);
+                        w_c.fetch_add(1, Ordering::SeqCst);
                     }
-                }));
-            }
-            for h in handles {
-                h.join().expect("");
-            }
-            assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    Err(err) => {
+                        assert_uniq_err(&err);
+                        l_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
             assert_eq!(
-                losers.load(std::sync::atomic::Ordering::SeqCst),
-                WORKERS - 1
+                (
+                    winners.load(Ordering::SeqCst),
+                    losers.load(Ordering::SeqCst)
+                ),
+                (1, WORKERS - 1)
             );
         }
-
-        let cnt = rt.exec("SELECT COUNT(*) AS cnt FROM race_items");
-        assert_eq!(
-            cnt.result.records[0].get("cnt"),
-            Some(&Value::Integer((1 + ROUNDS) as i64))
-        );
+        assert_cnt(&rt, "race_items", (1 + ROUNDS) as i64);
         rt.exec("CREATE UNIQUE INDEX idx_race_worker ON race_items (worker)");
-        let dup_worker = rt.execute_query_with_params(
-            sql,
-            &[
-                Value::Integer(9999),
-                Value::text("seed"),
-                Value::text("dup"),
-            ],
-        );
-        assert!(dup_worker.is_err());
+        assert!(rt
+            .execute_query_with_params(sql, &[vi(9999), vt("seed"), vt("dup")])
+            .is_err());
     }
 
     #[test]
     fn pk_striped_fast_param_insert_coalesces_under_caller_thread_xlog_flush() {
-        let dir = tempfile::tempdir().expect("");
-        let mut options = crate::RedDBOptions::persistent(dir.path().join("race_items.rdb"))
-            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-        options.group_commit.window_us_override = Some(0);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
-        rt.exec(
-            "CREATE TABLE ledger_items (id BIGINT PRIMARY KEY, acct TEXT, amount BIGINT, memo TEXT)",
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            RedDBRuntime::with_options(grouped_opts(&dir, "race_items.rdb", true)).unwrap(),
         );
+        rt.exec("CREATE TABLE ledger_items (id BIGINT PRIMARY KEY, acct TEXT, amount BIGINT, memo TEXT)");
         let sql = "INSERT INTO ledger_items (id, acct, amount, memo) VALUES ($1, $2, $3, $4)";
-        rt.exec_params(
-            sql,
-            &[
-                Value::Integer(0),
-                Value::text("a0"),
-                Value::Integer(1),
-                Value::text("seed"),
-            ],
-        );
+        rt.exec_params(sql, &[vi(0), vt("a0"), vi(1), vt("seed")]);
         let fsyncs_before = rt.db().store().wal_fsync_count();
 
         const WORKERS: usize = 8;
         const ROWS_PER_WORKER: usize = 20;
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
-        let mut handles = Vec::with_capacity(WORKERS);
-        for w in 0..WORKERS {
-            let rt_w = std::sync::Arc::clone(&rt);
-            let barrier_w = std::sync::Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_w.wait();
-                for i in 0..ROWS_PER_WORKER {
-                    let id = (w * 1000 + i + 1) as i64;
-                    let res = rt_w.exec_params(
+        let rt_w = Arc::clone(&rt);
+        run_parallel(WORKERS, true, false, move |w| {
+            for i in 0..ROWS_PER_WORKER {
+                let id = (w * 1000 + i + 1) as i64;
+                assert_fast(
+                    &rt_w.exec_params(
                         sql,
                         &[
-                            Value::Integer(id),
-                            Value::text(format!("acct-{w}")),
-                            Value::Integer(id * 7),
-                            Value::text("memo-payload-data"),
+                            vi(id),
+                            vt(format!("acct-{w}")),
+                            vi(id * 7),
+                            vt("memo-payload-data"),
                         ],
-                    );
-                    assert_eq!(res.affected_rows, 1);
-                    assert_eq!(res.engine, "runtime-dml-fast");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("");
-        }
-        let burst_fsyncs = rt
+                    ),
+                    1,
+                );
+            }
+        });
+        let burst = rt
             .db()
             .store()
             .wal_fsync_count()
             .saturating_sub(fsyncs_before);
-
-        let cnt = rt.exec("SELECT COUNT(*) AS cnt FROM ledger_items");
-        assert_eq!(
-            cnt.result.records[0].get("cnt"),
-            Some(&Value::Integer((1 + WORKERS * ROWS_PER_WORKER) as i64))
-        );
+        assert_cnt(&rt, "ledger_items", (1 + WORKERS * ROWS_PER_WORKER) as i64);
         let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
         #[cfg(not(debug_assertions))]
-        assert!(burst_fsyncs > 0 && burst_fsyncs < total_writes);
+        assert!(burst > 0 && burst < total_writes);
         #[cfg(debug_assertions)]
-        assert!(burst_fsyncs > 0 && burst_fsyncs <= total_writes);
+        assert!(burst > 0 && burst <= total_writes);
     }
 
     #[test]
     fn fast_literal_batch_insert_handles_100_rows_types_escapes_and_clean_fallbacks() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
-        rt.exec(
-            "CREATE TABLE lit_batch (\
-                id BIGINT PRIMARY KEY, \
-                score DOUBLE PRECISION, \
-                active BOOLEAN, \
-                note TEXT\
-            )",
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE lit_batch (id BIGINT PRIMARY KEY, score DOUBLE PRECISION, active BOOLEAN, note TEXT)");
+        let tuples: Vec<String> = (1..=100i64)
+            .map(|i| {
+                let note = match i {
+                    1 => "'it''s fast 🚀'".to_string(),
+                    2 => "NULL".to_string(),
+                    _ => format!("'row-{i}-payload'"),
+                };
+                let score = if i == 3 {
+                    "-1.25e2".to_string()
+                } else {
+                    format!("{:.2}", (i as f64) * 1.5)
+                };
+                format!(
+                    "({i}, {score}, {}, {note})",
+                    if i % 2 == 0 { "TRUE" } else { "FALSE" }
+                )
+            })
+            .collect();
+        assert_fast(
+            &rt.exec(&format!(
+                "INSERT INTO lit_batch (id, score, active, note) VALUES {};",
+                tuples.join(", ")
+            )),
+            100,
         );
-        let mut tuples = Vec::with_capacity(100);
-        for i in 1..=100i64 {
-            let note = if i == 1 {
-                "'it''s fast 🚀'".to_string()
-            } else if i == 2 {
-                "NULL".to_string()
-            } else {
-                format!("'row-{i}-payload'")
-            };
-            let score = if i == 3 {
-                "-1.25e2".to_string()
-            } else {
-                format!("{:.2}", (i as f64) * 1.5)
-            };
-            let active = if i % 2 == 0 { "TRUE" } else { "FALSE" };
-            tuples.push(format!("({i}, {score}, {active}, {note})"));
-        }
-        let sql = format!(
-            "INSERT INTO lit_batch (id, score, active, note) VALUES {};",
-            tuples.join(", ")
-        );
-        let res = rt.exec(&sql);
-        assert_eq!(res.affected_rows, 100);
-        assert_eq!(res.engine, "runtime-dml-fast");
 
         let r1 = rt.exec("SELECT score, active, note FROM lit_batch WHERE id = 1");
-        assert_eq!(
-            r1.result.records[0].get("note"),
-            Some(&Value::text("it's fast 🚀"))
-        );
-        assert_eq!(
-            r1.result.records[0].get("active"),
-            Some(&Value::Boolean(false))
-        );
-
+        assert_col(&r1, "note", &vt("it's fast 🚀"));
+        assert_col(&r1, "active", &Value::Boolean(false));
         let r2 = rt.exec("SELECT active, note FROM lit_batch WHERE id = 2");
-        assert_eq!(r2.result.records[0].get("note"), Some(&Value::Null));
-        assert_eq!(
-            r2.result.records[0].get("active"),
-            Some(&Value::Boolean(true))
+        assert_col(&r2, "note", &Value::Null);
+        assert_col(&r2, "active", &Value::Boolean(true));
+        assert_col(
+            &rt.exec("SELECT score FROM lit_batch WHERE id = 3"),
+            "score",
+            &Value::Float(-125.0),
         );
-
-        let r3 = rt.exec("SELECT score FROM lit_batch WHERE id = 3");
-        assert_eq!(
-            r3.result.records[0].get("score"),
-            Some(&Value::Float(-125.0))
-        );
-        let dup = rt.exec_err(
+        assert_uniq_err(&rt.exec_err(
             "INSERT INTO lit_batch (id, score, active, note) VALUES (50, 1.0, TRUE, 'dup')",
-        );
-        assert!(
-            dup.to_string().to_lowercase().contains("unique")
-                || dup.to_string().to_lowercase().contains("primary")
-        );
-        let esc_res = rt.exec(
+        ));
+
+        for sql in [
             "INSERT INTO lit_batch (id, score, active, note) VALUES (101, 12.5, TRUE, 'a\\nb')",
-        );
-        assert_eq!(esc_res.affected_rows, 1);
-        assert_ne!(esc_res.engine, "runtime-dml-fast");
-
-        let subset_res = rt.exec("INSERT INTO lit_batch (id, note) VALUES (103, 'subset')");
-        assert_eq!(subset_res.affected_rows, 1);
-        assert_ne!(subset_res.engine, "runtime-dml-fast");
-        let expr_err = rt.exec_err(
-            "INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')",
-        );
-        assert!(expr_err.to_string().contains("Parse error"));
-
-        let ret_res = rt
-            .exec(
-                "INSERT INTO lit_batch (id, score, active, note) VALUES (102, 5.0, FALSE, 'ret') RETURNING id",
-            );
-        assert_eq!(ret_res.result.records.len(), 1);
+            "INSERT INTO lit_batch (id, note) VALUES (103, 'subset')",
+        ] {
+            let r = rt.exec(sql);
+            assert_eq!(r.affected_rows, 1);
+            assert_ne!(r.engine, "runtime-dml-fast");
+        }
+        assert!(rt.exec_err("INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')").to_string().contains("Parse error"));
+        let ret_res = rt.exec("INSERT INTO lit_batch (id, score, active, note) VALUES (102, 5.0, FALSE, 'ret') RETURNING id");
+        assert_len(&ret_res, 1);
         assert_ne!(ret_res.engine, "runtime-dml-fast");
-
-        let upsert_res = rt.exec(
-            "INSERT INTO lit_batch (id, score, active, note) VALUES (102, 9.0, TRUE, 'upserted') \
-                 ON CONFLICT (id) DO UPDATE SET score = 9.0, note = 'upserted'",
+        assert_ne!(
+            rt.exec("INSERT INTO lit_batch (id, score, active, note) VALUES (102, 9.0, TRUE, 'upserted') ON CONFLICT (id) DO UPDATE SET score = 9.0, note = 'upserted'").engine,
+            "runtime-dml-fast"
         );
-        assert_ne!(upsert_res.engine, "runtime-dml-fast");
-
-        let cnt = rt.exec("SELECT COUNT(*) AS cnt FROM lit_batch");
-        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(103)));
+        assert_cnt(&rt, "lit_batch", 103);
     }
 
     #[test]
     fn parallel_distinct_pk_autocommit_updates_coalesce_and_same_pk_increments_are_exact() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("parallel_pk_updates.rdb");
-        let mut options = crate::RedDBOptions::persistent(&path)
-            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-        options.group_commit.window_us_override = Some(0);
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            RedDBRuntime::with_options(grouped_opts(&dir, "parallel_pk_updates.rdb", true))
+                .unwrap(),
+        );
         rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, val BIGINT, note TEXT)");
         for id in 1..=16_i64 {
             rt.exec_params(
                 "INSERT INTO accounts (id, val, note) VALUES ($1, $2, $3)",
-                &[
-                    Value::Integer(id),
-                    Value::Integer(0),
-                    Value::Text("seed".into()),
-                ],
+                &[vi(id), vi(0), vt("seed")],
             );
         }
         let fsyncs_before = rt.db().store().wal_fsync_count();
         const WORKERS: usize = 8;
         const ROUNDS: usize = 12;
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
-        let mut handles = Vec::with_capacity(WORKERS);
-        for w in 0..WORKERS {
-            let rt_c = std::sync::Arc::clone(&rt);
-            let barrier_c = std::sync::Arc::clone(&barrier);
-            let pk = (w + 1) as i64;
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                for r in 1..=ROUNDS {
-                    rt_c.exec_params(
-                        "UPDATE accounts SET val = $1 WHERE id = $2",
-                        &[Value::Integer(r as i64), Value::Integer(pk)],
-                    );
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("");
-        }
-        let burst_fsyncs = rt
+        let rt_c = Arc::clone(&rt);
+        run_parallel(WORKERS, true, false, move |w| {
+            for r in 1..=ROUNDS {
+                rt_c.exec_params(
+                    "UPDATE accounts SET val = $1 WHERE id = $2",
+                    &[vi(r as i64), vi((w + 1) as i64)],
+                );
+            }
+        });
+        let burst = rt
             .db()
             .store()
             .wal_fsync_count()
             .saturating_sub(fsyncs_before);
-        let total_updates = (WORKERS * ROUNDS) as u64;
-        if burst_fsyncs > 0 {
-            assert!(burst_fsyncs < total_updates);
+        if burst > 0 {
+            assert!(burst < (WORKERS * ROUNDS) as u64);
         }
         for w in 0..WORKERS {
-            let pk = (w + 1) as i64;
-            let res = rt.exec_params(
-                "SELECT val FROM accounts WHERE id = $1",
-                &[Value::Integer(pk)],
-            );
-            assert_eq!(
-                res.result.records[0].get("val"),
-                Some(&Value::BigInt(ROUNDS as i64))
+            assert_col(
+                &rt.exec_params(
+                    "SELECT val FROM accounts WHERE id = $1",
+                    &[vi((w + 1) as i64)],
+                ),
+                "val",
+                &vb(ROUNDS as i64),
             );
         }
         const INC_ROUNDS: usize = 8;
-        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
-        let mut handles2 = Vec::with_capacity(WORKERS);
-        for _ in 0..WORKERS {
-            let rt_c = std::sync::Arc::clone(&rt);
-            let barrier_c = std::sync::Arc::clone(&barrier2);
-            handles2.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                for _ in 0..INC_ROUNDS {
-                    rt_c.exec("UPDATE accounts SET val = val + 1 WHERE id = 16");
-                }
-            }));
-        }
-        for h in handles2 {
-            h.join().expect("");
-        }
-        let final_same = rt.exec("SELECT val FROM accounts WHERE id = 16");
-        assert_eq!(
-            final_same.result.records[0].get("val"),
-            Some(&Value::BigInt((WORKERS * INC_ROUNDS) as i64))
+        let rt_c = Arc::clone(&rt);
+        run_parallel(WORKERS, true, false, move |_| {
+            for _ in 0..INC_ROUNDS {
+                rt_c.exec("UPDATE accounts SET val = val + 1 WHERE id = 16");
+            }
+        });
+        assert_col(
+            &rt.exec("SELECT val FROM accounts WHERE id = 16"),
+            "val",
+            &vb((WORKERS * INC_ROUNDS) as i64),
         );
     }
 
     #[test]
     fn b34_concurrent_32_writers_and_checkpoint_never_hides_committed_point_reads() {
-        std::thread::Builder::new()
-            .name("b34-main".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-                let dir = tempfile::tempdir().expect("");
-                let path = dir.path().join("b34_checkpoint_visibility.rdb");
-                let mut options = crate::RedDBOptions::persistent(&path)
-                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-                options.group_commit.window_us_override = Some(0);
-                let rt =
-                    std::sync::Arc::new(RedDBRuntime::with_options(options).expect(""));
-                rt.exec(
-                    "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT)",
+        run_big(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let rt = Arc::new(
+                RedDBRuntime::with_options(grouped_opts(
+                    &dir,
+                    "b34_checkpoint_visibility.rdb",
+                    true,
+                ))
+                .unwrap(),
+            );
+            rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT)");
+            insert_vals(
+                &rt,
+                "accounts (id, tenant, balance)",
+                (0..200_i64).map(|id| format!("({id}, 't{}', {})", id % 10, id * 10)),
+            );
+
+            const WRITERS: usize = 32;
+            const SINGLE_PER_WRITER: usize = 32;
+            let (stop_readers, reads_done) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            let barrier = Arc::new(Barrier::new(WRITERS + 5));
+            let pt_sql = "SELECT id, tenant, balance FROM accounts WHERE id = $1";
+            let readers: Vec<_> = (0..4_usize)
+                .map(|r_idx| {
+                    let (rt_c, stop_c, reads_c, b_c) = (
+                        Arc::clone(&rt),
+                        Arc::clone(&stop_readers),
+                        Arc::clone(&reads_done),
+                        Arc::clone(&barrier),
+                    );
+                    spawn_big(move || {
+                        b_c.wait();
+                        let mut i = r_idx as i64;
+                        while !stop_c.load(Ordering::Relaxed) {
+                            assert_len(&rt_c.exec_params(pt_sql, &[vi(i % 200)]), 1);
+                            reads_c.fetch_add(1, Ordering::Relaxed);
+                            i += 1;
+                        }
+                    })
+                })
+                .collect();
+            let ckpt = {
+                let (rt_c, stop_c, b_c) = (
+                    Arc::clone(&rt),
+                    Arc::clone(&stop_readers),
+                    Arc::clone(&barrier),
                 );
-                let mut seed_vals = Vec::with_capacity(200);
-                for id in 0..200_i64 {
-                    seed_vals.push(format!("({id}, 't{}', {})", id % 10, id * 10));
-                }
-                rt.exec(&format!(
-                    "INSERT INTO accounts (id, tenant, balance) VALUES {}",
-                    seed_vals.join(", ")
-                ));
-
-                const WRITERS: usize = 32;
-                const SINGLE_PER_WRITER: usize = 32;
-                let stop_readers = std::sync::Arc::new(AtomicBool::new(false));
-                let reads_done = std::sync::Arc::new(AtomicU64::new(0));
-                let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + 5));
-                let mut reader_handles = Vec::new();
-                for r_idx in 0..4_usize {
-                    let rt_c = std::sync::Arc::clone(&rt);
-                    let stop_c = std::sync::Arc::clone(&stop_readers);
-                    let reads_c = std::sync::Arc::clone(&reads_done);
-                    let barrier_c = std::sync::Arc::clone(&barrier);
-                    reader_handles.push(
-                        std::thread::Builder::new()
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                barrier_c.wait();
-                                let mut i = r_idx as i64;
-                                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
-                                    let target_id = i % 200;
-                                    let res = rt_c
-                                        .exec_params(
-                                            "SELECT id, tenant, balance FROM accounts WHERE id = $1",
-                                            &[Value::Integer(target_id)],
-                                        );
-                                    assert_eq!(
-                                        res.result.records.len(),
-                                        1);
-                                    reads_c.fetch_add(1, Ordering::Relaxed);
-                                    i += 1;
-                                }
-                            })
-                            .expect(""),
-                    );
-                }
-                let ckpt_handle = {
-                    let rt_c = std::sync::Arc::clone(&rt);
-                    let stop_c = std::sync::Arc::clone(&stop_readers);
-                    let barrier_c = std::sync::Arc::clone(&barrier);
-                    std::thread::Builder::new()
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn(move || {
-                            barrier_c.wait();
-                            for _ in 0..3 {
-                                if stop_c.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                rt_c.checkpoint().expect("");
-                                std::thread::sleep(std::time::Duration::from_millis(5));
-                            }
-                        })
-                        .expect("")
-                };
-                let mut writer_handles = Vec::with_capacity(WRITERS);
-                for w in 0..WRITERS {
-                    let rt_c = std::sync::Arc::clone(&rt);
-                    let barrier_c = std::sync::Arc::clone(&barrier);
-                    writer_handles.push(
-                        std::thread::Builder::new()
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                barrier_c.wait();
-                                let base_id = 1_000 + (w as i64) * 100;
-                                for j in 0..SINGLE_PER_WRITER as i64 {
-                                    let id = base_id + j;
-                                    rt_c.exec_params(
-                                        "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
-                                        &[
-                                            Value::Integer(id),
-                                            Value::Text(format!("t{}", id % 10).into()),
-                                            Value::Integer(id * 10),
-                                        ],
-                                    );
-                                }
-                                let batch_base = base_id + SINGLE_PER_WRITER as i64;
-                                let mut tuples = Vec::with_capacity(25);
-                                for j in 0..25_i64 {
-                                    let id = batch_base + j;
-                                    tuples.push(format!("({id}, 't{}', {})", id % 10, id * 10));
-                                }
-                                rt_c.exec(&format!(
-                                    "INSERT INTO accounts (id, tenant, balance) VALUES {}",
-                                    tuples.join(", ")
-                                ));
-                            })
-                            .expect(""),
-                    );
-                }
-
-                for h in writer_handles {
-                    h.join().expect("");
-                }
-                stop_readers.store(true, Ordering::Relaxed);
-                ckpt_handle.join().expect("");
-                for h in reader_handles {
-                    h.join().expect("");
-                }
-                rt.checkpoint().expect("");
-                assert!(reads_done.load(Ordering::Relaxed) > 0);
-                for id in 0..200_i64 {
-                    let res = rt
-                        .exec_params(
-                            "SELECT id, tenant, balance FROM accounts WHERE id = $1",
-                            &[Value::Integer(id)],
-                        );
-                    assert_eq!(res.result.records.len(), 1);
-                }
-                for w in 0..WRITERS {
-                    let base_id = 1_000 + (w as i64) * 100;
-                    for j in 0..(SINGLE_PER_WRITER as i64 + 25) {
-                        let id = base_id + j;
-                        let res = rt
-                            .exec_params(
-                                "SELECT id, tenant, balance FROM accounts WHERE id = $1",
-                                &[Value::Integer(id)],
-                            );
-                        assert_eq!(res.result.records.len(), 1);
+                spawn_big(move || {
+                    b_c.wait();
+                    for _ in 0..3 {
+                        if stop_c.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        rt_c.checkpoint().unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
+                })
+            };
+            let (rt_w, b_w) = (Arc::clone(&rt), Arc::clone(&barrier));
+            run_parallel(WRITERS, false, true, move |w| {
+                b_w.wait();
+                let base = 1_000 + (w as i64) * 100;
+                for id in base..base + SINGLE_PER_WRITER as i64 {
+                    rt_w.exec_params(
+                        "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
+                        &[vi(id), vt(format!("t{}", id % 10)), vi(id * 10)],
+                    );
                 }
-            })
-            .expect("")
-            .join()
-            .expect("");
+                let batch = base + SINGLE_PER_WRITER as i64;
+                insert_vals(
+                    &rt_w,
+                    "accounts (id, tenant, balance)",
+                    (batch..batch + 25).map(|id| format!("({id}, 't{}', {})", id % 10, id * 10)),
+                );
+            });
+            stop_readers.store(true, Ordering::Relaxed);
+            ckpt.join().unwrap();
+            for h in readers {
+                h.join().unwrap();
+            }
+            rt.checkpoint().unwrap();
+            assert!(reads_done.load(Ordering::Relaxed) > 0);
+            for id in 0..200_i64 {
+                assert_len(&rt.exec_params(pt_sql, &[vi(id)]), 1);
+            }
+            for w in 0..WRITERS {
+                let base = 1_000 + (w as i64) * 100;
+                for j in 0..(SINGLE_PER_WRITER as i64 + 25) {
+                    assert_len(&rt.exec_params(pt_sql, &[vi(base + j)]), 1);
+                }
+            }
+        });
     }
 
     #[test]
     fn fast_param_insert_supports_multi_row_parameterized_batches() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("multi_param_batch.rdb");
-        let options = crate::RedDBOptions::persistent(&path)
-            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let dir = tempfile::tempdir().unwrap();
+        let options = grouped_opts(&dir, "multi_param_batch.rdb", false);
         {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("");
+            let rt = RedDBRuntime::with_options(options.clone()).unwrap();
             rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT, note TEXT)");
-            let mut placeholders = Vec::with_capacity(20);
-            let mut params = Vec::with_capacity(60);
-            for i in 0..20_i64 {
-                let b = i * 3;
-                placeholders.push(format!("(${}, ${}, ${})", b + 1, b + 2, b + 3));
-                params.push(Value::Integer(i + 1));
-                params.push(Value::Integer(i % 4));
-                params.push(Value::Text(format!("row-{i}").into()));
-            }
+            let params: Vec<Value> = (0..20_i64)
+                .flat_map(|i| [vi(i + 1), vi(i % 4), vt(format!("row-{i}"))])
+                .collect();
             let sql = format!(
                 "INSERT INTO items (id, grp, note) VALUES {}",
-                placeholders.join(", ")
+                param_placeholders(20, 3)
             );
-            let res = rt.exec_params(&sql, &params);
-            assert_eq!(res.engine, "runtime-dml-fast");
-            assert_eq!(res.affected_rows, 20);
+            assert_fast(&rt.exec_params(&sql, &params), 20);
         }
-        let reopened = RedDBRuntime::with_options(options).expect("");
-        let cnt = reopened.exec("SELECT COUNT(*) AS cnt FROM items");
-        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(20)));
+        assert_cnt(&RedDBRuntime::with_options(options).unwrap(), "items", 20);
     }
 
     #[test]
@@ -7308,18 +6342,11 @@ mod tests {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE kv_pts (id BIGINT PRIMARY KEY, val TEXT)");
         rt.exec("INSERT INTO kv_pts (id, val) VALUES (7, 'lucky')");
-
-        let hit = rt
-            .try_fast_point_select_inline(
-                "SELECT id, val FROM kv_pts WHERE id = $1",
-                &[Value::Integer(7)],
-            )
-            .expect("")
-            .expect("");
-        assert_eq!(hit.result.records.len(), 1);
-        assert_eq!(
-            hit.result.records[0].get("val"),
-            Some(&Value::Text("lucky".into()))
+        assert_row1(
+            &rt.try_fast_point_select_inline("SELECT id, val FROM kv_pts WHERE id = $1", &[vi(7)])
+                .unwrap()
+                .unwrap(),
+            &[("val", vt("lucky"))],
         );
         assert!(rt
             .try_fast_point_select_inline("UPDATE kv_pts SET val = 'x' WHERE id = 7", &[])
@@ -7331,414 +6358,246 @@ mod tests {
 
     #[test]
     fn m14_fast_param_update_mixed_oltp_concurrent_readers_and_writers_are_exact() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let dir = tempfile::tempdir().expect("");
-                let path = dir.path().join("m14_mixed_oltp.rdb");
-                let options = crate::RedDBOptions::persistent(&path)
-                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-                const ROWS: i64 = 64;
-                const WRITERS: usize = 8;
-                const UPDATES_PER_WRITER: usize = 25;
-                const READERS: usize = 8;
-
-                {
-                    let rt = std::sync::Arc::new(
-                        RedDBRuntime::with_options(options.clone()).expect(""),
+        run_big(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let options = grouped_opts(&dir, "m14_mixed_oltp.rdb", false);
+            const ROWS: i64 = 64;
+            const WRITERS: usize = 8;
+            const UPDATES_PER_WRITER: usize = 25;
+            const READERS: usize = 8;
+            let upd_sql = "UPDATE accounts SET balance = balance + $1 WHERE id = $2";
+            {
+                let rt = Arc::new(RedDBRuntime::with_options(options.clone()).unwrap());
+                rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)");
+                for id in 0..ROWS {
+                    rt.exec_params(
+                        "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
+                        &[vi(id), vt(format!("t{}", id % 8)), vi(1_000)],
                     );
-                    rt.exec(
-                        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
-                    );
-                    for id in 0..ROWS {
-                        rt.exec_params(
-                            "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
-                            &[
-                                Value::Integer(id),
-                                Value::Text(format!("t{}", id % 8).into()),
-                                Value::Integer(1_000),
-                            ],
-                        );
-                    }
-                    assert!(
-                        rt.resolve_fast_param_update_plan(
-                            "UPDATE accounts SET balance = balance + $1 WHERE id = $2"
-                        )
-                        .is_some());
-                    let param_probe = rt
-                        .exec_params(
-                            "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
-                            &[Value::Integer(1), Value::Integer(0)],
-                        );
-                    assert_eq!(param_probe.engine, "runtime-dml-fast");
-                    assert_eq!(param_probe.affected_rows, 1);
-
-                    let lit_probe = rt
-                        .exec("UPDATE accounts SET balance = balance + 1 WHERE id = 1");
-                    assert_eq!(lit_probe.engine, "runtime-dml-fast");
-                    assert_eq!(lit_probe.affected_rows, 1);
-
-                    let stop_readers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let reads_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + READERS));
-
-                    let mut reader_handles = Vec::with_capacity(READERS);
-                    for r in 0..READERS {
-                        let rt_c = std::sync::Arc::clone(&rt);
-                        let stop_c = std::sync::Arc::clone(&stop_readers);
-                        let done_c = std::sync::Arc::clone(&reads_done);
-                        let barrier_c = std::sync::Arc::clone(&barrier);
-                        reader_handles.push(
-                            std::thread::Builder::new()
-                                .stack_size(8 * 1024 * 1024)
-                                .spawn(move || {
-                                    barrier_c.wait();
-                                    let mut i = r as i64;
-                                    while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
-                                        let id = i % ROWS;
-                                        let res = rt_c
-                                            .exec_params(
-                                                "SELECT id, tenant, balance FROM accounts WHERE id = $1",
-                                                &[Value::Integer(id)],
-                                            );
-                                        assert_eq!(
-                                            res.result.records.len(),
-                                            1);
-                                        match res.result.records[0].get("balance") {
-                                            Some(Value::BigInt(b) | Value::Integer(b)) => {
-                                                assert!(
-                                                    *b >= 1_000);
-                                            }
-                                            other => panic!("{other:?}"),
-                                        }
-                                        done_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        i += 1;
-                                    }
-                                })
-                                .expect(""),
-                        );
-                    }
-
-                    let mut writer_handles = Vec::with_capacity(WRITERS);
-                    for w in 0..WRITERS {
-                        let rt_c = std::sync::Arc::clone(&rt);
-                        let barrier_c = std::sync::Arc::clone(&barrier);
-                        writer_handles.push(
-                            std::thread::Builder::new()
-                                .stack_size(8 * 1024 * 1024)
-                                .spawn(move || {
-                                    barrier_c.wait();
-                                    for step in 0..UPDATES_PER_WRITER {
-                                        let id = if step % 2 == 0 {
-                                            (step as i64) % 8
-                                        } else {
-                                            ((w * 8 + step) as i64) % ROWS
-                                        };
-                                        if w % 2 == 0 {
-                                            let res = rt_c
-                                                .exec_params(
-                                                    "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
-                                                    &[Value::Integer(1), Value::Integer(id)],
-                                                );
-                                            assert_eq!(res.affected_rows, 1);
-                                        } else {
-                                            let res = rt_c
-                                                .exec(&format!(
-                                                    "UPDATE accounts SET balance = balance + 1 WHERE id = {id}"
-                                                ));
-                                            assert_eq!(res.affected_rows, 1);
-                                        }
-                                    }
-                                })
-                                .expect(""),
-                        );
-                    }
-
-                    for h in writer_handles {
-                        h.join().expect("");
-                    }
-                    stop_readers.store(true, std::sync::atomic::Ordering::Relaxed);
-                    for h in reader_handles {
-                        h.join().expect("");
-                    }
-                    assert!(reads_done.load(std::sync::atomic::Ordering::Relaxed) > 0);
-
-                    let expected_sum =
-                        ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64;
-                    let sum_res = rt
-                        .exec("SELECT SUM(balance) AS total FROM accounts");
-                    let total = match sum_res.result.records[0].get("total") {
-                        Some(Value::BigInt(v) | Value::Integer(v)) => *v,
-                        Some(Value::Float(v)) => *v as i64,
-                        other => panic!("{other:?}"),
-                    };
-                    assert_eq!(total, expected_sum);
-                    rt.checkpoint().expect("");
-                    let post_ckpt = rt
-                        .exec_params(
-                            "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
-                            &[Value::Integer(10), Value::Integer(5)],
-                        );
-                    assert_eq!(post_ckpt.engine, "runtime-dml-fast");
-                    assert_eq!(post_ckpt.affected_rows, 1);
-                    let read_after = rt
-                        .exec_params(
-                            "SELECT id, balance FROM accounts WHERE id = $1",
-                            &[Value::Integer(5)],
-                        );
-                    assert_eq!(read_after.result.records.len(), 1);
                 }
-                let reopened = RedDBRuntime::with_options(options).expect("");
-                let expected_sum = ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64 + 10;
-                let sum_res = reopened
-                    .exec("SELECT SUM(balance) AS total FROM accounts");
-                let total = match sum_res.result.records[0].get("total") {
-                    Some(Value::BigInt(v) | Value::Integer(v)) => *v,
-                    Some(Value::Float(v)) => *v as i64,
-                    other => panic!("{other:?}"),
-                };
-                assert_eq!(total, expected_sum);
-            })
-            .expect("")
-            .join()
-            .expect("");
+                assert!(rt.resolve_fast_param_update_plan(upd_sql).is_some());
+                assert_fast(&rt.exec_params(upd_sql, &[vi(1), vi(0)]), 1);
+                assert_fast(
+                    &rt.exec("UPDATE accounts SET balance = balance + 1 WHERE id = 1"),
+                    1,
+                );
+
+                let (stop, reads_done) = (
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicUsize::new(0)),
+                );
+                let barrier = Arc::new(Barrier::new(WRITERS + READERS));
+                let readers: Vec<_> = (0..READERS)
+                    .map(|r| {
+                        let (rt_c, stop_c, done_c, b_c) = (
+                            Arc::clone(&rt),
+                            Arc::clone(&stop),
+                            Arc::clone(&reads_done),
+                            Arc::clone(&barrier),
+                        );
+                        spawn_big(move || {
+                            b_c.wait();
+                            let mut i = r as i64;
+                            while !stop_c.load(Ordering::Relaxed) {
+                                let res = rt_c.exec_params(
+                                    "SELECT id, tenant, balance FROM accounts WHERE id = $1",
+                                    &[vi(i % ROWS)],
+                                );
+                                assert_len(&res, 1);
+                                match res.result.records[0].get("balance") {
+                                    Some(Value::BigInt(b) | Value::Integer(b)) => {
+                                        assert!(*b >= 1_000)
+                                    }
+                                    other => panic!("{other:?}"),
+                                }
+                                done_c.fetch_add(1, Ordering::Relaxed);
+                                i += 1;
+                            }
+                        })
+                    })
+                    .collect();
+                let (rt_w, b_w) = (Arc::clone(&rt), Arc::clone(&barrier));
+                run_parallel(WRITERS, false, true, move |w| {
+                    b_w.wait();
+                    for step in 0..UPDATES_PER_WRITER {
+                        let id = if step % 2 == 0 {
+                            (step as i64) % 8
+                        } else {
+                            ((w * 8 + step) as i64) % ROWS
+                        };
+                        let res = if w % 2 == 0 {
+                            rt_w.exec_params(upd_sql, &[vi(1), vi(id)])
+                        } else {
+                            rt_w.exec(&format!(
+                                "UPDATE accounts SET balance = balance + 1 WHERE id = {id}"
+                            ))
+                        };
+                        assert_eq!(res.affected_rows, 1);
+                    }
+                });
+                stop.store(true, Ordering::Relaxed);
+                for h in readers {
+                    h.join().unwrap();
+                }
+                assert!(reads_done.load(Ordering::Relaxed) > 0);
+                let expected = ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64;
+                assert_eq!(
+                    sum_i64(&rt, "SELECT SUM(balance) AS total FROM accounts", "total"),
+                    expected
+                );
+                rt.checkpoint().unwrap();
+                assert_fast(&rt.exec_params(upd_sql, &[vi(10), vi(5)]), 1);
+                assert_len(
+                    &rt.exec_params("SELECT id, balance FROM accounts WHERE id = $1", &[vi(5)]),
+                    1,
+                );
+            }
+            let reopened = RedDBRuntime::with_options(options).unwrap();
+            let expected = ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64 + 10;
+            assert_eq!(
+                sum_i64(
+                    &reopened,
+                    "SELECT SUM(balance) AS total FROM accounts",
+                    "total"
+                ),
+                expected
+            );
+        });
     }
 
     #[test]
     fn m14_parallel_multi_row_batch_insert_enforces_pk_uniqueness_and_durability() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let dir = tempfile::tempdir().expect("");
-                let path = dir.path().join("m14_parallel_batch.rdb");
-                let options = crate::RedDBOptions::persistent(&path)
-                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-                const THREADS: usize = 8;
-                const BATCHES_PER_THREAD: usize = 4;
-                const BATCH_SIZE: usize = 50;
-                const EXPECTED_UNIQUE: i64 = (THREADS * BATCHES_PER_THREAD * BATCH_SIZE) as i64;
-
-                {
-                    let rt = std::sync::Arc::new(
-                        RedDBRuntime::with_options(options.clone()).expect(""),
+        run_big(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let options = grouped_opts(&dir, "m14_parallel_batch.rdb", false);
+            const THREADS: usize = 8;
+            const BATCHES_PER_THREAD: usize = 4;
+            const BATCH_SIZE: usize = 50;
+            const EXPECTED_UNIQUE: i64 = (THREADS * BATCHES_PER_THREAD * BATCH_SIZE) as i64;
+            {
+                let rt = Arc::new(RedDBRuntime::with_options(options.clone()).unwrap());
+                rt.exec("CREATE TABLE events (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, amount BIGINT NOT NULL)");
+                let rt_w = Arc::clone(&rt);
+                run_parallel(THREADS, true, true, move |t| {
+                    let param_sql = format!(
+                        "INSERT INTO events (id, tenant, amount) VALUES {}",
+                        param_placeholders(BATCH_SIZE, 3)
                     );
-                    rt.exec(
-                        "CREATE TABLE events (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, amount BIGINT NOT NULL)",
-                    );
-                    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
-                    let mut handles = Vec::with_capacity(THREADS);
-                    for t in 0..THREADS {
-                        let rt_c = std::sync::Arc::clone(&rt);
-                        let barrier_c = std::sync::Arc::clone(&barrier);
-                        handles.push(
-                            std::thread::Builder::new()
-                                .stack_size(8 * 1024 * 1024)
-                                .spawn(move || {
-                                    barrier_c.wait();
-                                    for b in 0..BATCHES_PER_THREAD {
-                                        let base = ((t * BATCHES_PER_THREAD + b) * BATCH_SIZE) as i64;
-                                        if b % 2 == 0 {
-                                            let mut tuples = Vec::with_capacity(BATCH_SIZE);
-                                            for i in 0..BATCH_SIZE as i64 {
-                                                let id = base + i;
-                                                tuples.push(format!(
-                                                    "({id}, 't{}', {})",
-                                                    id % 10,
-                                                    id * 3
-                                                ));
-                                            }
-                                            let sql = format!(
-                                                "INSERT INTO events (id, tenant, amount) VALUES {}",
-                                                tuples.join(", ")
-                                            );
-                                            let res = rt_c.exec(&sql);
-                                            assert_eq!(res.affected_rows, BATCH_SIZE as u64);
-                                        } else {
-                                            let mut placeholders = Vec::with_capacity(BATCH_SIZE);
-                                            let mut params = Vec::with_capacity(BATCH_SIZE * 3);
-                                            for i in 0..BATCH_SIZE as i64 {
-                                                let id = base + i;
-                                                let p = (i as usize) * 3;
-                                                placeholders.push(format!(
-                                                    "(${}, ${}, ${})",
-                                                    p + 1,
-                                                    p + 2,
-                                                    p + 3
-                                                ));
-                                                params.push(Value::Integer(id));
-                                                params.push(Value::Text(format!("t{}", id % 10).into()));
-                                                params.push(Value::Integer(id * 3));
-                                            }
-                                            let sql = format!(
-                                                "INSERT INTO events (id, tenant, amount) VALUES {}",
-                                                placeholders.join(", ")
-                                            );
-                                            let res = rt_c
-                                                .exec_params(&sql, &params);
-                                            assert_eq!(res.affected_rows, BATCH_SIZE as u64);
-                                        }
-                                    }
-                                })
-                                .expect(""),
-                        );
+                    for b in 0..BATCHES_PER_THREAD {
+                        let base = ((t * BATCHES_PER_THREAD + b) * BATCH_SIZE) as i64;
+                        let res = if b % 2 == 0 {
+                            let tuples: Vec<String> = (base..base + BATCH_SIZE as i64)
+                                .map(|id| format!("({id}, 't{}', {})", id % 10, id * 3))
+                                .collect();
+                            rt_w.exec(&format!(
+                                "INSERT INTO events (id, tenant, amount) VALUES {}",
+                                tuples.join(", ")
+                            ))
+                        } else {
+                            let params: Vec<Value> = (base..base + BATCH_SIZE as i64)
+                                .flat_map(|id| [vi(id), vt(format!("t{}", id % 10)), vi(id * 3)])
+                                .collect();
+                            rt_w.exec_params(&param_sql, &params)
+                        };
+                        assert_eq!(res.affected_rows, BATCH_SIZE as u64);
                     }
-                    for h in handles {
-                        h.join().expect("");
-                    }
-                    assert!(
-                        rt.execute_query(
-                            "INSERT INTO events (id, tenant, amount) VALUES (90001, 't1', 10), (90001, 't2', 20)"
-                        )
-                        .is_err());
-                    let leak = rt
-                        .exec("SELECT id FROM events WHERE id = 90001");
-                    assert_eq!(leak.result.records.len(), 0);
-                    assert!(
-                        rt.execute_query(
-                            "INSERT INTO events (id, tenant, amount) VALUES (90002, 't1', 10), (0, 't0', 99)"
-                        )
-                        .is_err());
-                    let leak2 = rt
-                        .exec("SELECT id FROM events WHERE id = 90002");
-                    assert_eq!(leak2.result.records.len(), 0);
-                    let race_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-                    let wins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let mut race_handles = Vec::with_capacity(4);
-                    for _ in 0..4 {
-                        let rt_c = std::sync::Arc::clone(&rt);
-                        let b_c = std::sync::Arc::clone(&race_barrier);
-                        let w_c = std::sync::Arc::clone(&wins);
-                        race_handles.push(
-                            std::thread::Builder::new()
-                                .stack_size(8 * 1024 * 1024)
-                                .spawn(move || {
-                                    let tuples: Vec<String> = (50_000..50_050_i64)
-                                        .map(|id| format!("({id}, 'race', {id})"))
-                                        .collect();
-                                    let sql = format!(
-                                        "INSERT INTO events (id, tenant, amount) VALUES {}",
-                                        tuples.join(", ")
-                                    );
-                                    b_c.wait();
-                                    if rt_c.execute_query(&sql).is_ok() {
-                                        w_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                })
-                                .expect(""),
-                        );
-                    }
-                    for h in race_handles {
-                        h.join().expect("");
-                    }
-                    assert_eq!(
-                        wins.load(std::sync::atomic::Ordering::Relaxed),
-                        1);
-                    rt.checkpoint().expect("");
-                    let cnt = rt
-                        .exec("SELECT COUNT(*) AS cnt FROM events");
-                    assert_eq!(
-                        cnt.result.records[0].get("cnt"),
-                        Some(&Value::Integer(EXPECTED_UNIQUE + 50))
-                    );
-                    for id in (0..EXPECTED_UNIQUE).step_by(17) {
-                        let res = rt
-                            .exec_params(
-                                "SELECT id, amount FROM events WHERE id = $1",
-                                &[Value::Integer(id)],
-                            );
-                        assert_eq!(res.result.records.len(), 1);
-                        assert_eq!(
-                            res.result.records[0].get("amount"),
-                            Some(&Value::BigInt(id * 3))
-                        );
-                    }
+                });
+                for (bad, check_id) in [
+                    ("INSERT INTO events (id, tenant, amount) VALUES (90001, 't1', 10), (90001, 't2', 20)", 90001),
+                    ("INSERT INTO events (id, tenant, amount) VALUES (90002, 't1', 10), (0, 't0', 99)", 90002),
+                ] {
+                    assert!(rt.execute_query(bad).is_err());
+                    assert_len(&rt.exec(&format!("SELECT id FROM events WHERE id = {check_id}")), 0);
                 }
-                let reopened = RedDBRuntime::with_options(options).expect("");
-                let cnt = reopened
-                    .exec("SELECT COUNT(*) AS cnt FROM events");
-                assert_eq!(
-                    cnt.result.records[0].get("cnt"),
-                    Some(&Value::Integer(EXPECTED_UNIQUE + 50))
-                );
-                let gb = reopened
-                    .exec("SELECT tenant, COUNT(*) AS c FROM events GROUP BY tenant");
-                assert_eq!(gb.result.records.len(), 11);
-            })
-            .expect("")
-            .join()
-            .expect("");
+                let wins = Arc::new(AtomicUsize::new(0));
+                let (rt_r, w_c) = (Arc::clone(&rt), Arc::clone(&wins));
+                let race_sql = Arc::new(format!(
+                    "INSERT INTO events (id, tenant, amount) VALUES {}",
+                    (50_000..50_050_i64)
+                        .map(|id| format!("({id}, 'race', {id})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                run_parallel(4, true, true, move |_| {
+                    if rt_r.execute_query(&race_sql).is_ok() {
+                        w_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                assert_eq!(wins.load(Ordering::Relaxed), 1);
+                rt.checkpoint().unwrap();
+                assert_cnt(&rt, "events", EXPECTED_UNIQUE + 50);
+                for id in (0..EXPECTED_UNIQUE).step_by(17) {
+                    assert_row1(
+                        &rt.exec_params("SELECT id, amount FROM events WHERE id = $1", &[vi(id)]),
+                        &[("amount", vb(id * 3))],
+                    );
+                }
+            }
+            let reopened = RedDBRuntime::with_options(options).unwrap();
+            assert_cnt(&reopened, "events", EXPECTED_UNIQUE + 50);
+            assert_len(
+                &reopened.exec("SELECT tenant, COUNT(*) AS c FROM events GROUP BY tenant"),
+                11,
+            );
+        });
     }
 
     #[test]
     fn m14_fast_param_update_fallbacks_preserve_semantics() {
         let rt = RedDBRuntime::mem();
-        rt.exec(
-            "CREATE TABLE acct (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
-        );
+        rt.exec("CREATE TABLE acct (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)");
         rt.exec("CREATE INDEX idx_acct_tenant ON acct (tenant)");
         rt.exec("INSERT INTO acct (id, tenant, balance) VALUES (1, 'alpha', 100)");
-        let upd_idx = rt.exec_params(
-            "UPDATE acct SET tenant = $1 WHERE id = $2",
-            &[Value::Text("beta".into()), Value::Integer(1)],
+        assert_eq!(
+            rt.exec_params(
+                "UPDATE acct SET tenant = $1 WHERE id = $2",
+                &[vt("beta"), vi(1)]
+            )
+            .affected_rows,
+            1
         );
-        assert_eq!(upd_idx.affected_rows, 1);
-        let by_old = rt.exec("SELECT id FROM acct WHERE tenant = 'alpha'");
-        assert_eq!(by_old.result.records.len(), 0);
-        let by_new = rt.exec("SELECT id FROM acct WHERE tenant = 'beta'");
-        assert_eq!(by_new.result.records.len(), 1);
+        assert_len(&rt.exec("SELECT id FROM acct WHERE tenant = 'alpha'"), 0);
+        assert_len(&rt.exec("SELECT id FROM acct WHERE tenant = 'beta'"), 1);
         rt.exec("BEGIN");
         rt.exec_params(
             "UPDATE acct SET balance = balance + $1 WHERE id = $2",
-            &[Value::Integer(500), Value::Integer(1)],
+            &[vi(500), vi(1)],
         );
         rt.exec("ROLLBACK");
-        let after_rb = rt.exec_params(
-            "SELECT balance FROM acct WHERE id = $1",
-            &[Value::Integer(1)],
-        );
-        assert_eq!(
-            after_rb.result.records[0].get("balance"),
-            Some(&Value::BigInt(100))
-        );
+        let sel = "SELECT balance FROM acct WHERE id = $1";
+        assert_col(&rt.exec_params(sel, &[vi(1)]), "balance", &vb(100));
         assert!(rt
             .execute_query_with_params(
                 "UPDATE acct SET balance = $1 WHERE id = $2",
-                &[Value::Null, Value::Integer(1)],
+                &[Value::Null, vi(1)]
             )
             .is_err());
         let ret = rt.exec_params(
             "UPDATE acct SET balance = balance + $1 WHERE id = $2 RETURNING id, balance",
-            &[Value::Integer(25), Value::Integer(1)],
+            &[vi(25), vi(1)],
         );
-        assert_eq!(ret.result.records.len(), 1);
-        assert_eq!(
-            ret.result.records[0].get("balance"),
-            Some(&Value::BigInt(125))
-        );
+        assert_len(&ret, 1);
+        assert_col(&ret, "balance", &vb(125));
         rt.exec("ALTER TABLE acct ADD COLUMN note TEXT");
-        let after_ddl = rt.exec_params(
-            "UPDATE acct SET balance = balance - $1 WHERE id = $2",
-            &[Value::Integer(5), Value::Integer(1)],
-        );
-        assert_eq!(after_ddl.affected_rows, 1);
-        let final_row = rt.exec_params(
-            "SELECT balance FROM acct WHERE id = $1",
-            &[Value::Integer(1)],
-        );
         assert_eq!(
-            final_row.result.records[0].get("balance"),
-            Some(&Value::BigInt(120))
+            rt.exec_params(
+                "UPDATE acct SET balance = balance - $1 WHERE id = $2",
+                &[vi(5), vi(1)]
+            )
+            .affected_rows,
+            1
         );
+        assert_col(&rt.exec_params(sel, &[vi(1)]), "balance", &vb(120));
     }
 
     #[cfg(not(target_family = "wasm"))]
     mod m18_b34 {
         use super::*;
         use crate::cluster::live_coordinator::deterministic_sim::{
-            ChannelSimController, Decision, Point, ReplaySchedule, Schedule, SimConfig, Step,
+            ActorHandle, ChannelSimController, Decision, Point, ReplaySchedule, Schedule,
+            SimConfig, Step,
         };
         use std::collections::BTreeMap;
-        use std::sync::Arc;
         use std::time::Duration;
 
         #[derive(Clone, Debug, Eq, PartialEq)]
@@ -7794,28 +6653,24 @@ mod tests {
             table: &str,
         ) -> BTreeMap<i64, ReferenceRow> {
             let (snap, guard) = rt.snapshot_manager().fresh_retained_snapshot();
-            let store = rt.db().store();
-            let manager = store.get_collection(table).expect("");
+            let manager = rt.db().store().get_collection(table).unwrap();
             let schema = manager.column_schema();
-            let schema_slice = schema.as_deref().map(Vec::as_slice);
+            let ss = schema.as_deref().map(Vec::as_slice);
             let mut out = BTreeMap::new();
             manager
                 .try_for_each_entity(usize::MAX, |entity| {
                     if !snap.sees(entity.xmin, entity.xmax) {
                         return true;
                     }
-                    let row = entity.data.as_row().expect("");
-                    let id = as_i64(row_field(row, schema_slice, "id", 0)).expect("");
-                    let tenant = as_text(row_field(row, schema_slice, "tenant", 1)).expect("");
-                    let balance = as_i64(row_field(row, schema_slice, "balance", 2)).expect("");
-                    let version = as_i64(row_field(row, schema_slice, "version", 3)).expect("");
+                    let row = entity.data.as_row().unwrap();
+                    let id = as_i64(row_field(row, ss, "id", 0)).unwrap();
                     let prev = out.insert(
                         id,
                         ReferenceRow {
                             id,
-                            tenant,
-                            balance,
-                            version,
+                            tenant: as_text(row_field(row, ss, "tenant", 1)).unwrap(),
+                            balance: as_i64(row_field(row, ss, "balance", 2)).unwrap(),
+                            version: as_i64(row_field(row, ss, "version", 3)).unwrap(),
                             rid: entity.logical_id().raw(),
                             entity_id: entity.id,
                             xmin: entity.xmin,
@@ -7825,7 +6680,7 @@ mod tests {
                     assert!(prev.is_none());
                     true
                 })
-                .expect("");
+                .unwrap();
             drop(guard);
             out
         }
@@ -7849,9 +6704,10 @@ mod tests {
                 let expected_cols = ["id", "tenant", "balance", "version"];
                 let got_cols: Vec<&str> =
                     result.result.columns.iter().map(String::as_str).collect();
-                crate::bail_if!(got_cols != expected_cols, format!(
-                        "B-34 oracle [{context}]: column mismatch got={got_cols:?} expected={expected_cols:?}"
-                    ));
+                crate::bail_if!(
+                    got_cols != expected_cols,
+                    format!("B-34 oracle [{context}]: column mismatch got={got_cols:?} expected={expected_cols:?}")
+                );
                 let records = &result.result.records;
                 crate::bail_if!(
                     records.len() > 1,
@@ -7871,32 +6727,26 @@ mod tests {
                 } else {
                     None
                 };
-
                 let matches_any =
                     allowed_snapshots
                         .iter()
                         .any(|snap| match (snap.get(&key), &got_row) {
                             (None, None) => true,
-                            (Some(want), Some((id, tenant, balance, version, rid))) => {
-                                *id == want.id
-                                    && *tenant == want.tenant
-                                    && *balance == want.balance
-                                    && *version == want.version
-                                    && *rid == want.rid
+                            (Some(w), Some((id, t, b, v, rid))) => {
+                                *id == w.id
+                                    && *t == w.tenant
+                                    && *b == w.balance
+                                    && *v == w.version
+                                    && *rid == w.rid
                             }
                             _ => false,
                         });
-
                 if !matches_any {
                     let expected_views: Vec<Option<&ReferenceRow>> =
                         allowed_snapshots.iter().map(|s| s.get(&key)).collect();
                     return Err(match &got_row {
-                        None => format!(
-                            "B-34 oracle [{context}]: missing committed row id={key} (expected one of {expected_views:?}, got None)"
-                        ),
-                        Some(actual) => format!(
-                            "B-34 oracle [{context}]: row/version mismatch for id={key}: got={actual:?}, expected one of {expected_views:?}"
-                        ),
+                        None => format!("B-34 oracle [{context}]: missing committed row id={key} (expected one of {expected_views:?}, got None)"),
+                        Some(actual) => format!("B-34 oracle [{context}]: row/version mismatch for id={key}: got={actual:?}, expected one of {expected_views:?}"),
                     });
                 }
                 Ok(())
@@ -7910,918 +6760,549 @@ mod tests {
             let mut options = RedDBOptions::persistent(path)
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
             options.group_commit.window_us_override = Some(0);
-            let mut rt = RedDBRuntime::with_options(options.clone()).expect("");
+            let mut rt = RedDBRuntime::with_options(options.clone()).unwrap();
             rt.stop_background_tasks_for_test();
-            rt.exec(
-                "CREATE TABLE b34_accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, version BIGINT)",
+            rt.exec("CREATE TABLE b34_accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, version BIGINT)");
+            insert_vals(
+                &rt,
+                "b34_accounts (id, tenant, balance, version)",
+                (1..=16i64).map(|id| format!("({id}, 't{id}', {}, 1)", id * 10)),
             );
-            let values = (1..=16i64)
-                .map(|id| format!("({id}, 't{id}', {}, 1)", id * 10))
-                .collect::<Vec<_>>()
-                .join(", ");
-            rt.exec(&format!(
-                "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES {values}"
-            ));
             (rt, options)
+        }
+
+        fn check_b34(
+            key: i64,
+            res: &RuntimeQueryResult,
+            snaps: &[&BTreeMap<i64, ReferenceRow>],
+            ctx: &str,
+        ) {
+            B34PointLookupOracle::check_lookup(key, res, snaps, ctx).unwrap();
+        }
+
+        fn run_steps(ctrl: &mut ChannelSimController, seq: &[(usize, Point, usize, bool)]) {
+            for &(a, p, s, do_park) in seq {
+                if do_park {
+                    ctrl.wait_for_parked(Step::new(a, p, s)).unwrap();
+                } else {
+                    ctrl.expect_and_decide(Step::new(a, p, s), Decision::Continue)
+                        .unwrap();
+                }
+            }
+        }
+
+        fn sim_setup(
+            rt: &Arc<RedDBRuntime>,
+            name: &'static str,
+            seed: u64,
+            tag: &'static str,
+            id: i64,
+            mut_sql: Option<&'static str>,
+        ) -> (
+            ChannelSimController,
+            std::thread::JoinHandle<RuntimeQueryResult>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let ctrl = ChannelSimController::new(
+                SimConfig::new(name, seed, tag).with_deadline(Duration::from_secs(5)),
+            );
+            let (reader_actor, mutator_actor): (ActorHandle, ActorHandle) =
+                (ctrl.actor(0), ctrl.actor(1));
+            rt.install_fast_lookup_sim_hook(Some(reader_actor));
+            let (rt_r, rt_m) = (Arc::clone(rt), Arc::clone(rt));
+            let reader = spawn_big(move || fast_pt(&rt_r, LOOKUP_SQL, vi(id)));
+            let mutator = spawn_big(move || {
+                assert_eq!(
+                    mutator_actor.arrive(Point::BeforeCutover).unwrap(),
+                    Decision::Continue
+                );
+                rt_m.checkpoint().unwrap();
+                if let Some(sql) = mut_sql {
+                    assert_eq!(
+                        mutator_actor.arrive(Point::BeforeCutover).unwrap(),
+                        Decision::Continue
+                    );
+                    rt_m.exec(sql);
+                    rt_m.checkpoint().unwrap();
+                }
+                assert_eq!(
+                    mutator_actor.arrive(Point::BeforeVisibility).unwrap(),
+                    Decision::Continue
+                );
+            });
+            (ctrl, reader, mutator)
         }
 
         #[test]
         fn m18_b34_lookup_across_checkpoint_resident_miss_update_delete_absent_and_reopen() {
-            std::thread::Builder::new()
-                .name("m18-b34-main".into())
-                .stack_size(8 * 1024 * 1024)
-                .spawn(|| {
-                    let dir = tempfile::tempdir().expect("");
-                    let path = dir.path().join("m18_b34.rdb");
-                    let (rt, options) = seed_b34_runtime(&path);
-                    let rt = Arc::new(rt);
-                    let mgr = rt
-                        .db()
-                        .store()
-                        .get_collection("b34_accounts")
-                        .expect("");
-                    assert!(
-                        !mgr.has_backing());
-                    let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
-                    let absent_pre = rt
-                        .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
-                        .expect("")
-                        .expect("");
-                    B34PointLookupOracle::check_lookup(
-                        9999,
-                        &absent_pre,
-                        &[&snap_v1],
-                        "absent key pre-checkpoint",
-                    )
-                    .expect("");
-                    {
-                        let row7_entity_id = snap_v1[&7].entity_id;
-                        assert!(
-                            mgr.get_with(row7_entity_id, |_| ()).is_some());
-
-                        let cfg = SimConfig::new("b34_candidate_ready_ckpt", 3401, "id=7")
-                            .with_deadline(Duration::from_secs(5));
-                        let mut ctrl = ChannelSimController::new(cfg);
-                        let reader_actor = ctrl.actor(0);
-                        let ckpt_actor = ctrl.actor(1);
-                        rt.install_fast_lookup_sim_hook(Some(reader_actor));
-
-                        let rt_r = Arc::clone(&rt);
-                        let reader_thread = std::thread::Builder::new()
-                            .name("b34-reader-a".into())
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(7)])
-                                    .expect("")
-                                    .expect("")
-                            })
-                            .expect("");
-
-                        let rt_c = Arc::clone(&rt);
-                        let ckpt_thread = std::thread::Builder::new()
-                            .name("b34-ckpt-a".into())
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                assert_eq!(
-                                    ckpt_actor
-                                        .arrive(Point::BeforeCutover)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                                rt_c.checkpoint().expect("");
-                                assert_eq!(
-                                    ckpt_actor
-                                        .arrive(Point::BeforeVisibility)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                            })
-                            .expect("");
-                        ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeCutover, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeVisibility, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-
-                        assert!(
-                            mgr.has_backing());
-                        assert!(
-                            mgr.get_with(row7_entity_id, |_| ()).is_none());
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::CandidateReady, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::ResidentMiss, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::BeforeBackingRetry, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-
-                        ckpt_thread.join().expect("");
-                        let res = reader_thread.join().expect("");
-                        rt.install_fast_lookup_sim_hook(None);
-
-                        B34PointLookupOracle::check_lookup(
-                            7,
-                            &res,
-                            &[&snap_v1],
-                            "Scenario A: CandidateReady -> checkpoint -> ResidentMiss -> BeforeBackingRetry",
-                        )
-                        .expect("");
-                        let trace = ctrl.trace("b34_scenario_a_ok");
-                        let replay = ReplaySchedule::from_trace(&trace);
-                        for (step, decision) in &trace.decisions {
-                            assert_eq!(replay.arrive(*step), *decision);
-                        }
-                        replay
-                            .verify_complete()
-                            .expect("");
+            use Point::*;
+            run_big(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let (rt, options) = seed_b34_runtime(&dir.path().join("m18_b34.rdb"));
+                let rt = Arc::new(rt);
+                let mgr = rt.db().store().get_collection("b34_accounts").unwrap();
+                assert!(!mgr.has_backing());
+                let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
+                check_b34(
+                    9999,
+                    &fast_pt(&rt, LOOKUP_SQL, vi(9999)),
+                    &[&snap_v1],
+                    "absent key pre-checkpoint",
+                );
+                {
+                    let row7_eid = snap_v1[&7].entity_id;
+                    assert!(mgr.get_with(row7_eid, |_| ()).is_some());
+                    let (mut ctrl, reader, ckpt) =
+                        sim_setup(&rt, "b34_candidate_ready_ckpt", 3401, "id=7", 7, None);
+                    run_steps(
+                        &mut ctrl,
+                        &[
+                            (0, CandidateReady, 0, true),
+                            (1, BeforeCutover, 0, false),
+                            (1, BeforeVisibility, 0, true),
+                            (1, BeforeVisibility, 0, false),
+                        ],
+                    );
+                    assert!(mgr.has_backing() && mgr.get_with(row7_eid, |_| ()).is_none());
+                    run_steps(
+                        &mut ctrl,
+                        &[
+                            (0, CandidateReady, 0, false),
+                            (0, ResidentMiss, 0, false),
+                            (0, BeforeBackingRetry, 0, false),
+                        ],
+                    );
+                    ckpt.join().unwrap();
+                    let res = reader.join().unwrap();
+                    rt.install_fast_lookup_sim_hook(None);
+                    check_b34(7, &res, &[&snap_v1], "Scenario A: CandidateReady -> checkpoint -> ResidentMiss -> BeforeBackingRetry");
+                    let trace = ctrl.trace("b34_scenario_a_ok");
+                    let replay = ReplaySchedule::from_trace(&trace);
+                    for (step, decision) in &trace.decisions {
+                        assert_eq!(replay.arrive(*step), *decision);
                     }
-                    {
-                        rt.exec(
-                            "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (17, 't17', 170, 1)",
-                        );
-                        let snap_before_upd = capture_reference_snapshot(&rt, "b34_accounts");
-                        let old_eid_17 = snap_before_upd[&17].entity_id;
-
-                        let cfg = SimConfig::new("b34_resident_miss_update", 3402, "id=17:v1->v2")
-                            .with_deadline(Duration::from_secs(5));
-                        let mut ctrl = ChannelSimController::new(cfg);
-                        let reader_actor = ctrl.actor(0);
-                        let mutator_actor = ctrl.actor(1);
-                        rt.install_fast_lookup_sim_hook(Some(reader_actor));
-
-                        let rt_r = Arc::clone(&rt);
-                        let reader_thread = std::thread::Builder::new()
-                            .name("b34-reader-b".into())
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(17)])
-                                    .expect("")
-                                    .expect("")
-                            })
-                            .expect("");
-
-                        let rt_w = Arc::clone(&rt);
-                        let writer_thread = std::thread::Builder::new()
-                            .name("b34-writer-b".into())
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                assert_eq!(
-                                    mutator_actor
-                                        .arrive(Point::BeforeCutover)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                                rt_w.checkpoint().expect("");
-                                assert_eq!(
-                                    mutator_actor
-                                        .arrive(Point::BeforeCutover)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                                rt_w.exec(
-                                    "UPDATE b34_accounts SET tenant = 'updated', balance = 999, version = 2 WHERE id = 17",
-                                );
-                                rt_w.checkpoint().expect("");
-                                assert_eq!(
-                                    mutator_actor
-                                        .arrive(Point::BeforeVisibility)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                            })
-                            .expect("");
-                        ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeCutover, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
-                            .expect("");
-                        assert!(
-                            mgr.get_with(old_eid_17, |_| ()).is_none());
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::CandidateReady, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(0, Point::ResidentMiss, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeCutover, 1),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeVisibility, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        writer_thread.join().expect("");
-
-                        let snap_after_upd = capture_reference_snapshot(&rt, "b34_accounts");
-                        assert_eq!(snap_after_upd[&17].version, 2);
-                        assert_ne!(snap_after_upd[&17].entity_id, old_eid_17);
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::ResidentMiss, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::BeforeBackingRetry, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::CandidateReady, 1),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::ResidentMiss, 1),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::BeforeBackingRetry, 1),
-                            Decision::Continue,
-                        )
-                        .expect("");
-
-                        let res_upd = reader_thread.join().expect("");
-                        rt.install_fast_lookup_sim_hook(None);
-
-                        B34PointLookupOracle::check_lookup(
-                            17,
-                            &res_upd,
-                            &[&snap_after_upd],
-                            "Scenario B: ResidentMiss -> concurrent UPDATE + checkpoint -> retry v2",
-                        )
-                        .expect("");
-                    }
-                    {
-                        rt.exec(
-                            "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (18, 't18', 180, 1)",
-                        );
-
-                        let cfg = SimConfig::new("b34_backing_retry_delete", 3403, "id=18:del")
-                            .with_deadline(Duration::from_secs(5));
-                        let mut ctrl = ChannelSimController::new(cfg);
-                        let reader_actor = ctrl.actor(0);
-                        let mutator_actor = ctrl.actor(1);
-                        rt.install_fast_lookup_sim_hook(Some(reader_actor));
-
-                        let rt_r = Arc::clone(&rt);
-                        let reader_thread = std::thread::Builder::new()
-                            .name("b34-reader-c".into())
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(18)])
-                                    .expect("")
-                                    .expect("")
-                            })
-                            .expect("");
-
-                        let rt_w = Arc::clone(&rt);
-                        let writer_thread = std::thread::Builder::new()
-                            .name("b34-writer-c".into())
-                            .stack_size(8 * 1024 * 1024)
-                            .spawn(move || {
-                                assert_eq!(
-                                    mutator_actor
-                                        .arrive(Point::BeforeCutover)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                                rt_w.checkpoint().expect("");
-                                assert_eq!(
-                                    mutator_actor
-                                        .arrive(Point::BeforeCutover)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                                rt_w.exec("DELETE FROM b34_accounts WHERE id = 18");
-                                rt_w.checkpoint().expect("");
-                                assert_eq!(
-                                    mutator_actor
-                                        .arrive(Point::BeforeVisibility)
-                                        .expect(""),
-                                    Decision::Continue
-                                );
-                            })
-                            .expect("");
-                        ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeCutover, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::CandidateReady, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::ResidentMiss, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(0, Point::BeforeBackingRetry, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeCutover, 1),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                            .expect("");
-                        ctrl.expect_and_decide(
-                            Step::new(1, Point::BeforeVisibility, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-                        writer_thread.join().expect("");
-
-                        let snap_after_del = capture_reference_snapshot(&rt, "b34_accounts");
-                        assert!(
-                            !snap_after_del.contains_key(&18));
-                        ctrl.expect_and_decide(
-                            Step::new(0, Point::BeforeBackingRetry, 0),
-                            Decision::Continue,
-                        )
-                        .expect("");
-
-                        let res_del = reader_thread.join().expect("");
-                        rt.install_fast_lookup_sim_hook(None);
-
-                        B34PointLookupOracle::check_lookup(
-                            18,
-                            &res_del,
-                            &[&snap_after_del],
-                            "Scenario C: BeforeBackingRetry -> concurrent DELETE + checkpoint",
-                        )
-                        .expect("");
-                    }
-                    let snap_pre_reopen = capture_reference_snapshot(&rt, "b34_accounts");
-                    let absent_post = rt
-                        .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
-                        .expect("")
-                        .expect("");
-                    B34PointLookupOracle::check_lookup(
-                        9999,
-                        &absent_post,
-                        &[&snap_pre_reopen],
-                        "absent key post-checkpoint",
-                    )
-                    .expect("");
-                    drop(mgr);
-                    drop(rt);
-                    let mut reopened =
-                        RedDBRuntime::with_options(options).expect("");
-                    reopened.stop_background_tasks_for_test();
-                    let snap_reopen = capture_reference_snapshot(&reopened, "b34_accounts");
-                    assert_eq!(snap_reopen.len(), 17);
-                    assert_eq!(snap_reopen[&17].tenant, "updated");
-                    assert_eq!(snap_reopen[&17].balance, 999);
-                    assert_eq!(snap_reopen[&17].version, 2);
-                    assert!(!snap_reopen.contains_key(&18));
-
-                    for key in (1..=18i64).chain(std::iter::once(9999i64)) {
-                        let res = reopened
-                            .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(key)])
-                            .expect("")
-                            .expect("");
-                        B34PointLookupOracle::check_lookup(
-                            key,
-                            &res,
-                            &[&snap_reopen],
-                            &format!("Scenario E reopen id={key}"),
-                        )
-                        .expect("");
-                    }
-                })
-                .expect("")
-                .join()
-                .expect("");
+                    replay.verify_complete().unwrap();
+                }
+                {
+                    rt.exec("INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (17, 't17', 170, 1)");
+                    let old_eid_17 = capture_reference_snapshot(&rt, "b34_accounts")[&17].entity_id;
+                    let (mut ctrl, reader, writer) = sim_setup(
+                        &rt, "b34_resident_miss_update", 3402, "id=17:v1->v2", 17,
+                        Some("UPDATE b34_accounts SET tenant = 'updated', balance = 999, version = 2 WHERE id = 17"),
+                    );
+                    run_steps(
+                        &mut ctrl,
+                        &[
+                            (0, CandidateReady, 0, true),
+                            (1, BeforeCutover, 0, false),
+                            (1, BeforeCutover, 1, true),
+                        ],
+                    );
+                    assert!(mgr.get_with(old_eid_17, |_| ()).is_none());
+                    run_steps(
+                        &mut ctrl,
+                        &[
+                            (0, CandidateReady, 0, false),
+                            (0, ResidentMiss, 0, true),
+                            (1, BeforeCutover, 1, false),
+                            (1, BeforeVisibility, 0, true),
+                            (1, BeforeVisibility, 0, false),
+                        ],
+                    );
+                    writer.join().unwrap();
+                    let snap_after_upd = capture_reference_snapshot(&rt, "b34_accounts");
+                    assert_eq!(snap_after_upd[&17].version, 2);
+                    assert_ne!(snap_after_upd[&17].entity_id, old_eid_17);
+                    run_steps(
+                        &mut ctrl,
+                        &[
+                            (0, ResidentMiss, 0, false),
+                            (0, BeforeBackingRetry, 0, false),
+                            (0, CandidateReady, 1, false),
+                            (0, ResidentMiss, 1, false),
+                            (0, BeforeBackingRetry, 1, false),
+                        ],
+                    );
+                    let res_upd = reader.join().unwrap();
+                    rt.install_fast_lookup_sim_hook(None);
+                    check_b34(
+                        17,
+                        &res_upd,
+                        &[&snap_after_upd],
+                        "Scenario B: ResidentMiss -> concurrent UPDATE + checkpoint -> retry v2",
+                    );
+                }
+                {
+                    rt.exec("INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (18, 't18', 180, 1)");
+                    let (mut ctrl, reader, writer) = sim_setup(
+                        &rt,
+                        "b34_backing_retry_delete",
+                        3403,
+                        "id=18:del",
+                        18,
+                        Some("DELETE FROM b34_accounts WHERE id = 18"),
+                    );
+                    run_steps(
+                        &mut ctrl,
+                        &[
+                            (0, CandidateReady, 0, true),
+                            (1, BeforeCutover, 0, false),
+                            (1, BeforeCutover, 1, true),
+                            (0, CandidateReady, 0, false),
+                            (0, ResidentMiss, 0, false),
+                            (0, BeforeBackingRetry, 0, true),
+                            (1, BeforeCutover, 1, false),
+                            (1, BeforeVisibility, 0, true),
+                            (1, BeforeVisibility, 0, false),
+                        ],
+                    );
+                    writer.join().unwrap();
+                    let snap_after_del = capture_reference_snapshot(&rt, "b34_accounts");
+                    assert!(!snap_after_del.contains_key(&18));
+                    run_steps(&mut ctrl, &[(0, BeforeBackingRetry, 0, false)]);
+                    let res_del = reader.join().unwrap();
+                    rt.install_fast_lookup_sim_hook(None);
+                    check_b34(
+                        18,
+                        &res_del,
+                        &[&snap_after_del],
+                        "Scenario C: BeforeBackingRetry -> concurrent DELETE + checkpoint",
+                    );
+                }
+                let snap_pre = capture_reference_snapshot(&rt, "b34_accounts");
+                check_b34(
+                    9999,
+                    &fast_pt(&rt, LOOKUP_SQL, vi(9999)),
+                    &[&snap_pre],
+                    "absent key post-checkpoint",
+                );
+                drop((mgr, rt));
+                let mut reopened = RedDBRuntime::with_options(options).unwrap();
+                reopened.stop_background_tasks_for_test();
+                let snap_reopen = capture_reference_snapshot(&reopened, "b34_accounts");
+                assert_eq!(snap_reopen.len(), 17);
+                assert_eq!(
+                    (
+                        snap_reopen[&17].tenant.as_str(),
+                        snap_reopen[&17].balance,
+                        snap_reopen[&17].version
+                    ),
+                    ("updated", 999, 2)
+                );
+                assert!(!snap_reopen.contains_key(&18));
+                for key in (1..=18i64).chain(std::iter::once(9999i64)) {
+                    check_b34(
+                        key,
+                        &fast_pt(&reopened, LOOKUP_SQL, vi(key)),
+                        &[&snap_reopen],
+                        &format!("Scenario E reopen id={key}"),
+                    );
+                }
+            });
         }
 
         #[test]
         fn m18_b34_negative_control_stale_pre_loop_has_backing_and_swapped_row_trip_oracle() {
-            std::thread::Builder::new()
-                .name("m18-b34-neg".into())
-                .stack_size(8 * 1024 * 1024)
-                .spawn(|| {
-                    let dir = tempfile::tempdir().expect("");
-                    let path = dir.path().join("m18_b34_neg.rdb");
-                    let (rt, _options) = seed_b34_runtime(&path);
-                    let rt = Arc::new(rt);
-                    let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
-                    let cfg = SimConfig::new("b34_neg_stale_backing", 3409, "id=7:stale")
-                        .with_deadline(Duration::from_secs(5));
-                    let mut ctrl = ChannelSimController::new(cfg);
-                    let reader_actor = ctrl.actor(0);
-                    let ckpt_actor = ctrl.actor(1);
-                    rt.install_fast_lookup_sim_hook(Some(reader_actor));
-
-                    let rt_r = Arc::clone(&rt);
-                    let reader_thread = std::thread::Builder::new()
-                        .name("b34-neg-reader".into())
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn(move || {
-                            rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(7)])
-                                .expect("")
-                                .expect("")
-                        })
-                        .expect("");
-
-                    let rt_c = Arc::clone(&rt);
-                    let ckpt_thread = std::thread::Builder::new()
-                        .name("b34-neg-ckpt".into())
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn(move || {
-                            assert_eq!(
-                                ckpt_actor.arrive(Point::BeforeCutover).expect(""),
-                                Decision::Continue
-                            );
-                            rt_c.checkpoint().expect("");
-                            assert_eq!(
-                                ckpt_actor.arrive(Point::BeforeVisibility).expect(""),
-                                Decision::Continue
-                            );
-                        })
-                        .expect("");
-                    ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
-                        .expect("");
-                    ctrl.expect_and_decide(
-                        Step::new(1, Point::BeforeCutover, 0),
-                        Decision::Continue,
-                    )
-                    .expect("");
-                    ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                        .expect("");
-                    ctrl.expect_and_decide(
-                        Step::new(1, Point::BeforeVisibility, 0),
-                        Decision::Continue,
-                    )
-                    .expect("");
-                    ctrl.expect_and_decide(
-                        Step::new(0, Point::CandidateReady, 0),
-                        Decision::Continue,
-                    )
-                    .expect("");
-                    ctrl.expect_and_decide(
-                        Step::new(0, Point::ResidentMiss, 0),
-                        Decision::Continue,
-                    )
-                    .expect("");
-                    ctrl.expect_and_decide(
-                        Step::new(0, Point::BeforeBackingRetry, 0),
-                        Decision::StopBeforeNextStage,
-                    )
-                    .expect("");
-
-                    ckpt_thread.join().expect("");
-                    let buggy_res = reader_thread.join().expect("");
-                    rt.install_fast_lookup_sim_hook(None);
-
-                    assert!(buggy_res.result.records.is_empty());
-                    let err = B34PointLookupOracle::check_lookup(
-                        7,
-                        &buggy_res,
-                        &[&snap_v1],
-                        "neg: stale pre-loop has_backing",
-                    )
-                    .expect_err(
-                        "negative control: stale pre-loop has_backing MUST trip B-34 oracle",
-                    );
-                    assert!(err.contains("missing committed row id=7"));
-                    let row8 = rt
-                        .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(8)])
-                        .expect("")
-                        .expect("");
-                    let swap_err = B34PointLookupOracle::check_lookup(
-                        7,
-                        &row8,
-                        &[&snap_v1],
-                        "neg: swapped row 8 for key 7",
-                    )
-                    .expect_err("negative control: swapped row MUST trip B-34 oracle");
-                    assert!(swap_err.contains("row/version mismatch"));
-                })
-                .expect("")
-                .join()
-                .expect("");
+            use Point::*;
+            run_big(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let (rt, _options) = seed_b34_runtime(&dir.path().join("m18_b34_neg.rdb"));
+                let rt = Arc::new(rt);
+                let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
+                let (mut ctrl, reader, ckpt) =
+                    sim_setup(&rt, "b34_neg_stale_backing", 3409, "id=7:stale", 7, None);
+                run_steps(
+                    &mut ctrl,
+                    &[
+                        (0, CandidateReady, 0, true),
+                        (1, BeforeCutover, 0, false),
+                        (1, BeforeVisibility, 0, true),
+                        (1, BeforeVisibility, 0, false),
+                        (0, CandidateReady, 0, false),
+                        (0, ResidentMiss, 0, false),
+                    ],
+                );
+                ctrl.expect_and_decide(
+                    Step::new(0, BeforeBackingRetry, 0),
+                    Decision::StopBeforeNextStage,
+                )
+                .unwrap();
+                ckpt.join().unwrap();
+                let buggy_res = reader.join().unwrap();
+                rt.install_fast_lookup_sim_hook(None);
+                assert_len(&buggy_res, 0);
+                let err = B34PointLookupOracle::check_lookup(
+                    7,
+                    &buggy_res,
+                    &[&snap_v1],
+                    "neg: stale pre-loop has_backing",
+                )
+                .unwrap_err();
+                assert!(err.contains("missing committed row id=7"));
+                let row8 = fast_pt(&rt, LOOKUP_SQL, vi(8));
+                let swap_err = B34PointLookupOracle::check_lookup(
+                    7,
+                    &row8,
+                    &[&snap_v1],
+                    "neg: swapped row 8 for key 7",
+                )
+                .unwrap_err();
+                assert!(swap_err.contains("row/version mismatch"));
+            });
         }
     }
 
     #[test]
     fn b35a_paired_virgin_published_reopened_and_scale4_volume_checkpoints() {
-        std::thread::Builder::new()
-            .name("b35a-regression".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                use crate::storage::unified::hash_index::PublishedPackedPrecheck;
-                use crate::storage::unified::store::take_republished_collections;
-                use std::sync::Arc;
-                use std::time::Instant;
+        run_big(|| {
+            use crate::storage::unified::hash_index::PublishedPackedPrecheck;
+            use crate::storage::unified::store::take_republished_collections;
+            use std::time::Instant;
 
-                struct CaseSummary {
-                    rows_per_s: f64,
-                    p50_ms: f64,
-                    ckpts: u64,
-                    republished: Vec<String>,
+            struct CaseSummary {
+                p50_ms: f64,
+                ckpts: u64,
+                republished: Vec<String>,
+            }
+            let batch_sql = |lo: usize, payload: &str| {
+                let vals: Vec<String> = (lo..lo + 100)
+                    .map(|i| format!("({i},'t-{:02}',{},'{payload}')", i % 16, (i * 13) % 10000))
+                    .collect();
+                format!(
+                    "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
+                    vals.join(",")
+                )
+            };
+            let run_case = |label: &str,
+                            seed_batches: usize,
+                            force_ckpt: bool,
+                            reopen: bool,
+                            total_batches: usize,
+                            workers: usize|
+             -> CaseSummary {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(format!("b35a_{label}.rdb"));
+                let mut options = bounded_opts(&path, 4096)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+                options.group_commit.window_us_override = Some(0);
+                let mut rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                rt.stop_background_tasks_for_test();
+                rt.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)");
+                rt.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
+
+                let payload = "p".repeat(160);
+                for b in 0..seed_batches {
+                    rt.exec(&batch_sql(b * 100 + 1, &payload));
                 }
-
-                fn run_case(
-                    label: &str,
-                    seed_batches: usize,
-                    force_ckpt_after_seed: bool,
-                    reopen_after_ckpt: bool,
-                    total_batches: usize,
-                    workers: usize,
-                ) -> CaseSummary {
-                    let dir = tempfile::tempdir().expect("");
-                    let path = dir.path().join(format!("b35a_{label}.rdb"));
-                    let mut options = RedDBOptions::persistent(&path)
-                        .with_memory_budget(4096 * 1024 * 1024)
-                        .with_bounded_disk_residency(true)
-                        .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-                    options.group_commit.window_us_override = Some(0);
-                    let mut rt = RedDBRuntime::with_options(options.clone()).expect("");
+                if force_ckpt {
+                    rt.checkpoint().unwrap();
+                }
+                if reopen {
+                    drop(rt);
+                    rt = RedDBRuntime::with_options(options).unwrap();
                     rt.stop_background_tasks_for_test();
-                    rt.exec(
-                        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)",
-                    );
-                    rt.exec("CREATE INDEX idx_accounts_tenant ON accounts (tenant)");
-
-                    let payload = "p".repeat(160);
-                    for b in 0..seed_batches {
-                        let lo = b * 100 + 1;
-                        let hi = lo + 100;
-                        let vals: Vec<String> = (lo..hi)
-                            .map(|i| {
-                                format!("({i},'t-{:02}',{},'{payload}')", i % 16, (i * 13) % 10000)
-                            })
-                            .collect();
-                        rt.exec(&format!(
-                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
-                            vals.join(",")
-                        ));
-                    }
-                    if force_ckpt_after_seed {
-                        rt.checkpoint().expect("");
-                    }
-                    if reopen_after_ckpt {
-                        drop(rt);
-                        rt = RedDBRuntime::with_options(options).expect("");
-                        rt.stop_background_tasks_for_test();
-                    }
-                    let _ = take_republished_collections();
-                    let ckpts_before = rt.checkpoints_completed_for_test();
-                    let store = rt.db().store();
-                    let mgr = store.get_collection("accounts").expect("");
-                    let backing_before = mgr.has_backing();
-                    let idx_store = rt.index_store_ref();
-                    let pk_idx = idx_store.unique_indexes("accounts");
-                    let pk_pocket = pk_idx[0].hash_lookup_name();
-                    let pk_handle = idx_store.hash.index_handle("accounts", &pk_pocket).unwrap();
-                    let disjoint_key = (999_999i64).to_le_bytes();
-                    let pre_disjoint =
-                        pk_handle.precheck_published_packed(&disjoint_key, &[(0, 8)]);
-                    assert!(
-                        matches!(pre_disjoint, PublishedPackedPrecheck::CleanAtGeneration(_)));
-                    assert!(
-                        !pk_handle.any_key_present_packed_with_precheck(
-                            &disjoint_key,
-                            &[(0, 8)],
-                            pre_disjoint,
-                        ));
-                    let existing_key = (42i64).to_le_bytes();
-                    let pre_existing =
-                        pk_handle.precheck_published_packed(&existing_key, &[(0, 8)]);
-                    assert!(
-                        pk_handle.any_key_present_packed_with_precheck(
-                            &existing_key,
-                            &[(0, 8)],
-                            pre_existing,
-                        ));
-                    let start_id = seed_batches * 100 + 1;
-                    let mut sqls: Vec<String> = Vec::with_capacity(total_batches);
-                    for b in 0..total_batches {
-                        let lo = start_id + b * 100;
-                        let hi = lo + 100;
-                        let vals: Vec<String> = (lo..hi)
-                            .map(|i| {
-                                format!("({i},'t-{:02}',{},'{payload}')", i % 16, (i * 13) % 10000)
-                            })
-                            .collect();
-                        sqls.push(format!(
-                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
-                            vals.join(",")
-                        ));
-                    }
-
-                    let rt = Arc::new(rt);
-                    let sqls = Arc::new(sqls);
-                    let started = Instant::now();
-                    let mut handles = Vec::with_capacity(workers);
-                    for w in 0..workers {
-                        let rt_c = Arc::clone(&rt);
-                        let sqls_c = Arc::clone(&sqls);
-                        handles.push(
-                            std::thread::Builder::new()
-                                .stack_size(8 * 1024 * 1024)
-                                .spawn(move || {
-                                    let mut lats = Vec::new();
-                                    let mut idx = w;
-                                    while idx < sqls_c.len() {
-                                        let st = Instant::now();
-                                        rt_c.exec(&sqls_c[idx]);
-                                        lats.push(st.elapsed().as_micros() as f64 / 1000.0);
-                                        idx += workers;
-                                    }
-                                    lats
-                                })
-                                .expect(""),
-                        );
-                    }
-                    let mut all_lats = Vec::with_capacity(total_batches);
-                    for h in handles {
-                        all_lats.extend(h.join().expect(""));
-                    }
-                    let elapsed = started.elapsed().as_secs_f64();
-                    all_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let p50 = all_lats[all_lats.len() / 2];
-                    let p95 = all_lats[(all_lats.len() * 95) / 100];
-                    let max = *all_lats.last().unwrap();
-                    let ckpts = rt.checkpoints_completed_for_test() - ckpts_before;
-                    let republished: Vec<String> = take_republished_collections()
-                        .into_iter()
-                        .filter(|entry| entry.starts_with("accounts:"))
-                        .collect();
-                    let backing_after = mgr.has_backing();
-                    let rows_per_s = (total_batches * 100) as f64 / elapsed.max(0.0001);
-                    let rdb_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64
-                        / (1024.0 * 1024.0);
-                    eprintln!(
-                        "[B35a {label}] batches={total_batches} w={workers} rows/s={rows_per_s:.0} elapsed={elapsed:.3}s p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms | backing={backing_before}->{backing_after} ckpts={ckpts} rdb={rdb_mb:.1}MB republished={republished:?}"
-                    );
-                    let dup_err = rt
-                        .exec_err(&format!(
-                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES (42,'t-00',1,'{payload}'),(999998,'t-01',2,'{payload}')"
-                        ));
-                    assert!(
-                        dup_err.to_string().to_lowercase().contains("duplicate")
-                            || dup_err.to_string().to_lowercase().contains("unique")
-                            || dup_err.to_string().to_lowercase().contains("primary key"));
-                    let expected_total = (seed_batches + total_batches) * 100;
-                    let count_res = rt
-                        .exec("SELECT COUNT(*) AS n FROM accounts");
-                    assert_eq!(
-                        count_res.result.records[0].get("n").unwrap().display_string(),
-                        expected_total.to_string());
-                    let expected_t07 = (1..=expected_total).filter(|i| i % 16 == 7).count();
-                    let tenant_res = rt
-                        .exec("SELECT COUNT(*) AS n FROM accounts WHERE tenant = 't-07'");
-                    assert_eq!(
-                        tenant_res.result.records[0]
-                            .get("n")
-                            .unwrap()
-                            .display_string(),
-                        expected_t07.to_string());
-                    let last_id = expected_total as i64;
-                    for check_id in [42i64, last_id] {
-                        let pt = rt
-                            .exec_params(
-                                "SELECT id, tenant FROM accounts WHERE id = $1",
-                                &[Value::Integer(check_id)],
-                            );
-                        assert_eq!(
-                            pt.result.records.len(),
-                            1);
-                    }
-
-                    CaseSummary {
-                        rows_per_s,
-                        p50_ms: p50,
-                        ckpts,
-                        republished,
-                    }
                 }
+                let _ = take_republished_collections();
+                let ckpts_before = rt.checkpoints_completed_for_test();
+                let mgr = rt.db().store().get_collection("accounts").unwrap();
+                let backing_before = mgr.has_backing();
+                let idx_store = rt.index_store_ref();
+                let pk_pocket = idx_store.unique_indexes("accounts")[0].hash_lookup_name();
+                let pk_handle = idx_store.hash.index_handle("accounts", &pk_pocket).unwrap();
+                let disjoint_key = (999_999i64).to_le_bytes();
+                let pre_disjoint = pk_handle.precheck_published_packed(&disjoint_key, &[(0, 8)]);
+                assert!(matches!(
+                    pre_disjoint,
+                    PublishedPackedPrecheck::CleanAtGeneration(_)
+                ));
+                assert!(!pk_handle.any_key_present_packed_with_precheck(
+                    &disjoint_key,
+                    &[(0, 8)],
+                    pre_disjoint
+                ));
+                let existing_key = (42i64).to_le_bytes();
+                let pre_existing = pk_handle.precheck_published_packed(&existing_key, &[(0, 8)]);
+                assert!(pk_handle.any_key_present_packed_with_precheck(
+                    &existing_key,
+                    &[(0, 8)],
+                    pre_existing
+                ));
 
-                let virgin = run_case("virgin_50b_w4", 160, false, false, 50, 4);
-                let published = run_case("published_50b_w4", 160, true, false, 50, 4);
-                let reopened = run_case("reopened_50b_w4", 160, true, true, 50, 4);
-                let scale4 = run_case("scale4_32800_post_pub_240b_w8", 328, true, false, 240, 8);
-                assert!(
-                    published.p50_ms <= virgin.p50_ms * 3.0 + 15.0);
-                assert!(
-                    reopened.p50_ms <= virgin.p50_ms * 4.0 + 20.0);
-                assert!(
-                    scale4.republished.is_empty());
-                assert!(
-                    scale4.ckpts <= 2);
-            })
-            .expect("")
-            .join()
-            .expect("");
+                let start_id = seed_batches * 100 + 1;
+                let sqls: Arc<Vec<String>> = Arc::new(
+                    (0..total_batches)
+                        .map(|b| batch_sql(start_id + b * 100, &payload))
+                        .collect(),
+                );
+                let rt = Arc::new(rt);
+                let started = Instant::now();
+                let handles: Vec<_> = (0..workers)
+                    .map(|w| {
+                        let (rt_c, sqls_c) = (Arc::clone(&rt), Arc::clone(&sqls));
+                        spawn_big(move || {
+                            let mut lats = Vec::new();
+                            for idx in (w..sqls_c.len()).step_by(workers) {
+                                let st = Instant::now();
+                                rt_c.exec(&sqls_c[idx]);
+                                lats.push(st.elapsed().as_micros() as f64 / 1000.0);
+                            }
+                            lats
+                        })
+                    })
+                    .collect();
+                let mut all_lats: Vec<f64> = handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect();
+                let elapsed = started.elapsed().as_secs_f64();
+                all_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let (p50, p95, max) = (
+                    all_lats[all_lats.len() / 2],
+                    all_lats[(all_lats.len() * 95) / 100],
+                    *all_lats.last().unwrap(),
+                );
+                let ckpts = rt.checkpoints_completed_for_test() - ckpts_before;
+                let republished: Vec<String> = take_republished_collections()
+                    .into_iter()
+                    .filter(|e| e.starts_with("accounts:"))
+                    .collect();
+                let rows_per_s = (total_batches * 100) as f64 / elapsed.max(0.0001);
+                let rdb_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64
+                    / (1024.0 * 1024.0);
+                eprintln!(
+                    "[B35a {label}] batches={total_batches} w={workers} rows/s={rows_per_s:.0} elapsed={elapsed:.3}s p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms | backing={backing_before}->{} ckpts={ckpts} rdb={rdb_mb:.1}MB republished={republished:?}",
+                    mgr.has_backing()
+                );
+                assert_uniq_err(&rt.exec_err(&format!(
+                    "INSERT INTO accounts (id, tenant, balance, payload) VALUES (42,'t-00',1,'{payload}'),(999998,'t-01',2,'{payload}')"
+                )));
+                let expected_total = (seed_batches + total_batches) * 100;
+                assert_disp(
+                    &rt.exec("SELECT COUNT(*) AS n FROM accounts"),
+                    "n",
+                    expected_total,
+                );
+                let expected_t07 = (1..=expected_total).filter(|i| i % 16 == 7).count();
+                assert_disp(
+                    &rt.exec("SELECT COUNT(*) AS n FROM accounts WHERE tenant = 't-07'"),
+                    "n",
+                    expected_t07,
+                );
+                for check_id in [42i64, expected_total as i64] {
+                    assert_len(
+                        &rt.exec_params(
+                            "SELECT id, tenant FROM accounts WHERE id = $1",
+                            &[vi(check_id)],
+                        ),
+                        1,
+                    );
+                }
+                CaseSummary {
+                    p50_ms: p50,
+                    ckpts,
+                    republished,
+                }
+            };
+
+            let virgin = run_case("virgin_50b_w4", 160, false, false, 50, 4);
+            let published = run_case("published_50b_w4", 160, true, false, 50, 4);
+            let reopened = run_case("reopened_50b_w4", 160, true, true, 50, 4);
+            let scale4 = run_case("scale4_32800_post_pub_240b_w8", 328, true, false, 240, 8);
+            assert!(published.p50_ms <= virgin.p50_ms * 3.0 + 15.0);
+            assert!(reopened.p50_ms <= virgin.p50_ms * 4.0 + 20.0);
+            assert!(scale4.republished.is_empty() && scale4.ckpts <= 2);
+        });
     }
 
     #[test]
     fn m15_slice2_preframed_parallel_batch_differential_checkpoint_and_reopen() {
-        std::thread::Builder::new()
-            .name("m15-slice2-diff".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                use crate::storage::unified::store::take_republished_collections;
-                use std::sync::Arc;
-
-                for mode in [
-                    crate::api::DurabilityMode::WalDurableGrouped,
-                    crate::api::DurabilityMode::Strict,
-                ] {
-                    let dir = tempfile::tempdir().expect("");
-                    let path = dir.path().join(format!("m15_slice2_{mode:?}.rdb"));
-                    let mut options = RedDBOptions::persistent(&path)
-                        .with_memory_budget(256 * 1024 * 1024)
-                        .with_bounded_disk_residency(true)
+        run_big(|| {
+            use crate::storage::unified::store::take_republished_collections;
+            fn ledger_lit_sql(base: usize) -> String {
+                let vals: Vec<String> = (base..base + 100)
+                    .map(|id| format!("({id},'t-{}',{},'note-{id}')", id % 8, id * 7))
+                    .collect();
+                format!(
+                    "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
+                    vals.join(",")
+                )
+            }
+            for mode in [
+                crate::api::DurabilityMode::WalDurableGrouped,
+                crate::api::DurabilityMode::Strict,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut options =
+                    bounded_opts(&dir.path().join(format!("m15_slice2_{mode:?}.rdb")), 256)
                         .with_durability_mode(mode);
-                    options.group_commit.window_us_override = Some(0);
-
-                    let expected_sum: i64 = (1..=3_200i64).map(|id| id * 7).sum();
-                    {
-                        let rt = Arc::new(
-                            RedDBRuntime::with_options(options.clone()).expect(""),
-                        );
-                        rt.exec(
-                            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant TEXT, amount INTEGER, note TEXT)",
-                        );
-                        rt.exec("CREATE INDEX idx_ledger_tenant ON ledger (tenant)");
-                        let mut handles = Vec::new();
-                        for w in 0..4usize {
-                            let rt_c = Arc::clone(&rt);
-                            handles.push(
-                                std::thread::Builder::new()
-                                    .stack_size(8 * 1024 * 1024)
-                                    .spawn(move || {
-                                        for b in 0..4usize {
-                                            let base = (w * 4 + b) * 100 + 1;
-                                            let vals: Vec<String> = (base..base + 100)
-                                                .map(|id| {
-                                                    format!(
-                                                        "({id},'t-{}',{},'note-{id}')",
-                                                        id % 8,
-                                                        id * 7
-                                                    )
-                                                })
-                                                .collect();
-                                            let res = rt_c
-                                                .exec(&format!(
-                                                    "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
-                                                    vals.join(",")
-                                                ));
-                                            assert_eq!(res.affected_rows, 100);
-                                        }
-                                    })
-                                    .expect(""),
+                options.group_commit.window_us_override = Some(0);
+                let expected_sum: i64 = (1..=3_200i64).map(|id| id * 7).sum();
+                {
+                    let rt = Arc::new(RedDBRuntime::with_options(options.clone()).unwrap());
+                    rt.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant TEXT, amount INTEGER, note TEXT)");
+                    rt.exec("CREATE INDEX idx_ledger_tenant ON ledger (tenant)");
+                    let rt_w = Arc::clone(&rt);
+                    run_parallel(4, false, true, move |w| {
+                        for b in 0..4usize {
+                            assert_eq!(
+                                rt_w.exec(&ledger_lit_sql((w * 4 + b) * 100 + 1))
+                                    .affected_rows,
+                                100
                             );
                         }
-                        for h in handles {
-                            h.join().expect("");
-                        }
-                        rt.checkpoint().expect("");
-                        let _ = take_republished_collections();
-                        let mut handles = Vec::new();
-                        for w in 0..8usize {
-                            let rt_c = Arc::clone(&rt);
-                            handles.push(
-                                std::thread::Builder::new()
-                                    .stack_size(8 * 1024 * 1024)
-                                    .spawn(move || {
-                                        for b in 0..2usize {
-                                            let base = 1_601 + (w * 2 + b) * 100;
-                                            if b == 0 {
-                                                let vals: Vec<String> = (base..base + 100)
-                                                    .map(|id| {
-                                                        format!(
-                                                            "({id},'t-{}',{},'note-{id}')",
-                                                            id % 8,
-                                                            id * 7
-                                                        )
-                                                    })
-                                                    .collect();
-                                                let res = rt_c
-                                                    .exec(&format!(
-                                                        "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
-                                                        vals.join(",")
-                                                    ));
-                                                assert_eq!(res.affected_rows, 100);
-                                            } else {
-                                                let mut placeholders = Vec::with_capacity(100);
-                                                let mut params = Vec::with_capacity(400);
-                                                for i in 0..100usize {
-                                                    let id = (base + i) as i64;
-                                                    let p = i * 4;
-                                                    placeholders.push(format!(
-                                                        "(${}, ${}, ${}, ${})",
-                                                        p + 1,
-                                                        p + 2,
-                                                        p + 3,
-                                                        p + 4
-                                                    ));
-                                                    params.push(Value::Integer(id));
-                                                    params.push(Value::Text(
-                                                        format!("t-{}", id % 8).into(),
-                                                    ));
-                                                    params.push(Value::Integer(id * 7));
-                                                    params.push(Value::Text(
-                                                        format!("note-{id}").into(),
-                                                    ));
-                                                }
-                                                let sql = format!(
-                                                    "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
-                                                    placeholders.join(", ")
-                                                );
-                                                let res = rt_c
-                                                    .exec_params(&sql, &params);
-                                                assert_eq!(res.affected_rows, 100);
-                                            }
-                                        }
+                    });
+                    rt.checkpoint().unwrap();
+                    let _ = take_republished_collections();
+                    let param_sql = Arc::new(format!(
+                        "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
+                        param_placeholders(100, 4)
+                    ));
+                    let (rt_w, psql) = (Arc::clone(&rt), Arc::clone(&param_sql));
+                    run_parallel(8, false, true, move |w| {
+                        for b in 0..2usize {
+                            let base = 1_601 + (w * 2 + b) * 100;
+                            let res = if b == 0 {
+                                rt_w.exec(&ledger_lit_sql(base))
+                            } else {
+                                let params: Vec<Value> = (base..base + 100)
+                                    .flat_map(|i| {
+                                        let id = i as i64;
+                                        [
+                                            vi(id),
+                                            vt(format!("t-{}", id % 8)),
+                                            vi(id * 7),
+                                            vt(format!("note-{id}")),
+                                        ]
                                     })
-                                    .expect(""),
-                            );
+                                    .collect();
+                                rt_w.exec_params(&psql, &params)
+                            };
+                            assert_eq!(res.affected_rows, 100);
                         }
-                        for h in handles {
-                            h.join().expect("");
-                        }
-                        assert!(
-                            rt.execute_query(
-                                "INSERT INTO ledger (id, tenant, amount, note) VALUES (9001,'t-1',1,'a'),(9002,'t-2',2,'b'),(9001,'t-1',3,'dup')"
-                            )
-                            .is_err());
-                        assert!(
-                            rt.execute_query(
-                                "INSERT INTO ledger (id, tenant, amount, note) VALUES (9003,'t-1',1,'a'),(42,'t-2',2,'cold-dup')"
-                            )
-                            .is_err());
-                        rt.checkpoint().expect("");
-                        let republished: Vec<String> = take_republished_collections()
-                            .into_iter()
-                            .filter(|entry| entry.starts_with("ledger:"))
-                            .collect();
-                        assert!(
-                            republished.is_empty());
-                    }
-                    let reopened = RedDBRuntime::with_options(options).expect("");
-                    let count = reopened
-                        .exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM ledger");
-                    assert_eq!(
-                        count.result.records[0].get("n").unwrap().display_string(),
-                        "3200");
-                    assert_eq!(
-                        count.result.records[0].get("s").unwrap().display_string(),
-                        expected_sum.to_string());
-                    let tenant_cnt = reopened
-                        .exec("SELECT COUNT(*) AS n FROM ledger WHERE tenant = 't-3'");
-                    assert_eq!(
-                        tenant_cnt.result.records[0]
-                            .get("n")
-                            .unwrap()
-                            .display_string(),
-                        "400");
+                    });
+                    assert!(rt.execute_query("INSERT INTO ledger (id, tenant, amount, note) VALUES (9001,'t-1',1,'a'),(9002,'t-2',2,'b'),(9001,'t-1',3,'dup')").is_err());
+                    assert!(rt.execute_query("INSERT INTO ledger (id, tenant, amount, note) VALUES (9003,'t-1',1,'a'),(42,'t-2',2,'cold-dup')").is_err());
+                    rt.checkpoint().unwrap();
+                    assert!(take_republished_collections()
+                        .into_iter()
+                        .all(|e| !e.starts_with("ledger:")));
                 }
-            })
-            .expect("")
-            .join()
-            .expect("");
+                let reopened = RedDBRuntime::with_options(options).unwrap();
+                let count = reopened.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM ledger");
+                assert_disp(&count, "n", 3200);
+                assert_disp(&count, "s", expected_sum);
+                assert_disp(
+                    &reopened.exec("SELECT COUNT(*) AS n FROM ledger WHERE tenant = 't-3'"),
+                    "n",
+                    400,
+                );
+            }
+        });
     }
 
     #[test]
     fn b44_reopen_preserves_fast_pk_lookup_and_declared_schema_alignment() {
-        let dir = tempfile::tempdir().expect("");
+        let dir = tempfile::tempdir().unwrap();
         for (label, mode) in [
             ("embedded_no_ckpt", 0u8),
             ("embedded_with_ckpt", 1u8),
@@ -8830,63 +7311,55 @@ mod tests {
             ("bounded_with_ckpt", 4u8),
         ] {
             let path = dir.path().join(format!("{label}.rdb"));
-            let open_opts = || -> crate::api::RedDBOptions {
-                match mode {
-                    0 | 1 => crate::api::RedDBOptions::embedded_single_file(&path).expect(""),
-                    2 | 3 => crate::api::RedDBOptions::persistent(&path),
-                    _ => {
-                        let mut o = crate::api::RedDBOptions::persistent(&path)
-                            .with_memory_budget(64 * 1024 * 1024);
-                        o.bounded_disk_residency = true;
-                        o
-                    }
-                }
+            let open_opts = || match mode {
+                0 | 1 => RedDBOptions::embedded_single_file(&path).unwrap(),
+                2 | 3 => RedDBOptions::persistent(&path),
+                _ => bounded_opts(&path, 64),
             };
-            let rt = RedDBRuntime::with_options(open_opts()).expect("");
-            rt.exec(
-                "CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val DOUBLE, payload TEXT)",
-            );
+            let rt = RedDBRuntime::with_options(open_opts()).unwrap();
+            rt.exec("CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val DOUBLE, payload TEXT)");
             for batch in 0..20 {
-                let mut rows = Vec::with_capacity(100);
-                for j in 0..100 {
-                    let id = batch * 100 + j + 1;
-                    rows.push(format!("({id}, {}, {}.5, 'payload-{id}')", id % 32, id));
-                }
-                rt.exec(&format!(
-                    "INSERT INTO bench (id, grp, val, payload) VALUES {}",
-                    rows.join(", ")
-                ));
+                insert_vals(
+                    &rt,
+                    "bench (id, grp, val, payload)",
+                    (0..100).map(|j| {
+                        let id = batch * 100 + j + 1;
+                        format!("({id}, {}, {}.5, 'payload-{id}')", id % 32, id)
+                    }),
+                );
             }
             if matches!(mode, 1 | 3 | 4) {
-                rt.checkpoint().expect("");
+                rt.checkpoint().unwrap();
             }
             let query = "SELECT id, grp, val, payload FROM bench WHERE id = $1";
             let verify = |phase: &str, runtime: &RedDBRuntime| -> f64 {
-                let fast = runtime.try_fast_param_indexed_lookup(query, &[Value::Integer(42)]);
-                let res = fast.unwrap_or_else(|| panic!("{label} {phase}")).expect("");
-                assert_eq!(res.result.records.len(), 1);
-                let rec = &res.result.records[0];
-                assert_eq!(rec.get("id"), Some(&Value::Integer(42)));
-                assert_eq!(rec.get("grp"), Some(&Value::Integer(42 % 32)));
-                assert_eq!(rec.get("val"), Some(&Value::Float(42.5)));
-                assert_eq!(rec.get("payload"), Some(&Value::text("payload-42")));
+                let res = runtime
+                    .try_fast_param_indexed_lookup(query, &[vi(42)])
+                    .unwrap_or_else(|| panic!("{label} {phase}"))
+                    .unwrap();
+                assert_row1(
+                    &res,
+                    &[
+                        ("id", vi(42)),
+                        ("grp", vi(42 % 32)),
+                        ("val", Value::Float(42.5)),
+                        ("payload", vt("payload-42")),
+                    ],
+                );
                 let lit = runtime
                     .try_fast_literal_indexed_lookup(
                         "SELECT id, grp, val, payload FROM bench WHERE id = 77",
                     )
                     .unwrap_or_else(|| panic!("{label} {phase}"))
-                    .expect("");
-                assert_eq!(lit.result.records[0].get("id"), Some(&Value::Integer(77)));
-                assert_eq!(
-                    lit.result.records[0].get("grp"),
-                    Some(&Value::Integer(77 % 32))
-                );
+                    .unwrap();
+                assert_col(&lit, "id", &vi(77));
+                assert_col(&lit, "grp", &vi(77 % 32));
                 let t0 = std::time::Instant::now();
                 for _ in 0..100 {
-                    let r = runtime.exec_params(query, &[Value::Integer(1)]);
-                    assert_eq!(r.result.records.len(), 1);
-                    assert_eq!(r.result.records[0].get("id"), Some(&Value::Integer(1)));
-                    assert_eq!(r.result.records[0].get("grp"), Some(&Value::Integer(1)));
+                    assert_row1(
+                        &runtime.exec_params(query, &[vi(1)]),
+                        &[("id", vi(1)), ("grp", vi(1))],
+                    );
                 }
                 let us = t0.elapsed().as_micros() as f64 / 100.0;
                 eprintln!("B44 [{label}:{phase}] us={us:.1} fast_hit=true");
@@ -8894,10 +7367,10 @@ mod tests {
             };
             let before_us = verify("before", &rt);
             drop(rt);
-            let reopened = RedDBRuntime::with_options(open_opts()).expect("");
+            let reopened = RedDBRuntime::with_options(open_opts()).unwrap();
             if matches!(mode, 0 | 1 | 2) {
-                let mgr = reopened.db().store().get_collection("bench").expect("");
-                let declared = mgr.column_schema().expect("");
+                let mgr = reopened.db().store().get_collection("bench").unwrap();
+                let declared = mgr.column_schema().unwrap();
                 assert_eq!(declared.as_slice(), &["id", "grp", "val", "payload"]);
                 let mut checked = 0usize;
                 mgr.for_each_entity(|entity| {
@@ -8917,116 +7390,81 @@ mod tests {
             let upd = reopened
                 .try_fast_param_update(
                     "UPDATE bench SET grp = $1 WHERE id = $2",
-                    &[Value::Integer(999), Value::Integer(42)],
+                    &[vi(999), vi(42)],
                 )
                 .unwrap_or_else(|| panic!("{label}"))
-                .expect("");
+                .unwrap();
             assert_eq!(upd.affected_rows, 1);
-            let after_upd = reopened
-                .try_fast_param_indexed_lookup(query, &[Value::Integer(42)])
-                .expect("")
-                .expect("");
-            assert_eq!(
-                after_upd.result.records[0].get("grp"),
-                Some(&Value::Integer(999))
-            );
-            assert_eq!(
-                after_upd.result.records[0].get("val"),
-                Some(&Value::Float(42.5))
-            );
-            assert_eq!(
-                after_upd.result.records[0].get("payload"),
-                Some(&Value::text("payload-42"))
-            );
+            let after_upd = fast_pt(&reopened, query, vi(42));
+            assert_col(&after_upd, "grp", &vi(999));
+            assert_col(&after_upd, "val", &Value::Float(42.5));
+            assert_col(&after_upd, "payload", &vt("payload-42"));
             eprintln!("B44 [{label}] before={before_us:.1}us after={after_us:.1}us");
         }
     }
 
     #[test]
     fn m14_published_single_pass_point_read_eliminates_duplicate_primary_btree_lookup() {
-        let dir = tempfile::tempdir().expect("");
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m14_part2_published.rdb");
-        let open_opts = || {
-            let mut o =
-                crate::api::RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
-            o.bounded_disk_residency = true;
-            o
-        };
         {
-            let rt = RedDBRuntime::with_options(open_opts()).expect("");
+            let rt = RedDBRuntime::with_options(bounded_opts(&path, 64)).unwrap();
             rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, payload TEXT)");
             rt.exec("CREATE INDEX idx_items_grp ON items USING HASH (grp)");
-
             for batch in 0..12 {
-                let mut rows = Vec::with_capacity(100);
-                for j in 0..100 {
-                    let id = batch * 100 + j + 1;
-                    let grp = if id <= 12 { 9000 } else { (id - 13) / 4 + 1 };
-                    rows.push(format!("({id}, {grp}, 'item-payload-{id:04}')"));
-                }
-                rt.exec(&format!(
-                    "INSERT INTO items (id, grp, payload) VALUES {}",
-                    rows.join(", ")
-                ));
+                insert_vals(
+                    &rt,
+                    "items (id, grp, payload)",
+                    (0..100).map(|j| {
+                        let id = batch * 100 + j + 1;
+                        let grp = if id <= 12 { 9000 } else { (id - 13) / 4 + 1 };
+                        format!("({id}, {grp}, 'item-payload-{id:04}')")
+                    }),
+                );
             }
-            let big = "Z".repeat(80 * 1024);
             rt.exec_params(
                 "INSERT INTO items (id, grp, payload) VALUES ($1, $2, $3)",
-                &[Value::Integer(5000), Value::Integer(5000), Value::text(big)],
+                &[vi(5000), vi(5000), vt("Z".repeat(80 * 1024))],
             );
-            rt.checkpoint().expect("");
+            rt.checkpoint().unwrap();
         }
-
-        let rt = std::sync::Arc::new(RedDBRuntime::with_options(open_opts()).expect(""));
+        let rt = Arc::new(RedDBRuntime::with_options(bounded_opts(&path, 64)).unwrap());
         let pk_sql = "SELECT id, grp, payload FROM items WHERE id = $1";
         let grp_sql = "SELECT id, grp, payload FROM items WHERE grp = $1";
-        let warm = rt
-            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
-            .expect("")
-            .expect("");
-        assert_eq!(warm.result.records.len(), 1);
-        assert_eq!(warm.result.records[0].get("id"), Some(&Value::Integer(420)));
-        let (fast_res, fast_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-            rt.try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
-                .expect("")
-                .expect("")
-        });
-        assert_eq!(fast_res.result.records.len(), 1);
-        assert_eq!(
-            fast_res.result.records[0].get("payload"),
-            Some(&Value::text("item-payload-0420"))
-        );
+        assert_row1(&fast_pt(&rt, pk_sql, vi(420)), &[("id", vi(420))]);
+        let (fast_res, fast_metrics) =
+            reddb_engine::storage::scan_metrics::capture(|| fast_pt(&rt, pk_sql, vi(420)));
+        assert_row1(&fast_res, &[("payload", vt("item-payload-0420"))]);
 
-        let manager = rt.db().store().get_collection("items").expect("");
+        let manager = rt.db().store().get_collection("items").unwrap();
         let pk_idx_name = rt
             .index_store_ref()
             .find_hash_index_for_column("items", "id")
-            .expect("")
+            .unwrap()
             .hash_lookup_name()
             .to_string();
         let pk_handle = rt
             .index_store_ref()
             .hash
             .index_handle("items", &pk_idx_name)
-            .expect("");
+            .unwrap();
         let (_, double_probe_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             let ids = pk_handle
                 .lookup_owned_direct(&420i64.to_le_bytes())
-                .expect("");
+                .unwrap();
             assert_eq!(ids.len(), 1);
-            let row = manager.try_get(ids[0], usize::MAX).expect("").expect("");
-            assert_eq!(row.id, ids[0]);
+            assert_eq!(
+                manager.try_get(ids[0], usize::MAX).unwrap().unwrap().id,
+                ids[0]
+            );
         });
         eprintln!(
             "M-14 Part 2 published PK logical_page_reads: single_pass={} vs double_probe={}",
             fast_metrics.logical_page_reads, double_probe_metrics.logical_page_reads
         );
         assert!(fast_metrics.logical_page_reads < double_probe_metrics.logical_page_reads);
-        let big_res = rt
-            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(5000)])
-            .expect("")
-            .expect("");
-        assert_eq!(big_res.result.records.len(), 1);
+        let big_res = fast_pt(&rt, pk_sql, vi(5000));
+        assert_len(&big_res, 1);
         assert_eq!(
             big_res.result.records[0]
                 .get("payload")
@@ -9036,289 +7474,132 @@ mod tests {
                 }),
             Some(80 * 1024)
         );
-        let miss = rt
-            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(999_999)])
-            .expect("")
-            .expect("");
-        assert!(miss.result.records.is_empty());
-        let small_grp = rt
-            .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
-            .expect("")
-            .expect("");
-        assert_eq!(small_grp.result.records.len(), 4);
-        let large_grp = rt
-            .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(9000)])
-            .expect("")
-            .expect("");
-        assert_eq!(large_grp.result.records.len(), 12);
+        assert_len(&fast_pt(&rt, pk_sql, vi(999_999)), 0);
+        assert_len(&fast_pt(&rt, grp_sql, vi(10)), 4);
+        assert_len(&fast_pt(&rt, grp_sql, vi(9000)), 12);
         rt.exec("UPDATE items SET payload = 'updated-420' WHERE id = 420");
         rt.exec("DELETE FROM items WHERE id = 421");
         rt.exec("INSERT INTO items (id, grp, payload) VALUES (6000, 10, 'new-6000')");
-
-        let upd_res = rt
-            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
-            .expect("")
-            .expect("");
-        assert_eq!(
-            upd_res.result.records[0].get("payload"),
-            Some(&Value::text("updated-420"))
+        assert_col(
+            &fast_pt(&rt, pk_sql, vi(420)),
+            "payload",
+            &vt("updated-420"),
         );
-        let del_res = rt
-            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(421)])
-            .expect("")
-            .expect("");
-        assert!(del_res.result.records.is_empty());
-        let new_grp = rt
-            .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
-            .expect("")
-            .expect("");
-        assert_eq!(new_grp.result.records.len(), 5);
-        let handles: Vec<_> = (0..8usize)
-            .map(|tid| {
-                let rt = std::sync::Arc::clone(&rt);
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn(move || {
-                        for i in 0..200i64 {
-                            let id = ((tid as i64 * 131 + i * 7) % 1000) + 1;
-                            if id == 420 || id == 421 {
-                                continue;
-                            }
-                            let res = rt
-                                .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(id)])
-                                .expect("")
-                                .expect("");
-                            assert_eq!(res.result.records.len(), 1);
-                            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(id)));
-                        }
-                    })
-                    .expect("")
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("");
-        }
+        assert_len(&fast_pt(&rt, pk_sql, vi(421)), 0);
+        assert_len(&fast_pt(&rt, grp_sql, vi(10)), 5);
+
+        let rt_r = Arc::clone(&rt);
+        run_parallel(8, false, true, move |tid| {
+            for i in 0..200i64 {
+                let id = ((tid as i64 * 131 + i * 7) % 1000) + 1;
+                if id == 420 || id == 421 {
+                    continue;
+                }
+                assert_row1(&fast_pt(&rt_r, pk_sql, vi(id)), &[("id", vi(id))]);
+            }
+        });
     }
 
     #[test]
     fn b72a_txn_prepared_insert_hits_fast_path_persists_and_enforces_mvcc() {
-        let dir = tempfile::tempdir().expect("");
+        let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("b72a_txn_fast_insert.rdb");
-
-        let rt = RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect(""),
-        )
-        .expect("");
-        rt.exec(
-            "CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, val TEXT, n INTEGER NOT NULL)",
-        );
-
-        let insert_sql = "INSERT INTO items (id, tag, val, n) VALUES ($1, $2, $3, $4)";
+        let rt = RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&db_path).unwrap())
+            .unwrap();
+        rt.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, val TEXT, n INTEGER NOT NULL)");
+        let sql = "INSERT INTO items (id, tag, val, n) VALUES ($1, $2, $3, $4)";
+        let ins_range = |r: &RedDBRuntime, range: std::ops::RangeInclusive<i64>| {
+            for i in range {
+                assert_fast(
+                    &r.exec_params(
+                        sql,
+                        &[
+                            vi(i),
+                            vt(format!("key-{i:03}")),
+                            vt(format!("val-{i:03}")),
+                            vi(i * 10),
+                        ],
+                    ),
+                    1,
+                );
+            }
+        };
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
-        for i in 1..=100i64 {
-            let res = rt.exec_params(
-                insert_sql,
-                &[
-                    Value::Integer(i),
-                    Value::text(format!("key-{i:03}")),
-                    Value::text(format!("val-{i:03}")),
-                    Value::Integer(i * 10),
-                ],
-            );
-            assert_eq!(res.affected_rows, 1);
-            assert_eq!(res.engine, "runtime-dml-fast");
-        }
-        let (total_hits, tx_hits) = fast_param_insert_test_counters();
-        assert_eq!(total_hits, 100);
-        assert_eq!(tx_hits, 100);
-        let ryw_cnt = rt.exec("SELECT COUNT(*) AS n FROM items");
-        assert_eq!(
-            ryw_cnt.result.records[0].get("n"),
-            Some(&Value::Integer(100))
-        );
-        let ryw_row = rt.exec("SELECT tag, val, n FROM items WHERE id = 57");
-        assert_eq!(ryw_row.result.records.len(), 1);
-        assert_eq!(
-            ryw_row.result.records[0].get("tag"),
-            Some(&Value::text("key-057"))
-        );
-        assert_eq!(
-            ryw_row.result.records[0].get("n"),
-            Some(&Value::Integer(570))
+        ins_range(&rt, 1..=100);
+        assert_eq!(fast_param_insert_test_counters(), (100, 100));
+        assert_cnt(&rt, "items", 100);
+        assert_row1(
+            &rt.exec("SELECT tag, val, n FROM items WHERE id = 57"),
+            &[("tag", vt("key-057")), ("n", vi(570))],
         );
         let prev_conn = super::mvcc::current_connection_id();
         super::mvcc::set_current_connection_id(prev_conn.wrapping_add(777));
-        let other_cnt = rt.exec("SELECT COUNT(*) AS n FROM items");
-        assert_eq!(
-            other_cnt.result.records[0].get("n"),
-            Some(&Value::Integer(0))
-        );
+        assert_cnt(&rt, "items", 0);
         super::mvcc::set_current_connection_id(prev_conn);
-
         rt.exec("COMMIT");
-        rt.checkpoint().expect("");
+        rt.checkpoint().unwrap();
         drop(rt);
 
-        let rt2 = RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect(""),
-        )
-        .expect("");
+        let rt2 = RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&db_path).unwrap())
+            .unwrap();
         let after_reopen = rt2.exec("SELECT COUNT(*) AS n, SUM(n) AS total FROM items");
-        assert_eq!(
-            after_reopen.result.records[0].get("n"),
-            Some(&Value::Integer(100))
-        );
-        assert_eq!(
-            after_reopen.result.records[0].get("total"),
-            Some(&Value::Integer(50_500))
-        );
+        assert_col(&after_reopen, "n", &vi(100));
+        assert_col(&after_reopen, "total", &vi(50_500));
         reset_fast_param_insert_test_counters();
         rt2.exec("BEGIN");
-        for i in 101..=200i64 {
-            let res = rt2.exec_params(
-                insert_sql,
-                &[
-                    Value::Integer(i),
-                    Value::text(format!("key-{i:03}")),
-                    Value::text(format!("val-{i:03}")),
-                    Value::Integer(i * 10),
-                ],
-            );
-            assert_eq!(res.affected_rows, 1);
-            assert_eq!(res.engine, "runtime-dml-fast");
-        }
-        let dup_cold = rt2.execute_query_with_params(
-            insert_sql,
-            &[
-                Value::Integer(10),
-                Value::text("dup-cold"),
-                Value::text("dup-cold"),
-                Value::Integer(0),
-            ],
-        );
-        assert!(dup_cold.is_err());
-        let (total2, tx2) = fast_param_insert_test_counters();
-        assert_eq!(total2, 101);
-        assert_eq!(tx2, 101);
+        ins_range(&rt2, 101..=200);
+        assert!(rt2
+            .execute_query_with_params(sql, &[vi(10), vt("dup-cold"), vt("dup-cold"), vi(0)])
+            .is_err());
+        assert_eq!(fast_param_insert_test_counters(), (101, 101));
         rt2.exec("COMMIT");
-
-        let final_cnt = rt2.exec("SELECT COUNT(*) AS n FROM items");
-        assert_eq!(
-            final_cnt.result.records[0].get("n"),
-            Some(&Value::Integer(200))
-        );
+        assert_cnt(&rt2, "items", 200);
     }
 
     #[test]
     fn b72a_txn_prepared_insert_pk_conflict_rollback_savepoint_and_readonly() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
-        rt.exec(
-            "CREATE TABLE entries (id INTEGER PRIMARY KEY, code TEXT NOT NULL, val INTEGER NOT NULL)",
-        );
-        let insert_sql = "INSERT INTO entries (id, code, val) VALUES ($1, $2, $3)";
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, code TEXT NOT NULL, val INTEGER NOT NULL)");
+        let sql = "INSERT INTO entries (id, code, val) VALUES ($1, $2, $3)";
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
         for i in 1..=49i64 {
-            let res = rt.exec_params(
-                insert_sql,
-                &[
-                    Value::Integer(i),
-                    Value::text(format!("c-{i}")),
-                    Value::Integer(i),
-                ],
+            assert_eq!(
+                rt.exec_params(sql, &[vi(i), vt(format!("c-{i}")), vi(i)])
+                    .engine,
+                "runtime-dml-fast"
             );
-            assert_eq!(res.engine, "runtime-dml-fast");
         }
-        let err = rt
-            .execute_query_with_params(
-                insert_sql,
-                &[
-                    Value::Integer(10),
-                    Value::text("dup-10"),
-                    Value::Integer(999),
-                ],
-            )
-            .expect_err("row 50 duplicating uncommitted row 10 must fail");
-        assert!(
-            err.to_string().to_ascii_lowercase().contains("unique")
-                || err.to_string().to_ascii_lowercase().contains("primary")
-                || err.to_string().to_ascii_lowercase().contains("duplicate")
+        assert_uniq_err(
+            &rt.execute_query_with_params(sql, &[vi(10), vt("dup-10"), vi(999)])
+                .unwrap_err(),
         );
-        let mid_cnt = rt.exec("SELECT COUNT(*) AS n FROM entries");
-        assert_eq!(
-            mid_cnt.result.records[0].get("n"),
-            Some(&Value::Integer(49))
-        );
+        assert_cnt(&rt, "entries", 49);
         let row10 = rt.exec("SELECT code, val FROM entries WHERE id = 10");
-        assert_eq!(
-            row10.result.records[0].get("code"),
-            Some(&Value::text("c-10"))
-        );
-        assert_eq!(
-            row10.result.records[0].get("val"),
-            Some(&Value::Integer(10))
-        );
-        let (hits, tx_hits) = fast_param_insert_test_counters();
-        assert_eq!(hits, 50);
-        assert_eq!(tx_hits, 50);
+        assert_col(&row10, "code", &vt("c-10"));
+        assert_col(&row10, "val", &vi(10));
+        assert_eq!(fast_param_insert_test_counters(), (50, 50));
 
         rt.exec("ROLLBACK");
-        let after_rb = rt.exec("SELECT COUNT(*) AS n FROM entries");
-        assert_eq!(
-            after_rb.result.records[0].get("n"),
-            Some(&Value::Integer(0))
-        );
+        assert_cnt(&rt, "entries", 0);
         rt.exec("BEGIN");
-        rt.exec_params(
-            insert_sql,
-            &[
-                Value::Integer(10),
-                Value::text("kept-10"),
-                Value::Integer(100),
-            ],
-        );
+        rt.exec_params(sql, &[vi(10), vt("kept-10"), vi(100)]);
         rt.exec("SAVEPOINT sp_a");
-        rt.exec_params(
-            insert_sql,
-            &[
-                Value::Integer(20),
-                Value::text("discarded-20"),
-                Value::Integer(200),
-            ],
-        );
+        rt.exec_params(sql, &[vi(20), vt("discarded-20"), vi(200)]);
         rt.exec("ROLLBACK TO SAVEPOINT sp_a");
-        rt.exec_params(
-            insert_sql,
-            &[
-                Value::Integer(20),
-                Value::text("kept-20"),
-                Value::Integer(202),
-            ],
-        );
+        rt.exec_params(sql, &[vi(20), vt("kept-20"), vi(202)]);
         rt.exec("COMMIT");
 
         let rows = rt.exec("SELECT id, code, val FROM entries ORDER BY id");
-        assert_eq!(rows.result.records.len(), 2);
-        assert_eq!(
-            rows.result.records[0].get("code"),
-            Some(&Value::text("kept-10"))
-        );
-        assert_eq!(
-            rows.result.records[1].get("code"),
-            Some(&Value::text("kept-20"))
-        );
-        assert_eq!(
-            rows.result.records[1].get("val"),
-            Some(&Value::Integer(202))
-        );
+        assert_len(&rows, 2);
+        assert_eq!(rows.result.records[0].get("code"), Some(&vt("kept-10")));
+        assert_eq!(rows.result.records[1].get("code"), Some(&vt("kept-20")));
+        assert_eq!(rows.result.records[1].get("val"), Some(&vi(202)));
         rt.exec("BEGIN READ ONLY");
         let ro_err = rt
-            .execute_query_with_params(
-                insert_sql,
-                &[Value::Integer(30), Value::text("ro"), Value::Integer(30)],
-            )
-            .expect_err("READ ONLY transaction must reject fast insert");
+            .execute_query_with_params(sql, &[vi(30), vt("ro"), vi(30)])
+            .unwrap_err();
         assert!(
             matches!(ro_err, RedDBError::ReadOnly(_))
                 || ro_err
@@ -9331,165 +7612,131 @@ mod tests {
 
     #[test]
     fn b72a_txn_prepared_insert_schema_change_invalidation_negative_control() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE drift (id INTEGER PRIMARY KEY, val TEXT NOT NULL)");
-        let insert_sql = "INSERT INTO drift (id, val) VALUES ($1, $2)";
+        let sql = "INSERT INTO drift (id, val) VALUES ($1, $2)";
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
-        let r1 = rt.exec_params(insert_sql, &[Value::Integer(1), Value::text("ok")]);
-        assert_eq!(r1.engine, "runtime-dml-fast");
+        assert_eq!(
+            rt.exec_params(sql, &[vi(1), vt("ok")]).engine,
+            "runtime-dml-fast"
+        );
         rt.exec("COMMIT");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
         rt.exec("ALTER TABLE drift ADD COLUMN extra INTEGER DEFAULT 77");
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
-        let r2 = rt.exec_params(insert_sql, &[Value::Integer(2), Value::text("after-alter")]);
-        assert_eq!(r2.engine, "runtime-dml-fast");
+        assert_eq!(
+            rt.exec_params(sql, &[vi(2), vt("after-alter")]).engine,
+            "runtime-dml-fast"
+        );
         rt.exec("COMMIT");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
 
-        let check = rt.exec("SELECT id, val, extra FROM drift WHERE id = 2");
-        assert_eq!(check.result.records.len(), 1);
-        assert_eq!(
-            check.result.records[0].get("val"),
-            Some(&Value::text("after-alter"))
-        );
-        assert_eq!(
-            check.result.records[0].get("extra"),
-            Some(&Value::Integer(77))
+        assert_row1(
+            &rt.exec("SELECT id, val, extra FROM drift WHERE id = 2"),
+            &[("val", vt("after-alter")), ("extra", vi(77))],
         );
         rt.exec("DROP TABLE drift");
         rt.exec("CREATE TABLE drift (id INTEGER PRIMARY KEY, val INTEGER NOT NULL UNIQUE)");
-
         rt.exec("BEGIN");
-        let type_err = rt.execute_query_with_params(
-            insert_sql,
-            &[Value::Integer(1), Value::text("not-an-integer")],
-        );
-        assert!(type_err.is_err());
-        rt.exec_params(insert_sql, &[Value::Integer(1), Value::Integer(42)]);
-        let uniq_err =
-            rt.execute_query_with_params(insert_sql, &[Value::Integer(2), Value::Integer(42)]);
-        assert!(uniq_err.is_err());
+        assert!(rt
+            .execute_query_with_params(sql, &[vi(1), vt("not-an-integer")])
+            .is_err());
+        rt.exec_params(sql, &[vi(1), vi(42)]);
+        assert!(rt.execute_query_with_params(sql, &[vi(2), vi(42)]).is_err());
         rt.exec("COMMIT");
-
-        let recreated = rt.exec("SELECT id, val FROM drift");
-        assert_eq!(recreated.result.records.len(), 1);
-        assert_eq!(
-            recreated.result.records[0].get("val"),
-            Some(&Value::Integer(42))
-        );
+        assert_row1(&rt.exec("SELECT id, val FROM drift"), &[("val", vi(42))]);
     }
 
     #[test]
     fn b80a_document_fast_point_lookup_and_token_guards() {
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE DOCUMENT items_doc");
-        rt.exec(
-            r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a1","region":"us","score":10,"meta":{"id":"m1","tier":"gold"}})"#,
-        );
-        rt.exec(
-            r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a2","region":"eu","score":20,"meta":{"id":"m2","tier":"silver"}})"#,
-        );
+        rt.exec(r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a1","region":"us","score":10,"meta":{"id":"m1","tier":"gold"}})"#);
+        rt.exec(r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a2","region":"eu","score":20,"meta":{"id":"m2","tier":"silver"}})"#);
         rt.exec("CREATE INDEX idx_items_doc_id ON items_doc (doc_id) USING HASH");
         rt.exec("CREATE INDEX idx_items_meta_id ON items_doc (meta.id)");
         reset_fast_point_lookup_test_counters();
         let sql =
             "SELECT doc_id, region, score, meta.tier, missing FROM items_doc WHERE doc_id = $1";
-        let (epoch, token) = rt
-            .resolve_prepared_fast_select_token(sql)
-            .expect("")
-            .expect("");
-        assert_eq!(epoch, rt.ddl_epoch());
-        let (cols, rows, is_doc) = rt
-            .try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
-            .expect("")
-            .expect("");
-        assert!(is_doc);
-        let col_names: Vec<&str> = cols.iter().map(AsRef::as_ref).collect();
-        assert_eq!(
-            col_names,
-            vec!["doc_id", "region", "score", "meta.tier", "missing"]
+        let run_tok = |q: &str, p: Value, exp_cols: &[&str], exp_rows: Vec<Vec<Value>>| {
+            let (epoch, token) = rt.resolve_prepared_fast_select_token(q).unwrap().unwrap();
+            assert_eq!(epoch, rt.ddl_epoch());
+            let (cols, rows, is_doc) = rt
+                .try_execute_prepared_fast_select_token(token.as_ref(), &[p])
+                .unwrap()
+                .unwrap();
+            assert!(is_doc);
+            assert_eq!(
+                cols.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+                exp_cols
+            );
+            assert_eq!(rows, exp_rows);
+            token
+        };
+        let token = run_tok(
+            sql,
+            vt("a1"),
+            &["doc_id", "region", "score", "meta.tier", "missing"],
+            vec![vec![vt("a1"), vt("us"), vi(10), vt("gold"), Value::Null]],
         );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][0], Value::text("a1"));
-        assert_eq!(rows[0][1], Value::text("us"));
-        assert_eq!(rows[0][2], Value::Integer(10));
-        assert_eq!(rows[0][3], Value::text("gold"));
-        assert_eq!(rows[0][4], Value::Null);
         assert_eq!(fast_point_lookup_test_counters(), (1, 1));
-        let nested_sql = "SELECT doc_id, meta.tier AS tier FROM items_doc WHERE meta.id = $1";
-        let (_, nested_token) = rt
-            .resolve_prepared_fast_select_token(nested_sql)
-            .expect("")
-            .expect("");
-        let (ncols, nrows, nis_doc) = rt
-            .try_execute_prepared_fast_select_token(nested_token.as_ref(), &[Value::text("m2")])
-            .expect("")
-            .expect("");
-        assert!(nis_doc);
-        assert_eq!(ncols[0].as_ref(), "doc_id");
-        assert_eq!(ncols[1].as_ref(), "tier");
-        assert_eq!(nrows.len(), 1);
-        assert_eq!(nrows[0][0], Value::text("a2"));
-        assert_eq!(nrows[0][1], Value::text("silver"));
-        assert_eq!(fast_point_lookup_test_counters(), (2, 2));
-        let via_sql = rt.exec_params(sql, &[Value::text("a2")]);
-        assert_eq!(via_sql.result.records.len(), 1);
-        assert_eq!(
-            via_sql.result.records[0].get("region"),
-            Some(&Value::text("eu"))
+        run_tok(
+            "SELECT doc_id, meta.tier AS tier FROM items_doc WHERE meta.id = $1",
+            vt("m2"),
+            &["doc_id", "tier"],
+            vec![vec![vt("a2"), vt("silver")]],
         );
+        assert_eq!(fast_point_lookup_test_counters(), (2, 2));
+        assert_row1(&rt.exec_params(sql, &[vt("a2")]), &[("region", vt("eu"))]);
         assert_eq!(fast_point_lookup_test_counters(), (3, 3));
         rt.exec("DROP INDEX idx_items_doc_id ON items_doc");
         assert!(rt
-            .try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
+            .try_execute_prepared_fast_select_token(token.as_ref(), &[vt("a1")])
             .is_none());
         assert!(rt
             .resolve_prepared_fast_select_token(sql)
-            .expect("")
+            .unwrap()
             .is_none());
         rt.exec("CREATE TABLE pii_guard (id INTEGER PRIMARY KEY, email TEXT MASKED WITH EMAIL)");
         rt.exec("INSERT INTO pii_guard (id, email) VALUES (1, 'bob@example.com')");
         assert!(rt
             .resolve_prepared_fast_select_token("SELECT id, email FROM pii_guard WHERE id = $1")
-            .expect("")
+            .unwrap()
             .is_none());
         super::execution_context::set_anonymous_request(true);
-        let masked_res = rt.exec_params(
-            "SELECT id, email FROM pii_guard WHERE id = $1",
-            &[Value::Integer(1)],
-        );
+        let masked_res = rt.exec_params("SELECT id, email FROM pii_guard WHERE id = $1", &[vi(1)]);
         super::execution_context::set_anonymous_request(false);
         assert_ne!(
             masked_res.result.records[0].get("email"),
-            Some(&Value::text("bob@example.com"))
+            Some(&vt("bob@example.com"))
         );
     }
 
     #[test]
     fn b114a_swar_literal_scan_matches_reference_across_720_cases() {
-        fn ref_find_quote_or_backslash(bytes: &[u8], start: usize) -> Option<usize> {
-            bytes[start..]
+        let ref_find = |b: &[u8], s: usize| {
+            b[s..]
                 .iter()
-                .position(|&b| b == b'\'' || b == b'\\')
-                .map(|off| start + off)
-        }
+                .position(|&c| c == b'\'' || c == b'\\')
+                .map(|o| s + o)
+        };
         let mut swar_cases = 0usize;
         for len in 0..=40usize {
-            for target_pos in 0..=len {
-                for target_byte in [b'\'', b'\\'] {
+            for pos in 0..=len {
+                for tb in [b'\'', b'\\'] {
                     let mut buf = vec![b'a'; len];
-                    if target_pos < len {
-                        buf[target_pos] = target_byte;
+                    if pos < len {
+                        buf[pos] = tb;
                     }
-                    if target_pos + 3 < len {
-                        buf[target_pos + 3] = if target_byte == b'\'' { b'\\' } else { b'\'' };
+                    if pos + 3 < len {
+                        buf[pos + 3] = if tb == b'\'' { b'\\' } else { b'\'' };
                     }
                     for start in 0..=len.min(9) {
                         assert_eq!(
                             find_quote_or_backslash_swar(&buf, start),
-                            ref_find_quote_or_backslash(&buf, start)
+                            ref_find(&buf, start)
                         );
                         swar_cases += 1;
                     }
@@ -9498,7 +7745,7 @@ mod tests {
         }
         assert!(swar_cases > 720);
         let mut parse_cases = 0usize;
-        let prefixes = [
+        for p in [
             "",
             "x",
             "xy",
@@ -9511,41 +7758,44 @@ mod tests {
             "café",
             "東京タワー",
             "🚀✨🔥",
-        ];
-        let middles = [
-            "",
-            "''",
-            "''''",
-            "a''b",
-            "café''東京''🚀",
-            "plain_payload_0123456789",
-            "''''''",
-            "o''clock",
-        ];
-        let suffixes = ["", "z", "é", "中", "🎉", "tail12345678"];
-        for p in prefixes {
-            for m in middles {
-                for s in suffixes {
-                    let raw_lit = format!("{p}{m}{s}");
-                    let expected_text = raw_lit.replace("''", "'");
-                    let sql = format!(
-                        "INSERT INTO items (id, body, score, ok, opt) VALUES (42, '{raw_lit}', 3.5, TRUE, NULL), (-7, '{raw_lit}', -1.25e2, FALSE, NULL)"
-                    );
-                    let parsed = parse_fast_literal_batch_insert(&sql)
-                        .unwrap_or_else(|| panic!("{raw_lit}"));
+        ] {
+            for m in [
+                "",
+                "''",
+                "''''",
+                "a''b",
+                "café''東京''🚀",
+                "plain_payload_0123456789",
+                "''''''",
+                "o''clock",
+            ] {
+                for s in ["", "z", "é", "中", "🎉", "tail12345678"] {
+                    let raw = format!("{p}{m}{s}");
+                    let exp = raw.replace("''", "'");
+                    let sql = format!("INSERT INTO items (id, body, score, ok, opt) VALUES (42, '{raw}', 3.5, TRUE, NULL), (-7, '{raw}', -1.25e2, FALSE, NULL)");
+                    let parsed =
+                        parse_fast_literal_batch_insert(&sql).unwrap_or_else(|| panic!("{raw}"));
                     assert_eq!(parsed.table, "items");
-                    assert_eq!(parsed.columns, vec!["id", "body", "score", "ok", "opt"]);
-                    assert_eq!(parsed.rows.len(), 2);
-                    assert_eq!(parsed.rows[0][0], Value::Integer(42));
-                    assert_eq!(parsed.rows[0][1], Value::text(expected_text.as_str()));
-                    assert_eq!(parsed.rows[0][2], Value::Float(3.5));
-                    assert_eq!(parsed.rows[0][3], Value::Boolean(true));
-                    assert_eq!(parsed.rows[0][4], Value::Null);
-                    assert_eq!(parsed.rows[1][0], Value::Integer(-7));
-                    assert_eq!(parsed.rows[1][1], Value::text(expected_text.as_str()));
-                    assert_eq!(parsed.rows[1][2], Value::Float(-125.0));
-                    assert_eq!(parsed.rows[1][3], Value::Boolean(false));
-                    assert_eq!(parsed.rows[1][4], Value::Null);
+                    assert_eq!(parsed.columns, ["id", "body", "score", "ok", "opt"]);
+                    assert_eq!(
+                        parsed.rows,
+                        vec![
+                            vec![
+                                vi(42),
+                                vt(exp.as_str()),
+                                Value::Float(3.5),
+                                Value::Boolean(true),
+                                Value::Null
+                            ],
+                            vec![
+                                vi(-7),
+                                vt(exp.as_str()),
+                                Value::Float(-125.0),
+                                Value::Boolean(false),
+                                Value::Null
+                            ],
+                        ]
+                    );
                     parse_cases += 1;
                 }
             }
@@ -9554,17 +7804,20 @@ mod tests {
         for offset in [0usize, 1, 7, 8, 9, 4095, 4096, 8184, 8191] {
             let mut body = "a".repeat(8192);
             body.insert_str(offset, "''🚀東京''");
-            let expected = body.replace("''", "'");
-            let sql = format!("INSERT INTO big (id, payload) VALUES (1, '{body}')");
-            let parsed = parse_fast_literal_batch_insert(&sql).expect("");
-            assert_eq!(parsed.rows[0][1], Value::text(expected));
+            let parsed = parse_fast_literal_batch_insert(&format!(
+                "INSERT INTO big (id, payload) VALUES (1, '{body}')"
+            ))
+            .unwrap();
+            assert_eq!(parsed.rows[0][1], vt(body.replace("''", "'")));
             parse_cases += 1;
         }
         for pad in 0..=24usize {
-            for prefix_quote in [false, true] {
-                let lead = "q".repeat(pad);
-                let mid = if prefix_quote { "''" } else { "" };
-                let sql = format!("INSERT INTO esc (id, body) VALUES (1, '{lead}{mid}\\n_tail')");
+            for pq in [false, true] {
+                let sql = format!(
+                    "INSERT INTO esc (id, body) VALUES (1, '{}{}\\n_tail')",
+                    "q".repeat(pad),
+                    if pq { "''" } else { "" }
+                );
                 assert!(parse_fast_literal_batch_insert(&sql).is_none());
                 parse_cases += 1;
             }

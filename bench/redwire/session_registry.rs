@@ -33,11 +33,7 @@ async fn worker(dir: &Path, first: bool) {
     let secret = std::env::var("REDDB_BENCH_SECRET").unwrap();
     let store = Arc::new(
         AuthStore::with_vault_passphrase(
-            AuthConfig {
-                enabled: true,
-                require_auth: true,
-                ..Default::default()
-            },
+            AuthConfig::strict(),
             runtime.db().store().pager().unwrap().clone(),
             &secret,
         )

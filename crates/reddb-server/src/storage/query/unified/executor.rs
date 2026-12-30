@@ -1460,11 +1460,7 @@ mod first_node_tests {
         };
         let rt = RedDBRuntime::mem();
         seed(&rt);
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..Default::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (user, extra) in [
             ("reader", ""),
             (

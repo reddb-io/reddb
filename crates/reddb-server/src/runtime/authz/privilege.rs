@@ -1,14 +1,23 @@
 use super::super::execution_context::{
-    caller_account, current_auth_identity, current_auth_principal, current_tenant, StatementCaller,
+    anonymous_request_active, caller_account, current_auth_identity, current_auth_principal,
+    current_tenant, StatementCaller,
 };
 use super::super::spatial_read::spatial_target;
 use super::super::*;
 use super::policy_columns::*;
 use crate::auth::managed_config::{ManagedConfigDecision, ManagedConfigGate};
-use crate::auth::policies::EvalContext;
+use crate::auth::policies::{
+    evaluate, ActionPattern, Decision, Effect, EvalContext, Policy, ResourceRef,
+};
+use crate::auth::privileges::{Action, AuthzContext, Resource};
+use crate::auth::store::AuthStore;
+use crate::auth::{Role, UserId};
+use crate::catalog::CollectionModel;
 use crate::runtime::execution_context::{SqlInsertScope, VisitorInsert};
+use crate::runtime::impl_ddl::is_system_schema_name;
+use crate::runtime::impl_kv::is_red_config_name;
 use crate::runtime::within_clause::ScopeOverride;
-use crate::storage::unified::entity::UnifiedEntity;
+use reddb_rql::ast::{ConfigCommand, KvCommand, PolicyAction, PolicyPrincipalRef, PolicyUserRef};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CollectionVerdict {
@@ -17,53 +26,85 @@ enum CollectionVerdict {
     Denied,
 }
 
-fn config_entry_resource(collection: &str, key: &str) -> crate::auth::policies::ResourceRef {
-    crate::auth::policies::ResourceRef::new("config", format!("{collection}.{key}"))
+fn scoped_res(
+    kind: impl Into<String>,
+    name: impl Into<String>,
+    tenant: Option<&str>,
+) -> ResourceRef {
+    let r = ResourceRef::new(kind, name);
+    match tenant {
+        Some(t) => r.with_tenant(t),
+        None => r,
+    }
+}
+
+fn is_allow(d: &Decision) -> bool {
+    matches!(d, Decision::Allow { .. } | Decision::AdminBypass)
+}
+
+fn is_deny(d: &Decision) -> bool {
+    matches!(d, Decision::Deny { .. })
+}
+
+fn iam_denied(who: impl std::fmt::Display, action: &str, kind: &str, name: &str) -> String {
+    format!("principal=`{who}` action=`{action}` resource=`{kind}:{name}` denied by IAM policy")
+}
+
+fn perm_denied(err: String) -> RedDBError {
+    crate::err!(Query, "permission denied: {err}")
+}
+
+fn check_iam_res(
+    auth: &AuthStore,
+    principal: &UserId,
+    role: Role,
+    tenant: Option<&str>,
+    action: &str,
+    kind: &str,
+    name: &str,
+) -> Result<(), String> {
+    let res = scoped_res(kind, name, tenant);
+    let ctx = runtime_iam_context(role, principal, tenant);
+    if auth.check_policy_authz_with_role(principal, action, &res, &ctx, role) {
+        Ok(())
+    } else {
+        Err(iam_denied(principal, action, &res.kind, &res.name))
+    }
+}
+
+fn config_entry_resource(collection: &str, key: &str) -> ResourceRef {
+    ResourceRef::new("config", format!("{collection}.{key}"))
 }
 
 fn collection_verdict(
-    auth_store: &crate::auth::store::AuthStore,
-    principal: &crate::auth::UserId,
-    role: crate::auth::Role,
+    auth_store: &AuthStore,
+    principal: &UserId,
+    role: Role,
     tenant: Option<&str>,
     action: &str,
     collection: &str,
-    also: Option<(&str, crate::auth::policies::ResourceRef)>,
+    also: Option<(&str, ResourceRef)>,
 ) -> CollectionVerdict {
-    use crate::auth::policies::{evaluate, Decision, Policy, ResourceRef};
-
-    let in_tenant = |resource: ResourceRef| match tenant {
-        Some(tenant) => resource.with_tenant(tenant),
-        None => resource,
-    };
-    let context = runtime_iam_context(role, principal, tenant);
+    let ctx = runtime_iam_context(role, principal, tenant);
     let policies = auth_store.effective_policies(principal);
-    let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
-    let table = legacy_resource_to_iam(
-        &crate::auth::privileges::Resource::table_from_name(collection),
-        tenant,
-    );
+    let refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+    let table = legacy_resource_to_iam(&Resource::table_from_name(collection), tenant);
+    let col = scoped_res("collection", collection, tenant);
     let mut decisions = vec![
-        evaluate(&policies, action, &table, &context),
-        evaluate(
-            &policies,
-            action,
-            &in_tenant(ResourceRef::new("collection", collection)),
-            &context,
-        ),
+        evaluate(&refs, action, &table, &ctx),
+        evaluate(&refs, action, &col, &ctx),
     ];
-    if let Some((action, resource)) = also {
-        decisions.push(evaluate(&policies, action, &in_tenant(resource), &context));
+    if let Some((act, res)) = also {
+        let res = match tenant {
+            Some(t) => res.with_tenant(t),
+            None => res,
+        };
+        decisions.push(evaluate(&refs, act, &res, &ctx));
     }
-    if decisions
-        .iter()
-        .any(|decision| matches!(decision, Decision::Deny { .. }))
-    {
+    if decisions.iter().any(is_deny) {
         CollectionVerdict::Denied
-    } else if decisions
-        .iter()
-        .any(|decision| matches!(decision, Decision::Allow { .. } | Decision::AdminBypass))
-        || auth_store.check_policy_authz_with_role(principal, action, &table, &context, role)
+    } else if decisions.iter().any(is_allow)
+        || auth_store.check_policy_authz_with_role(principal, action, &table, &ctx, role)
     {
         CollectionVerdict::Allowed
     } else {
@@ -72,14 +113,12 @@ fn collection_verdict(
 }
 
 pub(crate) fn denied_under_other_name(
-    auth_store: &crate::auth::store::AuthStore,
-    principal: &crate::auth::UserId,
-    role: crate::auth::Role,
+    auth_store: &AuthStore,
+    principal: &UserId,
+    role: Role,
     action: &str,
-    resource: &crate::auth::policies::ResourceRef,
+    resource: &ResourceRef,
 ) -> bool {
-    use crate::auth::policies::{evaluate, Decision, Policy};
-
     let other_kind = match resource.kind.as_str() {
         "table" => "collection",
         "collection" => "table",
@@ -88,19 +127,16 @@ pub(crate) fn denied_under_other_name(
     let mut other = resource.clone();
     other.kind = other_kind.to_string();
     let policies = auth_store.effective_policies(principal);
-    let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
-    let context = runtime_iam_context(role, principal, resource.tenant.as_deref());
-    matches!(
-        evaluate(&policies, action, &other, &context),
-        Decision::Deny { .. }
-    )
+    let refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+    let ctx = runtime_iam_context(role, principal, resource.tenant.as_deref());
+    is_deny(&evaluate(&refs, action, &other, &ctx))
 }
 
 pub(crate) const ASK_ADMINISTRATOR: &str =
     "; an administrator without a tenant can change it, or allow you to";
 
 pub(in crate::runtime) fn keyed_read_permitted(
-    auth_store: &crate::auth::store::AuthStore,
+    auth_store: &AuthStore,
     (account, role, tenant): &StatementCaller,
     collection: &str,
     key: &str,
@@ -111,43 +147,34 @@ pub(in crate::runtime) fn keyed_read_permitted(
     }
     if auth_store.iam_authorization_enabled() {
         let also = is_config.then(|| ("config:read", config_entry_resource(collection, key)));
-        let tenant = tenant.as_deref();
         collection_verdict(
-            auth_store, account, *role, tenant, "select", collection, also,
+            auth_store,
+            account,
+            *role,
+            tenant.as_deref(),
+            "select",
+            collection,
+            also,
         ) == CollectionVerdict::Allowed
     } else {
-        let ctx = crate::auth::privileges::AuthzContext::of(account, *role);
-        auth_store.role_opens_table(&ctx, collection)
+        auth_store.role_opens_table(&AuthzContext::of(account, *role), collection)
     }
 }
 
-pub(in crate::runtime) fn collect_nested_read_tables(
-    expr: &reddb_rql::ast::QueryExpr,
-    out: &mut Vec<String>,
-) {
+pub(in crate::runtime) fn collect_nested_read_tables(expr: &QueryExpr, out: &mut Vec<String>) {
     collect_nested_reads(expr, out);
     out.retain(|table| table != "any");
 }
 
-pub(in crate::runtime) fn collect_nested_reads(
-    expr: &reddb_rql::ast::QueryExpr,
-    out: &mut Vec<String>,
-) {
-    use reddb_rql::ast::{
-        DeleteQuery, Expr, HybridQuery, InsertQuery, JoinQuery, OnConflictAction, QueryExpr,
-        SelectItem, TableQuery, TableSource, UpdateQuery, VectorQuery, VectorSource,
-    };
+pub(in crate::runtime) fn collect_nested_reads(expr: &QueryExpr, out: &mut Vec<String>) {
+    use reddb_rql::ast::{Expr, OnConflictAction, SelectItem, TableSource};
 
     fn push_table(name: &str, out: &mut Vec<String>) {
-        if name.is_empty() || name.starts_with("__subq_") {
-            return;
-        }
-        if !out.iter().any(|seen| seen == name) {
+        if !name.is_empty() && !name.starts_with("__subq_") && !out.iter().any(|s| s == name) {
             out.push(name.to_string());
         }
     }
-
-    fn walk_nested(expr: &QueryExpr, out: &mut Vec<String>) {
+    fn walk(expr: &QueryExpr, out: &mut Vec<String>) {
         match expr {
             QueryExpr::Table(t)
                 if t.source.is_none()
@@ -162,78 +189,35 @@ pub(in crate::runtime) fn collect_nested_reads(
         }
         collect_nested_reads(expr, out);
     }
-
-    fn collect_vector_subquery(query: &VectorQuery, out: &mut Vec<String>) {
-        let VectorQuery {
-            query_vector,
-            collection: _,
-            mode: _,
-            alias: _,
-            k: _,
-            filter: _,
-            metric: _,
-            include_vectors: _,
-            include_metadata: _,
-            threshold: _,
-        } = query;
-        if let VectorSource::Subquery(inner) = query_vector {
-            walk_nested(inner, out);
-        }
-    }
-
     fn collect_all<'e>(exprs: impl IntoIterator<Item = &'e Expr>, out: &mut Vec<String>) {
         for expr in exprs {
             collect_expr_subqueries(expr, out);
         }
     }
-
     fn selected(item: &SelectItem) -> Option<&Expr> {
         match item {
-            SelectItem::Expr { expr, alias: _ } => Some(expr),
+            SelectItem::Expr { expr, .. } => Some(expr),
             SelectItem::Wildcard => None,
         }
     }
     match expr {
-        QueryExpr::Table(TableQuery {
-            source,
-            select_items,
-            where_expr,
-            filter,
-            group_by_exprs,
-            having_expr,
-            having,
-            order_by,
-            distinct_on,
-            grouping_sets,
-            table: _,
-            alias: _,
-            group_by: _,
-            limit: _,
-            limit_param: _,
-            offset: _,
-            offset_param: _,
-            expand: _,
-            as_of: _,
-            sessionize: _,
-            distinct: _,
-            columns: _,
-        }) => {
-            match source {
-                Some(TableSource::Subquery(inner)) => walk_nested(inner, out),
+        QueryExpr::Table(q) => {
+            match &q.source {
+                Some(TableSource::Subquery(inner)) => walk(inner, out),
                 Some(TableSource::SetOperation { left, right, .. }) => {
-                    walk_nested(left, out);
-                    walk_nested(right, out);
+                    walk(left, out);
+                    walk(right, out);
                 }
                 Some(TableSource::InlineGraphFunction { nodes, edges, .. }) => {
-                    walk_nested(nodes, out);
-                    walk_nested(edges, out);
+                    walk(nodes, out);
+                    walk(edges, out);
                 }
                 Some(TableSource::Recursive {
                     name, anchor, term, ..
                 }) => {
-                    walk_nested(anchor, out);
+                    walk(anchor, out);
                     let mut term_tables = Vec::new();
-                    walk_nested(term, &mut term_tables);
+                    walk(term, &mut term_tables);
                     for table in term_tables {
                         if table != *name {
                             push_table(&table, out);
@@ -249,136 +233,74 @@ pub(in crate::runtime) fn collect_nested_reads(
                     }
                 }
                 Some(TableSource::Unnest { array, .. }) => collect_expr_subqueries(array, out),
-                Some(TableSource::Values { columns: _, rows }) => {
-                    collect_all(rows.iter().flatten(), out)
-                }
+                Some(TableSource::Values { rows, .. }) => collect_all(rows.iter().flatten(), out),
                 Some(TableSource::Function { .. }) | None => {}
             }
-            collect_all(select_items.iter().filter_map(selected), out);
-            for (condition, older_form) in [(where_expr, filter), (having_expr, having)] {
-                match (condition, older_form) {
-                    (Some(condition), _) => collect_expr_subqueries(condition, out),
-                    (None, Some(older)) => collect_expr_subqueries(
-                        &reddb_rql::sql_lowering::filter_to_expr(older),
-                        out,
-                    ),
+            collect_all(q.select_items.iter().filter_map(selected), out);
+            for (cond, older) in [(&q.where_expr, &q.filter), (&q.having_expr, &q.having)] {
+                match (cond, older) {
+                    (Some(c), _) => collect_expr_subqueries(c, out),
+                    (None, Some(f)) => {
+                        collect_expr_subqueries(&reddb_rql::sql_lowering::filter_to_expr(f), out)
+                    }
                     (None, None) => {}
                 }
             }
-            collect_all(group_by_exprs, out);
-            collect_all(distinct_on, out);
-            collect_all(grouping_sets.iter().flatten(), out);
-            collect_all(order_by.iter().filter_map(|key| key.expr.as_ref()), out);
+            collect_all(&q.group_by_exprs, out);
+            collect_all(&q.distinct_on, out);
+            collect_all(q.grouping_sets.iter().flatten(), out);
+            collect_all(q.order_by.iter().filter_map(|k| k.expr.as_ref()), out);
         }
-        QueryExpr::Join(JoinQuery {
-            left,
-            right,
-            filter,
-            having,
-            order_by,
-            return_items,
-            join_type: _,
-            lateral: _,
-            using_columns: _,
-            on: _,
-            group_by: _,
-            limit: _,
-            limit_param: _,
-            offset: _,
-            offset_param: _,
-            return_: _,
-        }) => {
-            walk_nested(left, out);
-            walk_nested(right, out);
-            collect_all(return_items.iter().filter_map(selected), out);
-            if let Some(filter) = filter {
-                collect_expr_subqueries(&reddb_rql::sql_lowering::filter_to_expr(filter), out);
+        QueryExpr::Join(q) => {
+            walk(&q.left, out);
+            walk(&q.right, out);
+            collect_all(q.return_items.iter().filter_map(selected), out);
+            if let Some(f) = &q.filter {
+                collect_expr_subqueries(&reddb_rql::sql_lowering::filter_to_expr(f), out);
             }
-            collect_all(having, out);
-            collect_all(order_by.iter().filter_map(|key| key.expr.as_ref()), out);
+            collect_all(&q.having, out);
+            collect_all(q.order_by.iter().filter_map(|k| k.expr.as_ref()), out);
         }
-        QueryExpr::Hybrid(HybridQuery {
-            structured,
-            vector,
-            alias: _,
-            fusion: _,
-            limit: _,
-        }) => {
-            walk_nested(structured, out);
-            collect_vector_subquery(vector, out);
+        QueryExpr::Hybrid(q) => {
+            walk(&q.structured, out);
+            if let VectorSource::Subquery(inner) = &q.vector.query_vector {
+                walk(inner, out);
+            }
         }
-        QueryExpr::Vector(vector) => collect_vector_subquery(vector, out),
-        QueryExpr::Insert(InsertQuery {
-            source,
-            on_conflict,
-            table: _,
-            value_exprs: _,
-            values: _,
-            entity_type: _,
-            columns: _,
-            returning: _,
-            ttl_ms: _,
-            expires_at_ms: _,
-            with_metadata: _,
-            auto_embed: _,
-            suppress_events: _,
-            keyword_names: _,
-        }) => {
-            if let Some(source) = source {
-                walk_nested(source, out);
+        QueryExpr::Vector(v) => {
+            if let VectorSource::Subquery(inner) = &v.query_vector {
+                walk(inner, out);
+            }
+        }
+        QueryExpr::Insert(q) => {
+            if let Some(source) = &q.source {
+                walk(source, out);
             }
             if let Some(OnConflictAction::DoUpdate {
                 assignments,
                 predicate,
-            }) = on_conflict.as_ref().map(|clause| &clause.action)
+            }) = q.on_conflict.as_ref().map(|c| &c.action)
             {
-                collect_all(assignments.iter().map(|(_, value)| value), out);
+                collect_all(assignments.iter().map(|(_, v)| v), out);
                 collect_all(predicate, out);
             }
         }
-        QueryExpr::Update(UpdateQuery {
-            source,
-            assignment_exprs,
-            where_expr,
-            order_by,
-            table: _,
-            assignments: _,
-            filter: _,
-            target: _,
-            compound_assignment_ops: _,
-            ttl_ms: _,
-            expires_at_ms: _,
-            with_metadata: _,
-            returning: _,
-            claim_limit: _,
-            claim_exact: _,
-            limit: _,
-            suppress_events: _,
-            keyword_names: _,
-        }) => {
-            if let Some(source) = source {
+        QueryExpr::Update(q) => {
+            if let Some(source) = &q.source {
                 push_table(&source.table, out);
                 if let Some(insert) = &source.merge_insert {
                     collect_all(&insert.values, out);
                 }
             }
-            collect_all(assignment_exprs.iter().map(|(_, value)| value), out);
-            collect_all(where_expr, out);
-            collect_all(order_by.iter().filter_map(|key| key.expr.as_ref()), out);
+            collect_all(q.assignment_exprs.iter().map(|(_, v)| v), out);
+            collect_all(&q.where_expr, out);
+            collect_all(q.order_by.iter().filter_map(|k| k.expr.as_ref()), out);
         }
-        QueryExpr::Delete(DeleteQuery {
-            source,
-            where_expr,
-            table: _,
-            filter: _,
-            returning: _,
-            suppress_events: _,
-            keyword_names: _,
-        }) => {
-            if let Some(source) = source {
+        QueryExpr::Delete(q) => {
+            if let Some(source) = &q.source {
                 push_table(&source.table, out);
             }
-            collect_all(where_expr, out);
+            collect_all(&q.where_expr, out);
         }
         QueryExpr::Explain(e) => collect_nested_reads(&e.inner, out),
         _ => {}
@@ -389,17 +311,16 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
     use reddb_rql::ast::Expr;
     match expr {
         Expr::Subquery { query, .. } => {
-            let inner: &reddb_rql::ast::QueryExpr = &query.query;
-            if let reddb_rql::ast::QueryExpr::Table(t) = inner {
+            if let QueryExpr::Table(t) = &query.query {
                 if t.source.is_none()
                     && !super::super::query_exec::table_query_is_storage_free(t)
                     && !t.table.starts_with("__subq_")
-                    && !out.iter().any(|seen| seen == &t.table)
+                    && !out.iter().any(|s| s == &t.table)
                 {
                     out.push(t.table.clone());
                 }
             }
-            collect_nested_reads(inner, out);
+            collect_nested_reads(&query.query, out);
         }
         Expr::BinaryOp { lhs, rhs, .. } => {
             collect_expr_subqueries(lhs, out);
@@ -410,12 +331,10 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
         }
         Expr::Cast { inner, .. } => collect_expr_subqueries(inner, out),
         Expr::FunctionCall { args, .. } => {
-            for arg in args {
-                collect_expr_subqueries(arg, out);
-            }
+            args.iter().for_each(|a| collect_expr_subqueries(a, out));
         }
         Expr::WindowFunctionCall { args, window, .. } => {
-            let sorted = window.order_by.iter().map(|key| &key.expr);
+            let sorted = window.order_by.iter().map(|k| &k.expr);
             for part in args.iter().chain(&window.partition_by).chain(sorted) {
                 collect_expr_subqueries(part, out);
             }
@@ -423,9 +342,9 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
         Expr::Case {
             branches, else_, ..
         } => {
-            for (when, then) in branches {
-                collect_expr_subqueries(when, out);
-                collect_expr_subqueries(then, out);
+            for (w, t) in branches {
+                collect_expr_subqueries(w, out);
+                collect_expr_subqueries(t, out);
             }
             if let Some(e) = else_ {
                 collect_expr_subqueries(e, out);
@@ -433,45 +352,41 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
         }
         Expr::InList { target, values, .. } => {
             collect_expr_subqueries(target, out);
-            for v in values {
-                collect_expr_subqueries(v, out);
-            }
+            values.iter().for_each(|v| collect_expr_subqueries(v, out));
         }
         Expr::Between {
             target, low, high, ..
         } => {
-            collect_expr_subqueries(target, out);
-            collect_expr_subqueries(low, out);
-            collect_expr_subqueries(high, out);
+            for part in [target.as_ref(), low.as_ref(), high.as_ref()] {
+                collect_expr_subqueries(part, out);
+            }
         }
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}
     }
 }
 
 fn gate_reason(error: RedDBError) -> String {
-    let message = match error {
-        RedDBError::Query(message) => message,
+    let msg = match error {
+        RedDBError::Query(m) => m,
         other => other.to_string(),
     };
-    match message.strip_prefix("permission denied: ") {
-        Some(reason) => reason.to_string(),
-        None => message,
-    }
+    msg.strip_prefix("permission denied: ")
+        .map_or(msg, str::to_string)
 }
 
 struct ColumnGate {
-    auth_store: std::sync::Arc<crate::auth::store::AuthStore>,
-    principal: crate::auth::UserId,
-    role: crate::auth::Role,
+    auth_store: Arc<AuthStore>,
+    principal: UserId,
+    role: Role,
     tenant: Option<String>,
     config: bool,
-    decided: std::cell::RefCell<HashMap<std::sync::Arc<str>, bool>>,
+    decided: std::cell::RefCell<HashMap<Arc<str>, bool>>,
 }
 
 pub(in crate::runtime) struct UniversalCollectionReader {
     runtime: RedDBRuntime,
     collection: String,
-    schema: Option<std::sync::Arc<Vec<String>>>,
+    schema: Option<Arc<Vec<String>>>,
     row_policies: bool,
     columns: Option<ColumnGate>,
     denied: Option<super::denied_columns::DeniedColumns>,
@@ -479,13 +394,13 @@ pub(in crate::runtime) struct UniversalCollectionReader {
 
 impl UniversalCollectionReader {
     pub(in crate::runtime) fn admits_entity(&self, entity: &mut UnifiedEntity) -> bool {
-        if let crate::storage::unified::entity::EntityData::Row(row) = &mut entity.data {
+        if let EntityData::Row(row) = &mut entity.data {
             if row.named.is_none() && row.schema.is_none() && !row.columns.is_empty() {
                 row.schema.clone_from(&self.schema);
                 if row
                     .schema
                     .as_ref()
-                    .is_none_or(|schema| schema.len() < row.columns.len())
+                    .is_none_or(|s| s.len() < row.columns.len())
                     && (self.row_policies
                         || self.columns.is_some()
                         || crate::runtime::masking::active_table_has_masking(&self.collection))
@@ -494,10 +409,12 @@ impl UniversalCollectionReader {
                 }
             }
         }
-        if let Some(denied) = &self.denied {
-            if denied.check_entity(entity, None).is_err() {
-                return false;
-            }
+        if self
+            .denied
+            .as_ref()
+            .is_some_and(|d| d.check_entity(entity, None).is_err())
+        {
+            return false;
         }
         if !self.row_policies {
             return true;
@@ -511,7 +428,7 @@ impl UniversalCollectionReader {
             crate::runtime::rls_injection::rls_policy_filter_for_kind(
                 &self.runtime,
                 &self.collection,
-                reddb_rql::ast::PolicyAction::Select,
+                PolicyAction::Select,
                 kind,
             ),
         )
@@ -527,26 +444,19 @@ impl UniversalCollectionReader {
     }
 
     pub(in crate::runtime) fn admits_columns(&self, record: &UnifiedRecord) -> bool {
-        use crate::auth::policies::Decision;
-
         let Some(gate) = &self.columns else {
             return true;
         };
         if gate.config {
-            let readable = match record.get("key") {
-                Some(reddb_types::Value::Text(key)) => {
-                    collection_verdict(
-                        &gate.auth_store,
-                        &gate.principal,
-                        gate.role,
-                        gate.tenant.as_deref(),
-                        "select",
-                        &self.collection,
-                        Some(("config:read", config_entry_resource(&self.collection, key))),
-                    ) == CollectionVerdict::Allowed
-                }
-                _ => false,
-            };
+            let readable = matches!(record.get("key"), Some(Value::Text(key)) if collection_verdict(
+                &gate.auth_store,
+                &gate.principal,
+                gate.role,
+                gate.tenant.as_deref(),
+                "select",
+                &self.collection,
+                Some(("config:read", config_entry_resource(&self.collection, key))),
+            ) == CollectionVerdict::Allowed);
             if !readable {
                 return false;
             }
@@ -556,18 +466,15 @@ impl UniversalCollectionReader {
             if let Some(allowed) = decided.get(&column) {
                 return *allowed;
             }
-            let request = crate::auth::ColumnAccessRequest::select(
+            let req = crate::auth::ColumnAccessRequest::select(
                 self.collection.clone(),
                 [column.to_string()],
             );
-            let context = runtime_iam_context(gate.role, &gate.principal, gate.tenant.as_deref());
-            let outcome =
-                gate.auth_store
-                    .check_column_projection_authz(&gate.principal, &request, &context);
-            let allowed = !outcome
-                .columns
-                .iter()
-                .any(|column| matches!(column.raw_decision, Decision::Deny { .. }));
+            let ctx = runtime_iam_context(gate.role, &gate.principal, gate.tenant.as_deref());
+            let out = gate
+                .auth_store
+                .check_column_projection_authz(&gate.principal, &req, &ctx);
+            let allowed = !out.columns.iter().any(|c| is_deny(&c.raw_decision));
             decided.insert(column, allowed);
             allowed
         })
@@ -580,13 +487,11 @@ thread_local! {
 }
 
 fn check_system_catalog_access(collection: &str, write: bool) -> Result<(), String> {
-    if !crate::runtime::impl_ddl::is_system_schema_name(collection) {
+    if !is_system_schema_name(collection) {
         return Ok(());
     }
     if write {
-        let trusted = current_auth_identity().is_none()
-            && !crate::runtime::execution_context::anonymous_request_active();
-        return if trusted {
+        return if current_auth_identity().is_none() && !anonymous_request_active() {
             Ok(())
         } else {
             Err(crate::runtime::red_schema::READ_ONLY_ERROR.into())
@@ -611,7 +516,7 @@ const SERIES_LISTS: [&str; 2] = ["red.timeseries.series", "red.timeseries.tag_in
 
 fn check_login(what: &str) -> RedDBResult<()> {
     crate::bail_if!(
-        crate::runtime::execution_context::anonymous_request_active(),
+        anonymous_request_active(),
         Query,
         "permission denied: a request without a login cannot {what}; log in first"
     );
@@ -623,28 +528,27 @@ fn check_named_scope_without_login() -> RedDBResult<()> {
 }
 
 fn credential_tenant() -> Option<String> {
-    current_auth_principal().map_or_else(current_tenant, |user| user.tenant)
+    current_auth_principal().map_or_else(current_tenant, |u| u.tenant)
 }
 
 pub(in crate::runtime) fn caller_has_tenant() -> bool {
     credential_tenant().is_some()
 }
 
-pub(in crate::runtime) fn not_created_by_own_tenant(
-    db: &crate::storage::RedDB,
-    collection: &str,
-) -> bool {
-    credential_tenant().is_some_and(|tenant| {
-        crate::runtime::red_schema::collection_creator(db, collection).flatten() != Some(tenant)
+pub(in crate::runtime) fn not_created_by_own_tenant(db: &RedDB, collection: &str) -> bool {
+    credential_tenant().is_some_and(|t| {
+        crate::runtime::red_schema::collection_creator(db, collection).flatten() != Some(t)
     })
 }
 
-pub(in crate::runtime) fn semantic_cache_scope(namespace: &reddb_types::Value) -> String {
-    let tenant = current_tenant();
-    let user = current_auth_identity().map(|(user, _)| user);
-    let principal = current_auth_principal();
+pub(in crate::runtime) fn semantic_cache_scope(namespace: &Value) -> String {
+    let (tenant, user, principal) = (
+        current_tenant(),
+        current_auth_identity().map(|(u, _)| u),
+        current_auth_principal(),
+    );
     let account = crate::runtime::execution_context::statement_runtime()
-        .and_then(|runtime| runtime.auth_store())
+        .and_then(|rt| rt.auth_store())
         .and_then(|users| users.credential_account_stamp(principal.as_ref()?));
     format!(
         "{:?}",
@@ -655,31 +559,28 @@ pub(in crate::runtime) fn semantic_cache_scope(namespace: &reddb_types::Value) -
 pub(in crate::runtime) fn caller_is_platform_admin() -> bool {
     match current_auth_identity() {
         Some((_, role)) => role.can_admin() && credential_tenant().is_none(),
-        None => !crate::runtime::execution_context::anonymous_request_active(),
+        None => !anonymous_request_active(),
     }
 }
 
-fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
-    use reddb_rql::ast::{
-        AlterOperation, ConfigCommand, KvCommand, QueryExpr, QueueCommand, TreeCommand,
-    };
-
+fn statement_write_targets(expr: &QueryExpr) -> Vec<&str> {
+    use QueryExpr as Q;
     match expr {
-        QueryExpr::Insert(q) => vec![&q.table],
-        QueryExpr::Update(q) => vec![&q.table],
-        QueryExpr::Delete(q) => vec![&q.table],
-        QueryExpr::CopyFrom(q) => vec![&q.table],
-        QueryExpr::CreateIndex(q) => vec![&q.table],
-        QueryExpr::DropIndex(q) => vec![&q.table],
-        QueryExpr::CreatePolicy(q) => vec![&q.table],
-        QueryExpr::DropPolicy(q) => vec![&q.table],
-        QueryExpr::CreateTree(q) => vec![&q.collection],
-        QueryExpr::DropTree(q) => vec![&q.collection],
-        QueryExpr::CreateView(q) => vec![&q.name],
-        QueryExpr::DropView(q) => vec![&q.name],
-        QueryExpr::CreateForeignTable(q) => vec![&q.name],
-        QueryExpr::EventsBackfill(q) => vec![&q.target_queue],
-        QueryExpr::KvCommand(
+        Q::Insert(q) => vec![&q.table],
+        Q::Update(q) => vec![&q.table],
+        Q::Delete(q) => vec![&q.table],
+        Q::CopyFrom(q) => vec![&q.table],
+        Q::CreateIndex(q) => vec![&q.table],
+        Q::DropIndex(q) => vec![&q.table],
+        Q::CreatePolicy(q) => vec![&q.table],
+        Q::DropPolicy(q) => vec![&q.table],
+        Q::CreateTree(q) => vec![&q.collection],
+        Q::DropTree(q) => vec![&q.collection],
+        Q::CreateView(q) => vec![&q.name],
+        Q::DropView(q) => vec![&q.name],
+        Q::CreateForeignTable(q) => vec![&q.name],
+        Q::EventsBackfill(q) => vec![&q.target_queue],
+        Q::KvCommand(
             KvCommand::Put { collection, .. }
             | KvCommand::InvalidateTags { collection, .. }
             | KvCommand::Rotate { collection, .. }
@@ -688,12 +589,12 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
             | KvCommand::Incr { collection, .. }
             | KvCommand::Cas { collection, .. },
         ) if collection != "red.vault" => vec![collection],
-        QueryExpr::ConfigCommand(
+        Q::ConfigCommand(
             ConfigCommand::Put { collection, .. }
             | ConfigCommand::Rotate { collection, .. }
             | ConfigCommand::Delete { collection, .. },
-        ) if !crate::runtime::impl_kv::is_red_config_name(collection) => vec![collection],
-        QueryExpr::QueueCommand(q) => match q {
+        ) if !is_red_config_name(collection) => vec![collection],
+        Q::QueueCommand(q) => match q {
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. } => {
                 Vec::new()
             }
@@ -715,53 +616,47 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
             | QueueCommand::Extend { queue, .. }
             | QueueCommand::Nack { queue, .. } => vec![queue],
         },
-        QueryExpr::TreeCommand(
+        Q::TreeCommand(
             TreeCommand::Insert { collection, .. }
             | TreeCommand::Move { collection, .. }
             | TreeCommand::Delete { collection, .. }
             | TreeCommand::Rebalance { collection, .. },
         ) => vec![collection],
-        QueryExpr::CreateQueue(q) => q.dlq.iter().chain([&q.name]).map(String::as_str).collect(),
-        QueryExpr::AlterQueue(q) => q.dlq.iter().chain([&q.name]).map(String::as_str).collect(),
-        QueryExpr::CreateStream(s) => vec![s.name.as_str()],
-        QueryExpr::AlterStream(s) => vec![s.name.as_str()],
-        QueryExpr::StreamCommand(cmd) => match cmd {
-            reddb_rql::ast::StreamCommand::Read {
+        Q::CreateQueue(q) => q.dlq.iter().chain([&q.name]).map(String::as_str).collect(),
+        Q::AlterQueue(q) => q.dlq.iter().chain([&q.name]).map(String::as_str).collect(),
+        Q::CreateStream(s) => vec![s.name.as_str()],
+        Q::AlterStream(s) => vec![s.name.as_str()],
+        Q::StreamCommand(cmd) => match cmd {
+            StreamCommand::Read {
                 group: None,
                 auto_commit: false,
                 ..
             }
-            | reddb_rql::ast::StreamCommand::GetOffset { .. }
-            | reddb_rql::ast::StreamCommand::Len { .. } => Vec::new(),
-            reddb_rql::ast::StreamCommand::Append { stream, .. }
-            | reddb_rql::ast::StreamCommand::AppendBatch { stream, .. }
-            | reddb_rql::ast::StreamCommand::Read { stream, .. }
-            | reddb_rql::ast::StreamCommand::CommitOffset { stream, .. }
-            | reddb_rql::ast::StreamCommand::Seek { stream, .. }
-            | reddb_rql::ast::StreamCommand::GroupCreate { stream, .. }
-            | reddb_rql::ast::StreamCommand::GroupDrop { stream, .. }
-            | reddb_rql::ast::StreamCommand::Trim { stream, .. } => vec![stream.as_str()],
+            | StreamCommand::GetOffset { .. }
+            | StreamCommand::Len { .. } => Vec::new(),
+            StreamCommand::Append { stream, .. }
+            | StreamCommand::AppendBatch { stream, .. }
+            | StreamCommand::Read { stream, .. }
+            | StreamCommand::CommitOffset { stream, .. }
+            | StreamCommand::Seek { stream, .. }
+            | StreamCommand::GroupCreate { stream, .. }
+            | StreamCommand::GroupDrop { stream, .. }
+            | StreamCommand::Trim { stream, .. } => vec![stream.as_str()],
         },
-        QueryExpr::CreateTable(q) => q
+        Q::CreateTable(q) => q
             .subscriptions
             .iter()
-            .map(|subscription| &subscription.target_queue)
-            .chain(
-                q.foreign_keys
-                    .iter()
-                    .filter_map(|key| key.ref_table.as_ref()),
-            )
+            .map(|s| &s.target_queue)
+            .chain(q.foreign_keys.iter().filter_map(|k| k.ref_table.as_ref()))
             .chain([&q.name])
             .map(String::as_str)
             .collect(),
-        QueryExpr::AlterTable(q) => q
+        Q::AlterTable(q) => q
             .operations
             .iter()
-            .filter_map(|operation| match operation {
-                AlterOperation::EnableEvents(descriptor)
-                | AlterOperation::AddSubscription { descriptor, .. } => {
-                    Some(&descriptor.target_queue)
-                }
+            .filter_map(|op| match op {
+                AlterOperation::EnableEvents(d)
+                | AlterOperation::AddSubscription { descriptor: d, .. } => Some(&d.target_queue),
                 AlterOperation::AttachPartition { child, .. }
                 | AlterOperation::DetachPartition { child } => Some(child),
                 _ => None,
@@ -773,8 +668,8 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
     }
 }
 
-fn reaches_beyond_a_tenant(expr: &reddb_rql::ast::QueryExpr) -> bool {
-    use reddb_rql::ast::QueryExpr as Q;
+fn reaches_beyond_a_tenant(expr: &QueryExpr) -> bool {
+    use QueryExpr as Q;
     matches!(
         expr,
         Q::CopyFrom { .. }
@@ -796,42 +691,29 @@ fn reaches_beyond_a_tenant(expr: &reddb_rql::ast::QueryExpr) -> bool {
     )
 }
 
-fn changes_a_group(expr: &reddb_rql::ast::QueryExpr) -> bool {
-    use reddb_rql::ast::{AlterUserAttribute, QueryExpr};
-    matches!(expr, QueryExpr::AlterUser(user) if user.attributes.iter().any(|attribute| matches!(
-        attribute,
-        AlterUserAttribute::AddGroup(_) | AlterUserAttribute::DropGroup(_)
-    )))
+fn changes_a_group(expr: &QueryExpr) -> bool {
+    use reddb_rql::ast::AlterUserAttribute as Attr;
+    matches!(expr, QueryExpr::AlterUser(u) if u.attributes.iter().any(|a| matches!(a, Attr::AddGroup(_) | Attr::DropGroup(_))))
 }
 
 fn allowed_for_every_tenant(
-    policies: &[std::sync::Arc<crate::auth::policies::Policy>],
+    policies: &[Arc<Policy>],
     action: &str,
-    resource: &crate::auth::policies::ResourceRef,
-    context: &EvalContext,
+    resource: &ResourceRef,
+    ctx: &EvalContext,
 ) -> bool {
-    use crate::auth::policies::{evaluate, Decision, Policy};
     let policies: Vec<Policy> = policies
         .iter()
-        .filter(|policy| policy.tenant.is_none())
-        .map(|policy| {
-            let mut policy = Policy::clone(policy);
-            policy.statements.retain(|statement| {
-                let condition = statement.condition.as_ref();
-                condition.and_then(|condition| condition.tenant_match) != Some(true)
-            });
-            policy
+        .filter(|p| p.tenant.is_none())
+        .map(|p| {
+            let mut p = Policy::clone(p);
+            p.statements
+                .retain(|s| s.condition.as_ref().and_then(|c| c.tenant_match) != Some(true));
+            p
         })
         .collect();
-    matches!(
-        evaluate(
-            &policies.iter().collect::<Vec<_>>(),
-            action,
-            resource,
-            context
-        ),
-        Decision::Allow { .. } | Decision::AdminBypass
-    )
+    let refs: Vec<&Policy> = policies.iter().collect();
+    is_allow(&evaluate(&refs, action, resource, ctx))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -842,8 +724,7 @@ pub(in crate::runtime) enum Change {
     RowPolicy,
 }
 
-fn extended_collection(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str, &str)> {
-    use reddb_rql::ast::QueryExpr;
+fn extended_collection(expr: &QueryExpr) -> Option<(&'static str, &str)> {
     match expr {
         QueryExpr::CreateIndex(q) => Some(("create", &q.table)),
         QueryExpr::DropIndex(q) => Some(("drop", &q.table)),
@@ -853,14 +734,11 @@ fn extended_collection(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str
     }
 }
 
-fn needs_a_login(expr: &reddb_rql::ast::QueryExpr) -> bool {
-    use reddb_rql::ast::QueryExpr as Q;
-    use reddb_rql::stored_function::FunctionCommand;
+fn needs_a_login(expr: &QueryExpr) -> bool {
+    use reddb_rql::stored_function::FunctionCommand as F;
+    use QueryExpr as Q;
     reaches_beyond_a_tenant(expr)
-        || matches!(expr, Q::Function(command) if matches!(
-            command.as_ref(),
-            FunctionCommand::Create { .. } | FunctionCommand::Drop { .. }
-        ))
+        || matches!(expr, Q::Function(c) if matches!(c.as_ref(), F::Create { .. } | F::Drop { .. }))
         || matches!(
             expr,
             Q::Grant { .. }
@@ -885,45 +763,45 @@ fn needs_a_login(expr: &reddb_rql::ast::QueryExpr) -> bool {
         )
 }
 
-fn changed_collections(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str, Vec<&str>)> {
-    use reddb_rql::ast::{AlterOperation, QueryExpr};
+fn changed_collections(expr: &QueryExpr) -> Option<(&'static str, Vec<&str>)> {
+    use QueryExpr as Q;
     Some(match expr {
-        QueryExpr::DropTable(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropGraph(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropVector(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropDocument(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropKv(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropCollection(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropTimeSeries(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropQueue(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropStream(s) => ("drop", vec![s.name.as_str()]),
-        QueryExpr::AlterStream(s) => ("alter", vec![s.name.as_str()]),
-        QueryExpr::DropView(q) => ("drop", vec![q.name.as_str()]),
-        QueryExpr::DropTree(q) => ("drop", vec![q.collection.as_str()]),
-        QueryExpr::DropPolicy(q) => ("drop", vec![q.table.as_str()]),
-        QueryExpr::CreatePolicy(q) => ("create", vec![q.table.as_str()]),
-        QueryExpr::CreateView(q) => ("create", vec![q.name.as_str()]),
-        QueryExpr::Truncate(q) => ("truncate", vec![q.name.as_str()]),
-        QueryExpr::AlterQueue(q) => ("alter", vec![q.name.as_str()]),
-        QueryExpr::AlterTable(q)
+        Q::DropTable(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropGraph(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropVector(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropDocument(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropKv(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropCollection(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropTimeSeries(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropQueue(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropStream(s) => ("drop", vec![s.name.as_str()]),
+        Q::AlterStream(s) => ("alter", vec![s.name.as_str()]),
+        Q::DropView(q) => ("drop", vec![q.name.as_str()]),
+        Q::DropTree(q) => ("drop", vec![q.collection.as_str()]),
+        Q::DropPolicy(q) => ("drop", vec![q.table.as_str()]),
+        Q::CreatePolicy(q) => ("create", vec![q.table.as_str()]),
+        Q::CreateView(q) => ("create", vec![q.name.as_str()]),
+        Q::Truncate(q) => ("truncate", vec![q.name.as_str()]),
+        Q::AlterQueue(q) => ("alter", vec![q.name.as_str()]),
+        Q::AlterTable(q)
             if !q
                 .operations
                 .iter()
-                .all(|operation| matches!(operation, AlterOperation::AddColumn(_))) =>
+                .all(|op| matches!(op, AlterOperation::AddColumn(_))) =>
         {
-            let partitions = q.operations.iter().filter_map(|operation| match operation {
+            let parts = q.operations.iter().filter_map(|op| match op {
                 AlterOperation::AttachPartition { child, .. }
                 | AlterOperation::DetachPartition { child } => Some(child.as_str()),
                 _ => None,
             });
-            ("alter", partitions.chain([q.name.as_str()]).collect())
+            ("alter", parts.chain([q.name.as_str()]).collect())
         }
         _ => return None,
     })
 }
 
 pub(in crate::runtime) fn refused_views(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     names: Option<&[&str]>,
 ) -> RedDBResult<Vec<(String, String)>> {
     if caller_is_platform_admin() {
@@ -941,77 +819,170 @@ pub(in crate::runtime) fn refused_views(
             } else {
                 return None;
             };
-            let reason = format!(
-                "permission denied: materialized view `{}` {reason}",
-                view.name
-            );
-            Some((view.name, reason))
+            let msg = format!("permission denied: materialized view `{}` {reason}", view.name);
+            Some((view.name, msg))
         })
         .collect())
 }
 
-fn require_role_tier(
-    username: &str,
-    role: crate::auth::Role,
-    needed: crate::auth::Role,
-    statement: &str,
-) -> Result<(), String> {
+fn require_role_tier(user: &str, role: Role, needed: Role, stmt: &str) -> Result<(), String> {
     if role >= needed {
         Ok(())
     } else {
         Err(format!(
-            "principal=`{username}` role=`{role:?}` cannot issue {statement} (requires {needed:?})"
+            "principal=`{user}` role=`{role:?}` cannot issue {stmt} (requires {needed:?})"
         ))
     }
 }
 
-fn checked_while_it_runs(expr: &reddb_rql::ast::QueryExpr) -> bool {
-    use reddb_rql::ast::QueryExpr;
+fn checked_while_it_runs(expr: &QueryExpr) -> bool {
+    use QueryExpr as Q;
     match expr {
-        QueryExpr::Explain(explain) => checked_while_it_runs(&explain.inner),
-        QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::SetTenant { .. }
-        | QueryExpr::CopyFrom { .. }
-        | QueryExpr::VcsCommand { .. }
-        | QueryExpr::KvCommand { .. }
-        | QueryExpr::ConfigCommand { .. } => true,
+        Q::Explain(e) => checked_while_it_runs(&e.inner),
+        Q::SetConfig { .. }
+        | Q::ShowConfig { .. }
+        | Q::SetSecret { .. }
+        | Q::DeleteSecret { .. }
+        | Q::ShowSecrets { .. }
+        | Q::SetKv { .. }
+        | Q::DeleteKv { .. }
+        | Q::SetTenant { .. }
+        | Q::CopyFrom { .. }
+        | Q::VcsCommand { .. }
+        | Q::KvCommand { .. }
+        | Q::ConfigCommand { .. } => true,
         _ => false,
     }
 }
 
-fn statement_family(expr: &reddb_rql::ast::QueryExpr) -> &'static str {
-    use reddb_rql::ast::QueryExpr;
+fn statement_family(expr: &QueryExpr) -> &'static str {
+    use QueryExpr as Q;
     match expr {
-        QueryExpr::Scrub { .. } => "SCRUB",
-        QueryExpr::MaintenanceCommand { .. } => "a maintenance command",
-        QueryExpr::EventsBackfill { .. } => "EVENTS BACKFILL",
-        QueryExpr::ForkStore { .. } => "FORK STORE",
-        QueryExpr::PromoteFork { .. } => "PROMOTE FORK",
-        QueryExpr::DropFork { .. } => "DROP FORK",
-        QueryExpr::ShowSecrets { .. } => "SHOW SECRETS",
-        QueryExpr::CreateVcsRef { .. } => "CREATE REF",
-        QueryExpr::DropVcsRef { .. } => "DROP REF",
+        Q::Scrub { .. } => "SCRUB",
+        Q::MaintenanceCommand { .. } => "a maintenance command",
+        Q::EventsBackfill { .. } => "EVENTS BACKFILL",
+        Q::ForkStore { .. } => "FORK STORE",
+        Q::PromoteFork { .. } => "PROMOTE FORK",
+        Q::DropFork { .. } => "DROP FORK",
+        Q::ShowSecrets { .. } => "SHOW SECRETS",
+        Q::CreateVcsRef { .. } => "CREATE REF",
+        Q::DropVcsRef { .. } => "DROP REF",
         _ => "this statement",
+    }
+}
+
+struct StatementAuth<'a> {
+    rt: &'a RedDBRuntime,
+    st: &'a Arc<AuthStore>,
+    p: &'a UserId,
+    r: Role,
+    t: Option<&'a str>,
+    u: &'a str,
+}
+
+impl<'a> StatementAuth<'a> {
+    fn ddl(&self, a: &str, k: &str, n: &str, min: Role) -> Result<(), String> {
+        self.rt
+            .check_ddl_object_privilege(self.st, self.p, self.r, self.t, self.u, a, k, n, min)
+    }
+    fn ddl_col(&self, a: &str, n: &str) -> Result<(), String> {
+        self.ddl(a, "collection", n, Role::Write)
+    }
+    fn schema_admin(&self, n: &str) -> Result<(), String> {
+        self.ddl("schema:admin", "schema", n, Role::Admin)
+    }
+    fn schema_write(&self, n: &str) -> Result<(), String> {
+        self.ddl("schema:write", "schema", n, Role::Write)
+    }
+    fn policy(&self, a: &str, n: &str) -> Result<(), String> {
+        self.rt
+            .check_policy_management_privilege(self.st, self.p, self.r, self.t, a, "policy", n)
+    }
+    fn queue(&self, a: &str, n: &str) -> Result<(), String> {
+        self.rt
+            .check_queue_op_privilege(self.st, self.p, self.r, self.t, a, n)
+    }
+    fn graph(&self, a: &str) -> Result<(), String> {
+        self.rt
+            .check_graph_op_privilege(self.st, self.p, self.r, self.t, a)
+    }
+    fn vector(&self, col: &str) -> Result<(), String> {
+        self.rt
+            .check_vector_op_privilege(self.st, self.p, self.r, self.t, "vector:search", col)
+    }
+    fn dlq(&self, q: &str) -> Result<(), String> {
+        self.rt
+            .check_dead_letter_queue(self.st, self.p, self.r, self.t, self.u, q)
+    }
+    fn keyed(
+        &self,
+        ctx: &AuthzContext<'_>,
+        a: Action,
+        col: &str,
+        also: Option<(&str, ResourceRef)>,
+        req: bool,
+    ) -> Result<(), String> {
+        self.rt
+            .check_keyed_privilege(self.st, ctx, a, col, also, req)
+    }
+    fn check_iam_legacy(
+        &self,
+        a: Action,
+        res: &Resource,
+    ) -> Result<(&'static str, EvalContext), String> {
+        let act = legacy_action_to_iam(a);
+        let iam_res = legacy_resource_to_iam(res, self.t);
+        let ctx = runtime_iam_context(self.r, self.p, self.t);
+        crate::bail_if!(
+            denied_under_other_name(self.st, self.p, self.r, act, &iam_res)
+                || !self
+                    .st
+                    .check_policy_authz_with_role(self.p, act, &iam_res, &ctx, self.r),
+            iam_denied(self.u, act, &iam_res.kind, &iam_res.name)
+        );
+        Ok((act, ctx))
+    }
+    fn check_cols(
+        &self,
+        action: &str,
+        req: crate::auth::ColumnAccessRequest,
+        ctx: &EvalContext,
+    ) -> Result<(), String> {
+        let out = self.st.check_column_projection_authz(self.p, &req, ctx);
+        if let Some(d) = out.first_denied_column() {
+            return Err(format!(
+                "principal=`{}` action=`{action}` resource=`{}:{}` denied by IAM column policy",
+                self.u, d.resource.kind, d.resource.name
+            ));
+        }
+        crate::bail_if!(
+            !out.allowed(),
+            iam_denied(
+                self.u,
+                action,
+                &out.table_resource.kind,
+                &out.table_resource.name
+            )
+        );
+        Ok(())
     }
 }
 
 impl RedDBRuntime {
     pub(crate) fn admit_row_insert(&self, collection: &str) -> RedDBResult<()> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
+        self.check_collection_privilege(PolicyAction::Insert, collection)?;
         self.check_legacy_uuid_writable(collection)?;
         if SqlInsertScope::covers(collection) {
             return Ok(());
         }
         let db = self.db();
-        crate::bail_if!(crate::runtime::blockchain_kind::try_is_chain_for_db(&db, collection)?
-            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), collection)?, InvalidOperation, "collection '{collection}' is a ledger or needs signed rows; use SQL INSERT, which seals and verifies each row");
+        crate::bail_if!(
+            crate::runtime::blockchain_kind::try_is_chain_for_db(&db, collection)?
+                || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), collection)?,
+            InvalidOperation,
+            "collection '{collection}' is a ledger or needs signed rows; use SQL INSERT, which seals and verifies each row"
+        );
         Ok(())
     }
 
@@ -1024,18 +995,21 @@ impl RedDBRuntime {
             return Ok(());
         }
         if current_auth_identity().is_some() {
-            self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
+            self.check_collection_privilege(PolicyAction::Insert, collection)?;
         }
         self.refuse_denied_columns("insert", collection, || {
-            let columns: std::collections::BTreeSet<&str> = columns.collect();
-            columns.into_iter().map(str::to_string).collect()
+            columns
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
         })
     }
 
     pub(in crate::runtime) fn check_update_columns(
         &self,
         collection: &str,
-        columns: &std::collections::BTreeSet<String>,
+        columns: &BTreeSet<String>,
     ) -> RedDBResult<()> {
         self.refuse_denied_columns("update", collection, || columns.iter().cloned().collect())
     }
@@ -1046,22 +1020,16 @@ impl RedDBRuntime {
         collection: &str,
         columns: impl FnOnce() -> Vec<String>,
     ) -> RedDBResult<()> {
-        let Some((username, outcome)) = self.write_column_outcome(action, collection, columns)
-        else {
+        let Some((u, out)) = self.write_column_outcome(action, collection, columns) else {
             return Ok(());
         };
-        match outcome.columns.iter().find(|column| {
-            matches!(
-                column.raw_decision,
-                crate::auth::policies::Decision::Deny { .. }
-            )
-        }) {
-            Some(denied) => Err(crate::err!(
-                Query,
-                "principal=`{username}` action=`{action}` resource=`{}:{}` denied by IAM policy",
-                denied.resource.kind,
-                denied.resource.name
-            )),
+        match out.columns.iter().find(|c| is_deny(&c.raw_decision)) {
+            Some(d) => Err(RedDBError::Query(iam_denied(
+                &u,
+                action,
+                &d.resource.kind,
+                &d.resource.name,
+            ))),
             None => Ok(()),
         }
     }
@@ -1078,20 +1046,22 @@ impl RedDBRuntime {
         }
         let (username, role) = current_auth_identity()?;
         let principal = caller_account(&username);
-        let request = crate::auth::ColumnAccessRequest {
+        let req = crate::auth::ColumnAccessRequest {
             action: action.to_string(),
             schema: None,
             table: table.to_string(),
             columns: columns(),
         };
         let ctx = runtime_iam_context(role, &principal, current_tenant().as_deref());
-        let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
-        Some((username, outcome))
+        Some((
+            username,
+            auth_store.check_column_projection_authz(&principal, &req, &ctx),
+        ))
     }
 
     pub(crate) fn check_collection_privilege(
         &self,
-        action: reddb_rql::ast::PolicyAction,
+        action: PolicyAction,
         collection: &str,
     ) -> RedDBResult<()> {
         crate::bail_if!(
@@ -1102,12 +1072,11 @@ impl RedDBRuntime {
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
         crate::bail_if!(
             VisitorInsert::active()
-                && (action != reddb_rql::ast::PolicyAction::Insert
-                    || !VisitorInsert::permits(collection)),
+                && (action != PolicyAction::Insert || !VisitorInsert::permits(collection)),
             RedDBError::query("visitor operation denied by IAM policy")
         );
-        if !crate::runtime::impl_kv::is_red_config_name(collection) {
-            check_system_catalog_access(collection, action != reddb_rql::ast::PolicyAction::Select)
+        if !is_red_config_name(collection) {
+            check_system_catalog_access(collection, action != PolicyAction::Select)
                 .map_err(RedDBError::Query)?;
             self.check_stored_lists(collection)
                 .map_err(RedDBError::Query)?;
@@ -1115,33 +1084,34 @@ impl RedDBRuntime {
         self.check_view_tenant(&[collection])
             .map_err(RedDBError::Query)?;
         self.check_masked_views(&[collection])
-            .map_err(|reason| crate::err!(Query, "permission denied: {reason}"))?;
+            .map_err(perm_denied)?;
         let Some((username, role)) = current_auth_identity() else {
-            crate::bail_if!(crate::runtime::execution_context::anonymous_request_active()
-                && crate::runtime::impl_kv::is_red_config_name(collection), RedDBError::query("permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first"));
+            crate::bail_if!(
+                anonymous_request_active() && is_red_config_name(collection),
+                RedDBError::query("permission denied: an anonymous caller cannot access system collection `red.config`; authenticate first")
+            );
             return Ok(());
         };
-        if crate::runtime::impl_kv::is_red_config_name(collection) {
+        if is_red_config_name(collection) {
             return match action {
-                reddb_rql::ast::PolicyAction::Select if caller_is_platform_admin() => Ok(()),
-                reddb_rql::ast::PolicyAction::Select => Err(crate::err!(Query, "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API")),
+                PolicyAction::Select if caller_is_platform_admin() => Ok(()),
+                PolicyAction::Select => Err(crate::err!(Query, "permission denied: principal=`{username}` cannot read system collection `red.config`; use SHOW CONFIG or the /config API")),
                 _ => Err(crate::err!(Query, "permission denied: principal=`{username}` cannot write system collection `red.config`; use SET CONFIG or the /config API")),
             };
         }
-        let (action_name, allowed_by_role) = match action {
-            reddb_rql::ast::PolicyAction::Select => ("select", role.can_read()),
-            reddb_rql::ast::PolicyAction::Insert => ("insert", role.can_write()),
-            reddb_rql::ast::PolicyAction::Update => ("update", role.can_write()),
-            reddb_rql::ast::PolicyAction::Delete => ("delete", role.can_write()),
+        let (action_name, allowed) = match action {
+            PolicyAction::Select => ("select", role.can_read()),
+            PolicyAction::Insert => ("insert", role.can_write()),
+            PolicyAction::Update => ("update", role.can_write()),
+            PolicyAction::Delete => ("delete", role.can_write()),
         };
         crate::bail_if!(
-            !allowed_by_role,
+            !allowed,
             Query,
             "principal=`{username}` role=`{role:?}` cannot {action_name} collection `{collection}`"
         );
-
         self.check_collection_iam_privilege(action_name, collection, &username, role)?;
-        if action == reddb_rql::ast::PolicyAction::Select {
+        if action == PolicyAction::Select {
             self.check_config_entries(&[collection])
                 .map_err(RedDBError::Query)?;
         }
@@ -1152,9 +1122,10 @@ impl RedDBRuntime {
         let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
         let is_name = |list: &&str| list.eq_ignore_ascii_case(name);
         let mut lists = NAME_LISTS.iter().chain(&SERIES_LISTS).chain([&VALUE_LIST]);
-        crate::bail_if!(lists.any(&is_name) && self.closed_stored_lists().iter().any(is_name), format!(
-                "permission denied: `{name}` shows names or values of many collections, and you may not read all of them"
-            ));
+        crate::bail_if!(
+            lists.any(&is_name) && self.closed_stored_lists().iter().any(is_name),
+            format!("permission denied: `{name}` shows names or values of many collections, and you may not read all of them")
+        );
         Ok(())
     }
 
@@ -1164,28 +1135,24 @@ impl RedDBRuntime {
         }
         let db = self.inner.db.snapshot();
         let is_series = |name: &str| {
-            db.collection_contract_arc(name).is_some_and(|contract| {
-                matches!(
-                    contract.declared_model,
-                    crate::catalog::CollectionModel::TimeSeries(_)
-                )
-            })
+            db.collection_contract_arc(name)
+                .is_some_and(|c| matches!(c.declared_model, CollectionModel::TimeSeries(_)))
         };
         let (mut names, mut values, mut series) = (false, false, false);
-        for collection in &db.store().list_collections() {
-            if crate::runtime::impl_ddl::is_system_schema_name(collection) {
+        for col in &db.store().list_collections() {
+            if is_system_schema_name(col) {
                 continue;
             }
             let closed = self
-                .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+                .check_collection_privilege(PolicyAction::Select, col)
                 .is_err();
             let part = closed
-                || crate::runtime::rls_injection::rls_is_enabled(self, collection)
-                || self.masking_plan_for_caller(collection).is_some()
-                || self.denied_columns(collection).is_some();
+                || crate::runtime::rls_injection::rls_is_enabled(self, col)
+                || self.masking_plan_for_caller(col).is_some()
+                || self.denied_columns(col).is_some();
             names |= closed;
             values |= part;
-            series |= part && !series && is_series(collection);
+            series |= part && !series && is_series(col);
             if names && series {
                 break;
             }
@@ -1204,11 +1171,10 @@ impl RedDBRuntime {
     }
 
     fn check_config_entries(&self, collections: &[&str]) -> Result<(), String> {
-        use crate::auth::policies::{evaluate, ActionPattern, Decision, Effect, Policy};
-
-        let auth_store = self.inner.auth_store.read().clone();
-        let (Some(auth_store), Some((username, role))) = (auth_store, current_auth_identity())
-        else {
+        let (Some(auth_store), Some((username, role))) = (
+            self.inner.auth_store.read().clone(),
+            current_auth_identity(),
+        ) else {
             return Ok(());
         };
         if !auth_store.iam_authorization_enabled() {
@@ -1217,66 +1183,56 @@ impl RedDBRuntime {
         let tenant = current_tenant();
         let principal = caller_account(&username);
         let policies = auth_store.effective_policies(&principal);
-        let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
-        let denies_reads = policies
+        let refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+        let denies_reads = refs
             .iter()
-            .flat_map(|policy| &policy.statements)
-            .filter(|statement| statement.effect == Effect::Deny)
-            .flat_map(|statement| &statement.actions)
-            .any(|action| match action {
-                ActionPattern::Wildcard => true,
-                ActionPattern::Exact(action) => action == "config:read",
-                ActionPattern::Prefix(prefix) => prefix == "config",
+            .flat_map(|p| &p.statements)
+            .filter(|s| s.effect == Effect::Deny)
+            .flat_map(|s| &s.actions)
+            .any(|a| {
+                matches!(a, ActionPattern::Wildcard)
+                    || matches!(a, ActionPattern::Exact(x) if x == "config:read")
+                    || matches!(a, ActionPattern::Prefix(p) if p == "config")
             });
         if !denies_reads {
             return Ok(());
         }
-        let context = runtime_iam_context(role, &principal, tenant.as_deref());
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         let db = self.inner.db.snapshot();
-        for collection in collections {
-            if crate::runtime::impl_kv::is_red_config_name(collection)
+        for col in collections {
+            if is_red_config_name(col)
                 || db
-                    .collection_contract_arc(collection)
-                    .is_none_or(|contract| {
-                        contract.declared_model != crate::catalog::CollectionModel::CONFIG
-                    })
+                    .collection_contract_arc(col)
+                    .is_none_or(|c| c.declared_model != CollectionModel::CONFIG)
             {
                 continue;
             }
-            let Some(manager) = db.store().get_collection(collection) else {
+            let Some(mgr) = db.store().get_collection(col) else {
                 continue;
             };
-            let mut keys = std::collections::HashSet::new();
-            let mut denied = false;
-            manager
-                .try_for_each_entity(usize::MAX, |entity| {
-                    let key = match &entity.data {
-                        crate::storage::EntityData::Row(row) => match row.get_field("key") {
-                            Some(reddb_types::Value::Text(key)) => Some(key.to_string()),
-                            _ => None,
-                        },
+            let (mut keys, mut denied) = (HashSet::new(), false);
+            mgr.try_for_each_entity(usize::MAX, |entity| {
+                let key = match &entity.data {
+                    EntityData::Row(row) => match row.get_field("key") {
+                        Some(Value::Text(k)) => Some(k.to_string()),
                         _ => None,
-                    };
-                    denied = key.is_none_or(|key| {
-                        if keys.contains(&key) {
-                            return false;
-                        }
-                        let mut entry = config_entry_resource(collection, &key);
-                        if let Some(tenant) = &tenant {
-                            entry = entry.with_tenant(tenant.clone());
-                        }
-                        keys.insert(key);
-                        matches!(
-                            evaluate(&policies, "config:read", &entry, &context),
-                            Decision::Deny { .. }
-                        )
-                    });
-                    !denied
-                })
-                .map_err(|error| error.to_string())?;
-            crate::bail_if!(denied, format!(
-                    "principal=`{username}` action=`config:read` resource=`config:{collection}.*` denied by IAM policy for at least one entry; LIST CONFIG {collection} returns the permitted ones"
-                ));
+                    },
+                    _ => None,
+                };
+                denied = key.is_none_or(|key| {
+                    if !keys.insert(key.clone()) {
+                        return false;
+                    }
+                    let entry = scoped_res("config", format!("{col}.{key}"), tenant.as_deref());
+                    is_deny(&evaluate(&refs, "config:read", &entry, &ctx))
+                });
+                !denied
+            })
+            .map_err(|e| e.to_string())?;
+            crate::bail_if!(
+                denied,
+                format!("principal=`{username}` action=`config:read` resource=`config:{col}.*` denied by IAM policy for at least one entry; LIST CONFIG {col} returns the permitted ones")
+            );
         }
         Ok(())
     }
@@ -1287,7 +1243,7 @@ impl RedDBRuntime {
         }
         let _views = self.inner.views.hold();
         refused_views(self.inner.db.snapshot().store().as_ref(), Some(names))
-            .map_err(|error| error.to_string())?
+            .map_err(|e| e.to_string())?
             .into_iter()
             .next()
             .map_or(Ok(()), |(_, reason)| Err(reason))
@@ -1295,48 +1251,42 @@ impl RedDBRuntime {
 
     fn check_keyed_privilege(
         &self,
-        auth_store: &crate::auth::store::AuthStore,
-        ctx: &crate::auth::privileges::AuthzContext<'_>,
-        action: crate::auth::privileges::Action,
+        auth_store: &AuthStore,
+        ctx: &AuthzContext<'_>,
+        action: Action,
         collection: &str,
-        also: Option<(&str, crate::auth::policies::ResourceRef)>,
+        also: Option<(&str, ResourceRef)>,
         require_grant: bool,
     ) -> Result<(), String> {
-        let resource = crate::auth::privileges::Resource::table_from_name(collection);
+        let resource = Resource::table_from_name(collection);
         if !auth_store.iam_authorization_enabled() {
             return auth_store
                 .check_grant(ctx, action, &resource)
-                .map_err(|error| error.to_string());
+                .map_err(|e| e.to_string());
         }
-        let action = legacy_action_to_iam(action);
+        let act = legacy_action_to_iam(action);
         match collection_verdict(
             auth_store,
             &caller_account(ctx.principal),
             ctx.effective_role,
             current_tenant().as_deref(),
-            action,
+            act,
             collection,
             also,
         ) {
             CollectionVerdict::Allowed => Ok(()),
             CollectionVerdict::Unstated if !require_grant => Ok(()),
-            _ => Err(format!(
-                "principal=`{}` action=`{action}` resource=`collection:{collection}` denied by IAM policy",
-                ctx.principal
-            )),
+            _ => Err(iam_denied(ctx.principal, act, "collection", collection)),
         }
     }
 
-    pub(crate) fn authorize_graph_command(
-        &self,
-        command: reddb_rql::ast::GraphCommand,
-    ) -> RedDBResult<()> {
-        self.check_query_privilege(&reddb_rql::ast::QueryExpr::GraphCommand(command))
-            .map_err(|error| crate::err!(Query, "permission denied: {error}"))
+    pub(crate) fn authorize_graph_command(&self, command: GraphCommand) -> RedDBResult<()> {
+        self.check_query_privilege(&QueryExpr::GraphCommand(command))
+            .map_err(perm_denied)
     }
 
     pub(crate) fn authorize_graph_traversal(&self) -> RedDBResult<()> {
-        self.authorize_graph_command(reddb_rql::ast::GraphCommand::Neighborhood {
+        self.authorize_graph_command(GraphCommand::Neighborhood {
             source: String::new(),
             depth: 0,
             direction: String::new(),
@@ -1345,70 +1295,59 @@ impl RedDBRuntime {
     }
 
     pub(in crate::runtime) fn retain_graph_readable(&self, collections: &mut Vec<String>) {
-        use crate::auth::privileges::{Action, AuthzContext, Resource};
-
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let (Some(auth), Some((username, role))) = (
+            self.inner.auth_store.read().clone(),
+            current_auth_identity(),
+        ) else {
             return;
         };
-        let Some((username, role)) = current_auth_identity() else {
-            return;
-        };
-        let tenant = current_tenant();
-        let principal = caller_account(&username);
-        if !auth_store.iam_authorization_enabled() {
+        let (tenant, principal) = (current_tenant(), caller_account(&username));
+        if !auth.iam_authorization_enabled() {
             let ctx = AuthzContext::of(&principal, role);
-            collections.retain(|name| {
-                auth_store
-                    .check_grant(&ctx, Action::Select, &Resource::table_from_name(name))
+            collections.retain(|n| {
+                auth.check_grant(&ctx, Action::Select, &Resource::table_from_name(n))
                     .is_ok()
             });
             return;
         }
-        let whole_graph = ["graph:read", "graph:traverse", "graph:algorithm:run"]
+        let whole = ["graph:read", "graph:traverse", "graph:algorithm:run"]
             .into_iter()
-            .any(|action| {
-                self.check_graph_op_privilege(
-                    &auth_store,
-                    &principal,
-                    role,
-                    tenant.as_deref(),
-                    action,
-                )
-                .is_ok()
+            .any(|a| {
+                self.check_graph_op_privilege(&auth, &principal, role, tenant.as_deref(), a)
+                    .is_ok()
             });
         collections.retain(|name| {
-            let graph = crate::auth::policies::ResourceRef::new("graph", name.as_str());
+            let g = ResourceRef::new("graph", name.as_str());
             match collection_verdict(
-                &auth_store,
+                &auth,
                 &principal,
                 role,
                 tenant.as_deref(),
                 "select",
                 name,
-                Some(("select", graph)),
+                Some(("select", g)),
             ) {
                 CollectionVerdict::Allowed => true,
-                CollectionVerdict::Unstated => whole_graph,
+                CollectionVerdict::Unstated => whole,
                 CollectionVerdict::Denied => false,
             }
         });
     }
 
-    fn materializes_universal_source(&self, expr: &reddb_rql::ast::QueryExpr) -> bool {
+    fn materializes_universal_source(&self, expr: &QueryExpr) -> bool {
         use crate::runtime::impl_core_result_cache_scopes::{
             collect_table_refs, reads_universal_source,
         };
-        use reddb_rql::ast::QueryExpr;
-
         let views = self.inner.views.read();
-        let mut pending: Vec<&QueryExpr> = Vec::new();
-        match expr {
-            QueryExpr::CreateView(view) if view.materialized => pending.push(&view.query),
-            QueryExpr::RefreshMaterializedView(refresh) => {
-                pending.extend(views.get(&refresh.name).map(|view| view.query.as_ref()))
-            }
+        let mut pending: Vec<&QueryExpr> = match expr {
+            QueryExpr::CreateView(v) if v.materialized => vec![&v.query],
+            QueryExpr::RefreshMaterializedView(r) => views
+                .get(&r.name)
+                .map(|v| v.query.as_ref())
+                .into_iter()
+                .collect(),
             _ => return false,
-        }
+        };
         let mut seen = HashSet::new();
         while let Some(query) = pending.pop() {
             if reads_universal_source(query) {
@@ -1431,30 +1370,30 @@ impl RedDBRuntime {
         &self,
         collection: &str,
     ) -> Option<UniversalCollectionReader> {
-        use reddb_rql::ast::{QueryExpr, TableQuery};
-
         if crate::runtime::execution_context::system_collections_hidden_from_current_caller()
-            && crate::runtime::impl_ddl::is_system_schema_name(collection)
+            && is_system_schema_name(collection)
         {
             return None;
         }
         let db = self.inner.db.snapshot();
         let model = db
             .collection_contract_arc(collection)
-            .map(|contract| contract.declared_model);
-        let direct = QueryExpr::Table(TableQuery::new(collection));
-        if model == Some(crate::catalog::CollectionModel::VAULT)
-            || self.check_query_privilege(&direct).is_err()
+            .map(|c| c.declared_model);
+        if model == Some(CollectionModel::VAULT)
+            || self
+                .check_query_privilege(&QueryExpr::Table(TableQuery::new(collection)))
+                .is_err()
         {
             return None;
         }
         let mut columns = None;
-        let auth_store = self.inner.auth_store.read().clone();
-        if let (Some(auth_store), Some((username, role))) = (auth_store, current_auth_identity()) {
+        if let (Some(auth_store), Some((username, role))) = (
+            self.inner.auth_store.read().clone(),
+            current_auth_identity(),
+        ) {
             if auth_store.iam_authorization_enabled() {
-                let tenant = current_tenant();
-                let principal = caller_account(&username);
-                let verdict = collection_verdict(
+                let (tenant, principal) = (current_tenant(), caller_account(&username));
+                if collection_verdict(
                     &auth_store,
                     &principal,
                     role,
@@ -1462,8 +1401,8 @@ impl RedDBRuntime {
                     "select",
                     collection,
                     None,
-                );
-                if verdict != CollectionVerdict::Allowed {
+                ) != CollectionVerdict::Allowed
+                {
                     return None;
                 }
                 columns = Some(ColumnGate {
@@ -1471,15 +1410,13 @@ impl RedDBRuntime {
                     principal,
                     role,
                     tenant,
-                    config: model == Some(crate::catalog::CollectionModel::CONFIG),
+                    config: model == Some(CollectionModel::CONFIG),
                     decided: Default::default(),
                 });
             }
         }
         let denied = self.check_whole_rows(collection).ok()?;
-        if let Err(error) =
-            self.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select])
-        {
+        if let Err(error) = self.prepare_row_policies(collection, &[PolicyAction::Select]) {
             tracing::error!(%error, collection, "row policy could not be checked");
             return None;
         }
@@ -1489,7 +1426,7 @@ impl RedDBRuntime {
             schema: db
                 .store()
                 .get_collection(collection)
-                .and_then(|manager| manager.column_schema()),
+                .and_then(|m| m.column_schema()),
             row_policies: crate::runtime::rls_injection::rls_is_enabled(self, collection),
             columns,
             denied,
@@ -1502,99 +1439,73 @@ impl RedDBRuntime {
         action_name: &str,
         collection: &str,
         username: &str,
-        role: crate::auth::Role,
+        role: Role,
     ) -> RedDBResult<()> {
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
-        if !auth_store.iam_authorization_enabled() {
+        if !auth.iam_authorization_enabled() {
             return Ok(());
         }
-
-        let tenant = current_tenant();
-        let principal = caller_account(username);
-        let mut resource = crate::auth::policies::ResourceRef::new("collection", collection);
-        if let Some(tenant) = tenant.as_deref() {
-            resource = resource.with_tenant(tenant);
-        }
-        let context = runtime_iam_context(role, &principal, tenant.as_deref());
-        let policies = auth_store.effective_policies(&principal);
-        let policy_refs: Vec<&crate::auth::policies::Policy> =
-            policies.iter().map(AsRef::as_ref).collect();
-        let mut decisions = vec![crate::auth::policies::evaluate(
-            &policy_refs,
-            action_name,
-            &resource,
-            &context,
-        )];
+        let (tenant, principal) = (current_tenant(), caller_account(username));
+        let resource = scoped_res("collection", collection, tenant.as_deref());
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
+        let policies = auth.effective_policies(&principal);
+        let refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+        let mut decisions = vec![evaluate(&refs, action_name, &resource, &ctx)];
         let is_table = self
             .db()
             .collection_contract_arc(collection)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::TABLE
-            });
-        let mut table = crate::auth::policies::ResourceRef::new("table", collection);
-        if let Some(tenant) = tenant.as_deref() {
-            table = table.with_tenant(tenant);
+            .is_some_and(|c| c.declared_model == CollectionModel::TABLE);
+        let table = scoped_res("table", collection, tenant.as_deref());
+        let table_dec = evaluate(&refs, action_name, &table, &ctx);
+        if is_table || is_deny(&table_dec) {
+            decisions.push(table_dec);
         }
-        let table_decision =
-            crate::auth::policies::evaluate(&policy_refs, action_name, &table, &context);
-        if is_table || matches!(table_decision, crate::auth::policies::Decision::Deny { .. }) {
-            decisions.push(table_decision);
-        }
-        crate::bail_if!(decisions
-            .iter()
-            .any(|decision| matches!(decision, crate::auth::policies::Decision::Deny { .. })), Query, "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy");
-        if decisions.iter().any(|decision| {
-            matches!(
-                decision,
-                crate::auth::policies::Decision::Allow { .. }
-                    | crate::auth::policies::Decision::AdminBypass
-            )
-        }) || auth_store.check_policy_authz_with_role(
-            &principal,
-            action_name,
-            &resource,
-            &context,
-            role,
-        ) {
+        let deny_err = || {
+            RedDBError::Query(iam_denied(
+                &principal,
+                action_name,
+                "collection",
+                collection,
+            ))
+        };
+        crate::bail_if!(decisions.iter().any(is_deny), deny_err());
+        if decisions.iter().any(is_allow)
+            || auth.check_policy_authz_with_role(&principal, action_name, &resource, &ctx, role)
+        {
             Ok(())
         } else {
-            Err(crate::err!(Query, "principal=`{principal}` action=`{action_name}` resource=`collection:{collection}` denied by IAM policy"))
+            Err(deny_err())
         }
     }
 
     pub(in crate::runtime) fn validate_vault_table_access(
         &self,
-        expr: &reddb_rql::ast::QueryExpr,
+        expr: &QueryExpr,
     ) -> RedDBResult<()> {
-        use reddb_rql::ast::QueryExpr;
+        use QueryExpr as Q;
         let mut tables = Vec::new();
         collect_nested_read_tables(expr, &mut tables);
         if matches!(
             expr,
-            QueryExpr::Table(_)
-                | QueryExpr::Join(_)
-                | QueryExpr::Hybrid(_)
-                | QueryExpr::Vector(_)
-                | QueryExpr::Graph(_)
-                | QueryExpr::Path(_)
-                | QueryExpr::Insert(_)
-                | QueryExpr::Update(_)
-                | QueryExpr::Delete(_)
+            Q::Table(_)
+                | Q::Join(_)
+                | Q::Hybrid(_)
+                | Q::Vector(_)
+                | Q::Graph(_)
+                | Q::Path(_)
+                | Q::Insert(_)
+                | Q::Update(_)
+                | Q::Delete(_)
         ) {
             tables.extend(crate::runtime::impl_core::collect_table_refs(expr));
         }
+        let db = self.inner.db.snapshot();
         crate::bail_if!(
-            tables.iter().any(|table| {
-                self.inner
-                    .db
-                    .snapshot()
-                    .collection_contract_arc(table)
-                    .is_some_and(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::VAULT
-                    })
-            }),
+            tables.iter().any(|t| db
+                .collection_contract_arc(t)
+                .is_some_and(|c| c.declared_model == CollectionModel::VAULT)),
             RedDBError::query("access vault entries through $secrets or VAULT commands")
         );
         Ok(())
@@ -1614,7 +1525,7 @@ impl RedDBRuntime {
 
     pub fn import_dump_row(
         &self,
-        row: reddb_rql::ast::InsertQuery,
+        row: InsertQuery,
         own_expiry: bool,
     ) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
         struct Reset(Option<(String, bool)>);
@@ -1623,34 +1534,24 @@ impl RedDBRuntime {
                 DUMP_IMPORT.with(|slot| *slot.borrow_mut() = self.0.take());
             }
         }
-
         crate::bail_if!(
-            current_auth_identity().is_some()
-                || crate::runtime::execution_context::anonymous_request_active(),
+            current_auth_identity().is_some() || anonymous_request_active(),
             RedDBError::query("permission denied: only an offline restore can import dumped rows")
         );
-        let _reset =
-            Reset(DUMP_IMPORT.with(|slot| slot.replace(Some((row.table.clone(), own_expiry)))));
-        self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
+        let _reset = Reset(DUMP_IMPORT.with(|s| s.replace(Some((row.table.clone(), own_expiry)))));
+        self.execute_query_expr(QueryExpr::Insert(row))
     }
 
-    pub(crate) fn authorize_statement(&self, expr: &reddb_rql::ast::QueryExpr) -> RedDBResult<()> {
-        self.check_query_privilege(expr)
-            .map_err(|error| crate::err!(Query, "permission denied: {error}"))
+    pub(crate) fn authorize_statement(&self, expr: &QueryExpr) -> RedDBResult<()> {
+        self.check_query_privilege(expr).map_err(perm_denied)
     }
 
-    pub(crate) fn check_query_privilege(
-        &self,
-        expr: &reddb_rql::ast::QueryExpr,
-    ) -> Result<(), String> {
+    pub(crate) fn check_query_privilege(&self, expr: &QueryExpr) -> Result<(), String> {
         self.check_statement_privilege(expr)?;
         self.check_masked_columns(expr)
     }
 
-    pub(crate) fn check_plan_privilege(
-        &self,
-        expr: &reddb_rql::ast::QueryExpr,
-    ) -> Result<(), String> {
+    pub(crate) fn check_plan_privilege(&self, expr: &QueryExpr) -> Result<(), String> {
         self.check_query_privilege(expr)?;
         crate::bail_if!(
             checked_while_it_runs(expr) && !caller_is_platform_admin(),
@@ -1661,15 +1562,14 @@ impl RedDBRuntime {
 
     fn check_administrator_statement(
         &self,
-        auth_store: &crate::auth::store::AuthStore,
-        expr: &reddb_rql::ast::QueryExpr,
+        auth_store: &AuthStore,
+        expr: &QueryExpr,
     ) -> Result<(), String> {
         if caller_is_platform_admin() {
             return Ok(());
         }
-        let identity = current_auth_identity();
         crate::bail_if!(
-            identity.is_none() && needs_a_login(expr),
+            current_auth_identity().is_none() && needs_a_login(expr),
             "this needs a login".into()
         );
         crate::bail_if!(
@@ -1677,13 +1577,14 @@ impl RedDBRuntime {
             "this reaches beyond one tenant; only an administrator without a tenant can do it"
                 .into()
         );
-        crate::bail_if!(credential_tenant().is_some() && changes_a_group(expr), "groups belong to the whole server; only an administrator without a tenant can change who is in them"
-                    .into());
-        use reddb_rql::ast::{AlterOperation, QueryExpr};
+        crate::bail_if!(
+            credential_tenant().is_some() && changes_a_group(expr),
+            "groups belong to the whole server; only an administrator without a tenant can change who is in them".into()
+        );
         let Some((action, collections)) = changed_collections(expr) else {
             return match extended_collection(expr) {
-                Some((action, name)) => {
-                    self.check_guarded_change(auth_store, action, &[name], Change::Extends)
+                Some((a, name)) => {
+                    self.check_guarded_change(auth_store, a, &[name], Change::Extends)
                 }
                 None => Ok(()),
             };
@@ -1691,9 +1592,9 @@ impl RedDBRuntime {
         let change = match expr {
             QueryExpr::CreatePolicy(_) | QueryExpr::DropPolicy(_) => Change::RowPolicy,
             QueryExpr::AlterTable(q)
-                if q.operations.iter().any(|operation| {
+                if q.operations.iter().any(|op| {
                     matches!(
-                        operation,
+                        op,
                         AlterOperation::EnableRowLevelSecurity
                             | AlterOperation::DisableRowLevelSecurity
                             | AlterOperation::EnableTenancy { .. }
@@ -1710,7 +1611,7 @@ impl RedDBRuntime {
 
     pub(in crate::runtime) fn check_guarded_change(
         &self,
-        auth_store: &crate::auth::store::AuthStore,
+        auth_store: &AuthStore,
         action: &str,
         collections: &[&str],
         change: Change,
@@ -1718,25 +1619,27 @@ impl RedDBRuntime {
         if caller_is_platform_admin() {
             return Ok(());
         }
-        let identity = current_auth_identity();
-        let own_tenant = credential_tenant();
-        let db = self.db();
+        let (identity, own_tenant, db) = (current_auth_identity(), credential_tenant(), self.db());
         for &name in collections {
             let owner_of_view = || {
                 let store = db.store();
-                let views = crate::runtime::continuous_materialized_view::view_ownership(
+                crate::runtime::continuous_materialized_view::view_ownership(
                     store.as_ref(),
                     Some(&[name]),
-                );
-                views.ok()?.into_iter().find_map(|view| view.tenant)
+                )
+                .ok()?
+                .into_iter()
+                .find_map(|v| v.tenant)
             };
             let owner = own_tenant.as_ref().and_then(|_| {
                 crate::runtime::red_schema::collection_creator(&db, name)
                     .or_else(|| owner_of_view().map(Some))
             });
-            let recorded = owner.is_some();
-            let shared = own_tenant.is_some() && owner.flatten() != own_tenant;
-            let restricted = self.is_rls_enabled(name);
+            let (recorded, shared, restricted) = (
+                owner.is_some(),
+                own_tenant.is_some() && owner.flatten() != own_tenant,
+                self.is_rls_enabled(name),
+            );
             let exists = || {
                 db.store().get_collection(name).is_some()
                     || db.collection_contract_arc(name).is_some()
@@ -1752,21 +1655,16 @@ impl RedDBRuntime {
             }
             let allowed = auth_store.iam_authorization_enabled()
                 && identity.as_ref().is_some_and(|(username, role)| {
-                    let tenant = current_tenant();
-                    let mut resource =
-                        crate::auth::policies::ResourceRef::new("collection", name.to_string());
-                    if let Some(tenant) = &tenant {
-                        resource = resource.with_tenant(tenant.clone());
-                    }
-                    let user = caller_account(username);
-                    let context = runtime_iam_context(*role, &user, tenant.as_deref());
-                    auth_store.check_policy_authz(&user, action, &resource, &context)
+                    let (tenant, user) = (current_tenant(), caller_account(username));
+                    let res = scoped_res("collection", name, tenant.as_deref());
+                    let ctx = runtime_iam_context(*role, &user, tenant.as_deref());
+                    auth_store.check_policy_authz(&user, action, &res, &ctx)
                         && (!shared
                             || allowed_for_every_tenant(
                                 &auth_store.effective_policies(&user),
                                 action,
-                                &resource,
-                                &context,
+                                &res,
+                                &ctx,
                             ))
                 });
             if !allowed {
@@ -1786,46 +1684,43 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn check_statement_privilege(&self, expr: &reddb_rql::ast::QueryExpr) -> Result<(), String> {
-        use crate::auth::privileges::{Action, AuthzContext, Resource};
-        use reddb_rql::ast::{
-            ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, TreeCommand,
-        };
+    fn check_statement_privilege(&self, expr: &QueryExpr) -> Result<(), String> {
+        use QueryExpr as Q;
         let auth_store = self.inner.auth_store.read().clone();
         let identity = current_auth_identity();
         let table_refs = super::super::impl_core_result_cache_scopes::collect_table_refs(expr);
         crate::bail_if!(
             table_refs
                 .iter()
-                .any(|table| crate::runtime::impl_kv::is_retired_config_alias(table)),
+                .any(|t| crate::runtime::impl_kv::is_retired_config_alias(t)),
             crate::runtime::impl_kv::retired_config_alias_error().to_string()
         );
-        let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
+        let config_surface = matches!(expr, Q::ConfigCommand(_));
         let vault_surface = matches!(
             expr,
-            QueryExpr::KvCommand(
+            Q::KvCommand(
                 KvCommand::Reveal { .. }
                     | KvCommand::History { .. }
                     | KvCommand::Rotate { .. }
                     | KvCommand::Purge { .. }
                     | KvCommand::Put {
-                        model: crate::catalog::CollectionModel::VAULT,
+                        model: CollectionModel::VAULT,
                         ..
                     }
                     | KvCommand::Delete {
-                        model: crate::catalog::CollectionModel::VAULT,
+                        model: CollectionModel::VAULT,
                         ..
                     }
                     | KvCommand::Get {
-                        model: crate::catalog::CollectionModel::VAULT,
+                        model: CollectionModel::VAULT,
                         ..
                     }
                     | KvCommand::List {
-                        model: crate::catalog::CollectionModel::VAULT,
+                        model: CollectionModel::VAULT,
                         ..
                     }
                     | KvCommand::Watch {
-                        model: crate::catalog::CollectionModel::VAULT,
+                        model: CollectionModel::VAULT,
                         ..
                     }
             )
@@ -1833,12 +1728,10 @@ impl RedDBRuntime {
         if auth_store.is_some()
             && !config_surface
             && !caller_is_platform_admin()
-            && table_refs
-                .iter()
-                .any(|table| crate::runtime::impl_kv::is_red_config_name(table))
+            && table_refs.iter().any(|t| is_red_config_name(t))
         {
             let caller = match identity.as_ref() {
-                Some((username, role)) => format!("principal=`{username}` role=`{role:?}`"),
+                Some((u, r)) => format!("principal=`{u}` role=`{r:?}`"),
                 None => "an anonymous caller".to_string(),
             };
             return Err(format!(
@@ -1847,7 +1740,7 @@ impl RedDBRuntime {
         }
         crate::bail_if!(
             statement_write_targets(expr).into_iter().any(|name| {
-                crate::runtime::impl_ddl::is_system_schema_name(name)
+                is_system_schema_name(name)
                     && !crate::runtime::retention_sweeper::is_retention_delete(name)
                     && !self.importing_dump(name)
             }),
@@ -1857,7 +1750,7 @@ impl RedDBRuntime {
             let mut read = Vec::new();
             collect_nested_read_tables(expr, &mut read);
             for table in table_refs.iter().chain(&read) {
-                if !(crate::runtime::impl_kv::is_red_config_name(table)
+                if !(is_red_config_name(table)
                     || crate::runtime::red_schema::is_virtual_table(table)
                     || (vault_surface && table == "red.vault"))
                 {
@@ -1872,20 +1765,19 @@ impl RedDBRuntime {
                 .chain(statement_write_targets(expr))
                 .collect();
             self.check_view_tenant(&names)?;
-            let own_reads = match expr {
-                QueryExpr::Table(_)
-                | QueryExpr::Join(_)
-                | QueryExpr::Path(_)
-                | QueryExpr::Vector(_)
-                | QueryExpr::Hybrid(_)
-                | QueryExpr::SearchCommand(_)
-                | QueryExpr::Ask(_)
-                | QueryExpr::CreateView(_)
-                | QueryExpr::Update(_)
-                | QueryExpr::Delete(_) => true,
-                QueryExpr::Insert(insert) => insert.returning.is_some(),
-                _ => false,
-            };
+            let own_reads = matches!(
+                expr,
+                Q::Table(_)
+                    | Q::Join(_)
+                    | Q::Path(_)
+                    | Q::Vector(_)
+                    | Q::Hybrid(_)
+                    | Q::SearchCommand(_)
+                    | Q::Ask(_)
+                    | Q::CreateView(_)
+                    | Q::Update(_)
+                    | Q::Delete(_)
+            ) || matches!(expr, Q::Insert(i) if i.returning.is_some());
             let reads: Vec<&str> = own_reads
                 .then_some(&table_refs)
                 .into_iter()
@@ -1901,75 +1793,71 @@ impl RedDBRuntime {
                     || !auth_store
                         .as_ref()
                         .is_some_and(|s| s.iam_authorization_enabled())
-                    || !matches!(expr, QueryExpr::Insert(q)
-                    if VisitorInsert::permits(&q.table)
-                    && q.returning.is_none())),
+                    || !matches!(expr, Q::Insert(q) if VisitorInsert::permits(&q.table) && q.returning.is_none())),
             "visitor operation denied by IAM policy".into()
         );
         if let Some(auth_store) = &auth_store {
             self.check_administrator_statement(auth_store, expr)?;
         }
-        crate::bail_if!(auth_store.as_ref().is_some_and(|store| store.is_enabled())
-            && self.materializes_universal_source(expr), "a materialized view cannot read the universal source while authentication is enabled; name its collections"
-                    .into());
+        crate::bail_if!(
+            auth_store.as_ref().is_some_and(|s| s.is_enabled())
+                && self.materializes_universal_source(expr),
+            "a materialized view cannot read the universal source while authentication is enabled; name its collections".into()
+        );
         let (Some(auth_store), Some((username, role))) = (auth_store, identity) else {
             return Ok(());
         };
         let tenant = current_tenant();
-
         let principal_id = caller_account(&username);
         let ctx = AuthzContext::of(&principal_id, role);
-        let is_caller = |user: &reddb_rql::ast::PolicyUserRef| {
-            user.username == principal_id.username
-                && user.tenant.as_deref().or(tenant.as_deref()) == principal_id.tenant.as_deref()
+        let auth = StatementAuth {
+            rt: self,
+            st: &auth_store,
+            p: &principal_id,
+            r: role,
+            t: tenant.as_deref(),
+            u: &username,
         };
+        let is_caller = |u: &PolicyUserRef| {
+            u.username == principal_id.username
+                && u.tenant.as_deref().or(tenant.as_deref()) == principal_id.tenant.as_deref()
+        };
+        let admin_only = |what: &str| {
+            if role == Role::Admin {
+                Ok(())
+            } else {
+                Err(format!(
+                    "principal=`{username}` role=`{role:?}` cannot issue {what}"
+                ))
+            }
+        };
+
         let (action, resource) = match expr {
-            QueryExpr::Function(command) => {
-                use reddb_rql::stored_function::FunctionCommand;
-                match command.as_ref() {
-                    FunctionCommand::Call { name, .. } => {
-                        let (schema, name) = match name.split_once('.') {
-                            Some((schema, name)) => (Some(schema.to_string()), name.to_string()),
-                            None => (None, name.clone()),
-                        };
+            Q::Function(cmd) => {
+                use reddb_rql::stored_function::FunctionCommand as F;
+                match cmd.as_ref() {
+                    F::Call { name, .. } => {
+                        let (schema, name) =
+                            name.split_once('.').map_or((None, name.clone()), |(s, n)| {
+                                (Some(s.to_string()), n.to_string())
+                            });
                         (Action::Execute, Resource::Function { schema, name })
                     }
-                    FunctionCommand::Show { .. } => return Ok(()),
-                    FunctionCommand::Create {
+                    F::Show { .. } => return Ok(()),
+                    F::Create {
                         definition,
                         replace,
                     } => {
-                        return self.check_ddl_object_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            &username,
-                            if *replace { "alter" } else { "create" },
-                            "function",
-                            &definition.name,
-                            crate::auth::Role::Write,
-                        )
+                        let verb = if *replace { "alter" } else { "create" };
+                        return auth.ddl(verb, "function", &definition.name, Role::Write);
                     }
-                    FunctionCommand::Drop { name, .. } => {
-                        return self.check_ddl_object_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            &username,
-                            "drop",
-                            "function",
-                            name,
-                            crate::auth::Role::Write,
-                        )
-                    }
+                    F::Drop { name, .. } => return auth.ddl("drop", "function", name, Role::Write),
                 }
             }
-            QueryExpr::Table(t) if super::super::query_exec::table_query_is_storage_free(t) => {
+            Q::Table(t) if super::super::query_exec::table_query_is_storage_free(t) => {
                 return Ok(())
             }
-            QueryExpr::Table(t) => {
+            Q::Table(t) => {
                 let table = match &t.source {
                     Some(reddb_rql::ast::TableSource::Function { name, args, .. })
                         if name.eq_ignore_ascii_case("directed_path_edges") =>
@@ -1980,114 +1868,69 @@ impl RedDBRuntime {
                 };
                 (Action::Select, Resource::table_from_name(table))
             }
-            QueryExpr::RankOf(_) | QueryExpr::ApproxRankOf(_) | QueryExpr::RankRange(_) => {
+            Q::RankOf(_) | Q::ApproxRankOf(_) | Q::RankRange(_) | Q::Join(_) | Q::Ask { .. } => {
                 (Action::Select, Resource::Database)
             }
-            QueryExpr::QueueSelect(q) => {
-                return self.check_queue_op_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "queue:peek",
-                    &q.queue,
-                );
-            }
-            QueryExpr::QueueCommand(cmd) => {
-                use reddb_rql::ast::QueueCommand;
-                let (queue, action_verb) = match cmd {
-                    QueueCommand::Push { queue, .. } | QueueCommand::PushBatch { queue, .. } => {
+            Q::QueueSelect(q) => return auth.queue("queue:peek", &q.queue),
+            Q::QueueCommand(cmd) => {
+                use QueueCommand as QC;
+                let (queue, verb) = match cmd {
+                    QC::Push { queue, .. } | QC::PushBatch { queue, .. } => {
                         (queue.as_str(), "queue:enqueue")
                     }
-                    QueueCommand::Pop { queue, .. }
-                    | QueueCommand::GroupRead { queue, .. }
-                    | QueueCommand::Claim { queue, .. } => (queue.as_str(), "queue:read"),
-                    QueueCommand::Peek { queue, .. }
-                    | QueueCommand::Len { queue }
-                    | QueueCommand::Pending { queue, .. } => (queue.as_str(), "queue:peek"),
-                    QueueCommand::Ack { queue, .. }
-                    | QueueCommand::AckBatch { queue, .. }
-                    | QueueCommand::Extend { queue, .. }
-                    | QueueCommand::GroupSeek { queue, .. } => (queue.as_str(), "queue:ack"),
-                    QueueCommand::Nack {
+                    QC::Pop { queue, .. }
+                    | QC::GroupRead { queue, .. }
+                    | QC::Claim { queue, .. }
+                    | QC::GroupCreate { queue, .. } => (queue.as_str(), "queue:read"),
+                    QC::Peek { queue, .. } | QC::Len { queue } | QC::Pending { queue, .. } => {
+                        (queue.as_str(), "queue:peek")
+                    }
+                    QC::Ack { queue, .. }
+                    | QC::AckBatch { queue, .. }
+                    | QC::Extend { queue, .. }
+                    | QC::GroupSeek { queue, .. } => (queue.as_str(), "queue:ack"),
+                    QC::Nack {
                         queue, delay_ms, ..
-                    } => {
-                        let verb = if delay_ms.is_some() {
+                    } => (
+                        queue.as_str(),
+                        if delay_ms.is_some() {
                             "queue:retry"
                         } else {
                             "queue:nack"
-                        };
-                        (queue.as_str(), verb)
-                    }
-                    QueueCommand::Purge { queue } => (queue.as_str(), "queue:purge"),
-                    QueueCommand::GroupCreate { queue, .. } => (queue.as_str(), "queue:read"),
-                    QueueCommand::Move { source, .. } => (source.as_str(), "queue:dlq:move"),
+                        },
+                    ),
+                    QC::Purge { queue } => (queue.as_str(), "queue:purge"),
+                    QC::Move { source, .. } => (source.as_str(), "queue:dlq:move"),
                 };
-                if let QueueCommand::Move { destination, .. } = cmd {
-                    self.check_queue_op_privilege(
-                        &auth_store,
-                        &principal_id,
-                        role,
-                        tenant.as_deref(),
-                        "queue:enqueue",
-                        destination,
-                    )?;
+                if let QC::Move { destination, .. } = cmd {
+                    auth.queue("queue:enqueue", destination)?;
                 }
-                return self.check_queue_op_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    action_verb,
-                    queue,
-                );
+                return auth.queue(verb, queue);
             }
-            QueryExpr::StreamCommand(cmd) => {
-                use reddb_rql::ast::StreamCommand;
-                let (stream, required_role, action_verb) = match cmd {
-                    StreamCommand::Read {
+            Q::StreamCommand(cmd) => {
+                use StreamCommand as SC;
+                let (stream, min_role, verb) = match cmd {
+                    SC::Read {
                         stream,
                         group: None,
                         auto_commit: false,
                         ..
                     }
-                    | StreamCommand::GetOffset { stream, .. }
-                    | StreamCommand::Len { stream, .. } => {
-                        (stream.as_str(), crate::auth::Role::Read, "select")
-                    }
-                    StreamCommand::Append { stream, .. }
-                    | StreamCommand::AppendBatch { stream, .. }
-                    | StreamCommand::Read { stream, .. }
-                    | StreamCommand::CommitOffset { stream, .. }
-                    | StreamCommand::Seek { stream, .. }
-                    | StreamCommand::GroupCreate { stream, .. }
-                    | StreamCommand::GroupDrop { stream, .. } => {
-                        (stream.as_str(), crate::auth::Role::Write, "insert")
-                    }
-                    StreamCommand::Trim { stream, .. } => {
-                        (stream.as_str(), crate::auth::Role::Write, "delete")
-                    }
+                    | SC::GetOffset { stream, .. }
+                    | SC::Len { stream, .. } => (stream.as_str(), Role::Read, "select"),
+                    SC::Trim { stream, .. } => (stream.as_str(), Role::Write, "delete"),
+                    SC::Append { stream, .. }
+                    | SC::AppendBatch { stream, .. }
+                    | SC::Read { stream, .. }
+                    | SC::CommitOffset { stream, .. }
+                    | SC::Seek { stream, .. }
+                    | SC::GroupCreate { stream, .. }
+                    | SC::GroupDrop { stream, .. } => (stream.as_str(), Role::Write, "insert"),
                 };
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    action_verb,
-                    "collection",
-                    stream,
-                    required_role,
-                );
+                return auth.ddl(verb, "collection", stream, min_role);
             }
-            QueryExpr::Graph(g) => {
-                self.check_graph_op_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "graph:traverse",
-                )?;
+            Q::Graph(g) => {
+                auth.graph("graph:traverse")?;
                 if auth_store.iam_authorization_enabled() {
                     self.check_graph_property_projection_privilege(
                         &auth_store,
@@ -2096,51 +1939,29 @@ impl RedDBRuntime {
                         tenant.as_deref(),
                         g,
                     )?;
-                    return Ok(());
                 }
                 return Ok(());
             }
-            QueryExpr::Path(_) => {
-                return self.check_graph_op_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "graph:traverse",
-                );
-            }
-            QueryExpr::GraphCommand(cmd) => {
-                use reddb_rql::ast::GraphCommand;
-                let action_verb = match cmd {
-                    GraphCommand::Properties { .. } => "graph:read",
-                    GraphCommand::Neighborhood { .. }
-                    | GraphCommand::Traverse { .. }
-                    | GraphCommand::ShortestPath { .. } => "graph:traverse",
-                    GraphCommand::Centrality { .. }
-                    | GraphCommand::Community { .. }
-                    | GraphCommand::Components { .. }
-                    | GraphCommand::Cycles { .. }
-                    | GraphCommand::Clustering
-                    | GraphCommand::TopologicalSort => "graph:algorithm:run",
+            Q::Path(_) => return auth.graph("graph:traverse"),
+            Q::GraphCommand(cmd) => {
+                use GraphCommand as GC;
+                let verb = match cmd {
+                    GC::Properties { .. } => "graph:read",
+                    GC::Neighborhood { .. } | GC::Traverse { .. } | GC::ShortestPath { .. } => {
+                        "graph:traverse"
+                    }
+                    GC::Centrality { .. }
+                    | GC::Community { .. }
+                    | GC::Components { .. }
+                    | GC::Cycles { .. }
+                    | GC::Clustering
+                    | GC::TopologicalSort => "graph:algorithm:run",
                 };
-                return self.check_graph_op_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    action_verb,
-                );
+                return auth.graph(verb);
             }
-            QueryExpr::Vector(v) => {
+            Q::Vector(v) => {
                 if auth_store.iam_authorization_enabled() {
-                    self.check_vector_op_privilege(
-                        &auth_store,
-                        &principal_id,
-                        role,
-                        tenant.as_deref(),
-                        "vector:search",
-                        &v.collection,
-                    )?;
+                    auth.vector(&v.collection)?;
                     self.check_table_like_column_projection_privilege(
                         &auth_store,
                         &principal_id,
@@ -2149,787 +1970,159 @@ impl RedDBRuntime {
                         &v.collection,
                         &["content".to_string()],
                     )?;
-                    return Ok(());
                 }
                 return Ok(());
             }
-            QueryExpr::SearchCommand(cmd) => {
-                use reddb_rql::ast::SearchCommand;
-                if let Some((collection, column)) = spatial_target(cmd) {
-                    self.check_spatial_search(collection, column)
+            Q::SearchCommand(cmd) => {
+                if let Some((col, column)) = spatial_target(cmd) {
+                    self.check_spatial_search(col, column)
                         .map_err(gate_reason)?;
-                    return match auth_store.iam_authorization_enabled() {
-                        true => Ok(()),
-                        false => auth_store
-                            .check_grant(
-                                &ctx,
-                                Action::Select,
-                                &Resource::table_from_name(collection),
-                            )
-                            .map_err(|error| error.to_string()),
+                    return if auth_store.iam_authorization_enabled() {
+                        Ok(())
+                    } else {
+                        auth_store
+                            .check_grant(&ctx, Action::Select, &Resource::table_from_name(col))
+                            .map_err(|e| e.to_string())
                     };
                 }
                 if auth_store.iam_authorization_enabled() {
-                    let collection = match cmd {
-                        SearchCommand::Similar { collection, .. }
-                        | SearchCommand::Hybrid { collection, .. } => Some(collection.as_str()),
-                        _ => None,
-                    };
-                    if let Some(c) = collection {
-                        self.check_vector_op_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            "vector:search",
-                            c,
-                        )?;
-                        return Ok(());
+                    if let SearchCommand::Similar { collection, .. }
+                    | SearchCommand::Hybrid { collection, .. } = cmd
+                    {
+                        auth.vector(collection)?;
                     }
                 }
                 return Ok(());
             }
-            QueryExpr::Hybrid(h) => {
+            Q::Hybrid(h) => {
                 self.check_query_privilege(&h.structured)?;
                 if auth_store.iam_authorization_enabled() {
-                    self.check_vector_op_privilege(
-                        &auth_store,
-                        &principal_id,
-                        role,
-                        tenant.as_deref(),
-                        "vector:search",
-                        &h.vector.collection,
-                    )?;
-                    return Ok(());
+                    auth.vector(&h.vector.collection)?;
                 }
                 return Ok(());
             }
-            QueryExpr::Insert(i) => {
+            Q::Insert(i) => {
                 self.check_upsert_privilege(i, auth_store.iam_authorization_enabled())?;
                 (Action::Insert, Resource::table_from_name(&i.table))
             }
-            QueryExpr::Update(u) => (Action::Update, Resource::table_from_name(&u.table)),
-            QueryExpr::Delete(d) => (Action::Delete, Resource::table_from_name(&d.table)),
-            QueryExpr::Join(_) => (Action::Select, Resource::Database),
-            QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_) => {
-                return if role == crate::auth::Role::Admin {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "principal=`{}` role=`{:?}` cannot issue ACL/auth DDL",
-                        username, role
-                    ))
-                };
+            Q::Update(u) => (Action::Update, Resource::table_from_name(&u.table)),
+            Q::Delete(d) => (Action::Delete, Resource::table_from_name(&d.table)),
+            Q::Grant(_) | Q::Revoke(_) | Q::AlterUser(_) | Q::CreateUser(_) => {
+                return admin_only("ACL/auth DDL")
             }
-            QueryExpr::CreateIamPolicy { id, .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:put",
-                    "policy",
-                    id,
-                );
+            Q::CreateIamPolicy { id, .. } => return auth.policy("policy:put", id),
+            Q::DropIamPolicy { id } => return auth.policy("policy:drop", id),
+            Q::AttachPolicy { policy_id, .. } => return auth.policy("policy:attach", policy_id),
+            Q::DetachPolicy { policy_id, .. } => return auth.policy("policy:detach", policy_id),
+            Q::ShowPolicies { filter }
+                if role == Role::Admin
+                    || matches!(filter, Some(PolicyPrincipalRef::User(u)) if is_caller(u)) =>
+            {
+                return Ok(())
             }
-            QueryExpr::DropIamPolicy { id } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:drop",
-                    "policy",
-                    id,
-                );
+            Q::ShowEffectivePermissions { user, .. } if role == Role::Admin || is_caller(user) => {
+                return Ok(())
             }
-            QueryExpr::AttachPolicy { policy_id, .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:attach",
-                    "policy",
-                    policy_id,
-                );
-            }
-            QueryExpr::DetachPolicy { policy_id, .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:detach",
-                    "policy",
-                    policy_id,
-                );
-            }
-            QueryExpr::ShowPolicies { filter } => {
-                if role == crate::auth::Role::Admin {
-                    return Ok(());
-                }
-                let self_only = matches!(
-                    filter,
-                    Some(reddb_rql::ast::PolicyPrincipalRef::User(user)) if is_caller(user)
-                );
-                if self_only {
-                    return Ok(());
-                }
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
-            }
-            QueryExpr::ShowEffectivePermissions { user, .. } => {
-                if role == crate::auth::Role::Admin {
-                    return Ok(());
-                }
-                if is_caller(user) {
-                    return Ok(());
-                }
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
-            }
-            QueryExpr::SimulatePolicy { .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
-            }
-            QueryExpr::LintPolicy { .. } => {
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    "policy:simulate",
-                    "policy",
-                    "*",
-                );
-            }
-            QueryExpr::MigratePolicyMode { dry_run, .. } => {
-                let action = if *dry_run {
+            Q::ShowPolicies { .. }
+            | Q::ShowEffectivePermissions { .. }
+            | Q::SimulatePolicy { .. }
+            | Q::LintPolicy { .. } => return auth.policy("policy:simulate", "*"),
+            Q::MigratePolicyMode { dry_run, .. } => {
+                let act = if *dry_run {
                     "policy:simulate"
                 } else {
                     "policy:put"
                 };
-                return self.check_policy_management_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    action,
-                    "policy",
-                    "*",
-                );
+                return auth.policy(act, "*");
             }
-            QueryExpr::DropTable(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropGraph(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropVector(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropDocument(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropKv(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::DropCollection(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    &q.name,
-                );
-            }
-            QueryExpr::Truncate(q) => {
-                return self.check_ddl_collection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "truncate",
-                    &q.name,
-                );
-            }
-            QueryExpr::CreateTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateCollection(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateVector(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::AlterTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateIndex(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropIndex(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateSchema(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::DropSchema(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::CreateSequence(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropSequence(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateView(q) => {
+            Q::DropTable(q) => return auth.ddl_col("drop", &q.name),
+            Q::DropGraph(q) => return auth.ddl_col("drop", &q.name),
+            Q::DropVector(q) => return auth.ddl_col("drop", &q.name),
+            Q::DropDocument(q) => return auth.ddl_col("drop", &q.name),
+            Q::DropKv(q) => return auth.ddl_col("drop", &q.name),
+            Q::DropCollection(q) => return auth.ddl_col("drop", &q.name),
+            Q::Truncate(q) => return auth.ddl_col("truncate", &q.name),
+            Q::CreateTable(q) => return auth.ddl_col("create", &q.name),
+            Q::CreateCollection(q) => return auth.ddl_col("create", &q.name),
+            Q::CreateVector(q) => return auth.ddl_col("create", &q.name),
+            Q::AlterTable(q) => return auth.ddl_col("alter", &q.name),
+            Q::CreateIndex(q) => return auth.ddl_col("create", &q.table),
+            Q::DropIndex(q) => return auth.ddl_col("drop", &q.table),
+            Q::CreateSchema(q) => return auth.schema_admin(&q.name),
+            Q::DropSchema(q) => return auth.schema_admin(&q.name),
+            Q::CreateSequence(q) => return auth.ddl_col("create", &q.name),
+            Q::DropSequence(q) => return auth.ddl_col("drop", &q.name),
+            Q::CreateView(q) => {
                 if q.materialized {
                     let body = self
                         .rewrite_view_refs((*q.query).clone())
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|e| e.to_string())?;
                     self.check_query_privilege(&body)?;
                 }
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
+                return auth.ddl_col("create", &q.name);
             }
-            QueryExpr::DropView(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::RefreshMaterializedView(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreatePolicy(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropPolicy(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.table,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateServer(_) | QueryExpr::DropServer(_)
-                if !caller_is_platform_admin() =>
-            {
+            Q::DropView(q) => return auth.ddl_col("drop", &q.name),
+            Q::RefreshMaterializedView(q) => return auth.ddl_col("alter", &q.name),
+            Q::CreatePolicy(q) => return auth.ddl_col("create", &q.table),
+            Q::DropPolicy(q) => return auth.ddl_col("drop", &q.table),
+            Q::CreateServer(_) | Q::DropServer(_) if !caller_is_platform_admin() => {
                 return Err(format!(
                     "principal=`{username}` role=`{role:?}` cannot create or drop a foreign server: only a platform administrator can"
                 ));
             }
-            QueryExpr::CreateServer(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::DropServer(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:admin",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Admin,
-                );
-            }
-            QueryExpr::CreateForeignTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:write",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropForeignTable(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:write",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateTimeSeries(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateMetric(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.path,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::AlterMetric(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.path,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateSlo(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.path,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropTimeSeries(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateQueue(q) => {
+            Q::CreateServer(q) => return auth.schema_admin(&q.name),
+            Q::DropServer(q) => return auth.schema_admin(&q.name),
+            Q::CreateForeignTable(q) => return auth.schema_write(&q.name),
+            Q::DropForeignTable(q) => return auth.schema_write(&q.name),
+            Q::CreateTimeSeries(q) => return auth.ddl_col("create", &q.name),
+            Q::CreateMetric(q) => return auth.ddl_col("create", &q.path),
+            Q::AlterMetric(q) => return auth.ddl_col("alter", &q.path),
+            Q::CreateSlo(q) => return auth.ddl_col("create", &q.path),
+            Q::DropTimeSeries(q) => return auth.ddl_col("drop", &q.name),
+            Q::CreateQueue(q) => {
                 let exists = self.db().store().get_collection(&q.name).is_some();
                 if let Some(dlq) = q.dlq.as_ref().filter(|_| !exists) {
-                    self.check_dead_letter_queue(
-                        &auth_store,
-                        &principal_id,
-                        role,
-                        tenant.as_deref(),
-                        &username,
-                        dlq,
-                    )?;
+                    auth.dlq(dlq)?;
                 }
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
+                return auth.ddl_col("create", &q.name);
             }
-            QueryExpr::AlterQueue(q) => {
+            Q::AlterQueue(q) => {
                 if let Some(dlq) = &q.dlq {
-                    self.check_dead_letter_queue(
-                        &auth_store,
-                        &principal_id,
-                        role,
-                        tenant.as_deref(),
-                        &username,
-                        dlq,
-                    )?;
+                    auth.dlq(dlq)?;
                 }
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
+                return auth.ddl_col("alter", &q.name);
             }
-            QueryExpr::DropQueue(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
+            Q::DropQueue(q) => return auth.ddl_col("drop", &q.name),
+            Q::CreateStream(s) => return auth.ddl_col("create", &s.name),
+            Q::AlterStream(s) => return auth.ddl_col("alter", &s.name),
+            Q::DropStream(s) => return auth.ddl_col("drop", &s.name),
+            Q::CreateTree(q) => return auth.ddl_col("create", &q.collection),
+            Q::DropTree(q) => return auth.ddl_col("drop", &q.collection),
+            Q::CreateMigration(q) => return auth.schema_write(&q.name),
+            Q::ApplyMigration(_) | Q::RollbackMigration(_) => {
+                return admin_only("APPLY/ROLLBACK MIGRATION")
             }
-            QueryExpr::CreateStream(s) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &s.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::AlterStream(s) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "alter",
-                    "collection",
-                    &s.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropStream(s) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &s.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateTree(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "create",
-                    "collection",
-                    &q.collection,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::DropTree(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "drop",
-                    "collection",
-                    &q.collection,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::CreateMigration(q) => {
-                return self.check_ddl_object_privilege(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    tenant.as_deref(),
-                    &username,
-                    "schema:write",
-                    "schema",
-                    &q.name,
-                    crate::auth::Role::Write,
-                );
-            }
-            QueryExpr::ApplyMigration(_) | QueryExpr::RollbackMigration(_) => {
-                return if role == crate::auth::Role::Admin {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "principal=`{}` role=`{:?}` cannot issue APPLY/ROLLBACK MIGRATION",
-                        username, role
-                    ))
-                };
-            }
-            QueryExpr::ExplainMigration(_) => {
+            Q::ExplainMigration(_) => {
                 return check_system_catalog_access(
                     crate::application::migration_collections::MIGRATIONS,
                     false,
                 );
             }
-            QueryExpr::Explain(explain) => return self.check_query_privilege(&explain.inner),
-            QueryExpr::ExplainAlter(explain) => (
-                Action::Select,
-                Resource::table_from_name(&explain.target.name),
-            ),
-            QueryExpr::Ask { .. } => (Action::Select, Resource::Database),
-            QueryExpr::Scrub { .. }
-            | QueryExpr::MaintenanceCommand { .. }
-            | QueryExpr::EventsBackfill { .. }
-            | QueryExpr::ForkStore { .. }
-            | QueryExpr::PromoteFork { .. }
-            | QueryExpr::DropFork { .. } => {
-                return require_role_tier(
-                    &username,
-                    role,
-                    crate::auth::Role::Admin,
-                    statement_family(expr),
-                );
+            Q::Explain(e) => return self.check_query_privilege(&e.inner),
+            Q::ExplainAlter(e) => (Action::Select, Resource::table_from_name(&e.target.name)),
+            Q::Scrub { .. }
+            | Q::MaintenanceCommand { .. }
+            | Q::EventsBackfill { .. }
+            | Q::ForkStore { .. }
+            | Q::PromoteFork { .. }
+            | Q::DropFork { .. } => {
+                return require_role_tier(&username, role, Role::Admin, statement_family(expr))
             }
-            QueryExpr::CreateVcsRef { .. } | QueryExpr::DropVcsRef { .. } => {
-                return require_role_tier(
-                    &username,
-                    role,
-                    crate::auth::Role::Write,
-                    statement_family(expr),
-                );
+            Q::CreateVcsRef { .. } | Q::DropVcsRef { .. } => {
+                return require_role_tier(&username, role, Role::Write, statement_family(expr))
             }
-            QueryExpr::TreeCommand(cmd) => {
-                use reddb_rql::ast::PolicyAction;
-                let (action, collection) = match cmd {
+            Q::TreeCommand(cmd) => {
+                let (act, col) = match cmd {
                     TreeCommand::Insert { collection, .. } => (PolicyAction::Insert, collection),
                     TreeCommand::Move { collection, .. }
                     | TreeCommand::Rebalance { collection, .. } => {
@@ -2939,51 +2132,24 @@ impl RedDBRuntime {
                     TreeCommand::Validate { collection, .. } => (PolicyAction::Select, collection),
                 };
                 return self
-                    .check_collection_privilege(action, collection)
-                    .map_err(|error| match error {
-                        RedDBError::Query(message) => message,
+                    .check_collection_privilege(act, col)
+                    .map_err(|e| match e {
+                        RedDBError::Query(m) => m,
                         other => other.to_string(),
                     });
             }
-            QueryExpr::ProbabilisticCommand(cmd) => {
+            Q::ProbabilisticCommand(cmd) => {
                 use ProbabilisticCommand as P;
-                let (action, name, sources): (Action, &String, &[String]) = match cmd {
+                let (act, name, sources): (Action, &String, &[String]) = match cmd {
                     P::CreateHll { name, .. }
                     | P::CreateSketch { name, .. }
-                    | P::CreateFilter { name, .. } => {
-                        return self.check_ddl_collection_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            &username,
-                            "create",
-                            name,
-                        )
-                    }
+                    | P::CreateFilter { name, .. } => return auth.ddl_col("create", name),
                     P::DropHll { name, .. }
                     | P::DropSketch { name, .. }
-                    | P::DropFilter { name, .. } => {
-                        return self.check_ddl_collection_privilege(
-                            &auth_store,
-                            &principal_id,
-                            role,
-                            tenant.as_deref(),
-                            &username,
-                            "drop",
-                            name,
-                        )
-                    }
+                    | P::DropFilter { name, .. } => return auth.ddl_col("drop", name),
                     P::HllCount { names } => {
                         for name in names {
-                            self.check_keyed_privilege(
-                                &auth_store,
-                                &ctx,
-                                Action::Select,
-                                name,
-                                None,
-                                true,
-                            )?;
+                            auth.keyed(&ctx, Action::Select, name, None, true)?;
                         }
                         return Ok(());
                     }
@@ -3001,275 +2167,157 @@ impl RedDBRuntime {
                     }
                     P::FilterDelete { name, .. } => (Action::Delete, name, &[]),
                 };
-                if action != Action::Select {
+                if act != Action::Select {
                     require_role_tier(
                         &username,
                         role,
-                        crate::auth::Role::Write,
+                        Role::Write,
                         "probabilistic structure command",
                     )?;
                 }
-                for source in sources {
-                    self.check_keyed_privilege(
-                        &auth_store,
-                        &ctx,
-                        Action::Select,
-                        source,
-                        None,
-                        true,
-                    )?;
+                for src in sources {
+                    auth.keyed(&ctx, Action::Select, src, None, true)?;
                 }
-                return self.check_keyed_privilege(&auth_store, &ctx, action, name, None, true);
+                return auth.keyed(&ctx, act, name, None, true);
             }
-            QueryExpr::KvCommand(cmd) => {
-                use crate::catalog::CollectionModel;
+            Q::KvCommand(cmd) => {
+                use KvCommand as K;
                 if matches!(
                     cmd,
-                    KvCommand::Put { .. }
-                        | KvCommand::InvalidateTags { .. }
-                        | KvCommand::Rotate { .. }
+                    K::Put { .. } | K::InvalidateTags { .. } | K::Rotate { .. }
                 ) {
-                    require_role_tier(&username, role, crate::auth::Role::Write, "KV command")?;
+                    require_role_tier(&username, role, Role::Write, "KV command")?;
                 }
-                let (action, collection) = match cmd {
-                    KvCommand::Reveal { .. }
-                    | KvCommand::Rotate { .. }
-                    | KvCommand::History { .. }
-                    | KvCommand::Purge { .. } => return Ok(()),
-                    KvCommand::Put { model, .. }
-                    | KvCommand::Get { model, .. }
-                    | KvCommand::List { model, .. }
-                    | KvCommand::Watch { model, .. }
-                    | KvCommand::Delete { model, .. }
-                    | KvCommand::Incr { model, .. }
-                    | KvCommand::Cas { model, .. }
+                let (act, col) = match cmd {
+                    K::Reveal { .. } | K::Rotate { .. } | K::History { .. } | K::Purge { .. } => {
+                        return Ok(())
+                    }
+                    K::Put { model, .. }
+                    | K::Get { model, .. }
+                    | K::List { model, .. }
+                    | K::Watch { model, .. }
+                    | K::Delete { model, .. }
+                    | K::Incr { model, .. }
+                    | K::Cas { model, .. }
                         if *model == CollectionModel::VAULT =>
                     {
                         return Ok(())
                     }
-                    KvCommand::Get { collection, .. }
-                    | KvCommand::List { collection, .. }
-                    | KvCommand::Watch { collection, .. } => (Action::Select, collection),
-                    KvCommand::Put { collection, .. } => (Action::Insert, collection),
-                    KvCommand::Incr { collection, .. } | KvCommand::Cas { collection, .. } => {
+                    K::Get { collection, .. }
+                    | K::List { collection, .. }
+                    | K::Watch { collection, .. } => (Action::Select, collection),
+                    K::Put { collection, .. } => (Action::Insert, collection),
+                    K::Incr { collection, .. } | K::Cas { collection, .. } => {
                         (Action::Update, collection)
                     }
-                    KvCommand::Delete { collection, .. }
-                    | KvCommand::InvalidateTags { collection, .. } => (Action::Delete, collection),
+                    K::Delete { collection, .. } | K::InvalidateTags { collection, .. } => {
+                        (Action::Delete, collection)
+                    }
                 };
                 if matches!(
                     cmd,
-                    KvCommand::Put {
+                    K::Put {
                         if_not_exists: false,
                         ..
                     }
                 ) {
-                    self.check_keyed_privilege(
-                        &auth_store,
-                        &ctx,
-                        Action::Update,
-                        collection,
-                        None,
-                        false,
-                    )?;
+                    auth.keyed(&ctx, Action::Update, col, None, false)?;
                 }
-                return self.check_keyed_privilege(
-                    &auth_store,
-                    &ctx,
-                    action,
-                    collection,
-                    None,
-                    action == Action::Select,
-                );
+                return auth.keyed(&ctx, act, col, None, act == Action::Select);
             }
-            QueryExpr::ConfigCommand(cmd) => {
-                if matches!(
-                    cmd,
-                    ConfigCommand::Put { .. } | ConfigCommand::Rotate { .. }
-                ) {
-                    require_role_tier(&username, role, crate::auth::Role::Write, "config command")?;
+            Q::ConfigCommand(cmd) => {
+                use ConfigCommand as C;
+                if matches!(cmd, C::Put { .. } | C::Rotate { .. }) {
+                    require_role_tier(&username, role, Role::Write, "config command")?;
                 }
-                let (action, collection, key) = match cmd {
-                    ConfigCommand::Get { collection, key }
-                    | ConfigCommand::Resolve { collection, key }
-                    | ConfigCommand::History { collection, key }
-                    | ConfigCommand::Watch {
+                let (act, col, key) = match cmd {
+                    C::Get { collection, key }
+                    | C::Resolve { collection, key }
+                    | C::History { collection, key }
+                    | C::Watch {
                         collection, key, ..
                     } => (Action::Select, collection, Some(key)),
-                    ConfigCommand::List { collection, .. } => (Action::Select, collection, None),
-                    ConfigCommand::Put { collection, .. } => (Action::Insert, collection, None),
-                    ConfigCommand::Rotate { collection, .. } => (Action::Update, collection, None),
-                    ConfigCommand::Delete { collection, .. } => (Action::Delete, collection, None),
-                    ConfigCommand::InvalidVolatileOperation { .. } => return Ok(()),
+                    C::List { collection, .. } => (Action::Select, collection, None),
+                    C::Put { collection, .. } => (Action::Insert, collection, None),
+                    C::Rotate { collection, .. } => (Action::Update, collection, None),
+                    C::Delete { collection, .. } => (Action::Delete, collection, None),
+                    C::InvalidVolatileOperation { .. } => return Ok(()),
                 };
-                if crate::runtime::impl_kv::is_red_config_name(collection) {
+                if is_red_config_name(col) {
                     return Ok(());
                 }
-                if matches!(cmd, ConfigCommand::Put { .. }) {
-                    self.check_keyed_privilege(
-                        &auth_store,
-                        &ctx,
-                        Action::Update,
-                        collection,
-                        None,
-                        false,
-                    )?;
+                if matches!(cmd, C::Put { .. }) {
+                    auth.keyed(&ctx, Action::Update, col, None, false)?;
                 }
-                return self.check_keyed_privilege(
-                    &auth_store,
+                return auth.keyed(
                     &ctx,
-                    action,
-                    collection,
-                    key.map(|key| ("config:read", config_entry_resource(collection, key))),
+                    act,
+                    col,
+                    key.map(|k| ("config:read", config_entry_resource(col, k))),
                     key.is_some(),
                 );
             }
-            QueryExpr::EventsBackfillStatus { .. }
-            | QueryExpr::ShowTenant
-            | QueryExpr::TransactionControl { .. } => return Ok(()),
-            QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::SetTenant { .. }
-            | QueryExpr::CopyFrom { .. }
-            | QueryExpr::VcsCommand { .. } => return Ok(()),
+            Q::EventsBackfillStatus { .. }
+            | Q::ShowTenant
+            | Q::TransactionControl { .. }
+            | Q::SetConfig { .. }
+            | Q::ShowConfig { .. }
+            | Q::SetSecret { .. }
+            | Q::DeleteSecret { .. }
+            | Q::ShowSecrets { .. }
+            | Q::SetKv { .. }
+            | Q::DeleteKv { .. }
+            | Q::SetTenant { .. }
+            | Q::CopyFrom { .. }
+            | Q::VcsCommand { .. } => return Ok(()),
         };
+
         let mut nested_tables = Vec::new();
         collect_nested_read_tables(expr, &mut nested_tables);
         for table in nested_tables {
-            let nested_resource = Resource::table_from_name(&table);
+            let nested = Resource::table_from_name(&table);
             if auth_store.iam_authorization_enabled() {
-                let iam_action = legacy_action_to_iam(Action::Select);
-                let iam_resource = legacy_resource_to_iam(&nested_resource, tenant.as_deref());
-                let iam_ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
-                crate::bail_if!(
-                    denied_under_other_name(
-                        &auth_store,
-                        &principal_id,
-                        role,
-                        iam_action,
-                        &iam_resource,
-                    ) || !auth_store.check_policy_authz_with_role(
-                        &principal_id,
-                        iam_action,
-                        &iam_resource,
-                        &iam_ctx,
-                        role,
-                    ),
-                    format!(
-                        "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
-                        username, iam_action, iam_resource.kind, iam_resource.name
-                    )
-                );
+                auth.check_iam_legacy(Action::Select, &nested)?;
             } else {
                 auth_store
-                    .check_grant(&ctx, Action::Select, &nested_resource)
+                    .check_grant(&ctx, Action::Select, &nested)
                     .map_err(|e| e.to_string())?;
             }
         }
-        if matches!(expr, QueryExpr::Table(t) if t.table.starts_with("__subq_")) {
+        if matches!(expr, Q::Table(t) if t.table.starts_with("__subq_")) {
             return Ok(());
         }
-
-        if auth_store.iam_authorization_enabled() {
-            let iam_action = legacy_action_to_iam(action);
-            let iam_resource = legacy_resource_to_iam(&resource, tenant.as_deref());
-            let iam_ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
-            crate::bail_if!(
-                denied_under_other_name(
-                    &auth_store,
-                    &principal_id,
-                    role,
-                    iam_action,
-                    &iam_resource
-                ) || !auth_store.check_policy_authz_with_role(
-                    &principal_id,
-                    iam_action,
-                    &iam_resource,
-                    &iam_ctx,
-                    role,
-                ),
-                format!(
-                    "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
-                    username, iam_action, iam_resource.kind, iam_resource.name
-                )
-            );
-
-            if let QueryExpr::Table(table) = expr {
-                self.check_table_column_projection_privilege(
-                    &auth_store,
-                    &principal_id,
-                    &iam_ctx,
-                    table,
-                )?;
-            }
-
-            self.check_write_read_columns(expr).map_err(gate_reason)?;
-
-            if let QueryExpr::Update(update) = expr {
-                let columns = update_set_target_columns(update);
-                if !columns.is_empty() {
-                    let request = column_access_request_for_table_update(&update.table, columns);
-                    let outcome =
-                        auth_store.check_column_projection_authz(&principal_id, &request, &iam_ctx);
-                    if let Some(denied) = outcome.first_denied_column() {
-                        return Err(format!(
-                            "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM column policy",
-                            username, iam_action, denied.resource.kind, denied.resource.name
-                        ));
-                    }
-                    crate::bail_if!(
-                        !outcome.allowed(),
-                        format!(
-                            "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
-                            username,
-                            iam_action,
-                            outcome.table_resource.kind,
-                            outcome.table_resource.name
-                        )
-                    );
-                    self.check_update_fields(update).map_err(gate_reason)?;
-                }
-
-                if let Some(columns) = update_returning_columns_for_policy(self, update) {
-                    let request = column_access_request_for_table_select(&update.table, columns);
-                    let outcome =
-                        auth_store.check_column_projection_authz(&principal_id, &request, &iam_ctx);
-                    if let Some(denied) = outcome.first_denied_column() {
-                        return Err(format!(
-                            "principal=`{}` action=`select` resource=`{}:{}` denied by IAM column policy",
-                            username, denied.resource.kind, denied.resource.name
-                        ));
-                    }
-                    crate::bail_if!(
-                        !outcome.allowed(),
-                        format!(
-                            "principal=`{}` action=`select` resource=`{}:{}` denied by IAM policy",
-                            username, outcome.table_resource.kind, outcome.table_resource.name
-                        )
-                    );
-                }
-            }
-
-            Ok(())
-        } else {
-            auth_store
+        if !auth_store.iam_authorization_enabled() {
+            return auth_store
                 .check_grant(&ctx, action, &resource)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
         }
+        let (iam_action, iam_ctx) = auth.check_iam_legacy(action, &resource)?;
+        if let Q::Table(table) = expr {
+            self.check_table_column_projection_privilege(
+                &auth_store,
+                &principal_id,
+                &iam_ctx,
+                table,
+            )?;
+        }
+        self.check_write_read_columns(expr).map_err(gate_reason)?;
+        if let Q::Update(update) = expr {
+            let columns = update_set_target_columns(update);
+            if !columns.is_empty() {
+                let req = column_access_request_for_table_update(&update.table, columns);
+                auth.check_cols(iam_action, req, &iam_ctx)?;
+                self.check_update_fields(update).map_err(gate_reason)?;
+            }
+            if let Some(columns) = update_returning_columns_for_policy(self, update) {
+                let req = column_access_request_for_table_select(&update.table, columns);
+                auth.check_cols("select", req, &iam_ctx)?;
+            }
+        }
+        Ok(())
     }
 
-    fn check_upsert_privilege(
-        &self,
-        insert: &reddb_rql::ast::InsertQuery,
-        iam: bool,
-    ) -> Result<(), String> {
-        use reddb_rql::ast::{QueryExpr, ReturningItem};
-
+    fn check_upsert_privilege(&self, insert: &InsertQuery, iam: bool) -> Result<(), String> {
         let Some(update) = update_of_upsert(insert) else {
             return Ok(());
         };
@@ -3280,59 +2328,55 @@ impl RedDBRuntime {
         let columns = returning
             .iter()
             .filter_map(|item| match item {
-                ReturningItem::Column(column) => Some(column.clone()),
-                ReturningItem::All => None,
+                reddb_rql::ast::ReturningItem::Column(c) => Some(c.clone()),
+                reddb_rql::ast::ReturningItem::All => None,
             })
             .collect();
         self.check_insert_conflict_select_columns(&insert.table, columns)
-            .map_err(|error| error.to_string())
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn check_table_column_projection_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
         ctx: &EvalContext,
-        table: &reddb_rql::ast::TableQuery,
+        table: &TableQuery,
     ) -> Result<(), String> {
-        use crate::auth::{ColumnAccessRequest, ColumnDecisionEffect};
-
-        let mut columns: BTreeSet<String> = requested_table_columns_for_policy(table)
+        let mut cols: BTreeSet<String> = requested_table_columns_for_policy(table)
             .into_iter()
             .collect();
-        if columns.is_empty() {
+        if cols.is_empty() {
             return Ok(());
         }
-        let whole = columns.take("*");
-        self.check_denied_columns(&table.table, table.alias.as_deref(), &columns, false, &[])
+        let whole = cols.take("*");
+        self.check_denied_columns(&table.table, table.alias.as_deref(), &cols, false, &[])
             .map_err(gate_reason)?;
-        columns.extend(whole);
+        cols.extend(whole);
 
-        let request = ColumnAccessRequest::select(table.table.clone(), columns);
-        let outcome = auth_store.check_column_projection_authz(principal, &request, ctx);
-        if outcome.allowed() {
+        let req = crate::auth::ColumnAccessRequest::select(table.table.clone(), cols);
+        let out = auth_store.check_column_projection_authz(principal, &req, ctx);
+        if out.allowed() {
             return Ok(());
         }
-
         crate::bail_if!(
-            !matches!(
-                outcome.table_decision,
-                crate::auth::policies::Decision::Allow { .. }
-                    | crate::auth::policies::Decision::AdminBypass
-            ),
-            format!(
-                "principal=`{}` action=`select` resource=`{}:{}` denied by IAM policy",
-                principal, outcome.table_resource.kind, outcome.table_resource.name
+            !is_allow(&out.table_decision),
+            iam_denied(
+                principal,
+                "select",
+                &out.table_resource.kind,
+                &out.table_resource.name
             )
         );
-
-        let denied = outcome
+        match out
             .first_denied_column()
-            .filter(|decision| decision.effective == ColumnDecisionEffect::Denied);
-        match denied {
-            Some(decision) => Err(format!(
-                "principal=`{}` action=`select` resource=`{}:{}` denied by IAM policy",
-                principal, decision.resource.kind, decision.resource.name
+            .filter(|d| d.effective == crate::auth::ColumnDecisionEffect::Denied)
+        {
+            Some(d) => Err(iam_denied(
+                principal,
+                "select",
+                &d.resource.kind,
+                &d.resource.name,
             )),
             None => Ok(()),
         }
@@ -3340,17 +2384,17 @@ impl RedDBRuntime {
 
     pub(crate) fn check_graph_property_projection_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         query: &reddb_rql::ast::GraphQuery,
     ) -> Result<(), String> {
         let read = graph_query_properties(query);
         let db = self.inner.db.snapshot();
-        let graphs = db.store().list_collections().into_iter().filter(|name| {
-            db.collection_contract_arc(name)
-                .is_some_and(|contract| contract.declared_model.is_graph())
+        let graphs = db.store().list_collections().into_iter().filter(|n| {
+            db.collection_contract_arc(n)
+                .is_some_and(|c| c.declared_model.is_graph())
         });
         for graph in std::iter::once("graph".to_string()).chain(graphs) {
             self.check_columns_read(&graph, &read)
@@ -3367,49 +2411,43 @@ impl RedDBRuntime {
 
     pub(crate) fn check_table_like_column_projection_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         table: &str,
         columns: &[String],
     ) -> Result<(), String> {
-        let iam_ctx = runtime_iam_context(role, principal, tenant);
-        let request =
+        let ctx = runtime_iam_context(role, principal, tenant);
+        let req =
             crate::auth::ColumnAccessRequest::select(table.to_string(), columns.iter().cloned());
-        let outcome = auth_store.check_column_projection_authz(principal, &request, &iam_ctx);
-        if outcome.allowed() {
+        let out = auth_store.check_column_projection_authz(principal, &req, &ctx);
+        if out.allowed() {
             return Ok(());
         }
-        let denied = outcome
+        let denied = out
             .first_denied_column()
             .map(|d| d.resource.name.clone())
             .unwrap_or_else(|| format!("{table}.<unknown>"));
-        Err(format!(
-            "principal=`{}` action=`select` resource=`column:{}` denied by IAM policy",
-            principal, denied
-        ))
+        Err(iam_denied(principal, "select", "column", &denied))
     }
 
     pub(crate) fn check_policy_management_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         action: &str,
         resource_kind: &str,
         resource_name: &str,
     ) -> Result<(), String> {
-        let ctx = runtime_iam_context(role, principal, tenant);
-
         if !auth_store.iam_authorization_enabled() {
-            return if role == crate::auth::Role::Admin {
+            return if role == Role::Admin {
                 Ok(())
             } else {
                 Err(format!(
-                    "principal=`{}` role=`{:?}` cannot issue ACL/auth DDL",
-                    principal, role
+                    "principal=`{principal}` role=`{role:?}` cannot issue ACL/auth DDL"
                 ))
             };
         }
@@ -3422,43 +2460,33 @@ impl RedDBRuntime {
                 .inner
                 .config_registry
                 .get_active(resource_name)
-                .map(|entry| {
-                    entry.managed
-                        && entry.resource_type == crate::auth::managed_policy::RESOURCE_TYPE_POLICY
+                .is_some_and(|e| {
+                    e.managed
+                        && e.resource_type == crate::auth::managed_policy::RESOURCE_TYPE_POLICY
                 })
-                .unwrap_or(false)
         {
             return Ok(());
         }
-
-        let mut resource = crate::auth::policies::ResourceRef::new(
-            resource_kind.to_string(),
-            resource_name.to_string(),
-        );
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
-                principal, action, resource.kind, resource.name
-            ))
-        }
+        check_iam_res(
+            auth_store,
+            principal,
+            role,
+            tenant,
+            action,
+            resource_kind,
+            resource_name,
+        )
     }
 
     pub(crate) fn check_managed_config_write_for_set_config(&self, key: &str) -> RedDBResult<()> {
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
-        let (username, role) = current_auth_identity()
-            .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let tenant = current_tenant();
-        let principal = caller_account(&username);
+        let (u, role) = current_auth_identity().unwrap_or_else(|| ("anonymous".into(), Role::Read));
+        let (tenant, principal) = (current_tenant(), caller_account(&u));
         let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         let gate = ManagedConfigGate::new(self.inner.config_registry.as_ref());
-        match gate.check_red_config_write(&auth_store, &principal, &ctx, key) {
+        match gate.check_red_config_write(&auth, &principal, &ctx, key) {
             ManagedConfigDecision::PassThrough { .. } | ManagedConfigDecision::Allow { .. } => {
                 Ok(())
             }
@@ -3471,31 +2499,23 @@ impl RedDBRuntime {
 
     pub(crate) fn check_secret_write_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
+        auth_store: &Arc<AuthStore>,
         key: &str,
     ) -> RedDBResult<()> {
-        let Some((username, role)) = current_auth_identity() else {
+        let Some((u, role)) = current_auth_identity() else {
             return check_login("write a secret");
         };
-        let tenant = current_tenant();
-        let principal = caller_account(&username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("secret".to_string(), key.to_string());
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
-        }
-        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(
-            &principal,
-            "secret:write",
-            &resource,
-            &ctx,
+        let (t, p) = (current_tenant(), caller_account(&u));
+        check_iam_res(
+            auth_store,
+            &p,
             role,
-        ) {
-            return Ok(());
-        }
-        Err(crate::err!(Query, "permission denied: principal=`{}` action=`secret:write` resource=`secret:{}` denied by IAM policy",
-            principal, key))
+            t.as_deref(),
+            "secret:write",
+            "secret",
+            key,
+        )
+        .map_err(perm_denied)
     }
 
     pub(crate) fn check_config_write_privilege(&self, key: &str) -> RedDBResult<()> {
@@ -3512,15 +2532,19 @@ impl RedDBRuntime {
             RedDBError::query("function catalog is managed through CREATE/ALTER/DROP FUNCTION")
         );
         super::super::engine_config_keys::check_engine_config_write(key)?;
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
-        let Some((username, role)) = current_auth_identity() else {
-            crate::bail_if!(crate::runtime::execution_context::anonymous_request_active(), Query, "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first");
+        let Some((u, role)) = current_auth_identity() else {
+            crate::bail_if!(
+                anonymous_request_active(),
+                Query,
+                "permission denied: an anonymous caller cannot write config key `{key}`; authenticate first"
+            );
             return Ok(());
         };
         let lowered = key.to_ascii_lowercase();
-        let admin_only = [
+        const ADMIN_PREFIXES: &[&str] = &[
             "auth.",
             "ai.",
             "backup.",
@@ -3536,116 +2560,96 @@ impl RedDBRuntime {
             "logging.",
             "durability.",
             "storage.time_series.max_series_per_collection",
-        ]
-        .iter()
-        .any(|prefix| lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.'));
-        crate::bail_if!(credential_tenant().is_some()
-            && (admin_only || super::super::engine_config_keys::is_server_setting(key)), Query, "permission denied: config key `{key}` applies to every tenant; only an administrator without a tenant can write it");
-        let tenant = current_tenant();
-        if auth_store.iam_authorization_enabled() {
-            let principal = caller_account(&username);
-            let mut resource = crate::auth::policies::ResourceRef::new(
-                "config".to_string(),
-                iam_resource.to_string(),
-            );
-            if let Some(tenant) = &tenant {
-                resource = resource.with_tenant(tenant.clone());
-            }
-            let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
-            if auth_store.check_policy_authz_with_role(
-                &principal,
-                "config:write",
-                &resource,
-                &ctx,
+        ];
+        let admin_only = ADMIN_PREFIXES
+            .iter()
+            .any(|p| lowered.starts_with(p) || lowered == p.trim_end_matches('.'));
+        crate::bail_if!(
+            credential_tenant().is_some()
+                && (admin_only || super::super::engine_config_keys::is_server_setting(key)),
+            Query,
+            "permission denied: config key `{key}` applies to every tenant; only an administrator without a tenant can write it"
+        );
+        if auth.iam_authorization_enabled() {
+            let (t, p) = (current_tenant(), caller_account(&u));
+            return check_iam_res(
+                &auth,
+                &p,
                 role,
-            ) {
-                return Ok(());
-            }
-            crate::bail!(Query, "permission denied: principal=`{}` action=`config:write` resource=`config:{}` denied by IAM policy",
-                principal, iam_resource);
+                t.as_deref(),
+                "config:write",
+                "config",
+                iam_resource,
+            )
+            .map_err(perm_denied);
         }
-        let allowed = if admin_only {
+        if if admin_only {
             role.can_admin()
         } else {
             role.can_write()
-        };
-        if allowed {
+        } {
             Ok(())
         } else {
             Err(crate::err!(
                 Query,
-                "permission denied: principal=`{}` role=`{:?}` cannot SET CONFIG `{}`",
-                username,
-                role,
-                key
+                "permission denied: principal=`{u}` role=`{role:?}` cannot SET CONFIG `{key}`"
             ))
         }
     }
 
     pub(crate) fn check_config_read_privilege(&self) -> RedDBResult<()> {
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
-        if !auth_store.iam_authorization_enabled() {
+        if !auth.iam_authorization_enabled() {
             return Ok(());
         }
-        let Some((username, role)) = current_auth_identity() else {
+        let Some((u, role)) = current_auth_identity() else {
             return Ok(());
         };
-        let tenant = current_tenant();
-        let principal = caller_account(&username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("config".to_string(), "*".to_string());
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
-        }
-        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(&principal, "config:read", &resource, &ctx, role)
-        {
-            return Ok(());
-        }
-        Err(crate::err!(Query, "permission denied: principal=`{}` action=`config:read` resource=`config:*` denied by IAM policy",
-            principal))
+        let (t, p) = (current_tenant(), caller_account(&u));
+        check_iam_res(&auth, &p, role, t.as_deref(), "config:read", "config", "*")
+            .map_err(perm_denied)
     }
 
     pub(crate) fn check_vcs_command_privilege(
         &self,
         command: &super::super::vcs_command::RuntimeVcsCommand,
     ) -> RedDBResult<()> {
-        use super::super::vcs_command::RuntimeVcsCommand;
+        use super::super::vcs_command::RuntimeVcsCommand as V;
         if self.inner.auth_store.read().is_none() {
             return Ok(());
         }
         self.check_version_control_scope()?;
-        let Some((username, role)) = current_auth_identity() else {
+        let Some((u, role)) = current_auth_identity() else {
             return Ok(());
         };
         let (verb, allowed) = match command {
-            RuntimeVcsCommand::Reset { .. } => ("RESET", role.can_admin()),
-            RuntimeVcsCommand::Checkpoint { .. } => ("CHECKPOINT", role.can_write()),
-            RuntimeVcsCommand::Checkout { .. } => ("CHECKOUT", role.can_write()),
-            RuntimeVcsCommand::Merge { .. } => ("MERGE", role.can_write()),
-            RuntimeVcsCommand::AbortMerge => ("MERGE ABORT", role.can_write()),
-            RuntimeVcsCommand::CherryPick { .. } => ("CHERRY PICK", role.can_write()),
-            RuntimeVcsCommand::Revert { .. } => ("REVERT", role.can_write()),
-            RuntimeVcsCommand::ResolveConflict { .. } => ("RESOLVE CONFLICT", role.can_write()),
+            V::Reset { .. } => ("RESET", role.can_admin()),
+            V::Checkpoint { .. } => ("CHECKPOINT", role.can_write()),
+            V::Checkout { .. } => ("CHECKOUT", role.can_write()),
+            V::Merge { .. } => ("MERGE", role.can_write()),
+            V::AbortMerge => ("MERGE ABORT", role.can_write()),
+            V::CherryPick { .. } => ("CHERRY PICK", role.can_write()),
+            V::Revert { .. } => ("REVERT", role.can_write()),
+            V::ResolveConflict { .. } => ("RESOLVE CONFLICT", role.can_write()),
         };
         if allowed {
             Ok(())
         } else {
             Err(crate::err!(
                 Query,
-                "permission denied: principal=`{}` role=`{:?}` cannot issue {}",
-                username,
-                role,
-                verb
+                "permission denied: principal=`{u}` role=`{role:?}` cannot issue {verb}"
             ))
         }
     }
 
     pub(crate) fn check_version_control_scope(&self) -> RedDBResult<()> {
         check_login("use version control")?;
-        crate::bail_if!(self.inner.auth_store.read().is_some() && credential_tenant().is_some(), RedDBError::query("permission denied: version control works on the rows of every tenant; only a user without a tenant can use it"));
+        crate::bail_if!(
+            self.inner.auth_store.read().is_some() && credential_tenant().is_some(),
+            RedDBError::query("permission denied: version control works on the rows of every tenant; only a user without a tenant can use it")
+        );
         Ok(())
     }
 
@@ -3671,64 +2675,56 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn check_scope_override_privilege(&self, scope: &ScopeOverride) -> RedDBResult<()> {
-        use crate::runtime::within_clause::FieldOverride;
-
-        if let FieldOverride::Set(target) = &scope.tenant {
-            self.check_scope_tenant_privilege(Some(target))?;
-        } else if matches!(scope.tenant, FieldOverride::Clear) {
-            self.check_scope_tenant_privilege(None)?;
+        use crate::runtime::within_clause::FieldOverride as FO;
+        match &scope.tenant {
+            FO::Set(target) => self.check_scope_tenant_privilege(Some(target))?,
+            FO::Clear => self.check_scope_tenant_privilege(None)?,
+            FO::Inherit => {}
         }
-
         let Some((_, role)) = current_auth_identity() else {
-            if matches!(scope.user, FieldOverride::Set(_))
-                || matches!(scope.role, FieldOverride::Set(_))
-            {
+            if matches!(scope.user, FO::Set(_)) || matches!(scope.role, FO::Set(_)) {
                 check_named_scope_without_login()?;
             }
             return Ok(());
         };
-        let Some(principal) = current_auth_principal() else {
+        let Some(p) = current_auth_principal() else {
             return Ok(());
         };
         let user_changes = match &scope.user {
-            FieldOverride::Inherit => false,
-            FieldOverride::Set(user) => user != &principal.username,
-            FieldOverride::Clear => true,
+            FO::Inherit => false,
+            FO::Set(u) => u != &p.username,
+            FO::Clear => true,
         };
         let role_changes = match &scope.role {
-            FieldOverride::Inherit => false,
-            FieldOverride::Set(candidate) => {
-                crate::auth::Role::from_str(candidate).is_none_or(|candidate| candidate != role)
-            }
-            FieldOverride::Clear => true,
+            FO::Inherit => false,
+            FO::Set(c) => Role::from_str(c).is_none_or(|c| c != role),
+            FO::Clear => true,
         };
         if !user_changes && !role_changes {
             return Ok(());
         }
         crate::bail_if!(
-            principal.tenant.is_some(),
+            p.tenant.is_some(),
             Query,
-            "permission denied: principal=`{principal}` cannot override credential user or role"
+            "permission denied: principal=`{p}` cannot override credential user or role"
         );
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
         let target = match &scope.user {
-            FieldOverride::Set(user) => user.as_str(),
-            _ => principal.username.as_str(),
+            FO::Set(u) => u.as_str(),
+            _ => p.username.as_str(),
         };
-        let resource = crate::auth::policies::ResourceRef::new("user", target);
-        let ctx = runtime_iam_context(role, &principal, principal.tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(
-            &principal,
-            "identity:assume",
-            &resource,
-            &ctx,
+        check_iam_res(
+            &auth,
+            &p,
             role,
-        ) {
-            return Ok(());
-        }
-        Err(crate::err!(Query, "permission denied: principal=`{principal}` action=`identity:assume` resource=`user:{target}` denied by IAM policy"))
+            p.tenant.as_deref(),
+            "identity:assume",
+            "user",
+            target,
+        )
+        .map_err(perm_denied)
     }
 
     pub(crate) fn check_scope_tenant_privilege(&self, target: Option<&str>) -> RedDBResult<()> {
@@ -3741,148 +2737,102 @@ impl RedDBRuntime {
             }
             return Ok(());
         };
-        let Some(principal) = current_auth_principal() else {
+        let Some(p) = current_auth_principal() else {
             return Ok(());
         };
-        if let Some(own_tenant) = principal.tenant.as_deref() {
-            if target == Some(own_tenant) {
+        if let Some(own) = p.tenant.as_deref() {
+            if target == Some(own) {
                 return Ok(());
             }
-            crate::bail!(Query, "permission denied: principal=`{principal}` role=`{role:?}` is scoped to tenant `{own_tenant}` and cannot switch tenant");
+            crate::bail!(
+                Query,
+                "permission denied: principal=`{p}` role=`{role:?}` is scoped to tenant `{own}` and cannot switch tenant"
+            );
         }
-        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+        let Some(auth) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
-        let resource =
-            crate::auth::policies::ResourceRef::new("tenant", target.unwrap_or("platform"));
-        let ctx = runtime_iam_context(role, &principal, None);
-        if auth_store.check_policy_authz_with_role(
-            &principal,
-            "tenant:assume",
-            &resource,
-            &ctx,
+        check_iam_res(
+            &auth,
+            &p,
             role,
-        ) {
-            return Ok(());
-        }
-        Err(crate::err!(Query, "permission denied: principal=`{principal}` action=`tenant:assume` resource=`tenant:{}` denied by IAM policy",
-            target.unwrap_or("platform")))
+            None,
+            "tenant:assume",
+            "tenant",
+            target.unwrap_or("platform"),
+        )
+        .map_err(perm_denied)
     }
 
     pub(crate) fn check_kv_write_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
+        auth_store: &Arc<AuthStore>,
         key: &str,
     ) -> RedDBResult<()> {
-        let Some((username, role)) = current_auth_identity() else {
+        let Some((u, role)) = current_auth_identity() else {
             return Ok(());
         };
-        let tenant = current_tenant();
-        let principal = caller_account(&username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("kv".to_string(), key.to_string());
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
-        }
-        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
-        if auth_store.check_policy_authz_with_role(&principal, "kv:write", &resource, &ctx, role) {
-            return Ok(());
-        }
-        Err(crate::err!(Query, "permission denied: principal=`{}` action=`kv:write` resource=`kv:{}` denied by IAM policy",
-            principal, key))
+        let (t, p) = (current_tenant(), caller_account(&u));
+        check_iam_res(auth_store, &p, role, t.as_deref(), "kv:write", "kv", key)
+            .map_err(perm_denied)
     }
 
     pub(crate) fn check_queue_op_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         action: &str,
         queue: &str,
     ) -> Result<(), String> {
         if !auth_store.iam_authorization_enabled() {
-            if auth_store.role_permits(role, action) {
-                return Ok(());
-            }
-            return Err(format!(
-                "principal=`{principal}` role=`{role:?}` cannot use `{action}` on queue `{queue}`"
-            ));
+            return if auth_store.role_permits(role, action) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "principal=`{principal}` role=`{role:?}` cannot use `{action}` on queue `{queue}`"
+                ))
+            };
         }
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("queue".to_string(), queue.to_string());
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        let ctx = runtime_iam_context(role, principal, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`queue:{}` denied by IAM policy",
-                principal, action, queue
-            ))
-        }
+        check_iam_res(auth_store, principal, role, tenant, action, "queue", queue)
     }
 
     fn check_dead_letter_queue(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth: &Arc<AuthStore>,
+        p: &UserId,
+        role: Role,
         tenant: Option<&str>,
-        username: &str,
+        user: &str,
         queue: &str,
     ) -> Result<(), String> {
-        self.check_queue_op_privilege(auth_store, principal, role, tenant, "queue:enqueue", queue)?;
+        self.check_queue_op_privilege(auth, p, role, tenant, "queue:enqueue", queue)?;
         if self.db().store().get_collection(queue).is_some() {
             return Ok(());
         }
-        self.check_ddl_object_privilege(
-            auth_store,
-            principal,
-            role,
-            tenant,
-            username,
-            "create",
-            "collection",
-            queue,
-            crate::auth::Role::Write,
-        )
+        self.check_ddl_collection_privilege(auth, p, role, tenant, user, "create", queue)
     }
 
     pub(crate) fn check_graph_op_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         action: &str,
     ) -> Result<(), String> {
         if !auth_store.iam_authorization_enabled() {
             return Ok(());
         }
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("graph".to_string(), "*".to_string());
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        let ctx = runtime_iam_context(role, principal, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`graph:*` denied by IAM policy",
-                principal, action
-            ))
-        }
+        check_iam_res(auth_store, principal, role, tenant, action, "graph", "*")
     }
 
     pub(crate) fn check_vector_op_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         action: &str,
         collection: &str,
@@ -3890,27 +2840,16 @@ impl RedDBRuntime {
         if !auth_store.iam_authorization_enabled() {
             return Ok(());
         }
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("vector".to_string(), collection.to_string());
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
-        let ctx = runtime_iam_context(role, principal, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            Ok(())
-        } else {
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`vector:{}` denied by IAM policy",
-                principal, action, collection
-            ))
-        }
+        check_iam_res(
+            auth_store, principal, role, tenant, action, "vector", collection,
+        )
     }
 
     pub(crate) fn check_ddl_collection_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         username: &str,
         action: &str,
@@ -3925,195 +2864,224 @@ impl RedDBRuntime {
             action,
             "collection",
             collection,
-            crate::auth::Role::Write,
+            Role::Write,
         )
     }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_ddl_object_privilege(
         &self,
-        auth_store: &Arc<crate::auth::store::AuthStore>,
-        principal: &crate::auth::UserId,
-        role: crate::auth::Role,
+        auth_store: &Arc<AuthStore>,
+        principal: &UserId,
+        role: Role,
         tenant: Option<&str>,
         username: &str,
         action: &str,
         resource_kind: &str,
         resource_name: &str,
-        min_role: crate::auth::Role,
+        min_role: Role,
     ) -> Result<(), String> {
+        let audit = |st| {
+            self.inner.audit_log.record(
+                action,
+                username,
+                resource_name,
+                st,
+                crate::json::Value::Null,
+            );
+        };
         if role < min_role {
-            let msg = format!(
-                "principal=`{}` role=`{:?}` cannot issue DDL action=`{}` resource=`{}:{}`",
-                username, role, action, resource_kind, resource_name
-            );
-            self.inner.audit_log.record(
-                action,
-                username,
-                resource_name,
-                "denied",
-                crate::json::Value::Null,
-            );
-            return Err(msg);
+            audit("denied");
+            return Err(format!(
+                "principal=`{username}` role=`{role:?}` cannot issue DDL action=`{action}` resource=`{resource_kind}:{resource_name}`"
+            ));
         }
-
         if !auth_store.iam_authorization_enabled() {
-            self.inner.audit_log.record(
-                action,
-                username,
-                resource_name,
-                "ok",
-                crate::json::Value::Null,
-            );
+            audit("ok");
             return Ok(());
         }
-
-        let mut resource = crate::auth::policies::ResourceRef::new(
-            resource_kind.to_string(),
-            resource_name.to_string(),
-        );
-        if let Some(t) = tenant {
-            resource = resource.with_tenant(t.to_string());
-        }
+        let res = scoped_res(resource_kind, resource_name, tenant);
         let ctx = runtime_iam_context(role, principal, tenant);
-        if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
-            self.inner.audit_log.record(
-                action,
-                username,
-                resource_name,
-                "ok",
-                crate::json::Value::Null,
-            );
+        if auth_store.check_policy_authz_with_role(principal, action, &res, &ctx, role) {
+            audit("ok");
             Ok(())
         } else {
-            self.inner.audit_log.record(
-                action,
-                username,
-                resource_name,
-                "denied",
-                crate::json::Value::Null,
-            );
-            Err(format!(
-                "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
-                username, action, resource_kind, resource_name
-            ))
+            audit("denied");
+            Err(iam_denied(username, action, resource_kind, resource_name))
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    pub(super) use super::*;
+    pub(super) use crate::auth::enforcement_mode::PolicyEnforcementMode;
+    pub(super) use crate::auth::store::PrincipalRef;
+    pub(super) use crate::auth::AuthConfig;
+    pub(super) use crate::runtime::execution_context::{
+        with_snapshot_bundle, RequestPeer, SnapshotBundle,
+    };
+
+    pub(super) const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+
+    pub(super) fn except(actions: &str, resources: &str) -> String {
+        format!(r#"{ALL},{{"effect":"deny","actions":[{actions}],"resources":[{resources}]}}"#)
+    }
+
+    pub(super) fn bundle(tenant: Option<&str>, user: &str, role: Role) -> SnapshotBundle {
+        SnapshotBundle {
+            auth: Some((user.to_string(), role)),
+            auth_principal: Some(UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+            peer: RequestPeer::Unknown,
+            ..Default::default()
+        }
+    }
+
+    pub(super) struct Env {
+        pub(super) rt: RedDBRuntime,
+        pub(super) auth: Arc<AuthStore>,
+    }
+
+    impl Env {
+        pub(super) fn new(policy_only: bool) -> Self {
+            Self::seeded(policy_only, &[])
+        }
+        pub(super) fn from_rt(rt: RedDBRuntime, policy_only: bool) -> Self {
+            let auth = Arc::new(AuthStore::new(AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..AuthConfig::default()
+            }));
+            if policy_only {
+                auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+            }
+            rt.set_auth_store(Arc::clone(&auth));
+            Self { rt, auth }
+        }
+        pub(super) fn seeded(policy_only: bool, sqls: &[&str]) -> Self {
+            let rt = RedDBRuntime::mem();
+            for s in sqls {
+                rt.exec(s);
+            }
+            Self::from_rt(rt, policy_only)
+        }
+        pub(super) fn policy(&self, tenant: Option<&str>, user: &str, stmts: &str) {
+            let id = format!("p_{user}");
+            let json = format!(r#"{{"id":"{id}","version":1,"statements":[{stmts}]}}"#);
+            self.auth
+                .put_policy(Policy::from_json_str(&json).expect("policy"))
+                .expect("put");
+            self.auth
+                .attach_policy(PrincipalRef::User(UserId::from_parts(tenant, user)), &id)
+                .expect("attach");
+        }
+        pub(super) fn user(
+            &self,
+            tenant: Option<&str>,
+            user: &str,
+            role: Role,
+            stmts: Option<&str>,
+        ) {
+            self.auth
+                .create_user_in_tenant(tenant, user, "pw", role)
+                .expect("user");
+            if let Some(s) = stmts {
+                self.policy(tenant, user, s);
+            }
+        }
+        pub(super) fn writer(&self, user: &str, stmts: &str) {
+            self.user(None, user, Role::Write, Some(stmts));
+        }
+        pub(super) fn with<R>(
+            &self,
+            t: Option<&str>,
+            u: &str,
+            r: Role,
+            f: impl FnOnce() -> R,
+        ) -> R {
+            with_snapshot_bundle(&bundle(t, u, r), f)
+        }
+        pub(super) fn run(
+            &self,
+            t: Option<&str>,
+            u: &str,
+            r: Role,
+            sql: &str,
+        ) -> Result<String, String> {
+            self.with(t, u, r, || self.rt.execute_query(sql))
+                .map(|res| format!("{:?}", res.result))
+                .map_err(|e| e.to_string())
+        }
+        pub(super) fn wt(&self, t: Option<&str>, u: &str, sql: &str) -> Result<String, String> {
+            self.run(t, u, Role::Write, sql)
+        }
+        pub(super) fn w(&self, u: &str, sql: &str) -> Result<String, String> {
+            self.wt(None, u, sql)
+        }
+        pub(super) fn ok(&self, u: &str, sql: &str) -> String {
+            self.w(u, sql).unwrap_or_else(|e| panic!("{u}: {sql}: {e}"))
+        }
+        pub(super) fn err(&self, u: &str, sql: &str) -> String {
+            self.w(u, sql).expect_err(sql)
         }
     }
 }
 
 #[cfg(test)]
 mod collection_boundary_tests {
-    use super::*;
+    use super::test_support::*;
     use crate::application::ports::RuntimeEntityPort;
-    use crate::auth::policies::Policy;
-    use crate::auth::store::PrincipalRef;
-    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-    use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
-    use reddb_types::Value;
-    use std::sync::Arc;
 
     #[test]
     fn system_collection_alias_cannot_bypass_prefix_deny() {
-        let runtime = RedDBRuntime::mem();
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        let principal = UserId::platform("reader");
-        store
-            .create_user("reader", "password", Role::Read)
-            .expect("");
-        store
-            .put_policy(
-                Policy::from_json_str(
-                    r#"{"id":"protect_system","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["collection:*","table:*"]},{"effect":"deny","actions":["select"],"resources":["collection:red.*","table:red.*"]}]}"#,
-                )
-                .expect(""),
-            )
-            .expect("");
-        store
-            .attach_policy(PrincipalRef::User(principal.clone()), "protect_system")
-            .expect("");
-        runtime.set_auth_store(store);
-
-        let reader = SnapshotBundle {
-            auth: Some(("reader".to_string(), Role::Read)),
-            auth_principal: Some(principal),
-            ..Default::default()
-        };
-        with_snapshot_bundle(&reader, || {
-            assert!(runtime.scan_collection("red.config", None, 10).is_err());
-            assert!(runtime.scan_collection("red_config", None, 10).is_err());
-            let query =
-                reddb_rql::ast::QueryExpr::Table(reddb_rql::ast::TableQuery::new("red_config"));
-            assert!(runtime.check_query_privilege(&query).is_err());
+        let e = Env::new(false);
+        let p = r#"{"effect":"allow","actions":["select"],"resources":["collection:*","table:*"]},{"effect":"deny","actions":["select"],"resources":["collection:red.*","table:red.*"]}"#;
+        e.user(None, "reader", Role::Read, Some(p));
+        e.with(None, "reader", Role::Read, || {
+            assert!(e.rt.scan_collection("red.config", None, 10).is_err());
+            assert!(e.rt.scan_collection("red_config", None, 10).is_err());
+            assert!(e
+                .rt
+                .check_query_privilege(&QueryExpr::Table(TableQuery::new("red_config")))
+                .is_err());
         });
     }
 
     #[test]
     fn shared_collection_boundary_enforces_role_and_tenant_aware_iam() {
-        let runtime = RedDBRuntime::mem();
-        runtime.exec("CREATE TABLE secret_rows (id INT, value TEXT)");
-        runtime.exec("INSERT INTO secret_rows (id, value) VALUES (1, 'seed')");
-
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        let principal = UserId::from_parts(Some("acme"), "alice");
-        store
-            .create_user_in_tenant(Some("acme"), "alice", "password", Role::Write)
-            .expect("");
-        store
-            .put_policy(
-                Policy::from_json_str(
-                    r#"{"id":"deny_secret_rows","version":1,"statements":[{"effect":"deny","actions":["select","insert"],"resources":["collection:tenant/acme/secret_rows"]}]}"#,
-                )
-                .expect(""),
-            )
-            .expect("");
-        store
-            .attach_policy(PrincipalRef::User(principal), "deny_secret_rows")
-            .expect("");
-        runtime.set_auth_store(Arc::clone(&store));
-
-        let writer = SnapshotBundle {
-            auth: Some(("alice".to_string(), Role::Write)),
-            auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
-            tenant: Some("acme".into()),
-            ..Default::default()
-        };
-        with_snapshot_bundle(&writer, || {
-            assert!(runtime.scan_collection("secret_rows", None, 10).is_err());
-            assert!(runtime
+        let e = Env::seeded(
+            false,
+            &[
+                "CREATE TABLE secret_rows (id INT, value TEXT)",
+                "INSERT INTO secret_rows (id, value) VALUES (1, 'seed')",
+            ],
+        );
+        let p = r#"{"effect":"deny","actions":["select","insert"],"resources":["collection:tenant/acme/secret_rows"]}"#;
+        e.user(Some("acme"), "alice", Role::Write, Some(p));
+        e.with(Some("acme"), "alice", Role::Write, || {
+            assert!(e.rt.scan_collection("secret_rows", None, 10).is_err());
+            assert!(e
+                .rt
                 .create_rows_batch_prevalidated_columnar(
-                    "secret_rows".to_string(),
-                    Arc::new(vec!["id".to_string(), "value".to_string()]),
+                    "secret_rows".into(),
+                    Arc::new(vec!["id".into(), "value".into()]),
                     vec![vec![Value::Integer(2), Value::text("blocked")]],
                 )
                 .is_err());
         });
-
-        let reader = SnapshotBundle {
-            auth: Some(("reader".to_string(), Role::Read)),
-            auth_principal: Some(crate::auth::UserId::platform("reader")),
-            ..Default::default()
-        };
-        with_snapshot_bundle(&reader, || {
-            let error = runtime
-                .create_rows_batch_prevalidated_columnar(
-                    "role_floor".to_string(),
-                    Arc::new(vec!["id".to_string()]),
+        e.with(None, "reader", Role::Read, || {
+            let err =
+                e.rt.create_rows_batch_prevalidated_columnar(
+                    "role_floor".into(),
+                    Arc::new(vec!["id".into()]),
                     vec![vec![Value::Integer(1)]],
                 )
                 .expect_err("read role must not bulk insert");
-            assert!(error.to_string().contains("cannot insert"));
+            assert!(err.to_string().contains("cannot insert"));
         });
-
         assert_eq!(
-            runtime
-                .scan_collection("secret_rows", None, 10)
+            e.rt.scan_collection("secret_rows", None, 10)
                 .expect("")
                 .total,
             1
@@ -4123,11 +3091,7 @@ mod collection_boundary_tests {
 
 #[cfg(test)]
 mod b155_tests {
-    use super::*;
-    use crate::auth::policies::Policy;
-    use crate::auth::store::PrincipalRef;
-    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-    use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+    use super::test_support::*;
 
     const CANARY: &str = "B155_PRIVATE_CANARY";
     const VALUE_READS: &[&str] = &[
@@ -4176,81 +3140,59 @@ mod b155_tests {
         "DROP FILTER b155_filter",
     ];
 
-    fn seed() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        for statement in [
-            "CREATE KV b155_kv",
-            &format!("KV PUT b155_kv.token = '{CANARY}'"),
-            "CREATE CONFIG b155_cfg",
-            &format!("PUT CONFIG b155_cfg token = '{CANARY}'"),
-            "CREATE HLL b155_hll",
-            "HLL ADD b155_hll 'a' 'b'",
-            "CREATE HLL b155_open",
-            "CREATE SKETCH b155_sketch",
-            "SKETCH ADD b155_sketch 'a' 5",
-            "CREATE FILTER b155_filter",
-            "FILTER ADD b155_filter 'a'",
-        ] {
-            runtime.exec(statement);
-        }
-        runtime
+    fn seed(policy_only: bool) -> Env {
+        Env::seeded(
+            policy_only,
+            &[
+                "CREATE KV b155_kv",
+                &format!("KV PUT b155_kv.token = '{CANARY}'"),
+                "CREATE CONFIG b155_cfg",
+                &format!("PUT CONFIG b155_cfg token = '{CANARY}'"),
+                "CREATE HLL b155_hll",
+                "HLL ADD b155_hll 'a' 'b'",
+                "CREATE HLL b155_open",
+                "CREATE SKETCH b155_sketch",
+                "SKETCH ADD b155_sketch 'a' 5",
+                "CREATE FILTER b155_filter",
+                "FILTER ADD b155_filter 'a'",
+            ],
+        )
     }
 
-    fn run(
-        runtime: &RedDBRuntime,
-        tenant: Option<&str>,
-        user: &str,
-        statement: &str,
-    ) -> Result<String, String> {
-        let bundle = SnapshotBundle {
-            auth: Some((user.to_string(), Role::Write)),
-            auth_principal: Some(UserId::from_parts(tenant, user)),
-            tenant: tenant.map(str::to_string),
-            ..Default::default()
-        };
-        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
-            .map(|result| format!("{:?}", result.result))
-            .map_err(|error| error.to_string())
-    }
-
-    fn assert_refused(runtime: &RedDBRuntime, tenant: Option<&str>, user: &str) {
-        for statement in VALUE_READS {
-            let seen = run(runtime, None, "writer", statement)
-                .unwrap_or_else(|error| panic!("writer: {statement}: {error}"));
-            assert!(seen.contains(CANARY), "writer: {statement}: {seen}");
-            if let Ok(seen) = run(runtime, tenant, user, statement) {
-                assert!(!seen.contains(CANARY), "{user}: {statement} leaked: {seen}");
+    fn assert_refused(e: &Env, tenant: Option<&str>, user: &str) {
+        for s in VALUE_READS {
+            let seen = e.ok("writer", s);
+            assert!(seen.contains(CANARY), "writer: {s}: {seen}");
+            if let Ok(seen) = e.wt(tenant, user, s) {
+                assert!(!seen.contains(CANARY), "{user}: {s} leaked: {seen}");
             }
         }
-        for statement in GATED {
-            let error = match run(runtime, tenant, user, statement) {
-                Err(error) => error,
-                Ok(seen) => panic!("{user}: {statement} was allowed: {seen}"),
+        for s in GATED {
+            let err = match e.wt(tenant, user, s) {
+                Err(err) => err,
+                Ok(seen) => panic!("{user}: {s} was allowed: {seen}"),
             };
             assert!(
-                error.contains("denied") || error.contains("lacks"),
-                "{user}: {statement} failed for another reason: {error}"
+                err.contains("denied") || err.contains("lacks"),
+                "{user}: {s}: {err}"
             );
         }
     }
 
     #[test]
     fn b155_keyed_and_probabilistic_commands_follow_the_collection_policy() {
-        let runtime = seed();
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for (user, statements) in [
-            (
-                "writer",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
-            ),
-            (
-                "deny_collection",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["*"],"resources":["collection:b155_kv","collection:b155_cfg","collection:b155_hll","collection:b155_sketch","collection:b155_filter"]}"#,
-            ),
+        let e = seed(true);
+        let dc = except(
+            r#""*""#,
+            r#""collection:b155_kv","collection:b155_cfg","collection:b155_hll","collection:b155_sketch","collection:b155_filter""#,
+        );
+        let dt = except(
+            r#""select","insert","update","delete""#,
+            r#""table:b155_kv","table:b155_cfg","table:b155_hll","table:b155_sketch","table:b155_filter""#,
+        );
+        for (u, p) in [
+            ("writer", ALL),
+            ("deny_collection", dc.as_str()),
             (
                 "table_reader",
                 r#"{"effect":"allow","actions":["select"],"resources":["table:b155_*"]}"#,
@@ -4263,224 +3205,158 @@ mod b155_tests {
                 "config_reader",
                 r#"{"effect":"allow","actions":["config:read"],"resources":["config:b155_cfg.*"]}"#,
             ),
-            (
-                "deny_table",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["select","insert","update","delete"],"resources":["table:b155_kv","table:b155_cfg","table:b155_hll","table:b155_sketch","table:b155_filter"]}"#,
-            ),
+            ("deny_table", dt.as_str()),
         ] {
-            auth.create_user(user, "pw", Role::Write).expect("");
-            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect(""))
-                .expect("");
-            auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("");
+            e.writer(u, p);
         }
-        auth.create_user("no_policy", "pw", Role::Write).expect("");
-        auth.create_user_in_tenant(Some("acme"), "outsider", "pw", Role::Write)
-            .expect("");
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(Arc::clone(&auth));
+        e.user(None, "no_policy", Role::Write, None);
+        e.user(Some("acme"), "outsider", Role::Write, None);
 
-        assert_refused(&runtime, None, "deny_collection");
-        assert_refused(&runtime, None, "no_policy");
-        assert_refused(&runtime, Some("acme"), "outsider");
-        for statement in GATED.iter().filter(|s| !s.starts_with("DROP ")) {
-            let seen = run(&runtime, None, "deny_table", statement);
-            assert!(seen.is_err());
+        assert_refused(&e, None, "deny_collection");
+        assert_refused(&e, None, "no_policy");
+        assert_refused(&e, Some("acme"), "outsider");
+        for s in GATED.iter().filter(|s| !s.starts_with("DROP ")) {
+            assert!(e.w("deny_table", s).is_err());
         }
-        for statement in VALUE_READS {
-            let seen = run(&runtime, None, "deny_table", statement).unwrap_or_default();
-            assert!(!seen.contains(CANARY));
+        for s in VALUE_READS {
+            assert!(!e.w("deny_table", s).unwrap_or_default().contains(CANARY));
         }
-        for (user, reads) in [
+        let cfg_reads = [
+            "GET CONFIG b155_cfg token",
+            "LIST CONFIG b155_cfg",
+            "SELECT KV('b155_cfg', 'token')",
+        ];
+        for (u, reads) in [
             ("table_reader", &VALUE_READS[..7]),
             ("collection_reader", &VALUE_READS[..7]),
-            (
-                "config_reader",
-                &[
-                    "GET CONFIG b155_cfg token",
-                    "LIST CONFIG b155_cfg",
-                    "SELECT KV('b155_cfg', 'token')",
-                ][..],
-            ),
+            ("config_reader", &cfg_reads[..]),
         ] {
-            for statement in reads {
-                let seen = run(&runtime, None, user, statement)
-                    .unwrap_or_else(|error| panic!("{user}: {statement}: {error}"));
-                assert!(seen.contains(CANARY));
+            for s in reads {
+                assert!(e.ok(u, s).contains(CANARY));
             }
-            let error = run(&runtime, None, user, "KV PUT b155_kv.other = 'x'").unwrap_err();
-            assert!(error.contains("denied"));
+            assert!(e.err(u, "KV PUT b155_kv.other = 'x'").contains("denied"));
         }
-        let seen = run(&runtime, None, "config_reader", "KV GET b155_kv.token");
-        assert!(seen.is_err());
-        for statement in ["HLL COUNT b155_hll", "KV PUT b155_kv.counter = 1"]
+        assert!(e.w("config_reader", "KV GET b155_kv.token").is_err());
+        for s in ["HLL COUNT b155_hll", "KV PUT b155_kv.counter = 1"]
             .iter()
             .chain(GATED.iter().filter(|s| !s.starts_with("KV CAS")))
         {
-            run(&runtime, None, "writer", statement)
-                .unwrap_or_else(|error| panic!("{statement} {error}"));
+            e.ok("writer", s);
         }
     }
 
     #[test]
     fn b808_a_subquery_in_any_part_needs_the_rights_on_its_table() {
-        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+        use crate::auth::privileges::GrantPrincipal;
 
-        let subquery = "(SELECT max(pin) FROM b808_secret)";
-        let asks = format!("CASE WHEN {subquery} > 5 THEN id ELSE 0 END");
+        let sub = "(SELECT max(pin) FROM b808_secret)";
+        let asks = format!("CASE WHEN {sub} > 5 THEN id ELSE 0 END");
         let reads = [
-            format!("SELECT DISTINCT ON (id + {subquery}) id FROM b808_open"),
+            format!("SELECT DISTINCT ON (id + {sub}) id FROM b808_open"),
             format!("SELECT DISTINCT ON ({asks}) id FROM b808_open"),
-            format!("SELECT count(*) FROM b808_open GROUP BY GROUPING SETS ((id + {subquery}))"),
+            format!("SELECT count(*) FROM b808_open GROUP BY GROUPING SETS ((id + {sub}))"),
             format!("SELECT count(*) FROM b808_open GROUP BY GROUPING SETS (({asks}), ())"),
             format!("SELECT * FROM (SELECT DISTINCT ON ({asks}) id FROM b808_open) s"),
             format!("SELECT id FROM b808_open WHERE id IN (SELECT DISTINCT ON ({asks}) id FROM b808_open)"),
-            format!("SELECT id + {subquery} FROM b808_open"),
-            format!("SELECT id FROM b808_open WHERE id < {subquery}"),
-            format!("SELECT count(*) FROM b808_open GROUP BY id + {subquery}"),
-            format!("SELECT id FROM b808_open ORDER BY id + {subquery}"),
+            format!("SELECT id + {sub} FROM b808_open"),
+            format!("SELECT id FROM b808_open WHERE id < {sub}"),
+            format!("SELECT count(*) FROM b808_open GROUP BY id + {sub}"),
+            format!("SELECT id FROM b808_open ORDER BY id + {sub}"),
         ];
         for policies in [false, true] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
-            for sql in [
-                "CREATE TABLE b808_open (id INT)",
-                "INSERT INTO b808_open (id) VALUES (1), (2), (3)",
-                "CREATE TABLE b808_secret (pin INT)",
-                "INSERT INTO b808_secret (pin) VALUES (7)",
-            ] {
-                runtime.execute_query(sql).expect(sql);
-            }
-            let auth = Arc::new(AuthStore::new(AuthConfig {
-                enabled: true,
-                require_auth: true,
-                ..AuthConfig::default()
-            }));
-            for (user, tables) in [
+            let e = Env::seeded(
+                policies,
+                &[
+                    "CREATE TABLE b808_open (id INT)",
+                    "INSERT INTO b808_open (id) VALUES (1), (2), (3)",
+                    "CREATE TABLE b808_secret (pin INT)",
+                    "INSERT INTO b808_secret (pin) VALUES (7)",
+                ],
+            );
+            for (u, tables) in [
                 ("writer", &["b808_open", "b808_secret"][..]),
                 ("reader", &["b808_open"][..]),
             ] {
-                auth.create_user(user, "pw", Role::Write).expect("user");
                 if policies {
-                    let resources = tables
+                    let res = tables
                         .iter()
-                        .map(|table| format!(r#""table:{table}""#))
+                        .map(|t| format!(r#""table:{t}""#))
                         .collect::<Vec<_>>()
                         .join(",");
-                    let policy = format!(
-                        r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["select","insert"],"resources":[{resources}]}}]}}"#
-                    );
-                    auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                        .expect("install policy");
-                    auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                        .expect("attach policy");
+                    e.writer(u, &format!(r#"{{"effect":"allow","actions":["select","insert"],"resources":[{res}]}}"#));
                     continue;
                 }
-                for table in tables {
-                    auth.grant(
-                        &UserId::platform("root"),
-                        Role::Admin,
-                        GrantPrincipal::User(UserId::platform(user)),
-                        Resource::table_from_name(table),
-                        vec![Action::Select, Action::Insert],
-                        false,
-                        None,
-                    )
-                    .expect("grant");
+                e.user(None, u, Role::Write, None);
+                for t in tables {
+                    e.auth
+                        .grant(
+                            &UserId::platform("root"),
+                            Role::Admin,
+                            GrantPrincipal::User(UserId::platform(u)),
+                            Resource::table_from_name(t),
+                            vec![Action::Select, Action::Insert],
+                            false,
+                            None,
+                        )
+                        .expect("grant");
                 }
             }
-            if policies {
-                auth.set_enforcement_mode(
-                    crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
-                );
-            }
-            runtime.set_auth_store(auth);
-
-            let own = "SELECT DISTINCT ON (id) id FROM b808_open";
-            run(&runtime, None, "reader", own).expect(own);
+            e.ok("reader", "SELECT DISTINCT ON (id) id FROM b808_open");
             for sql in &reads {
-                run(&runtime, None, "writer", sql)
-                    .unwrap_or_else(|error| panic!("writer: {sql}: {error}"));
-                match run(&runtime, None, "reader", sql) {
+                e.ok("writer", sql);
+                match e.w("reader", sql) {
                     Ok(seen) => panic!("policies {policies}: {sql} was allowed: {seen}"),
-                    Err(error) => assert!(
-                        error.contains("denied") || error.contains("lacks"),
-                        "policies {policies}: {sql} failed for another reason: {error}"
+                    Err(err) => assert!(
+                        err.contains("denied") || err.contains("lacks"),
+                        "policies {policies}: {sql}: {err}"
                     ),
                 }
             }
-            let write = format!("INSERT INTO b808_open (id) VALUES ({subquery})");
-            assert!(run(&runtime, None, "writer", &write).is_err(), "{write}");
+            assert!(e
+                .w(
+                    "writer",
+                    &format!("INSERT INTO b808_open (id) VALUES ({sub})")
+                )
+                .is_err());
         }
-    }
-
-    fn with_policies(users: &[(&str, &str)]) -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for &(user, statements) in users {
-            auth.create_user(user, "pw", Role::Write).expect("user");
-            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
-            auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("attach policy");
-        }
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(auth);
-        runtime
     }
 
     #[test]
     fn b312_rankings_and_analytics_sources_follow_the_rights_on_their_table() {
-        let runtime = with_policies(&[
-            (
-                "owner",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
-            ),
-            (
-                "limited",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["*"],"resources":["collection:b312_hidden","table:b312_hidden"]}"#,
-            ),
-        ]);
-        for table in ["b312_hidden", "b312_open"] {
-            runtime.exec(&format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, at INTEGER, score INTEGER)"
+        let e = Env::new(true);
+        e.writer("owner", ALL);
+        e.writer(
+            "limited",
+            &except(r#""*""#, r#""collection:b312_hidden","table:b312_hidden""#),
+        );
+        for t in ["b312_hidden", "b312_open"] {
+            e.rt.exec(&format!(
+                "CREATE TABLE {t} (id INTEGER PRIMARY KEY, at INTEGER, score INTEGER)"
             ));
         }
-        let ranking =
-            |name: &str, table: &str| format!("CREATE RANKING {name} ON {table} (score) TOP 5");
-        let source = |name: &str, table: &str| {
+        let ranking = |n: &str, t: &str| format!("CREATE RANKING {n} ON {t} (score) TOP 5");
+        let source = |n: &str, t: &str| {
             format!(
-                "CREATE ANALYTICS SOURCE {name} ON {table} \
-                 TIME FIELD at EVENT FIELD score ACTOR FIELD id"
+                "CREATE ANALYTICS SOURCE {n} ON {t} TIME FIELD at EVENT FIELD score ACTOR FIELD id"
             )
         };
-
-        for statement in [
+        for s in [
             ranking("r_first", "b312_hidden"),
             source("s_first", "b312_hidden"),
         ] {
-            let error = run(&runtime, None, "limited", &statement).expect_err(&statement);
-            assert!(error.contains("denied"));
-            run(&runtime, None, "owner", &statement).expect(&statement);
+            assert!(e.err("limited", &s).contains("denied"));
+            e.ok("owner", &s);
         }
-        for statement in [
+        for s in [
             ranking("r_open", "b312_open"),
             source("s_open", "b312_open"),
         ] {
-            run(&runtime, None, "limited", &statement).expect(&statement);
+            e.ok("limited", &s);
         }
-
-        let listed = |user: &str| run(&runtime, None, user, "SHOW RANKINGS").expect("");
-        let all = listed("owner");
+        let all = e.ok("owner", "SHOW RANKINGS");
         assert!(all.contains("r_first") && all.contains("r_open"));
-        let own = listed("limited");
-        assert!(own.contains("r_open"));
-        assert!(!own.contains("r_first") && !own.contains("b312_hidden"));
+        let own = e.ok("limited", "SHOW RANKINGS");
+        assert!(own.contains("r_open") && !own.contains("r_first") && !own.contains("b312_hidden"));
     }
 
     #[test]
@@ -4488,262 +3364,187 @@ mod b155_tests {
         use crate::application::entity::CreateKvInput;
         use crate::application::ports::RuntimeEntityPort;
         use crate::runtime::impl_kv::KvAtomicOps;
-        use reddb_types::Value;
 
-        let allow = |actions: &str| {
+        let allow = |a: &str| {
             format!(
-                r#"{{"effect":"allow","actions":[{actions}],"resources":["collection:b339_kv","table:b339_kv"]}}"#
+                r#"{{"effect":"allow","actions":[{a}],"resources":["collection:b339_kv","table:b339_kv"]}}"#
             )
         };
-        let runtime = with_policies(&[
-            ("adder", &allow(r#""select","insert""#)),
-            ("changer", &allow(r#""select","insert","update""#)),
-            ("reader", &allow(r#""select""#)),
+        let e = Env::new(true);
+        let keeper = except(
+            r#""update","delete""#,
+            r#""table:b339_kv","table:b339_cfg""#,
+        );
+        for (u, p) in [
+            ("adder", allow(r#""select","insert""#)),
+            ("changer", allow(r#""select","insert","update""#)),
+            ("reader", allow(r#""select""#)),
             (
                 "nobody",
-                r#"{"effect":"allow","actions":["select"],"resources":["collection:b339_other"]}"#,
+                r#"{"effect":"allow","actions":["select"],"resources":["collection:b339_other"]}"#
+                    .into(),
             ),
-            (
-                "keeper",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["update","delete"],"resources":["table:b339_kv","table:b339_cfg"]}"#,
-            ),
-            (
-                "owner",
-                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
-            ),
-        ]);
-        for statement in [
+            ("keeper", keeper),
+            ("owner", ALL.into()),
+        ] {
+            e.writer(u, &p);
+        }
+        for s in [
             "CREATE KV b339_kv",
             "KV PUT b339_kv.old = 'first'",
             "KV PUT b339_kv.hits = 700001",
             "CREATE CONFIG b339_cfg",
             "PUT CONFIG b339_cfg mode = 'first'",
         ] {
-            run(&runtime, None, "owner", statement).expect(statement);
+            e.ok("owner", s);
         }
         let calls = |user: &str, key: &str| -> Vec<Result<(), String>> {
-            let bundle = SnapshotBundle {
-                auth: Some((user.to_string(), Role::Write)),
-                auth_principal: Some(UserId::platform(user)),
-                ..Default::default()
-            };
-            let value = || Value::text("second".to_string());
-            with_snapshot_bundle(&bundle, || {
+            let val = || Value::text("second");
+            e.with(None, user, Role::Write, || {
                 vec![
-                    runtime
-                        .execute_query(&format!("KV PUT b339_kv.{key} = 'second'"))
+                    e.rt.execute_query(&format!("KV PUT b339_kv.{key} = 'second'"))
                         .map(drop),
-                    runtime
-                        .execute_query(&format!(
-                            "INSERT INTO b339_kv KV (key, value) VALUES ('{key}', 'second')"
-                        ))
+                    e.rt.execute_query(&format!(
+                        "INSERT INTO b339_kv KV (key, value) VALUES ('{key}', 'second')"
+                    ))
+                    .map(drop),
+                    KvAtomicOps::new(&e.rt)
+                        .set_with_tags("b339_kv", key, val(), None, &[], false)
                         .map(drop),
-                    KvAtomicOps::new(&runtime)
-                        .set_with_tags("b339_kv", key, value(), None, &[], false)
-                        .map(drop),
-                    runtime
-                        .create_kv(CreateKvInput {
-                            collection: "b339_kv".into(),
-                            key: key.to_string(),
-                            value: value(),
-                            metadata: Vec::new(),
-                        })
-                        .map(drop),
+                    e.rt.create_kv(CreateKvInput {
+                        collection: "b339_kv".into(),
+                        key: key.into(),
+                        value: val(),
+                        metadata: Vec::new(),
+                    })
+                    .map(drop),
                 ]
             })
             .into_iter()
-            .map(|result| result.map_err(|error| error.to_string()))
+            .map(|r| r.map_err(|err| err.to_string()))
             .collect()
         };
-        let stored = |key: &str| {
-            run(&runtime, None, "changer", &format!("KV GET b339_kv.{key}")).expect("read")
-        };
+        let stored = |key: &str| e.ok("changer", &format!("KV GET b339_kv.{key}"));
         let refused = calls("adder", "old");
-        for result in &refused {
-            let error = result.as_ref().expect_err("adder");
-            assert!(error.contains("action=`update`"), "{error}");
+        for r in &refused {
+            let err = r.as_ref().expect_err("adder");
+            assert!(err.contains("action=`update`"), "{err}");
         }
         assert_eq!(refused, calls("adder", "new"));
-        assert!(stored("old").contains("first"));
-        assert!(!stored("new").contains("second"));
-
-        for statement in [
+        assert!(stored("old").contains("first") && !stored("new").contains("second"));
+        for s in [
             "KV INCR b339_kv.hits",
             "KV INCR b339_kv.fresh",
             "KV CAS b339_kv.old EXPECT 'first' SET 'second'",
             "KV CAS b339_kv.old EXPECT 'other' SET 'second'",
         ] {
-            let error = run(&runtime, None, "adder", statement).expect_err(statement);
-            assert!(error.contains("action=`update`"), "{statement}: {error}");
+            assert!(e.err("adder", s).contains("action=`update`"));
         }
         assert!(stored("hits").contains("700001") && stored("old").contains("first"));
-        let error = run(
-            &runtime,
-            None,
-            "keeper",
-            "PUT CONFIG b339_cfg mode = 'second'",
-        )
-        .expect_err("keeper: config");
-        assert!(error.contains("action=`update`"), "{error}");
-        let keeper = SnapshotBundle {
-            auth: Some(("keeper".to_string(), Role::Write)),
-            auth_principal: Some(UserId::platform("keeper")),
-            ..Default::default()
-        };
-        let error = with_snapshot_bundle(&keeper, || {
-            KvAtomicOps::new(&runtime).invalidate_tags("b339_kv", &["t".to_string()])
-        })
-        .expect_err("keeper: tags")
-        .to_string();
-        assert!(error.contains("action=`delete`"), "{error}");
-        for user in ["reader", "nobody"] {
-            let put = |key: &str| {
-                let statement = format!("KV PUT b339_kv.{key} = 'second' IF NOT EXISTS");
-                run(&runtime, None, user, &statement).expect_err(&statement)
-            };
-            assert!(put("old").contains("action=`insert`"), "{}", put("old"));
-            assert_eq!(put("old"), put("new"), "{user}");
+        assert!(e
+            .err("keeper", "PUT CONFIG b339_cfg mode = 'second'")
+            .contains("action=`update`"));
+        let err = e
+            .with(None, "keeper", Role::Write, || {
+                KvAtomicOps::new(&e.rt).invalidate_tags("b339_kv", &["t".to_string()])
+            })
+            .expect_err("keeper: tags")
+            .to_string();
+        assert!(err.contains("action=`delete`"), "{err}");
+        for u in ["reader", "nobody"] {
+            let put = |k: &str| e.err(u, &format!("KV PUT b339_kv.{k} = 'second' IF NOT EXISTS"));
+            assert!(put("old").contains("action=`insert`"));
+            assert_eq!(put("old"), put("new"), "{u}");
         }
-        for key in ["old", "new"] {
-            let statement = format!("KV PUT b339_kv.{key} = 'added' IF NOT EXISTS");
-            run(&runtime, None, "adder", &statement).expect(&statement);
+        for k in ["old", "new"] {
+            e.ok(
+                "adder",
+                &format!("KV PUT b339_kv.{k} = 'added' IF NOT EXISTS"),
+            );
         }
-        assert!(stored("old").contains("first"));
-        assert!(stored("new").contains("added"));
-
-        for (index, result) in calls("changer", "old").into_iter().enumerate() {
-            result.unwrap_or_else(|error| panic!("changer: call {index}: {error}"));
+        assert!(stored("old").contains("first") && stored("new").contains("added"));
+        for (i, r) in calls("changer", "old").into_iter().enumerate() {
+            r.unwrap_or_else(|err| panic!("changer: call {i}: {err}"));
         }
         assert!(stored("old").contains("second"));
-        run(&runtime, None, "changer", "KV INCR b339_kv.hits").expect("increment");
+        e.ok("changer", "KV INCR b339_kv.hits");
         assert!(stored("hits").contains("700002"));
     }
 
     #[test]
     fn b155_keyed_reads_follow_table_grants_without_policies() {
-        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+        use crate::auth::privileges::GrantPrincipal;
 
-        let runtime = seed();
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for user in ["writer", "stranger"] {
-            auth.create_user(user, "pw", Role::Write).expect("");
+        let e = seed(false);
+        for u in ["writer", "stranger"] {
+            e.user(None, u, Role::Write, None);
         }
-        runtime.set_auth_store(Arc::clone(&auth));
-        let seen = run(&runtime, None, "stranger", "KV GET b155_kv.token").expect("");
-        assert!(seen.contains(CANARY));
-
-        auth.grant(
-            &UserId::platform("root"),
-            Role::Admin,
-            GrantPrincipal::User(UserId::platform("writer")),
-            Resource::table_from_name("b155_kv"),
-            vec![Action::Select],
-            false,
-            None,
-        )
-        .expect("");
-        runtime.invalidate_result_cache();
-        for statement in ["KV GET b155_kv.token", "SELECT KV('b155_kv', 'token')"] {
-            let seen = run(&runtime, None, "writer", statement).expect(statement);
-            assert!(seen.contains(CANARY));
-            let seen = run(&runtime, None, "stranger", statement).unwrap_or_default();
-            assert!(!seen.contains(CANARY));
+        assert!(e.ok("stranger", "KV GET b155_kv.token").contains(CANARY));
+        e.auth
+            .grant(
+                &UserId::platform("root"),
+                Role::Admin,
+                GrantPrincipal::User(UserId::platform("writer")),
+                Resource::table_from_name("b155_kv"),
+                vec![Action::Select],
+                false,
+                None,
+            )
+            .expect("");
+        e.rt.invalidate_result_cache();
+        for s in ["KV GET b155_kv.token", "SELECT KV('b155_kv', 'token')"] {
+            assert!(e.ok("writer", s).contains(CANARY));
+            assert!(!e.w("stranger", s).unwrap_or_default().contains(CANARY));
         }
     }
 }
 
 #[cfg(test)]
 mod b163_tests {
-    use super::*;
+    use super::test_support::*;
     use crate::application::{
         GraphNeighborhoodInput, GraphPropertiesInput, GraphShortestPathInput,
         GraphTopologicalSortInput, GraphUseCases,
     };
-    use crate::auth::policies::Policy;
-    use crate::auth::store::PrincipalRef;
-    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-    use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
     use crate::runtime::{RuntimeGraphDirection, RuntimeGraphPathAlgorithm};
 
     const HIDDEN: &str = "b163_hidden_node";
     const OPEN: &str = "b163_open_node";
 
-    fn run<T>(
-        tenant: Option<&str>,
-        user: &str,
-        call: impl FnOnce() -> RedDBResult<T>,
+    fn call_as<T>(
+        e: &Env,
+        t: Option<&str>,
+        u: &str,
+        f: impl FnOnce() -> RedDBResult<T>,
     ) -> Result<T, String> {
-        let bundle = SnapshotBundle {
-            auth: Some((user.to_string(), Role::Write)),
-            auth_principal: Some(UserId::from_parts(tenant, user)),
-            tenant: tenant.map(str::to_string),
-            ..Default::default()
-        };
-        with_snapshot_bundle(&bundle, call).map_err(|error| error.to_string())
-    }
-
-    fn insert(runtime: &RedDBRuntime, statement: &str) {
-        runtime.exec(statement);
-    }
-
-    fn seed(runtime: &RedDBRuntime) -> (String, String) {
-        insert(runtime, "CREATE GRAPH b163_hidden");
-        insert(runtime, "CREATE GRAPH b163_open");
-        insert(
-            runtime,
-            &format!("INSERT INTO b163_hidden NODE (label, node_type, secret) VALUES ('{HIDDEN}', 'person', '{HIDDEN}')"),
-        );
-        insert(
-            runtime,
-            &format!("INSERT INTO b163_hidden NODE (label, node_type, secret) VALUES ('{HIDDEN}_2', 'person', '{HIDDEN}')"),
-        );
-        insert(
-            runtime,
-            &format!("INSERT INTO b163_open NODE (label, node_type) VALUES ('{OPEN}', 'person')"),
-        );
-        let id = |label: &str| {
-            crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, label)
-                .expect(label)
-                .logical_id()
-                .raw()
-                .to_string()
-        };
-        let pair = (id(HIDDEN), id(&format!("{HIDDEN}_2")));
-        insert(
-            runtime,
-            &format!("INSERT INTO b163_hidden EDGE (label, from, to, weight) VALUES ('knows', {}, {}, 1.0)", pair.0, pair.1),
-        );
-        pair
+        e.with(t, u, Role::Write, f).map_err(|err| err.to_string())
     }
 
     fn reads(
-        runtime: &RedDBRuntime,
-        tenant: Option<&str>,
-        user: &str,
+        e: &Env,
+        t: Option<&str>,
+        u: &str,
         (from, to): &(String, String),
     ) -> Vec<(String, Result<String, String>)> {
-        let mut out = Vec::new();
-        for statement in [
-            "MATCH (n) RETURN n".to_string(),
-            "MATCH (a)-[e]->(b) RETURN a.secret, b.secret".to_string(),
+        let mut out: Vec<_> = [
+            "MATCH (n) RETURN n".into(),
+            "MATCH (a)-[e]->(b) RETURN a.secret, b.secret".into(),
             format!("GRAPH NEIGHBORHOOD '{from}' DEPTH 2"),
             format!("GRAPH TRAVERSE '{from}' DEPTH 2"),
             format!("GRAPH PROPERTIES '{from}'"),
             format!("GRAPH PROPERTIES '{HIDDEN}'"),
-        ] {
-            let result = run(tenant, user, || runtime.execute_query(&statement))
-                .map(|result| format!("{:?}", result.result));
-            out.push((statement, result));
-        }
-        let graph = GraphUseCases::new(runtime);
+        ]
+        .into_iter()
+        .map(|s| {
+            let r = e.wt(t, u, &s);
+            (s, r)
+        })
+        .collect();
+        let g = GraphUseCases::new(&e.rt);
         out.push((
             "native neighborhood".into(),
-            run(tenant, user, || {
-                graph.neighborhood(GraphNeighborhoodInput {
+            call_as(e, t, u, || {
+                g.neighborhood(GraphNeighborhoodInput {
                     node: from.clone(),
                     direction: RuntimeGraphDirection::Both,
                     max_depth: 2,
@@ -4751,13 +3552,13 @@ mod b163_tests {
                     projection: None,
                 })
             })
-            .map(|result| format!("{result:?}")),
+            .map(|r| format!("{r:?}")),
         ));
-        for bidirectional in [false, true] {
+        for bidir in [false, true] {
             out.push((
-                format!("native shortest path, bidirectional={bidirectional}"),
-                run(tenant, user, || {
-                    graph.shortest_path_for_transport(
+                format!("native shortest path, bidirectional={bidir}"),
+                call_as(e, t, u, || {
+                    g.shortest_path_for_transport(
                         GraphShortestPathInput {
                             source: from.clone(),
                             target: to.clone(),
@@ -4766,98 +3567,92 @@ mod b163_tests {
                             edge_labels: None,
                             projection: None,
                         },
-                        bidirectional,
+                        bidir,
                     )
                 })
-                .map(|result| format!("{result:?}")),
+                .map(|r| format!("{r:?}")),
             ));
         }
         out.push((
             "native topological sort".into(),
-            run(tenant, user, || {
-                graph.topological_sort(GraphTopologicalSortInput { projection: None })
+            call_as(e, t, u, || {
+                g.topological_sort(GraphTopologicalSortInput { projection: None })
             })
-            .map(|result| format!("{result:?}")),
+            .map(|r| format!("{r:?}")),
         ));
         out
     }
 
-    fn node_count(runtime: &RedDBRuntime, user: &str) -> Result<usize, String> {
-        run(None, user, || {
-            GraphUseCases::new(runtime).properties(GraphPropertiesInput { projection: None })
+    fn node_count(e: &Env, u: &str) -> Result<usize, String> {
+        call_as(e, None, u, || {
+            GraphUseCases::new(&e.rt).properties(GraphPropertiesInput { projection: None })
         })
-        .map(|result| result.node_count)
+        .map(|r| r.node_count)
     }
 
     #[test]
     fn b163_graph_reads_follow_the_collection_policy() {
-        let runtime = RedDBRuntime::mem();
-        let pair = seed(&runtime);
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
-        for (user, statements) in [
-            ("full", ALLOW.to_string()),
-            ("graph_only", r#"{"effect":"allow","actions":["graph:traverse","graph:read"],"resources":["graph:*"]}"#.to_string()),
-            ("deny_collection", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["collection:b163_hidden"]}}"#)),
-            ("deny_table", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["table:b163_hidden"]}}"#)),
-            ("deny_graph", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["graph:b163_hidden"]}}"#)),
-            ("deny_verbs", format!(r#"{ALLOW},{{"effect":"deny","actions":["graph:*"],"resources":["graph:*"]}}"#)),
+        let rt = RedDBRuntime::mem();
+        for s in [
+            "CREATE GRAPH b163_hidden",
+            "CREATE GRAPH b163_open",
+            &format!("INSERT INTO b163_hidden NODE (label, node_type, secret) VALUES ('{HIDDEN}', 'person', '{HIDDEN}')"),
+            &format!("INSERT INTO b163_hidden NODE (label, node_type, secret) VALUES ('{HIDDEN}_2', 'person', '{HIDDEN}')"),
+            &format!("INSERT INTO b163_open NODE (label, node_type) VALUES ('{OPEN}', 'person')"),
         ] {
-            auth.create_user(user, "password", Role::Write).expect("");
-            let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect(""))
-                .expect("");
-            auth.attach_policy(
-                PrincipalRef::User(UserId::platform(user)),
-                &format!("p_{user}"),
-            )
-            .expect("");
+            rt.exec(s);
         }
-        auth.create_user("no_policy", "password", Role::Write)
-            .expect("");
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(auth);
+        let id = |l: &str| {
+            crate::runtime::graph_dsl::resolve_graph_node_properties(&rt, l)
+                .expect(l)
+                .logical_id()
+                .raw()
+                .to_string()
+        };
+        let pair = (id(HIDDEN), id(&format!("{HIDDEN}_2")));
+        rt.exec(&format!(
+            "INSERT INTO b163_hidden EDGE (label, from, to, weight) VALUES ('knows', {}, {}, 1.0)",
+            pair.0, pair.1
+        ));
+        let e = Env::from_rt(rt, true);
+        for (u, p) in [
+            ("full", ALL.to_string()),
+            ("graph_only", r#"{"effect":"allow","actions":["graph:traverse","graph:read"],"resources":["graph:*"]}"#.into()),
+            ("deny_collection", except(r#""select""#, r#""collection:b163_hidden""#)),
+            ("deny_table", except(r#""select""#, r#""table:b163_hidden""#)),
+            ("deny_graph", except(r#""select""#, r#""graph:b163_hidden""#)),
+            ("deny_verbs", except(r#""graph:*""#, r#""graph:*""#)),
+        ] {
+            e.writer(u, &p);
+        }
+        e.user(None, "no_policy", Role::Write, None);
 
-        for (read, seen) in reads(&runtime, None, "full", &pair) {
-            let seen = seen.unwrap_or_else(|error| panic!("{read} {error}"));
-            let marker = if read.contains("topological") {
+        for (read, seen) in reads(&e, None, "full", &pair) {
+            let seen = seen.unwrap_or_else(|err| panic!("{read} {err}"));
+            assert!(seen.contains(if read.contains("topological") {
                 pair.0.as_str()
             } else {
                 HIDDEN
-            };
-            assert!(seen.contains(marker));
+            }));
         }
-        assert_eq!(node_count(&runtime, "full"), Ok(3));
-        let seen = run(None, "graph_only", || {
-            runtime.execute_query("MATCH (n) RETURN n")
-        })
-        .expect("");
-        assert!(format!("{:?}", seen.result).contains(HIDDEN));
-        for user in ["deny_collection", "deny_table", "deny_graph"] {
-            for (read, seen) in reads(&runtime, None, user, &pair) {
-                let seen = seen.unwrap_or_else(|error| error.replace(HIDDEN, ""));
-                assert!(!seen.contains(HIDDEN));
+        assert_eq!(node_count(&e, "full"), Ok(3));
+        assert!(e.ok("graph_only", "MATCH (n) RETURN n").contains(HIDDEN));
+        for u in ["deny_collection", "deny_table", "deny_graph"] {
+            for (_, seen) in reads(&e, None, u, &pair) {
+                assert!(!seen
+                    .unwrap_or_else(|err| err.replace(HIDDEN, ""))
+                    .contains(HIDDEN));
             }
-            let seen = run(None, user, || runtime.execute_query("MATCH (n) RETURN n"))
-                .unwrap_or_else(|error| panic!("{user}: {error}"));
-            assert!(format!("{:?}", seen.result).contains(OPEN));
-            assert_eq!(node_count(&runtime, user), Ok(1));
+            assert!(e.ok(u, "MATCH (n) RETURN n").contains(OPEN));
+            assert_eq!(node_count(&e, u), Ok(1));
         }
-        for (tenant, user) in [
+        for (t, u) in [
             (None, "deny_verbs"),
             (None, "no_policy"),
             (Some("acme"), "full"),
         ] {
-            for (read, seen) in reads(&runtime, tenant, user, &pair) {
-                let error = match seen {
-                    Err(error) => error,
-                    Ok(seen) => panic!("{user} {read} {seen}"),
-                };
-                assert!(error.contains("denied"));
+            for (read, seen) in reads(&e, t, u, &pair) {
+                assert!(seen.expect_err(&format!("{u} {read}")).contains("denied"));
             }
         }
     }
@@ -4865,12 +3660,8 @@ mod b163_tests {
 
 #[cfg(test)]
 mod b186_tests {
-    use crate::auth::policies::Policy;
-    use crate::auth::store::{AuthStore, PrincipalRef};
-    use crate::auth::{AuthConfig, Role, UserId};
-    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-    use crate::runtime::RedDBRuntime;
-    use std::sync::Arc;
+    use super::test_support::*;
+
     const COLLECTIONS: [(&str, &str); 8] = [
         ("b186_pii", "MARKSSN"),
         ("b186_plain", "MARKPLAIN"),
@@ -4881,7 +3672,6 @@ mod b186_tests {
         ("b186_orders", "MARKACME"),
         ("b186_orders", "MARKVICTIM"),
     ];
-
     const UNIVERSAL: [&str; 13] = [
         "SELECT * FROM any",
         "SELECT * FROM ANY",
@@ -4898,178 +3688,101 @@ mod b186_tests {
         "SELECT * FROM (SELECT * FROM ANY) nested",
     ];
 
-    fn run(
-        runtime: &RedDBRuntime,
-        tenant: Option<&str>,
-        user: &str,
-        statement: &str,
-    ) -> Result<String, String> {
-        let bundle = SnapshotBundle {
-            auth: Some((user.to_string(), Role::Write)),
-            auth_principal: Some(UserId::from_parts(tenant, user)),
-            tenant: tenant.map(str::to_string),
-            peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            ..Default::default()
-        };
-        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
-            .map(|result| format!("{:?}", result.result))
-            .map_err(|error| error.to_string())
-    }
-
-    fn attach(auth: &AuthStore, tenant: Option<&str>, user: &str, statements: &str) {
-        let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-        auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("install policy");
-        auth.attach_policy(
-            PrincipalRef::User(UserId::from_parts(tenant, user)),
-            &format!("p_{user}"),
-        )
-        .expect("attach policy");
-    }
-
-    const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
-
-    fn callers() -> Vec<(Option<&'static str>, &'static str, String)> {
-        let deny = |resources: &str| {
-            format!(r#"{ALL},{{"effect":"deny","actions":["select"],"resources":[{resources}]}}"#)
-        };
+    fn callers() -> Vec<(Option<&'static str>, &'static str, Option<String>)> {
+        let d = |res: &str| Some(except(r#""select""#, res));
         vec![
-            (None, "full", ALL.to_string()),
-            (
-                None,
-                "deny_table",
-                deny(r#""table:b186_plain","table:b186_docs","table:b186_kv","table:b186_cfg""#),
-            ),
-            (
-                None,
-                "deny_collection",
-                deny(r#""collection:b186_plain","collection:b186_docs","collection:b186_kv""#),
-            ),
-            (
-                None,
-                "deny_column",
-                deny(r#""column:b186_plain.note","column:b186_docs.*""#),
-            ),
-            (None, "deny_any_note", deny(r#""column:*.note""#)),
-            (
-                None,
-                "deny_config",
-                format!(
-                    r#"{ALL},{{"effect":"deny","actions":["config:read"],"resources":["config:b186_cfg.*"]}}"#
-                ),
-            ),
-            (
-                None,
-                "only_universal",
-                r#"{"effect":"allow","actions":["select"],"resources":["table:any","table:ANY","table:Any","table:_any","table:all","table:entity","table:universal","table:UNIVERSAL","table:mixed"]}"#.to_string(),
-            ),
-            (None, "no_policy", String::new()),
-            (
-                Some("acme"),
-                "recipe",
-                r#"{"effect":"allow","actions":["select"],"resources":["table:*"],"condition":{"tenant_match":true}}"#.to_string(),
-            ),
+            (None, "full", Some(ALL.into())),
+            (None, "deny_table", d(r#""table:b186_plain","table:b186_docs","table:b186_kv","table:b186_cfg""#)),
+            (None, "deny_collection", d(r#""collection:b186_plain","collection:b186_docs","collection:b186_kv""#)),
+            (None, "deny_column", d(r#""column:b186_plain.note","column:b186_docs.*""#)),
+            (None, "deny_any_note", d(r#""column:*.note""#)),
+            (None, "deny_config", Some(except(r#""config:read""#, r#""config:b186_cfg.*""#))),
+            (None, "only_universal", Some(r#"{"effect":"allow","actions":["select"],"resources":["table:any","table:ANY","table:Any","table:_any","table:all","table:entity","table:universal","table:UNIVERSAL","table:mixed"]}"#.into())),
+            (None, "no_policy", None),
+            (Some("acme"), "recipe", Some(r#"{"effect":"allow","actions":["select"],"resources":["table:*"],"condition":{"tenant_match":true}}"#.into())),
         ]
     }
 
-    fn seed() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        for statement in [
-            "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
-            "INSERT INTO b186_plain (id, note) VALUES (1, 'MARKPLAIN')",
-            "CREATE DOCUMENT b186_docs",
-            r#"INSERT INTO b186_docs DOCUMENT VALUES ({"note":"MARKDOCS"})"#,
-            "CREATE KV b186_kv",
-            "KV PUT b186_kv.k = 'MARKKV'",
-            "CREATE CONFIG b186_cfg",
-            "PUT CONFIG b186_cfg mode = 'MARKCFG'",
-            "CREATE TABLE b186_rls (id INTEGER, note TEXT)",
-            "INSERT INTO b186_rls (id, note) VALUES (1, 'MARKRLS')",
-            "INSERT INTO b186_rls (id, note) VALUES (2, 'MARKSHOWN')",
-            "CREATE POLICY b186_shown ON b186_rls FOR SELECT USING (id = 2)",
-            "ALTER TABLE b186_rls ENABLE ROW LEVEL SECURITY",
-            "CREATE TABLE b186_orders (id INTEGER, tenant_id TEXT, note TEXT) TENANT BY (tenant_id)",
-            "INSERT INTO b186_orders (id, tenant_id, note) VALUES (1, 'acme', 'MARKACME')",
-            "INSERT INTO b186_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
-            "CREATE TABLE b186_pii (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
-            "INSERT INTO b186_pii (id, ssn) VALUES (5, 'MARKSSN')",
-        ] {
-            runtime
-                .exec(statement);
+    fn seed() -> Env {
+        let e = Env::seeded(
+            true,
+            &[
+                "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
+                "INSERT INTO b186_plain (id, note) VALUES (1, 'MARKPLAIN')",
+                "CREATE DOCUMENT b186_docs",
+                r#"INSERT INTO b186_docs DOCUMENT VALUES ({"note":"MARKDOCS"})"#,
+                "CREATE KV b186_kv",
+                "KV PUT b186_kv.k = 'MARKKV'",
+                "CREATE CONFIG b186_cfg",
+                "PUT CONFIG b186_cfg mode = 'MARKCFG'",
+                "CREATE TABLE b186_rls (id INTEGER, note TEXT)",
+                "INSERT INTO b186_rls (id, note) VALUES (1, 'MARKRLS')",
+                "INSERT INTO b186_rls (id, note) VALUES (2, 'MARKSHOWN')",
+                "CREATE POLICY b186_shown ON b186_rls FOR SELECT USING (id = 2)",
+                "ALTER TABLE b186_rls ENABLE ROW LEVEL SECURITY",
+                "CREATE TABLE b186_orders (id INTEGER, tenant_id TEXT, note TEXT) TENANT BY (tenant_id)",
+                "INSERT INTO b186_orders (id, tenant_id, note) VALUES (1, 'acme', 'MARKACME')",
+                "INSERT INTO b186_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
+                "CREATE TABLE b186_pii (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
+                "INSERT INTO b186_pii (id, ssn) VALUES (5, 'MARKSSN')",
+            ],
+        );
+        for (t, u, p) in callers() {
+            e.user(t, u, Role::Write, p.as_deref());
         }
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for (tenant, user, statements) in callers() {
-            auth.create_user_in_tenant(tenant, user, "pw", Role::Write)
-                .expect("user");
-            if !statements.is_empty() {
-                attach(&auth, tenant, user, &statements);
-            }
-        }
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(Arc::clone(&auth));
-        (runtime, auth)
+        e
     }
 
     #[test]
     fn b186_universal_reads_show_what_the_direct_reads_show() {
-        let (runtime, _auth) = seed();
-        for (tenant, user, _) in callers() {
+        let e = seed();
+        for (t, u, _) in callers() {
             let direct: Vec<&str> = COLLECTIONS
                 .iter()
-                .filter(|(name, marker)| {
-                    run(&runtime, tenant, user, &format!("SELECT * FROM {name}"))
-                        .is_ok_and(|seen| seen.contains(marker))
+                .filter(|(n, m)| {
+                    (u != "deny_config" || *m != "MARKCFG")
+                        && e.wt(t, u, &format!("SELECT * FROM {n}"))
+                            .is_ok_and(|s| s.contains(m))
                 })
-                .map(|(_, marker)| *marker)
-                .collect();
-            let direct: Vec<&str> = direct
-                .into_iter()
-                .filter(|marker| user != "deny_config" || *marker != "MARKCFG")
+                .map(|(_, m)| *m)
                 .collect();
             let mut answered = 0;
-            for statement in UNIVERSAL {
-                let _ = run(&runtime, None, "full", statement);
-                let Ok(seen) = run(&runtime, tenant, user, statement) else {
+            for stmt in UNIVERSAL {
+                let _ = e.w("full", stmt);
+                let Ok(seen) = e.wt(t, u, stmt) else {
                     continue;
                 };
                 answered += 1;
-                let universal: Vec<&str> = COLLECTIONS
+                let univ: Vec<&str> = COLLECTIONS
                     .iter()
-                    .map(|(_, marker)| *marker)
-                    .filter(|marker| seen.contains(marker))
+                    .map(|(_, m)| *m)
+                    .filter(|m| seen.contains(m))
                     .collect();
-                assert_eq!(universal, direct);
+                assert_eq!(univ, direct);
             }
-            match user {
+            match u {
                 "no_policy" => assert_eq!(answered, 0),
                 _ => assert!(answered >= UNIVERSAL.len() - 1),
             }
             assert!(!direct.contains(&"MARKSSN"));
-            match user {
+            match u {
                 "full" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG"]),
                 "recipe" => assert_eq!(
                     direct,
                     ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG", "MARKACME"]
                 ),
-                "deny_table" | "only_universal" | "no_policy" => {
-                    assert!(direct.is_empty())
-                }
+                "deny_table" | "only_universal" | "no_policy" => assert!(direct.is_empty()),
                 "deny_config" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV"]),
                 _ => assert!(!direct.contains(&"MARKPLAIN")),
             }
         }
-        let seen = run(&runtime, None, "full", "SELECT * FROM any").expect("");
-        assert!(seen.contains("MARKSHOWN"));
+        assert!(e.ok("full", "SELECT * FROM any").contains("MARKSHOWN"));
     }
 
     #[test]
     fn b186_filters_joins_and_groups_over_the_universal_source_are_scoped() {
-        let (runtime, _auth) = seed();
-        for statement in [
+        let e = seed();
+        for stmt in [
             "SELECT * WHERE note = 'MARKVICTIM'",
             "SELECT * FROM any WHERE note = 'MARKVICTIM'",
             "SELECT * FROM any WHERE note = 'MARKVICTIM' OR note = 'MARKRLS'",
@@ -5087,69 +3800,50 @@ mod b186_tests {
             "SELECT (SELECT note FROM ANY a WHERE a.note = 'MARKVICTIM') AS leaked",
             "WITH w AS (SELECT * FROM ANY) SELECT * FROM w",
         ] {
-            for (tenant, user) in [
-                (Some("acme"), "recipe"),
-                (None, "deny_table"),
-                (None, "only_universal"),
-            ] {
-                let Ok(seen) = run(&runtime, tenant, user, statement) else {
+            for (t, u) in [(Some("acme"), "recipe"), (None, "deny_table"), (None, "only_universal")] {
+                let Ok(seen) = e.wt(t, u, stmt) else {
                     continue;
                 };
-                let hidden: &[&str] = if user == "recipe" {
+                let hidden: &[&str] = if u == "recipe" {
                     &["\"MARKVICTIM\"", "\"MARKRLS\""]
                 } else {
                     &["\"MARKPLAIN\"", "\"MARKDOCS\"", "\"MARKVICTIM\"", "\"MARKRLS\""]
                 };
-                for marker in hidden {
-                    assert!(!seen.contains(marker), "{user}: {statement}: {seen}");
+                for m in hidden {
+                    assert!(!seen.contains(m), "{u}: {stmt}: {seen}");
                 }
-                if statement.contains("EXISTS") {
-                    assert!(!seen.contains("MARKPLAIN"), "{user}: {statement}: {seen}");
+                if stmt.contains("EXISTS") {
+                    assert!(!seen.contains("MARKPLAIN"), "{u}: {stmt}: {seen}");
                 }
             }
         }
-        let seen = run(&runtime, None, "full", "SELECT * WHERE note = 'MARKPLAIN'").expect("full");
-        assert!(seen.contains("MARKPLAIN"), "{seen}");
+        assert!(e
+            .ok("full", "SELECT * WHERE note = 'MARKPLAIN'")
+            .contains("MARKPLAIN"));
     }
 
     #[test]
     fn b186_universal_results_are_not_cached() {
-        let (runtime, auth) = seed();
-        let statement = "SELECT * FROM any WHERE note = 'MARKPLAIN'";
-        assert!(run(&runtime, None, "full", statement)
-            .expect("")
-            .contains("MARKPLAIN"));
-        attach(
-            &auth,
+        let e = seed();
+        let s = "SELECT * FROM any WHERE note = 'MARKPLAIN'";
+        assert!(e.ok("full", s).contains("MARKPLAIN"));
+        e.policy(
             None,
             "full",
-            &format!(
-                r#"{ALL},{{"effect":"deny","actions":["select"],"resources":["table:b186_plain"]}}"#
-            ),
+            &except(r#""select""#, r#""table:b186_plain""#),
         );
-        let seen = run(&runtime, None, "full", statement).expect("");
-        assert!(!seen.contains("MARKPLAIN"));
-        let statement = "SELECT * FROM any WHERE id = 77";
-        assert!(!run(&runtime, None, "deny_any_note", statement)
-            .expect("")
-            .contains("77"));
-        runtime.exec("CREATE TABLE b186_late (id INTEGER)");
-        runtime.exec("INSERT INTO b186_late (id) VALUES (77)");
-        assert!(run(&runtime, None, "deny_any_note", statement)
-            .expect("")
-            .contains("77"));
+        assert!(!e.ok("full", s).contains("MARKPLAIN"));
+        let s = "SELECT * FROM any WHERE id = 77";
+        assert!(!e.ok("deny_any_note", s).contains("77"));
+        e.rt.exec("CREATE TABLE b186_late (id INTEGER)");
+        e.rt.exec("INSERT INTO b186_late (id) VALUES (77)");
+        assert!(e.ok("deny_any_note", s).contains("77"));
     }
 
     #[test]
     fn b186_a_materialized_view_cannot_store_the_universal_source() {
-        let (runtime, _auth) = seed();
-        run(
-            &runtime,
-            None,
-            "full",
-            "CREATE VIEW b186_view AS SELECT * FROM ANY",
-        )
-        .expect("view");
+        let e = seed();
+        e.ok("full", "CREATE VIEW b186_view AS SELECT * FROM ANY");
         for (n, body) in [
             "SELECT * FROM any",
             "SELECT * FROM UNIVERSAL",
@@ -5161,182 +3855,119 @@ mod b186_tests {
         .into_iter()
         .enumerate()
         {
-            let statement = format!("CREATE MATERIALIZED VIEW b186_mv{n} AS {body}");
-            let error = run(&runtime, None, "full", &statement).expect_err(&statement);
-            assert!(error.contains("universal source"), "{statement}: {error}");
+            assert!(e
+                .err(
+                    "full",
+                    &format!("CREATE MATERIALIZED VIEW b186_mv{n} AS {body}")
+                )
+                .contains("universal source"));
         }
-        run(
-            &runtime,
-            None,
+        e.ok(
             "full",
             "CREATE MATERIALIZED VIEW b186_mv_scalar AS SELECT 1 AS one",
-        )
-        .expect("a scalar view reads nothing");
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        for statement in [
-            "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
-            "INSERT INTO b186_plain (id, note) VALUES (1, 'MARKPLAIN')",
-            "CREATE VIEW b186_view AS SELECT * FROM any",
-            "CREATE MATERIALIZED VIEW b186_old AS SELECT * FROM any",
-            "CREATE MATERIALIZED VIEW b186_chained AS SELECT * FROM b186_view",
-        ] {
-            runtime.exec(statement);
-        }
-        runtime.set_auth_store(Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        })));
-        for view in ["b186_old", "b186_chained"] {
-            let error = runtime
-                .execute_query(&format!("REFRESH MATERIALIZED VIEW {view}"))
-                .expect_err(view);
-            assert!(error.to_string().contains("universal source"), "{error}");
+        );
+        let e2 = Env::seeded(
+            false,
+            &[
+                "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
+                "INSERT INTO b186_plain (id, note) VALUES (1, 'MARKPLAIN')",
+                "CREATE VIEW b186_view AS SELECT * FROM any",
+                "CREATE MATERIALIZED VIEW b186_old AS SELECT * FROM any",
+                "CREATE MATERIALIZED VIEW b186_chained AS SELECT * FROM b186_view",
+            ],
+        );
+        for v in ["b186_old", "b186_chained"] {
+            assert!(e2
+                .rt
+                .exec_err(&format!("REFRESH MATERIALIZED VIEW {v}"))
+                .to_string()
+                .contains("universal source"));
         }
     }
 
     #[test]
     fn b186_scalars_need_no_grant_and_a_scan_needs_a_statement() {
-        let (runtime, _auth) = seed();
-        for user in ["no_policy", "full"] {
-            let bundle = SnapshotBundle {
-                auth: Some((user.to_string(), Role::Write)),
-                auth_principal: Some(UserId::platform(user)),
-                peer: crate::runtime::execution_context::RequestPeer::Unknown,
-                ..Default::default()
-            };
-            for statement in [
+        let e = seed();
+        for u in ["no_policy", "full"] {
+            for stmt in [
                 "SELECT 1 AS one",
                 "SELECT * FROM (SELECT 1 AS one) s",
                 "SELECT * FROM (SELECT * FROM (SELECT 1 AS one) a) b",
             ] {
-                let rows = with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
-                    .unwrap_or_else(|error| panic!("{user}: {statement}: {error}"));
+                let rows = e.with(None, u, Role::Write, || e.rt.exec(stmt));
                 assert_eq!(rows.result.records.len(), 1);
             }
         }
-        let error = crate::runtime::record_search::scan_runtime_universal_source_records_limited(
-            &runtime.db(),
+        let err = crate::runtime::record_search::scan_runtime_universal_source_records_limited(
+            &e.rt.db(),
             None,
             None,
         )
         .expect_err("no statement context");
-        assert!(error.to_string().contains("inside a statement"));
+        assert!(err.to_string().contains("inside a statement"));
     }
 }
 
 #[cfg(test)]
 mod b187_tests {
-    use crate::auth::policies::Policy;
-    use crate::auth::store::{AuthStore, PrincipalRef};
-    use crate::auth::{AuthConfig, Role, UserId};
-    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-    use crate::runtime::RedDBRuntime;
-    use std::sync::Arc;
+    use super::test_support::*;
 
-    const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
-
-    fn run(
-        runtime: &RedDBRuntime,
-        tenant: Option<&str>,
-        user: &str,
-        statement: &str,
-    ) -> Result<String, String> {
-        let role = if user == "root" {
-            Role::Admin
-        } else {
-            Role::Write
-        };
-        let bundle = SnapshotBundle {
-            auth: Some((user.to_string(), role)),
-            auth_principal: Some(UserId::from_parts(tenant, user)),
-            tenant: tenant.map(str::to_string),
-            peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            ..Default::default()
-        };
-        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
-            .map(|result| format!("{:?}", result.result))
-            .map_err(|error| error.to_string())
-    }
-
-    fn policy(auth: &AuthStore, tenant: Option<&str>, user: &str, statements: &str) {
-        let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
-        auth.put_policy(Policy::from_json_str(&policy).expect(""))
-            .expect("");
-        auth.attach_policy(
-            PrincipalRef::User(UserId::from_parts(tenant, user)),
-            &format!("p_{user}"),
+    fn run(e: &Env, t: Option<&str>, u: &str, sql: &str) -> Result<String, String> {
+        e.run(
+            t,
+            u,
+            if u == "root" {
+                Role::Admin
+            } else {
+                Role::Write
+            },
+            sql,
         )
-        .expect("");
     }
 
-    fn deny(resources: &str) -> String {
-        format!(r#"{ALL},{{"effect":"deny","actions":["select"],"resources":[{resources}]}}"#)
-    }
-
-    fn auth_store() -> Arc<AuthStore> {
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        auth
-    }
-
-    fn seed() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::mem();
-        for statement in [
-            "CREATE TABLE b187_secret (id INTEGER, note TEXT)",
-            "INSERT INTO b187_secret (id, note) VALUES (1, 'MARKSECRET')",
-            "CREATE TABLE b187_open (id INTEGER, note TEXT)",
-            "INSERT INTO b187_open (id, note) VALUES (1, 'MARKOPEN')",
-            "CREATE TABLE b187_pii (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
-            "INSERT INTO b187_pii (id, ssn) VALUES (1, 'MARKSSN')",
-            "CREATE KV b187_kv",
-            "KV PUT b187_kv.k = 'MARKKV'",
-            "CREATE CONFIG b187_cfg",
-            "PUT CONFIG b187_cfg mode = 'MARKCFG'",
-            "CREATE TABLE b187_orders (id INTEGER, tenant_id TEXT, note TEXT) TENANT BY (tenant_id)",
-            "INSERT INTO b187_orders (id, tenant_id, note) VALUES (1, 'acme', 'MARKACME')",
-            "INSERT INTO b187_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
-        ] {
-            runtime
-                .exec(statement);
-        }
-        let auth = auth_store();
-        for (tenant, user) in [
-            (None, "root"),
-            (None, "writer"),
-            (Some("acme"), "ann"),
-            (Some("victim"), "vic"),
-        ] {
-            auth.create_user_in_tenant(tenant, user, "pw", Role::Write)
-                .expect("");
-        }
-        policy(&auth, None, "root", ALL);
-        policy(
-            &auth,
-            None,
-            "writer",
-            &deny(r#""table:b187_secret","table:b187_kv","table:b187_cfg""#),
+    fn seed() -> Env {
+        let e = Env::seeded(
+            true,
+            &[
+                "CREATE TABLE b187_secret (id INTEGER, note TEXT)",
+                "INSERT INTO b187_secret (id, note) VALUES (1, 'MARKSECRET')",
+                "CREATE TABLE b187_open (id INTEGER, note TEXT)",
+                "INSERT INTO b187_open (id, note) VALUES (1, 'MARKOPEN')",
+                "CREATE TABLE b187_pii (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
+                "INSERT INTO b187_pii (id, ssn) VALUES (1, 'MARKSSN')",
+                "CREATE KV b187_kv",
+                "KV PUT b187_kv.k = 'MARKKV'",
+                "CREATE CONFIG b187_cfg",
+                "PUT CONFIG b187_cfg mode = 'MARKCFG'",
+                "CREATE TABLE b187_orders (id INTEGER, tenant_id TEXT, note TEXT) TENANT BY (tenant_id)",
+                "INSERT INTO b187_orders (id, tenant_id, note) VALUES (1, 'acme', 'MARKACME')",
+                "INSERT INTO b187_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
+            ],
         );
-        policy(&auth, Some("acme"), "ann", ALL);
-        policy(&auth, Some("victim"), "vic", ALL);
-        runtime.set_auth_store(Arc::clone(&auth));
-        (runtime, auth)
+        let wp = except(
+            r#""select""#,
+            r#""table:b187_secret","table:b187_kv","table:b187_cfg""#,
+        );
+        for (t, u, p) in [
+            (None, "root", ALL),
+            (None, "writer", wp.as_str()),
+            (Some("acme"), "ann", ALL),
+            (Some("victim"), "vic", ALL),
+        ] {
+            e.user(t, u, Role::Write, Some(p));
+        }
+        e
     }
 
-    fn scheduled_refresh(runtime: &RedDBRuntime, view: &str) -> Result<(), String> {
-        runtime
-            .execute_query(&format!("REFRESH MATERIALIZED VIEW {view}"))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+    fn refresh(e: &Env, v: &str) -> Result<(), String> {
+        e.rt.execute_query(&format!("REFRESH MATERIALIZED VIEW {v}"))
+            .map(drop)
+            .map_err(|err| err.to_string())
     }
 
     #[test]
     fn b187_creating_a_view_needs_the_rights_to_read_its_sources() {
-        let (runtime, _auth) = seed();
+        let e = seed();
         for (n, body) in [
             "SELECT * FROM b187_secret",
             "SELECT note FROM b187_secret WHERE id = 1",
@@ -5349,138 +3980,114 @@ mod b187_tests {
         .into_iter()
         .enumerate()
         {
-            let statement =
-                format!("CREATE MATERIALIZED VIEW b187_mv{n} AS {body} REFRESH EVERY 1 s");
-            let error = run(&runtime, None, "writer", &statement).expect_err(&statement);
-            assert!(error.contains("denied"));
-            assert!(scheduled_refresh(&runtime, &format!("b187_mv{n}")).is_err());
+            let s = format!("CREATE MATERIALIZED VIEW b187_mv{n} AS {body} REFRESH EVERY 1 s");
+            assert!(e.err("writer", &s).contains("denied"));
+            assert!(refresh(&e, &format!("b187_mv{n}")).is_err());
         }
-        run(
-            &runtime,
-            None,
+        e.ok(
             "writer",
             "CREATE MATERIALIZED VIEW b187_ok AS SELECT * FROM b187_open",
-        )
-        .expect("");
-        scheduled_refresh(&runtime, "b187_ok").expect("");
-        let seen = run(&runtime, None, "writer", "SELECT * FROM b187_ok").expect("");
-        assert!(seen.contains("MARKOPEN"));
+        );
+        refresh(&e, "b187_ok").expect("");
+        assert!(e.ok("writer", "SELECT * FROM b187_ok").contains("MARKOPEN"));
     }
 
     #[test]
     fn b187_every_refresh_uses_the_current_rights_of_the_owner() {
-        let (runtime, auth) = seed();
-        let read =
-            |view: &str| run(&runtime, None, "root", &format!("SELECT * FROM {view}")).expect("");
-        for (view, body) in [
+        let e = seed();
+        let read = |v: &str| run(&e, None, "root", &format!("SELECT * FROM {v}")).expect("");
+        for (v, body) in [
             ("b187_mask", "SELECT * FROM b187_pii"),
             ("b187_expr", "SELECT KV('b187_kv', 'k') AS v"),
             ("b187_live", "SELECT * FROM b187_open"),
         ] {
-            run(
-                &runtime,
-                None,
-                "writer",
-                &format!("CREATE MATERIALIZED VIEW {view} AS {body}"),
-            )
-            .unwrap_or_else(|error| panic!("{view}: {error}"));
-            scheduled_refresh(&runtime, view).unwrap_or_else(|error| panic!("{view}: {error}"));
-            run(
-                &runtime,
-                None,
-                "root",
-                &format!("REFRESH MATERIALIZED VIEW {view}"),
-            )
-            .unwrap_or_else(|error| panic!("{view}: {error}"));
+            e.ok("writer", &format!("CREATE MATERIALIZED VIEW {v} AS {body}"));
+            refresh(&e, v).unwrap_or_else(|err| panic!("{v}: {err}"));
+            run(&e, None, "root", &format!("REFRESH MATERIALIZED VIEW {v}"))
+                .unwrap_or_else(|err| panic!("{v}: {err}"));
         }
         assert!(!read("b187_mask").contains("MARKSSN"));
         assert!(!read("b187_expr").contains("MARKKV"));
         assert!(read("b187_live").contains("MARKOPEN"));
         run(
-            &runtime,
+            &e,
             None,
             "root",
             "CREATE VIEW b187_src AS SELECT * FROM b187_open",
         )
         .expect("");
-        run(
-            &runtime,
-            None,
+        e.ok(
             "writer",
             "CREATE MATERIALIZED VIEW b187_over AS SELECT * FROM b187_src",
-        )
-        .expect("");
+        );
         run(
-            &runtime,
+            &e,
             None,
             "root",
             "CREATE OR REPLACE VIEW b187_src AS SELECT * FROM b187_secret",
         )
         .expect("");
-        let error = scheduled_refresh(&runtime, "b187_over").expect_err("replaced source");
-        assert!(error.contains("denied"));
+        assert!(refresh(&e, "b187_over")
+            .expect_err("replaced source")
+            .contains("denied"));
         assert!(!read("b187_over").contains("MARKSECRET"));
-        policy(
-            &auth,
+        e.policy(
             None,
             "writer",
-            &deny(r#""table:b187_secret","table:b187_open""#),
+            &except(r#""select""#, r#""table:b187_secret","table:b187_open""#),
         );
-        runtime.exec("INSERT INTO b187_open (id, note) VALUES (2, 'MARKLATER')");
-        let error = scheduled_refresh(&runtime, "b187_live").expect_err("revoked");
-        assert!(error.contains("denied"));
+        e.rt.exec("INSERT INTO b187_open (id, note) VALUES (2, 'MARKLATER')");
+        assert!(refresh(&e, "b187_live")
+            .expect_err("revoked")
+            .contains("denied"));
         let seen = read("b187_live");
         assert!(seen.contains("MARKOPEN") && !seen.contains("MARKLATER"));
-        policy(&auth, None, "writer", ALL);
-        scheduled_refresh(&runtime, "b187_live").expect("");
+        e.policy(None, "writer", ALL);
+        refresh(&e, "b187_live").expect("");
         assert!(read("b187_live").contains("MARKLATER"));
-        auth.delete_user("writer").expect("");
-        let error = scheduled_refresh(&runtime, "b187_live").expect_err("no owner");
-        assert!(error.contains("no longer an enabled user"));
+        e.auth.delete_user("writer").expect("");
+        assert!(refresh(&e, "b187_live")
+            .expect_err("no owner")
+            .contains("no longer an enabled user"));
     }
 
     #[test]
     fn b187_a_tenant_view_holds_only_its_owners_rows() {
-        let (runtime, _auth) = seed();
+        let e = seed();
         run(
-            &runtime,
+            &e,
             Some("acme"),
             "ann",
             "CREATE MATERIALIZED VIEW b187_mine AS SELECT * FROM b187_orders",
         )
         .expect("");
-        let check = |by: &str| {
-            let seen = run(&runtime, None, "root", "SELECT * FROM b187_mine").expect("");
-            assert!(seen.contains("MARKACME"));
-            assert!(!seen.contains("MARKVICTIM"));
+        let check = || {
+            let seen = run(&e, None, "root", "SELECT * FROM b187_mine").expect("");
+            assert!(seen.contains("MARKACME") && !seen.contains("MARKVICTIM"));
         };
-        scheduled_refresh(&runtime, "b187_mine").expect("");
-        check("scheduler");
-        let refresh = "REFRESH MATERIALIZED VIEW b187_mine";
-        for (tenant, user, statement) in [
-            (Some("victim"), "vic", refresh.to_string()),
-            (None, "root", refresh.to_string()),
-            (None, "root", format!("WITHIN TENANT 'victim' {refresh}")),
+        refresh(&e, "b187_mine").expect("");
+        check();
+        let r = "REFRESH MATERIALIZED VIEW b187_mine";
+        for (t, u, s) in [
+            (Some("victim"), "vic", r.to_string()),
+            (None, "root", r.to_string()),
+            (None, "root", format!("WITHIN TENANT 'victim' {r}")),
         ] {
-            let _ = run(&runtime, tenant, user, &statement);
-            check(user);
+            let _ = run(&e, t, u, &s);
+            check();
         }
     }
 
     #[test]
     fn b187_a_refresh_has_no_more_than_the_role_of_the_creating_credential() {
-        let (runtime, auth) = seed();
-        auth.create_user("boss", "pw", Role::Admin).expect("");
-        policy(&auth, None, "boss", ALL);
-        run(
-            &runtime,
-            None,
+        let e = seed();
+        e.user(None, "boss", Role::Admin, Some(ALL));
+        e.ok(
             "boss",
             "CREATE MATERIALIZED VIEW b187_role AS SELECT CURRENT_ROLE() AS r",
-        )
-        .expect("");
-        scheduled_refresh(&runtime, "b187_role").expect("");
-        let seen = run(&runtime, None, "root", "SELECT * FROM b187_role").expect("");
+        );
+        refresh(&e, "b187_role").expect("");
+        let seen = run(&e, None, "root", "SELECT * FROM b187_role").expect("");
         assert!(seen.contains("\"write\"") && !seen.contains("\"admin\""));
     }
 
@@ -5488,49 +4095,42 @@ mod b187_tests {
     fn b187_a_replaced_view_never_runs_with_the_previous_owners_rights() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        let (runtime, _auth) = seed();
-        let create = |tenant: &str, user: &str| {
-            run(
-                &runtime,
-                Some(tenant),
-                user,
-                &format!(
-                    "CREATE OR REPLACE MATERIALIZED VIEW b187_race AS SELECT note, 'BY{tenant}' AS made FROM b187_orders"
-                ),
-            )
-            .expect("");
+        let e = seed();
+        let create = |t: &str, u: &str| {
+            run(&e, Some(t), u, &format!("CREATE OR REPLACE MATERIALIZED VIEW b187_race AS SELECT note, 'BY{t}' AS made FROM b187_orders")).expect("");
         };
         create("acme", "ann");
         let (done, refreshed) = (AtomicBool::new(false), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let drop = |tenant: &str, user: &str| {
-                    let statement = "DROP MATERIALIZED VIEW b187_race";
-                    run(&runtime, Some(tenant), user, statement).expect("");
+                let drop_v = |t: &str, u: &str| {
+                    run(&e, Some(t), u, "DROP MATERIALIZED VIEW b187_race").expect("");
                 };
                 let began = std::time::Instant::now();
                 for round in 0.. {
-                    let waits =
-                        refreshed.load(Ordering::Acquire) == 0 && began.elapsed().as_secs() < 60;
-                    if round >= 150 && !waits {
+                    if round >= 150
+                        && !(refreshed.load(Ordering::Acquire) == 0
+                            && began.elapsed().as_secs() < 60)
+                    {
                         break;
                     }
-                    drop("acme", "ann");
+                    drop_v("acme", "ann");
                     create("victim", "vic");
-                    drop("victim", "vic");
+                    drop_v("victim", "vic");
                     create("acme", "ann");
                 }
                 done.store(true, Ordering::Release);
             });
             while !done.load(Ordering::Acquire) {
-                let ran = scheduled_refresh(&runtime, "b187_race").is_ok();
-                refreshed.fetch_add(usize::from(ran), Ordering::AcqRel);
-                let Ok(seen) = run(&runtime, None, "root", "SELECT * FROM b187_race") else {
+                refreshed.fetch_add(
+                    usize::from(refresh(&e, "b187_race").is_ok()),
+                    Ordering::AcqRel,
+                );
+                let Ok(seen) = run(&e, None, "root", "SELECT * FROM b187_race") else {
                     continue;
                 };
                 for (owner, hidden) in [("BYacme", "MARKVICTIM"), ("BYvictim", "MARKACME")] {
-                    let mixed = seen.contains(owner) && seen.contains(hidden);
-                    assert!(!mixed);
+                    assert!(!(seen.contains(owner) && seen.contains(hidden)));
                 }
             }
             assert!(refreshed.load(Ordering::Acquire) > 0);
@@ -5539,113 +4139,75 @@ mod b187_tests {
 
     #[test]
     fn b187_a_view_without_a_recorded_owner_stops_refreshing_until_recreated() {
-        let runtime = RedDBRuntime::mem();
-        for statement in [
-            "CREATE TABLE b187_t (id INTEGER, note TEXT)",
-            "INSERT INTO b187_t (id, note) VALUES (1, 'MARKOLD')",
-            "CREATE MATERIALIZED VIEW b187_legacy AS SELECT * FROM b187_t",
-            "REFRESH MATERIALIZED VIEW b187_legacy",
-            "INSERT INTO b187_t (id, note) VALUES (2, 'MARKNEW')",
-        ] {
-            runtime.exec(statement);
-        }
-        let auth = auth_store();
-        auth.create_user("root", "pw", Role::Write).expect("");
-        policy(&auth, None, "root", ALL);
-        runtime.set_auth_store(auth);
-
-        let error = scheduled_refresh(&runtime, "b187_legacy").expect_err("no owner");
-        assert!(error.contains("no recorded owner"));
-        let error = run(
-            &runtime,
-            None,
-            "root",
-            "REFRESH MATERIALIZED VIEW b187_legacy",
-        )
-        .expect_err("no owner, by hand");
-        assert!(error.contains("CREATE OR REPLACE"));
-        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("");
+        let e = Env::seeded(
+            true,
+            &[
+                "CREATE TABLE b187_t (id INTEGER, note TEXT)",
+                "INSERT INTO b187_t (id, note) VALUES (1, 'MARKOLD')",
+                "CREATE MATERIALIZED VIEW b187_legacy AS SELECT * FROM b187_t",
+                "REFRESH MATERIALIZED VIEW b187_legacy",
+                "INSERT INTO b187_t (id, note) VALUES (2, 'MARKNEW')",
+            ],
+        );
+        e.writer("root", ALL);
+        assert!(refresh(&e, "b187_legacy")
+            .expect_err("no owner")
+            .contains("no recorded owner"));
+        assert!(
+            run(&e, None, "root", "REFRESH MATERIALIZED VIEW b187_legacy")
+                .expect_err("no owner")
+                .contains("CREATE OR REPLACE")
+        );
+        let seen = run(&e, None, "root", "SELECT * FROM b187_legacy").expect("");
         assert!(seen.contains("MARKOLD") && !seen.contains("MARKNEW"));
-
         run(
-            &runtime,
+            &e,
             None,
             "root",
             "CREATE OR REPLACE MATERIALIZED VIEW b187_legacy AS SELECT * FROM b187_t",
         )
         .expect("");
-        scheduled_refresh(&runtime, "b187_legacy").expect("");
-        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("");
-        assert!(seen.contains("MARKNEW"));
+        refresh(&e, "b187_legacy").expect("");
+        assert!(run(&e, None, "root", "SELECT * FROM b187_legacy")
+            .expect("")
+            .contains("MARKNEW"));
     }
 }
 
 #[cfg(test)]
 mod b192_tests {
+    use super::test_support::*;
     use crate::application::{CreateRowInput, EntityUseCases};
-    use crate::auth::policies::Policy;
-    use crate::auth::store::{AuthStore, PrincipalRef};
-    use crate::auth::{AuthConfig, Role, UserId};
-    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-    use crate::runtime::RedDBRuntime;
-    use std::sync::Arc;
 
     const CATALOG: &str = "red.materialized_view.definitions";
 
-    fn bundle(user: &str, role: Role) -> SnapshotBundle {
-        SnapshotBundle {
-            auth: Some((user.to_string(), role)),
-            auth_principal: Some(UserId::platform(user)),
-            peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            ..Default::default()
-        }
-    }
-
-    fn seed() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        for statement in [
-            "CREATE TABLE b192_t (id INTEGER, note TEXT)",
-            "INSERT INTO b192_t (id, note) VALUES (1, 'MARKROW')",
-            "CREATE MATERIALIZED VIEW b192_view AS SELECT * FROM b192_t",
-        ] {
-            runtime.exec(statement);
-        }
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for (user, role, tenant) in [
+    fn seed() -> Env {
+        let e = Env::seeded(
+            true,
+            &[
+                "CREATE TABLE b192_t (id INTEGER, note TEXT)",
+                "INSERT INTO b192_t (id, note) VALUES (1, 'MARKROW')",
+                "CREATE MATERIALIZED VIEW b192_view AS SELECT * FROM b192_t",
+            ],
+        );
+        for (u, r, t) in [
             ("writer", Role::Write, None),
             ("boss", Role::Admin, None),
             ("member", Role::Write, Some("acme")),
         ] {
-            auth.create_user_in_tenant(tenant, user, "pw", role)
-                .expect("user");
-            let policy = format!(
-                r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#
-            );
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
-            auth.attach_policy(
-                PrincipalRef::User(UserId::from_parts(tenant, user)),
-                &format!("p_{user}"),
-            )
-            .expect("attach policy");
+            e.user(t, u, r, Some(ALL));
         }
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(auth);
-        runtime
+        e
     }
 
-    fn stored(runtime: &RedDBRuntime) -> String {
-        let store = runtime.db().store();
+    fn stored(e: &Env) -> String {
         let mut rows = Vec::new();
-        store
+        e.rt.db()
+            .store()
             .get_collection(CATALOG)
             .expect("catalog")
-            .try_for_each_entity(usize::MAX, |entity| {
-                rows.push(format!("{:?}", entity.data));
+            .try_for_each_entity(usize::MAX, |ent| {
+                rows.push(format!("{:?}", ent.data));
                 true
             })
             .expect("scan");
@@ -5654,12 +4216,10 @@ mod b192_tests {
 
     #[test]
     fn b192_a_refused_keyed_write_leaves_no_collection() {
-        use crate::catalog::CollectionModel;
         use crate::runtime::impl_kv::KvAtomicOps;
-        use reddb_types::Value;
 
-        let runtime = seed();
-        let ops = KvAtomicOps::new(&runtime);
+        let e = seed();
+        let ops = KvAtomicOps::new(&e.rt);
         let writes = |name: &str| {
             [
                 ops.set(
@@ -5684,8 +4244,8 @@ mod b192_tests {
                 ops.invalidate_tags(name, &["t".to_string()]).map(drop),
             ]
         };
-        let before = runtime.db().collections();
-        for (user, role, name) in [
+        let before = e.rt.db().collections();
+        for (u, r, name) in [
             ("writer", Role::Write, "red.b192_new"),
             ("writer", Role::Write, "RED.MIGRATION.B192"),
             ("boss", Role::Admin, "Red.b192_new"),
@@ -5693,104 +4253,104 @@ mod b192_tests {
             ("nobody", Role::Write, "b192_kv"),
             ("reader", Role::Read, "b192_kv"),
         ] {
-            let results = with_snapshot_bundle(&bundle(user, role), || writes(name));
-            for (index, result) in results.into_iter().enumerate() {
-                assert!(result.is_err());
+            for res in e.with(None, u, r, || writes(name)) {
+                assert!(res.is_err());
             }
-            assert_eq!(runtime.db().collections(), before);
+            assert_eq!(e.rt.db().collections(), before);
         }
-        for result in with_snapshot_bundle(&bundle("writer", Role::Write), || writes("b192_kv"))
+        for res in e
+            .with(None, "writer", Role::Write, || writes("b192_kv"))
             .into_iter()
             .take(2)
         {
-            result.expect("");
+            res.expect("");
         }
-        assert!(runtime.db().collections().contains(&"b192_kv".to_string()));
+        assert!(e.rt.db().collections().contains(&"b192_kv".to_string()));
     }
 
     #[test]
     fn b192_only_an_offline_restore_imports_system_rows() {
-        let runtime = seed();
+        let e = seed();
         let row = |table: &str, name: &str| {
             let expr = reddb_rql::parser::parse(&format!(
                 "INSERT INTO b192_t (name, note) VALUES ('{name}', 'dumped')"
             ))
             .expect("insert")
             .query;
-            let reddb_rql::ast::QueryExpr::Insert(mut insert) = expr else {
-                panic!("not an insert");
+            let QueryExpr::Insert(mut insert) = expr else {
+                panic!("not an insert")
             };
-            insert.table = table.to_string();
+            insert.table = table.into();
             insert
         };
-        let before = stored(&runtime);
-        for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
-            let error = with_snapshot_bundle(&bundle(user, role), || {
-                runtime.import_dump_row(row(CATALOG, "forged"), false)
-            })
-            .expect_err(user);
-            assert!(error.to_string().contains("offline restore"), "{error}");
+        let before = stored(&e);
+        for (u, r) in [("writer", Role::Write), ("boss", Role::Admin)] {
+            let err = e
+                .with(None, u, r, || {
+                    e.rt.import_dump_row(row(CATALOG, "forged"), false)
+                })
+                .expect_err(u);
+            assert!(err.to_string().contains("offline restore"), "{err}");
         }
-        let direct = reddb_rql::ast::QueryExpr::Insert(row(CATALOG, "forged"));
-        runtime.execute_query_expr(direct).expect_err("statement");
-        assert_eq!(stored(&runtime), before);
-
-        runtime
-            .import_dump_row(row(CATALOG, "restored"), false)
+        e.rt.execute_query_expr(QueryExpr::Insert(row(CATALOG, "forged")))
+            .expect_err("statement");
+        assert_eq!(stored(&e), before);
+        e.rt.import_dump_row(row(CATALOG, "restored"), false)
             .expect("offline restore");
-        assert!(stored(&runtime).contains("restored"));
-        let direct = reddb_rql::ast::QueryExpr::Insert(row(CATALOG, "forged"));
-        runtime.execute_query_expr(direct).expect_err("statement");
-        assert!(!stored(&runtime).contains("forged"));
+        assert!(stored(&e).contains("restored"));
+        e.rt.execute_query_expr(QueryExpr::Insert(row(CATALOG, "forged")))
+            .expect_err("statement");
+        assert!(!stored(&e).contains("forged"));
     }
 
     #[test]
     fn b192_vault_commands_keep_their_own_gate() {
-        use crate::catalog::CollectionModel;
-        use reddb_rql::ast::{KvCommand, QueryExpr, TableQuery};
+        use CollectionModel as M;
+        use KvCommand as K;
 
-        let runtime = seed();
-        let get = |model, collection: &str| {
-            QueryExpr::KvCommand(KvCommand::Get {
+        let e = seed();
+        let kv = |c: K| QueryExpr::KvCommand(c);
+        let put = |model, col: &str| {
+            kv(K::Put {
                 model,
-                collection: collection.into(),
+                collection: col.into(),
                 key: "k".into(),
-            })
-        };
-        let put = |model, collection: &str| {
-            QueryExpr::KvCommand(KvCommand::Put {
-                model,
-                collection: collection.into(),
-                key: "k".into(),
-                value: reddb_types::Value::Integer(1),
+                value: Value::Integer(1),
                 ttl_ms: None,
-                tags: Vec::new(),
+                tags: vec![],
                 if_not_exists: false,
             })
         };
-        let delete = |model| {
-            QueryExpr::KvCommand(KvCommand::Delete {
+        let get = |model, col: &str| {
+            kv(K::Get {
+                model,
+                collection: col.into(),
+                key: "k".into(),
+            })
+        };
+        let del = |model| {
+            kv(K::Delete {
                 model,
                 collection: "red.vault".into(),
                 key: "k".into(),
             })
         };
-        let rotate = |collection: &str| {
-            QueryExpr::KvCommand(KvCommand::Rotate {
-                collection: collection.into(),
+        let rot = |col: &str| {
+            kv(K::Rotate {
+                collection: col.into(),
                 key: "k".into(),
-                value: reddb_types::Value::Integer(1),
-                tags: Vec::new(),
+                value: Value::Integer(1),
+                tags: vec![],
             })
         };
-        let purge = |collection: &str| {
-            QueryExpr::KvCommand(KvCommand::Purge {
-                collection: collection.into(),
+        let purge = |col: &str| {
+            kv(K::Purge {
+                collection: col.into(),
                 key: "k".into(),
             })
         };
         let list = |model| {
-            QueryExpr::KvCommand(KvCommand::List {
+            kv(K::List {
                 model,
                 collection: "red.vault".into(),
                 prefix: None,
@@ -5799,62 +4359,62 @@ mod b192_tests {
                 as_json: false,
             })
         };
-        let history = |collection: &str| {
-            QueryExpr::KvCommand(KvCommand::History {
-                collection: collection.into(),
+        let hist = |col: &str| {
+            kv(K::History {
+                collection: col.into(),
                 key: "k".into(),
             })
         };
         let check = |expr: &QueryExpr| {
-            with_snapshot_bundle(&bundle("writer", Role::Write), || {
-                runtime.check_query_privilege(expr)
+            e.with(None, "writer", Role::Write, || {
+                e.rt.check_query_privilege(expr)
             })
         };
         for expr in [
-            get(CollectionModel::VAULT, "red.vault"),
-            list(CollectionModel::VAULT),
-            history("red.vault"),
-            put(CollectionModel::VAULT, "red.vault"),
-            delete(CollectionModel::VAULT),
-            rotate("red.vault"),
+            get(M::VAULT, "red.vault"),
+            list(M::VAULT),
+            hist("red.vault"),
+            put(M::VAULT, "red.vault"),
+            del(M::VAULT),
+            rot("red.vault"),
             purge("red.vault"),
         ] {
-            check(&expr).unwrap_or_else(|error| panic!("{expr:?}: {error}"));
+            check(&expr).unwrap_or_else(|err| panic!("{expr:?}: {err}"));
         }
         for expr in [
-            get(CollectionModel::KV, "red.vault"),
-            get(CollectionModel::VAULT, CATALOG),
-            list(CollectionModel::KV),
-            history(CATALOG),
-            put(CollectionModel::KV, "red.vault"),
-            put(CollectionModel::VAULT, CATALOG),
-            delete(CollectionModel::KV),
-            rotate(CATALOG),
+            get(M::KV, "red.vault"),
+            get(M::VAULT, CATALOG),
+            list(M::KV),
+            hist(CATALOG),
+            put(M::KV, "red.vault"),
+            put(M::VAULT, CATALOG),
+            del(M::KV),
+            rot(CATALOG),
             purge(CATALOG),
             QueryExpr::Table(TableQuery::new("red.vault")),
         ] {
-            let error = check(&expr).expect_err(&format!("{expr:?}"));
-            assert!(error.contains("platform administrator") || error.contains("read-only"));
+            let err = check(&expr).expect_err(&format!("{expr:?}"));
+            assert!(err.contains("platform administrator") || err.contains("read-only"));
         }
     }
 
     #[test]
     fn b192_no_request_writes_a_system_collection() {
-        let runtime = seed();
-        let before = stored(&runtime);
+        let e = seed();
+        let before = stored(&e);
         assert!(before.contains("b192_view"), "{before}");
         let mut unexpected = Vec::new();
-        for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
+        for (u, r) in [("writer", Role::Write), ("boss", Role::Admin)] {
             for name in [
                 CATALOG.to_string(),
                 CATALOG.to_ascii_uppercase(),
-                "Red.materialized_view.definitions".to_string(),
-                "red.vault".to_string(),
-                "red.users".to_string(),
-                "red.b192_new".to_string(),
-                "__red_schema_users".to_string(),
+                "Red.materialized_view.definitions".into(),
+                "red.vault".into(),
+                "red.users".into(),
+                "red.b192_new".into(),
+                "__red_schema_users".into(),
             ] {
-                for statement in [
+                for stmt in [
                     format!("INSERT INTO \"{name}\" (name) VALUES ('forged')"),
                     format!("INSERT INTO \"{name}\" (name) SELECT note FROM b192_t"),
                     format!("UPDATE \"{name}\" SET name = 'forged'"),
@@ -5876,63 +4436,45 @@ mod b192_tests {
                     format!("TRUNCATE TABLE \"{name}\""),
                     format!("DROP TABLE \"{name}\""),
                 ] {
-                    for statement in [statement.replace('"', ""), statement] {
-                        let error = with_snapshot_bundle(&bundle(user, role), || {
-                            runtime.execute_query(&statement)
-                        })
-                        .expect_err(&statement)
-                        .to_string();
-                        let config_key = statement.starts_with("KV")
-                            && !statement.contains('"')
-                            && error.contains("`red.config`");
-                        let wrong_model = ["KV", "PUT CONFIG", "DELETE CONFIG"]
+                    for s in [stmt.replace('"', ""), stmt] {
+                        let err = e.run(None, u, r, &s).expect_err(&s);
+                        let cfg_key =
+                            s.starts_with("KV") && !s.contains('"') && err.contains("`red.config`");
+                        let wrong = ["KV", "PUT CONFIG", "DELETE CONFIG"]
                             .iter()
-                            .any(|command| statement.starts_with(command))
-                            && error.contains("model mismatch");
-                        if !(error.contains("read-only")
-                            || config_key
-                            || wrong_model
-                            || name == "red.vault" && error.contains("VAULT commands")
-                            || name.contains('.') && error.contains("Parse error"))
+                            .any(|c| s.starts_with(c))
+                            && err.contains("model mismatch");
+                        if !(err.contains("read-only")
+                            || cfg_key
+                            || wrong
+                            || name == "red.vault" && err.contains("VAULT commands")
+                            || name.contains('.') && err.contains("Parse error"))
                         {
-                            unexpected.push(format!("{user}: {statement}: {error}"));
+                            unexpected.push(format!("{u}: {s}: {err}"));
                         }
                     }
                 }
-                let error = with_snapshot_bundle(&bundle(user, role), || {
-                    EntityUseCases::new(&runtime).create_row(CreateRowInput {
-                        collection: name.clone(),
-                        fields: vec![("name".into(), reddb_types::Value::text("forged"))],
-                        ..Default::default()
+                let err = e
+                    .with(None, u, r, || {
+                        EntityUseCases::new(&e.rt).create_row(CreateRowInput {
+                            collection: name.clone(),
+                            fields: vec![("name".into(), Value::text("forged"))],
+                            ..Default::default()
+                        })
                     })
-                })
-                .expect_err(&name);
-                assert!(
-                    error.to_string().contains("read-only"),
-                    "{user}: {name}: {error}"
-                );
+                    .expect_err(&name);
+                assert!(err.to_string().contains("read-only"), "{u}: {name}: {err}");
             }
         }
-        assert!(
-            unexpected.is_empty(),
-            "{}",
-            unexpected.join(
-                "
-"
-            )
-        );
-        assert_eq!(stored(&runtime), before);
-        assert!(runtime
-            .db()
-            .store()
-            .get_collection("red.b192_new")
-            .is_none());
+        assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
+        assert_eq!(stored(&e), before);
+        assert!(e.rt.db().store().get_collection("red.b192_new").is_none());
     }
 
     #[test]
     fn b192_only_an_administrator_reads_what_the_catalogs_store() {
-        let runtime = seed();
-        for statement in [
+        let e = seed();
+        for s in [
             format!("SELECT * FROM {CATALOG}"),
             format!("SELECT * FROM \"{CATALOG}\""),
             format!("SELECT * FROM (SELECT * FROM \"{CATALOG}\") s"),
@@ -5940,56 +4482,39 @@ mod b192_tests {
             format!("SELECT * FROM b192_t WHERE note IN (SELECT name FROM \"{CATALOG}\")"),
             format!("INSERT INTO b192_t (note) SELECT source_sql FROM \"{CATALOG}\""),
         ] {
-            let error = with_snapshot_bundle(&bundle("writer", Role::Write), || {
-                runtime.execute_query(&statement)
-            })
-            .expect_err(&statement);
-            assert!(error.to_string().contains("platform administrator"));
+            assert!(e.err("writer", &s).contains("platform administrator"));
         }
-        for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
-            with_snapshot_bundle(&bundle(user, role), || {
-                runtime.authorize_index_maintenance(None)
-            })
-            .expect("");
+        for (u, r) in [("writer", Role::Write), ("boss", Role::Admin)] {
+            e.with(None, u, r, || e.rt.authorize_index_maintenance(None))
+                .expect("");
         }
-        let seen = with_snapshot_bundle(&bundle("boss", Role::Admin), || {
-            runtime.execute_query(&format!("SELECT * FROM \"{CATALOG}\""))
-        })
-        .expect("");
-        assert!(format!("{:?}", seen.result).contains("b192_view"));
-        for view in ["red.collections", "red.materialized_views", "red.tables"] {
-            let mut member = bundle("member", Role::Write);
-            member.auth_principal = Some(UserId::scoped("acme", "member"));
-            member.tenant = Some("acme".into());
-            with_snapshot_bundle(&member, || {
-                runtime.execute_query(&format!("SELECT * FROM {view}"))
-            })
-            .unwrap_or_else(|error| panic!("{view}: {error}"));
-        }
-        let error = with_snapshot_bundle(&bundle("writer", Role::Write), || {
-            runtime.check_collection_privilege(
-                reddb_rql::ast::PolicyAction::Select,
-                "red.control_events",
+        assert!(e
+            .run(
+                None,
+                "boss",
+                Role::Admin,
+                &format!("SELECT * FROM \"{CATALOG}\"")
             )
-        })
-        .expect_err("stored control events");
-        assert!(error.to_string().contains("platform administrator"));
+            .expect("")
+            .contains("b192_view"));
+        for v in ["red.collections", "red.materialized_views", "red.tables"] {
+            e.wt(Some("acme"), "member", &format!("SELECT * FROM {v}"))
+                .unwrap_or_else(|err| panic!("{v}: {err}"));
+        }
+        let err = e
+            .with(None, "writer", Role::Write, || {
+                e.rt.check_collection_privilege(PolicyAction::Select, "red.control_events")
+            })
+            .expect_err("stored control events");
+        assert!(err.to_string().contains("platform administrator"));
     }
 }
 
 #[cfg(test)]
 mod b196_tests {
-    use crate::auth::enforcement_mode::PolicyEnforcementMode;
-    use crate::auth::policies::Policy;
-    use crate::auth::store::{AuthStore, PrincipalRef};
-    use crate::auth::{AuthConfig, Role, UserId};
-    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-    use crate::runtime::RedDBRuntime;
-    use reddb_rql::ast::PolicyAction;
-    use std::sync::Arc;
+    use super::test_support::*;
 
     type User = (&'static str, Option<&'static str>, Role);
-
     const ANN: User = ("ann", Some("acme"), Role::Write);
     const BOB: User = ("bob", Some("acme"), Role::Read);
     const VIC: User = ("vic", Some("victim"), Role::Write);
@@ -5997,51 +4522,21 @@ mod b196_tests {
     const PLAIN: User = ("plain", None, Role::Write);
     const ROOT: User = ("root", None, Role::Admin);
 
-    fn bundle((user, tenant, role): User) -> SnapshotBundle {
-        SnapshotBundle {
-            auth: Some((user.to_string(), role)),
-            auth_principal: Some(UserId::from_parts(tenant, user)),
-            tenant: tenant.map(str::to_string),
-            peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            ..Default::default()
+    fn run(e: &Env, (u, t, r): User, s: &str) -> Result<String, String> {
+        e.run(t, u, r, s)
+    }
+
+    fn ok(e: &Env, u: User, s: &str) -> String {
+        run(e, u, s).unwrap_or_else(|err| panic!("{}: {s}: {err}", u.0))
+    }
+
+    fn seed(mode: PolicyEnforcementMode) -> Env {
+        let e = Env::new(false);
+        for (u, t, r) in [ANN, BOB, VIC, CHIEF, PLAIN, ROOT] {
+            e.user(t, u, r, Some(ALL));
         }
-    }
-
-    fn run(runtime: &RedDBRuntime, user: User, statement: &str) -> Result<String, String> {
-        with_snapshot_bundle(&bundle(user), || runtime.execute_query(statement))
-            .map(|result| format!("{:?}", result.result))
-            .map_err(|error| error.to_string())
-    }
-
-    fn ok(runtime: &RedDBRuntime, user: User, statement: &str) -> String {
-        run(runtime, user, statement)
-            .unwrap_or_else(|error| panic!("{}: {statement}: {error}", user.0))
-    }
-
-    fn seed(mode: PolicyEnforcementMode) -> RedDBRuntime {
-        let runtime = RedDBRuntime::mem();
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for (user, tenant, role) in [ANN, BOB, VIC, CHIEF, PLAIN, ROOT] {
-            auth.create_user_in_tenant(tenant, user, "pw", role)
-                .expect("");
-            let policy = format!(
-                r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#
-            );
-            auth.put_policy(Policy::from_json_str(&policy).expect(""))
-                .expect("");
-            auth.attach_policy(
-                PrincipalRef::User(UserId::from_parts(tenant, user)),
-                &format!("p_{user}"),
-            )
-            .expect("");
-        }
-        auth.set_enforcement_mode(mode);
-        runtime.set_auth_store(auth);
-        for (user, statement) in [
+        e.auth.set_enforcement_mode(mode);
+        for (u, s) in [
             (
                 ROOT,
                 "CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)",
@@ -6061,11 +4556,10 @@ mod b196_tests {
             ),
             (ANN, "REFRESH MATERIALIZED VIEW b196_mv"),
         ] {
-            ok(&runtime, user, statement);
+            ok(&e, u, s);
         }
-        let auth = runtime.inner.auth_store.read().clone().expect("");
-        auth.invalidate_visible_collections_cache();
-        runtime
+        e.auth.invalidate_visible_collections_cache();
+        e
     }
 
     #[test]
@@ -6074,16 +4568,16 @@ mod b196_tests {
             PolicyEnforcementMode::PolicyOnly,
             PolicyEnforcementMode::LegacyRbac,
         ] {
-            let runtime = seed(mode);
+            let e = seed(mode);
             let read = "SELECT * FROM b196_mv";
-            for user in [ANN, BOB, ROOT] {
-                let seen = ok(&runtime, user, read);
-                assert!(seen.contains("MARKACME") && !seen.contains("MARKVICTIM"));
+            for u in [ANN, BOB, ROOT] {
+                let s = ok(&e, u, read);
+                assert!(s.contains("MARKACME") && !s.contains("MARKVICTIM"));
             }
-            let source = ok(&runtime, VIC, "SELECT * FROM b196_src");
-            assert!(source.contains("MARKVICTIM") && !source.contains("MARKACME"));
-            for user in [VIC, CHIEF, PLAIN] {
-                for statement in [
+            let src = ok(&e, VIC, "SELECT * FROM b196_src");
+            assert!(src.contains("MARKVICTIM") && !src.contains("MARKACME"));
+            for u in [VIC, CHIEF, PLAIN] {
+                for s in [
                     read,
                     "SELECT note FROM b196_mv WHERE id = 1",
                     "SELECT COUNT(*) FROM b196_mv",
@@ -6108,114 +4602,115 @@ mod b196_tests {
                     "DROP VIEW b196_mv",
                     "DROP MATERIALIZED VIEW b196_mv",
                 ] {
-                    let error = run(&runtime, user, statement).expect_err(statement);
+                    let err = run(&e, u, s).expect_err(s);
                     assert!(
-                        error.contains("another tenant")
-                            || statement.starts_with("WITHIN") && error.contains("denied")
+                        err.contains("another tenant")
+                            || s.starts_with("WITHIN") && err.contains("denied")
                     );
                 }
-                for action in [
+                for act in [
                     PolicyAction::Select,
                     PolicyAction::Insert,
                     PolicyAction::Update,
                     PolicyAction::Delete,
                 ] {
-                    let error = with_snapshot_bundle(&bundle(user), || {
-                        runtime.check_collection_privilege(action, "b196_mv")
-                    })
-                    .expect_err("collection gate");
-                    assert!(error.to_string().contains("another tenant"));
+                    let err = e
+                        .with(u.1, u.0, u.2, || {
+                            e.rt.check_collection_privilege(act, "b196_mv")
+                        })
+                        .expect_err("gate");
+                    assert!(err.to_string().contains("another tenant"));
                 }
             }
-            let mut anonymous = bundle(PLAIN);
-            anonymous.auth = None;
-            anonymous.auth_principal = None;
-            anonymous.anonymous = true;
-            assert!(with_snapshot_bundle(&anonymous, || runtime.execute_query(read)).is_err());
-            ok(
-                &runtime,
-                ANN,
-                "CREATE VIEW b196_chain AS SELECT * FROM b196_mv",
-            );
-            assert!(ok(&runtime, BOB, "SELECT * FROM b196_chain").contains("MARKACME"));
-            let error = run(&runtime, VIC, "SELECT * FROM b196_chain").expect_err("chain");
-            assert!(error.contains("another tenant"));
-            assert!(ok(&runtime, BOB, read).contains("MARKACME"));
+            let anon = SnapshotBundle {
+                anonymous: true,
+                peer: RequestPeer::Unknown,
+                ..Default::default()
+            };
+            assert!(with_snapshot_bundle(&anon, || e.rt.execute_query(read)).is_err());
+            ok(&e, ANN, "CREATE VIEW b196_chain AS SELECT * FROM b196_mv");
+            assert!(ok(&e, BOB, "SELECT * FROM b196_chain").contains("MARKACME"));
+            assert!(run(&e, VIC, "SELECT * FROM b196_chain")
+                .expect_err("chain")
+                .contains("another tenant"));
+            assert!(ok(&e, BOB, read).contains("MARKACME"));
         }
     }
 
     #[test]
     fn b196_listings_and_the_universal_source_leave_out_another_tenants_view() {
-        let runtime = seed(PolicyEnforcementMode::PolicyOnly);
-        assert!(ok(&runtime, ANN, "SELECT * FROM any").contains("MARKACME"));
-        let seen = ok(&runtime, VIC, "SELECT * FROM any");
+        let e = seed(PolicyEnforcementMode::PolicyOnly);
+        assert!(ok(&e, ANN, "SELECT * FROM any").contains("MARKACME"));
+        let seen = ok(&e, VIC, "SELECT * FROM any");
         assert!(seen.contains("MARKVICTIM") && !seen.contains("MARKACME"));
         let stored = "SELECT * FROM \"red.materialized_view.definitions\"";
-        for user in [ANN, CHIEF] {
-            let error = run(&runtime, user, stored).expect_err("stored definitions");
-            assert!(error.contains("platform administrator"));
+        for u in [ANN, CHIEF] {
+            assert!(run(&e, u, stored)
+                .expect_err("stored")
+                .contains("platform administrator"));
         }
-        assert!(ok(&runtime, ROOT, stored).contains("b196_mv"));
-        for (user, visible) in [(ANN, true), (ROOT, true), (VIC, false), (CHIEF, false)] {
-            let scope = with_snapshot_bundle(&bundle(user), || runtime.ai_scope());
-            let names = scope.visible_collections.expect("");
-            assert_eq!(names.contains("b196_mv"), visible);
+        assert!(ok(&e, ROOT, stored).contains("b196_mv"));
+        let checks = [(ANN, true), (ROOT, true), (VIC, false), (CHIEF, false)];
+        for (u, vis) in checks {
+            let names = e
+                .with(u.1, u.0, u.2, || e.rt.ai_scope())
+                .visible_collections
+                .expect("");
+            assert_eq!(names.contains("b196_mv"), vis);
         }
-        for view in [
+        for v in [
             "red.collections",
             "red.materialized_views",
             "red.tables",
             "red.stats",
         ] {
-            let statement = format!("SELECT * FROM {view}");
-            for (user, visible) in [(ANN, true), (ROOT, true), (VIC, false), (CHIEF, false)] {
-                let seen = ok(&runtime, user, &statement);
-                assert_eq!(seen.contains("b196_mv"), visible);
+            let s = format!("SELECT * FROM {v}");
+            for (u, vis) in checks {
+                assert_eq!(ok(&e, u, &s).contains("b196_mv"), vis);
             }
         }
     }
 
     #[test]
     fn b198_statistics_carry_no_values_of_rows_the_caller_cannot_read() {
-        let runtime = seed(PolicyEnforcementMode::PolicyOnly);
-        for statement in [
+        let e = seed(PolicyEnforcementMode::PolicyOnly);
+        for s in [
             "CREATE TABLE b198_masked (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
             "INSERT INTO b198_masked (id, ssn) VALUES (1, 'MARKMASK')",
             "INSERT INTO b198_masked (id, ssn) VALUES (2, 'MARKMASK')",
         ] {
-            ok(&runtime, ROOT, statement);
+            ok(&e, ROOT, s);
         }
-        for statement in [
+        for s in [
             "SELECT * FROM red.stats",
             "SELECT value FROM red.stats WHERE metric = 'most_common_values'",
             "SHOW STATS b196_src",
             "SHOW STATS b198_masked",
         ] {
-            for user in [VIC, CHIEF] {
-                let seen = ok(&runtime, user, statement);
+            for u in [VIC, CHIEF] {
+                let seen = ok(&e, u, s);
                 assert!(!seen.contains("MARKACME") && !seen.contains("MARKMASK"));
             }
         }
-        let seen = ok(&runtime, VIC, "SHOW STATS b196_src");
+        let seen = ok(&e, VIC, "SHOW STATS b196_src");
         assert!(
             seen.contains("current_lsn")
                 && !seen.contains("row_count")
                 && !seen.contains("distinct_count")
         );
-        let all = ok(&runtime, ROOT, "SHOW STATS b196_src");
+        let all = ok(&e, ROOT, "SHOW STATS b196_src");
         assert!(
             !all.contains("MARKACME")
                 && all.contains("row_count")
                 && all.contains("distinct_count")
         );
-        let plain = ok(&runtime, ROOT, "SHOW STATS b198_masked");
-        assert!(plain.contains("MARKMASK"));
+        assert!(ok(&e, ROOT, "SHOW STATS b198_masked").contains("MARKMASK"));
     }
 
     #[test]
     fn b196_stored_rows_do_not_outlive_their_definition_or_owner() {
         let read = "SELECT * FROM b196_mv";
-        for replacement in [
+        for (u, s) in [
             (
                 ROOT,
                 "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src",
@@ -6225,162 +4720,122 @@ mod b196_tests {
                 "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT id FROM b196_src",
             ),
         ] {
-            let runtime = seed(PolicyEnforcementMode::PolicyOnly);
-            ok(&runtime, replacement.0, replacement.1);
-            for user in [ANN, VIC, ROOT] {
-                let seen = run(&runtime, user, read).unwrap_or_default();
-                assert!(!seen.contains("MARKACME"));
+            let e = seed(PolicyEnforcementMode::PolicyOnly);
+            ok(&e, u, s);
+            for caller in [ANN, VIC, ROOT] {
+                assert!(!run(&e, caller, read)
+                    .unwrap_or_default()
+                    .contains("MARKACME"));
             }
         }
-        let runtime = seed(PolicyEnforcementMode::PolicyOnly);
+        let e = seed(PolicyEnforcementMode::PolicyOnly);
         let again = "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src";
-        ok(&runtime, ANN, again);
-        ok(&runtime, ANN, "REFRESH MATERIALIZED VIEW b196_mv");
-        ok(&runtime, ANN, again);
-        assert!(ok(&runtime, BOB, read).contains("MARKACME"));
-        ok(&runtime, ANN, "DROP MATERIALIZED VIEW b196_mv");
+        ok(&e, ANN, again);
+        ok(&e, ANN, "REFRESH MATERIALIZED VIEW b196_mv");
+        ok(&e, ANN, again);
+        assert!(ok(&e, BOB, read).contains("MARKACME"));
+        ok(&e, ANN, "DROP MATERIALIZED VIEW b196_mv");
         ok(
-            &runtime,
+            &e,
             VIC,
             "CREATE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src",
         );
-        assert!(!ok(&runtime, VIC, read).contains("MARKACME"));
-        ok(&runtime, VIC, "REFRESH MATERIALIZED VIEW b196_mv");
-        assert!(ok(&runtime, VIC, read).contains("MARKVICTIM"));
-        assert!(run(&runtime, ANN, read).is_err());
+        assert!(!ok(&e, VIC, read).contains("MARKACME"));
+        ok(&e, VIC, "REFRESH MATERIALIZED VIEW b196_mv");
+        assert!(ok(&e, VIC, read).contains("MARKVICTIM"));
+        assert!(run(&e, ANN, read).is_err());
     }
 
     #[test]
     fn b196_no_tenant_uses_a_view_without_a_recorded_owner() {
         use crate::runtime::continuous_materialized_view::{load_all, persist_descriptor};
 
-        let runtime = seed(PolicyEnforcementMode::PolicyOnly);
-        let store = runtime.db().store();
-        for mut view in load_all(&store).expect("") {
-            view.owner = None;
-            persist_descriptor(&store, &view).expect("");
+        let e = seed(PolicyEnforcementMode::PolicyOnly);
+        let store = e.rt.db().store();
+        for mut v in load_all(&store).expect("") {
+            v.owner = None;
+            persist_descriptor(&store, &v).expect("");
         }
         let replace = "CREATE OR REPLACE MATERIALIZED VIEW b196_mv AS SELECT * FROM b196_src";
-        for user in [ANN, VIC, CHIEF] {
-            for statement in [
+        for u in [ANN, VIC, CHIEF] {
+            for s in [
                 "SELECT * FROM b196_mv",
                 "REFRESH MATERIALIZED VIEW b196_mv",
                 "DROP MATERIALIZED VIEW b196_mv",
                 replace,
             ] {
-                let error = run(&runtime, user, statement).expect_err(statement);
-                assert!(error.contains("no recorded owner"));
+                assert!(run(&e, u, s).expect_err(s).contains("no recorded owner"));
             }
         }
-        assert!(run(&runtime, BOB, "SELECT * FROM b196_mv").is_err());
-        for user in [PLAIN, ROOT] {
-            assert!(ok(&runtime, user, "SELECT * FROM b196_mv").contains("MARKACME"));
+        assert!(run(&e, BOB, "SELECT * FROM b196_mv").is_err());
+        for u in [PLAIN, ROOT] {
+            assert!(ok(&e, u, "SELECT * FROM b196_mv").contains("MARKACME"));
         }
-        ok(&runtime, ROOT, replace);
-        assert!(!ok(&runtime, VIC, "SELECT * FROM b196_mv").contains("MARKACME"));
+        ok(&e, ROOT, replace);
+        assert!(!ok(&e, VIC, "SELECT * FROM b196_mv").contains("MARKACME"));
     }
 
     #[test]
     fn b196_a_view_cannot_take_over_a_collection_and_platform_views_stay_shared() {
-        let runtime = seed(PolicyEnforcementMode::PolicyOnly);
-        let error = run(
-            &runtime,
+        let e = seed(PolicyEnforcementMode::PolicyOnly);
+        assert!(run(
+            &e,
             VIC,
-            "CREATE MATERIALIZED VIEW b196_other AS SELECT * FROM b196_src",
+            "CREATE MATERIALIZED VIEW b196_other AS SELECT * FROM b196_src"
         )
-        .expect_err("existing collection");
-        assert!(error.contains("already exists"));
+        .expect_err("exists")
+        .contains("already exists"));
         ok(
-            &runtime,
+            &e,
             ANN,
             "INSERT INTO b196_other (id, note) VALUES (1, 'MARKSHARED')",
         );
-        for statement in [
+        ok(
+            &e,
+            ROOT,
             "CREATE MATERIALIZED VIEW b196_shared AS SELECT * FROM b196_other",
-            "REFRESH MATERIALIZED VIEW b196_shared",
-        ] {
-            ok(&runtime, ROOT, statement);
-        }
-        for user in [ANN, VIC, PLAIN] {
-            assert!(ok(&runtime, user, "SELECT * FROM b196_shared").contains("MARKSHARED"));
+        );
+        ok(&e, ROOT, "REFRESH MATERIALIZED VIEW b196_shared");
+        for u in [ANN, VIC, PLAIN] {
+            assert!(ok(&e, u, "SELECT * FROM b196_shared").contains("MARKSHARED"));
         }
     }
 }
 
 #[cfg(test)]
 mod b189_tests {
-    use crate::auth::policies::Policy;
-    use crate::auth::store::{AuthStore, PrincipalRef};
-    use crate::auth::{AuthConfig, Role, UserId};
-    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-    use crate::runtime::RedDBRuntime;
-    use reddb_rql::ast::PolicyAction;
-    use std::sync::Arc;
+    use super::test_support::*;
 
     const CANARY: &str = "MARKCONFIG";
 
-    fn bundle(user: &str) -> SnapshotBundle {
-        SnapshotBundle {
-            peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            auth: Some((user.to_string(), Role::Write)),
-            auth_principal: Some(UserId::platform(user)),
-            ..Default::default()
-        }
-    }
-
-    fn run(runtime: &RedDBRuntime, user: &str, statement: &str) -> Result<String, String> {
-        with_snapshot_bundle(&bundle(user), || runtime.execute_query(statement))
-            .map(|result| format!("{:?}", result.result))
-            .map_err(|error| error.to_string())
-    }
-
     #[test]
     fn b189_a_denied_entry_is_not_readable_as_a_table() {
-        let runtime = RedDBRuntime::mem();
-        for statement in [
-            "CREATE CONFIG b189_cfg".to_string(),
-            format!("PUT CONFIG b189_cfg secret = '{CANARY}'"),
-            "PUT CONFIG b189_cfg open = 'MARKOPEN'".to_string(),
-            "CREATE CONFIG b189_free".to_string(),
-            "PUT CONFIG b189_free open = 'MARKFREE'".to_string(),
-            "CREATE TABLE b189_t (id INTEGER, note TEXT)".to_string(),
-            "INSERT INTO b189_t (id, note) VALUES (1, 'x')".to_string(),
+        let e = Env::seeded(
+            true,
+            &[
+                "CREATE CONFIG b189_cfg",
+                &format!("PUT CONFIG b189_cfg secret = '{CANARY}'"),
+                "PUT CONFIG b189_cfg open = 'MARKOPEN'",
+                "CREATE CONFIG b189_free",
+                "PUT CONFIG b189_free open = 'MARKFREE'",
+                "CREATE TABLE b189_t (id INTEGER, note TEXT)",
+                "INSERT INTO b189_t (id, note) VALUES (1, 'x')",
+            ],
+        );
+        for (u, p) in [
+            ("full", ALL.to_string()),
+            (
+                "one",
+                except(r#""config:read""#, r#""config:b189_cfg.secret""#),
+            ),
+            ("all", except(r#""config:read""#, r#""config:b189_cfg.*""#)),
+            ("verbs", except(r#""config:*""#, r#""config:b189_cfg.*""#)),
         ] {
-            runtime.exec(&statement);
+            e.writer(u, &p);
         }
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        let deny = |action: &str, resource: &str| {
-            format!(r#",{{"effect":"deny","actions":["{action}"],"resources":["{resource}"]}}"#)
-        };
-        for (user, extra) in [
-            ("full", String::new()),
-            ("one", deny("config:read", "config:b189_cfg.secret")),
-            ("all", deny("config:read", "config:b189_cfg.*")),
-            ("verbs", deny("config:*", "config:b189_cfg.*")),
-        ] {
-            auth.create_user(user, "pw", Role::Write).expect("");
-            let policy = format!(
-                r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}{extra}]}}"#
-            );
-            auth.put_policy(Policy::from_json_str(&policy).expect(""))
-                .expect("");
-            auth.attach_policy(
-                PrincipalRef::User(UserId::platform(user)),
-                &format!("p_{user}"),
-            )
-            .expect("");
-        }
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(auth);
-        assert!(run(&runtime, "full", "SELECT * FROM b189_cfg")
-            .expect("")
-            .contains(CANARY));
-        for user in ["one", "all", "verbs"] {
-            for statement in [
+        assert!(e.ok("full", "SELECT * FROM b189_cfg").contains(CANARY));
+        for u in ["one", "all", "verbs"] {
+            for s in [
                 "SELECT * FROM b189_cfg",
                 "SELECT value FROM b189_cfg WHERE key = 'secret'",
                 "SELECT COUNT(*) FROM b189_cfg WHERE value LIKE 'MARKC%'",
@@ -6391,58 +4846,33 @@ mod b189_tests {
                 "INSERT INTO b189_t (note) SELECT value FROM b189_cfg",
                 "CREATE MATERIALIZED VIEW b189_mv AS SELECT * FROM b189_cfg",
             ] {
-                let error = run(&runtime, user, statement).expect_err(statement);
-                assert!(error.contains("config:read"));
+                assert!(e.err(u, s).contains("config:read"));
             }
-            let seen = run(&runtime, user, "SELECT * FROM any").expect("");
-            assert!(!seen.contains(CANARY));
-            with_snapshot_bundle(&bundle(user), || {
-                runtime.check_collection_privilege(PolicyAction::Select, "b189_cfg")
+            assert!(!e.ok(u, "SELECT * FROM any").contains(CANARY));
+            e.with(None, u, Role::Write, || {
+                e.rt.check_collection_privilege(PolicyAction::Select, "b189_cfg")
             })
             .expect_err("collection gate");
-            let seen = run(&runtime, user, "LIST CONFIG b189_cfg").expect("");
-            assert!(!seen.contains(CANARY));
-            assert!(run(&runtime, user, "SELECT * FROM b189_free")
-                .expect("")
-                .contains("MARKFREE"));
-            run(&runtime, user, "SELECT * FROM b189_t").expect("");
+            assert!(!e.ok(u, "LIST CONFIG b189_cfg").contains(CANARY));
+            assert!(e.ok(u, "SELECT * FROM b189_free").contains("MARKFREE"));
+            e.ok(u, "SELECT * FROM b189_t");
         }
-        assert!(run(&runtime, "one", "GET CONFIG b189_cfg open")
-            .expect("")
-            .contains("MARKOPEN"));
-        assert!(run(&runtime, "one", "GET CONFIG b189_cfg secret").is_err());
+        assert!(e.ok("one", "GET CONFIG b189_cfg open").contains("MARKOPEN"));
+        assert!(e.w("one", "GET CONFIG b189_cfg secret").is_err());
     }
 }
 
 #[cfg(test)]
 mod b204_tests {
-    use crate::auth::policies::Policy;
-    use crate::auth::store::{AuthStore, PrincipalRef};
-    use crate::auth::{AuthConfig, Role, UserId};
-    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
-    use crate::runtime::RedDBRuntime;
-    use std::sync::Arc;
+    use super::test_support::*;
 
     type Caller = (&'static str, Option<&'static str>, Role);
     const ROOT: Caller = ("root", None, Role::Admin);
     const CHIEF: Caller = ("chief", Some("acme"), Role::Admin);
     const WRITER: Caller = ("writer", None, Role::Write);
 
-    fn run(
-        runtime: &RedDBRuntime,
-        (user, tenant, role): Caller,
-        statement: &str,
-    ) -> Result<String, String> {
-        let bundle = SnapshotBundle {
-            peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            auth: Some((user.to_string(), role)),
-            auth_principal: Some(UserId::from_parts(tenant, user)),
-            tenant: tenant.map(str::to_string),
-            ..Default::default()
-        };
-        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
-            .map(|result| format!("{:?}", result.result))
-            .map_err(|error| error.to_string())
+    fn run(e: &Env, (u, t, r): Caller, s: &str) -> Result<String, String> {
+        e.run(t, u, r, s)
     }
 
     #[test]
@@ -6452,63 +4882,42 @@ mod b204_tests {
         std::fs::create_dir(&base).expect("base");
         std::fs::write(base.join("inside.csv"), "id,note\n1,MARKINSIDE\n").expect("csv");
         std::fs::write(root.path().join("outside.csv"), "id,note\n2,MARKOUTSIDE\n").expect("csv");
-        let slashes = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
+        let slashes = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
 
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        auth.put_policy(
-            Policy::from_json_str(
-                r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
-            )
-            .expect("policy"),
-        )
-        .expect("install policy");
-        for (user, tenant, role) in [ROOT, CHIEF, WRITER] {
-            auth.create_user_in_tenant(tenant, user, "pw", role)
-                .expect("user");
-            auth.attach_policy(PrincipalRef::User(UserId::from_parts(tenant, user)), "all")
-                .expect("attach policy");
+        let e = Env::new(true);
+        for (u, t, r) in [ROOT, CHIEF, WRITER] {
+            e.user(t, u, r, Some(ALL));
         }
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        runtime.set_auth_store(auth);
-
-        let server = |name: &str, options: &str| {
-            format!("CREATE SERVER {name} FOREIGN DATA WRAPPER csv OPTIONS ({options})")
-        };
+        let server =
+            |n: &str, o: &str| format!("CREATE SERVER {n} FOREIGN DATA WRAPPER csv OPTIONS ({o})");
         let files = server("b204_files", &format!("base_path '{}'", slashes(&base)));
-        for caller in [CHIEF, WRITER] {
-            let error = run(&runtime, caller, &files).expect_err("server");
-            assert!(error.contains("administrator"), "{error}");
+        for c in [CHIEF, WRITER] {
+            assert!(run(&e, c, &files)
+                .expect_err("server")
+                .contains("administrator"));
         }
-        run(&runtime, ROOT, &server("b204_open", "header 'true'")).expect_err("no base_path");
-        run(&runtime, ROOT, &files).expect("server");
-        for caller in [CHIEF, WRITER] {
-            run(&runtime, caller, "DROP SERVER b204_files").expect_err("drop server");
+        run(&e, ROOT, &server("b204_open", "header 'true'")).expect_err("no base_path");
+        run(&e, ROOT, &files).expect("server");
+        for c in [CHIEF, WRITER] {
+            run(&e, c, "DROP SERVER b204_files").expect_err("drop server");
         }
-
-        let table = |name: &str, path: &str| {
-            format!(
-                "CREATE FOREIGN TABLE {name} (id INT, note TEXT) SERVER b204_files OPTIONS (path '{path}', header 'true')"
-            )
+        let table = |n: &str, p: &str| {
+            format!("CREATE FOREIGN TABLE {n} (id INT, note TEXT) SERVER b204_files OPTIONS (path '{p}', header 'true')")
         };
-        run(&runtime, WRITER, &table("b204_inside", "inside.csv")).expect("inside");
-        assert!(run(&runtime, WRITER, "SELECT * FROM b204_inside")
+        run(&e, WRITER, &table("b204_inside", "inside.csv")).expect("inside");
+        assert!(run(&e, WRITER, "SELECT * FROM b204_inside")
             .expect("read")
             .contains("MARKINSIDE"));
-        for caller in [WRITER, ROOT] {
-            for path in [
+        for c in [WRITER, ROOT] {
+            for p in [
                 slashes(&root.path().join("outside.csv")),
-                "../outside.csv".to_string(),
+                "../outside.csv".into(),
             ] {
-                run(&runtime, caller, &table("b204_outside", &path)).expect_err(&path);
-                let read = run(&runtime, caller, "SELECT * FROM b204_outside");
-                assert!(!format!("{read:?}").contains("MARKOUTSIDE"), "{read:?}");
+                run(&e, c, &table("b204_outside", &p)).expect_err(&p);
+                assert!(!format!("{:?}", run(&e, c, "SELECT * FROM b204_outside"))
+                    .contains("MARKOUTSIDE"));
             }
         }
-        run(&runtime, ROOT, "DROP SERVER b204_files").expect("drop server");
+        run(&e, ROOT, "DROP SERVER b204_files").expect("drop server");
     }
 }

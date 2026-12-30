@@ -277,11 +277,7 @@ mod tests {
 
     fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
         let runtime = RedDBRuntime::mem();
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         runtime.set_auth_store(Arc::clone(&auth));
         (runtime, auth)
     }

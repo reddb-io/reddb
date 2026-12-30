@@ -426,11 +426,7 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
         "ALTER TABLE secret_docs ENABLE ROW LEVEL SECURITY",
     );
 
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     auth.create_user("alice", "password", Role::Read).expect("");
     auth.create_user("denied_user", "password", Role::Read)
         .expect("");

@@ -44,11 +44,7 @@ fn people(mode: PolicyEnforcementMode) -> (RedDBRuntime, Arc<AuthStore>) {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     for (id, statements) in [
         ("p_all", ALLOW_ALL.to_string()),
         ("p_ban", NO_SECRET.to_string()),

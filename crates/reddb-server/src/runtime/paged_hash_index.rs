@@ -1,20 +1,27 @@
 use super::index_store::{
-    bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from_entity,
-    RegisteredIndex,
+    bounded_hash_index_key_from, index_field_value_from_entity, legacy_index_uuid,
+    value_to_bytes_cow, IndexMethodKind, IndexStore, RegisteredIndex,
 };
+use super::memory_admission::QueryBufferReservation;
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::{
-    HashCandidates, HashIndexError, JoinHashCandidates, JoinHashKey, PagedHashIndex,
-    PublishedPackedPrecheck,
+    bounded_integer_range_size, DeferredRows, HashCandidates, HashIndexError, JoinHashCandidates,
+    JoinHashKey, PagedHashIndex, PublishedPackedPrecheck,
 };
+use crate::storage::unified::memory_size::entity_bytes;
 use crate::storage::unified::store::secondary_index::{
-    secondary_index_mutation_epoch, SecondaryIndexIdentity, SecondaryIndexProjector,
-    SecondaryIndexRead, SECONDARY_KEY_BYTES_MAX,
+    runtime_secondary_index_codec_version, secondary_index_mutation_epoch, SecondaryIndexIdentity,
+    SecondaryIndexProjector, SecondaryIndexRead, SECONDARY_KEY_BYTES_MAX,
 };
+use crate::storage::unified::{SegmentManager, UnifiedStore};
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
+use parking_lot::RwLock;
+use reddb_types::Value as DbValue;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
@@ -43,18 +50,12 @@ impl OverlayPostings {
     #[inline]
     fn insert(&mut self, id: EntityId) -> bool {
         match self {
+            Self::One(existing) if *existing == id => false,
             Self::One(existing) => {
-                if *existing == id {
-                    false
-                } else {
-                    let prev = *existing;
-                    *self = if prev < id {
-                        Self::Many(vec![prev, id])
-                    } else {
-                        Self::Many(vec![id, prev])
-                    };
-                    true
-                }
+                let prev = *existing;
+                let pair = if prev < id { [prev, id] } else { [id, prev] };
+                *self = Self::Many(pair.into());
+                true
             }
             Self::Many(ids) => match ids.binary_search(&id) {
                 Ok(_) => false,
@@ -68,19 +69,12 @@ impl OverlayPostings {
     #[inline]
     fn remove(&mut self, id: EntityId) -> (bool, bool) {
         match self {
-            Self::One(existing) => {
-                if *existing == id {
-                    (true, true)
-                } else {
-                    (false, false)
-                }
-            }
+            Self::One(existing) => (*existing == id, *existing == id),
             Self::Many(ids) => match ids.binary_search(&id) {
                 Ok(pos) => {
                     ids.remove(pos);
                     if ids.len() == 1 {
-                        let only = ids[0];
-                        *self = Self::One(only);
+                        *self = Self::One(ids[0]);
                     }
                     (true, false)
                 }
@@ -100,38 +94,38 @@ impl OverlayPostings {
 #[repr(align(128))]
 #[derive(Default)]
 struct OverlayPostingsShard {
-    map: parking_lot::RwLock<std::collections::HashMap<Vec<u8>, OverlayPostings>>,
-    bytes: std::sync::atomic::AtomicUsize,
+    map: RwLock<HashMap<Vec<u8>, OverlayPostings>>,
+    bytes: AtomicUsize,
 }
 
 #[derive(Default)]
 struct OverlayTouchedInner {
-    touched: std::collections::HashMap<EntityId, Option<Vec<u8>>>,
-    scan_required: std::collections::HashSet<EntityId>,
+    touched: HashMap<EntityId, Option<Vec<u8>>>,
+    scan_required: HashSet<EntityId>,
 }
 
 #[repr(align(128))]
 #[derive(Default)]
 struct OverlayTouchedShard {
-    inner: parking_lot::RwLock<OverlayTouchedInner>,
-    bytes: std::sync::atomic::AtomicUsize,
+    inner: RwLock<OverlayTouchedInner>,
+    bytes: AtomicUsize,
+}
+
+#[inline]
+fn key_i64(bytes: &[u8]) -> Option<i64> {
+    bytes.try_into().ok().map(i64::from_le_bytes)
 }
 
 #[inline]
 fn overlay_key_shard(key: &[u8]) -> usize {
-    if key.len() == 8 {
-        let k = u64::from_le_bytes([
-            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-        ]);
-        (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
-    } else {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in key {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        ((h ^ (h >> 32)) as usize) & (OVERLAY_SHARDS - 1)
+    if let Ok(arr) = <[u8; 8]>::try_from(key) {
+        return (u64::from_le_bytes(arr).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
     }
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in key {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (OVERLAY_SHARDS - 1)
 }
 
 #[inline]
@@ -139,76 +133,150 @@ fn overlay_id_shard(id: EntityId) -> usize {
     (id.raw().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
-fn release_map<K, V>(map: &mut std::collections::HashMap<K, V>) {
+fn boxed_shards<T: Default>() -> Box<[T; OVERLAY_SHARDS]> {
+    (0..OVERLAY_SHARDS)
+        .map(|_| T::default())
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("exact overlay shard count")
+}
+
+fn visit_shard_runs(
+    mut grouped: Vec<(usize, usize)>,
+    mut visit: impl FnMut(usize, &[(usize, usize)]) -> bool,
+) -> bool {
+    grouped.sort_unstable_by_key(|&(shard, _)| shard);
+    for run in grouped.chunk_by(|a, b| a.0 == b.0) {
+        if !visit(run[0].0, run) {
+            return false;
+        }
+    }
+    true
+}
+
+fn release_map<K, V>(map: &mut HashMap<K, V>) {
     const KEPT_CAPACITY: usize = 4_096;
     if map.capacity() > KEPT_CAPACITY {
-        *map = std::collections::HashMap::new();
+        *map = HashMap::new();
     } else {
         map.clear();
     }
 }
 
 #[inline]
-fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
-    let _ = atom.fetch_update(
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-        |cur| Some(cur.saturating_sub(delta)),
-    );
+fn sub_atomic_sat(atom: &AtomicUsize, delta: usize) {
+    let _ = atom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(delta))
+    });
+}
+
+fn insert_posting(map: &mut HashMap<Vec<u8>, OverlayPostings>, key: &[u8], id: EntityId) -> usize {
+    if let Some(existing) = map.get_mut(key) {
+        if existing.insert(id) {
+            OVERLAY_ID_BYTES
+        } else {
+            0
+        }
+    } else {
+        map.insert(key.to_vec(), OverlayPostings::One(id));
+        key.len() + OVERLAY_POSTING_BYTES + OVERLAY_ID_BYTES
+    }
 }
 
 #[repr(align(128))]
 struct OverlayI64Bounds {
-    published_exact: std::sync::atomic::AtomicBool,
-    overlay_exact: std::sync::atomic::AtomicBool,
-    published_min: std::sync::atomic::AtomicI64,
-    published_max: std::sync::atomic::AtomicI64,
-    overlay_min: std::sync::atomic::AtomicI64,
-    overlay_max: std::sync::atomic::AtomicI64,
+    published_exact: AtomicBool,
+    overlay_exact: AtomicBool,
+    published_min: AtomicI64,
+    published_max: AtomicI64,
+    overlay_min: AtomicI64,
+    overlay_max: AtomicI64,
 }
 
 impl Default for OverlayI64Bounds {
     fn default() -> Self {
         Self {
-            published_exact: std::sync::atomic::AtomicBool::new(false),
-            overlay_exact: std::sync::atomic::AtomicBool::new(true),
-            published_min: std::sync::atomic::AtomicI64::new(i64::MAX),
-            published_max: std::sync::atomic::AtomicI64::new(i64::MIN),
-            overlay_min: std::sync::atomic::AtomicI64::new(i64::MAX),
-            overlay_max: std::sync::atomic::AtomicI64::new(i64::MIN),
+            published_exact: AtomicBool::new(false),
+            overlay_exact: AtomicBool::new(true),
+            published_min: AtomicI64::new(i64::MAX),
+            published_max: AtomicI64::new(i64::MIN),
+            overlay_min: AtomicI64::new(i64::MAX),
+            overlay_max: AtomicI64::new(i64::MIN),
         }
+    }
+}
+
+impl OverlayI64Bounds {
+    #[inline]
+    fn update_overlay(&self, min: i64, max: i64) {
+        if min < self.overlay_min.load(Ordering::Relaxed) {
+            self.overlay_min.fetch_min(min, Ordering::Release);
+        }
+        if max > self.overlay_max.load(Ordering::Relaxed) {
+            self.overlay_max.fetch_max(max, Ordering::Release);
+        }
+    }
+    #[inline]
+    fn note_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) {
+        if ranges.is_empty() || !self.overlay_exact.load(Ordering::Relaxed) {
+            return;
+        }
+        let (mut bmin, mut bmax) = (i64::MAX, i64::MIN);
+        for &(start, end) in ranges {
+            let Some(v) = key_i64(&buf[start..end]) else {
+                self.overlay_exact.store(false, Ordering::Release);
+                return;
+            };
+            bmin = bmin.min(v);
+            bmax = bmax.max(v);
+        }
+        self.update_overlay(bmin, bmax);
+    }
+    #[inline]
+    fn fold_into_published(&self) {
+        if !self.overlay_exact.load(Ordering::Acquire) {
+            self.published_exact.store(false, Ordering::Release);
+        } else if self.published_exact.load(Ordering::Acquire) {
+            let omin = self.overlay_min.load(Ordering::Acquire);
+            let omax = self.overlay_max.load(Ordering::Acquire);
+            if omin <= omax {
+                self.published_min.fetch_min(omin, Ordering::Release);
+                self.published_max.fetch_max(omax, Ordering::Release);
+            }
+        }
+    }
+    #[inline]
+    fn published_disjoint(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
+        if !self.published_exact.load(Ordering::Acquire) {
+            return false;
+        }
+        let pmin = self.published_min.load(Ordering::Acquire);
+        let pmax = self.published_max.load(Ordering::Acquire);
+        let ok = pmin > pmax
+            || ranges
+                .iter()
+                .all(|&(s, e)| key_i64(&buf[s..e]).is_some_and(|v| v < pmin || v > pmax));
+        ok && self.published_exact.load(Ordering::Acquire)
     }
 }
 
 struct OverlayHash {
     postings: Box<[OverlayPostingsShard; OVERLAY_SHARDS]>,
     touched: Box<[OverlayTouchedShard; OVERLAY_SHARDS]>,
-    holds_every_row: CacheAligned<std::sync::atomic::AtomicBool>,
-    scan_required_count: CacheAligned<std::sync::atomic::AtomicUsize>,
+    holds_every_row: CacheAligned<AtomicBool>,
+    scan_required_count: CacheAligned<AtomicUsize>,
     i64_bounds: OverlayI64Bounds,
 }
 
 impl Default for OverlayHash {
     fn default() -> Self {
-        let postings: Box<[OverlayPostingsShard; OVERLAY_SHARDS]> = (0..OVERLAY_SHARDS)
-            .map(|_| OverlayPostingsShard::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-            .try_into()
-            .ok()
-            .expect("exact overlay postings shard count");
-        let touched: Box<[OverlayTouchedShard; OVERLAY_SHARDS]> = (0..OVERLAY_SHARDS)
-            .map(|_| OverlayTouchedShard::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-            .try_into()
-            .ok()
-            .expect("exact overlay touched shard count");
         Self {
-            postings,
-            touched,
-            holds_every_row: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
-            scan_required_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
+            postings: boxed_shards(),
+            touched: boxed_shards(),
+            holds_every_row: CacheAligned(AtomicBool::new(false)),
+            scan_required_count: CacheAligned(AtomicUsize::new(0)),
             i64_bounds: OverlayI64Bounds::default(),
         }
     }
@@ -221,136 +289,11 @@ const OVERLAY_ID_BYTES: usize = std::mem::size_of::<EntityId>();
 impl OverlayHash {
     #[inline]
     fn is_authoritative(&self) -> bool {
-        use std::sync::atomic::Ordering;
         self.scan_required_count.0.load(Ordering::Acquire) == 0
     }
     #[inline]
     fn holds_every_row(&self) -> bool {
-        self.holds_every_row
-            .0
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-    #[inline]
-    fn set_holds_every_row(&self, value: bool) {
-        use std::sync::atomic::Ordering;
-        self.holds_every_row.0.store(value, Ordering::Release);
-        if value && self.i64_bounds.overlay_exact.load(Ordering::Acquire) {
-            self.i64_bounds
-                .published_exact
-                .store(true, Ordering::Release);
-        }
-    }
-    #[inline]
-    fn note_overlay_key(&self, key: &[u8]) {
-        use std::sync::atomic::Ordering;
-        if !self.i64_bounds.overlay_exact.load(Ordering::Relaxed) {
-            return;
-        }
-        if key.len() == 8 {
-            let v = i64::from_le_bytes([
-                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-            ]);
-            if v < self.i64_bounds.overlay_min.load(Ordering::Relaxed) {
-                self.i64_bounds.overlay_min.fetch_min(v, Ordering::Release);
-            }
-            if v > self.i64_bounds.overlay_max.load(Ordering::Relaxed) {
-                self.i64_bounds.overlay_max.fetch_max(v, Ordering::Release);
-            }
-        } else {
-            self.i64_bounds
-                .overlay_exact
-                .store(false, Ordering::Release);
-        }
-    }
-    #[inline]
-    fn note_overlay_packed_batch(&self, buf: &[u8], ranges: &[(usize, usize)]) {
-        use std::sync::atomic::Ordering;
-        if ranges.is_empty() || !self.i64_bounds.overlay_exact.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut bmin = i64::MAX;
-        let mut bmax = i64::MIN;
-        for &(start, end) in ranges {
-            if end - start != 8 {
-                self.i64_bounds
-                    .overlay_exact
-                    .store(false, Ordering::Release);
-                return;
-            }
-            let slice = &buf[start..end];
-            let v = i64::from_le_bytes([
-                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-            ]);
-            bmin = bmin.min(v);
-            bmax = bmax.max(v);
-        }
-        if bmin < self.i64_bounds.overlay_min.load(Ordering::Relaxed) {
-            self.i64_bounds
-                .overlay_min
-                .fetch_min(bmin, Ordering::Release);
-        }
-        if bmax > self.i64_bounds.overlay_max.load(Ordering::Relaxed) {
-            self.i64_bounds
-                .overlay_max
-                .fetch_max(bmax, Ordering::Release);
-        }
-    }
-    #[inline]
-    fn invalidate_i64_bounds(&self) {
-        use std::sync::atomic::Ordering;
-        self.i64_bounds
-            .overlay_exact
-            .store(false, Ordering::Release);
-        self.i64_bounds
-            .published_exact
-            .store(false, Ordering::Release);
-    }
-    #[inline]
-    fn fold_overlay_bounds_into_published(&self) {
-        use std::sync::atomic::Ordering;
-        if !self.i64_bounds.overlay_exact.load(Ordering::Acquire) {
-            self.i64_bounds
-                .published_exact
-                .store(false, Ordering::Release);
-            return;
-        }
-        if self.i64_bounds.published_exact.load(Ordering::Acquire) {
-            let omin = self.i64_bounds.overlay_min.load(Ordering::Acquire);
-            let omax = self.i64_bounds.overlay_max.load(Ordering::Acquire);
-            if omin <= omax {
-                self.i64_bounds
-                    .published_min
-                    .fetch_min(omin, Ordering::Release);
-                self.i64_bounds
-                    .published_max
-                    .fetch_max(omax, Ordering::Release);
-            }
-        }
-    }
-    #[inline]
-    fn published_disjoint_from_packed_i64(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
-        use std::sync::atomic::Ordering;
-        if !self.i64_bounds.published_exact.load(Ordering::Acquire) {
-            return false;
-        }
-        let pmin = self.i64_bounds.published_min.load(Ordering::Acquire);
-        let pmax = self.i64_bounds.published_max.load(Ordering::Acquire);
-        if pmin > pmax {
-            return self.i64_bounds.published_exact.load(Ordering::Acquire);
-        }
-        for &(start, end) in ranges {
-            if end - start != 8 {
-                return false;
-            }
-            let slice = &buf[start..end];
-            let v = i64::from_le_bytes([
-                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-            ]);
-            if v >= pmin && v <= pmax {
-                return false;
-            }
-        }
-        self.i64_bounds.published_exact.load(Ordering::Acquire)
+        self.holds_every_row.0.load(Ordering::Acquire)
     }
 
     fn remove_current_in_shard(
@@ -359,7 +302,6 @@ impl OverlayHash {
         t_shard: &OverlayTouchedShard,
         entity_id: EntityId,
     ) {
-        use std::sync::atomic::Ordering;
         if t_inner.scan_required.remove(&entity_id) {
             self.scan_required_count.0.fetch_sub(1, Ordering::AcqRel);
             sub_atomic_sat(&t_shard.bytes, OVERLAY_ROW_BYTES);
@@ -388,26 +330,23 @@ impl OverlayHash {
     }
 
     fn insert(&self, key: Vec<u8>, entity_id: EntityId) {
-        use std::sync::atomic::Ordering;
-        self.note_overlay_key(&key);
+        if self.i64_bounds.overlay_exact.load(Ordering::Relaxed) {
+            if let Some(v) = key_i64(&key) {
+                self.i64_bounds.update_overlay(v, v);
+            } else {
+                self.i64_bounds
+                    .overlay_exact
+                    .store(false, Ordering::Release);
+            }
+        }
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
         self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
         let key_len = key.len();
         let p_shard = &self.postings[overlay_key_shard(&key)];
-        {
-            let mut p_map = p_shard.map.write();
-            if let Some(ids) = p_map.get_mut(&key) {
-                if ids.insert(entity_id) {
-                    p_shard.bytes.fetch_add(OVERLAY_ID_BYTES, Ordering::Relaxed);
-                }
-            } else {
-                p_map.insert(key.clone(), OverlayPostings::One(entity_id));
-                p_shard.bytes.fetch_add(
-                    key_len + OVERLAY_POSTING_BYTES + OVERLAY_ID_BYTES,
-                    Ordering::Relaxed,
-                );
-            }
+        let added = insert_posting(&mut p_shard.map.write(), &key, entity_id);
+        if added > 0 {
+            p_shard.bytes.fetch_add(added, Ordering::Relaxed);
         }
         t_inner.touched.insert(entity_id, Some(key));
         t_shard
@@ -415,33 +354,33 @@ impl OverlayHash {
             .fetch_add(OVERLAY_ROW_BYTES + key_len, Ordering::Relaxed);
     }
 
-    fn remove(&self, entity_id: EntityId) {
-        use std::sync::atomic::Ordering;
+    fn mark_removed(&self, entity_id: EntityId, scan: bool) {
+        if scan {
+            self.i64_bounds
+                .overlay_exact
+                .store(false, Ordering::Release);
+            self.i64_bounds
+                .published_exact
+                .store(false, Ordering::Release);
+        }
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
         self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
+        let mut added = OVERLAY_ROW_BYTES;
+        if scan && t_inner.scan_required.insert(entity_id) {
+            self.scan_required_count.0.fetch_add(1, Ordering::AcqRel);
+            added += OVERLAY_ROW_BYTES;
+        }
         t_inner.touched.insert(entity_id, None);
-        t_shard
-            .bytes
-            .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
+        t_shard.bytes.fetch_add(added, Ordering::Relaxed);
+    }
+
+    fn remove(&self, entity_id: EntityId) {
+        self.mark_removed(entity_id, false);
     }
 
     fn require_scan(&self, entity_id: EntityId) {
-        use std::sync::atomic::Ordering;
-        self.invalidate_i64_bounds();
-        let t_shard = &self.touched[overlay_id_shard(entity_id)];
-        let mut t_inner = t_shard.inner.write();
-        self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
-        if t_inner.scan_required.insert(entity_id) {
-            self.scan_required_count.0.fetch_add(1, Ordering::AcqRel);
-            t_shard
-                .bytes
-                .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
-        }
-        t_inner.touched.insert(entity_id, None);
-        t_shard
-            .bytes
-            .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
+        self.mark_removed(entity_id, true);
     }
 
     fn insert_packed_batch(
@@ -451,14 +390,14 @@ impl OverlayHash {
         ids: &[EntityId],
         key_bytes_max: usize,
     ) {
-        use std::sync::atomic::Ordering;
         if ranges.is_empty() {
             return;
         }
-        self.note_overlay_packed_batch(buf, ranges);
+        let slice = |i: usize| &buf[ranges[i].0..ranges[i].1];
+        self.i64_bounds.note_packed(buf, ranges);
         if ranges.iter().any(|&(s, e)| e - s > key_bytes_max) {
-            for (&(start, end), &id) in ranges.iter().zip(ids.iter()) {
-                let key = &buf[start..end];
+            for (i, &id) in ids.iter().enumerate() {
+                let key = slice(i);
                 if key.len() > key_bytes_max {
                     self.require_scan(id);
                 } else {
@@ -467,77 +406,49 @@ impl OverlayHash {
             }
             return;
         }
-        let mut by_id: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (idx, &id) in ids.iter().enumerate() {
-            by_id.push((overlay_id_shard(id), idx));
-        }
-        by_id.sort_unstable_by_key(|&(shard, _)| shard);
-        let mut fallback_indices: Vec<usize> = Vec::new();
-        let mut pos = 0usize;
-        while pos < by_id.len() {
-            let shard_idx = by_id[pos].0;
-            let run_start = pos;
-            while pos < by_id.len() && by_id[pos].0 == shard_idx {
-                pos += 1;
-            }
+        let by_id = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (overlay_id_shard(id), i))
+            .collect();
+        let mut fallback = Vec::new();
+        visit_shard_runs(by_id, |shard_idx, run| {
             let t_shard = &self.touched[shard_idx];
             let mut t_inner = t_shard.inner.write();
-            let mut added_bytes = 0usize;
-            for &(_, idx) in &by_id[run_start..pos] {
+            let mut added = 0usize;
+            for &(_, idx) in run {
                 let eid = ids[idx];
                 if t_inner.touched.contains_key(&eid) {
-                    fallback_indices.push(idx);
+                    fallback.push(idx);
                     continue;
                 }
-                let (start, end) = ranges[idx];
-                let key = buf[start..end].to_vec();
-                added_bytes += OVERLAY_ROW_BYTES + key.len();
-                t_inner.touched.insert(eid, Some(key));
+                let key = slice(idx);
+                added += OVERLAY_ROW_BYTES + key.len();
+                t_inner.touched.insert(eid, Some(key.to_vec()));
             }
-            if added_bytes > 0 {
-                t_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
+            if added > 0 {
+                t_shard.bytes.fetch_add(added, Ordering::Relaxed);
             }
-        }
-        let mut by_key: Vec<(usize, usize)> = Vec::with_capacity(by_id.len());
-        for &(_, idx) in &by_id {
-            if !fallback_indices.is_empty() && fallback_indices.contains(&idx) {
-                continue;
-            }
-            let (start, end) = ranges[idx];
-            by_key.push((overlay_key_shard(&buf[start..end]), idx));
-        }
-        by_key.sort_unstable_by_key(|&(shard, _)| shard);
-        let mut kpos = 0usize;
-        while kpos < by_key.len() {
-            let shard_idx = by_key[kpos].0;
-            let run_start = kpos;
-            while kpos < by_key.len() && by_key[kpos].0 == shard_idx {
-                kpos += 1;
-            }
+            true
+        });
+        let by_key = (0..ranges.len())
+            .filter(|i| !fallback.contains(i))
+            .map(|i| (overlay_key_shard(slice(i)), i))
+            .collect();
+        visit_shard_runs(by_key, |shard_idx, run| {
             let p_shard = &self.postings[shard_idx];
             let mut p_map = p_shard.map.write();
-            let mut added_bytes = 0usize;
-            for &(_, idx) in &by_key[run_start..kpos] {
-                let (start, end) = ranges[idx];
-                let slice = &buf[start..end];
-                let eid = ids[idx];
-                if let Some(existing) = p_map.get_mut(slice) {
-                    if existing.insert(eid) {
-                        added_bytes += OVERLAY_ID_BYTES;
-                    }
-                } else {
-                    p_map.insert(slice.to_vec(), OverlayPostings::One(eid));
-                    added_bytes += slice.len() + OVERLAY_POSTING_BYTES + OVERLAY_ID_BYTES;
-                }
+            let added: usize = run
+                .iter()
+                .map(|&(_, i)| insert_posting(&mut p_map, slice(i), ids[i]))
+                .sum();
+            if added > 0 {
+                p_shard.bytes.fetch_add(added, Ordering::Relaxed);
             }
-            if added_bytes > 0 {
-                p_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
-            }
-        }
-
-        for idx in fallback_indices {
-            let (start, end) = ranges[idx];
-            self.insert(buf[start..end].to_vec(), ids[idx]);
+            true
+        });
+        for idx in fallback {
+            self.insert(slice(idx).to_vec(), ids[idx]);
         }
     }
     #[inline]
@@ -558,40 +469,35 @@ impl OverlayHash {
     #[inline]
     fn with_postings<R>(&self, key: &[u8], visit: impl FnOnce(&[EntityId]) -> R) -> R {
         let p_map = self.postings[overlay_key_shard(key)].map.read();
-        let slice = p_map.get(key).map_or(&[][..], OverlayPostings::as_slice);
-        visit(slice)
+        visit(p_map.get(key).map_or(&[][..], OverlayPostings::as_slice))
     }
 
     fn any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
         if ranges.is_empty() {
             return false;
         }
-        let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (idx, &(start, end)) in ranges.iter().enumerate() {
-            grouped.push((overlay_key_shard(&buf[start..end]), idx));
-        }
-        grouped.sort_unstable_by_key(|&(shard, _)| shard);
-        let mut pos = 0usize;
-        while pos < grouped.len() {
-            let shard_idx = grouped[pos].0;
-            let run_start = pos;
-            while pos < grouped.len() && grouped[pos].0 == shard_idx {
-                pos += 1;
-            }
+        let grouped = ranges
+            .iter()
+            .enumerate()
+            .map(|(idx, &(s, e))| (overlay_key_shard(&buf[s..e]), idx))
+            .collect();
+        !visit_shard_runs(grouped, |shard_idx, run| {
             let p_map = self.postings[shard_idx].map.read();
-            for &(_, key_idx) in &grouped[run_start..pos] {
-                let (start, end) = ranges[key_idx];
-                if p_map.contains_key(&buf[start..end]) {
-                    return true;
-                }
-            }
+            !run.iter()
+                .any(|&(_, i)| p_map.contains_key(&buf[ranges[i].0..ranges[i].1]))
+        })
+    }
+
+    fn reset_shards(&self) {
+        self.scan_required_count.0.store(0, Ordering::Release);
+        for p in self.postings.iter() {
+            release_map(&mut p.map.write());
+            p.bytes.store(0, Ordering::Relaxed);
         }
-        false
     }
 
     fn clear_all(&self) {
-        use std::sync::atomic::Ordering;
-        self.fold_overlay_bounds_into_published();
+        self.i64_bounds.fold_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
         for t in self.touched.iter() {
             let mut inner = t.inner.write();
@@ -599,38 +505,24 @@ impl OverlayHash {
             inner.scan_required.clear();
             t.bytes.store(0, Ordering::Relaxed);
         }
-        self.scan_required_count.0.store(0, Ordering::Release);
-        for p in self.postings.iter() {
-            release_map(&mut p.map.write());
-            p.bytes.store(0, Ordering::Relaxed);
-        }
+        self.reset_shards();
     }
 
-    fn retain_deferred(&self, rows: &std::collections::HashSet<EntityId>) {
-        use std::sync::atomic::Ordering;
-        self.fold_overlay_bounds_into_published();
+    fn retain_deferred(&self, rows: &HashSet<EntityId>) {
+        self.i64_bounds.fold_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
-        let mut retained_touched: Vec<(EntityId, Option<Vec<u8>>)> = Vec::new();
-        let mut retained_scan: Vec<EntityId> = Vec::new();
+        let (mut retained_touched, mut retained_scan) = (Vec::new(), Vec::new());
         for t in self.touched.iter() {
             let mut inner = t.inner.write();
-            for (id, key) in std::mem::take(&mut inner.touched) {
-                if rows.contains(&id) {
-                    retained_touched.push((id, key));
-                }
-            }
-            for id in inner.scan_required.drain() {
-                if rows.contains(&id) {
-                    retained_scan.push(id);
-                }
-            }
+            retained_touched.extend(
+                std::mem::take(&mut inner.touched)
+                    .into_iter()
+                    .filter(|(id, _)| rows.contains(id)),
+            );
+            retained_scan.extend(inner.scan_required.drain().filter(|id| rows.contains(id)));
             t.bytes.store(0, Ordering::Relaxed);
         }
-        self.scan_required_count.0.store(0, Ordering::Release);
-        for p in self.postings.iter() {
-            release_map(&mut p.map.write());
-            p.bytes.store(0, Ordering::Relaxed);
-        }
+        self.reset_shards();
         for (id, key) in retained_touched {
             match key {
                 Some(key) => self.insert(key, id),
@@ -643,69 +535,32 @@ impl OverlayHash {
     }
 
     fn memory_bytes(&self) -> usize {
-        use std::sync::atomic::Ordering;
-        let postings_bytes: usize = self
-            .postings
-            .iter()
-            .map(|p| p.bytes.load(Ordering::Relaxed))
-            .sum();
-        let touched_bytes: usize = self
-            .touched
-            .iter()
-            .map(|t| t.bytes.load(Ordering::Relaxed))
-            .sum();
-        postings_bytes.saturating_add(touched_bytes)
+        let mut total = 0usize;
+        for s in self.postings.iter() {
+            total = total.saturating_add(s.bytes.load(Ordering::Relaxed));
+        }
+        for s in self.touched.iter() {
+            total = total.saturating_add(s.bytes.load(Ordering::Relaxed));
+        }
+        total
     }
 
     #[cfg(test)]
     fn recounted_bytes(&self) -> usize {
-        let postings: usize = self
-            .postings
-            .iter()
-            .map(|shard| {
-                shard
-                    .map
-                    .read()
-                    .iter()
-                    .map(|(key, ids)| {
-                        key.len() + OVERLAY_POSTING_BYTES + ids.as_slice().len() * OVERLAY_ID_BYTES
-                    })
-                    .sum::<usize>()
-            })
-            .sum();
-        let touched: usize = self
-            .touched
-            .iter()
-            .map(|shard| {
-                let inner = shard.inner.read();
-                let t: usize = inner
-                    .touched
-                    .values()
-                    .map(|key| key.as_ref().map_or(0, Vec::len) + OVERLAY_ROW_BYTES)
-                    .sum();
-                t + inner.scan_required.len() * OVERLAY_ROW_BYTES
-            })
-            .sum();
-        postings + touched
-    }
-
-    #[cfg(test)]
-    fn touched_is_empty(&self) -> bool {
-        self.touched
-            .iter()
-            .all(|s| s.inner.read().touched.is_empty())
-    }
-
-    #[cfg(test)]
-    fn postings_is_empty(&self) -> bool {
-        self.postings.iter().all(|s| s.map.read().is_empty())
-    }
-
-    #[cfg(test)]
-    fn scan_required_is_empty(&self) -> bool {
-        self.touched
-            .iter()
-            .all(|s| s.inner.read().scan_required.is_empty())
+        let mut total = 0usize;
+        for s in self.postings.iter() {
+            for (k, ids) in s.map.read().iter() {
+                total += k.len() + OVERLAY_POSTING_BYTES + ids.as_slice().len() * OVERLAY_ID_BYTES;
+            }
+        }
+        for s in self.touched.iter() {
+            let inner = s.inner.read();
+            for k in inner.touched.values() {
+                total += k.as_ref().map_or(0, Vec::len) + OVERLAY_ROW_BYTES;
+            }
+            total += inner.scan_required.len() * OVERLAY_ROW_BYTES;
+        }
+        total
     }
 }
 
@@ -727,25 +582,6 @@ pub(super) struct HashProjection {
 }
 
 impl HashProjection {
-    fn projected_probe_columns<'a>(
-        &'a self,
-        manager: &crate::storage::unified::SegmentManager,
-    ) -> Option<Vec<&'a str>> {
-        if self.is_document
-            || self.columns.is_empty()
-            || self.columns.iter().any(|c| c.contains('.'))
-        {
-            return None;
-        }
-        if manager
-            .column_schema()
-            .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")))
-        {
-            return None;
-        }
-        Some(self.columns.iter().map(String::as_str).collect())
-    }
-
     fn digest(&self, key: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         if let Some(digest) = self.forced_digest {
@@ -759,12 +595,12 @@ impl HashProjection {
         &self,
         column: &str,
         entity_id: EntityId,
-        get: impl FnMut(&str) -> Option<&'a reddb_types::Value>,
-    ) -> Option<std::borrow::Cow<'a, reddb_types::Value>> {
+        get: impl FnMut(&str) -> Option<&'a DbValue>,
+    ) -> Option<Cow<'a, DbValue>> {
         let value = index_field_value_from_entity(column, self.is_document, entity_id, get)?;
         Some(
-            super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref())
-                .map(std::borrow::Cow::Owned)
+            legacy_index_uuid(&self.uuid_columns, column, value.as_ref())
+                .map(Cow::Owned)
                 .unwrap_or(value),
         )
     }
@@ -783,48 +619,35 @@ impl HashProjection {
         entity: &UnifiedEntity,
         bytes_max: usize,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        let limit = bytes_max.min(self.key_bytes_max);
+        let id = entity.logical_id();
         match (&entity.kind, &entity.data) {
             (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
                 if let Some(named) = &row.named {
-                    bounded_hash_index_key_from(
-                        &self.columns,
-                        bytes_max.min(self.key_bytes_max),
-                        |column| self.field(column, entity.logical_id(), |name| named.get(name)),
-                    )
+                    bounded_hash_index_key_from(&self.columns, limit, |c| {
+                        self.field(c, id, |n| named.get(n))
+                    })
                 } else if let Some(schema) = row.schema.as_ref().or(self.schema.as_ref()) {
-                    bounded_hash_index_key_from(
-                        &self.columns,
-                        bytes_max.min(self.key_bytes_max),
-                        |column| {
-                            self.field(column, entity.logical_id(), |name| {
-                                schema
-                                    .iter()
-                                    .position(|candidate| candidate == name)
-                                    .and_then(|position| row.columns.get(position))
-                            })
-                        },
-                    )
+                    let get = |n: &str| {
+                        schema
+                            .iter()
+                            .position(|c| c == n)
+                            .and_then(|i| row.columns.get(i))
+                    };
+                    bounded_hash_index_key_from(&self.columns, limit, |c| self.field(c, id, get))
                 } else {
                     Ok(None)
                 }
             }
             (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(ts)) => {
-                bounded_hash_index_key_from(
-                    &self.columns,
-                    bytes_max.min(self.key_bytes_max),
-                    |column| match column {
-                        "metric" => Some(std::borrow::Cow::Owned(reddb_types::Value::text(
-                            ts.metric.as_str(),
-                        ))),
-                        "timestamp_ns" | "timestamp" | "time" => Some(std::borrow::Cow::Owned(
-                            reddb_types::Value::UnsignedInteger(ts.timestamp_ns),
-                        )),
-                        "value" => {
-                            Some(std::borrow::Cow::Owned(reddb_types::Value::Float(ts.value)))
-                        }
-                        _ => self.field(column, entity.logical_id(), |name| ts.fields.get(name)),
-                    },
-                )
+                bounded_hash_index_key_from(&self.columns, limit, |col| match col {
+                    "metric" => Some(Cow::Owned(DbValue::text(ts.metric.as_str()))),
+                    "timestamp_ns" | "timestamp" | "time" => {
+                        Some(Cow::Owned(DbValue::UnsignedInteger(ts.timestamp_ns)))
+                    }
+                    "value" => Some(Cow::Owned(DbValue::Float(ts.value))),
+                    _ => self.field(col, id, |n| ts.fields.get(n)),
+                })
             }
             _ => Ok(None),
         }
@@ -833,25 +656,22 @@ impl HashProjection {
     fn raw_key_from_fields(
         &self,
         entity_id: EntityId,
-        fields: &[(String, reddb_types::Value)],
+        fields: &[(String, DbValue)],
     ) -> Result<Option<Vec<u8>>, StoreError> {
         bounded_hash_index_key_from(&self.columns, self.key_bytes_max, |column| {
             self.field(column, entity_id, |name| {
-                fields
-                    .iter()
-                    .find(|(candidate, _)| candidate == name)
-                    .map(|(_, value)| value)
+                fields.iter().find(|(c, _)| c == name).map(|(_, v)| v)
             })
         })
     }
 
     fn probe_workspace_factor(&self) -> usize {
         if self.columns.len() > 1
-            || self.columns.iter().any(|column| column.contains('.'))
+            || self.columns.iter().any(|c| c.contains('.'))
             || self
                 .schema
                 .as_ref()
-                .is_none_or(|schema| schema.iter().any(|column| column == "body"))
+                .is_none_or(|s| s.iter().any(|c| c == "body"))
         {
             3
         } else {
@@ -891,8 +711,7 @@ fn projection_identity(
     bigint_columns: &[String],
     is_document: bool,
 ) -> SecondaryIndexIdentity {
-    let codec_version =
-        crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
+    let codec_version = runtime_secondary_index_codec_version();
     let mut digest = Sha256::new();
     digest.update(match codec_version {
         2 => b"runtime-current-hash-sha256-v2".as_slice(),
@@ -903,13 +722,14 @@ fn projection_identity(
         digest.update(b"doc-logical-id-v1");
     }
     for (position, name) in columns.iter().enumerate() {
-        if uuid_columns.contains(name) {
-            digest.update(b"uuid-16");
-            digest.update((position as u64).to_le_bytes());
-        }
-        if bigint_columns.contains(name) {
-            digest.update(b"bigint-8");
-            digest.update((position as u64).to_le_bytes());
+        for (tag, list) in [
+            (b"uuid-16".as_slice(), uuid_columns),
+            (b"bigint-8", bigint_columns),
+        ] {
+            if list.contains(name) {
+                digest.update(tag);
+                digest.update((position as u64).to_le_bytes());
+            }
         }
     }
     digest.update([u8::from(schema.is_some())]);
@@ -933,22 +753,8 @@ const SECONDARY_CACHE_LOCK_SLOTS: usize = 1;
 
 static NEXT_SECONDARY_CACHE_SLOT: AtomicUsize = AtomicUsize::new(0);
 
-#[inline]
-fn current_secondary_cache_slot() -> usize {
-    if SECONDARY_CACHE_LOCK_SLOTS == 1 {
-        0
-    } else {
-        thread_local! {
-            static SLOT: usize = NEXT_SECONDARY_CACHE_SLOT
-                .fetch_add(1, AtomicOrdering::Relaxed)
-                & (SECONDARY_CACHE_LOCK_SLOTS - 1);
-        }
-        SLOT.with(|&idx| idx)
-    }
-}
-
 #[repr(align(128))]
-struct SecondaryCacheReadSlot(parking_lot::RwLock<()>);
+struct SecondaryCacheReadSlot(RwLock<()>);
 
 struct SecondaryCacheRwLock<T> {
     slots: Box<[SecondaryCacheReadSlot]>,
@@ -962,7 +768,7 @@ impl<T> SecondaryCacheRwLock<T> {
     fn new(value: T) -> Self {
         Self {
             slots: (0..SECONDARY_CACHE_LOCK_SLOTS)
-                .map(|_| SecondaryCacheReadSlot(parking_lot::RwLock::new(())))
+                .map(|_| SecondaryCacheReadSlot(RwLock::new(())))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             data: UnsafeCell::new(value),
@@ -970,15 +776,21 @@ impl<T> SecondaryCacheRwLock<T> {
     }
     #[inline]
     fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        let _guard = self.slots[current_secondary_cache_slot()].0.read();
+        let idx = if SECONDARY_CACHE_LOCK_SLOTS == 1 {
+            0
+        } else {
+            thread_local! {
+                static SLOT: usize = NEXT_SECONDARY_CACHE_SLOT.fetch_add(1, Ordering::Relaxed)
+                    & (SECONDARY_CACHE_LOCK_SLOTS - 1);
+            }
+            SLOT.with(|&i| i)
+        };
+        let _guard = self.slots[idx].0.read();
         f(unsafe { &*self.data.get() })
     }
     #[inline]
     fn with_write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut guards = Vec::with_capacity(self.slots.len());
-        for slot in self.slots.iter() {
-            guards.push(slot.0.write());
-        }
+        let guards: Vec<_> = self.slots.iter().map(|s| s.0.write()).collect();
         let out = f(unsafe { &mut *self.data.get() });
         drop(guards);
         out
@@ -1001,14 +813,20 @@ struct RuntimeHashIndex {
     identity: SecondaryIndexIdentity,
     projection: Arc<HashProjection>,
     join_index: Option<(String, SecondaryIndexIdentity)>,
-    retired: parking_lot::RwLock<std::collections::HashSet<EntityId>>,
-    retired_count: CacheAligned<std::sync::atomic::AtomicUsize>,
+    retired: RwLock<HashSet<EntityId>>,
+    retired_count: CacheAligned<AtomicUsize>,
     overlay: OverlayHash,
-    generation: CacheAligned<std::sync::atomic::AtomicU64>,
+    generation: CacheAligned<AtomicU64>,
     cached_secondary: SecondaryCacheRwLock<Option<CachedSecondaryTree>>,
 }
 
 const UNFENCED_ATTEMPTS: usize = 3;
+
+enum UnfencedPrep {
+    Ready(Vec<EntityId>, usize, Vec<EntityId>),
+    Retry,
+    Fallback,
+}
 
 enum Unfenced {
     Found(Vec<EntityId>),
@@ -1016,13 +834,13 @@ enum Unfenced {
     Fenced,
 }
 
-enum UnfencedEntities {
-    Done,
-    Retry,
-    Fallback,
+enum ProbeOutcome {
+    Complete(Vec<EntityId>),
+    Stale(EntityId),
+    Missing(EntityId, bool),
 }
 
-pub(super) fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
+pub(super) fn no_rows_on_disk(manager: &SegmentManager) -> bool {
     manager.backing_root_page().unwrap_or(0) == 0
 }
 
@@ -1047,43 +865,32 @@ impl PagedHashIndex for RuntimeHashIndex {
     fn note_retired(&self, entity_id: EntityId) {
         let mut retired = self.retired.write();
         if retired.insert(entity_id) {
-            self.retired_count
-                .0
-                .store(retired.len(), std::sync::atomic::Ordering::Release);
+            self.retired_count.0.store(retired.len(), Ordering::Release);
         }
     }
 
-    fn clear_retired(&self, deferred: crate::storage::unified::hash_index::DeferredRows<'_>) {
-        use crate::storage::unified::hash_index::DeferredRows;
-        use std::sync::atomic::Ordering;
+    fn clear_retired(&self, deferred: DeferredRows<'_>) {
         if matches!(deferred, DeferredRows::Unknown) {
             return;
         }
         self.generation.0.fetch_add(1, Ordering::AcqRel);
-        self.cached_secondary.with_write(|slot| {
-            *slot = None;
-        });
+        self.cached_secondary.with_write(|slot| *slot = None);
+        {
+            let mut retired = self.retired.write();
+            match deferred {
+                DeferredRows::Rows(rows) => retired.retain(|id| rows.contains(id)),
+                _ => retired.clear(),
+            }
+            self.retired_count.0.store(retired.len(), Ordering::Release);
+        }
         match deferred {
-            DeferredRows::None => {
-                let mut retired = self.retired.write();
-                retired.clear();
-                self.retired_count.0.store(0, Ordering::Release);
-                drop(retired);
-                self.overlay.clear_all();
-            }
-            DeferredRows::Unknown => unreachable!(),
-            DeferredRows::Rows(rows) => {
-                let mut retired = self.retired.write();
-                retired.retain(|id| rows.contains(id));
-                self.retired_count.0.store(retired.len(), Ordering::Release);
-                drop(retired);
-                self.overlay.retain_deferred(rows);
-            }
+            DeferredRows::Rows(rows) => self.overlay.retain_deferred(rows),
+            _ => self.overlay.clear_all(),
         }
         self.generation.0.fetch_add(1, Ordering::Release);
     }
 
-    fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
+    fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(key)) => self.overlay.insert(key, entity_id),
             Ok(None) => {}
@@ -1091,7 +898,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
     }
 
-    fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
+    fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(_)) => self.overlay.remove(entity_id),
             Ok(None) => {}
@@ -1102,12 +909,13 @@ impl PagedHashIndex for RuntimeHashIndex {
     fn overlay_update(
         &self,
         entity_id: EntityId,
-        old_fields: &[(String, reddb_types::Value)],
-        new_fields: &[(String, reddb_types::Value)],
+        old_fields: &[(String, DbValue)],
+        new_fields: &[(String, DbValue)],
     ) {
-        let old_key = self.projection.raw_key_from_fields(entity_id, old_fields);
-        let new_key = self.projection.raw_key_from_fields(entity_id, new_fields);
-        match (old_key, new_key) {
+        match (
+            self.projection.raw_key_from_fields(entity_id, old_fields),
+            self.projection.raw_key_from_fields(entity_id, new_fields),
+        ) {
             (Ok(old), Ok(new)) if old == new => {}
             (_, Ok(Some(key))) => self.overlay.insert(key, entity_id),
             (_, Ok(None)) => self.overlay.remove(entity_id),
@@ -1116,14 +924,15 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn try_lookup_fast_with(&self, key: &[u8], visit: &mut dyn FnMut(&[EntityId])) -> bool {
-        use std::sync::atomic::Ordering;
-        let g1 = self.generation.0.load(Ordering::Acquire);
-        if (g1 & 1) != 0 || !self.overlay.holds_every_row() || !self.overlay.is_authoritative() {
+        let Some(g1) = self
+            .stable_auth_gen()
+            .filter(|_| self.overlay.holds_every_row())
+        else {
             return false;
-        }
+        };
         let mut stack_ids = [EntityId::new(0); 4];
         let mut stack_len = 0usize;
-        let mut spill: Option<Vec<EntityId>> = None;
+        let mut spill = None;
         self.overlay.with_postings(key, |slice| {
             if slice.len() <= stack_ids.len() {
                 stack_ids[..slice.len()].copy_from_slice(slice);
@@ -1132,37 +941,24 @@ impl PagedHashIndex for RuntimeHashIndex {
                 spill = Some(slice.to_vec());
             }
         });
-        if self.generation.0.load(Ordering::Acquire) != g1 {
+        if !self.gen_matches(g1) {
             return false;
         }
-        if let Some(ref v) = spill {
-            visit(v);
-        } else {
-            visit(&stack_ids[..stack_len]);
-        }
+        visit(spill.as_deref().unwrap_or(&stack_ids[..stack_len]));
         true
     }
 
     fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
-        use std::sync::atomic::Ordering;
-        let g1 = self.generation.0.load(Ordering::Acquire);
-        if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
-            return None;
-        }
+        let g1 = self.stable_auth_gen()?;
         if self.overlay.contains_key(key) {
             return Some(true);
         }
-        let published_disjoint = self.overlay.holds_every_row()
+        let disjoint = self.overlay.holds_every_row()
             || self
                 .overlay
-                .published_disjoint_from_packed_i64(key, &[(0, key.len())]);
-        if !published_disjoint {
-            return None;
-        }
-        if self.generation.0.load(Ordering::Acquire) != g1 {
-            return None;
-        }
-        Some(false)
+                .i64_bounds
+                .published_disjoint(key, &[(0, key.len())]);
+        (disjoint && self.gen_matches(g1)).then_some(false)
     }
 
     fn precheck_published_packed(
@@ -1170,52 +966,15 @@ impl PagedHashIndex for RuntimeHashIndex {
         buf: &[u8],
         ranges: &[(usize, usize)],
     ) -> PublishedPackedPrecheck {
-        use std::sync::atomic::Ordering;
-        let g1 = self.generation.0.load(Ordering::Acquire);
-        if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
-            return PublishedPackedPrecheck::MaybePresent;
-        }
-        if ranges.is_empty()
-            || self.overlay.holds_every_row()
-            || self.overlay.published_disjoint_from_packed_i64(buf, ranges)
-        {
-            return if self.generation.0.load(Ordering::Acquire) == g1
-                && self.overlay.is_authoritative()
-            {
-                PublishedPackedPrecheck::CleanAtGeneration(g1)
-            } else {
-                PublishedPackedPrecheck::MaybePresent
-            };
-        }
-        let Some(inner) = self.runtime.upgrade() else {
+        let Some(g1) = self.stable_auth_gen() else {
             return PublishedPackedPrecheck::MaybePresent;
         };
-        let runtime = RedDBRuntime {
-            inner,
-            background_tasks: None,
-        };
-        let store = runtime.db().store();
-        let Some(index) =
-            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
-        else {
-            return PublishedPackedPrecheck::MaybePresent;
-        };
-        let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
-        for &(start, end) in ranges {
-            digests.push(self.projection.digest(&buf[start..end]));
-        }
-        digests.sort_unstable();
-        digests.dedup();
-        let present = index.any_digest_present_sorted(&digests);
-        drop(index);
-        match present {
-            Ok(false)
-                if self.generation.0.load(Ordering::Acquire) == g1
-                    && self.overlay.is_authoritative() =>
-            {
-                PublishedPackedPrecheck::CleanAtGeneration(g1)
-            }
-            _ => PublishedPackedPrecheck::MaybePresent,
+        let clean = ranges.is_empty()
+            || matches!(self.published_any_digest_present(buf, ranges), Some(false));
+        if clean && self.gen_matches(g1) && self.overlay.is_authoritative() {
+            PublishedPackedPrecheck::CleanAtGeneration(g1)
+        } else {
+            PublishedPackedPrecheck::MaybePresent
         }
     }
 
@@ -1225,143 +984,95 @@ impl PagedHashIndex for RuntimeHashIndex {
         ranges: &[(usize, usize)],
         expected_generation: u64,
     ) -> Option<bool> {
-        use std::sync::atomic::Ordering;
-        let g1 = self.generation.0.load(Ordering::Acquire);
-        if g1 != expected_generation || (g1 & 1) != 0 || !self.overlay.is_authoritative() {
-            return None;
-        }
+        let g1 = self
+            .stable_auth_gen()
+            .filter(|&g| g == expected_generation)?;
         if self.overlay.any_key_present_packed(buf, ranges) {
             return Some(true);
         }
-        (self.generation.0.load(Ordering::Acquire) == g1).then_some(false)
+        self.gen_matches(g1).then_some(false)
     }
 
     fn try_any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Option<bool> {
-        use std::sync::atomic::Ordering;
-        let g1 = self.generation.0.load(Ordering::Acquire);
-        if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
-            return None;
-        }
-        if self.overlay.any_key_present_packed(buf, ranges) {
-            return Some(true);
-        }
-        if self.overlay.holds_every_row()
-            || self.overlay.published_disjoint_from_packed_i64(buf, ranges)
+        let g1 = self.stable_auth_gen()?;
+        if self.overlay.any_key_present_packed(buf, ranges)
+            || self.published_any_digest_present(buf, ranges)?
         {
-            return (self.generation.0.load(Ordering::Acquire) == g1).then_some(false);
-        }
-        let inner = self.runtime.upgrade()?;
-        let runtime = RedDBRuntime {
-            inner,
-            background_tasks: None,
-        };
-        let store = runtime.db().store();
-        let index = store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)?;
-        let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
-        for &(start, end) in ranges {
-            digests.push(self.projection.digest(&buf[start..end]));
-        }
-        digests.sort_unstable();
-        digests.dedup();
-        let present = index.any_digest_present_sorted(&digests).ok()?;
-        drop(index);
-        if present {
             return Some(true);
         }
-        (self.generation.0.load(Ordering::Acquire) == g1).then_some(false)
+        self.gen_matches(g1).then_some(false)
     }
 
     fn overlay_insert_columnar_batch(
         &self,
         ids: &[EntityId],
         schema: &[String],
-        rows: &[Vec<reddb_types::Value>],
+        rows: &[Vec<DbValue>],
     ) -> bool {
         if ids.is_empty() || rows.is_empty() {
             return true;
         }
-        if self.projection.is_document
-            || self.projection.columns.is_empty()
-            || self.projection.columns.iter().any(|c| c.contains('.'))
+        let proj = &self.projection;
+        if proj.is_document
+            || proj.columns.is_empty()
+            || proj.columns.iter().any(|c| c.contains('.'))
         {
             return false;
         }
-        let mut slots = Vec::with_capacity(self.projection.columns.len());
-        for col in &self.projection.columns {
-            let Some(pos) = schema.iter().position(|s| s == col) else {
-                return true;
-            };
-            slots.push(pos);
-        }
-        let mut buf = Vec::with_capacity(ids.len() * 16);
-        let mut ranges = Vec::with_capacity(ids.len());
-        let mut valid_ids = Vec::with_capacity(ids.len());
+        let Some(slots): Option<Vec<_>> = proj
+            .columns
+            .iter()
+            .map(|col| schema.iter().position(|s| s == col))
+            .collect()
+        else {
+            return true;
+        };
+        let n = ids.len();
+        let mut buf = Vec::with_capacity(n * 16);
+        let mut ranges = Vec::with_capacity(n);
+        let mut valid_ids = Vec::with_capacity(n);
+        let mut push_key = |id: EntityId, key: &[u8]| {
+            if key.len() > proj.key_bytes_max {
+                self.overlay.require_scan(id);
+            } else {
+                let start = buf.len();
+                buf.extend_from_slice(key);
+                ranges.push((start, buf.len()));
+                valid_ids.push(id);
+            }
+        };
         if slots.len() == 1 {
-            let col = &self.projection.columns[0];
-            let slot = slots[0];
-            let has_uuid_col = self.projection.uuid_columns.iter().any(|u| u == col);
+            let (col, slot) = (&proj.columns[0], slots[0]);
+            let has_uuid = proj.uuid_columns.iter().any(|u| u == col);
             let mut stack = [0u8; 16];
-            for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
-                let Some(raw_val) = vals.get(slot) else {
-                    continue;
-                };
-                let legacy = if has_uuid_col {
-                    super::index_store::legacy_index_uuid(
-                        &self.projection.uuid_columns,
-                        col,
-                        raw_val,
-                    )
-                } else {
-                    None
-                };
-                let val = legacy.as_ref().unwrap_or(raw_val);
-                let key = super::index_store::value_to_bytes_cow(val, &mut stack);
-                if key.len() > self.projection.key_bytes_max {
-                    self.overlay.require_scan(entity_id);
-                } else {
-                    let start = buf.len();
-                    buf.extend_from_slice(&key);
-                    ranges.push((start, buf.len()));
-                    valid_ids.push(entity_id);
-                }
+            for (&id, vals) in ids.iter().zip(rows) {
+                let Some(raw) = vals.get(slot) else { continue };
+                let leg = has_uuid
+                    .then(|| legacy_index_uuid(&proj.uuid_columns, col, raw))
+                    .flatten();
+                let key = value_to_bytes_cow(leg.as_ref().unwrap_or(raw), &mut stack);
+                push_key(id, &key);
             }
         } else {
-            for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
-                match bounded_hash_index_key_from(
-                    &self.projection.columns,
-                    self.projection.key_bytes_max,
-                    |column| {
-                        let idx = self.projection.columns.iter().position(|c| c == column)?;
-                        let raw_val = vals.get(slots[idx])?;
-                        Some(
-                            super::index_store::legacy_index_uuid(
-                                &self.projection.uuid_columns,
-                                column,
-                                raw_val,
-                            )
-                            .map(std::borrow::Cow::Owned)
-                            .unwrap_or(std::borrow::Cow::Borrowed(raw_val)),
-                        )
-                    },
-                ) {
-                    Ok(Some(key)) => {
-                        let start = buf.len();
-                        buf.extend_from_slice(&key);
-                        ranges.push((start, buf.len()));
-                        valid_ids.push(entity_id);
-                    }
+            for (&id, vals) in ids.iter().zip(rows) {
+                match bounded_hash_index_key_from(&proj.columns, proj.key_bytes_max, |col| {
+                    let idx = proj.columns.iter().position(|c| c == col)?;
+                    let raw = vals.get(slots[idx])?;
+                    Some(
+                        legacy_index_uuid(&proj.uuid_columns, col, raw)
+                            .map(Cow::Owned)
+                            .unwrap_or(Cow::Borrowed(raw)),
+                    )
+                }) {
+                    Ok(Some(key)) => push_key(id, &key),
                     Ok(None) => {}
-                    Err(_) => self.overlay.require_scan(entity_id),
+                    Err(_) => self.overlay.require_scan(id),
                 }
             }
         }
         if !ranges.is_empty() {
-            self.overlay.insert_packed_batch(
-                &buf,
-                &ranges,
-                &valid_ids,
-                self.projection.key_bytes_max,
-            );
+            self.overlay
+                .insert_packed_batch(&buf, &ranges, &valid_ids, proj.key_bytes_max);
         }
         true
     }
@@ -1380,7 +1091,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
     }
 
-    fn overlay_adopt(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
+    fn overlay_adopt(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
         if let Ok(Some(key)) = self.projection.raw_key_from_fields(entity_id, fields) {
             self.overlay_adopt_raw(&key, entity_id);
         }
@@ -1396,70 +1107,192 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn memory_bytes(&self) -> usize {
+        let strings = |v: &[String]| v.iter().map(|s| s.len() + 24).sum::<usize>();
         std::mem::size_of::<Self>()
             + std::mem::size_of::<HashProjection>()
             + 32
             + self.collection.len()
             + self.name.len()
             + self.join_index.as_ref().map_or(0, |(name, _)| name.len())
-            + self
-                .projection
-                .columns
-                .iter()
-                .map(|s| s.len() + 24)
-                .sum::<usize>()
-            + self.projection.schema.as_ref().map_or(0, |schema| {
-                schema.iter().map(|s| s.len() + 24).sum::<usize>()
-            })
+            + strings(&self.projection.columns)
+            + self.projection.schema.as_ref().map_or(0, |s| strings(s))
             + self.overlay.memory_bytes()
     }
 
     fn try_lookup_entities_with(
         &self,
         runtime: &RedDBRuntime,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
         key: &[u8],
         visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
-        let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 4)
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let mut limit = ceiling.min(64 * 1024);
-        loop {
-            match self.try_lookup_entities_with_limit(runtime, manager, key, limit, visit) {
-                Err(HashIndexError::ReadLimit { required_bytes, .. })
-                    if required_bytes > limit && required_bytes <= ceiling =>
-                {
-                    limit = required_bytes;
+        const MULTI_CANDIDATE_INLINE_MAX: usize = 8;
+        Self::with_adaptive_limit(runtime, |limit| {
+            let (_scratch, max_bytes) = self.reserve_index_probe_fast(runtime, limit)?;
+            let matches = |e: &UnifiedEntity| self.matches_probe_key(e, key, max_bytes);
+            let store = runtime.db().store();
+            'attempt: for _ in 0..UNFENCED_ATTEMPTS {
+                let (cands, untouched, retired) =
+                    match self.prepare_unfenced(&store, manager, key)? {
+                        UnfencedPrep::Ready(c, u, r) => (c, u, r),
+                        UnfencedPrep::Retry => continue,
+                        UnfencedPrep::Fallback => return Ok(None),
+                    };
+                if cands.is_empty() {
+                    return Ok(Some(()));
                 }
-                result => return result,
+                let fetch = |id: EntityId,
+                             is_pub: bool,
+                             on_match: &mut dyn FnMut(&UnifiedEntity) -> bool|
+                 -> Result<Option<bool>, HashIndexError> {
+                    let mut handle = |e: &UnifiedEntity| {
+                        if is_pub && e.xmax != 0 && !runtime.snapshot_manager().is_active(e.xmax) {
+                            return Ok(Some(self.overlay.is_touched(id)));
+                        }
+                        Ok((matches(e)? && !on_match(e)).then_some(false))
+                    };
+                    if let Some(res) = manager.get_with(id, &mut handle) {
+                        return res;
+                    }
+                    match manager.try_get(id, max_bytes).map_err(storage_error)? {
+                        Some(entity) => handle(&entity),
+                        None if is_pub && retired.contains(&id) => Ok(None),
+                        None if !is_pub || self.is_retired_id(id) => Ok(Some(true)),
+                        None => Ok(Some(false)),
+                    }
+                };
+                if cands.len() == 1 {
+                    match fetch(cands[0], untouched == 1, &mut |e| {
+                        let _ = visit(e);
+                        true
+                    })? {
+                        None => return Ok(Some(())),
+                        Some(true) => continue,
+                        Some(false) => return Ok(None),
+                    }
+                }
+                if cands.len() > MULTI_CANDIDATE_INLINE_MAX {
+                    return Ok(None);
+                }
+                let mut tagged: Vec<_> = cands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| (id, i < untouched))
+                    .collect();
+                tagged.sort_unstable();
+                tagged.dedup_by_key(|(id, _)| *id);
+                let (mut verified, mut bytes) = (Vec::with_capacity(tagged.len()), 0usize);
+                for (id, is_pub) in tagged {
+                    match fetch(id, is_pub, &mut |e| {
+                        bytes = bytes.saturating_add(entity_bytes(e));
+                        if bytes > max_bytes {
+                            return false;
+                        }
+                        verified.push(e.clone());
+                        true
+                    })? {
+                        None => {}
+                        Some(true) => continue 'attempt,
+                        Some(false) => return Ok(None),
+                    }
+                }
+                verified.iter().all(|e| visit(e));
+                return Ok(Some(()));
             }
-        }
+            Ok(None)
+        })
     }
 
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
-        let inner = self
-            .runtime
-            .upgrade()
+        let runtime = self
+            .upgrade_runtime()
             .ok_or_else(|| read_error("runtime closed"))?;
-        let runtime = RedDBRuntime {
-            inner,
-            background_tasks: None,
-        };
-        let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 4)
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let mut limit = ceiling.min(64 * 1024);
-        loop {
-            match self.lookup_with_limit(&runtime, key, limit) {
-                Err(HashIndexError::ReadLimit { required_bytes, .. })
-                    if required_bytes > limit && required_bytes <= ceiling =>
-                {
-                    limit = required_bytes;
+        Self::with_adaptive_limit(&runtime, |limit| {
+            let store = runtime.db().store();
+            let manager = store
+                .get_collection(&self.collection)
+                .ok_or_else(|| read_error("indexed collection missing"))?;
+            let (_scratch, max) = self.reserve_index_probe_fast(&runtime, limit)?;
+            let matches = |e: &UnifiedEntity| self.matches_probe_key(e, key, max);
+            for _ in 0..UNFENCED_ATTEMPTS {
+                match self.unfenced_lookup(&store, &manager, key, &matches, max)? {
+                    Unfenced::Found(ids) => return Self::finish_candidates(&runtime, ids),
+                    Unfenced::Retry => continue,
+                    Unfenced::Fenced => break,
                 }
-                result => return result,
             }
-        }
+            let _publication = store.vault_publication_lock.lock();
+            let index = store.secondary_index(&self.collection, &self.name, &self.identity);
+            let overlay_only =
+                index.is_none() && no_rows_on_disk(&manager) && self.overlay.holds_every_row();
+            if (index.is_some() || overlay_only) && self.overlay.is_authoritative() {
+                let mut cands = Vec::new();
+                if let Some(idx) = &index {
+                    idx.collect_candidates_borrowed(&self.projection.digest(key), &mut cands)
+                        .map_err(storage_error)?;
+                }
+                let untouched = self.finalize_candidates(key, &mut cands)?;
+                let is_ret = |id: EntityId, _: bool| self.retired.read().contains(&id);
+                if let ProbeOutcome::Complete(ids) =
+                    self.probe_candidate_ids(&manager, &cands, untouched, max, &matches, &is_ret)?
+                {
+                    return Self::finish_candidates(&runtime, ids);
+                }
+            }
+            #[cfg(test)]
+            SCANNING_LOOKUPS.with(|c| c.set(c.get() + 1));
+            let budget_err = || read_error("HASH candidates exceed shared memory budget");
+            let mut output = runtime.try_reserve_query_buffer(0).ok_or_else(budget_err)?;
+            let mut ids: Vec<EntityId> = Vec::new();
+            let mut accept = |e: &UnifiedEntity| -> Result<(), HashIndexError> {
+                if matches(e)? {
+                    if ids.len() == ids.capacity() {
+                        let more = ids.len().max(8);
+                        crate::bail_if!(
+                            !output.try_grow(more.saturating_mul(OVERLAY_ID_BYTES)),
+                            budget_err()
+                        );
+                        ids.try_reserve_exact(more).map_err(read_error)?;
+                    }
+                    ids.push(e.id);
+                }
+                Ok(())
+            };
+            let mut full_scan = index.is_none();
+            if let Some(idx) = &index {
+                let mut cur = idx
+                    .candidates(&self.projection.digest(key))
+                    .map_err(storage_error)?;
+                while let Some(id) = cur.next_id().map_err(storage_error)? {
+                    if let Some(e) = manager.try_get(id, max).map_err(storage_error)? {
+                        accept(&e)?;
+                    } else if !self.retired.read().contains(&id) {
+                        full_scan = true;
+                    }
+                }
+            }
+            let mut failure = None;
+            let step = |e: &UnifiedEntity| match accept(e) {
+                Ok(()) => true,
+                Err(err) => {
+                    failure = Some(err);
+                    false
+                }
+            };
+            if full_scan {
+                manager
+                    .try_for_each_entity(max, step)
+                    .map_err(storage_error)?;
+            } else {
+                manager.for_each_entity(step);
+            }
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(HashCandidates::owned(ids, Box::new(output)))
+        })
     }
 
     fn lookup_join_batch(
@@ -1473,40 +1306,32 @@ impl PagedHashIndex for RuntimeHashIndex {
         &self,
         keys: std::ops::RangeInclusive<i64>,
     ) -> Result<Option<HashCandidates>, HashIndexError> {
-        let Some(key_count) =
-            crate::storage::unified::hash_index::bounded_integer_range_size(&keys)
-        else {
+        let Some(key_count) = bounded_integer_range_size(&keys) else {
             return Ok(None);
         };
-        let inner = self
-            .runtime
-            .upgrade()
+        let runtime = self
+            .upgrade_runtime()
             .ok_or_else(|| read_error("runtime closed"))?;
-        let runtime = RedDBRuntime {
-            inner,
-            background_tasks: None,
-        };
         let store = runtime.db().store();
         let manager = store
             .get_collection(&self.collection)
             .ok_or_else(|| read_error("indexed collection missing"))?;
-        let read_bytes_max = 64 * 1024;
-        let Some(_scratch) = runtime
-            .try_reserve_query_buffer(read_bytes_max * self.projection.probe_workspace_factor())
+        let read_max = 64 * 1024;
+        let Some(_scratch) =
+            runtime.try_reserve_query_buffer(read_max * self.projection.probe_workspace_factor())
         else {
             return Ok(None);
         };
-        let Some(output) = runtime
-            .try_reserve_query_buffer_from_sample(key_count * std::mem::size_of::<EntityId>())
+        let Some(output) =
+            runtime.try_reserve_query_buffer_from_sample(key_count * OVERLAY_ID_BYTES)
         else {
             return Ok(None);
         };
         let mut ids = Vec::with_capacity(key_count);
         for value in keys {
             let key = value.to_le_bytes();
-            let matches =
-                |entity: &UnifiedEntity| self.matches_probe_key(entity, &key, read_bytes_max);
-            match self.unfenced_lookup(&store, &manager, &key, &matches, read_bytes_max) {
+            let matches = |e: &UnifiedEntity| self.matches_probe_key(e, &key, read_max);
+            match self.unfenced_lookup(&store, &manager, &key, &matches, read_max) {
                 Ok(Unfenced::Found(postings)) if postings.len() <= key_count - ids.len() => {
                     ids.extend(postings);
                 }
@@ -1521,65 +1346,119 @@ impl PagedHashIndex for RuntimeHashIndex {
 }
 
 impl RuntimeHashIndex {
-    fn resolve_published_secondary_for_candidates(
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        runtime: Weak<RuntimeInner>,
+        collection: String,
+        name: String,
+        identity: SecondaryIndexIdentity,
+        projection: Arc<HashProjection>,
+        join_index: Option<(String, SecondaryIndexIdentity)>,
+        retired: HashSet<EntityId>,
+        overlay: OverlayHash,
+    ) -> Self {
+        let retired_len = retired.len();
+        Self {
+            runtime,
+            collection,
+            name,
+            identity,
+            projection,
+            join_index,
+            retired: RwLock::new(retired),
+            retired_count: CacheAligned(AtomicUsize::new(retired_len)),
+            overlay,
+            generation: CacheAligned(AtomicU64::new(0)),
+            cached_secondary: SecondaryCacheRwLock::new(None),
+        }
+    }
+
+    fn upgrade_runtime(&self) -> Option<RedDBRuntime> {
+        Some(RedDBRuntime {
+            inner: self.runtime.upgrade()?,
+            background_tasks: None,
+        })
+    }
+
+    fn with_adaptive_limit<T>(
+        runtime: &RedDBRuntime,
+        mut f: impl FnMut(usize) -> Result<T, HashIndexError>,
+    ) -> Result<T, HashIndexError> {
+        let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 4)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut limit = ceiling.min(64 * 1024);
+        loop {
+            match f(limit) {
+                Err(HashIndexError::ReadLimit { required_bytes, .. })
+                    if required_bytes > limit && required_bytes <= ceiling =>
+                {
+                    limit = required_bytes;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    #[inline]
+    fn stable_auth_gen(&self) -> Option<u64> {
+        let g = self.generation.0.load(Ordering::Acquire);
+        ((g & 1) == 0 && self.overlay.is_authoritative()).then_some(g)
+    }
+
+    #[inline]
+    fn gen_matches(&self, expected: u64) -> bool {
+        self.generation.0.load(Ordering::Acquire) == expected
+    }
+
+    fn is_retired_id(&self, id: EntityId) -> bool {
+        self.retired_count.0.load(Ordering::Acquire) > 0 && self.retired.read().contains(&id)
+    }
+
+    fn append_overlay_postings(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
-        manager: &crate::storage::unified::SegmentManager,
-        generation: u64,
-    ) -> Option<SecondaryIndexRead> {
-        use std::sync::atomic::Ordering;
-        let store_ptr = store as *const crate::storage::unified::UnifiedStore as usize;
-        let backing_revision = manager.backing_revision();
-        let secondary_epoch = secondary_index_mutation_epoch();
-
-        if let Some(tree) = self.cached_secondary.with_read(|slot| {
-            let entry = slot.as_ref()?;
-            if entry.store_ptr == store_ptr
-                && entry.backing_revision == backing_revision
-                && entry.secondary_epoch == secondary_epoch
-                && entry.hash_generation == generation
-                && entry.data.strong_count() > 0
-            {
-                entry.tree.upgrade()
+        key: &[u8],
+        out: &mut Vec<EntityId>,
+    ) -> Result<(), HashIndexError> {
+        let mut err = None;
+        self.overlay.with_postings(key, |ids| {
+            if let Err(e) = out.try_reserve(ids.len()) {
+                err = Some(e);
             } else {
-                None
+                out.extend_from_slice(ids);
             }
-        }) {
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if manager.backing_revision() == backing_revision
-                && secondary_index_mutation_epoch() == secondary_epoch
-            {
-                return Some(SecondaryIndexRead::new(tree));
-            }
-        }
+        });
+        err.map_or(Ok(()), |e| Err(read_error(e)))
+    }
 
-        let Some((tree, tree_weak, data_weak)) = store.resolve_secondary_index_unfenced_handles(
-            &self.collection,
-            &self.name,
-            &self.identity,
-        ) else {
-            self.cached_secondary.with_write(|slot| {
-                *slot = None;
-            });
-            return None;
-        };
-
-        if manager.backing_revision() == backing_revision
-            && secondary_index_mutation_epoch() == secondary_epoch
-            && self.generation.0.load(Ordering::Acquire) == generation
+    fn published_any_digest_present(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Option<bool> {
+        if self.overlay.holds_every_row() || self.overlay.i64_bounds.published_disjoint(buf, ranges)
         {
-            self.cached_secondary.with_write(|slot| {
-                *slot = Some(CachedSecondaryTree {
-                    store_ptr,
-                    backing_revision,
-                    secondary_epoch,
-                    hash_generation: generation,
-                    tree: tree_weak,
-                    data: data_weak,
-                });
-            });
+            return Some(false);
         }
-        Some(SecondaryIndexRead::new(tree))
+        let runtime = self.upgrade_runtime()?;
+        let store = runtime.db().store();
+        let index = store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)?;
+        let mut digests: Vec<[u8; 32]> = ranges
+            .iter()
+            .map(|&(s, e)| self.projection.digest(&buf[s..e]))
+            .collect();
+        digests.sort_unstable();
+        digests.dedup();
+        let present = index.any_digest_present_sorted(&digests).ok()?;
+        drop(index);
+        Some(present)
+    }
+
+    fn finalize_candidates(
+        &self,
+        key: &[u8],
+        cands: &mut Vec<EntityId>,
+    ) -> Result<usize, HashIndexError> {
+        cands.retain(|id| !self.overlay.is_touched(*id));
+        let untouched = cands.len();
+        self.append_overlay_postings(key, cands)?;
+        Ok(untouched)
     }
 
     fn matches_probe_key(
@@ -1588,7 +1467,7 @@ impl RuntimeHashIndex {
         key: &[u8],
         read_bytes_max: usize,
     ) -> Result<bool, HashIndexError> {
-        let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
+        let required_bytes = entity_bytes(entity);
         crate::bail_if!(
             required_bytes > read_bytes_max,
             HashIndexError::ReadLimit {
@@ -1604,624 +1483,224 @@ impl RuntimeHashIndex {
             == Some(key))
     }
 
-    fn unfenced_lookup(
+    fn probe_candidate_ids(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
-        manager: &crate::storage::unified::SegmentManager,
-        key: &[u8],
-        matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
+        manager: &SegmentManager,
+        candidates: &[EntityId],
+        untouched_published: usize,
         read_bytes_max: usize,
-    ) -> Result<Unfenced, HashIndexError> {
-        use std::sync::atomic::Ordering;
-        let generation = self.generation.0.load(Ordering::Acquire);
-        if (generation & 1) != 0 {
-            return Ok(Unfenced::Retry);
-        }
-        let mut candidates = Vec::new();
-        let (untouched_published, retired) =
-            if self.overlay.holds_every_row() && no_rows_on_disk(manager) {
-                if !self.overlay.is_authoritative() {
-                    return Ok(Unfenced::Fenced);
-                }
-                let mut reserve_err = None;
-                self.overlay.with_postings(key, |ids| {
-                    if let Err(err) = candidates.try_reserve(ids.len()) {
-                        reserve_err = Some(err);
-                    } else {
-                        candidates.extend_from_slice(ids);
-                    }
-                });
-                if let Some(err) = reserve_err {
-                    return Err(read_error(err));
-                }
-                (0usize, Vec::new())
-            } else {
-                let Some(index) =
-                    self.resolve_published_secondary_for_candidates(store, manager, generation)
-                else {
-                    return Ok(Unfenced::Fenced);
-                };
-                index
-                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
-                    .map_err(storage_error)?;
-                drop(index);
-                if !self.overlay.is_authoritative() {
-                    return Ok(Unfenced::Fenced);
-                }
-                let retired_before: Vec<EntityId> =
-                    if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
-                        Vec::new()
-                    } else {
-                        let retired = self.retired.read();
-                        candidates
-                            .iter()
-                            .copied()
-                            .filter(|id| retired.contains(id))
-                            .collect()
-                    };
-                candidates.retain(|id| !self.overlay.is_touched(*id));
-                let untouched_published = candidates.len();
-                let mut reserve_err = None;
-                self.overlay.with_postings(key, |ids| {
-                    if let Err(err) = candidates.try_reserve(ids.len()) {
-                        reserve_err = Some(err);
-                    } else {
-                        candidates.extend_from_slice(ids);
-                    }
-                });
-                if let Some(err) = reserve_err {
-                    return Err(read_error(err));
-                }
-                (untouched_published, retired_before)
-            };
-        if self.generation.0.load(Ordering::Acquire) != generation {
-            return Ok(Unfenced::Retry);
-        }
-        let needed_cols = self
-            .projection
-            .projected_probe_columns(manager)
-            .unwrap_or_default();
+        matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
+        is_retired: &dyn Fn(EntityId, bool) -> bool,
+    ) -> Result<ProbeOutcome, HashIndexError> {
+        let proj = &self.projection;
+        let cols: Vec<&str> = if proj.is_document
+            || proj.columns.is_empty()
+            || proj.columns.iter().any(|c| c.contains('.'))
+            || manager
+                .column_schema()
+                .is_some_and(|s| s.iter().any(|c| c.eq_ignore_ascii_case("body")))
+        {
+            Vec::new()
+        } else {
+            proj.columns.iter().map(String::as_str).collect()
+        };
         let mut ids = Vec::new();
-        for (slice, is_published) in [
+        for (slice, is_pub) in [
             (&candidates[..untouched_published], true),
             (&candidates[untouched_published..], false),
         ] {
             if slice.is_empty() {
                 continue;
             }
-            let mut hash_err: Option<HashIndexError> = None;
-            let mut fenced_id: Option<EntityId> = None;
-            let mut missing_id: Option<(EntityId, bool)> = None;
+            let mut stop: Option<Result<ProbeOutcome, HashIndexError>> = None;
             manager
-                .try_visit_ids_projected(
-                    slice,
-                    read_bytes_max,
-                    &needed_cols,
-                    |position, entity_opt| {
-                        let id = slice[position];
-                        match entity_opt {
-                            Some(entity)
-                                if is_published
-                                    && super::closed_rows::stamp_leaves_index_behind(
-                                        entity.xmax,
-                                    ) =>
-                            {
-                                fenced_id = Some(id);
-                                Ok(false)
-                            }
-                            Some(entity) => match matches(&entity) {
-                                Ok(true) => {
-                                    if let Err(err) = ids.try_reserve(1) {
-                                        hash_err = Some(read_error(err));
-                                        return Ok(false);
-                                    }
-                                    ids.push(entity.id);
+                .try_visit_ids_projected(slice, read_bytes_max, &cols, |pos, opt| {
+                    let id = slice[pos];
+                    let mut halt = |res| {
+                        stop = Some(res);
+                        Ok(false)
+                    };
+                    match opt {
+                        Some(e)
+                            if is_pub && super::closed_rows::stamp_leaves_index_behind(e.xmax) =>
+                        {
+                            halt(Ok(ProbeOutcome::Stale(id)))
+                        }
+                        Some(e) => match matches(&e) {
+                            Ok(true) => match ids.try_reserve(1) {
+                                Ok(()) => {
+                                    ids.push(e.id);
                                     Ok(true)
                                 }
-                                Ok(false) => Ok(true),
-                                Err(err) => {
-                                    hash_err = Some(err);
-                                    Ok(false)
-                                }
+                                Err(err) => halt(Err(read_error(err))),
                             },
-                            None if is_published && retired.contains(&id) => Ok(true),
-                            None => {
-                                missing_id = Some((id, is_published));
-                                Ok(false)
-                            }
-                        }
-                    },
-                )
+                            Ok(false) => Ok(true),
+                            Err(err) => halt(Err(err)),
+                        },
+                        None if is_retired(id, is_pub) => Ok(true),
+                        None => halt(Ok(ProbeOutcome::Missing(id, is_pub))),
+                    }
+                })
                 .map_err(storage_error)?;
-            if let Some(err) = hash_err {
-                return Err(err);
-            }
-            if let Some(id) = fenced_id {
-                return Ok(if self.overlay.is_touched(id) {
-                    Unfenced::Retry
-                } else {
-                    Unfenced::Fenced
-                });
-            }
-            if let Some((id, was_published)) = missing_id {
-                if !was_published
-                    || (self.retired_count.0.load(Ordering::Acquire) > 0
-                        && self.retired.read().contains(&id))
-                {
-                    return Ok(Unfenced::Retry);
-                }
-                return Ok(Unfenced::Fenced);
+            if let Some(res) = stop {
+                return res;
             }
         }
-        Ok(Unfenced::Found(ids))
+        Ok(ProbeOutcome::Complete(ids))
+    }
+
+    fn finish_candidates(
+        runtime: &RedDBRuntime,
+        mut ids: Vec<EntityId>,
+    ) -> Result<HashCandidates, HashIndexError> {
+        let bytes = ids.len().saturating_mul(OVERLAY_ID_BYTES);
+        let output = runtime
+            .try_reserve_query_buffer_from_sample(bytes)
+            .or_else(|| runtime.try_reserve_query_buffer(bytes))
+            .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(HashCandidates::owned(ids, Box::new(output)))
+    }
+
+    fn prepare_unfenced(
+        &self,
+        store: &UnifiedStore,
+        manager: &SegmentManager,
+        key: &[u8],
+    ) -> Result<UnfencedPrep, HashIndexError> {
+        let g = self.generation.0.load(Ordering::Acquire);
+        if (g & 1) != 0 {
+            return Ok(UnfencedPrep::Retry);
+        }
+        let mut cands = Vec::new();
+        let (untouched, retired) = if self.overlay.holds_every_row() && no_rows_on_disk(manager) {
+            if !self.overlay.is_authoritative() {
+                return Ok(UnfencedPrep::Fallback);
+            }
+            self.append_overlay_postings(key, &mut cands)?;
+            (0usize, Vec::new())
+        } else {
+            let sptr = store as *const UnifiedStore as usize;
+            let rev = manager.backing_revision();
+            let epoch = secondary_index_mutation_epoch();
+            let same =
+                || manager.backing_revision() == rev && secondary_index_mutation_epoch() == epoch;
+            let cached = self
+                .cached_secondary
+                .with_read(|slot| {
+                    slot.as_ref()
+                        .filter(|e| {
+                            (
+                                e.store_ptr,
+                                e.backing_revision,
+                                e.secondary_epoch,
+                                e.hash_generation,
+                            ) == (sptr, rev, epoch, g)
+                                && e.data.strong_count() > 0
+                        })
+                        .and_then(|e| e.tree.upgrade())
+                })
+                .filter(|_| {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    same()
+                });
+            let tree = match cached {
+                Some(t) => t,
+                None => {
+                    let Some((t, tw, dw)) = store.resolve_secondary_index_unfenced_handles(
+                        &self.collection,
+                        &self.name,
+                        &self.identity,
+                    ) else {
+                        self.cached_secondary.with_write(|slot| *slot = None);
+                        return Ok(UnfencedPrep::Fallback);
+                    };
+                    if same() && self.gen_matches(g) {
+                        let entry = CachedSecondaryTree {
+                            store_ptr: sptr,
+                            backing_revision: rev,
+                            secondary_epoch: epoch,
+                            hash_generation: g,
+                            tree: tw,
+                            data: dw,
+                        };
+                        self.cached_secondary.with_write(|slot| *slot = Some(entry));
+                    }
+                    t
+                }
+            };
+            SecondaryIndexRead::new(tree)
+                .collect_candidates_borrowed(&self.projection.digest(key), &mut cands)
+                .map_err(storage_error)?;
+            if !self.overlay.is_authoritative() {
+                return Ok(UnfencedPrep::Fallback);
+            }
+            let retired = if self.retired_count.0.load(Ordering::Acquire) == 0 || cands.is_empty() {
+                Vec::new()
+            } else {
+                let r = self.retired.read();
+                cands.iter().copied().filter(|id| r.contains(id)).collect()
+            };
+            (self.finalize_candidates(key, &mut cands)?, retired)
+        };
+        if !self.gen_matches(g) {
+            return Ok(UnfencedPrep::Retry);
+        }
+        Ok(UnfencedPrep::Ready(cands, untouched, retired))
+    }
+
+    fn unfenced_lookup(
+        &self,
+        store: &UnifiedStore,
+        manager: &SegmentManager,
+        key: &[u8],
+        matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
+        read_bytes_max: usize,
+    ) -> Result<Unfenced, HashIndexError> {
+        let (candidates, untouched, retired) = match self.prepare_unfenced(store, manager, key)? {
+            UnfencedPrep::Ready(c, u, r) => (c, u, r),
+            UnfencedPrep::Retry => return Ok(Unfenced::Retry),
+            UnfencedPrep::Fallback => return Ok(Unfenced::Fenced),
+        };
+        let is_retired = |id: EntityId, is_pub: bool| is_pub && retired.contains(&id);
+        let outcome = self.probe_candidate_ids(
+            manager,
+            &candidates,
+            untouched,
+            read_bytes_max,
+            matches,
+            &is_retired,
+        )?;
+        Ok(match outcome {
+            ProbeOutcome::Complete(ids) => Unfenced::Found(ids),
+            ProbeOutcome::Stale(id) if self.overlay.is_touched(id) => Unfenced::Retry,
+            ProbeOutcome::Missing(id, was_pub) if !was_pub || self.is_retired_id(id) => {
+                Unfenced::Retry
+            }
+            ProbeOutcome::Stale(_) | ProbeOutcome::Missing(_, _) => Unfenced::Fenced,
+        })
     }
 
     fn reserve_index_probe_fast(
         &self,
         runtime: &RedDBRuntime,
         limit: usize,
-    ) -> Result<(super::memory_admission::QueryBufferReservation, usize), HashIndexError> {
-        let scratch = limit.saturating_mul(self.projection.probe_workspace_factor());
+    ) -> Result<(QueryBufferReservation, usize), HashIndexError> {
+        let factor = self.projection.probe_workspace_factor();
+        let scratch = limit.saturating_mul(factor);
         if !runtime
             .memory_accounting()
             .has_plenty_of_room(scratch as u64)
             && runtime.nothing_changed_since_last_count()
         {
-            if let Some(reservation) = runtime.try_reserve_query_buffer_from_sample(scratch) {
-                return Ok((reservation, limit));
+            if let Some(res) = runtime.try_reserve_query_buffer_from_sample(scratch) {
+                return Ok((res, limit));
             }
         }
         runtime
-            .reserve_index_probe_with_limit(limit, self.projection.probe_workspace_factor())
+            .reserve_index_probe_with_limit(limit, factor)
             .map_err(read_error)
-    }
-
-    fn reserve_output_buffer_fast(
-        runtime: &RedDBRuntime,
-        bytes: usize,
-    ) -> Option<super::memory_admission::QueryBufferReservation> {
-        runtime
-            .try_reserve_query_buffer_from_sample(bytes)
-            .or_else(|| runtime.try_reserve_query_buffer(bytes))
-    }
-
-    fn try_lookup_entities_with_limit(
-        &self,
-        runtime: &RedDBRuntime,
-        manager: &crate::storage::unified::SegmentManager,
-        key: &[u8],
-        limit: usize,
-        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
-    ) -> Result<Option<()>, HashIndexError> {
-        let (_scratch, read_bytes_max) = self.reserve_index_probe_fast(runtime, limit)?;
-        let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
-        for _ in 0..UNFENCED_ATTEMPTS {
-            match self.unfenced_lookup_entities(
-                runtime,
-                manager,
-                key,
-                &matches,
-                read_bytes_max,
-                visit,
-            )? {
-                UnfencedEntities::Done => return Ok(Some(())),
-                UnfencedEntities::Retry => continue,
-                UnfencedEntities::Fallback => return Ok(None),
-            }
-        }
-        Ok(None)
-    }
-
-    fn unfenced_lookup_entities(
-        &self,
-        runtime: &RedDBRuntime,
-        manager: &crate::storage::unified::SegmentManager,
-        key: &[u8],
-        matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
-        read_bytes_max: usize,
-        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
-    ) -> Result<UnfencedEntities, HashIndexError> {
-        use std::sync::atomic::Ordering;
-        const MULTI_CANDIDATE_INLINE_MAX: usize = 8;
-
-        let store = runtime.db().store();
-        let generation = self.generation.0.load(Ordering::Acquire);
-        if (generation & 1) != 0 {
-            return Ok(UnfencedEntities::Retry);
-        }
-        let mut candidates = Vec::new();
-        let (untouched_published, retired) =
-            if self.overlay.holds_every_row() && no_rows_on_disk(manager) {
-                if !self.overlay.is_authoritative() {
-                    return Ok(UnfencedEntities::Fallback);
-                }
-                let mut reserve_err = None;
-                self.overlay.with_postings(key, |ids| {
-                    if let Err(err) = candidates.try_reserve(ids.len()) {
-                        reserve_err = Some(err);
-                    } else {
-                        candidates.extend_from_slice(ids);
-                    }
-                });
-                if let Some(err) = reserve_err {
-                    return Err(read_error(err));
-                }
-                (0usize, Vec::new())
-            } else {
-                let Some(index) =
-                    self.resolve_published_secondary_for_candidates(&store, manager, generation)
-                else {
-                    return Ok(UnfencedEntities::Fallback);
-                };
-                index
-                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
-                    .map_err(storage_error)?;
-                drop(index);
-                if !self.overlay.is_authoritative() {
-                    return Ok(UnfencedEntities::Fallback);
-                }
-                let retired_before: Vec<EntityId> =
-                    if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
-                        Vec::new()
-                    } else {
-                        let retired = self.retired.read();
-                        candidates
-                            .iter()
-                            .copied()
-                            .filter(|id| retired.contains(id))
-                            .collect()
-                    };
-                candidates.retain(|id| !self.overlay.is_touched(*id));
-                let untouched_published = candidates.len();
-                let mut reserve_err = None;
-                self.overlay.with_postings(key, |ids| {
-                    if let Err(err) = candidates.try_reserve(ids.len()) {
-                        reserve_err = Some(err);
-                    } else {
-                        candidates.extend_from_slice(ids);
-                    }
-                });
-                if let Some(err) = reserve_err {
-                    return Err(read_error(err));
-                }
-                (untouched_published, retired_before)
-            };
-        if self.generation.0.load(Ordering::Acquire) != generation {
-            return Ok(UnfencedEntities::Retry);
-        }
-        if candidates.is_empty() {
-            return Ok(UnfencedEntities::Done);
-        }
-        let replaced = |entity: &UnifiedEntity| {
-            entity.xmax != 0 && !runtime.snapshot_manager().is_active(entity.xmax)
-        };
-        let after_replaced = |id: EntityId| {
-            if self.overlay.is_touched(id) {
-                UnfencedEntities::Retry
-            } else {
-                UnfencedEntities::Fallback
-            }
-        };
-        if candidates.len() == 1 {
-            let id = candidates[0];
-            let is_published = untouched_published == 1;
-            enum SingleOutcome {
-                Fallback,
-                Done,
-            }
-            let resident = manager.get_with(id, |entity| {
-                if is_published && replaced(entity) {
-                    Ok(SingleOutcome::Fallback)
-                } else {
-                    if matches(entity)? {
-                        let _ = visit(entity);
-                    }
-                    Ok(SingleOutcome::Done)
-                }
-            });
-            return match resident {
-                Some(Ok(SingleOutcome::Fallback)) => Ok(after_replaced(id)),
-                Some(Ok(SingleOutcome::Done)) => Ok(UnfencedEntities::Done),
-                Some(Err(err)) => Err(err),
-                None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
-                    Some(entity) if is_published && replaced(&entity) => Ok(after_replaced(id)),
-                    Some(entity) => {
-                        if matches(&entity)? {
-                            let _ = visit(&entity);
-                        }
-                        Ok(UnfencedEntities::Done)
-                    }
-                    None if is_published && retired.contains(&id) => Ok(UnfencedEntities::Done),
-                    None if !is_published
-                        || (self.retired_count.0.load(Ordering::Acquire) > 0
-                            && self.retired.read().contains(&id)) =>
-                    {
-                        Ok(UnfencedEntities::Retry)
-                    }
-                    None => Ok(UnfencedEntities::Fallback),
-                },
-            };
-        }
-        if candidates.len() > MULTI_CANDIDATE_INLINE_MAX {
-            return Ok(UnfencedEntities::Fallback);
-        }
-        let mut tagged: Vec<(EntityId, bool)> = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(pos, id)| (id, pos < untouched_published))
-            .collect();
-        tagged.sort_unstable_by_key(|&(id, is_pub)| (id, is_pub));
-        tagged.dedup_by_key(|(id, _)| *id);
-
-        let mut verified: Vec<UnifiedEntity> = Vec::with_capacity(tagged.len());
-        let mut retained_bytes = 0usize;
-        for (id, is_published) in tagged {
-            enum MultiOutcome {
-                Fallback,
-                Matched(UnifiedEntity),
-                Skipped,
-            }
-            let resident = manager.get_with(id, |entity| {
-                if is_published && replaced(entity) {
-                    Ok(MultiOutcome::Fallback)
-                } else if matches(entity)? {
-                    Ok(MultiOutcome::Matched(entity.clone()))
-                } else {
-                    Ok(MultiOutcome::Skipped)
-                }
-            });
-            match resident {
-                Some(Ok(MultiOutcome::Fallback)) => return Ok(after_replaced(id)),
-                Some(Ok(MultiOutcome::Matched(entity))) => {
-                    retained_bytes = retained_bytes.saturating_add(
-                        crate::storage::unified::memory_size::entity_bytes(&entity),
-                    );
-                    if retained_bytes > read_bytes_max {
-                        return Ok(UnfencedEntities::Fallback);
-                    }
-                    verified.push(entity);
-                }
-                Some(Ok(MultiOutcome::Skipped)) => {}
-                Some(Err(err)) => return Err(err),
-                None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
-                    Some(entity) if is_published && replaced(&entity) => {
-                        return Ok(after_replaced(id));
-                    }
-                    Some(entity) => {
-                        if matches(&entity)? {
-                            retained_bytes = retained_bytes.saturating_add(
-                                crate::storage::unified::memory_size::entity_bytes(&entity),
-                            );
-                            if retained_bytes > read_bytes_max {
-                                return Ok(UnfencedEntities::Fallback);
-                            }
-                            verified.push(entity);
-                        }
-                    }
-                    None if is_published && retired.contains(&id) => {}
-                    None if !is_published
-                        || (self.retired_count.0.load(Ordering::Acquire) > 0
-                            && self.retired.read().contains(&id)) =>
-                    {
-                        return Ok(UnfencedEntities::Retry);
-                    }
-                    None => return Ok(UnfencedEntities::Fallback),
-                },
-            }
-        }
-        for entity in &verified {
-            if !visit(entity) {
-                break;
-            }
-        }
-        Ok(UnfencedEntities::Done)
-    }
-
-    fn lookup_with_limit(
-        &self,
-        runtime: &RedDBRuntime,
-        key: &[u8],
-        limit: usize,
-    ) -> Result<HashCandidates, HashIndexError> {
-        let store = runtime.db().store();
-        let manager = store
-            .get_collection(&self.collection)
-            .ok_or_else(|| read_error("indexed collection missing"))?;
-        let (_scratch, read_bytes_max) = self.reserve_index_probe_fast(runtime, limit)?;
-        let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
-        for _ in 0..UNFENCED_ATTEMPTS {
-            match self.unfenced_lookup(&store, &manager, key, &matches, read_bytes_max)? {
-                Unfenced::Found(mut ids) => {
-                    let output = Self::reserve_output_buffer_fast(
-                        runtime,
-                        ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
-                    )
-                    .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
-                    ids.sort_unstable();
-                    ids.dedup();
-                    return Ok(HashCandidates::owned(ids, Box::new(output)));
-                }
-                Unfenced::Retry => continue,
-                Unfenced::Fenced => break,
-            }
-        }
-        let _publication = store.vault_publication_lock.lock();
-        let index = store.secondary_index(&self.collection, &self.name, &self.identity);
-        let scan = |accept: &mut dyn FnMut(&UnifiedEntity) -> Result<(), HashIndexError>| {
-            if let Some(index) = &index {
-                let mut dangling_posting = false;
-                let mut cursor = index
-                    .candidates(&self.projection.digest(key))
-                    .map_err(storage_error)?;
-                while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                    if let Some(entity) =
-                        manager.try_get(id, read_bytes_max).map_err(storage_error)?
-                    {
-                        accept(&entity)?;
-                    } else if !self.retired.read().contains(&id) {
-                        dangling_posting = true;
-                    }
-                }
-                let mut failure = None;
-                if dangling_posting {
-                    manager
-                        .try_for_each_entity(read_bytes_max, |entity| {
-                            if let Err(error) = accept(entity) {
-                                failure = Some(error);
-                                return false;
-                            }
-                            true
-                        })
-                        .map_err(storage_error)?;
-                } else {
-                    manager.for_each_entity(|entity| {
-                        if let Err(error) = accept(entity) {
-                            failure = Some(error);
-                            return false;
-                        }
-                        true
-                    });
-                }
-                if let Some(error) = failure {
-                    return Err(error);
-                }
-            } else {
-                let mut failure = None;
-                manager
-                    .try_for_each_entity(read_bytes_max, |entity| {
-                        if let Err(error) = accept(entity) {
-                            failure = Some(error);
-                            return false;
-                        }
-                        true
-                    })
-                    .map_err(storage_error)?;
-                if let Some(error) = failure {
-                    return Err(error);
-                }
-            }
-            Ok(())
-        };
-        let overlay_alone =
-            index.is_none() && no_rows_on_disk(&manager) && self.overlay.holds_every_row();
-        if index.is_some() || overlay_alone {
-            let mut candidates = Vec::new();
-            if let Some(index) = &index {
-                index
-                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
-                    .map_err(storage_error)?;
-            }
-            let mut untouched_published = 0;
-            let mut authoritative = if self.overlay.is_authoritative() {
-                candidates.retain(|id| !self.overlay.is_touched(*id));
-                untouched_published = candidates.len();
-                let mut reserve_err = None;
-                self.overlay.with_postings(key, |ids| {
-                    if let Err(err) = candidates.try_reserve(ids.len()) {
-                        reserve_err = Some(err);
-                    } else {
-                        candidates.extend_from_slice(ids);
-                    }
-                });
-                if let Some(err) = reserve_err {
-                    return Err(read_error(err));
-                }
-                true
-            } else {
-                false
-            };
-            let needed_cols = self
-                .projection
-                .projected_probe_columns(&manager)
-                .unwrap_or_default();
-            let mut ids = Vec::new();
-            for (slice, is_published) in [
-                (&candidates[..untouched_published], true),
-                (&candidates[untouched_published..], false),
-            ] {
-                if !authoritative || slice.is_empty() {
-                    continue;
-                }
-                let mut hash_err: Option<HashIndexError> = None;
-                manager
-                    .try_visit_ids_projected(
-                        slice,
-                        read_bytes_max,
-                        &needed_cols,
-                        |position, entity_opt| {
-                            let id = slice[position];
-                            match entity_opt {
-                                Some(entity)
-                                    if is_published
-                                        && super::closed_rows::stamp_leaves_index_behind(
-                                            entity.xmax,
-                                        ) =>
-                                {
-                                    authoritative = false;
-                                    Ok(false)
-                                }
-                                Some(entity) => match matches(&entity) {
-                                    Ok(true) => {
-                                        if let Err(err) = ids.try_reserve(1) {
-                                            hash_err = Some(read_error(err));
-                                            return Ok(false);
-                                        }
-                                        ids.push(entity.id);
-                                        Ok(true)
-                                    }
-                                    Ok(false) => Ok(true),
-                                    Err(err) => {
-                                        hash_err = Some(err);
-                                        Ok(false)
-                                    }
-                                },
-                                None if self.retired.read().contains(&id) => Ok(true),
-                                None => {
-                                    authoritative = false;
-                                    Ok(false)
-                                }
-                            }
-                        },
-                    )
-                    .map_err(storage_error)?;
-                if let Some(err) = hash_err {
-                    return Err(err);
-                }
-            }
-            if authoritative {
-                let output = Self::reserve_output_buffer_fast(
-                    runtime,
-                    ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
-                )
-                .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
-                ids.sort_unstable();
-                ids.dedup();
-                return Ok(HashCandidates::owned(ids, Box::new(output)));
-            }
-        }
-        #[cfg(test)]
-        SCANNING_LOOKUPS.with(|count| count.set(count.get() + 1));
-        let mut output = runtime
-            .try_reserve_query_buffer(0)
-            .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
-        let mut ids: Vec<EntityId> = Vec::new();
-        scan(&mut |entity| {
-            if matches(entity)? {
-                if ids.len() == ids.capacity() {
-                    let more = ids.len().max(8);
-                    crate::bail_if!(
-                        !output.try_grow(more.saturating_mul(std::mem::size_of::<EntityId>())),
-                        read_error("HASH candidates exceed shared memory budget")
-                    );
-                    ids.try_reserve_exact(more).map_err(read_error)?;
-                }
-                ids.push(entity.id);
-            }
-            Ok(())
-        })?;
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(HashCandidates::owned(ids, Box::new(output)))
     }
 }
 
@@ -2229,7 +1708,7 @@ impl RedDBRuntime {
     pub(super) fn prepare_paged_hash(
         &self,
         index: &RegisteredIndex,
-        prepared: &super::index_store::IndexStore,
+        prepared: &IndexStore,
     ) -> crate::RedDBResult<()> {
         self.prepare_paged_hash_named(index, prepared, &index.name)
     }
@@ -2237,835 +1716,864 @@ impl RedDBRuntime {
     pub(super) fn prepare_paged_hash_named(
         &self,
         index: &RegisteredIndex,
-        prepared: &super::index_store::IndexStore,
+        prepared: &IndexStore,
         storage_name: &str,
     ) -> crate::RedDBResult<()> {
-        let store = self.db().store();
-        let schema = store
-            .get_collection(&index.collection)
-            .and_then(|m| m.column_schema());
-        let contract = self.db().collection_contract_arc(&index.collection);
-        let is_document = contract
+        use crate::catalog::CollectionModel;
+        use reddb_types::{knowledge::resolve_type_name, DataType};
+        let (store, col, cols) = (self.db().store(), &index.collection, &index.columns);
+        let schema = store.get_collection(col).and_then(|m| m.column_schema());
+        let s_slice = schema.as_deref().map(Vec::as_slice);
+        let contract = self.db().collection_contract_arc(col);
+        let is_doc = contract
             .as_ref()
-            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
-        let uuid_keys = index.columns.iter().any(|name| {
-            let ty = contract
-                .as_ref()
-                .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
-                .and_then(|c| {
-                    c.declared_columns
-                        .iter()
-                        .find(|column| column.name == *name)
-                })
-                .and_then(|column| reddb_types::knowledge::resolve_type_name(&column.data_type));
+            .is_some_and(|c| c.declared_model == CollectionModel::Document);
+        let dcols = contract
+            .as_deref()
+            .filter(|c| c.declared_model == CollectionModel::TABLE)
+            .map(|c| c.declared_columns.as_slice())
+            .unwrap_or(&[]);
+        let uuid_keys = cols.iter().any(|name| {
+            let ty = dcols
+                .iter()
+                .find(|d| d.name == *name)
+                .and_then(|d| resolve_type_name(&d.data_type));
             matches!(
                 ty,
-                None | Some(
-                    reddb_types::DataType::Uuid
-                        | reddb_types::DataType::Unknown
-                        | reddb_types::DataType::Nullable
-                )
+                None | Some(DataType::Uuid | DataType::Unknown | DataType::Nullable)
             )
         });
-        let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &index.collection);
-        let bigint_columns: Vec<String> = contract
-            .as_ref()
-            .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
-            .map(|c| {
-                c.declared_columns
-                    .iter()
-                    .filter(|column| {
-                        reddb_types::DataType::from_sql_name(&column.data_type).or_else(|| {
-                            reddb_types::knowledge::resolve_type_name(&column.data_type)
-                        }) == Some(reddb_types::DataType::BigInt)
-                    })
-                    .map(|column| column.name.clone())
-                    .collect()
+        let uuid_cols = super::index_store::declared_uuid_columns(&self.db(), col);
+        let bi_cols: Vec<String> = dcols
+            .iter()
+            .filter(|d| {
+                DataType::from_sql_name(&d.data_type).or_else(|| resolve_type_name(&d.data_type))
+                    == Some(DataType::BigInt)
             })
-            .unwrap_or_default();
-        let identity = projection_identity(
-            &index.columns,
-            schema.as_deref().map(Vec::as_slice),
-            uuid_keys,
-            &uuid_columns,
-            &bigint_columns,
-            is_document,
-        );
-        let predecessors: Vec<_> = earlier_schemas(schema.as_deref().map(Vec::as_slice))
+            .map(|d| d.name.clone())
+            .collect();
+        let make_id =
+            |s, u, uc: &[String], bc: &[String]| projection_identity(cols, s, u, uc, bc, is_doc);
+        let fcols = |c: Option<&[String]>, list: &[String]| -> Vec<String> {
+            c.map(|c| list.iter().filter(|&n| c.contains(n)).cloned().collect())
+                .unwrap_or_default()
+        };
+        let id0 = make_id(s_slice, uuid_keys, &uuid_cols, &bi_cols);
+        let preds0: Vec<_> = earlier_schemas(s_slice)
             .into_iter()
-            .map(|earlier| {
-                let earlier_uuid_keys = uuid_keys
-                    || earlier
-                        .is_none_or(|cols| index.columns.iter().any(|name| !cols.contains(name)));
-                let earlier_uuid_cols: Vec<String> = earlier
-                    .map(|cols| {
-                        uuid_columns
-                            .iter()
-                            .filter(|name| cols.contains(name))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let earlier_bigint_cols: Vec<String> = earlier
-                    .map(|cols| {
-                        bigint_columns
-                            .iter()
-                            .filter(|name| cols.contains(name))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                projection_identity(
-                    &index.columns,
-                    earlier,
-                    earlier_uuid_keys,
-                    &earlier_uuid_cols,
-                    &earlier_bigint_cols,
-                    is_document,
-                )
+            .map(|s| {
+                let u = uuid_keys || s.is_none_or(|c| cols.iter().any(|n| !c.contains(n)));
+                make_id(s, u, &fcols(s, &uuid_cols), &fcols(s, &bi_cols))
             })
             .collect();
-        let mut key_order = key_order::of_columns(contract.as_deref(), &index.columns);
-        if store
-            .published_secondary_identity(&index.collection, storage_name)
-            .is_some_and(|published| published == identity || predecessors.contains(&published))
-        {
+        let mut key_order = key_order::of_columns(contract.as_deref(), cols);
+        let pub_id = store.published_secondary_identity(col, storage_name);
+        if pub_id.is_some_and(|p| p == id0 || preds0.contains(&p)) {
             key_order.clear();
         }
         #[cfg(test)]
         if HASHED_KEYS_ONLY.get() {
             key_order.clear();
         }
-        let (identity, predecessors) = if key_order.is_empty() {
-            (identity, predecessors)
+        let (identity, preds) = if key_order.is_empty() {
+            (id0, preds0)
         } else {
-            let ordered = |hashed: &SecondaryIndexIdentity| key_order::identity(hashed, &key_order);
-            (
-                ordered(&identity),
-                predecessors.iter().map(ordered).collect(),
-            )
+            let ord = |h: &SecondaryIndexIdentity| key_order::identity(h, &key_order);
+            (ord(&id0), preds0.iter().map(ord).collect())
         };
-        let projection = Arc::new(HashProjection {
-            uuid_columns,
-            columns: index.columns.clone(),
+        let max_b = usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let proj = Arc::new(HashProjection {
+            uuid_columns: uuid_cols,
+            columns: cols.clone(),
             key_order,
-            key_bytes_max: usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
-                .unwrap_or(usize::MAX)
-                .max(1),
+            key_bytes_max: max_b,
             schema,
-            is_document,
+            is_document: is_doc,
             #[cfg(test)]
             forced_digest: None,
         });
         store.register_optional_secondary_index_after(
-            &index.collection,
+            col,
             storage_name,
             identity.clone(),
-            predecessors,
-            projection.clone(),
+            preds,
+            proj.clone(),
         )?;
-        let mut join_index = None;
-        if matches!(index.method, super::index_store::IndexMethodKind::Hash)
-            && index.columns.len() == 1
-            && join::JoinProjection::supports(&index.columns[0])
-            && self
-                .db()
-                .collection_contract_arc(&index.collection)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Document
-                })
+        let join_index = if matches!(index.method, IndexMethodKind::Hash)
+            && cols.len() == 1
+            && join::JoinProjection::supports(&cols[0])
+            && is_doc
         {
-            let name = join_storage_name(storage_name);
-            let join_identity = join::projection_identity(&identity);
-            if store
-                .register_optional_secondary_index_after(
-                    &index.collection,
-                    &name,
-                    join_identity.clone(),
-                    Vec::new(),
-                    Arc::new(join::JoinProjection(Arc::clone(&projection))),
-                )
-                .is_ok()
-            {
-                join_index = Some((name, join_identity));
-            }
-        }
-        let overlay = OverlayHash::default();
-        let mut retired = std::collections::HashSet::new();
-        if let Some(manager) = store.get_collection(&index.collection) {
-            retired.extend(manager.backing_removed_rows());
-            manager.for_each_entity(|entity| {
-                match projection.raw_key(entity, projection.key_bytes_max) {
-                    Ok(Some(key)) => overlay.insert(key, entity.id),
-                    Ok(None) => overlay.remove(entity.id),
-                    Err(_) => overlay.require_scan(entity.id),
+            let (jn, jid) = (
+                join_storage_name(storage_name),
+                join::projection_identity(&identity),
+            );
+            let jp = Arc::new(join::JoinProjection(Arc::clone(&proj)));
+            store
+                .register_optional_secondary_index_after(col, &jn, jid.clone(), Vec::new(), jp)
+                .ok()
+                .map(|()| (jn, jid))
+        } else {
+            None
+        };
+        let (overlay, mut retired) = (OverlayHash::default(), HashSet::new());
+        if let Some(mgr) = store.get_collection(col) {
+            retired.extend(mgr.backing_removed_rows());
+            mgr.for_each_entity(|e| {
+                match proj.raw_key(e, proj.key_bytes_max) {
+                    Ok(Some(k)) => overlay.insert(k, e.id),
+                    Ok(None) => overlay.remove(e.id),
+                    Err(_) => overlay.require_scan(e.id),
                 }
                 true
             });
-            overlay.set_holds_every_row(no_rows_on_disk(&manager));
+            let all_res = no_rows_on_disk(&mgr);
+            overlay.holds_every_row.0.store(all_res, Ordering::Release);
+            if all_res && overlay.i64_bounds.overlay_exact.load(Ordering::Acquire) {
+                overlay
+                    .i64_bounds
+                    .published_exact
+                    .store(true, Ordering::Release);
+            }
         }
-        let retired_len = retired.len();
-        prepared.hash.install_paged(
-            &index.collection,
-            &index.name,
-            Arc::new(RuntimeHashIndex {
-                runtime: Arc::downgrade(&self.inner),
-                collection: index.collection.clone(),
-                name: storage_name.to_string(),
-                identity,
-                projection,
-                join_index,
-                retired: parking_lot::RwLock::new(retired),
-                retired_count: CacheAligned(std::sync::atomic::AtomicUsize::new(retired_len)),
-                overlay,
-                generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
-                cached_secondary: SecondaryCacheRwLock::new(None),
-            }),
+        let rt_idx = RuntimeHashIndex::new(
+            Arc::downgrade(&self.inner),
+            col.clone(),
+            storage_name.into(),
+            identity,
+            proj,
+            join_index,
+            retired,
+            overlay,
         );
+        prepared
+            .hash
+            .install_paged(col, &index.name, Arc::new(rt_idx));
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::index_store::bounded_hash_index_key;
     use super::*;
     use crate::api::RedDBOptions;
+    use crate::runtime::index_store::MutationTestPhase;
+    use crate::runtime::mvcc::set_current_connection_id;
+    use crate::storage::engine::{BTree, Page, PageType};
     use crate::storage::memory_pools::MemoryPool;
+    use crate::storage::profile::StorageDeployPreset;
+    use reddb_engine::storage::collection_read::{
+        CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
+    };
+    use reddb_rql::ast::{CompareOp, FieldRef, Filter};
     use reddb_types::Value;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    const LARGE_LOAD_ROWS: u64 = 1_200_000;
+
+    trait TestRt {
+        fn run(&self, stmts: &[&str]);
+        fn n(&self, sql: &str, exp: usize);
+        fn aff(&self, sql: &str, exp: u64);
+        fn col(&self, sql: &str, col: &str, exp: Value);
+        fn chunks(&self, head: &str, n: usize, row: impl FnMut(usize) -> String);
+        fn lk_res(&self, key: &str) -> Result<HashCandidates, HashIndexError>;
+        fn lk(&self, key: &str) -> HashCandidates {
+            self.lk_res(key).unwrap()
+        }
+        fn email(&self, key: &str) -> usize;
+    }
+
+    impl TestRt for RedDBRuntime {
+        fn run(&self, stmts: &[&str]) {
+            for sql in stmts {
+                self.exec(sql);
+            }
+        }
+        fn n(&self, sql: &str, exp: usize) {
+            assert_eq!(self.rows(sql).len(), exp);
+        }
+        fn aff(&self, sql: &str, exp: u64) {
+            assert_eq!(self.exec(sql).affected_rows, exp);
+        }
+        fn col(&self, sql: &str, col: &str, exp: Value) {
+            let rows = self.rows(sql);
+            assert_eq!(
+                (rows.len(), rows.first().and_then(|r| r.get(col))),
+                (1, Some(&exp))
+            );
+        }
+        fn chunks(&self, head: &str, n: usize, mut row: impl FnMut(usize) -> String) {
+            let step = if n <= 256 { n } else { 100 };
+            for start in (0..n).step_by(step) {
+                let vals: Vec<_> = (start..(start + step).min(n)).map(&mut row).collect();
+                self.exec(&format!("{head} VALUES {}", vals.join(",")));
+            }
+        }
+        fn lk_res(&self, key: &str) -> Result<HashCandidates, HashIndexError> {
+            self.index_store_ref()
+                .hash
+                .lookup_owned("hash_rows", "by_email", key.as_bytes())
+        }
+        fn email(&self, key: &str) -> usize {
+            let sql = "SELECT id FROM hash_rows WHERE email = $1";
+            self.exec_params(sql, &[Value::text(key)])
+                .result
+                .records
+                .len()
+        }
+    }
+
+    fn scans() -> usize {
+        SCANNING_LOOKUPS.with(std::cell::Cell::get)
+    }
+
+    fn no_scan(f: impl FnOnce()) {
+        let before = scans();
+        f();
+        assert_eq!(scans(), before);
+    }
+
+    fn next_u64(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    fn recv<T>(rx: &Receiver<T>, secs: u64) -> T {
+        rx.recv_timeout(Duration::from_secs(secs)).unwrap()
+    }
+
+    fn qual_opts(path: &Path, mib: u64) -> RedDBOptions {
+        let sel = StorageDeployPreset::PrimaryReplicaDev.selection();
+        RedDBOptions::persistent(path)
+            .with_memory_budget(mib * 1024 * 1024)
+            .with_storage_profile(sel)
+            .unwrap()
+    }
+
+    fn open_qual(opts: RedDBOptions) -> RedDBRuntime {
+        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(opts)
+        })
+        .unwrap()
+    }
+
+    fn replay_rt(path: &Path, mib: u64) -> RedDBRuntime {
+        open_qual(qual_opts(path, mib))
+    }
+
+    fn open_opts(opts: &RedDBOptions, paged: bool) -> RedDBRuntime {
+        if paged {
+            open_qual(opts.clone())
+        } else {
+            RedDBRuntime::with_options(opts.clone()).unwrap()
+        }
+    }
+
+    fn b90c_open(file: &str, paged: bool) -> (tempfile::TempDir, RedDBOptions, RedDBRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        let opts = if paged {
+            qual_opts(&path, 64)
+        } else {
+            RedDBOptions::persistent(path)
+        };
+        let rt = open_opts(&opts, paged);
+        (dir, opts, rt)
+    }
+
+    fn flush_reopen(
+        opts: &RedDBOptions,
+        rt: RedDBRuntime,
+        paged: bool,
+        check: impl Fn(&RedDBRuntime),
+    ) -> RedDBRuntime {
+        check(&rt);
+        rt.flush().unwrap();
+        check(&rt);
+        drop(rt);
+        open_opts(opts, paged)
+    }
+
+    fn seed_reopen(
+        opts: RedDBOptions,
+        reopen: RedDBOptions,
+        qual: bool,
+        init: impl FnOnce(&RedDBRuntime),
+    ) -> RedDBRuntime {
+        let seed = RedDBRuntime::with_options(opts).unwrap();
+        init(&seed);
+        seed.flush().unwrap();
+        drop(seed);
+        open_opts(&reopen, qual)
+    }
+
+    fn seed_bounded(
+        file: &str,
+        init: impl FnOnce(&RedDBRuntime),
+    ) -> (tempfile::TempDir, RedDBRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join(file))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let rt = seed_reopen(opts.clone(), opts, false, init);
+        (dir, rt)
+    }
+
+    fn seed_cold_16m(
+        file: &str,
+        init: impl FnOnce(&RedDBRuntime),
+    ) -> (tempfile::TempDir, RedDBRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = qual_opts(&dir.path().join(file), 64);
+        let reopen = opts.clone().with_memory_budget(16 * 1024 * 1024);
+        (dir, seed_reopen(opts, reopen, true, init))
+    }
+
+    fn seed_replay(file: &str, stmts: &[&str]) -> (tempfile::TempDir, PathBuf, RedDBRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        {
+            let seed = replay_rt(&path, 64);
+            seed.run(stmts);
+            seed.flush().unwrap();
+        }
+        (dir, path.clone(), replay_rt(&path, 64))
+    }
 
     fn fixture() -> (tempfile::TempDir, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("hash.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("");
-        for sql in [
-            "CREATE TABLE hash_rows (id INTEGER, email TEXT, payload TEXT)",
-            "CREATE UNIQUE INDEX by_email ON hash_rows (email) USING HASH",
-            "INSERT INTO hash_rows (id, email) VALUES (1, 'alpha')",
-            "INSERT INTO hash_rows (id, email) VALUES (2, 'beta')",
-        ] {
-            seed.execute_query(sql).expect(sql);
+        let dir = tempfile::tempdir().unwrap();
+        let opts = qual_opts(&dir.path().join("hash.rdb"), 64);
+        let rt = seed_reopen(opts.clone(), opts, true, |seed| {
+            seed.run(&[
+                "CREATE TABLE hash_rows (id INTEGER, email TEXT, payload TEXT)",
+                "CREATE UNIQUE INDEX by_email ON hash_rows (email) USING HASH",
+                "INSERT INTO hash_rows (id, email) VALUES (1, 'alpha')",
+                "INSERT INTO hash_rows (id, email) VALUES (2, 'beta')",
+            ]);
+        });
+        assert_paged(&rt, "hash_rows", "by_email");
+        (dir, rt)
+    }
+
+    fn assert_paged(rt: &RedDBRuntime, table: &str, index: &str) {
+        assert!(rt.index_store_ref().hash.is_paged(table, index));
+    }
+
+    fn assert_paged_col(rt: &RedDBRuntime, table: &str, col: &str) {
+        let idx = rt
+            .index_store_ref()
+            .find_hash_index_for_column(table, col)
+            .unwrap();
+        assert_paged(rt, table, &idx.hash_lookup_name());
+    }
+
+    fn delete_hash_row(rt: &RedDBRuntime, id: EntityId) {
+        rt.db()
+            .store()
+            .get_collection("hash_rows")
+            .unwrap()
+            .delete(id)
+            .unwrap();
+    }
+
+    fn track_dml_scans(rt: &RedDBRuntime, table: &'static str) -> Arc<AtomicUsize> {
+        let visits = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&visits);
+        let hook = Arc::new(move |t: &str, phase: MutationTestPhase| {
+            if t == table && matches!(phase, MutationTestPhase::DmlTargetScanCandidate) {
+                sc.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        rt.index_store_ref().set_mutation_test_hook(Some(hook));
+        visits
+    }
+
+    struct GuardScan {
+        source: Arc<dyn CollectionRead + Send + Sync>,
+        scanned: Arc<AtomicBool>,
+        fail: bool,
+    }
+
+    impl GuardScan {
+        fn gate(&self) -> Result<(), StoreError> {
+            if self.fail {
+                return Err(StoreError::Serialization(
+                    "unexpected source-wide scan".into(),
+                ));
+            }
+            self.scanned.store(true, Ordering::SeqCst);
+            Ok(())
         }
-        seed.flush().expect("");
-        drop(seed);
-        (directory, open_cold(options))
     }
 
-    fn open_cold(options: RedDBOptions) -> RedDBRuntime {
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options)
+    impl CollectionRead for GuardScan {
+        fn get_record(
+            &self,
+            id: EntityId,
+            limit: usize,
+        ) -> Result<Option<EncodedRecord>, StoreError> {
+            self.source.get_record(id, limit)
+        }
+        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
+            self.gate()?;
+            self.source.cursor()
+        }
+        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
+            self.gate()?;
+            self.source.owned_cursor()
+        }
+    }
+
+    fn install_backing_guard(rt: &RedDBRuntime, fail: bool) -> Arc<AtomicBool> {
+        let store = rt.db().store();
+        let root = store.collection_root_page("hash_rows").unwrap();
+        let scanned = Arc::new(AtomicBool::new(false));
+        let pager = Arc::clone(store.pager().unwrap());
+        let source = Arc::new(PagedCollection::new(Arc::new(BTree::with_root(
+            pager, root,
+        ))));
+        let guard = Arc::new(GuardScan {
+            source,
+            scanned: Arc::clone(&scanned),
+            fail,
+        });
+        let mgr = store.get_collection("hash_rows").unwrap();
+        mgr.install_backing(guard, root, store.format_version(), 1024 * 1024, 2);
+        scanned
+    }
+
+    fn with_paused_fast_update(rt: &RedDBRuntime, sql: &str, id: i64, f: impl FnOnce()) -> u64 {
+        let ((logged, is_logged), (go_on, may_go_on)) = (channel(), channel::<()>());
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
+                    logged.send(()).unwrap();
+                    let _ = may_go_on.recv_timeout(Duration::from_secs(20));
+                })));
+                rt.execute_query_with_params(sql, &[Value::Integer(id)])
+            });
+            recv(&is_logged, 20);
+            f();
+            go_on.send(()).unwrap();
+            writer.join().unwrap().unwrap().affected_rows
         })
-        .expect("");
-        assert!(runtime
-            .index_store_ref()
-            .hash
-            .is_paged("hash_rows", "by_email"));
-        runtime
     }
 
-    fn lookup(runtime: &RedDBRuntime, key: &str) -> HashCandidates {
-        runtime
-            .index_store_ref()
-            .hash
-            .lookup_owned("hash_rows", "by_email", key.as_bytes())
-            .expect("")
+    fn maybe_run_child(env_var: &str, run: impl FnOnce(&Path)) {
+        if let Some(path) = std::env::var_os(env_var) {
+            run(Path::new(&path));
+            std::process::exit(0);
+        }
+    }
+
+    fn crash_replay(
+        env: &str,
+        test: &str,
+        file: &str,
+        seed: &[&str],
+    ) -> (tempfile::TempDir, RedDBRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        {
+            let rt = replay_rt(&path, 64);
+            if !seed.is_empty() {
+                rt.run(seed);
+                rt.flush().unwrap();
+            }
+        }
+        let tp = format!("runtime::paged_hash_index::tests::{test}");
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args(["--exact", &tp, "--nocapture"])
+            .env(env, &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        (dir, replay_rt(&path, 64))
+    }
+
+    fn sorted_col(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
+        let mut vals: Vec<String> = rt
+            .rows(sql)
+            .into_iter()
+            .filter_map(|r| match r.get(col) {
+                Some(Value::Text(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        vals.sort();
+        vals
+    }
+
+    fn ins_doc(rt: &RedDBRuntime, json: &str) {
+        rt.exec(&format!("INSERT INTO docs DOCUMENT VALUES ({json})"));
+    }
+
+    fn ins_doc_rid(rt: &RedDBRuntime, name: &str, json: &str) -> i64 {
+        ins_doc(rt, json);
+        rid_of(rt, "docs", name)
+    }
+
+    fn assert_docs(rt: &RedDBRuntime, pred: &str, exp: &[&str]) {
+        let sql = format!("SELECT name FROM docs WHERE {pred}");
+        assert_eq!(sorted_col(rt, &sql, "name"), exp);
+    }
+
+    fn assert_id_docs(rt: &RedDBRuntime, id: i64, exp: &[&str]) {
+        assert_docs(rt, &format!("id = {id}"), exp);
+    }
+
+    fn rid_of(rt: &RedDBRuntime, table: &str, name: &str) -> i64 {
+        let rows = rt.rows(&format!("SELECT rid FROM {table} WHERE name = '{name}'"));
+        assert_eq!(rows.len(), 1);
+        match rows[0].get("rid") {
+            Some(Value::Integer(v)) => *v,
+            Some(Value::UnsignedInteger(v)) => i64::try_from(*v).unwrap(),
+            other => panic!("{name} {other:?}"),
+        }
+    }
+
+    fn btree_hits(rt: &RedDBRuntime, table: &str, f: &Filter, exp: usize) {
+        let hits = rt.index_store_ref().paged_btree_lookup(table, f).unwrap();
+        assert_eq!(hits.map(|c| c.len()), Some(exp));
     }
 
     #[test]
     fn cold_update_uses_bounded_integer_primary_key_postings() {
-        use crate::runtime::index_store::MutationTestPhase;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("range.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("");
-        seed.exec("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)");
-        let rows = (-128..128)
-            .map(|id| format!("({},0)", id * 2))
-            .collect::<Vec<_>>()
-            .join(",");
-        seed.exec(&format!(
-            "INSERT INTO range_rows (id, payload) VALUES {rows}"
-        ));
-        seed.flush().expect("");
-        drop(seed);
-
-        let runtime = RedDBRuntime::with_options(options).expect("");
-        let indexes = runtime.index_store_ref();
-        let primary = indexes
-            .find_hash_index_for_column("range_rows", "id")
-            .expect("");
-        assert!(indexes
-            .hash
-            .is_paged("range_rows", &primary.hash_lookup_name()));
-        let visits = Arc::new(AtomicUsize::new(0));
-        let scanned = Arc::clone(&visits);
-        runtime
-            .index_store_ref()
-            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
-                if table == "range_rows"
-                    && matches!(phase, MutationTestPhase::DmlTargetScanCandidate)
-                {
-                    scanned.fetch_add(1, Ordering::Relaxed);
-                }
-            })));
-        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
-        assert_eq!(
-            affected("UPDATE range_rows SET payload = 1 WHERE id >= -4 AND id < 2"),
-            3
-        );
+        let (_dir, rt) = seed_bounded("range.rdb", |seed| {
+            seed.exec("CREATE TABLE range_rows (id INTEGER PRIMARY KEY, payload INTEGER)");
+            seed.chunks("INSERT INTO range_rows (id, payload)", 256, |i| {
+                format!("({},0)", (i as i64 - 128) * 2)
+            });
+        });
+        assert_paged_col(&rt, "range_rows", "id");
+        let visits = track_dml_scans(&rt, "range_rows");
+        let upd = |set, wh, n| rt.aff(&format!("UPDATE range_rows SET {set} WHERE {wh}"), n);
+        upd("payload = 1", "id >= -4 AND id < 2", 3);
         assert_eq!(visits.load(Ordering::Relaxed), 0);
-        assert_eq!(affected("UPDATE range_rows SET id = 1 WHERE id = 0"), 1);
+        upd("id = 1", "id = 0", 1);
         visits.store(0, Ordering::Relaxed);
-        assert_eq!(
-            affected("UPDATE range_rows SET payload = 2 WHERE id BETWEEN -2 AND 1"),
-            2
-        );
+        upd("payload = 2", "id BETWEEN -2 AND 1", 2);
         assert_eq!(visits.load(Ordering::Relaxed), 0);
-        let rows = runtime.exec("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id");
-        let ids: Vec<_> = rows
-            .result
-            .records
-            .iter()
-            .map(|record| record.get("id").cloned().expect(""))
-            .collect();
+        let rows = rt.rows("SELECT id FROM range_rows WHERE payload = 2 ORDER BY id");
+        let ids: Vec<_> = rows.iter().map(|r| r.get("id").cloned().unwrap()).collect();
         assert_eq!(ids, [Value::Integer(-2), Value::Integer(1)]);
-        assert_eq!(
-            affected("UPDATE range_rows SET payload = 3 WHERE id >= 0 AND id < 200"),
-            100
-        );
+        upd("payload = 3", "id >= 0 AND id < 200", 100);
         assert!(visits.load(Ordering::Relaxed) > 0);
-        runtime.exec("ALTER TABLE range_rows ADD COLUMN note TEXT");
+        rt.exec("ALTER TABLE range_rows ADD COLUMN note TEXT");
         visits.store(0, Ordering::Relaxed);
-        assert_eq!(
-            affected("UPDATE range_rows SET payload = 4 WHERE id BETWEEN -2 AND 1"),
-            2
-        );
+        upd("payload = 4", "id BETWEEN -2 AND 1", 2);
         assert!(visits.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
     fn cold_update_and_delete_use_the_hash_index_for_in_lists() {
-        use crate::runtime::index_store::MutationTestPhase;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("in.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("");
-        for sql in [
-            "CREATE TABLE in_rows (id INTEGER PRIMARY KEY, email TEXT, n INTEGER)",
-            "CREATE INDEX in_email ON in_rows (email) USING HASH",
-        ] {
-            seed.execute_query(sql).expect(sql);
-        }
-        let rows = (0..256)
-            .map(|id| format!("({id},'mail-{id}',0)"))
-            .collect::<Vec<_>>()
-            .join(",");
-        seed.exec(&format!("INSERT INTO in_rows (id, email, n) VALUES {rows}"));
-        seed.flush().expect("");
-        drop(seed);
-
-        let runtime = RedDBRuntime::with_options(options).expect("");
-        let indexes = runtime.index_store_ref();
-        for column in ["id", "email"] {
-            let index = indexes
-                .find_hash_index_for_column("in_rows", column)
-                .expect("");
-            assert!(indexes.hash.is_paged("in_rows", &index.hash_lookup_name()));
-        }
-        let visits = Arc::new(AtomicUsize::new(0));
-        let scanned = Arc::clone(&visits);
-        indexes.set_mutation_test_hook(Some(Arc::new(move |table, phase| {
-            if table == "in_rows" && matches!(phase, MutationTestPhase::DmlTargetScanCandidate) {
-                scanned.fetch_add(1, Ordering::Relaxed);
-            }
-        })));
-        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
+        let (_dir, rt) = seed_bounded("in.rdb", |seed| {
+            seed.run(&[
+                "CREATE TABLE in_rows (id INTEGER PRIMARY KEY, email TEXT, n INTEGER)",
+                "CREATE INDEX in_email ON in_rows (email) USING HASH",
+            ]);
+            seed.chunks("INSERT INTO in_rows (id, email, n)", 256, |id| {
+                format!("({id},'mail-{id}',0)")
+            });
+        });
+        assert_paged_col(&rt, "in_rows", "id");
+        assert_paged_col(&rt, "in_rows", "email");
+        let visits = track_dml_scans(&rt, "in_rows");
         let changed = || {
-            runtime
-                .rows("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
+            rt.rows("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
                 .iter()
-                .map(|record| match (record.get("id"), record.get("n")) {
+                .map(|r| match (r.get("id"), r.get("n")) {
                     (Some(Value::Integer(id)), Some(Value::Integer(n))) => (*id, *n),
                     other => panic!("{other:?}"),
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            affected("UPDATE in_rows SET n = n + 1 WHERE id IN (3, 7, 7, 200, 9000)"),
-            3
-        );
-        assert_eq!(
-            affected("UPDATE in_rows SET n = n + 1 WHERE email IN ('mail-7', 'mail-8', 'none')"),
-            2
-        );
-        assert_eq!(
-            affected("UPDATE in_rows SET n = n + 10 WHERE id IN (3, 7, 8) AND n = 1"),
-            2
-        );
-        assert_eq!(
-            affected("UPDATE in_rows SET n = n + 10 WHERE n = 2 AND id IN (3, 7, 8)"),
-            1
-        );
+        let upd = |set, wh, n| rt.aff(&format!("UPDATE in_rows SET {set} WHERE {wh}"), n);
+        upd("n = n + 1", "id IN (3, 7, 7, 200, 9000)", 3);
+        upd("n = n + 1", "email IN ('mail-7', 'mail-8', 'none')", 2);
+        upd("n = n + 10", "id IN (3, 7, 8) AND n = 1", 2);
+        upd("n = n + 10", "n = 2 AND id IN (3, 7, 8)", 1);
         assert_eq!(changed(), [(3, 11), (7, 12), (8, 11), (200, 1)]);
-        assert_eq!(affected("UPDATE in_rows SET id = 500 WHERE id IN (200)"), 1);
-        assert_eq!(
-            affected("UPDATE in_rows SET n = n + 1 WHERE id IN (200, 500)"),
-            1
-        );
-        assert_eq!(affected("UPDATE in_rows SET n = 99 WHERE id IN (200)"), 0);
-        assert_eq!(
-            affected("INSERT INTO in_rows (id, email, n) VALUES (600, 'mail-600', 0)"),
-            1
-        );
-        assert_eq!(affected("DELETE FROM in_rows WHERE id IN (8, 10)"), 2);
-        assert_eq!(
-            affected("UPDATE in_rows SET n = n + 1 WHERE id IN (8, 10, 600)"),
-            1
-        );
+        upd("id = 500", "id IN (200)", 1);
+        upd("n = n + 1", "id IN (200, 500)", 1);
+        upd("n = 99", "id IN (200)", 0);
+        let ins = "INSERT INTO in_rows (id, email, n) VALUES (600, 'mail-600', 0)";
+        rt.aff(ins, 1);
+        rt.aff("DELETE FROM in_rows WHERE id IN (8, 10)", 2);
+        upd("n = n + 1", "id IN (8, 10, 600)", 1);
         assert_eq!(changed(), [(3, 11), (7, 12), (500, 2), (600, 1)]);
         assert_eq!(visits.load(Ordering::Relaxed), 0);
-        let many = (0..200).map(|id| id.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            affected(&format!(
-                "UPDATE in_rows SET n = 5 WHERE id IN ({})",
-                many.join(",")
-            )),
-            198
-        );
+        let many: Vec<_> = (0..200).map(|id| id.to_string()).collect();
+        upd("n = 5", &format!("id IN ({})", many.join(",")), 198);
         assert!(visits.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
     fn paged_hash_restore_and_lookup_do_not_scan_prepared_source() {
-        use crate::storage::engine::BTree;
-        use reddb_engine::storage::collection_read::{
-            CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
-        };
-        struct NoScan(Arc<dyn CollectionRead + Send + Sync>);
-        impl CollectionRead for NoScan {
-            fn get_record(
-                &self,
-                id: EntityId,
-                limit: usize,
-            ) -> Result<Option<EncodedRecord>, StoreError> {
-                self.0.get_record(id, limit)
-            }
-            fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
-                Err(StoreError::Serialization(
-                    "unexpected source-wide scan".into(),
-                ))
-            }
-            fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-                Err(StoreError::Serialization(
-                    "unexpected source-wide scan".into(),
-                ))
-            }
-        }
-        let (_directory, runtime) = fixture();
-        let store = runtime.db().store();
-        let root = store.collection_root_page("hash_rows").expect("");
-        let manager = store.get_collection("hash_rows").expect("");
-        manager.install_backing(
-            Arc::new(NoScan(Arc::new(PagedCollection::new(Arc::new(
-                BTree::with_root(Arc::clone(store.pager().expect("")), root),
-            ))))),
-            root,
-            store.format_version(),
-            1024 * 1024,
-            2,
-        );
-        runtime
-            .rebuild_runtime_indexes_for_table("hash_rows")
-            .expect("");
-        assert_eq!(lookup(&runtime, "alpha").len(), 1);
-        assert!(lookup(&runtime, "missing").is_empty());
-    }
-
-    fn track_backing_scans(
-        runtime: &RedDBRuntime,
-    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        use crate::storage::engine::BTree;
-        use reddb_engine::storage::collection_read::{
-            CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
-        };
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct TrackScan {
-            source: Arc<dyn CollectionRead + Send + Sync>,
-            scanned: Arc<AtomicBool>,
-        }
-        impl CollectionRead for TrackScan {
-            fn get_record(
-                &self,
-                id: EntityId,
-                limit: usize,
-            ) -> Result<Option<EncodedRecord>, StoreError> {
-                self.source.get_record(id, limit)
-            }
-            fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
-                self.scanned.store(true, Ordering::SeqCst);
-                self.source.cursor()
-            }
-            fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-                self.scanned.store(true, Ordering::SeqCst);
-                self.source.owned_cursor()
-            }
-        }
-
-        let store = runtime.db().store();
-        let root = store.collection_root_page("hash_rows").expect("");
-        let manager = store.get_collection("hash_rows").expect("");
-        let scanned = Arc::new(AtomicBool::new(false));
-        manager.install_backing(
-            Arc::new(TrackScan {
-                source: Arc::new(PagedCollection::new(Arc::new(BTree::with_root(
-                    Arc::clone(store.pager().expect("")),
-                    root,
-                )))),
-                scanned: Arc::clone(&scanned),
-            }),
-            root,
-            store.format_version(),
-            1024 * 1024,
-            2,
-        );
-        scanned
+        let (_dir, rt) = fixture();
+        install_backing_guard(&rt, true);
+        rt.rebuild_runtime_indexes_for_table("hash_rows").unwrap();
+        assert_eq!(rt.lk("alpha").len(), 1);
+        assert!(rt.lk("missing").is_empty());
     }
 
     #[test]
     fn paged_hash_dangling_posting_scans_authoritative_backing() {
-        use std::sync::atomic::Ordering;
-
-        let (_directory, runtime) = fixture();
-        let physical_id = lookup(&runtime, "alpha")[0];
-        let scanned = track_backing_scans(&runtime);
-        let manager = runtime.db().store().get_collection("hash_rows").expect("");
-        manager.delete(physical_id).expect("");
+        let (_dir, rt) = fixture();
+        let id = rt.lk("alpha")[0];
+        let scanned = install_backing_guard(&rt, false);
+        delete_hash_row(&rt, id);
         assert!(!scanned.load(Ordering::SeqCst));
-
-        assert!(lookup(&runtime, "alpha").is_empty());
-        assert!(scanned.load(Ordering::SeqCst));
+        assert!(rt.lk("alpha").is_empty() && scanned.load(Ordering::SeqCst));
     }
 
     #[test]
     fn paged_hash_retired_posting_does_not_scan_the_backing() {
-        use std::sync::atomic::Ordering;
-
-        let (_directory, runtime) = fixture();
-        let physical_id = lookup(&runtime, "alpha")[0];
-        let scanned = track_backing_scans(&runtime);
-        let hash = &runtime.index_store_ref().hash;
-        runtime
-            .db()
-            .store()
-            .get_collection("hash_rows")
-            .expect("")
-            .delete(physical_id)
-            .expect("");
-        hash.note_paged_retired("hash_rows", physical_id);
-
-        assert!(lookup(&runtime, "alpha").is_empty());
-        assert_eq!(lookup(&runtime, "beta").len(), 1);
+        let (_dir, rt) = fixture();
+        let id = rt.lk("alpha")[0];
+        let scanned = install_backing_guard(&rt, false);
+        let hash = &rt.index_store_ref().hash;
+        delete_hash_row(&rt, id);
+        hash.note_paged_retired("hash_rows", id);
+        assert!(rt.lk("alpha").is_empty() && rt.lk("beta").len() == 1);
         assert!(!scanned.load(Ordering::SeqCst));
         hash.clear_paged_retired(&Default::default());
-        assert!(lookup(&runtime, "alpha").is_empty());
-        assert!(scanned.load(Ordering::SeqCst));
+        assert!(rt.lk("alpha").is_empty() && scanned.load(Ordering::SeqCst));
     }
 
     #[test]
     fn paged_hash_key_expansion_is_bounded_before_allocation() {
         let fields = vec![("payload".into(), Value::text("x".repeat(1024)))];
-        let columns = vec!["payload".into(); 128];
-        let error = bounded_hash_index_key(&columns, &fields, 4096)
-            .expect_err("bound repeated composite fields");
-        assert!(matches!(error, StoreError::ReadLimitExceeded { .. }));
-        let single = bounded_hash_index_key(&columns[..1], &fields, 1024)
-            .expect("")
-            .expect("");
-        assert_eq!(single.len(), 1024);
+        let cols = vec!["payload".into(); 128];
+        let err = bounded_hash_index_key(&cols, &fields, 4096).unwrap_err();
+        assert!(matches!(err, StoreError::ReadLimitExceeded { .. }));
+        let one = bounded_hash_index_key(&cols[..1], &fields, 1024).unwrap();
+        assert_eq!(one.unwrap().len(), 1024);
     }
 
     #[test]
     fn paged_hash_concurrent_lookup_mutation_and_checkpoint_finish() {
-        let (_directory, runtime) = fixture();
-        let (send, receive) = std::sync::mpsc::channel();
-        let mut workers = Vec::new();
-        for writer in [false, true] {
-            let runtime = runtime.clone();
-            let send = send.clone();
-            workers.push(std::thread::spawn(move || {
-                for round in 0..24 {
+        let (_dir, rt) = fixture();
+        let (send, rx) = channel();
+        let workers = [false, true].map(|writer| {
+            let (rt, send) = (rt.clone(), send.clone());
+            std::thread::spawn(move || {
+                for r in 0..24 {
                     if writer {
-                        let sql = format!(
-                            "INSERT INTO hash_rows (id, email) VALUES ({}, 'concurrent-{round}')",
-                            round + 10
+                        let q = format!(
+                            "INSERT INTO hash_rows (id, email) VALUES ({}, 'concurrent-{r}')",
+                            r + 10
                         );
-                        runtime.exec(&sql);
-                        runtime.flush().expect("");
+                        rt.exec(&q);
+                        rt.flush().unwrap();
                     } else {
-                        assert_eq!(lookup(&runtime, "alpha").len(), 1);
-                        assert!(runtime
-                            .index_store_ref()
-                            .hash
+                        assert_eq!(rt.lk("alpha").len(), 1);
+                        let h = &rt.index_store_ref().hash;
+                        let res = h
                             .lookup_resident("hash_rows", "by_email", b"alpha")
-                            .expect("")
-                            .is_none());
+                            .unwrap();
+                        assert!(res.is_none());
                     }
                 }
-                send.send(()).expect("");
-            }));
-        }
+                send.send(()).unwrap();
+            })
+        });
         for _ in 0..2 {
-            receive
-                .recv_timeout(std::time::Duration::from_secs(30))
-                .expect("");
+            recv(&rx, 30);
         }
-        for worker in workers {
-            worker.join().expect("");
-        }
+        workers.into_iter().for_each(|w| w.join().unwrap());
     }
 
     #[test]
     fn key_lookups_do_not_wait_for_the_publication_lock() {
-        let (_directory, runtime) = fixture();
-        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
-        runtime.exec("SELECT id FROM hash_rows WHERE email = 'beta'");
-        assert!(runtime.db().store().result_cache_format_fenced());
-        let (held, wait_held) = std::sync::mpsc::channel();
-        let (release, wait_release) = std::sync::mpsc::channel::<()>();
-        let holder = {
-            let runtime = runtime.clone();
-            std::thread::spawn(move || {
-                let store = runtime.db().store();
-                let _publication = store.vault_publication_lock.lock();
-                held.send(()).expect("");
-                let _ = wait_release.recv();
-            })
-        };
-        wait_held.recv().expect("");
-        let (done, finished) = std::sync::mpsc::channel();
-        let reader = {
-            let runtime = runtime.clone();
-            std::thread::spawn(move || {
-                let found = ["alpha", "gamma", "absent"].map(|key| lookup(&runtime, key).len());
-                let selected = ["alpha", "gamma"].map(|key| {
-                    runtime
-                        .rows(&format!("SELECT id FROM hash_rows WHERE email = '{key}'"))
-                        .len()
-                });
-                let _ = done.send((found, selected));
-            })
-        };
-        let found = finished
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("");
-        release.send(()).expect("");
-        holder.join().expect("");
-        reader.join().expect("");
+        let (_dir, rt) = fixture();
+        rt.run(&[
+            "INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')",
+            "SELECT id FROM hash_rows WHERE email = 'beta'",
+        ]);
+        assert!(rt.db().store().result_cache_format_fenced());
+        let ((held, wait_held), (release, wait_release), (done, finished)) =
+            (channel(), channel::<()>(), channel());
+        let (r1, r2) = (rt.clone(), rt.clone());
+        let holder = std::thread::spawn(move || {
+            let store = r1.db().store();
+            let _pub = store.vault_publication_lock.lock();
+            held.send(()).unwrap();
+            let _ = wait_release.recv();
+        });
+        wait_held.recv().unwrap();
+        let reader = std::thread::spawn(move || {
+            let found = ["alpha", "gamma", "absent"].map(|k| r2.lk(k).len());
+            let sel = ["alpha", "gamma"].map(|k| r2.email(k));
+            let _ = done.send((found, sel));
+        });
+        let found = recv(&finished, 10);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        reader.join().unwrap();
         assert_eq!(found, ([1, 1, 0], [1, 1]));
     }
 
     #[test]
     fn unfenced_lookups_find_every_committed_key_across_checkpoints() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let (_directory, runtime) = fixture();
-        let inserted = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (_dir, rt) = fixture();
+        let (inserted, stop) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let readers: Vec<_> = (0..2)
             .map(|_| {
-                let runtime = runtime.clone();
-                let inserted = Arc::clone(&inserted);
-                let stop = Arc::clone(&stop);
+                let (rt, ins, stop) = (rt.clone(), Arc::clone(&inserted), Arc::clone(&stop));
                 std::thread::spawn(move || {
                     let mut lookups = 0usize;
                     while !stop.load(Ordering::SeqCst) {
-                        let upto = inserted.load(Ordering::SeqCst);
+                        let upto = ins.load(Ordering::SeqCst);
                         for n in upto.saturating_sub(6)..upto {
-                            assert_eq!(lookup(&runtime, &format!("key-{n}")).len(), 1);
+                            assert_eq!(rt.lk(&format!("key-{n}")).len(), 1);
                             lookups += 1;
                         }
-                        assert_eq!(lookup(&runtime, "alpha").len(), 1);
+                        assert_eq!(rt.lk("alpha").len(), 1);
                     }
                     lookups
                 })
             })
             .collect();
         for n in 0..40 {
-            runtime.exec(&format!(
+            let q = format!(
                 "INSERT INTO hash_rows (id, email) VALUES ({}, 'key-{n}')",
                 100 + n
-            ));
+            );
+            rt.exec(&q);
             inserted.store(n + 1, Ordering::SeqCst);
             if n % 4 == 3 {
-                runtime.flush().expect("");
+                rt.flush().unwrap();
             }
         }
         stop.store(true, Ordering::SeqCst);
-        for reader in readers {
-            assert!(reader.join().expect("") > 0);
-        }
+        readers
+            .into_iter()
+            .for_each(|r| assert!(r.join().unwrap() > 0));
         for n in 0..40 {
-            assert_eq!(lookup(&runtime, &format!("key-{n}")).len(), 1);
+            assert_eq!(rt.lk(&format!("key-{n}")).len(), 1);
         }
     }
 
     #[test]
     fn paged_hash_sixteen_clients_retain_small_results_within_shared_budget() {
-        let (_directory, runtime) = fixture();
-        let accounting = runtime.memory_accounting();
-        let before = accounting.used_bytes(MemoryPool::QueryBuffers);
+        let (_dir, rt) = fixture();
+        let acct = rt.memory_accounting();
+        let before = acct.used_bytes(MemoryPool::QueryBuffers);
         let release = Arc::new(std::sync::Barrier::new(17));
-        let (send, receive) = std::sync::mpsc::channel();
-        let mut workers = Vec::new();
-        for _ in 0..16 {
-            let runtime = runtime.clone();
-            let release = Arc::clone(&release);
-            let send = send.clone();
-            workers.push(std::thread::spawn(move || {
-                let candidates =
-                    runtime
-                        .index_store_ref()
-                        .hash
-                        .lookup_owned("hash_rows", "by_email", b"alpha");
-                send.send(
-                    candidates
-                        .as_ref()
-                        .map(|ids| ids.len())
-                        .map_err(ToString::to_string),
-                )
-                .expect("");
-                release.wait();
-                drop(candidates);
-            }));
-        }
-        let results: Vec<_> = (0..16)
+        let (send, rx) = channel();
+        let workers: Vec<_> = (0..16)
             .map(|_| {
-                receive
-                    .recv_timeout(std::time::Duration::from_secs(30))
-                    .expect("")
+                let (rt, rel, send) = (rt.clone(), Arc::clone(&release), send.clone());
+                std::thread::spawn(move || {
+                    let c = rt.lk_res("alpha");
+                    let res = c.as_ref().map(|ids| ids.len()).map_err(ToString::to_string);
+                    send.send(res).unwrap();
+                    rel.wait();
+                    drop(c);
+                })
             })
             .collect();
-        let retained = accounting.used_bytes(MemoryPool::QueryBuffers) - before;
+        let results: Vec<_> = (0..16).map(|_| recv(&rx, 30)).collect();
+        let retained = acct.used_bytes(MemoryPool::QueryBuffers) - before;
         release.wait();
-        for worker in workers {
-            worker.join().expect("");
-        }
-        for result in results {
-            assert_eq!(result.expect(""), 1);
-        }
+        workers.into_iter().for_each(|w| w.join().unwrap());
+        assert!(results.into_iter().all(|r| r.unwrap() == 1));
         assert!(retained <= 16 * 64 * 1024);
-        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
+        assert_eq!(acct.used_bytes(MemoryPool::QueryBuffers), before);
     }
 
     #[test]
     fn paged_hash_large_key_retries_with_admitted_scratch() {
-        let (_directory, runtime) = fixture();
+        let (_dir, rt) = fixture();
         let key = "x".repeat(256 * 1024);
-        runtime.exec_params(
-            "INSERT INTO hash_rows (id, email) VALUES (3, $1)",
-            &[Value::text(key.clone())],
-        );
+        let sql = "INSERT INTO hash_rows (id, email) VALUES (3, $1)";
+        rt.exec_params(sql, &[Value::text(key.clone())]);
         for checkpoint in [false, true] {
             if checkpoint {
-                runtime.flush().expect("");
+                rt.flush().unwrap();
             }
-            assert_eq!(lookup(&runtime, &key).len(), 1);
+            assert_eq!(rt.lk(&key).len(), 1);
         }
     }
 
     #[test]
     fn paged_hash_large_unindexed_payload_uses_exact_row_scratch() {
-        let (_directory, mut runtime) = fixture();
-        runtime.exec_params(
-            "INSERT INTO hash_rows (id, email, payload) VALUES (3, 'large-row', $1)",
-            &[Value::text("x".repeat(64 * 1024))],
-        );
-        let manager = runtime.db().store().get_collection("hash_rows").expect("");
-        let row_id = lookup(&runtime, "large-row").into_iter().next().expect("");
-        let row_bytes = crate::storage::unified::memory_size::entity_bytes(
-            &manager.try_get(row_id, usize::MAX).expect("").expect(""),
-        );
-        drop(runtime.background_tasks.take());
-        runtime.refresh_memory_accounting();
-        let accounting = runtime.memory_accounting();
-        let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
-        let headroom = (row_bytes
+        let (_dir, mut rt) = fixture();
+        let sql = "INSERT INTO hash_rows (id, email, payload) VALUES (3, 'large-row', $1)";
+        rt.exec_params(sql, &[Value::text("x".repeat(64 * 1024))]);
+        let mgr = rt.db().store().get_collection("hash_rows").unwrap();
+        let row_id = rt.lk("large-row").into_iter().next().unwrap();
+        let row_bytes = entity_bytes(&mgr.try_get(row_id, usize::MAX).unwrap().unwrap());
+        drop(rt.background_tasks.take());
+        rt.refresh_memory_accounting();
+        let acct = rt.memory_accounting();
+        let avail = acct.budget().resolved_bytes - acct.total_used_bytes();
+        let headroom = row_bytes
             .max(64 * 1024)
             .saturating_mul(2)
-            .saturating_add(4096)) as u64;
-        assert!(available > headroom);
-        let held = runtime
-            .try_reserve_query_buffer((available - headroom) as usize)
-            .expect("");
-        assert_eq!(lookup(&runtime, "large-row").len(), 1);
+            .saturating_add(4096) as u64;
+        assert!(avail > headroom);
+        let held = rt
+            .try_reserve_query_buffer((avail - headroom) as usize)
+            .unwrap();
+        assert_eq!(rt.lk("large-row").len(), 1);
         drop(held);
     }
 
     #[test]
     fn paged_hash_overlay_mutations_and_checkpoint_rebase() {
-        let (_directory, runtime) = fixture();
-        assert_eq!(lookup(&runtime, "alpha").len(), 1);
+        let (_dir, rt) = fixture();
+        assert_eq!(rt.lk("alpha").len(), 1);
         for sql in [
             "INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')",
             "UPDATE hash_rows SET email = 'renamed' WHERE email = 'alpha'",
             "DELETE FROM hash_rows WHERE email = 'beta'",
         ] {
-            assert_eq!(runtime.execute_query(sql).expect(sql).affected_rows, 1);
+            rt.aff(sql, 1);
         }
         for checkpoint in [false, true] {
             if checkpoint {
-                runtime.flush().expect("");
+                rt.flush().unwrap();
             }
             for key in ["gamma", "renamed"] {
-                assert!(!lookup(&runtime, key).is_empty());
-                let result = runtime.exec_params(
-                    "SELECT id FROM hash_rows WHERE email = $1",
-                    &[Value::text(key)],
-                );
-                assert_eq!(result.result.records.len(), 1);
+                assert!(!rt.lk(key).is_empty() && rt.email(key) == 1);
             }
             for key in ["alpha", "beta"] {
-                let result = runtime.exec_params(
-                    "SELECT id FROM hash_rows WHERE email = $1",
-                    &[Value::text(key)],
-                );
-                assert!(result.result.records.is_empty());
+                assert_eq!(rt.email(key), 0);
             }
-            assert!(runtime
-                .execute_query("INSERT INTO hash_rows (id, email) VALUES (4, 'renamed')")
-                .is_err());
+            rt.exec_err("INSERT INTO hash_rows (id, email) VALUES (4, 'renamed')");
         }
-        assert!(runtime.index_store_ref().hash.memory_bytes() < 8192);
+        assert!(rt.index_store_ref().hash.memory_bytes() < 8192);
     }
 
     #[test]
     fn autocommit_insert_does_not_turn_indexed_statements_into_scans() {
-        let (_directory, runtime) = fixture();
-        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
-        let scanned = track_backing_scans(&runtime);
-        let selected = runtime.exec("SELECT id FROM hash_rows WHERE email = 'alpha'");
-        assert_eq!(selected.result.records.len(), 1);
-        assert!(!scanned.load(std::sync::atomic::Ordering::SeqCst));
-        runtime.exec("INSERT INTO hash_rows (id, email) VALUES (4, 'delta')");
-        let updated = runtime.exec("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'");
-        assert_eq!(updated.affected_rows, 1);
-        assert!(!scanned.load(std::sync::atomic::Ordering::SeqCst));
+        let (_dir, rt) = fixture();
+        rt.exec("INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')");
+        let scanned = install_backing_guard(&rt, false);
+        rt.n("SELECT id FROM hash_rows WHERE email = 'alpha'", 1);
+        assert!(!scanned.load(Ordering::SeqCst));
+        rt.exec("INSERT INTO hash_rows (id, email) VALUES (4, 'delta')");
+        rt.aff("UPDATE hash_rows SET payload = 'x' WHERE email = 'beta'", 1);
+        assert!(!scanned.load(Ordering::SeqCst));
     }
 
     #[test]
     fn paged_hash_resident_changes_are_found_without_walking_the_collection() {
-        let (_directory, runtime) = fixture();
-        let scans = || SCANNING_LOOKUPS.with(std::cell::Cell::get);
+        let (_dir, rt) = fixture();
         for sql in [
             "INSERT INTO hash_rows (id, email) VALUES (3, 'gamma')",
             "UPDATE hash_rows SET email = 'renamed' WHERE email = 'alpha'",
@@ -3073,221 +2581,137 @@ mod tests {
             "DELETE FROM hash_rows WHERE email = 'beta'",
             "INSERT INTO hash_rows (id, email) VALUES (5, 'beta')",
         ] {
-            assert_eq!(runtime.execute_query(sql).expect(sql).affected_rows, 1);
+            rt.aff(sql, 1);
         }
-        let visible = |key: &str| {
-            runtime
-                .exec_params(
-                    "SELECT id FROM hash_rows WHERE email = $1",
-                    &[Value::text(key)],
-                )
-                .result
-                .records
-                .len()
-        };
-        let before = scans();
-        for (key, rows) in [("gamma", 1), ("renamed", 1), ("beta", 1), ("alpha", 0)] {
-            assert_eq!(visible(key), rows);
-            assert_eq!(lookup(&runtime, key).is_empty(), rows == 0);
-        }
-        assert_eq!(lookup(&runtime, "never-indexed").len(), 0);
-        assert_eq!(scans(), before);
-        runtime.flush().expect("");
-        let before = scans();
-        for (key, rows) in [("gamma", 1), ("renamed", 1), ("beta", 1), ("alpha", 0)] {
-            assert_eq!(visible(key), rows);
-        }
-        assert_eq!(scans(), before);
+        let expected = [("gamma", 1), ("renamed", 1), ("beta", 1), ("alpha", 0)];
+        no_scan(|| {
+            for (k, r) in expected {
+                assert_eq!((rt.email(k), rt.lk(k).is_empty()), (r, r == 0));
+            }
+            assert_eq!(rt.lk("never-indexed").len(), 0);
+        });
+        rt.flush().unwrap();
+        no_scan(|| {
+            for (k, r) in expected {
+                assert_eq!(rt.email(k), r);
+            }
+        });
     }
 
     #[test]
     fn a_key_whose_row_is_being_changed_is_read_without_walking_the_collection() {
-        use crate::runtime::mvcc::set_current_connection_id;
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("changed.rdb");
-        {
-            let seed = replay_runtime(&path);
-            for sql in [
+        let (_dir, _path, rt) = seed_replay(
+            "changed.rdb",
+            &[
                 "CREATE TABLE changed (id INTEGER PRIMARY KEY, code INTEGER, n INTEGER)",
                 "CREATE INDEX changed_code ON changed (code) USING HASH",
                 "INSERT INTO changed (id, code, n) VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0)",
-            ] {
-                seed.execute_query(sql).expect(sql);
-            }
-            seed.flush().expect("");
-        }
-        let runtime = replay_runtime(&path);
-        let by_id = "SELECT n FROM changed WHERE id = $1";
-        let by_code = "SELECT n FROM changed WHERE code = $1";
+            ],
+        );
+        let (by_id, by_code) = (
+            "SELECT n FROM changed WHERE id = $1",
+            "SELECT n FROM changed WHERE code = $1",
+        );
         let read = |sql: &str, key: i64| {
-            runtime.invalidate_result_cache();
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        set_current_connection_id(77);
-                        let records = runtime
-                            .execute_query_with_params(sql, &[Value::Integer(key)])
-                            .expect(sql)
-                            .result
-                            .records;
-                        let numbers: Vec<_> =
-                            records.iter().map(|row| row.get("n").cloned()).collect();
-                        let (short_way, _) =
-                            crate::runtime::impl_fast_path::fast_point_lookup_test_counters();
-                        let walks = SCANNING_LOOKUPS.with(std::cell::Cell::get);
-                        (numbers, walks, sql == by_id && short_way == 1)
-                    })
-                    .join()
-                    .expect("")
+            rt.invalidate_result_cache();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    set_current_connection_id(77);
+                    let recs = rt.exec_params(sql, &[Value::Integer(key)]).result.records;
+                    let nums: Vec<_> = recs.iter().map(|r| r.get("n").cloned()).collect();
+                    let (f, _) = crate::runtime::impl_fast_path::fast_point_lookup_test_counters();
+                    (nums, scans(), sql == by_id && f == 1)
+                })
+                .join()
+                .unwrap()
             })
         };
-        let found = |n: i64| (vec![Some(Value::Integer(n))], 0, true);
-        let found_by_code = |n: i64| (vec![Some(Value::Integer(n))], 0, false);
-        assert_eq!(read(by_id, 1), found(0));
-        let (logged, is_logged) = std::sync::mpsc::channel();
-        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
-        std::thread::scope(|scope| {
-            let runtime = &runtime;
-            let writer = scope.spawn(move || {
-                crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
-                    logged.send(()).expect("");
-                    let _ = may_go_on.recv_timeout(std::time::Duration::from_secs(20));
-                })));
-                runtime.execute_query_with_params(
-                    "UPDATE changed SET n = n + 1 WHERE id = $1",
-                    &[Value::Integer(1)],
-                )
-            });
-            is_logged
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("");
-            assert_eq!(read(by_id, 1), found(0));
-            assert_eq!(read(by_code, 10), found_by_code(0));
-            go_on.send(()).expect("");
-            let updated = writer.join().expect("").expect("");
-            assert_eq!(updated.affected_rows, 1);
+        let exp = |n: i64, fast: bool| (vec![Some(Value::Integer(n))], 0, fast);
+        assert_eq!(read(by_id, 1), exp(0, true));
+        let upd = "UPDATE changed SET n = n + 1 WHERE id = $1";
+        let n = with_paused_fast_update(&rt, upd, 1, || {
+            assert_eq!(read(by_id, 1), exp(0, true));
+            assert_eq!(read(by_code, 10), exp(0, false));
         });
-        assert_eq!(read(by_id, 1), found(1));
-        assert_eq!(read(by_code, 10), found_by_code(1));
+        assert_eq!(n, 1);
+        assert_eq!(read(by_id, 1), exp(1, true));
+        assert_eq!(read(by_code, 10), exp(1, false));
         set_current_connection_id(5);
-        for sql in [
+        rt.run(&[
             "BEGIN",
             "UPDATE changed SET n = 7 WHERE id = 2",
             "DELETE FROM changed WHERE id = 3",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        assert_eq!(read(by_id, 2).0, found(0).0);
-        assert_eq!(read(by_id, 3), found(0));
-        runtime.exec("COMMIT");
-        assert_eq!(read(by_id, 2), found(7));
-        assert_eq!(read(by_id, 3).0, Vec::new());
+        ]);
+        assert_eq!(read(by_id, 2).0, exp(0, true).0);
+        assert_eq!(read(by_id, 3), exp(0, true));
+        rt.exec("COMMIT");
+        assert_eq!(read(by_id, 2), exp(7, true));
+        assert!(read(by_id, 3).0.is_empty());
     }
 
     #[test]
     fn a_read_by_key_beside_a_waiting_write_follows_its_snapshot() {
-        use crate::runtime::mvcc::set_current_connection_id;
-        use std::sync::mpsc::channel;
-        use std::time::Duration;
         const OLD: u64 = 78;
         const NEW: u64 = 77;
         const WRITER: u64 = 5;
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("snapshot.rdb");
-        {
-            let seed = replay_runtime(&path);
-            for sql in [
+        let (_dir, _path, rt) = seed_replay(
+            "snapshot.rdb",
+            &[
                 "CREATE TABLE seen (id INTEGER PRIMARY KEY, code INTEGER, n INTEGER)",
                 "CREATE INDEX seen_code ON seen (code) USING HASH",
                 "INSERT INTO seen (id, code, n) VALUES (1, 10, 0), (2, 20, 0)",
-            ] {
-                seed.execute_query(sql).expect(sql);
-            }
-            seed.flush().expect("");
-        }
-        let runtime = replay_runtime(&path);
-        let run = |connection: u64, sql: &str| {
-            set_current_connection_id(connection);
-            runtime.execute_query(sql).expect(sql);
+            ],
+        );
+        let run = |conn: u64, sql: &str| {
+            set_current_connection_id(conn);
+            rt.exec(sql);
         };
-        let read = |connection: u64, id: i64, code: i64| {
-            set_current_connection_id(connection);
-            runtime.invalidate_result_cache();
-            let [by_id, by_code] = [("id", id), ("code", code)].map(|(column, key)| {
-                let sql = format!("SELECT n FROM seen WHERE {column} = $1");
-                let answer = runtime
-                    .execute_query_with_params(&sql, &[Value::Integer(key)])
-                    .expect(&sql);
-                let rows = answer.result.records.iter();
-                rows.map(|row| row.get("n").cloned()).collect::<Vec<_>>()
+        let read = |conn: u64, id: i64| {
+            set_current_connection_id(conn);
+            rt.invalidate_result_cache();
+            let [by_id, by_code] = [("id", id), ("code", id * 10)].map(|(col, key)| {
+                let sql = format!("SELECT n FROM seen WHERE {col} = $1");
+                let recs = rt.exec_params(&sql, &[Value::Integer(key)]).result.records;
+                recs.iter().map(|r| r.get("n").cloned()).collect::<Vec<_>>()
             });
             assert_eq!(by_id, by_code);
             by_id
         };
         let found = |n: i64| vec![Some(Value::Integer(n))];
-        let nothing: Vec<Option<Value>> = Vec::new();
-        let (logged, is_logged) = channel();
-        let (go_on, may_go_on) = channel::<()>();
-        std::thread::scope(|scope| {
-            let runtime = &runtime;
-            let writer = scope.spawn(move || {
-                crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
-                    logged.send(()).expect("");
-                    let _ = may_go_on.recv_timeout(Duration::from_secs(20));
-                })));
-                runtime.execute_query_with_params(
-                    "UPDATE seen SET n = n + 1 WHERE id = $1",
-                    &[Value::Integer(1)],
-                )
-            });
-            is_logged.recv_timeout(Duration::from_secs(20)).expect("");
+        let none: Vec<Option<Value>> = Vec::new();
+        let upd = "UPDATE seen SET n = n + 1 WHERE id = $1";
+        with_paused_fast_update(&rt, upd, 1, || {
             run(OLD, "BEGIN");
-            assert_eq!(read(OLD, 1, 10), found(0));
-            assert_eq!(read(NEW, 1, 10), found(0));
-            go_on.send(()).expect("");
-            writer.join().expect("").expect("");
+            assert_eq!((read(OLD, 1), read(NEW, 1)), (found(0), found(0)));
         });
-        assert_eq!(read(OLD, 1, 10), found(0));
-        assert_eq!(read(NEW, 1, 10), found(1));
-        for sql in [
+        assert_eq!((read(OLD, 1), read(NEW, 1)), (found(0), found(1)));
+        set_current_connection_id(WRITER);
+        rt.run(&[
             "BEGIN",
             "UPDATE seen SET n = 7 WHERE id = 2",
             "INSERT INTO seen (id, code, n) VALUES (4, 40, 9)",
-        ] {
-            run(WRITER, sql);
+        ]);
+        for r in [OLD, NEW] {
+            assert_eq!((read(r, 2), read(r, 4)), (found(0), none.clone()));
         }
-        for reader in [OLD, NEW] {
-            assert_eq!(read(reader, 2, 20), found(0));
-            assert_eq!(read(reader, 4, 40), nothing);
-        }
-        assert_eq!(read(WRITER, 2, 20), found(7));
-        assert_eq!(read(WRITER, 4, 40), found(9));
+        assert_eq!((read(WRITER, 2), read(WRITER, 4)), (found(7), found(9)));
         run(WRITER, "COMMIT");
-        assert_eq!(read(OLD, 2, 20), found(0));
-        assert_eq!(read(OLD, 4, 40), nothing);
-        assert_eq!(read(NEW, 2, 20), found(7));
-        assert_eq!(read(NEW, 4, 40), found(9));
-
+        assert_eq!((read(OLD, 2), read(OLD, 4)), (found(0), none));
+        assert_eq!((read(NEW, 2), read(NEW, 4)), (found(7), found(9)));
         run(OLD, "COMMIT");
-        for (id, code, n) in [(1, 10, 1), (2, 20, 7), (4, 40, 9)] {
-            assert_eq!(read(OLD, id, code), found(n));
+        for (id, n) in [(1, 1), (2, 7), (4, 9)] {
+            assert_eq!(read(OLD, id), found(n));
         }
     }
 
     #[test]
     fn overlay_memory_is_kept_current_without_recounting() {
         let overlay = OverlayHash::default();
-        let mut state = 0x9e3779b97f4a7c15_u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut s = 0x9e3779b97f4a7c15_u64;
         for step in 0..20_000 {
-            let id = EntityId::new(next() % 512);
-            let key = vec![b'k'; 1 + (next() % 24) as usize];
-            match next() % 4 {
+            let id = EntityId::new(next_u64(&mut s) % 512);
+            let key = vec![b'k'; 1 + (next_u64(&mut s) % 24) as usize];
+            match next_u64(&mut s) % 4 {
                 0 | 1 => overlay.insert(key, id),
                 2 => overlay.remove(id),
                 _ => overlay.require_scan(id),
@@ -3299,7 +2723,6 @@ mod tests {
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         assert!(overlay.memory_bytes() > 0);
     }
-    const LARGE_LOAD_ROWS: u64 = 1_200_000;
 
     #[test]
     fn overlay_keeps_every_row_of_a_large_load() {
@@ -3310,17 +2733,17 @@ mod tests {
         overlay.remove(EntityId::new(1));
         assert!(overlay.is_authoritative());
         for id in [0, 1, LARGE_LOAD_ROWS - 1, LARGE_LOAD_ROWS] {
-            let expected: Vec<EntityId> = (id > 0 && id < LARGE_LOAD_ROWS)
+            let exp: Vec<_> = (id > 0 && id < LARGE_LOAD_ROWS)
                 .then(|| EntityId::new(id + 1))
                 .into_iter()
                 .collect();
-            overlay.with_postings(&id.to_be_bytes(), |ids| assert_eq!(ids, expected));
+            overlay.with_postings(&id.to_be_bytes(), |ids| assert_eq!(ids, exp));
         }
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
-        overlay.retain_deferred(&std::collections::HashSet::from([EntityId::new(2)]));
+        overlay.retain_deferred(&HashSet::from([EntityId::new(2)]));
         assert!(overlay.is_authoritative());
         overlay.with_postings(&1_u64.to_be_bytes(), |ids| {
-            assert_eq!(ids, [EntityId::new(2)]);
+            assert_eq!(ids, [EntityId::new(2)])
         });
         overlay.with_postings(&2_u64.to_be_bytes(), |ids| assert!(ids.is_empty()));
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
@@ -3330,76 +2753,42 @@ mod tests {
 
     #[test]
     fn a_large_load_before_the_first_checkpoint_never_walks_the_collection() {
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("loading.rdb"))
-            .with_memory_budget(1024 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("");
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options)
-        })
-        .expect("");
-        for sql in [
+        let dir = tempfile::tempdir().unwrap();
+        let rt = replay_rt(&dir.path().join("loading.rdb"), 1024);
+        rt.run(&[
             "CREATE TABLE loading (id INTEGER PRIMARY KEY, code TEXT)",
             "CREATE UNIQUE INDEX loading_code ON loading (code) USING HASH",
             "INSERT INTO loading (id, code) VALUES (1, 'a'), (2, 'b')",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
+        ]);
         const BATCH: u64 = 10_000;
         const FIRST: u64 = 1 << 40;
+        let col = ["id".to_string()];
         for batch in 0..LARGE_LOAD_ROWS / BATCH {
-            let numbers = batch * BATCH..(batch + 1) * BATCH;
-            let ids: Vec<EntityId> = numbers.clone().map(|n| EntityId::new(FIRST + n)).collect();
-            let rows: Vec<Vec<reddb_types::Value>> = numbers
-                .map(|n| vec![reddb_types::Value::Integer((FIRST + n) as i64)])
+            let nums = batch * BATCH..(batch + 1) * BATCH;
+            let ids: Vec<_> = nums.clone().map(|n| EntityId::new(FIRST + n)).collect();
+            let rows: Vec<_> = nums
+                .map(|n| vec![Value::Integer((FIRST + n) as i64)])
                 .collect();
-            runtime
-                .index_store_ref()
+            rt.index_store_ref()
                 .hash
-                .paged_overlay_insert_columnar_batch("loading", &ids, &["id".to_string()], &rows);
+                .paged_overlay_insert_columnar_batch("loading", &ids, &col, &rows);
         }
-        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        assert_eq!(rows("SELECT code FROM loading WHERE id = 2"), 1);
-        assert_eq!(rows("SELECT id FROM loading WHERE code = 'absent'"), 0);
-        runtime.exec("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')");
-        for (duplicate, sql) in [
-            (
-                "primary key",
-                "INSERT INTO loading (id, code) VALUES (1, 'e')",
-            ),
-            (
-                "primary key",
-                "INSERT INTO loading (id, code) VALUES (4, 'e')",
-            ),
-            (
-                "unique index",
-                "INSERT INTO loading (id, code) VALUES (5, 'b')",
-            ),
-        ] {
-            assert!(runtime.execute_query(sql).is_err());
-        }
-        assert_eq!(SCANNING_LOOKUPS.with(std::cell::Cell::get), before);
-        assert_eq!(rows("SELECT id FROM loading"), 4);
+        no_scan(|| {
+            rt.n("SELECT code FROM loading WHERE id = 2", 1);
+            rt.n("SELECT id FROM loading WHERE code = 'absent'", 0);
+            rt.exec("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')");
+            for vals in ["(1, 'e')", "(4, 'e')", "(5, 'b')"] {
+                rt.exec_err(&format!("INSERT INTO loading (id, code) VALUES {vals}"));
+            }
+        });
+        rt.n("SELECT id FROM loading", 4);
     }
 
     #[test]
     fn paged_hash_answers_from_the_overlay_before_the_first_publication() {
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("unpublished.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("");
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options)
-        })
-        .expect("");
-        for sql in [
+        let dir = tempfile::tempdir().unwrap();
+        let rt = replay_rt(&dir.path().join("unpublished.rdb"), 64);
+        rt.run(&[
             "CREATE TABLE early (id INTEGER, email TEXT)",
             "CREATE INDEX early_email ON early (email) USING HASH",
             "INSERT INTO early (id, email) VALUES (1, 'a'), (2, 'b')",
@@ -3408,416 +2797,235 @@ mod tests {
             "CREATE INDEX late_email ON late (email) USING HASH",
             "UPDATE early SET email = 'c' WHERE id = 2",
             "DELETE FROM late WHERE id = 1",
-        ] {
-            runtime.execute_query(sql).expect(sql);
-        }
-        for (table, index) in [("early", "early_email"), ("late", "late_email")] {
-            assert!(runtime.index_store_ref().hash.is_paged(table, index));
-        }
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
-        for (sql, expected) in [
-            ("SELECT id FROM early WHERE email = 'a'", 1),
-            ("SELECT id FROM early WHERE email = 'b'", 0),
-            ("SELECT id FROM early WHERE email = 'c'", 1),
-            ("SELECT id FROM late WHERE email = 'a'", 0),
-            ("SELECT id FROM late WHERE email = 'b'", 1),
-        ] {
-            assert_eq!(rows(sql), expected);
-        }
-        assert_eq!(SCANNING_LOOKUPS.with(std::cell::Cell::get), before);
-    }
-
-    const REPLAY_CHILD: &str = "REDDB_HASH_OVERLAY_REPLAY_PATH";
-    const REPLAY_TEST: &str =
-        "runtime::paged_hash_index::tests::rows_replayed_after_a_crash_are_found_by_key";
-
-    fn replay_runtime(path: &std::path::Path) -> RedDBRuntime {
-        replay_runtime_with(path, 64)
-    }
-
-    fn replay_runtime_with(path: &std::path::Path, budget_mib: u64) -> RedDBRuntime {
-        let options = RedDBOptions::persistent(path)
-            .with_memory_budget(budget_mib * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("");
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options)
-        })
-        .expect("")
+        ]);
+        assert_paged(&rt, "early", "early_email");
+        assert_paged(&rt, "late", "late_email");
+        no_scan(|| {
+            for (t, k, n) in [
+                ("early", "a", 1),
+                ("early", "b", 0),
+                ("early", "c", 1),
+                ("late", "a", 0),
+                ("late", "b", 1),
+            ] {
+                rt.n(&format!("SELECT id FROM {t} WHERE email = '{k}'"), n);
+            }
+        });
     }
 
     #[test]
     fn rows_replayed_after_a_crash_are_found_by_key() {
-        if let Some(path) = std::env::var_os(REPLAY_CHILD) {
-            let runtime = replay_runtime(std::path::Path::new(&path));
-            for sql in [
+        const ENV: &str = "REDDB_HASH_OVERLAY_REPLAY_PATH";
+        maybe_run_child(ENV, |path| {
+            replay_rt(path, 64).run(&[
                 "INSERT INTO replayed (id, email, v) VALUES ('fresh', 'fresh@x', 'new')",
                 "UPDATE replayed SET v = 'changed' WHERE id = 'b'",
                 "DELETE FROM replayed WHERE id = 'c'",
-            ] {
-                runtime.execute_query(sql).expect(sql);
-            }
-            std::process::exit(0);
-        }
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("replay.rdb");
-        {
-            let seed = replay_runtime(&path);
-            for sql in [
+            ]);
+        });
+        let (_dir, rt) = crash_replay(
+            ENV,
+            "rows_replayed_after_a_crash_are_found_by_key",
+            "replay.rdb",
+            &[
                 "CREATE TABLE replayed (id TEXT PRIMARY KEY, email TEXT, v TEXT)",
                 "CREATE UNIQUE INDEX replayed_email ON replayed (email) USING HASH",
-                "INSERT INTO replayed (id, email, v) VALUES \
-                 ('a', 'a@x', '1'), ('b', 'b@x', '2'), ('c', 'c@x', '3')",
-            ] {
-                seed.execute_query(sql).expect(sql);
-            }
-            seed.flush().expect("");
-        }
-        let status = std::process::Command::new(std::env::current_exe().expect(""))
-            .args(["--exact", REPLAY_TEST, "--nocapture"])
-            .env(REPLAY_CHILD, &path)
-            .status()
-            .expect("");
-        assert!(status.success());
-
-        let runtime = replay_runtime(&path);
-        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        assert_eq!(rows("SELECT v FROM replayed WHERE id = 'fresh'"), 1);
-        assert_eq!(rows("SELECT v FROM replayed WHERE id = 'c'"), 0);
-        assert_eq!(
-            affected("UPDATE replayed SET v = 'touched' WHERE id = 'fresh'"),
-            1
+                "INSERT INTO replayed (id, email, v) VALUES ('a', 'a@x', '1'), ('b', 'b@x', '2'), ('c', 'c@x', '3')",
+            ],
         );
-        assert_eq!(
-            affected("UPDATE replayed SET v = 'again' WHERE id = 'b'"),
-            1
-        );
-        assert!(runtime
-            .execute_query("INSERT INTO replayed (id, email, v) VALUES ('other', 'fresh@x', 'dup')")
-            .is_err());
-        assert_eq!(affected("DELETE FROM replayed WHERE id = 'fresh'"), 1);
-        assert_eq!(rows("SELECT v FROM replayed WHERE id = 'fresh'"), 0);
-        assert_eq!(rows("SELECT id FROM replayed"), 2);
+        let q = |id, n| rt.n(&format!("SELECT v FROM replayed WHERE id = '{id}'"), n);
+        q("fresh", 1);
+        q("c", 0);
+        rt.aff("UPDATE replayed SET v = 'touched' WHERE id = 'fresh'", 1);
+        rt.aff("UPDATE replayed SET v = 'again' WHERE id = 'b'", 1);
+        rt.exec_err("INSERT INTO replayed (id, email, v) VALUES ('other', 'fresh@x', 'dup')");
+        rt.aff("DELETE FROM replayed WHERE id = 'fresh'", 1);
+        q("fresh", 0);
+        rt.n("SELECT id FROM replayed", 2);
     }
-
-    const UNPUBLISHED_REPLAY_CHILD: &str = "REDDB_HASH_UNPUBLISHED_REPLAY_PATH";
-    const UNPUBLISHED_REPLAY_TEST: &str =
-        "runtime::paged_hash_index::tests::a_table_that_crashed_before_its_first_checkpoint_is_read_by_key_without_a_scan";
 
     #[test]
     fn a_table_that_crashed_before_its_first_checkpoint_is_read_by_key_without_a_scan() {
-        if let Some(path) = std::env::var_os(UNPUBLISHED_REPLAY_CHILD) {
-            let runtime = replay_runtime(std::path::Path::new(&path));
-            for sql in [
+        const ENV: &str = "REDDB_HASH_UNPUBLISHED_REPLAY_PATH";
+        maybe_run_child(ENV, |path| {
+            replay_rt(path, 64).run(&[
                 "CREATE TABLE loaded (id TEXT PRIMARY KEY, email TEXT, v TEXT)",
                 "CREATE UNIQUE INDEX loaded_email ON loaded (email) USING HASH",
-                "INSERT INTO loaded (id, email, v) VALUES \
-                 ('a', 'a@x', '1'), ('b', 'b@x', '2'), ('c', 'c@x', '3')",
-            ] {
-                runtime.execute_query(sql).expect(sql);
-            }
-            std::process::exit(0);
-        }
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("unpublished-replay.rdb");
-        drop(replay_runtime(&path));
-        let status = std::process::Command::new(std::env::current_exe().expect(""))
-            .args(["--exact", UNPUBLISHED_REPLAY_TEST, "--nocapture"])
-            .env(UNPUBLISHED_REPLAY_CHILD, &path)
-            .status()
-            .expect("");
-        assert!(status.success());
-
-        let runtime = replay_runtime(&path);
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
-        assert_eq!(rows("SELECT v FROM loaded WHERE id = 'b'"), 1);
-        assert_eq!(rows("SELECT v FROM loaded WHERE id = 'absent'"), 0);
-        assert_eq!(rows("SELECT v FROM loaded WHERE email = 'c@x'"), 1);
-        runtime.exec("INSERT INTO loaded (id, email, v) VALUES ('d', 'd@x', '4')");
-        assert!(runtime
-            .execute_query("INSERT INTO loaded (id, email, v) VALUES ('a', 'e@x', '5')")
-            .is_err());
-        assert!(runtime
-            .execute_query("INSERT INTO loaded (id, email, v) VALUES ('f', 'b@x', '6')")
-            .is_err());
-        assert_eq!(SCANNING_LOOKUPS.with(std::cell::Cell::get), before);
-        assert_eq!(rows("SELECT id FROM loaded"), 4);
+                "INSERT INTO loaded (id, email, v) VALUES ('a', 'a@x', '1'), ('b', 'b@x', '2'), ('c', 'c@x', '3')",
+            ]);
+        });
+        let (_dir, rt) = crash_replay(
+            ENV,
+            "a_table_that_crashed_before_its_first_checkpoint_is_read_by_key_without_a_scan",
+            "unpublished-replay.rdb",
+            &[],
+        );
+        no_scan(|| {
+            let q = |w, n| rt.n(&format!("SELECT v FROM loaded WHERE {w}"), n);
+            q("id = 'b'", 1);
+            q("id = 'absent'", 0);
+            q("email = 'c@x'", 1);
+            rt.exec("INSERT INTO loaded (id, email, v) VALUES ('d', 'd@x', '4')");
+            rt.exec_err("INSERT INTO loaded (id, email, v) VALUES ('a', 'e@x', '5')");
+            rt.exec_err("INSERT INTO loaded (id, email, v) VALUES ('f', 'b@x', '6')");
+        });
+        rt.n("SELECT id FROM loaded", 4);
     }
-
-    const LONG_REPLAY_CHILD: &str = "REDDB_HASH_LONG_REPLAY_PATH";
-    const LONG_REPLAY_TEST: &str =
-        "runtime::paged_hash_index::tests::a_replay_that_saves_in_the_middle_leaves_usable_indexes";
 
     #[test]
     fn a_replay_that_saves_in_the_middle_leaves_usable_indexes() {
+        const ENV: &str = "REDDB_HASH_LONG_REPLAY_PATH";
         const ROWS: usize = 2_000;
-        if let Some(path) = std::env::var_os(LONG_REPLAY_CHILD) {
-            let runtime = replay_runtime_with(std::path::Path::new(&path), 1024);
-            runtime.exec("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)");
+        maybe_run_child(ENV, |path| {
+            let rt = replay_rt(path, 1024);
+            rt.exec("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)");
             let note = "x".repeat(8 * 1024);
-            for first in (0..ROWS).step_by(100) {
-                let rows: Vec<_> = (first..first + 100)
-                    .map(|id| format!("({id}, '{note}')"))
-                    .collect();
-                runtime.exec(&format!(
-                    "INSERT INTO long_replay (id, note) VALUES {}",
-                    rows.join(",")
-                ));
+            rt.chunks("INSERT INTO long_replay (id, note)", ROWS, |id| {
+                format!("({id}, '{note}')")
+            });
+        });
+        let (_dir, rt) = crash_replay(
+            ENV,
+            "a_replay_that_saves_in_the_middle_leaves_usable_indexes",
+            "long-replay.rdb",
+            &[],
+        );
+        assert!(rt.db().store().replay_checkpoint_flushes() > 0);
+        no_scan(|| {
+            for id in [0, ROWS / 2, ROWS - 1] {
+                let q = format!("SELECT id FROM long_replay WHERE id = {id}");
+                let dup = format!("INSERT INTO long_replay (id, note) VALUES ({id}, 'twice')");
+                rt.n(&q, 1);
+                rt.exec_err(&dup);
             }
-            std::process::exit(0);
-        }
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("long-replay.rdb");
-        drop(replay_runtime(&path));
-        let status = std::process::Command::new(std::env::current_exe().expect(""))
-            .args(["--exact", LONG_REPLAY_TEST, "--nocapture"])
-            .env(LONG_REPLAY_CHILD, &path)
-            .status()
-            .expect("");
-        assert!(status.success());
-
-        let runtime = replay_runtime(&path);
-        assert!(runtime.db().store().replay_checkpoint_flushes() > 0);
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
-        for id in [0, ROWS / 2, ROWS - 1] {
-            assert_eq!(
-                rows(&format!("SELECT id FROM long_replay WHERE id = {id}")),
-                1
-            );
-            assert!(runtime
-                .execute_query(&format!(
-                    "INSERT INTO long_replay (id, note) VALUES ({id}, 'twice')"
-                ))
-                .is_err());
-        }
-        runtime.exec(&format!(
-            "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
-        ));
-        assert_eq!(SCANNING_LOOKUPS.with(std::cell::Cell::get), before);
-        assert_eq!(rows("SELECT id FROM long_replay"), ROWS + 1);
+            let ins = format!("INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')");
+            rt.exec(&ins);
+        });
+        rt.n("SELECT id FROM long_replay", ROWS + 1);
     }
-
-    const RANGE_REPLAY_CHILD: &str = "REDDB_RANGE_OVERLAY_REPLAY_PATH";
-    const RANGE_REPLAY_TEST: &str =
-        "runtime::paged_hash_index::tests::rows_replayed_after_a_crash_are_found_by_range";
 
     #[test]
     fn rows_replayed_after_a_crash_are_found_by_range() {
-        if let Some(path) = std::env::var_os(RANGE_REPLAY_CHILD) {
-            let runtime = replay_runtime(std::path::Path::new(&path));
-            for sql in [
+        const ENV: &str = "REDDB_RANGE_OVERLAY_REPLAY_PATH";
+        maybe_run_child(ENV, |path| {
+            let rt = replay_rt(path, 64);
+            rt.run(&[
                 "INSERT INTO ranged (id, score) VALUES ('fresh', 15)",
                 "UPDATE ranged SET score = 25 WHERE id = 'b'",
                 "DELETE FROM ranged WHERE id = 'c'",
-            ] {
-                runtime.execute_query(sql).expect(sql);
-            }
-            let store = runtime.db().store();
+            ]);
+            let store = rt.db().store();
             let mut retired = Vec::new();
             store
                 .get_collection("ranged")
-                .expect("")
-                .for_each_entity(|entity| {
-                    if entity.xmax != 0 {
-                        retired.push(entity.id);
+                .unwrap()
+                .for_each_entity(|e| {
+                    if e.xmax != 0 {
+                        retired.push(e.id);
                     }
                     true
                 });
-            let removed = store.delete_batch("ranged", &retired).expect("");
-            assert_eq!(removed.len(), 2);
-            std::process::exit(0);
-        }
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("replay.rdb");
-        {
-            let seed = replay_runtime(&path);
-            for sql in [
+            assert_eq!(store.delete_batch("ranged", &retired).unwrap().len(), 2);
+        });
+        let (_dir, rt) = crash_replay(
+            ENV,
+            "rows_replayed_after_a_crash_are_found_by_range",
+            "replay.rdb",
+            &[
                 "CREATE TABLE ranged (id TEXT PRIMARY KEY, score INTEGER)",
                 "CREATE INDEX ranged_score ON ranged (score) USING BTREE",
                 "INSERT INTO ranged (id, score) VALUES ('a', 10), ('b', 20), ('c', 30)",
-            ] {
-                seed.execute_query(sql).expect(sql);
-            }
-            seed.flush().expect("");
-        }
-        let status = std::process::Command::new(std::env::current_exe().expect(""))
-            .args(["--exact", RANGE_REPLAY_TEST, "--nocapture"])
-            .env(RANGE_REPLAY_CHILD, &path)
-            .status()
-            .expect("");
-        assert!(status.success());
-
-        let runtime = replay_runtime(&path);
-        let ids = |sql: &str| {
-            let mut ids: Vec<String> = runtime
-                .execute_query(sql)
-                .expect(sql)
-                .result
-                .records
-                .iter()
-                .filter_map(|record| match record.get("id") {
-                    Some(Value::Text(id)) => Some(id.to_string()),
-                    _ => None,
-                })
-                .collect();
-            ids.sort();
-            ids
+            ],
+        );
+        let ids = |sql: &str| sorted_col(&rt, sql, "id");
+        let bw = |lo, hi| {
+            let q = format!("SELECT id FROM ranged WHERE score BETWEEN {lo} AND {hi}");
+            ids(&q)
         };
         assert_eq!(ids("SELECT id FROM ranged"), ["a", "b", "fresh"]);
-        assert_eq!(
-            ids("SELECT id FROM ranged WHERE score BETWEEN 11 AND 19"),
-            ["fresh"]
-        );
-        assert_eq!(
-            ids("SELECT id FROM ranged WHERE score BETWEEN 21 AND 29"),
-            ["b"]
-        );
-        assert!(ids("SELECT id FROM ranged WHERE score BETWEEN 19 AND 21").is_empty());
-        assert!(ids("SELECT id FROM ranged WHERE score BETWEEN 29 AND 31").is_empty());
-        let below = reddb_rql::ast::Filter::Compare {
-            field: reddb_rql::ast::FieldRef::column("ranged", "score"),
-            op: reddb_rql::ast::CompareOp::Lt,
+        assert_eq!(bw(11, 19), ["fresh"]);
+        assert_eq!(bw(21, 29), ["b"]);
+        assert!(bw(19, 21).is_empty() && bw(29, 31).is_empty());
+        let below = Filter::Compare {
+            field: FieldRef::column("ranged", "score"),
+            op: CompareOp::Lt,
             value: Value::Integer(100),
         };
-        assert_eq!(
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("ranged", &below)
-                .expect("")
-                .map(|candidates| candidates.len()),
-            Some(3)
-        );
-        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
-        assert_eq!(ids("SELECT id FROM ranged WHERE id = 'b'"), ["b"]);
-        assert!(ids("SELECT id FROM ranged WHERE id = 'c'").is_empty());
-        assert_eq!(SCANNING_LOOKUPS.with(std::cell::Cell::get), before);
+        btree_hits(&rt, "ranged", &below, 3);
+        no_scan(|| {
+            assert_eq!(ids("SELECT id FROM ranged WHERE id = 'b'"), ["b"]);
+            assert!(ids("SELECT id FROM ranged WHERE id = 'c'").is_empty());
+        });
     }
 
     #[test]
     fn indexes_keep_answering_after_a_column_is_declared() {
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("declared.rdb");
-        {
-            let seed = replay_runtime(&path);
-            for sql in [
+        let (_dir, path, rt) = seed_replay(
+            "declared.rdb",
+            &[
                 "CREATE TABLE declared (id TEXT PRIMARY KEY, email TEXT, score INTEGER)",
                 "CREATE INDEX declared_email ON declared (email) USING HASH",
                 "CREATE INDEX declared_score ON declared (score) USING BTREE",
-                "INSERT INTO declared (id, email, score) VALUES \
-                 ('a', 'a@x', 10), ('b', 'b@x', 20), ('c', 'c@x', 30)",
+                "INSERT INTO declared (id, email, score) VALUES ('a', 'a@x', 10), ('b', 'b@x', 20), ('c', 'c@x', 30)",
                 "INSERT INTO legacy (id, v) VALUES ('k1', '1'), ('k2', '2'), ('k3', '3')",
                 "CREATE INDEX idx_id ON legacy (id) USING HASH",
-            ] {
-                seed.execute_query(sql).expect(sql);
-            }
-            seed.flush().expect("");
-        }
-        replay_runtime(&path).flush().expect("");
-        {
-            let runtime = replay_runtime(&path);
-            for sql in [
-                "ALTER TABLE declared ADD COLUMN note TEXT",
-                "ALTER TABLE legacy ADD COLUMN id TEXT",
-                "INSERT INTO declared (id, email, score, note) VALUES ('d', 'd@x', 25, 'new')",
-                "INSERT INTO legacy (id, v) VALUES ('k4', '4')",
-            ] {
-                runtime.execute_query(sql).expect(sql);
-            }
-        }
-
-        let runtime = replay_runtime(&path);
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        let scans = || SCANNING_LOOKUPS.with(std::cell::Cell::get);
-        let before = scans();
-        assert_eq!(rows("SELECT id FROM declared WHERE email = 'b@x'"), 1);
-        assert_eq!(rows("SELECT id FROM declared WHERE email = 'd@x'"), 1);
-        assert_eq!(rows("SELECT id FROM declared WHERE email = 'nobody@x'"), 0);
-        assert_eq!(rows("SELECT v FROM legacy WHERE id = 'k2'"), 1);
-        assert_eq!(rows("SELECT v FROM legacy WHERE id = 'k4'"), 1);
-        assert_eq!(rows("SELECT v FROM legacy WHERE id = 'k9'"), 0);
-        assert_eq!(scans(), before);
-        let range = reddb_rql::ast::Filter::Between {
-            field: reddb_rql::ast::FieldRef::column("declared", "score"),
+            ],
+        );
+        rt.flush().unwrap();
+        drop(rt);
+        replay_rt(&path, 64).run(&[
+            "ALTER TABLE declared ADD COLUMN note TEXT",
+            "ALTER TABLE legacy ADD COLUMN id TEXT",
+            "INSERT INTO declared (id, email, score, note) VALUES ('d', 'd@x', 25, 'new')",
+            "INSERT INTO legacy (id, v) VALUES ('k4', '4')",
+        ]);
+        let rt = replay_rt(&path, 64);
+        let check = |rt: &RedDBRuntime, em: &[(&str, usize)], leg: &[(&str, usize)]| {
+            no_scan(|| {
+                for &(e, n) in em {
+                    rt.n(&format!("SELECT id FROM declared WHERE email = '{e}'"), n);
+                }
+                for &(k, n) in leg {
+                    rt.n(&format!("SELECT v FROM legacy WHERE id = '{k}'"), n);
+                }
+            });
+        };
+        let em = [("b@x", 1), ("d@x", 1), ("nobody@x", 0)];
+        let leg = [("k2", 1), ("k4", 1), ("k9", 0)];
+        check(&rt, &em, &leg);
+        let range = Filter::Between {
+            field: FieldRef::column("declared", "score"),
             low: Value::Integer(15),
             high: Value::Integer(26),
         };
-        assert_eq!(
-            runtime
-                .index_store_ref()
-                .paged_btree_lookup("declared", &range)
-                .expect("")
-                .map(|candidates| candidates.len()),
-            Some(2)
-        );
-        runtime.flush().expect("");
-        drop(runtime);
-        let runtime = replay_runtime(&path);
-        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
-        let before = scans();
-        assert_eq!(rows("SELECT id FROM declared WHERE email = 'd@x'"), 1);
-        assert_eq!(rows("SELECT v FROM legacy WHERE id = 'k4'"), 1);
-        assert_eq!(scans(), before);
+        btree_hits(&rt, "declared", &range, 2);
+        rt.flush().unwrap();
+        drop(rt);
+        check(&replay_rt(&path, 64), &[("d@x", 1)], &[("k4", 1)]);
     }
 
     #[test]
     fn select_of_an_absent_key_does_not_walk_the_collection() {
         const ROWS: usize = 8_000;
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("absent.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("");
-        seed.exec("CREATE TABLE ledger (id TEXT PRIMARY KEY, code TEXT, payload TEXT)");
-        let mut state = 0x4d595df4d0f33173_u64;
-        let mut payload = || {
-            (0..2000)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    char::from(b'a' + (state % 26) as u8)
-                })
-                .collect::<String>()
-        };
-        for batch in 0..ROWS / 100 {
-            let rows = (0..100)
-                .map(|row| {
-                    let row = batch * 100 + row;
-                    format!("('{row}', '{row}', '{}')", payload())
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            seed.exec(&format!(
-                "INSERT INTO ledger (id, code, payload) VALUES {rows}"
-            ));
-        }
-        seed.flush().expect("");
-        drop(seed);
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options.with_memory_budget(16 * 1024 * 1024))
-        })
-        .expect("");
-        let pager = Arc::clone(runtime.db().store().pager().expect(""));
+        let (_dir, rt) = seed_cold_16m("absent.rdb", |seed| {
+            seed.exec("CREATE TABLE ledger (id TEXT PRIMARY KEY, code TEXT, payload TEXT)");
+            let mut s = 0x4d595df4d0f33173_u64;
+            seed.chunks("INSERT INTO ledger (id, code, payload)", ROWS, |id| {
+                let p: String = (0..2000)
+                    .map(|_| char::from(b'a' + (next_u64(&mut s) % 26) as u8))
+                    .collect();
+                format!("('{id}', '{id}', '{p}')")
+            });
+        });
+        let pager = Arc::clone(rt.db().store().pager().unwrap());
         let loads = |sql: &str| {
             let before = pager.cache_stats().misses;
-            let rows = runtime.execute_query(sql).expect(sql).result.records.len();
-            (rows, pager.cache_stats().misses - before)
+            (rt.rows(sql).len(), pager.cache_stats().misses - before)
         };
-        let (rows, absent) = loads("SELECT id FROM ledger WHERE id = 'never-inserted'");
-        assert_eq!(rows, 0);
-        let (rows, walked) = loads("SELECT id FROM ledger WHERE code = 'never-inserted'");
-        assert_eq!(rows, 0);
-        assert!(walked > 200);
-        assert!(absent < 32);
+        let (r1, absent) = loads("SELECT id FROM ledger WHERE id = 'never-inserted'");
+        let (r2, walked) = loads("SELECT id FROM ledger WHERE code = 'never-inserted'");
+        assert_eq!((r1, r2), (0, 0));
+        assert!(walked > 200 && absent < 32);
         assert_eq!(loads("SELECT id FROM ledger WHERE id = '4321'").0, 1);
         assert_eq!(
             loads("SELECT id FROM ledger WHERE id = 4321").0,
@@ -3828,514 +3036,275 @@ mod tests {
     #[test]
     fn cold_scan_does_not_wait_for_a_checkpoint_appending_to_its_base() {
         const ROWS: usize = 10_000;
-        let directory = tempfile::tempdir().expect("");
-        let options = RedDBOptions::persistent(directory.path().join("wide.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("");
-        seed.exec("CREATE TABLE wide (seq INTEGER, payload TEXT)");
-        let payload = "x".repeat(2000);
-        for batch in 0..ROWS / 100 {
-            let rows = (0..100)
-                .map(|row| format!("({}, '{payload}')", batch * 100 + row))
-                .collect::<Vec<_>>()
-                .join(",");
-            seed.exec(&format!("INSERT INTO wide (seq, payload) VALUES {rows}"));
-        }
-        seed.flush().expect("");
-        drop(seed);
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options.with_memory_budget(16 * 1024 * 1024))
-        })
-        .expect("");
-        runtime.exec("INSERT INTO wide (seq, payload) VALUES (10000, 'new')");
-        let store = runtime.db().store();
-        let pager = Arc::clone(store.pager().expect(""));
-        let manager = store.get_collection("wide").expect("");
+        let (_dir, rt) = seed_cold_16m("wide.rdb", |seed| {
+            seed.exec("CREATE TABLE wide (seq INTEGER, payload TEXT)");
+            let payload = "x".repeat(2000);
+            seed.chunks("INSERT INTO wide (seq, payload)", ROWS, |id| {
+                format!("({id}, '{payload}')")
+            });
+        });
+        rt.exec("INSERT INTO wide (seq, payload) VALUES (10000, 'new')");
+        let store = rt.db().store();
+        let (pager, mgr) = (
+            Arc::clone(store.pager().unwrap()),
+            store.get_collection("wide").unwrap(),
+        );
         let epoch = pager.lock_ownership_mutations();
-        let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (scan_ended, scan_done) = std::sync::mpsc::channel();
-        let reader = {
-            let scanned = Arc::clone(&scanned);
-            std::thread::spawn(move || {
-                let result = manager
-                    .try_for_each_entity(usize::MAX, |_| {
-                        scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        true
-                    })
-                    .map_err(|error| error.to_string());
-                scan_ended.send(()).expect("");
-                result
-            })
-        };
-        scan_done
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("");
-        assert_eq!(scanned.load(std::sync::atomic::Ordering::Relaxed), ROWS + 1);
-        let (checkpointed, checkpoint_done) = std::sync::mpsc::channel();
-        let checkpoint = {
-            let runtime = runtime.clone();
-            std::thread::spawn(move || {
-                let result = runtime.flush().map_err(|error| error.to_string());
-                checkpointed.send(result).expect("");
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let scanned = Arc::new(AtomicUsize::new(0));
+        let ((scan_ended, scan_done), (cp_tx, cp_rx)) = (channel(), channel());
+        let sc = Arc::clone(&scanned);
+        let reader = std::thread::spawn(move || {
+            let res = mgr.try_for_each_entity(usize::MAX, |_| {
+                sc.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+            scan_ended.send(()).unwrap();
+            res.map_err(|e| e.to_string())
+        });
+        recv(&scan_done, 60);
+        assert_eq!(scanned.load(Ordering::Relaxed), ROWS + 1);
+        let r_cp = rt.clone();
+        let cp = std::thread::spawn(move || {
+            cp_tx.send(r_cp.flush().map_err(|e| e.to_string())).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(300));
         drop(epoch);
-        checkpoint_done
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("")
-            .expect("");
-        checkpoint.join().expect("");
-        reader.join().expect("").expect("");
-        assert_eq!(scanned.load(std::sync::atomic::Ordering::Relaxed), ROWS + 1);
+        recv(&cp_rx, 60).unwrap();
+        cp.join().unwrap();
+        reader.join().unwrap().unwrap();
+        assert_eq!(scanned.load(Ordering::Relaxed), ROWS + 1);
     }
 
     #[test]
     fn cold_read_does_not_deadlock_with_a_publication_sealing_its_tree() {
-        let (_directory, runtime) = fixture();
-        let store = runtime.db().store();
-        let pager = Arc::clone(store.pager().expect(""));
-        let manager = store.get_collection("hash_rows").expect("");
-        let (reading, reader_started) = std::sync::mpsc::channel();
-        let (published, publication_done) = std::sync::mpsc::channel();
-        let (store, pager, manager) = (&store, &pager, &manager);
+        let (_dir, rt) = fixture();
+        let store = rt.db().store();
+        let pager = Arc::clone(store.pager().unwrap());
+        let mgr = store.get_collection("hash_rows").unwrap();
+        let ((reading, reader_started), (published, pub_done)) = (channel(), channel());
+        let (store, pager, mgr) = (&store, &pager, &mgr);
         std::thread::scope(|scope| {
             let publication = scope.spawn(move || {
                 let _fence = store.vault_publication_lock.lock();
                 let _epoch = pager.lock_ownership_mutations();
-                reader_started.recv().expect("");
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                let result = store
-                    .flush_paged_registry()
-                    .map_err(|error| error.to_string());
-                published.send(result).expect("");
+                reader_started.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                let res = store.flush_paged_registry().map_err(|e| e.to_string());
+                published.send(res).unwrap();
             });
             let reader = scope.spawn(move || {
-                reading.send(()).expect("");
+                reading.send(()).unwrap();
                 let mut rows = 0;
-                manager
-                    .try_for_each_entity(usize::MAX, |_| {
-                        rows += 1;
-                        true
-                    })
-                    .map(|()| rows)
-                    .map_err(|error| error.to_string())
+                let res = mgr.try_for_each_entity(usize::MAX, |_| {
+                    rows += 1;
+                    true
+                });
+                res.map(|()| rows).map_err(|e| e.to_string())
             });
-            publication_done
-                .recv_timeout(std::time::Duration::from_secs(30))
-                .expect("")
-                .expect("");
-            publication.join().expect("");
-            assert_eq!(reader.join().expect("").expect(""), 2);
+            recv(&pub_done, 30).unwrap();
+            publication.join().unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), 2);
         });
     }
 
     #[test]
     fn paged_hash_candidates_retain_admission_until_iterator_is_dropped() {
-        let (_directory, runtime) = fixture();
-        let accounting = runtime.memory_accounting();
-        let before = accounting.used_bytes(MemoryPool::QueryBuffers);
-        let ids = lookup(&runtime, "alpha");
-        let retained = accounting.used_bytes(MemoryPool::QueryBuffers);
+        let (_dir, rt) = fixture();
+        let acct = rt.memory_accounting();
+        let before = acct.used_bytes(MemoryPool::QueryBuffers);
+        let ids = rt.lk("alpha");
+        let retained = acct.used_bytes(MemoryPool::QueryBuffers);
         assert!(retained > before);
-        let mut iterator = ids.into_iter();
-        assert!(iterator.next().is_some());
-        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), retained);
-        drop(iterator);
-        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
-        drop(runtime.try_reserve_query_buffer(0).expect(""));
-        let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
-        let held = runtime
-            .try_reserve_query_buffer((available - 16 * 1024) as usize)
-            .expect("");
-        let error = runtime
-            .index_store_ref()
-            .hash
-            .lookup_owned("hash_rows", "by_email", b"alpha")
-            .expect_err("deny before allocating");
-        assert!(error.to_string().contains("workspace exceeds"));
+        let mut iter = ids.into_iter();
+        assert!(iter.next().is_some());
+        assert_eq!(acct.used_bytes(MemoryPool::QueryBuffers), retained);
+        drop(iter);
+        assert_eq!(acct.used_bytes(MemoryPool::QueryBuffers), before);
+        drop(rt.try_reserve_query_buffer(0).unwrap());
+        let avail = acct.budget().resolved_bytes - acct.total_used_bytes();
+        let held = rt
+            .try_reserve_query_buffer((avail - 16 * 1024) as usize)
+            .unwrap();
+        let err = rt.lk_res("alpha").unwrap_err().to_string();
+        assert!(err.contains("workspace exceeds"));
         drop(held);
-        assert_eq!(lookup(&runtime, "alpha").len(), 1);
+        assert_eq!(rt.lk("alpha").len(), 1);
     }
 
     #[test]
     fn paged_hash_digest_collisions_recheck_full_keys() {
-        let (_directory, runtime) = fixture();
-        let store = runtime.db().store();
-        let projection = Arc::new(HashProjection {
+        let (_dir, rt) = fixture();
+        let store = rt.db().store();
+        let proj = Arc::new(HashProjection {
             uuid_columns: Arc::default(),
             columns: vec!["email".into()],
             key_order: Vec::new(),
             key_bytes_max: 4 * 1024 * 1024,
-            schema: store.get_collection("hash_rows").expect("").column_schema(),
+            schema: store.get_collection("hash_rows").unwrap().column_schema(),
             is_document: false,
             forced_digest: Some([7; 32]),
         });
-        let identity = SecondaryIndexIdentity {
+        let id = SecondaryIndexIdentity {
             codec_version: 1,
             definition: [9; 32],
         };
         store.unregister_secondary_index("hash_rows", "by_email");
         store
-            .register_secondary_index(
-                "hash_rows",
-                "by_email",
-                identity.clone(),
-                projection.clone(),
-            )
-            .expect("");
-        store.persist().expect("");
-        runtime.index_store_ref().hash.install_paged(
-            "hash_rows",
-            "by_email",
-            Arc::new(RuntimeHashIndex {
-                runtime: Arc::downgrade(&runtime.inner),
-                collection: "hash_rows".into(),
-                name: "by_email".into(),
-                identity,
-                projection,
-                join_index: None,
-                retired: parking_lot::RwLock::new(std::collections::HashSet::new()),
-                retired_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
-                overlay: OverlayHash::default(),
-                generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
-                cached_secondary: SecondaryCacheRwLock::new(None),
-            }),
+            .register_secondary_index("hash_rows", "by_email", id.clone(), proj.clone())
+            .unwrap();
+        store.persist().unwrap();
+        let idx = RuntimeHashIndex::new(
+            Arc::downgrade(&rt.inner),
+            "hash_rows".into(),
+            "by_email".into(),
+            id,
+            proj,
+            None,
+            HashSet::new(),
+            OverlayHash::default(),
         );
-        assert_eq!(lookup(&runtime, "alpha").len(), 1);
-        assert_eq!(lookup(&runtime, "beta").len(), 1);
-        assert_ne!(lookup(&runtime, "alpha")[0], lookup(&runtime, "beta")[0]);
-        assert!(lookup(&runtime, "absent").is_empty());
+        rt.index_store_ref()
+            .hash
+            .install_paged("hash_rows", "by_email", Arc::new(idx));
+        let (a, b) = (rt.lk("alpha"), rt.lk("beta"));
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_ne!(a[0], b[0]);
+        assert!(rt.lk("absent").is_empty());
     }
 
     #[test]
     fn paged_hash_page_errors_reach_select_update_delete_and_unique_admission() {
-        use crate::storage::engine::{Page, PageType};
-        let (directory, runtime) = fixture();
-        let store = runtime.db().store();
-        let schema = store.get_collection("hash_rows").expect("").column_schema();
-        let identity = projection_identity(
-            &["email".into()],
-            schema.as_deref().map(Vec::as_slice),
-            false,
-            &[],
-            &[],
-            false,
-        );
-        let identity = key_order::identity(&identity, &[key_order::KeyOrder::Text]);
-        let native = store
-            .secondary_index("hash_rows", "by_email", &identity)
-            .expect("");
-        let pager = store.pager().expect("");
-        let root = native.root_page_id();
-        let original = pager.read_page(root).expect("");
+        let (dir, rt) = fixture();
+        let store = rt.db().store();
+        let schema = store.get_collection("hash_rows").unwrap().column_schema();
+        let s = schema.as_deref().map(Vec::as_slice);
+        let base = projection_identity(&["email".into()], s, false, &[], &[], false);
+        let id = key_order::identity(&base, &[key_order::KeyOrder::Text]);
+        let native = store.secondary_index("hash_rows", "by_email", &id).unwrap();
+        let (pager, root) = (store.pager().unwrap(), native.root_page_id());
+        let original = pager.read_page(root).unwrap();
         pager
             .write_page(root, Page::new(PageType::Overflow, root))
-            .expect("");
-        let read = "SELECT id FROM hash_rows WHERE email = 'alpha'";
+            .unwrap();
         for sql in [
-            read,
+            "SELECT id FROM hash_rows WHERE email = 'alpha'",
             "UPDATE hash_rows SET email = 'changed' WHERE email = 'alpha'",
             "DELETE FROM hash_rows WHERE email = 'alpha'",
             "INSERT INTO hash_rows (id, email) VALUES (3, 'alpha')",
         ] {
-            let error = runtime.execute_query(sql).err().expect("");
-            assert!(error.to_string().contains("hash index read failed"));
+            let err = rt.exec_err(sql).to_string();
+            assert!(err.contains("hash index read failed"));
         }
-        pager.write_page(root, original).expect("");
-        drop(native);
-        drop(store);
-        drop(runtime);
-        let reopened = replay_runtime(&directory.path().join("hash.rdb"));
-        assert_eq!(lookup(&reopened, "alpha").len(), 1);
+        pager.write_page(root, original).unwrap();
+        drop((native, store, rt));
+        let re = replay_rt(&dir.path().join("hash.rdb"), 64);
+        assert_eq!(re.lk("alpha").len(), 1);
     }
 
     #[test]
     fn m14_published_point_reads_zero_page_clones_and_zero_blake3_recomputes() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("m14-zero-clone-secidx.rdb");
-        let opts = crate::RedDBOptions::persistent(&path)
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("m14-zero-clone-secidx.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-        let mut runtime = RedDBRuntime::with_options(opts).expect("");
-        runtime.stop_background_tasks_for_test();
-        runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
-        runtime.exec("CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)");
-        runtime.exec("CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)");
-
-        let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
-        let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
-        let overflow_payload: Vec<u8> = (0..9_000usize)
-            .map(|_| {
-                prng ^= prng << 13;
-                prng ^= prng >> 7;
-                prng ^= prng << 17;
-                (prng >> 56) as u8
-            })
+        let mut rt = RedDBRuntime::with_options(opts).unwrap();
+        rt.stop_background_tasks_for_test();
+        rt.run(&[
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)",
+            "CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)",
+            "BEGIN",
+        ]);
+        let inline: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
+        let mut prng = 0x9E37_79B9_7F4A_7C15_u64;
+        let overflow: Vec<u8> = (0..9_000)
+            .map(|_| (next_u64(&mut prng) >> 56) as u8)
             .collect();
-        runtime.exec("BEGIN");
-        for id in 1i64..=200 {
-            runtime.exec_params(
-                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                &[
+        let ins = |ids: std::ops::RangeInclusive<i64>, grp: fn(i64) -> i64, p: &[u8]| {
+            let sql = "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)";
+            for id in ids {
+                let args = [
                     Value::Integer(id),
-                    Value::Integer(id % 10),
-                    Value::Blob(inline_payload.clone()),
-                ],
-            );
-        }
-        for id in 1_001i64..=1_016 {
-            runtime.exec_params(
-                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                &[
-                    Value::Integer(id),
-                    Value::Integer(99),
-                    Value::Blob(overflow_payload.clone()),
-                ],
-            );
-        }
-        for id in 2_001i64..=3_200 {
-            runtime.exec_params(
-                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                &[
-                    Value::Integer(id),
-                    Value::Integer(777),
-                    Value::Blob(inline_payload.clone()),
-                ],
-            );
-        }
-        runtime.exec("COMMIT");
-        runtime.checkpoint().expect("");
-
-        let store = runtime.db().store();
-        let pager = store.pager().expect("");
-        let inline_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
-        let overflow_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 1007";
-        let miss_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 999999";
-        let r_inline = runtime.exec(inline_sql);
-        assert_eq!(r_inline.result.records.len(), 1);
-        assert_eq!(
-            r_inline.result.records[0].get("payload"),
-            Some(&Value::Blob(inline_payload.clone()))
-        );
-        let r_ovf = runtime.exec(overflow_sql);
-        assert_eq!(r_ovf.result.records.len(), 1);
-        assert_eq!(
-            r_ovf.result.records[0].get("payload"),
-            Some(&Value::Blob(overflow_payload.clone()))
-        );
-        let r_miss = runtime.exec(miss_sql);
-        assert!(r_miss.result.records.is_empty());
-
-        let before = pager.cache_stats();
-        for _ in 0..32 {
-            let res = runtime.exec(inline_sql);
-            assert_eq!(res.result.records.len(), 1);
-            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(42)));
-            assert_eq!(
-                res.result.records[0].get("payload"),
-                Some(&Value::Blob(inline_payload.clone()))
-            );
-
-            let res = runtime.exec(overflow_sql);
-            assert_eq!(res.result.records.len(), 1);
-            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(1007)));
-            assert_eq!(
-                res.result.records[0].get("payload"),
-                Some(&Value::Blob(overflow_payload.clone()))
-            );
-
-            let res = runtime.exec(miss_sql);
-            assert!(res.result.records.is_empty());
-        }
-        let after = pager.cache_stats();
-        assert_eq!(
-            after
-                .owned_clone_hits
-                .saturating_sub(before.owned_clone_hits),
-            0
-        );
-        assert_eq!(after.misses.saturating_sub(before.misses), 0);
-        assert!(
-            after.hits.saturating_sub(before.hits) >= 192,
-            "{}",
-            after.hits.saturating_sub(before.hits)
-        );
-        let dup_grp = runtime.exec("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777");
-        assert_eq!(
-            dup_grp.result.records[0].get("cnt"),
-            Some(&Value::Integer(1_200))
-        );
-
-        let ovf_grp = runtime.exec("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 99");
-        assert_eq!(
-            ovf_grp.result.records[0].get("cnt"),
-            Some(&Value::Integer(16))
-        );
-        runtime.exec("UPDATE m14_zc SET grp = 888 WHERE id = 1007");
-        runtime.exec("DELETE FROM m14_zc WHERE id = 42");
-        assert!(runtime.rows(inline_sql).is_empty());
-        let updated = runtime.exec(overflow_sql);
-        assert_eq!(updated.result.records.len(), 1);
-        assert_eq!(
-            updated.result.records[0].get("grp"),
-            Some(&Value::Integer(888))
-        );
-    }
-
-    fn b90c_sorted_names(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
-        let mut names: Vec<String> = runtime
-            .execute_query(sql)
-            .expect(sql)
-            .result
-            .records
-            .into_iter()
-            .filter_map(|rec| match rec.get("name") {
-                Some(Value::Text(s)) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn b90c_rid_for_name(runtime: &RedDBRuntime, table: &str, name: &str) -> i64 {
-        let sql = format!("SELECT rid FROM {table} WHERE name = '{name}'");
-        let res = runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(res.result.records.len(), 1);
-        match res.result.records[0].get("rid") {
-            Some(Value::Integer(v)) => *v,
-            Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect(""),
-            other => panic!("{name} {other:?}"),
-        }
-    }
-
-    fn b90c_open_runtime(path: std::path::PathBuf, paged: bool) -> (RedDBOptions, RedDBRuntime) {
-        let options = if paged {
-            RedDBOptions::persistent(path)
-                .with_memory_budget(64 * 1024 * 1024)
-                .with_storage_profile(
-                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                )
-                .expect("")
-        } else {
-            RedDBOptions::persistent(path)
+                    Value::Integer(grp(id)),
+                    Value::Blob(p.to_vec()),
+                ];
+                rt.exec_params(sql, &args);
+            }
         };
-        let runtime = if paged {
-            crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-                RedDBRuntime::with_options(options.clone())
-            })
-            .expect("")
-        } else {
-            RedDBRuntime::with_options(options.clone()).expect("")
+        ins(1..=200, |id| id % 10, &inline);
+        ins(1_001..=1_016, |_| 99, &overflow);
+        ins(2_001..=3_200, |_| 777, &inline);
+        rt.exec("COMMIT");
+        rt.checkpoint().unwrap();
+
+        let store = rt.db().store();
+        let pager = store.pager().unwrap();
+        let inl_q = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
+        let ovf_q = "SELECT id, grp, payload FROM m14_zc WHERE id = 1007";
+        let miss_q = "SELECT id, grp, payload FROM m14_zc WHERE id = 999999";
+        let check = || {
+            for (sql, id, p) in [(inl_q, 42, &inline), (ovf_q, 1007, &overflow)] {
+                let rows = rt.rows(sql);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("id"), Some(&Value::Integer(id)));
+                assert_eq!(rows[0].get("payload"), Some(&Value::Blob(p.clone())));
+            }
+            assert!(rt.rows(miss_q).is_empty());
         };
-        (options, runtime)
+        check();
+        let b = pager.cache_stats();
+        (0..32).for_each(|_| check());
+        let a = pager.cache_stats();
+        assert_eq!(a.owned_clone_hits.saturating_sub(b.owned_clone_hits), 0);
+        assert_eq!(a.misses.saturating_sub(b.misses), 0);
+        assert!(a.hits.saturating_sub(b.hits) >= 192);
+        for (g, exp) in [(777, 1_200), (99, 16)] {
+            let q = format!("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = {g}");
+            rt.col(&q, "cnt", Value::Integer(exp));
+        }
+        rt.run(&[
+            "UPDATE m14_zc SET grp = 888 WHERE id = 1007",
+            "DELETE FROM m14_zc WHERE id = 42",
+        ]);
+        assert!(rt.rows(inl_q).is_empty());
+        rt.col(ovf_q, "grp", Value::Integer(888));
     }
 
     #[test]
     fn b90c_document_hash_and_btree_id_coexistence_before_after_checkpoint_reopen() {
         for method in ["HASH", "BTREE"] {
-            for insert_before_index in [true, false] {
+            for insert_before in [true, false] {
                 for paged in [false, true] {
-                    let dir = tempfile::tempdir().expect("");
-                    let path = dir.path().join("b90c.rdb");
-                    let (options, runtime) = b90c_open_runtime(path, paged);
-
-                    runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
-
-                    let create_idx_sql =
-                        format!("CREATE INDEX idx_docs_id ON docs (id) USING {method}");
-                    if !insert_before_index {
-                        runtime.exec(&create_idx_sql);
+                    let (_dir, opts, rt) = b90c_open("b90c.rdb", paged);
+                    rt.exec("CREATE COLLECTION docs KIND DOCUMENT");
+                    let idx = format!("CREATE INDEX idx_docs_id ON docs (id) USING {method}");
+                    if !insert_before {
+                        rt.exec(&idx);
                     }
-                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#);
-                    let r_solo = b90c_rid_for_name(&runtime, "docs", "solo");
-                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#);
-                    let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
-                    runtime.exec(&format!(
-                        r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
-                    ));
-                    runtime
-                        .exec(r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#);
-                    let r_null = b90c_rid_for_name(&runtime, "docs", "null_id");
-                    runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#);
-                    let r_other = b90c_rid_for_name(&runtime, "docs", "other");
-                    runtime
-                        .exec(&format!(
-                            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_other},"name":"collision"}})"#
-                        ));
-
-                    if insert_before_index {
-                        runtime.exec(&create_idx_sql);
+                    let r_solo = ins_doc_rid(&rt, "solo", r#"{"name":"solo"}"#);
+                    let r_abs = ins_doc_rid(&rt, "absent", r#"{"name":"absent"}"#);
+                    ins_doc(&rt, &format!(r#"{{"id":{r_abs},"name":"also"}}"#));
+                    let r_null = ins_doc_rid(&rt, "null_id", r#"{"id":null,"name":"null_id"}"#);
+                    let r_oth = ins_doc_rid(&rt, "other", r#"{"id":50,"name":"other"}"#);
+                    ins_doc(&rt, &format!(r#"{{"id":{r_oth},"name":"collision"}}"#));
+                    if insert_before {
+                        rt.exec(&idx);
                     }
-
-                    let verify = |rt: &RedDBRuntime, phase: &str| {
-                        let ctx = format!(
-                            "method={method} insert_before={insert_before_index} paged={paged} phase={phase}"
-                        );
-                        assert_eq!(
-                            b90c_sorted_names(
-                                rt,
-                                &format!("SELECT name FROM docs WHERE id = {r_solo}")
-                            ),
-                            vec!["solo".to_string()]
-                        );
-                        assert_eq!(
-                            b90c_sorted_names(
-                                rt,
-                                &format!("SELECT name FROM docs WHERE id = {r_absent}")
-                            ),
-                            vec!["absent".to_string(), "also".to_string()]
-                        );
-                        assert_eq!(
-                            b90c_sorted_names(
-                                rt,
-                                &format!(
-                                    "SELECT name FROM docs WHERE id BETWEEN {r_absent} AND {r_absent}"
-                                )
-                            ),
-                            vec!["absent".to_string(), "also".to_string()]);
-                        assert!(b90c_sorted_names(
-                            rt,
-                            &format!("SELECT name FROM docs WHERE id = {r_null}")
-                        )
-                        .is_empty());
-                        assert_eq!(
-                            b90c_sorted_names(
-                                rt,
-                                &format!("SELECT name FROM docs WHERE id = {r_other}")
-                            ),
-                            vec!["collision".to_string()]
-                        );
-                        assert_eq!(
-                            b90c_sorted_names(rt, "SELECT name FROM docs WHERE id = 50"),
-                            vec!["other".to_string()]
-                        );
+                    let verify = |rt: &RedDBRuntime| {
+                        assert_id_docs(rt, r_solo, &["solo"]);
+                        assert_id_docs(rt, r_abs, &["absent", "also"]);
+                        let bw = format!("id BETWEEN {r_abs} AND {r_abs}");
+                        assert_docs(rt, &bw, &["absent", "also"]);
+                        assert_id_docs(rt, r_null, &[]);
+                        assert_id_docs(rt, r_oth, &["collision"]);
+                        assert_id_docs(rt, 50, &["other"]);
                     };
-                    verify(&runtime, "live");
-                    runtime.flush().expect("");
-                    verify(&runtime, "post_checkpoint");
-                    drop(runtime);
-                    let reopened = if paged {
-                        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-                            RedDBRuntime::with_options(options.clone())
-                        })
-                        .expect("")
-                    } else {
-                        RedDBRuntime::with_options(options.clone()).expect("")
-                    };
+                    let reopened = flush_reopen(&opts, rt, paged, &verify);
                     if paged && method == "HASH" {
-                        assert!(reopened
-                            .index_store_ref()
-                            .hash
-                            .is_paged("docs", "idx_docs_id"));
+                        assert_paged(&reopened, "docs", "idx_docs_id");
                     }
-                    verify(&reopened, "cold_reopen");
+                    verify(&reopened);
                 }
             }
         }
@@ -4345,243 +3314,123 @@ mod tests {
     fn b90c_document_id_index_live_update_and_delete_maintenance() {
         for method in ["HASH", "BTREE"] {
             for paged in [false, true] {
-                let dir = tempfile::tempdir().expect("");
-                let path = dir.path().join("b90c_dml.rdb");
-                let (options, runtime) = b90c_open_runtime(path, paged);
-
-                runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
-                runtime.exec(&format!(
-                    "CREATE INDEX idx_docs_id ON docs (id) USING {method}"
-                ));
-
-                for doc in [
-                    r#"{"name":"upd_add"}"#,
-                    r#"{"name":"upd_null"}"#,
-                    r#"{"name":"upd_rename"}"#,
-                    r#"{"name":"del_me"}"#,
-                    r#"{"id":77,"name":"keep"}"#,
+                let (_dir, opts, rt) = b90c_open("b90c_dml.rdb", paged);
+                rt.exec("CREATE COLLECTION docs KIND DOCUMENT");
+                let idx = format!("CREATE INDEX idx_docs_id ON docs (id) USING {method}");
+                rt.exec(&idx);
+                let r_add = ins_doc_rid(&rt, "upd_add", r#"{"name":"upd_add"}"#);
+                let r_null = ins_doc_rid(&rt, "upd_null", r#"{"name":"upd_null"}"#);
+                let r_ren = ins_doc_rid(&rt, "upd_rename", r#"{"name":"upd_rename"}"#);
+                let r_del = ins_doc_rid(&rt, "del_me", r#"{"name":"del_me"}"#);
+                ins_doc(&rt, r#"{"id":77,"name":"keep"}"#);
+                for (r, n) in [
+                    (r_add, "upd_add"),
+                    (r_null, "upd_null"),
+                    (r_ren, "upd_rename"),
+                    (r_del, "del_me"),
                 ] {
-                    runtime.exec(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+                    assert_id_docs(&rt, r, &[n]);
                 }
-
-                let r_add = b90c_rid_for_name(&runtime, "docs", "upd_add");
-                let r_null = b90c_rid_for_name(&runtime, "docs", "upd_null");
-                let r_rename = b90c_rid_for_name(&runtime, "docs", "upd_rename");
-                let r_del = b90c_rid_for_name(&runtime, "docs", "del_me");
-
-                assert_eq!(
-                    b90c_sorted_names(
-                        &runtime,
-                        &format!("SELECT name FROM docs WHERE id = {r_add}")
-                    ),
-                    vec!["upd_add".to_string()]
-                );
-                assert_eq!(
-                    b90c_sorted_names(
-                        &runtime,
-                        &format!("SELECT name FROM docs WHERE id = {r_null}")
-                    ),
-                    vec!["upd_null".to_string()]
-                );
-                assert_eq!(
-                    b90c_sorted_names(
-                        &runtime,
-                        &format!("SELECT name FROM docs WHERE id = {r_rename}")
-                    ),
-                    vec!["upd_rename".to_string()]
-                );
-                assert_eq!(
-                    b90c_sorted_names(
-                        &runtime,
-                        &format!("SELECT name FROM docs WHERE id = {r_del}")
-                    ),
-                    vec!["del_me".to_string()]
-                );
-                runtime.exec(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"));
-                runtime.exec(&format!("UPDATE docs SET id = NULL WHERE id = {r_null}"));
-                runtime.exec(&format!(
-                    "UPDATE docs SET name = 'renamed' WHERE id = {r_rename}"
-                ));
-                runtime.exec(&format!("DELETE FROM docs WHERE id = {r_del}"));
-
-                let verify = |rt: &RedDBRuntime, phase: &str| {
-                    let ctx = format!("method={method} paged={paged} phase={phase}");
-                    assert!(b90c_sorted_names(
-                        rt,
-                        &format!("SELECT name FROM docs WHERE id = {r_add}")
-                    )
-                    .is_empty());
-                    assert_eq!(
-                        b90c_sorted_names(rt, "SELECT name FROM docs WHERE id = 9999"),
-                        vec!["upd_add".to_string()]
-                    );
-                    assert!(b90c_sorted_names(
-                        rt,
-                        &format!("SELECT name FROM docs WHERE id = {r_null}")
-                    )
-                    .is_empty());
-                    assert_eq!(
-                        b90c_sorted_names(
-                            rt,
-                            &format!("SELECT name FROM docs WHERE id = {r_rename}")
-                        ),
-                        vec!["renamed".to_string()]
-                    );
-                    assert!(b90c_sorted_names(
-                        rt,
-                        &format!("SELECT name FROM docs WHERE id = {r_del}")
-                    )
-                    .is_empty());
-                    assert_eq!(
-                        b90c_sorted_names(rt, "SELECT name FROM docs WHERE id = 77"),
-                        vec!["keep".to_string()]
-                    );
+                for sql in [
+                    format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"),
+                    format!("UPDATE docs SET id = NULL WHERE id = {r_null}"),
+                    format!("UPDATE docs SET name = 'renamed' WHERE id = {r_ren}"),
+                    format!("DELETE FROM docs WHERE id = {r_del}"),
+                ] {
+                    rt.exec(&sql);
+                }
+                let verify = |rt: &RedDBRuntime| {
+                    assert_id_docs(rt, r_add, &[]);
+                    assert_id_docs(rt, 9999, &["upd_add"]);
+                    assert_id_docs(rt, r_null, &[]);
+                    assert_id_docs(rt, r_ren, &["renamed"]);
+                    assert_id_docs(rt, r_del, &[]);
+                    assert_id_docs(rt, 77, &["keep"]);
                 };
-                verify(&runtime, "live");
-                runtime.flush().expect("");
-                verify(&runtime, "post_checkpoint");
-                drop(runtime);
-                let reopened = if paged {
-                    crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-                        RedDBRuntime::with_options(options.clone())
-                    })
-                    .expect("")
-                } else {
-                    RedDBRuntime::with_options(options.clone()).expect("")
-                };
-                verify(&reopened, "cold_reopen");
-                reopened.exec(&format!("DELETE FROM docs WHERE id = {r_rename}"));
-                assert!(b90c_sorted_names(
-                    &reopened,
-                    &format!("SELECT name FROM docs WHERE id = {r_rename}")
-                )
-                .is_empty());
+                let reopened = flush_reopen(&opts, rt, paged, &verify);
+                verify(&reopened);
+                reopened.exec(&format!("DELETE FROM docs WHERE id = {r_ren}"));
+                assert_id_docs(&reopened, r_ren, &[]);
             }
         }
     }
 
     #[test]
     fn b90c_document_body_dot_id_and_table_no_spurious_logical_id_fallback() {
-        let non_doc_id = projection_identity(&["id".into()], None, false, &[], &[], false);
-        let doc_id = projection_identity(&["id".into()], None, false, &[], &[], true);
-        assert_ne!(non_doc_id, doc_id);
-        let non_doc_name = projection_identity(&["name".into()], None, false, &[], &[], false);
-        let doc_name = projection_identity(&["name".into()], None, false, &[], &[], true);
-        assert_eq!(non_doc_name, doc_name);
-
-        let dir = tempfile::tempdir().expect("");
-        let (_, runtime) = b90c_open_runtime(dir.path().join("b90c_neg.rdb"), false);
-        runtime.exec("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)");
-        runtime.exec("CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE");
-        runtime.exec(r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#);
-        let tbl_rid = b90c_rid_for_name(&runtime, "tbl", "row1");
-        assert!(b90c_sorted_names(
-            &runtime,
-            &format!("SELECT name FROM tbl WHERE id = {tbl_rid}")
-        )
-        .is_empty());
-        runtime.exec("CREATE COLLECTION docs KIND DOCUMENT");
-        runtime.exec("CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH");
-        runtime.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#);
-        let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
-        runtime.exec(&format!(
-            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"explicit"}})"#
-        ));
-        assert_eq!(
-            b90c_sorted_names(
-                &runtime,
-                &format!("SELECT name FROM docs WHERE body.id = {r_absent}")
-            ),
-            vec!["explicit".to_string()]
-        );
+        let id = |c: &str, d: bool| projection_identity(&[c.into()], None, false, &[], &[], d);
+        assert_ne!(id("id", false), id("id", true));
+        assert_eq!(id("name", false), id("name", true));
+        let (_dir, _, rt) = b90c_open("b90c_neg.rdb", false);
+        rt.run(&[
+            "CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)",
+            "CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE",
+            r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#,
+        ]);
+        let rid = rid_of(&rt, "tbl", "row1");
+        let q = format!("SELECT name FROM tbl WHERE id = {rid}");
+        assert!(sorted_col(&rt, &q, "name").is_empty());
+        rt.run(&[
+            "CREATE COLLECTION docs KIND DOCUMENT",
+            "CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH",
+        ]);
+        let r_abs = ins_doc_rid(&rt, "absent", r#"{"name":"absent"}"#);
+        ins_doc(&rt, &format!(r#"{{"id":{r_abs},"name":"explicit"}}"#));
+        assert_docs(&rt, &format!("body.id = {r_abs}"), &["explicit"]);
     }
 
     #[test]
     fn b105_secondary_index_cache_concurrent_reads_and_invalidation_on_drop_rebuild_checkpoint() {
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("b105_sec_cache.rdb");
-        let (_, rt) = b90c_open_runtime(path, true);
-        let runtime = Arc::new(rt);
-
-        runtime.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)");
-        runtime.exec("CREATE INDEX idx_items_code ON items (code) USING HASH");
-
-        for i in 1..=200i64 {
-            runtime.exec(&format!(
-                "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v1_{i}')",
-                i * 10
-            ));
-        }
-        runtime.flush().expect("");
+        let (_dir, _, rt) = b90c_open("b105_sec_cache.rdb", true);
+        let rt = Arc::new(rt);
+        rt.run(&[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)",
+            "CREATE INDEX idx_items_code ON items (code) USING HASH",
+        ]);
+        let ins = |r: std::ops::RangeInclusive<i64>, p: &str| {
+            for i in r {
+                let c = i * 10;
+                let q = format!("INSERT INTO items (id, code, label) VALUES ({i}, {c}, '{p}_{i}')");
+                rt.exec(&q);
+            }
+        };
+        ins(1..=200, "v1");
+        rt.flush().unwrap();
         let bar = Arc::new(std::sync::Barrier::new(8));
-        let mut readers = Vec::with_capacity(8);
-        for tid in 0..8usize {
-            let rt = Arc::clone(&runtime);
-            let b = Arc::clone(&bar);
-            readers.push(
+        let readers: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let (rt, b) = (Arc::clone(&rt), Arc::clone(&bar));
                 std::thread::Builder::new()
                     .stack_size(8 * 1024 * 1024)
                     .spawn(move || {
                         b.wait();
                         for step in 0..100i64 {
                             let id = ((tid as i64 * 17 + step) % 200) + 1;
-                            let code = id * 10;
-                            let res = rt
-                                .exec(&format!("SELECT id, label FROM items WHERE code = {code}"));
-                            assert_eq!(res.result.records.len(), 1);
-                            assert_eq!(
-                                res.result.records[0].get("id"),
-                                Some(&reddb_types::Value::Integer(id))
-                            );
-                            assert_eq!(
-                                res.result.records[0].get("label"),
-                                Some(&reddb_types::Value::text(format!("v1_{id}")))
-                            );
+                            let q = format!("SELECT id, label FROM items WHERE code = {}", id * 10);
+                            let rows = rt.rows(&q);
+                            assert_eq!(rows.len(), 1);
+                            assert_eq!(rows[0].get("id"), Some(&Value::Integer(id)));
+                            let exp = Value::text(format!("v1_{id}"));
+                            assert_eq!(rows[0].get("label"), Some(&exp));
                         }
                     })
-                    .expect(""),
-            );
-        }
-        for r in readers {
-            r.join().expect("");
-        }
-        for i in 201..=250i64 {
-            runtime.exec(&format!(
-                "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v2_{i}')",
-                i * 10
-            ));
-        }
-        runtime.exec("UPDATE items SET label = 'updated_42' WHERE id = 42");
-        runtime.flush().expect("");
-
-        let hit_new = runtime.exec("SELECT id, label FROM items WHERE code = 2500");
-        assert_eq!(hit_new.result.records.len(), 1);
-        assert_eq!(
-            hit_new.result.records[0].get("label"),
-            Some(&reddb_types::Value::text("v2_250"))
-        );
-        let hit_upd = runtime.exec("SELECT id, label FROM items WHERE code = 420");
-        assert_eq!(hit_upd.result.records.len(), 1);
-        assert_eq!(
-            hit_upd.result.records[0].get("label"),
-            Some(&reddb_types::Value::text("updated_42"))
-        );
+                    .unwrap()
+            })
+            .collect();
+        readers.into_iter().for_each(|r| r.join().unwrap());
+        ins(201..=250, "v2");
+        rt.exec("UPDATE items SET label = 'updated_42' WHERE id = 42");
+        rt.flush().unwrap();
+        let q2500 = "SELECT id, label FROM items WHERE code = 2500";
+        let q420 = "SELECT id, label FROM items WHERE code = 420";
+        let q_lbl = "SELECT id FROM items WHERE label = 'v2_250'";
+        rt.col(q2500, "label", Value::text("v2_250"));
+        rt.col(q420, "label", Value::text("updated_42"));
         let epoch_before = secondary_index_mutation_epoch();
-        runtime.exec("DROP INDEX idx_items_code ON items");
+        rt.exec("DROP INDEX idx_items_code ON items");
         assert!(secondary_index_mutation_epoch() > epoch_before);
-        let after_drop = runtime.exec("SELECT id, label FROM items WHERE code = 2500");
-        assert_eq!(after_drop.result.records.len(), 1);
-        assert_eq!(
-            after_drop.result.records[0].get("label"),
-            Some(&reddb_types::Value::text("v2_250"))
-        );
-        runtime.exec("CREATE INDEX idx_items_code ON items (label) USING HASH");
-        runtime.flush().expect("");
-        let recreated = runtime.exec("SELECT id FROM items WHERE label = 'v2_250'");
-        assert_eq!(recreated.result.records.len(), 1);
-        assert_eq!(
-            recreated.result.records[0].get("id"),
-            Some(&reddb_types::Value::Integer(250))
-        );
+        rt.col(q2500, "label", Value::text("v2_250"));
+        rt.exec("CREATE INDEX idx_items_code ON items (label) USING HASH");
+        rt.flush().unwrap();
+        rt.col(q_lbl, "id", Value::Integer(250));
     }
 }

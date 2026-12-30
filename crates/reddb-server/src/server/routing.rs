@@ -1,12 +1,14 @@
 use super::*;
-use crate::application::SearchContextInput;
-use crate::runtime::control_events::ControlEventConfig;
-use crate::runtime::control_events::ControlEventCtx;
-use crate::runtime::control_events::{ControlEventError, ControlEventLedger, EventId};
 use crate::runtime::execution_context::SessionReadOnlyGuard;
 use crate::runtime::quota_bucket::QuotaOutcome;
 use crate::runtime::request_connection::RequestConnection;
-use std::sync::atomic::Ordering;
+use crate::server::handlers_auth::{resolve_auth_caller, AuthCaller};
+use crate::server::header_escape_guard::HeaderEscapeGuard;
+use crate::server::http_principal_limiter::{PrincipalCapExceeded, PRINCIPAL_INFLIGHT_CODE};
+use crate::server::output_stream::{AcquireError, StreamConfig};
+use crate::server::request_identity::RequestIdentityGuard;
+use crate::server::route_catalog::{ListenerSurface, RouteAuth, RouteMethod, RouteMiddleware};
+use crate::server::ServerSurface;
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) struct StreamAuditCtx<'a> {
@@ -18,8 +20,34 @@ fn extract_bearer(headers: &BTreeMap<String, String>) -> Option<&str> {
     headers
         .get("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| t.trim())
+        .map(str::trim)
         .filter(|t| !t.is_empty())
+}
+
+fn write_http<W: Write>(writer: &mut W, response: HttpResponse) -> io::Result<bool> {
+    response.write_to(writer)?;
+    writer.flush()?;
+    Ok(true)
+}
+
+fn runtime_err_response(error: &RedDBError) -> HttpResponse {
+    let (status, message) = map_runtime_error(error);
+    json_error(status, message)
+}
+
+fn with_retry_after(mut response: HttpResponse, secs: u64) -> HttpResponse {
+    if let Ok(value) = HeaderEscapeGuard::header_value(&secs.to_string()) {
+        response = response.with_header("Retry-After", value);
+    }
+    response
+}
+
+#[derive(Clone, Copy)]
+enum StreamingKind {
+    SelectStream,
+    Sse,
+    NdjsonInput,
+    NdjsonOutput,
 }
 
 pub(crate) fn request_is_read_only(headers: &BTreeMap<String, String>) -> bool {
@@ -38,39 +66,37 @@ pub(crate) fn request_is_read_only(headers: &BTreeMap<String, String>) -> bool {
         || raw.eq_ignore_ascii_case("yes")
 }
 
+const READ_ONLY_POST_PATHS: &[&str] = &[
+    "/query",
+    "/query/stream",
+    "/query/explain",
+    "/sql",
+    "/ask",
+    "/search",
+    "/search/hybrid",
+    "/search/similar",
+    "/search/text",
+    "/vectors/search",
+    "/vector/search",
+    "/graph/query",
+    "/graph/traverse",
+    "/graph/path",
+    "/graph/neighborhood",
+    "/graph/shortest-path",
+    "/graph/centrality",
+    "/graph/community",
+    "/graph/components",
+    "/graph/cycles",
+    "/graph/clustering",
+    "/graph/topological-sort",
+];
+
 fn http_route_allowed_in_read_only(method: &str, path: &str) -> bool {
-    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
-        return true;
-    }
-    if method != "POST" {
-        return false;
-    }
-    matches!(
-        path,
-        "/query"
-            | "/query/stream"
-            | "/query/explain"
-            | "/sql"
-            | "/ask"
-            | "/search"
-            | "/search/hybrid"
-            | "/search/similar"
-            | "/search/text"
-            | "/vectors/search"
-            | "/vector/search"
-            | "/graph/query"
-            | "/graph/traverse"
-            | "/graph/path"
-            | "/graph/neighborhood"
-            | "/graph/shortest-path"
-            | "/graph/centrality"
-            | "/graph/community"
-            | "/graph/components"
-            | "/graph/cycles"
-            | "/graph/clustering"
-            | "/graph/topological-sort"
-    ) || path.ends_with("/search")
-        || path.ends_with("/query")
+    matches!(method, "GET" | "HEAD" | "OPTIONS")
+        || (method == "POST"
+            && (READ_ONLY_POST_PATHS.contains(&path)
+                || path.ends_with("/search")
+                || path.ends_with("/query")))
 }
 
 const ANSWERS_WITHOUT_REPLICAS: &[&str] = &[
@@ -115,7 +141,7 @@ fn streaming_query_body_sql(body: &[u8]) -> Option<String> {
     parsed
         .get("query")
         .or_else(|| parsed.get("sql"))
-        .and_then(|value| value.as_str())
+        .and_then(|v| v.as_str())
         .map(str::to_owned)
 }
 
@@ -127,41 +153,24 @@ pub(crate) fn deprecated_catalog_response(
     mut response: HttpResponse,
 ) -> HttpResponse {
     warn_deprecated_catalog_endpoint(endpoint);
-
-    response.extra_headers.push((
-        "Deprecation",
-        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
-            CATALOG_DEPRECATION_DATE,
-        )
-        .expect("catalog deprecation date is a valid HTTP header value"),
-    ));
-    response.extra_headers.push((
-        "Sunset",
-        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
-            CATALOG_DEPRECATION_DATE,
-        )
-        .expect("catalog sunset date is a valid HTTP header value"),
-    ));
+    let value = HeaderEscapeGuard::header_value(CATALOG_DEPRECATION_DATE)
+        .expect("catalog deprecation date is a valid HTTP header value");
+    response.extra_headers.push(("Deprecation", value.clone()));
+    response.extra_headers.push(("Sunset", value));
     response
 }
 
 fn warn_deprecated_catalog_endpoint(endpoint: &'static str) {
     static LAST_WARNED: OnceLock<Mutex<BTreeMap<&'static str, SystemTime>>> = OnceLock::new();
-
     let now = SystemTime::now();
-    let mut last_warned = match LAST_WARNED
+    let mut last_warned = LAST_WARNED
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
-    {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let should_warn = last_warned
         .get(endpoint)
         .and_then(|last| now.duration_since(*last).ok())
-        .map(|elapsed| elapsed >= CATALOG_DEPRECATION_LOG_INTERVAL)
-        .unwrap_or(true);
-
+        .is_none_or(|elapsed| elapsed >= CATALOG_DEPRECATION_LOG_INTERVAL);
     if should_warn {
         last_warned.insert(endpoint, now);
         tracing::warn!(
@@ -175,7 +184,68 @@ fn warn_deprecated_catalog_endpoint(endpoint: &'static str) {
 }
 
 impl RedDBServer {
-    pub(crate) fn try_route_streaming<W: std::io::Write>(
+    fn classify_streaming_request(request: &HttpRequest) -> Option<(String, StreamingKind)> {
+        if request.method != "POST" {
+            return None;
+        }
+        let path = Self::route_alias_target(&request.method, &request.path)
+            .unwrap_or_else(|| request.path.clone());
+        let kind = match path.as_str() {
+            "/query/stream" => StreamingKind::SelectStream,
+            "/streams/input" if content_type_is_ndjson(&request.headers) => {
+                StreamingKind::NdjsonInput
+            }
+            "/query" if is_stream_ask_query_body(&request.body) => StreamingKind::Sse,
+            "/query" if wants_ndjson_response(&request.headers) => StreamingKind::NdjsonOutput,
+            _ => return None,
+        };
+        Some((path, kind))
+    }
+
+    fn rate_limited_response(&self) -> HttpResponse {
+        let retry = self.runtime.quota_bucket().retry_after_secs();
+        HttpResponse {
+            status: 429,
+            content_type: "application/json",
+            body: format!("{{\"error\":\"rate limited\",\"retry_after_secs\":{retry}}}")
+                .into_bytes()
+                .into(),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    fn run_capacitated_stream<W: Write>(
+        &self,
+        principal: &str,
+        writer: &mut W,
+        run: impl FnOnce(&mut W) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let cfg = match StreamConfig::load(&self.runtime) {
+            Ok(config) => config,
+            Err(error) => {
+                let (status, message) = map_runtime_error(&error);
+                write_http(
+                    writer,
+                    json_error_code(status, "stream_config_unavailable", message),
+                )?;
+                return Ok(());
+            }
+        };
+        match self.stream_capacity.try_acquire(
+            principal,
+            cfg.max_global_streams,
+            cfg.max_per_principal_streams,
+        ) {
+            Ok(_capacity_guard) => run(writer),
+            Err(err) => {
+                emit_capacity_refused_audit(&self.runtime, principal, &err);
+                write_http(writer, stream_capacity_refusal_response(&err))?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn try_route_streaming<W: Write>(
         &self,
         request: &HttpRequest,
         writer: &mut W,
@@ -183,79 +253,52 @@ impl RedDBServer {
         self.try_route_streaming_with_execution_permit(request, writer, None)
     }
 
-    pub(crate) fn try_route_streaming_with_execution_permit<W: std::io::Write>(
+    pub(crate) fn try_route_streaming_with_execution_permit<W: Write>(
         &self,
         request: &HttpRequest,
         writer: &mut W,
         mut execution_permit: Option<crate::transport::execution_admission::ExecutionPermit>,
     ) -> io::Result<bool> {
-        let request_path = Self::route_alias_target(&request.method, &request.path)
-            .unwrap_or_else(|| request.path.clone());
-        let is_query_post = matches!(
-            (request.method.as_str(), request_path.as_str()),
-            ("POST", "/query")
-        );
-        let is_input_stream_post = matches!(
-            (request.method.as_str(), request_path.as_str()),
-            ("POST", "/streams/input")
-        ) && content_type_is_ndjson(&request.headers);
-        let is_select_stream_post = matches!(
-            (request.method.as_str(), request_path.as_str()),
-            ("POST", "/query/stream")
-        );
-        if !is_query_post && !is_input_stream_post && !is_select_stream_post {
+        let Some((request_path, kind)) = Self::classify_streaming_request(request) else {
             return Ok(false);
-        }
-        let is_sse = is_query_post && is_stream_ask_query_body(&request.body);
-        let is_ndjson = is_query_post && wants_ndjson_response(&request.headers);
-        if !is_sse && !is_ndjson && !is_input_stream_post && !is_select_stream_post {
-            return Ok(false);
-        }
-
+        };
         if !self.surface_allows(&request.method, &request_path) {
-            json_error(404, "not found on this listener").write_to(writer)?;
-            writer.flush()?;
-            return Ok(true);
+            return write_http(writer, json_error(404, "not found on this listener"));
         }
-
         let resolved_caller = match self.authorize_and_resolve_caller(
             &request.method,
             &request_path,
             &request.headers,
         ) {
             Ok(caller) => caller,
-            Err(response) => {
-                response.write_to(writer)?;
-                writer.flush()?;
-                return Ok(true);
-            }
+            Err(response) => return write_http(writer, response),
         };
-        let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
-            resolved_caller.map(|caller| (caller.id, caller.role)),
-            self.auth_store
-                .as_ref()
-                .is_some_and(|store| store.is_enabled()),
+        let _identity = RequestIdentityGuard::install_request(
+            resolved_caller.map(|c| (c.id, c.role)),
+            self.auth_store.as_ref().is_some_and(|s| s.is_enabled()),
         );
         let _connection = RequestConnection::enter(&self.runtime);
         let session_read_only = request_is_read_only(&request.headers);
         let _session_read_only = SessionReadOnlyGuard::install(session_read_only);
         if session_read_only {
-            if is_input_stream_post {
-                json_error_code(
-                    403,
-                    "read_only",
-                    "read-only violation: session is in read-only mode; write request rejected",
-                )
-                .write_to(writer)?;
-                writer.flush()?;
-                return Ok(true);
+            if matches!(kind, StreamingKind::NdjsonInput) {
+                return write_http(
+                    writer,
+                    json_error_code(
+                        403,
+                        "read_only",
+                        "read-only violation: session is in read-only mode; write request rejected",
+                    ),
+                );
             }
-            if is_ndjson {
+            if matches!(kind, StreamingKind::NdjsonOutput)
+                || (matches!(kind, StreamingKind::Sse) && wants_ndjson_response(&request.headers))
+            {
                 let sql = streaming_query_body_sql(&request.body);
                 let check = sql
                     .as_deref()
                     .ok_or_else(|| {
-                        crate::RedDBError::ReadOnly(
+                        RedDBError::ReadOnly(
                             "session is in read-only mode; write statement rejected".to_string(),
                         )
                     })
@@ -263,141 +306,66 @@ impl RedDBServer {
                         crate::runtime::query_request::check_session_read_only_sql(sql, None)
                     });
                 if let Err(err) = check {
-                    json_error_code(403, "read_only", err.to_string()).write_to(writer)?;
-                    writer.flush()?;
-                    return Ok(true);
+                    return write_http(writer, json_error_code(403, "read_only", err.to_string()));
                 }
             }
         }
 
         let principal = principal_for(&request.headers);
-        match self.runtime.quota_bucket().consume(&principal) {
-            QuotaOutcome::Throttled => {
-                let retry = self.runtime.quota_bucket().retry_after_secs();
-                let response = HttpResponse {
-                    status: 429,
-                    content_type: "application/json",
-                    body: format!("{{\"error\":\"rate limited\",\"retry_after_secs\":{retry}}}")
-                        .into_bytes()
-                        .into(),
-                    extra_headers: Vec::new(),
-                };
-                response.write_to(writer)?;
-                writer.flush()?;
-                Ok(true)
+        if matches!(
+            self.runtime.quota_bucket().consume(&principal),
+            QuotaOutcome::Throttled
+        ) {
+            return write_http(writer, self.rate_limited_response());
+        }
+        let audit_ctx = StreamAuditCtx {
+            principal: &principal,
+            token: extract_bearer(&request.headers),
+        };
+        match kind {
+            StreamingKind::SelectStream => {
+                let tenant = self.stream_tenant_for(&request.headers);
+                self.handle_query_select_stream(
+                    request.body.clone(),
+                    &principal,
+                    &tenant,
+                    execution_permit.take(),
+                    writer,
+                )?;
             }
-            QuotaOutcome::Granted | QuotaOutcome::NotConfigured => {
-                let bearer = extract_bearer(&request.headers);
-                let audit_ctx = StreamAuditCtx {
-                    principal: &principal,
-                    token: bearer,
-                };
-                if is_select_stream_post {
-                    let tenant = self.stream_tenant_for(&request.headers);
-                    self.handle_query_select_stream(
+            StreamingKind::Sse => {
+                self.handle_query_sse_stream(
+                    request.body.clone(),
+                    execution_permit.take(),
+                    writer,
+                )?;
+            }
+            StreamingKind::NdjsonInput => {
+                self.run_capacitated_stream(&principal, writer, |w| {
+                    self.handle_query_ndjson_input_stream(
                         request.body.clone(),
-                        &principal,
-                        &tenant,
+                        &audit_ctx,
                         execution_permit.take(),
-                        writer,
-                    )?;
-                } else if is_sse {
-                    self.handle_query_sse_stream(
+                        w,
+                    )
+                })?;
+            }
+            StreamingKind::NdjsonOutput => {
+                self.run_capacitated_stream(&principal, writer, |w| {
+                    self.handle_query_ndjson_stream(
                         request.body.clone(),
+                        &audit_ctx,
                         execution_permit.take(),
-                        writer,
-                    )?;
-                } else if is_input_stream_post {
-                    let cfg = match crate::server::output_stream::StreamConfig::load(&self.runtime)
-                    {
-                        Ok(config) => config,
-                        Err(error) => {
-                            let (status, message) = map_runtime_error(&error);
-                            json_error_code(status, "stream_config_unavailable", message)
-                                .write_to(writer)?;
-                            writer.flush()?;
-                            return Ok(true);
-                        }
-                    };
-                    match self.stream_capacity.try_acquire(
-                        &principal,
-                        cfg.max_global_streams,
-                        cfg.max_per_principal_streams,
-                    ) {
-                        Ok(_capacity_guard) => {
-                            self.handle_query_ndjson_input_stream(
-                                request.body.clone(),
-                                &audit_ctx,
-                                execution_permit.take(),
-                                writer,
-                            )?;
-                        }
-                        Err(err) => {
-                            emit_capacity_refused_audit(&self.runtime, &principal, &err);
-                            let response = stream_capacity_refusal_response(&err);
-                            response.write_to(writer)?;
-                            writer.flush()?;
-                        }
-                    }
-                } else {
-                    let cfg = match crate::server::output_stream::StreamConfig::load(&self.runtime)
-                    {
-                        Ok(config) => config,
-                        Err(error) => {
-                            let (status, message) = map_runtime_error(&error);
-                            json_error_code(status, "stream_config_unavailable", message)
-                                .write_to(writer)?;
-                            writer.flush()?;
-                            return Ok(true);
-                        }
-                    };
-                    match self.stream_capacity.try_acquire(
-                        &principal,
-                        cfg.max_global_streams,
-                        cfg.max_per_principal_streams,
-                    ) {
-                        Ok(_capacity_guard) => {
-                            self.handle_query_ndjson_stream(
-                                request.body.clone(),
-                                &audit_ctx,
-                                execution_permit.take(),
-                                writer,
-                            )?;
-                        }
-                        Err(err) => {
-                            emit_capacity_refused_audit(&self.runtime, &principal, &err);
-                            let response = stream_capacity_refusal_response(&err);
-                            response.write_to(writer)?;
-                            writer.flush()?;
-                        }
-                    }
-                }
-                Ok(true)
+                        w,
+                    )
+                })?;
             }
         }
+        Ok(true)
     }
 
     pub(crate) fn is_streaming_request(&self, request: &HttpRequest) -> bool {
-        let request_path = Self::route_alias_target(&request.method, &request.path)
-            .unwrap_or_else(|| request.path.clone());
-        let is_query_post = matches!(
-            (request.method.as_str(), request_path.as_str()),
-            ("POST", "/query")
-        );
-        let is_input_stream_post = matches!(
-            (request.method.as_str(), request_path.as_str()),
-            ("POST", "/streams/input")
-        ) && content_type_is_ndjson(&request.headers);
-        let is_select_stream_post = matches!(
-            (request.method.as_str(), request_path.as_str()),
-            ("POST", "/query/stream")
-        );
-        if !is_query_post && !is_input_stream_post && !is_select_stream_post {
-            return false;
-        }
-        let is_sse = is_query_post && is_stream_ask_query_body(&request.body);
-        let is_ndjson = is_query_post && wants_ndjson_response(&request.headers);
-        is_sse || is_ndjson || is_input_stream_post || is_select_stream_post
+        Self::classify_streaming_request(request).is_some()
     }
 
     pub(crate) fn streaming_request_uses_execution_admission(&self, request: &HttpRequest) -> bool {
@@ -405,23 +373,21 @@ impl RedDBServer {
     }
 
     pub(crate) fn request_uses_latency_reserve(&self, request: &HttpRequest) -> bool {
-        let request_path = Self::route_alias_target(&request.method, &request.path)
+        let path = Self::route_alias_target(&request.method, &request.path)
             .unwrap_or_else(|| request.path.clone());
         request.method == "POST"
-            && request_path == "/query"
+            && path == "/query"
             && super::request_body::is_trivial_scalar_query(&request.body)
     }
 
     pub(crate) fn stream_tenant_for(&self, headers: &BTreeMap<String, String>) -> String {
-        if let Some(tenant) = super::handlers_auth::resolve_auth_caller(self, headers)
-            .and_then(|caller| caller.id.tenant)
-        {
+        if let Some(tenant) = resolve_auth_caller(self, headers).and_then(|c| c.id.tenant) {
             return tenant;
         }
         headers
             .get("x-reddb-tenant")
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| value.trim().to_string())
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
             .or_else(crate::runtime::impl_core::current_tenant)
             .unwrap_or_else(|| "default".to_string())
     }
@@ -449,27 +415,25 @@ impl RedDBServer {
     }
 
     fn http_metric_route_label(&self, method: &str, path: &str) -> &'static str {
-        let Some(method) = route_catalog::RouteMethod::from_http_method(method) else {
+        let Some(method) = RouteMethod::from_http_method(method) else {
             return http_request_metrics::UNMATCHED_ROUTE;
         };
         let catalog = routes::discovered_route_catalog();
         let canonical = catalog.resolve_alias(method, path);
         let lookup = canonical.as_deref().unwrap_or(path);
-        match catalog.find(method, lookup) {
-            Some(matched) => matched.spec.pattern,
-            None => http_request_metrics::UNMATCHED_ROUTE,
-        }
+        catalog
+            .find(method, lookup)
+            .map_or(http_request_metrics::UNMATCHED_ROUTE, |m| m.spec.pattern)
     }
 
     fn dispatch_route(&self, request: HttpRequest) -> HttpResponse {
-        let request = Self::rewrite_route_alias(request);
         let HttpRequest {
             method,
             path,
             query,
             headers,
             body,
-        } = request;
+        } = Self::rewrite_route_alias(request);
         if method == "OPTIONS" {
             return HttpResponse {
                 status: 204,
@@ -481,16 +445,13 @@ impl RedDBServer {
         if !self.surface_allows(&method, &path) {
             return json_error(404, "not found on this listener");
         }
-
         let resolved_caller = match self.authorize_and_resolve_caller(&method, &path, &headers) {
             Ok(caller) => caller,
             Err(response) => return response,
         };
-        let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
-            resolved_caller.map(|caller| (caller.id, caller.role)),
-            self.auth_store
-                .as_ref()
-                .is_some_and(|store| store.is_enabled()),
+        let _identity = RequestIdentityGuard::install_request(
+            resolved_caller.map(|c| (c.id, c.role)),
+            self.auth_store.as_ref().is_some_and(|s| s.is_enabled()),
         );
         let session_read_only = request_is_read_only(&headers);
         let _session_read_only = SessionReadOnlyGuard::install(session_read_only);
@@ -501,41 +462,27 @@ impl RedDBServer {
                 "read-only violation: session is in read-only mode; write request rejected",
             );
         }
-        if !self.discovered_route_uses_middleware(
-            &method,
-            &path,
-            route_catalog::RouteMiddleware::QuotaBypass,
-        ) {
-            let principal = principal_for(&headers);
-            match self.runtime.quota_bucket().consume(&principal) {
-                QuotaOutcome::Throttled => {
-                    let retry = self.runtime.quota_bucket().retry_after_secs();
-                    return HttpResponse {
-                        status: 429,
-                        content_type: "application/json",
-                        body: format!(
-                            "{{\"error\":\"rate limited\",\"retry_after_secs\":{retry}}}"
-                        )
-                        .into_bytes()
-                        .into(),
-                        extra_headers: Vec::new(),
-                    };
-                }
-                QuotaOutcome::Granted | QuotaOutcome::NotConfigured => {}
-            }
+        if !self.discovered_route_uses_middleware(&method, &path, RouteMiddleware::QuotaBypass)
+            && matches!(
+                self.runtime
+                    .quota_bucket()
+                    .consume(&principal_for(&headers)),
+                QuotaOutcome::Throttled
+            )
+        {
+            return self.rate_limited_response();
         }
-
         if let Some(deny) = self.discovered_route_ops_policy(&method, &path, &headers) {
             return deny;
         }
-
-        let reads_config = self.runtime.may_read_engine_config();
-        if let Some(deny) = red_config_collection_guard(&method, &path, reads_config) {
+        if let Some(deny) =
+            red_config_collection_guard(&method, &path, self.runtime.may_read_engine_config())
+        {
             return deny;
         }
         let matched = Self::discovered_route(&method, &path);
         if let Some(matched) = &matched {
-            let request = route_catalog::RouteRequest {
+            let req = route_catalog::RouteRequest {
                 matched,
                 method: &method,
                 path: &path,
@@ -543,7 +490,7 @@ impl RedDBServer {
                 headers: &headers,
                 body: &body,
             };
-            if let Some(response) = self.route_discovered_buffered(&request) {
+            if let Some(response) = self.route_discovered_buffered(&req) {
                 return response;
             }
         }
@@ -554,14 +501,14 @@ impl RedDBServer {
             return json_error(404, "not found");
         }
         if method == "GET" {
-            if let Some(ui_dir) = self.ui_dir() {
-                if let Some(response) = crate::server::ui_static::serve_bundle_asset(ui_dir, &path)
-                {
-                    return response;
-                }
+            if let Some(response) = self
+                .ui_dir()
+                .and_then(|dir| crate::server::ui_static::serve_bundle_asset(dir, &path))
+            {
+                return response;
             }
         }
-        json_error(404, format!("route not found: {} {}", method, path))
+        json_error(404, format!("route not found: {method} {path}"))
     }
 
     pub(crate) fn resolve_projection_payload(
@@ -587,11 +534,7 @@ impl RedDBServer {
         self.runtime
             .write_under_commit_policy(
                 || handler(self, request),
-                |response| {
-                    response
-                        .as_ref()
-                        .is_some_and(|response| response.status < 400)
-                },
+                |response| response.as_ref().is_some_and(|r| r.status < 400),
             )
             .unwrap_or_else(|error| {
                 let (status, message) = map_runtime_error(&error);
@@ -606,14 +549,14 @@ impl RedDBServer {
         path: &str,
         body: &[u8],
     ) -> Option<HttpResponse> {
-        let config_key = path.strip_prefix("/config/")?.trim_matches('/');
-        if config_key.is_empty() {
+        let key = path.strip_prefix("/config/")?.trim_matches('/');
+        if key.is_empty() {
             return None;
         }
         Some(match method {
-            "GET" => self.handle_config_get_key(config_key),
-            "PUT" => self.handle_config_set_key(config_key, body.to_vec()),
-            "DELETE" => self.handle_config_delete_key(config_key),
+            "GET" => self.handle_config_get_key(key),
+            "PUT" => self.handle_config_set_key(key, body.to_vec()),
+            "DELETE" => self.handle_config_delete_key(key),
             _ => json_error(405, "method not allowed"),
         })
     }
@@ -627,55 +570,45 @@ impl RedDBServer {
         body: &[u8],
     ) -> Option<HttpResponse> {
         if let Some(collection) = collection_kv_invalidate_tags_path(path) {
-            return Some(match method {
-                "POST" => {
-                    if let Some(deny) =
-                        self.check_collection_http_policy(headers, "delete", collection)
-                    {
-                        deny
-                    } else {
-                        self.handle_invalidate_kv_tags(collection, body.to_vec())
-                    }
-                }
-                _ => json_error(405, "method not allowed for KV tag invalidation endpoint"),
+            return Some(if method != "POST" {
+                json_error(405, "method not allowed for KV tag invalidation endpoint")
+            } else if let Some(deny) =
+                self.check_collection_http_policy(headers, "delete", collection)
+            {
+                deny
+            } else {
+                self.handle_invalidate_kv_tags(collection, body.to_vec())
             });
         }
         if let Some((collection, key)) = collection_kv_watch_path(path) {
-            return Some(match method {
-                "GET" => {
-                    if let Some(deny) =
-                        self.check_collection_http_policy(headers, "select", &collection)
-                    {
-                        deny
-                    } else {
-                        self.handle_watch_kv(&collection, &key, query)
-                    }
-                }
-                _ => json_error(405, "method not allowed for KV watch endpoint"),
-            });
-        }
-        if let Some((collection, key)) = collection_kv_path(path) {
-            let policy_action = match method {
-                "GET" => "select",
-                "PUT" => "insert",
-                "PATCH" => "update",
-                "DELETE" => "delete",
-                _ => return Some(json_error(405, "method not allowed for KV endpoint")),
-            };
-            if let Some(deny) =
-                self.check_collection_http_policy(headers, policy_action, &collection)
+            return Some(if method != "GET" {
+                json_error(405, "method not allowed for KV watch endpoint")
+            } else if let Some(deny) =
+                self.check_collection_http_policy(headers, "select", &collection)
             {
-                return Some(deny);
-            }
-            return Some(match method {
-                "GET" => self.handle_get_kv(&collection, &key),
-                "PUT" => self.handle_put_kv(&collection, &key, body.to_vec()),
-                "PATCH" => self.handle_patch_kv(&collection, &key, body.to_vec()),
-                "DELETE" => self.handle_delete_kv(&collection, &key),
-                _ => json_error(405, "method not allowed for KV endpoint"),
+                deny
+            } else {
+                self.handle_watch_kv(&collection, &key, query)
             });
         }
-        None
+        let (collection, key) = collection_kv_path(path)?;
+        let policy_action = match method {
+            "GET" => "select",
+            "PUT" => "insert",
+            "PATCH" => "update",
+            "DELETE" => "delete",
+            _ => return Some(json_error(405, "method not allowed for KV endpoint")),
+        };
+        if let Some(deny) = self.check_collection_http_policy(headers, policy_action, &collection) {
+            return Some(deny);
+        }
+        Some(match method {
+            "GET" => self.handle_get_kv(&collection, &key),
+            "PUT" => self.handle_put_kv(&collection, &key, body.to_vec()),
+            "PATCH" => self.handle_patch_kv(&collection, &key, body.to_vec()),
+            "DELETE" => self.handle_delete_kv(&collection, &key),
+            _ => json_error(405, "method not allowed for KV endpoint"),
+        })
     }
 
     pub(crate) fn handle_index_action_route(
@@ -687,14 +620,15 @@ impl RedDBServer {
         if method != "POST" {
             return None;
         }
+        let admin = self.admin_use_cases();
         let result = match action {
-            "enable" => self.admin_use_cases().set_index_enabled(name, true),
-            "disable" => self.admin_use_cases().set_index_enabled(name, false),
-            "warmup" => self.admin_use_cases().warmup_index(name),
-            "building" => self.admin_use_cases().mark_index_building(name),
-            "fail" => self.admin_use_cases().fail_index(name),
-            "stale" => self.admin_use_cases().mark_index_stale(name),
-            "ready" => self.admin_use_cases().mark_index_ready(name),
+            "enable" => admin.set_index_enabled(name, true),
+            "disable" => admin.set_index_enabled(name, false),
+            "warmup" => admin.warmup_index(name),
+            "building" => admin.mark_index_building(name),
+            "fail" => admin.fail_index(name),
+            "stale" => admin.mark_index_stale(name),
+            "ready" => admin.mark_index_ready(name),
             _ => return None,
         };
         Some(match result {
@@ -711,17 +645,17 @@ impl RedDBServer {
     }
 
     fn route_alias_target(method: &str, path: &str) -> Option<String> {
-        let method = route_catalog::RouteMethod::from_http_method(method)?;
+        let method = RouteMethod::from_http_method(method)?;
         routes::discovered_route_catalog().resolve_alias(method, path)
     }
 
     fn discovered_route(method: &str, path: &str) -> Option<route_catalog::RouteMatch<'static>> {
-        let method = route_catalog::RouteMethod::from_http_method(method)?;
+        let method = RouteMethod::from_http_method(method)?;
         routes::discovered_route_catalog().find(method, path)
     }
 
     fn discovered_route_method_not_allowed(method: &str, path: &str) -> bool {
-        let Some(method) = route_catalog::RouteMethod::from_http_method(method) else {
+        let Some(method) = RouteMethod::from_http_method(method) else {
             return false;
         };
         let catalog = routes::discovered_route_catalog();
@@ -732,11 +666,10 @@ impl RedDBServer {
         &self,
         method: &str,
         path: &str,
-        middleware: route_catalog::RouteMiddleware,
+        middleware: RouteMiddleware,
     ) -> bool {
         Self::discovered_route(method, path)
-            .map(|matched| matched.spec.middlewares.contains(&middleware))
-            .unwrap_or(false)
+            .is_some_and(|matched| matched.spec.middlewares.contains(&middleware))
     }
 
     fn discovered_route_ops_policy(
@@ -747,7 +680,7 @@ impl RedDBServer {
     ) -> Option<HttpResponse> {
         let matched = Self::discovered_route(method, path)?;
         for middleware in matched.spec.middlewares {
-            if let route_catalog::RouteMiddleware::OpsPolicy(action) = *middleware {
+            if let RouteMiddleware::OpsPolicy(action) = *middleware {
                 if takes_admin_token(path)
                     && read_admin_token().is_some_and(|expected| presents_token(headers, &expected))
                 {
@@ -779,11 +712,11 @@ impl RedDBServer {
         }
     }
 
-    fn listener_surface(&self) -> route_catalog::ListenerSurface {
+    fn listener_surface(&self) -> ListenerSurface {
         match self.options.surface {
-            crate::server::ServerSurface::Public => route_catalog::ListenerSurface::Public,
-            crate::server::ServerSurface::AdminOnly => route_catalog::ListenerSurface::Admin,
-            crate::server::ServerSurface::MetricsOnly => route_catalog::ListenerSurface::Metrics,
+            ServerSurface::Public => ListenerSurface::Public,
+            ServerSurface::AdminOnly => ListenerSurface::Admin,
+            ServerSurface::MetricsOnly => ListenerSurface::Metrics,
         }
     }
 
@@ -791,19 +724,14 @@ impl RedDBServer {
         if let Some(matched) = Self::discovered_route(method, path) {
             return matched.spec.surfaces.contains(&self.listener_surface());
         }
-
+        let is_health_or_metrics =
+            path == "/metrics" || path.starts_with("/health/") || path == "/health";
         match self.options.surface {
-            crate::server::ServerSurface::Public => true,
-            crate::server::ServerSurface::AdminOnly => {
-                path.starts_with("/admin/")
-                    || path == "/metrics"
-                    || path == "/admin"
-                    || path.starts_with("/health/")
-                    || path == "/health"
+            ServerSurface::Public => true,
+            ServerSurface::AdminOnly => {
+                path.starts_with("/admin/") || path == "/admin" || is_health_or_metrics
             }
-            crate::server::ServerSurface::MetricsOnly => {
-                path == "/metrics" || path.starts_with("/health/") || path == "/health"
-            }
+            ServerSurface::MetricsOnly => is_health_or_metrics,
         }
     }
 
@@ -812,12 +740,48 @@ impl RedDBServer {
             .is_ok()
     }
 
+    fn check_admin_token_gate(
+        &self,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Option<Result<Option<AuthCaller>, HttpResponse>> {
+        if let Some(expected) = read_admin_token() {
+            return Some(if presents_token(headers, &expected) {
+                Ok(resolve_auth_caller(self, headers))
+            } else {
+                Err(json_error(401, "unauthorized"))
+            });
+        }
+        path.starts_with("/v1/_admin/")
+            .then(|| Err(json_error(401, "unauthorized")))
+    }
+
     fn authorize_and_resolve_caller(
         &self,
         method: &str,
         path: &str,
         headers: &BTreeMap<String, String>,
-    ) -> Result<Option<crate::server::handlers_auth::AuthCaller>, HttpResponse> {
+    ) -> Result<Option<AuthCaller>, HttpResponse> {
+        const PUBLIC_GET: &[&str] = &[
+            "/health",
+            "/ready",
+            "/ready/query",
+            "/ready/write",
+            "/ready/repair",
+            "/ready/serverless",
+            "/ready/serverless/query",
+            "/ready/serverless/write",
+            "/ready/serverless/repair",
+            "/capabilities",
+            "/auth/capabilities",
+        ];
+        const PUBLIC_POST: &[&str] = &[
+            "/auth/login",
+            "/auth/bootstrap",
+            "/auth/browser/login",
+            "/auth/browser/refresh",
+            "/auth/browser/logout",
+        ];
         let mut admin_role_required = false;
         let mut platform_admin_required = false;
         let mut bearer_required = false;
@@ -830,39 +794,24 @@ impl RedDBServer {
             runtime_checks_role = OPEN_TO_READERS.contains(&matched.spec.id);
             if matches!(
                 matched.spec.auth,
-                route_catalog::RouteAuth::Public | route_catalog::RouteAuth::OptionalUser
+                RouteAuth::Public | RouteAuth::OptionalUser
             ) {
-                return Ok(crate::server::handlers_auth::resolve_auth_caller(
-                    self, headers,
-                ));
+                return Ok(resolve_auth_caller(self, headers));
             }
             beyond_a_tenant =
                 method != "GET" && route_catalog::reaches_beyond_a_tenant(matched.spec.id);
-            if beyond_a_tenant && route_catalog::needs_a_login(matched.spec.id)
-                || matches!(
-                    matched.spec.auth,
-                    route_catalog::RouteAuth::OpsCapability(_)
-                )
+            if (beyond_a_tenant && route_catalog::needs_a_login(matched.spec.id))
+                || matches!(matched.spec.auth, RouteAuth::OpsCapability(_))
             {
                 bearer_required = true;
             }
             if matches!(
                 matched.spec.auth,
-                route_catalog::RouteAuth::AdminToken | route_catalog::RouteAuth::PlatformAdmin
+                RouteAuth::AdminToken | RouteAuth::PlatformAdmin
             ) {
-                platform_admin_required =
-                    matches!(matched.spec.auth, route_catalog::RouteAuth::PlatformAdmin);
-                if let Some(expected) = read_admin_token() {
-                    return if presents_token(headers, &expected) {
-                        Ok(crate::server::handlers_auth::resolve_auth_caller(
-                            self, headers,
-                        ))
-                    } else {
-                        Err(json_error(401, "unauthorized"))
-                    };
-                }
-                if path.starts_with("/v1/_admin/") {
-                    return Err(json_error(401, "unauthorized"));
+                platform_admin_required = matches!(matched.spec.auth, RouteAuth::PlatformAdmin);
+                if let Some(res) = self.check_admin_token_gate(path, headers) {
+                    return res;
                 }
                 admin_role_required = true;
             }
@@ -872,54 +821,24 @@ impl RedDBServer {
             && !path.starts_with("/admin/")
             && !path.starts_with("/v1/_admin/")
             && path != "/metrics"
+            && self
+                .ui_dir()
+                .is_some_and(|dir| crate::server::ui_static::bundle_asset_exists(dir, path))
         {
-            if let Some(ui_dir) = self.ui_dir() {
-                if crate::server::ui_static::bundle_asset_exists(ui_dir, path) {
-                    return Ok(crate::server::handlers_auth::resolve_auth_caller(
-                        self, headers,
-                    ));
-                }
-            }
+            return Ok(resolve_auth_caller(self, headers));
         }
 
-        let requires_admin_token = path.starts_with("/v1/_admin/");
-        if takes_admin_token(path) || requires_admin_token {
-            if let Some(expected) = read_admin_token() {
-                if !presents_token(headers, &expected) {
-                    return Err(json_error(401, "unauthorized"));
-                }
-                return Ok(crate::server::handlers_auth::resolve_auth_caller(
-                    self, headers,
-                ));
-            }
-            if requires_admin_token {
-                return Err(json_error(401, "unauthorized"));
+        if takes_admin_token(path) || path.starts_with("/v1/_admin/") {
+            if let Some(res) = self.check_admin_token_gate(path, headers) {
+                return res;
             }
             admin_role_required = true;
         }
 
-        if matches!(
-            (method, path),
-            ("GET", "/health")
-                | ("GET", "/ready")
-                | ("GET", "/ready/query")
-                | ("GET", "/ready/write")
-                | ("GET", "/ready/repair")
-                | ("GET", "/ready/serverless")
-                | ("GET", "/ready/serverless/query")
-                | ("GET", "/ready/serverless/write")
-                | ("GET", "/ready/serverless/repair")
-                | ("POST", "/auth/login")
-                | ("POST", "/auth/bootstrap")
-                | ("POST", "/auth/browser/login")
-                | ("POST", "/auth/browser/refresh")
-                | ("POST", "/auth/browser/logout")
-                | ("GET", "/capabilities")
-                | ("GET", "/auth/capabilities")
-        ) {
-            return Ok(crate::server::handlers_auth::resolve_auth_caller(
-                self, headers,
-            ));
+        if (method == "GET" && PUBLIC_GET.contains(&path))
+            || (method == "POST" && PUBLIC_POST.contains(&path))
+        {
+            return Ok(resolve_auth_caller(self, headers));
         }
 
         let auth_store = self.auth_store.as_deref();
@@ -938,11 +857,10 @@ impl RedDBServer {
 
         match token {
             Some(tok) => {
-                let caller = match resolve_bearer_caller(tok, &self.runtime, auth_store) {
-                    BearerCallerOutcome::Valid(caller) => caller,
-                    BearerCallerOutcome::Invalid | BearerCallerOutcome::NoMatch => {
-                        return Err(json_error(401, "unauthorized"));
-                    }
+                let BearerCallerOutcome::Valid(caller) =
+                    resolve_bearer_caller(tok, &self.runtime, auth_store)
+                else {
+                    return Err(json_error(401, "unauthorized"));
                 };
                 let is_self_probe =
                     matches!((method, path), ("POST", "/auth/can" | "/auth/logout"));
@@ -958,33 +876,30 @@ impl RedDBServer {
                     || path == "/mcp"
                     || path.starts_with("/rest/v1/")
                     || runtime_checks_role
+                    || !is_write
                 {
                     caller.role.can_read()
-                } else if is_write {
+                } else {
                     caller.role.can_write()
-                } else {
-                    caller.role.can_read()
                 };
-                if allowed {
-                    if platform_admin_required && caller.id.tenant.is_some() {
-                        Err(json_error(403, "platform admin required"))
-                    } else if beyond_a_tenant && caller.id.tenant.is_some() {
-                        Err(json_error(
-                            403,
-                            "this reaches beyond one tenant; only a user without a tenant can do it",
-                        ))
-                    } else if let Some(command) =
-                        checked_command.filter(|command| !self.may_run_command(&caller, command))
-                    {
-                        Err(json_error(
-                            403,
-                            format!("command {} denied by policy", command.id),
-                        ))
-                    } else {
-                        Ok(Some(caller))
-                    }
-                } else {
+                if !allowed {
                     Err(json_error(401, "unauthorized"))
+                } else if platform_admin_required && caller.id.tenant.is_some() {
+                    Err(json_error(403, "platform admin required"))
+                } else if beyond_a_tenant && caller.id.tenant.is_some() {
+                    Err(json_error(
+                        403,
+                        "this reaches beyond one tenant; only a user without a tenant can do it",
+                    ))
+                } else if let Some(cmd) =
+                    checked_command.filter(|cmd| !self.may_run_command(&caller, cmd))
+                {
+                    Err(json_error(
+                        403,
+                        format!("command {} denied by policy", cmd.id),
+                    ))
+                } else {
+                    Ok(Some(caller))
                 }
             }
             None => {
@@ -1001,11 +916,7 @@ impl RedDBServer {
         }
     }
 
-    fn may_run_command(
-        &self,
-        caller: &crate::server::handlers_auth::AuthCaller,
-        command: &route_catalog::CommandSpec,
-    ) -> bool {
+    fn may_run_command(&self, caller: &AuthCaller, command: &route_catalog::CommandSpec) -> bool {
         let Some(auth_store) = self.auth_store.as_deref() else {
             return true;
         };
@@ -1014,8 +925,8 @@ impl RedDBServer {
             "command",
             format!("{}:{}", command.audience.as_str(), command.id),
         );
-        if let Some(tenant) = &tenant {
-            resource = resource.with_tenant(tenant.clone());
+        if let Some(t) = &tenant {
+            resource = resource.with_tenant(t.clone());
         }
         let context = crate::auth::policies::EvalContext {
             principal_tenant: tenant.clone(),
@@ -1049,20 +960,20 @@ const OPEN_TO_READERS: &[&str] = &[
 ];
 
 enum BearerCallerOutcome {
-    Valid(crate::server::handlers_auth::AuthCaller),
+    Valid(AuthCaller),
     Invalid,
     NoMatch,
 }
 
 fn resolve_bearer_caller(
     token: &str,
-    runtime: &crate::runtime::RedDBRuntime,
-    auth_store: Option<&crate::auth::store::AuthStore>,
+    runtime: &RedDBRuntime,
+    auth_store: Option<&AuthStore>,
 ) -> BearerCallerOutcome {
     let token_fp = token_fingerprint(token);
     if looks_like_jwt(token) {
         if let Some(validator) = runtime.oauth_validator() {
-            match crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, token) {
+            return match crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, token) {
                 Ok((tenant, username, role)) => {
                     tracing::info!(
                         target: "reddb::http_auth",
@@ -1071,10 +982,10 @@ fn resolve_bearer_caller(
                         token_sha256 = %token_fp,
                         "JWT accepted"
                     );
-                    return BearerCallerOutcome::Valid(crate::server::handlers_auth::AuthCaller {
+                    BearerCallerOutcome::Valid(AuthCaller {
                         id: crate::auth::UserId::from_parts(tenant.as_deref(), &username),
                         role,
-                    });
+                    })
                 }
                 Err(reason) => {
                     tracing::warn!(
@@ -1084,18 +995,16 @@ fn resolve_bearer_caller(
                         reason = %reddb_wire::audit_safe_log_field(&reason),
                         "JWT rejected"
                     );
-                    return BearerCallerOutcome::Invalid;
+                    BearerCallerOutcome::Invalid
                 }
-            }
+            };
         }
     }
     let Some(auth_store) = auth_store else {
         return BearerCallerOutcome::NoMatch;
     };
     match auth_store.validate_token_full(token) {
-        Some((id, role)) => {
-            BearerCallerOutcome::Valid(crate::server::handlers_auth::AuthCaller { id, role })
-        }
+        Some((id, role)) => BearerCallerOutcome::Valid(AuthCaller { id, role }),
         None => {
             tracing::debug!(
                 target: "reddb::http_auth",
@@ -1116,69 +1025,29 @@ pub(crate) enum BearerOutcome {
 
 pub(crate) fn looks_like_jwt(token: &str) -> bool {
     let mut parts = token.split('.');
-    let (Some(h), Some(p), Some(s)) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return false;
     };
-    if parts.next().is_some() {
-        return false;
-    }
-    if h.is_empty() || p.is_empty() || s.is_empty() {
-        return false;
-    }
-    let valid_b64url = |chunk: &str| {
-        chunk
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    let valid = |chunk: &str| {
+        !chunk.is_empty()
+            && chunk
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
-    valid_b64url(h) && valid_b64url(p) && valid_b64url(s)
+    valid(h) && valid(p) && valid(s)
 }
 
 pub(crate) fn resolve_bearer_role(
     token: &str,
-    runtime: &crate::runtime::RedDBRuntime,
-    auth_store: Option<&crate::auth::store::AuthStore>,
+    runtime: &RedDBRuntime,
+    auth_store: Option<&AuthStore>,
 ) -> BearerOutcome {
-    let token_fp = token_fingerprint(token);
-    if looks_like_jwt(token) {
-        if let Some(validator) = runtime.oauth_validator() {
-            match crate::wire::redwire::auth::validate_oauth_jwt(&validator, token) {
-                Ok((username, role)) => {
-                    tracing::info!(
-                        target: "reddb::http_auth",
-                        method = "oauth_jwt",
-                        user = %reddb_wire::audit_safe_log_field(&username),
-                        token_sha256 = %token_fp,
-                        "JWT accepted"
-                    );
-                    return BearerOutcome::Valid(role);
-                }
-                Err(reason) => {
-                    tracing::warn!(
-                        target: "reddb::http_auth",
-                        method = "oauth_jwt",
-                        token_sha256 = %token_fp,
-                        reason = %reddb_wire::audit_safe_log_field(&reason),
-                        "JWT rejected"
-                    );
-                    return BearerOutcome::Invalid;
-                }
-            }
-        }
-    }
-    let Some(auth_store) = auth_store else {
-        return BearerOutcome::NoMatch;
-    };
-    match auth_store.validate_token(token) {
-        Some((_username, role)) => BearerOutcome::Valid(role),
-        None => {
-            tracing::debug!(
-                target: "reddb::http_auth",
-                method = "bearer",
-                token_sha256 = %token_fp,
-                "bearer token unknown"
-            );
-            BearerOutcome::NoMatch
-        }
+    match resolve_bearer_caller(token, runtime, auth_store) {
+        BearerCallerOutcome::Valid(caller) => BearerOutcome::Valid(caller.role),
+        BearerCallerOutcome::Invalid => BearerOutcome::Invalid,
+        BearerCallerOutcome::NoMatch => BearerOutcome::NoMatch,
     }
 }
 
@@ -1187,16 +1056,10 @@ fn token_fingerprint(token: &str) -> String {
     crate::utils::to_hex_prefix(&digest, 8)
 }
 
-pub(crate) fn handle_chain_tip(
-    runtime: &crate::runtime::RedDBRuntime,
-    collection: &str,
-) -> HttpResponse {
+pub(crate) fn handle_chain_tip(runtime: &RedDBRuntime, collection: &str) -> HttpResponse {
     let value = match runtime.try_chain_tip_for_collection(collection) {
         Ok(value) => value,
-        Err(error) => {
-            let (status, message) = map_runtime_error(&error);
-            return json_error(status, message);
-        }
+        Err(error) => return runtime_err_response(&error),
     };
     let Some(tip) = value else {
         return json_error(
@@ -1205,10 +1068,7 @@ pub(crate) fn handle_chain_tip(
         );
     };
     let server_time = crate::runtime::blockchain_kind::now_ms();
-    let mut hex = String::with_capacity(64);
-    for b in tip.hash.iter() {
-        hex.push_str(&format!("{b:02x}"));
-    }
+    let hex: String = tip.hash.iter().map(|b| format!("{b:02x}")).collect();
     json_response(
         200,
         crate::json!({
@@ -1236,16 +1096,10 @@ fn takes_admin_token(path: &str) -> bool {
     path.starts_with("/admin/") || path == "/metrics"
 }
 
-pub(crate) fn handle_verify_chain(
-    runtime: &crate::runtime::RedDBRuntime,
-    collection: &str,
-) -> HttpResponse {
+pub(crate) fn handle_verify_chain(runtime: &RedDBRuntime, collection: &str) -> HttpResponse {
     let value = match runtime.try_verify_chain_for_collection(collection) {
         Ok(value) => value,
-        Err(error) => {
-            let (status, message) = map_runtime_error(&error);
-            return json_error(status, message);
-        }
+        Err(error) => return runtime_err_response(&error),
     };
     let Some(outcome) = value else {
         return json_error(
@@ -1260,48 +1114,31 @@ pub(crate) fn handle_verify_chain(
         crate::json!({
             "checked": outcome.checked as f64,
             "ok": outcome.ok,
-            "first_bad_height": match outcome.first_bad_height {
-                Some(h) => crate::json::Value::Number(h as f64),
-                None => crate::json::Value::Null,
-            },
+            "first_bad_height": outcome.first_bad_height.map_or(JsonValue::Null, |h| JsonValue::Number(h as f64)),
         }),
     )
 }
 
 pub(crate) fn handle_clear_integrity_flag(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     collection: &str,
 ) -> HttpResponse {
-    let cleared = match runtime.try_clear_chain_integrity_flag(collection) {
-        Ok(value) => value,
-        Err(error) => {
-            let (status, message) = map_runtime_error(&error);
-            return json_error(status, message);
-        }
-    };
-    if !cleared {
-        return json_error(
+    match runtime.try_clear_chain_integrity_flag(collection) {
+        Err(error) => runtime_err_response(&error),
+        Ok(false) => json_error(
             404,
             format!(
                 "clear-integrity-flag: collection '{collection}' is not a blockchain or does not exist"
             ),
-        );
+        ),
+        Ok(true) => json_response(200, crate::json!({ "ok": true, "collection": collection.to_string() })),
     }
-    json_response(
-        200,
-        crate::json!({ "ok": true, "collection": collection.to_string() }),
-    )
 }
 
-fn emit_capacity_refused_audit(
-    runtime: &crate::runtime::RedDBRuntime,
-    principal: &str,
-    err: &crate::server::output_stream::AcquireError,
-) {
-    use crate::server::output_stream::AcquireError;
+fn emit_capacity_refused_audit(runtime: &RedDBRuntime, principal: &str, err: &AcquireError) {
     let (limit, current) = match err {
-        AcquireError::GlobalExhausted { limit, current } => (*limit, *current),
-        AcquireError::PrincipalExhausted { limit, current, .. } => (*limit, *current),
+        AcquireError::GlobalExhausted { limit, current }
+        | AcquireError::PrincipalExhausted { limit, current, .. } => (*limit, *current),
     };
     crate::server::output_stream::audit_stream_capacity_refused(
         runtime,
@@ -1315,6 +1152,15 @@ fn emit_capacity_refused_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::SearchContextInput;
+    use crate::auth::enforcement_mode::PolicyEnforcementMode;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+    use crate::runtime::control_events::{
+        ControlEventConfig, ControlEventCtx, ControlEventError, ControlEventLedger, EventId,
+    };
+    use std::sync::atomic::Ordering;
 
     fn request(path: &str) -> HttpRequest {
         request_with("GET", path, Vec::new())
@@ -1328,16 +1174,13 @@ mod tests {
                 (format!("/v1/collections/{collection}/scan"), 200),
                 (format!("/collections/{collection}/entities/999"), 404),
             ] {
-                let response = self.route(request(&path));
-                let expected = if recovering { 503 } else { normal };
-                assert_eq!(
-                    response.status, expected,
-                    "{path} returned {:?}",
-                    response.body
-                );
+                let r = self.route(request(&path));
+                assert_eq!(r.status, if recovering { 503 } else { normal });
             }
-            let other = self.route(request("/collections/missing/schema"));
-            assert_eq!(other.status, 404);
+            assert_eq!(
+                self.route(request("/collections/missing/schema")).status,
+                404
+            );
             let denied = self.local_collection_read(collection, || json_error(403, "forbidden"));
             assert_eq!(denied.status, 403);
         }
@@ -1354,525 +1197,492 @@ mod tests {
     }
 
     fn request_with_bearer(method: &str, path: &str, body: Vec<u8>, token: &str) -> HttpRequest {
-        let mut request = request_with(method, path, body);
+        let mut req = request_with(method, path, body);
         if !token.is_empty() {
-            request
-                .headers
-                .insert("authorization".to_string(), format!("Bearer {token}"));
+            req.headers
+                .insert("authorization".into(), format!("Bearer {token}"));
         }
-        request
+        req
     }
 
-    fn server_with_open_store() -> (RedDBServer, std::sync::Arc<crate::auth::store::AuthStore>) {
+    fn json_req(method: &str, path: &str, body: &str, token: &str) -> HttpRequest {
+        let mut req = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
+        req.headers
+            .insert("content-type".into(), "application/json".into());
+        req
+    }
+
+    fn rtext(r: &HttpResponse) -> String {
+        String::from_utf8_lossy(&r.body).into_owned()
+    }
+
+    fn parse_json(body: &[u8]) -> JsonValue {
+        crate::json::from_slice(body).unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    struct RouteClient<'a>(&'a RedDBServer, &'a str);
+    impl<'a> RouteClient<'a> {
+        fn call(&self, m: &str, p: &str, b: &str) -> (u16, String) {
+            let r = self.0.route(json_req(m, p, b, self.1));
+            (r.status, rtext(&r))
+        }
+        fn st(&self, m: &str, p: &str, b: &str) -> u16 {
+            self.0.route(json_req(m, p, b, self.1)).status
+        }
+        fn get(&self, p: &str) -> (u16, String) {
+            self.call("GET", p, "")
+        }
+        fn get_st(&self, p: &str) -> u16 {
+            self.st("GET", p, "")
+        }
+        fn put(&self, p: &str, b: &str) -> u16 {
+            self.st("PUT", p, b)
+        }
+        fn post(&self, p: &str, b: &str) -> u16 {
+            self.st("POST", p, b)
+        }
+        fn del(&self, p: &str) -> u16 {
+            self.st("DELETE", p, "")
+        }
+        fn sql(&self, q: &str) -> (u16, String) {
+            self.call(
+                "POST",
+                "/query",
+                &crate::json!({"query": q}).to_string_compact(),
+            )
+        }
+        fn probe(&self, m: &str, p: &str, b: &str) -> (u16, String) {
+            let r = self.0.route(json_req(m, p, b, self.1));
+            (r.status, without_query_echo(&r.body))
+        }
+        fn psql(&self, q: &str) -> (u16, String) {
+            self.probe(
+                "POST",
+                "/query",
+                &crate::json!({"query": q}).to_string_compact(),
+            )
+        }
+        fn raw(&self, m: &str, p: &str, b: &str) -> HttpResponse {
+            self.0
+                .route(request_with_bearer(m, p, b.as_bytes().to_vec(), self.1))
+        }
+        fn raw_st(&self, m: &str, p: &str, b: &str) -> u16 {
+            self.raw(m, p, b).status
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct HttpClient<'a>(&'a RedDBServer, Option<&'a str>);
+    impl<'a> HttpClient<'a> {
+        fn new(s: &'a RedDBServer, tok: &'a str) -> Self {
+            Self(s, Some(tok))
+        }
+        fn anon(s: &'a RedDBServer) -> Self {
+            Self(s, None)
+        }
+        fn send(&self, m: &str, p: &str, b: &str) -> (u16, String) {
+            b108_http(self.0, self.1, m, p, b)
+        }
+        fn get(&self, p: &str) -> (u16, String) {
+            self.send("GET", p, "")
+        }
+        fn post(&self, p: &str, b: &str) -> (u16, String) {
+            self.send("POST", p, b)
+        }
+        fn put(&self, p: &str, b: &str) -> (u16, String) {
+            self.send("PUT", p, b)
+        }
+        fn get_st(&self, p: &str) -> u16 {
+            self.get(p).0
+        }
+        fn post_st(&self, p: &str, b: &str) -> u16 {
+            self.post(p, b).0
+        }
+    }
+
+    fn fresh_server() -> RedDBServer {
+        RedDBServer::new(RedDBRuntime::mem())
+    }
+
+    fn server_with_auth(config: AuthConfig) -> (RedDBServer, Arc<AuthStore>) {
+        let auth = Arc::new(AuthStore::new(config));
+        (
+            RedDBServer::new(RedDBRuntime::mem()).with_auth(Arc::clone(&auth)),
+            auth,
+        )
+    }
+
+    fn auth_server(require_auth: bool) -> (RedDBServer, Arc<AuthStore>) {
+        server_with_auth(AuthConfig {
+            enabled: true,
+            require_auth,
+            ..AuthConfig::default()
+        })
+    }
+
+    fn open_server(options: RedDBOptions) -> (RedDBServer, Arc<AuthStore>) {
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            session_ttl_secs: 60,
+            require_auth: false,
+            ..AuthConfig::default()
+        }));
+        let rt = RedDBRuntime::with_options(options).unwrap();
+        rt.set_auth_store(Arc::clone(&store));
+        (RedDBServer::new(rt).with_auth(Arc::clone(&store)), store)
+    }
+
+    fn server_with_open_store() -> (RedDBServer, Arc<AuthStore>) {
         open_server(RedDBOptions::in_memory())
     }
 
-    fn open_server(
-        options: RedDBOptions,
-    ) -> (RedDBServer, std::sync::Arc<crate::auth::store::AuthStore>) {
-        let store = std::sync::Arc::new(crate::auth::store::AuthStore::new(
-            crate::auth::AuthConfig {
-                enabled: true,
-                session_ttl_secs: 60,
-                require_auth: false,
-                auto_encrypt_storage: false,
-                vault_enabled: false,
-                cert: Default::default(),
-                oauth: Default::default(),
-            },
-        ));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime.set_auth_store(std::sync::Arc::clone(&store));
-        let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&store));
-        (server, store)
+    fn issue_token(auth: &AuthStore, tenant: Option<&str>, user: &str, role: Role) -> String {
+        auth.create_user_in_tenant(tenant, user, "pw", role)
+            .unwrap();
+        auth.authenticate_in_tenant(tenant, user, "pw")
+            .unwrap()
+            .token
     }
 
-    fn b108_http(
-        server: &RedDBServer,
-        token: Option<&str>,
-        method: &str,
-        path: &str,
-        body: &str,
-    ) -> (u16, String) {
-        use std::io::{Read, Write};
+    fn api_key(auth: &AuthStore, tenant: Option<&str>, user: &str, role: Role) -> String {
+        auth.create_user_in_tenant(tenant, user, "pw", role)
+            .unwrap();
+        auth.create_api_key_in_tenant(tenant, user, "k", role)
+            .unwrap()
+            .key
+    }
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind HTTP listener");
-        let address = listener.local_addr().expect("HTTP address");
-        let server = server.clone();
-        let task =
-            std::thread::spawn(move || server.serve_one_on(listener).expect("serve request"));
-        let mut stream = std::net::TcpStream::connect(address).expect("connect HTTP");
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-            .expect("read timeout");
-        let authorization = token
-            .map(|token| format!("Authorization: Bearer {token}\r\n"))
-            .unwrap_or_default();
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+    fn open_store_roles() -> (RedDBServer, Arc<AuthStore>, String, String, String) {
+        let (s, st) = server_with_open_store();
+        let r = issue_token(&st, None, "reader", Role::Read);
+        let w = issue_token(&st, None, "writer", Role::Write);
+        let b = issue_token(&st, None, "boss", Role::Admin);
+        (s, st, r, w, b)
+    }
+
+    fn seed_secrets(boss: RouteClient<'_>, api_key: &str, backup: &str) {
+        assert_eq!(
+            boss.put(
+                "/config/secret.api_key",
+                &format!(r#"{{"value":"{api_key}"}}"#)
+            ),
+            200
         );
-        stream.write_all(request.as_bytes()).expect("send HTTP");
-        let mut response = String::new();
-        stream.read_to_string(&mut response).expect("read HTTP");
-        task.join().expect("HTTP server thread");
-        let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
-        let status = headers
+        assert_eq!(
+            boss.put(
+                "/config/backup.destination",
+                &format!(r#"{{"value":"{backup}"}}"#)
+            ),
+            200
+        );
+    }
+
+    fn put_policy_json(auth: &AuthStore, json: &str) -> String {
+        let p = Policy::from_json_str(json).unwrap();
+        let id = p.id.clone();
+        auth.put_policy(p).unwrap();
+        id
+    }
+
+    fn attach_to(auth: &AuthStore, tenant: Option<&str>, user: &str, policy_id: &str) {
+        auth.attach_policy(
+            PrincipalRef::User(UserId::from_parts(tenant, user)),
+            policy_id,
+        )
+        .unwrap();
+    }
+
+    fn policy_json(id: &str, tenant: Option<&str>, effect: &str, act: &str, res: &str) -> String {
+        let tf = tenant.map_or(String::new(), |t| format!(r#","tenant":"{t}""#));
+        format!(
+            r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}","actions":[{act}],"resources":[{res}]}}]{tf}}}"#
+        )
+    }
+
+    fn grant(auth: &AuthStore, t: Option<&str>, u: &str, id: &str, eff: &str, a: &str, r: &str) {
+        let pid = put_policy_json(auth, &policy_json(id, None, eff, a, r));
+        attach_to(auth, t, u, &pid);
+    }
+
+    fn allow_p(auth: &AuthStore, u: &str, id: &str, a: &str, r: &str) {
+        grant(auth, None, u, id, "allow", a, r);
+    }
+
+    fn deny_p(auth: &AuthStore, u: &str, id: &str, a: &str, r: &str) {
+        grant(auth, None, u, id, "deny", a, r);
+    }
+
+    fn grant_all(auth: &AuthStore, tenant: Option<&str>, user: &str, id: &str) {
+        grant(auth, tenant, user, id, "allow", r#""*""#, r#""*""#);
+    }
+
+    fn first_entity_id(rt: &RedDBRuntime, col: &str) -> u64 {
+        let mut id = None;
+        rt.db()
+            .store()
+            .get_collection(col)
+            .unwrap()
+            .for_each_entity(|e| {
+                id = Some(e.id.raw());
+                false
+            });
+        id.unwrap()
+    }
+
+    fn run_8mb_stack(f: fn()) {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn b108_http(s: &RedDBServer, tok: Option<&str>, m: &str, p: &str, b: &str) -> (u16, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = s.clone();
+        let task = std::thread::spawn(move || server.serve_one_on(listener).unwrap());
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let auth = tok
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "{m} {p} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        task.join().unwrap();
+        let (hdr, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code = hdr
             .lines()
             .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .expect("HTTP status");
-        (status, body.to_string())
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap();
+        (code, body.to_string())
+    }
+
+    fn require_auth_store() -> Arc<AuthStore> {
+        Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }))
     }
 
     #[test]
     fn b108_tenant_ec_routes_fail_closed_over_http() {
-        use crate::auth::{AuthConfig, AuthStore, Role};
-
-        let runtime = RedDBRuntime::mem();
-        runtime
-            .exec("CREATE TABLE b108_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, balance FLOAT) PARTITION BY HASH (id) TENANT BY (tenant_id)");
-        runtime.exec(
+        let rt = RedDBRuntime::mem();
+        for sql in [
+            "CREATE TABLE b108_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, balance FLOAT) PARTITION BY HASH (id) TENANT BY (tenant_id)",
             "CREATE TABLE b108_masked (id INTEGER PRIMARY KEY, amount INTEGER MASKED WITH DEFAULT)",
-        );
-        runtime.exec("CREATE TABLE b108_rls (id INTEGER PRIMARY KEY, amount FLOAT)");
-        runtime.exec("CREATE POLICY b108_low_amount ON b108_rls FOR SELECT USING (amount < 10)");
-        runtime.exec("ALTER TABLE b108_rls ENABLE ROW LEVEL SECURITY");
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for (tenant, username, role) in [
-            ("A", "reader", Role::Read),
-            ("A", "writer", Role::Write),
-            ("B", "owner", Role::Write),
+            "CREATE TABLE b108_rls (id INTEGER PRIMARY KEY, amount FLOAT)",
+            "CREATE POLICY b108_low_amount ON b108_rls FOR SELECT USING (amount < 10)",
+            "ALTER TABLE b108_rls ENABLE ROW LEVEL SECURITY",
         ] {
-            auth.create_user_in_tenant(Some(tenant), username, "pw", role)
-                .expect("");
+            rt.exec(sql);
         }
-        let reader = auth
-            .create_api_key_in_tenant(Some("A"), "reader", "r", Role::Read)
-            .expect("")
-            .key;
-        let writer = auth
-            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
-            .expect("")
-            .key;
-        let owner = auth
-            .create_api_key_in_tenant(Some("B"), "owner", "b", Role::Write)
-            .expect("")
-            .key;
-        let server = RedDBServer::new(runtime.clone()).with_auth(auth);
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&owner),
-                "POST",
-                "/collections/b108_vault/rows",
-                r#"{"fields":{"id":1005,"tenant_id":"B","balance":54321}}"#,
-            )
-            .0,
-            200
+        let auth = require_auth_store();
+        let rk = api_key(&auth, Some("A"), "reader", Role::Read);
+        let wk = api_key(&auth, Some("A"), "writer", Role::Write);
+        let ok = api_key(&auth, Some("B"), "owner", Role::Write);
+        let s = RedDBServer::new(rt.clone()).with_auth(auth);
+        let (rdr, wtr, own) = (
+            HttpClient::new(&s, &rk),
+            HttpClient::new(&s, &wk),
+            HttpClient::new(&s, &ok),
         );
-        let mut ids = Vec::new();
-        runtime
-            .db()
-            .store()
-            .get_collection("b108_vault")
-            .expect("")
-            .for_each_entity(|entity| {
-                ids.push(entity.id.raw());
-                true
-            });
-        let id = *ids.first().expect("");
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&reader),
-                "GET",
-                &format!("/collections/b108_vault/entities/{id}"),
-                "",
-            )
-            .0,
-            404
-        );
-        for path in [
+        let row = r#"{"fields":{"id":1005,"tenant_id":"B","balance":54321}}"#;
+        assert_eq!(own.post("/collections/b108_vault/rows", row).0, 200);
+        let id = first_entity_id(&rt, "b108_vault");
+        let ep = format!("/collections/b108_vault/entities/{id}");
+        assert_eq!(rdr.get(&ep).0, 404);
+        for p in [
             format!("/ec/b108_vault/balance/status?id={id}"),
             format!("/v1/ops/ec/b108_vault/balance/status?id={id}"),
         ] {
-            assert_eq!(b108_http(&server, Some(&reader), "GET", &path, "").0, 403);
+            assert_eq!(rdr.get(&p).0, 403);
         }
-        for action in ["add", "sub", "set", "consolidate"] {
-            let path = format!("/ec/b108_vault/balance/{action}");
-            let body = format!(r#"{{"id":{id},"value":999}}"#);
+        let body = format!(r#"{{"id":{id},"value":999}}"#);
+        for act in ["add", "sub", "set", "consolidate"] {
             assert_eq!(
-                b108_http(&server, Some(&writer), "POST", &path, &body).0,
+                wtr.post(&format!("/ec/b108_vault/balance/{act}"), &body).0,
                 403
             );
         }
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&writer),
-                "POST",
-                "/v1/ops/ec/b108_vault/balance/set",
-                &format!(r#"{{"id":{id},"value":999}}"#),
-            )
-            .0,
-            403
-        );
-        for collection in ["b108_masked", "b108_rls"] {
+        assert_eq!(wtr.post("/v1/ops/ec/b108_vault/balance/set", &body).0, 403);
+        for col in ["b108_masked", "b108_rls"] {
+            assert_eq!(rdr.get(&format!("/ec/{col}/amount/status?id=1")).0, 403);
             assert_eq!(
-                b108_http(
-                    &server,
-                    Some(&reader),
-                    "GET",
-                    &format!("/ec/{collection}/amount/status?id=1"),
-                    "",
-                )
-                .0,
-                403
-            );
-            assert_eq!(
-                b108_http(
-                    &server,
-                    Some(&writer),
-                    "POST",
-                    &format!("/ec/{collection}/amount/set"),
-                    r#"{"id":1,"value":999}"#,
-                )
-                .0,
+                wtr.post(&format!("/ec/{col}/amount/set"), r#"{"id":1,"value":999}"#)
+                    .0,
                 403
             );
         }
-        let owner_read = b108_http(
-            &server,
-            Some(&owner),
-            "GET",
-            &format!("/collections/b108_vault/entities/{id}"),
-            "",
-        );
-        assert_eq!(owner_read.0, 200);
-        assert!(owner_read.1.contains("54321"));
+        let (st, txt) = own.get(&ep);
+        assert!(st == 200 && txt.contains("54321"));
     }
 
     #[test]
     fn b108_ec_iam_and_compatibility_over_http() {
-        use crate::auth::policies::Policy;
-        use crate::auth::store::PrincipalRef;
-        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        auth.create_user("admin", "pw", Role::Admin).expect("admin");
-        auth.create_user_in_tenant(Some("A"), "reader", "pw", Role::Read)
-            .expect("reader");
-        auth.create_user_in_tenant(Some("A"), "writer", "pw", Role::Write)
-            .expect("writer");
-        let admin = auth
-            .create_api_key("admin", "a", Role::Admin)
-            .expect("admin key")
-            .key;
-        let reader = auth
-            .create_api_key_in_tenant(Some("A"), "reader", "r", Role::Read)
-            .expect("reader key")
-            .key;
-        let writer = auth
-            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
-            .expect("writer key")
-            .key;
-        let server = RedDBServer::new(runtime.clone()).with_auth(std::sync::Arc::clone(&auth));
+        let rt = RedDBRuntime::mem();
+        let auth = require_auth_store();
+        let ak = api_key(&auth, None, "admin", Role::Admin);
+        let rk = api_key(&auth, Some("A"), "reader", Role::Read);
+        let wk = api_key(&auth, Some("A"), "writer", Role::Write);
+        let s = RedDBServer::new(rt.clone()).with_auth(Arc::clone(&auth));
+        let (adm, rdr, wtr) = (
+            HttpClient::new(&s, &ak),
+            HttpClient::new(&s, &rk),
+            HttpClient::new(&s, &wk),
+        );
+        let col = "b108_secret_rows";
         assert_eq!(
-            b108_http(
-                &server,
-                Some(&admin),
-                "POST",
-                "/collections/b108_secret_rows/rows",
-                r#"{"fields":{"balance":87654}}"#,
-            )
-            .0,
+            adm.post_st(
+                &format!("/collections/{col}/rows"),
+                r#"{"fields":{"balance":87654}}"#
+            ),
             200
         );
-        let mut ids = Vec::new();
-        runtime
-            .db()
-            .store()
-            .get_collection("b108_secret_rows")
-            .expect("secret collection")
-            .for_each_entity(|entity| {
-                ids.push(entity.id.raw());
-                true
-            });
-        let id = *ids.first().expect("secret row");
-        let status_path = format!("/ec/b108_secret_rows/balance/status?id={id}");
-        let allowed = b108_http(&server, Some(&reader), "GET", &status_path, "");
-        assert_eq!(allowed.0, 200);
-        assert!(allowed.1.contains("87654"), "{allowed:?}");
-        let counter_row = |runtime: &RedDBRuntime, collection: &str| {
-            let fields = vec![("balance", reddb_types::Value::Integer(1))];
-            let row = runtime.db().row(collection, fields).save();
-            row.expect("counter row").raw()
+        let id = first_entity_id(&rt, col);
+        let sp = format!("/ec/{col}/balance/status?id={id}");
+        let (st, txt) = rdr.get(&sp);
+        assert!(st == 200 && txt.contains("87654"));
+        let counter_row = |rt: &RedDBRuntime, c: &str| {
+            rt.db()
+                .row(c, vec![("balance", Value::Integer(1))])
+                .save()
+                .unwrap()
+                .raw()
         };
-        let counter_id = counter_row(&runtime, "b108_secret_rows");
-        for (id, status) in [(counter_id, 200), (id, 400)] {
+        let cid = counter_row(&rt, col);
+        let add_p = format!("/ec/{col}/balance/add");
+        for (eid, exp) in [(cid, 200), (id, 400)] {
             assert_eq!(
-                b108_http(
-                    &server,
-                    Some(&writer),
-                    "POST",
-                    "/ec/b108_secret_rows/balance/add",
-                    &format!(r#"{{"id":{id},"value":1}}"#),
-                )
-                .0,
-                status
+                wtr.post_st(&add_p, &format!(r#"{{"id":{eid},"value":1}}"#)),
+                exp
             );
         }
-
-        auth.put_policy(
-            Policy::from_json_str(
-                r#"{"id":"b108_deny_secret","version":1,"statements":[{"effect":"deny","actions":["select","update"],"resources":["collection:tenant/A/b108_secret_rows"]}]}"#,
-            )
-            .expect("deny policy"),
-        )
-        .expect("install policy");
-        for username in ["reader", "writer"] {
-            auth.attach_policy(
-                PrincipalRef::User(UserId::from_parts(Some("A"), username)),
-                "b108_deny_secret",
-            )
-            .expect("attach policy");
+        let pol = policy_json(
+            "b108_deny_secret",
+            None,
+            "deny",
+            r#""select","update""#,
+            r#""collection:tenant/A/b108_secret_rows""#,
+        );
+        let pid = put_policy_json(&auth, &pol);
+        for u in ["reader", "writer"] {
+            attach_to(&auth, Some("A"), u, &pid);
         }
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&reader),
-                "GET",
-                "/collections/b108_secret_rows/scan",
-                "",
-            )
-            .0,
-            403
-        );
-        assert_eq!(
-            b108_http(&server, Some(&reader), "GET", &status_path, "").0,
-            403
-        );
-        for action in ["add", "sub", "set", "consolidate"] {
-            for id in [counter_id, id] {
-                let path = format!("/ec/b108_secret_rows/balance/{action}");
-                let body = format!(r#"{{"id":{id},"value":999}}"#);
+        assert_eq!(rdr.get_st(&format!("/collections/{col}/scan")), 403);
+        assert_eq!(rdr.get_st(&sp), 403);
+        for act in ["add", "sub", "set", "consolidate"] {
+            let p = format!("/ec/{col}/balance/{act}");
+            for eid in [cid, id] {
                 assert_eq!(
-                    b108_http(&server, Some(&writer), "POST", &path, &body).0,
-                    403,
-                    "{action} must honor IAM deny"
+                    wtr.post_st(&p, &format!(r#"{{"id":{eid},"value":999}}"#)),
+                    403
                 );
             }
         }
-
-        let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
-        let open_server = RedDBServer::new(open_runtime.clone());
+        let open_rt = RedDBRuntime::mem();
+        let open_s = RedDBServer::new(open_rt.clone());
+        let open = HttpClient::anon(&open_s);
+        let ocol = "b108_open_rows";
         assert_eq!(
-            b108_http(
-                &open_server,
-                None,
-                "POST",
-                "/collections/b108_open_rows/rows",
-                r#"{"fields":{"balance":11}}"#,
-            )
-            .0,
+            open.post_st(
+                &format!("/collections/{ocol}/rows"),
+                r#"{"fields":{"balance":11}}"#
+            ),
             200
         );
-        let mut open_ids = Vec::new();
-        open_runtime
-            .db()
-            .store()
-            .get_collection("b108_open_rows")
-            .expect("open collection")
-            .for_each_entity(|entity| {
-                open_ids.push(entity.id.raw());
-                true
-            });
-        let open_id = *open_ids.first().expect("open row");
-        let open_status = b108_http(
-            &open_server,
-            None,
-            "GET",
-            &format!("/ec/b108_open_rows/balance/status?id={open_id}"),
-            "",
-        );
-        assert_eq!(open_status.0, 200);
-        assert!(open_status.1.contains("11"), "{open_status:?}");
-        let open_counter_id = counter_row(&open_runtime, "b108_open_rows");
-        for (id, status) in [(open_counter_id, 200), (open_id, 400)] {
+        let oid = first_entity_id(&open_rt, ocol);
+        let (st, txt) = open.get(&format!("/ec/{ocol}/balance/status?id={oid}"));
+        assert!(st == 200 && txt.contains("11"));
+        let ocid = counter_row(&open_rt, ocol);
+        let set_p = format!("/ec/{ocol}/balance/set");
+        for (eid, exp) in [(ocid, 200), (oid, 400)] {
             assert_eq!(
-                b108_http(
-                    &open_server,
-                    None,
-                    "POST",
-                    "/ec/b108_open_rows/balance/set",
-                    &format!(r#"{{"id":{id},"value":13}}"#),
-                )
-                .0,
-                status
+                open.post_st(&set_p, &format!(r#"{{"id":{eid},"value":13}}"#)),
+                exp
             );
         }
         assert_eq!(
-            b108_http(
-                &open_server,
-                None,
-                "POST",
-                "/ec/b108_open_rows/balance/consolidate",
-                "",
-            )
-            .0,
+            open.post_st(&format!("/ec/{ocol}/balance/consolidate"), ""),
             200
         );
     }
 
-    fn b112_match_count(response: &(u16, String)) -> usize {
-        assert_eq!(response.0, 200, "{response:?}");
-        let body: JsonValue = crate::json::from_slice(response.1.as_bytes()).expect("search JSON");
-        body.get("matches")
-            .and_then(JsonValue::as_array)
-            .expect("search matches")
+    fn b112_match_count(r: &(u16, String)) -> usize {
+        assert_eq!(r.0, 200);
+        parse_json(r.1.as_bytes())["matches"]
+            .as_array()
+            .unwrap()
             .len()
     }
 
     #[test]
     fn b112_tenant_search_modes_filter_before_returning_entities() {
-        use crate::auth::{AuthConfig, AuthStore, Role};
-
-        let runtime = RedDBRuntime::mem();
-        runtime
-            .exec(
-                "CREATE TABLE b112_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, secret TEXT) TENANT BY (tenant_id)",
-            );
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        for (tenant, user) in [("A", "writer"), ("B", "owner")] {
-            auth.create_user_in_tenant(Some(tenant), user, "pw", Role::Write)
-                .expect("");
-        }
-        let writer = auth
-            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
-            .expect("")
-            .key;
-        let owner = auth
-            .create_api_key_in_tenant(Some("B"), "owner", "o", Role::Write)
-            .expect("")
-            .key;
-        let server = RedDBServer::new(runtime.clone()).with_auth(auth);
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE b112_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, secret TEXT) TENANT BY (tenant_id)");
+        let auth = require_auth_store();
+        let wk = api_key(&auth, Some("A"), "writer", Role::Write);
+        let ok = api_key(&auth, Some("B"), "owner", Role::Write);
+        let s = RedDBServer::new(rt.clone()).with_auth(auth);
+        let (wtr, own) = (HttpClient::new(&s, &wk), HttpClient::new(&s, &ok));
+        let row = r#"{"fields":{"id":1005,"tenant_id":"B","secret":"b112_canary"}}"#;
+        assert_eq!(own.post("/collections/b112_vault/rows", row).0, 200);
+        let id = first_entity_id(&rt, "b112_vault");
         assert_eq!(
-            b108_http(
-                &server,
-                Some(&owner),
-                "POST",
-                "/collections/b112_vault/rows",
-                r#"{"fields":{"id":1005,"tenant_id":"B","secret":"b112_canary"}}"#,
-            )
-            .0,
-            200
-        );
-        let mut ids = Vec::new();
-        runtime
-            .db()
-            .store()
-            .get_collection("b112_vault")
-            .expect("")
-            .for_each_entity(|entity| {
-                ids.push(entity.id.raw());
-                true
-            });
-        let id = ids[0];
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&writer),
-                "GET",
-                &format!("/collections/b112_vault/entities/{id}"),
-                "",
-            )
-            .0,
+            wtr.get(&format!("/collections/b112_vault/entities/{id}")).0,
             404
         );
-        for (path, body) in [
-            (
-                "/multimodal/search",
-                r#"{"query":"b112_canary","collections":["b112_vault"]}"#,
-            ),
-            (
-                "/v1/query/multimodal/search",
-                r#"{"query":"b112_canary","collections":["b112_vault"]}"#,
-            ),
-            (
-                "/search",
-                r#"{"index":"secret","value":"b112_canary","collections":["b112_vault"]}"#,
-            ),
-            (
-                "/v1/query/search",
-                r#"{"index":"secret","value":"b112_canary","collections":["b112_vault"]}"#,
-            ),
+        let mm = r#"{"query":"b112_canary","collections":["b112_vault"]}"#;
+        let idx = r#"{"index":"secret","value":"b112_canary","collections":["b112_vault"]}"#;
+        for (p, b) in [
+            ("/multimodal/search", mm),
+            ("/v1/query/multimodal/search", mm),
+            ("/search", idx),
+            ("/v1/query/search", idx),
         ] {
-            let denied = b108_http(&server, Some(&writer), "POST", path, body);
-            assert_eq!(b112_match_count(&denied), 0);
-            let allowed = b108_http(&server, Some(&owner), "POST", path, body);
-            assert_eq!(b112_match_count(&allowed), 1);
+            assert_eq!(b112_match_count(&wtr.post(p, b)), 0);
+            assert_eq!(b112_match_count(&own.post(p, b)), 1);
         }
-        let text = b108_http(
-            &server,
-            Some(&writer),
-            "POST",
-            "/text/search",
-            r#"{"query":"b112_canary","collections":["b112_vault"]}"#,
-        );
-        assert_eq!(b112_match_count(&text), 0);
+        assert_eq!(b112_match_count(&wtr.post("/text/search", mm)), 0);
     }
 
     #[test]
     fn graph_work_needs_its_right_and_never_changes_the_health() {
-        use crate::auth::policies::Policy;
-        use crate::auth::store::PrincipalRef;
-        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-
-        let directory = tempfile::tempdir().expect("directory");
-        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-            directory.path().join("graph-work.rdb"),
-        ))
-        .expect("runtime");
-        runtime.exec("CREATE GRAPH g");
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        let key = |name: &str, action: &str, resource: &str| {
-            auth.create_user(name, "pw", Role::Write).expect("user");
-            auth.put_policy(
-                Policy::from_json_str(&format!(
-                    r#"{{"id":"{name}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["{resource}"]}}]}}"#
-                ))
-                .expect("policy"),
-            )
-            .expect("save policy");
-            auth.attach_policy(PrincipalRef::User(UserId::platform(name)), name)
-                .expect("attach");
-            auth.create_api_key(name, "key", Role::Write)
-                .expect("key")
-                .key
-        };
-        let narrow = key("narrow", "select", "table:seen");
-        let jobs = key("jobs", "write", "command:client:graph.*");
-        let server = RedDBServer::new(runtime.clone()).with_auth(std::sync::Arc::clone(&auth));
+        let dir = tempfile::tempdir().unwrap();
+        let rt =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("graph-work.rdb")))
+                .unwrap();
+        rt.exec("CREATE GRAPH g");
+        let auth = require_auth_store();
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        let nk = api_key(&auth, None, "narrow", Role::Write);
+        let jk = api_key(&auth, None, "jobs", Role::Write);
+        allow_p(&auth, "narrow", "narrow", r#""select""#, r#""table:seen""#);
+        allow_p(
+            &auth,
+            "jobs",
+            "jobs",
+            r#""write""#,
+            r#""command:client:graph.*""#,
+        );
+        let s = RedDBServer::new(rt).with_auth(auth);
+        let (narrow, jobs, anon) = (
+            HttpClient::new(&s, &nk),
+            HttpClient::new(&s, &jk),
+            HttpClient::anon(&s),
+        );
         let job = r#"{"kind":"graph.components"}"#;
         let work = [
             (
@@ -1891,37 +1701,34 @@ mod tests {
             ("/v1/graph/jobs/fail", job),
             ("/graph/jobs/fail", job),
         ];
-        for (path, body) in work {
-            let denied = b108_http(&server, Some(&narrow), "POST", path, body);
-            assert_eq!(denied.0, 403, "{path}: {denied:?}");
+        for (p, b) in work {
+            assert_eq!(narrow.post(p, b).0, 403);
         }
-        for (path, body) in work {
-            let done = b108_http(&server, Some(&jobs), "POST", path, body);
-            assert_eq!(done.0, 200, "{path}: {done:?}");
+        for (p, b) in work {
+            assert_eq!(jobs.post(p, b).0, 200);
             for probe in ["/health", "/ready", "/ready/query"] {
-                let answer = b108_http(&server, None, "GET", probe, "");
-                assert_eq!(answer.0, 200, "{path}, {probe}: {answer:?}");
+                assert_eq!(anon.get(probe).0, 200);
             }
         }
-        let report = server.native_use_cases().health();
-        assert!(report.is_healthy());
-        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        let report = s.native_use_cases().health();
+        assert!(report.is_healthy() && report.issues.is_empty());
         assert!(report
             .warnings
             .iter()
-            .any(|warning| warning.component == "catalog_analytics_job_readiness"));
+            .any(|w| w.component == "catalog_analytics_job_readiness"));
         assert!(report
             .warnings
             .iter()
-            .any(|warning| warning.component == "catalog_graph_projection_readiness"));
+            .any(|w| w.component == "catalog_graph_projection_readiness"));
     }
 
     #[test]
     fn a_marked_index_never_changes_the_health_or_the_rows() {
-        let directory = tempfile::tempdir().expect("");
-        let options = crate::api::RedDBOptions::persistent(directory.path().join("indexes.rdb"));
-        let runtime = RedDBRuntime::with_options(options).expect("");
-        let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+        let dir = tempfile::tempdir().unwrap();
+        let rt =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("indexes.rdb")))
+                .unwrap();
+        let run = |sql: &str| rt.execute_query(sql).expect(sql);
         run("CREATE TABLE hollow (id INT)");
         for name in ["marked", "twin"] {
             run(&format!("CREATE TABLE {name} (id INT, grp INT)"));
@@ -1933,57 +1740,54 @@ mod tests {
             }
         }
         run("CREATE INDEX by_group ON marked (grp)");
-        let server = RedDBServer::new(runtime.clone());
-        let post = |path: &str| {
-            let answer = b108_http(&server, None, "POST", path, "{}");
-            assert_eq!(answer.0, 200);
-        };
-        let healthy = |step: &str, warned: bool| {
+        let s = RedDBServer::new(rt.clone());
+        let http = HttpClient::anon(&s);
+        let healthy = |warned: bool| {
             for probe in ["/health", "/ready", "/ready/query"] {
-                let answer = b108_http(&server, None, "GET", probe, "");
-                let report = server.native_use_cases().health();
-                assert_eq!(answer.0, 200);
+                assert_eq!(http.get(probe).0, 200);
             }
-            let report = server.native_use_cases().health();
-            let mut warnings = report.warnings.iter();
-            let found = warnings.any(|warning| warning.component == "catalog_indexes");
-            assert!(
-                report.issues.is_empty() && found == warned,
-                "{step} {report:?} {:?}",
-                runtime.catalog().index_statuses
-            );
+            let report = s.native_use_cases().health();
+            let found = report
+                .warnings
+                .iter()
+                .any(|w| w.component == "catalog_indexes");
+            assert!(report.issues.is_empty() && found == warned);
         };
-        post("/checkpoint");
-        healthy("a checkpoint", false);
-        post("/indexes/rebuild");
-        healthy("a rebuild with an empty table", true);
-
-        let names: Vec<String> = runtime
+        assert_eq!(http.post("/checkpoint", "{}").0, 200);
+        healthy(false);
+        assert_eq!(http.post("/indexes/rebuild", "{}").0, 200);
+        healthy(true);
+        let names: Vec<String> = rt
             .catalog()
             .index_statuses
             .into_iter()
-            .filter(|index| index.collection.as_deref() == Some("marked"))
-            .map(|index| index.name)
+            .filter(|i| i.collection.as_deref() == Some("marked"))
+            .map(|i| i.name)
             .collect();
         assert!(!names.is_empty());
         for (step, mark) in ["fail", "stale"].into_iter().enumerate() {
             for name in &names {
-                post(&format!("/indexes/{name}/{mark}"));
+                assert_eq!(http.post(&format!("/indexes/{name}/{mark}"), "{}").0, 200);
             }
-            healthy(mark, true);
+            healthy(true);
             for name in ["marked", "twin"] {
-                let id = 100 + step;
-                run(&format!("INSERT INTO {name} (id, grp) VALUES ({id}, 3)"));
+                run(&format!(
+                    "INSERT INTO {name} (id, grp) VALUES ({}, 3)",
+                    100 + step
+                ));
                 run(&format!(
                     "UPDATE {name} SET grp = 3 WHERE id = {}",
                     10 * (step + 1)
                 ));
                 run(&format!("DELETE FROM {name} WHERE id = {}", 3 + 5 * step));
             }
-            let read = |name: &str| {
-                let result = run(&format!("SELECT id FROM {name} WHERE grp = 3 ORDER BY id"));
-                let rows = result.result.records.iter();
-                rows.map(|row| row.get("id").cloned()).collect::<Vec<_>>()
+            let read = |n: &str| -> Vec<_> {
+                run(&format!("SELECT id FROM {n} WHERE grp = 3 ORDER BY id"))
+                    .result
+                    .records
+                    .iter()
+                    .map(|r| r.get("id").cloned())
+                    .collect()
             };
             assert_eq!(read("marked"), read("twin"));
             assert_eq!(read("marked").len(), 9 + step);
@@ -1992,11 +1796,7 @@ mod tests {
 
     #[test]
     fn b112_iam_rls_masking_and_auth_disabled_search_controls() {
-        use crate::auth::policies::Policy;
-        use crate::auth::store::PrincipalRef;
-        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         for (name, schema, secret) in [
             (
                 "b112_iam",
@@ -2019,182 +1819,109 @@ mod tests {
                 "b112_open_canary",
             ),
         ] {
-            runtime.exec(&format!("CREATE TABLE {name} ({schema})"));
-            runtime.exec(&format!(
+            rt.exec(&format!("CREATE TABLE {name} ({schema})"));
+            rt.exec(&format!(
                 "INSERT INTO {name} (id, secret) VALUES (1, '{secret}')"
             ));
         }
-        runtime.exec("CREATE POLICY b112_hide ON b112_rls FOR SELECT USING (secret = 'visible')");
-        runtime.exec("ALTER TABLE b112_rls ENABLE ROW LEVEL SECURITY");
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
-        auth.create_user_in_tenant(Some("A"), "writer", "pw", Role::Write)
-            .expect("writer");
-        let writer = auth
-            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
-            .expect("writer key")
-            .key;
-        auth.put_policy(
-            Policy::from_json_str(
-                r#"{"id":"b112_deny_iam","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["collection:tenant/A/b112_iam"]}]}"#,
-            )
-            .expect("policy"),
-        )
-        .expect("install policy");
-        auth.attach_policy(
-            PrincipalRef::User(UserId::from_parts(Some("A"), "writer")),
+        rt.exec("CREATE POLICY b112_hide ON b112_rls FOR SELECT USING (secret = 'visible')");
+        rt.exec("ALTER TABLE b112_rls ENABLE ROW LEVEL SECURITY");
+        let auth = require_auth_store();
+        let wk = api_key(&auth, Some("A"), "writer", Role::Write);
+        grant(
+            &auth,
+            Some("A"),
+            "writer",
             "b112_deny_iam",
-        )
-        .expect("attach policy");
-        let server = RedDBServer::new(runtime).with_auth(auth);
-        for (collection, canary) in [
+            "deny",
+            r#""select""#,
+            r#""collection:tenant/A/b112_iam""#,
+        );
+        let s = RedDBServer::new(rt).with_auth(auth);
+        let wtr = HttpClient::new(&s, &wk);
+        for (col, canary) in [
             ("b112_iam", "b112_iam_canary"),
             ("b112_masked", "b112_mask_canary"),
             ("b112_rls", "b112_rls_canary"),
         ] {
-            for (path, body) in [
-                (
-                    "/multimodal/search",
-                    format!(r#"{{"query":"{canary}","collections":["{collection}"]}}"#),
-                ),
-                (
-                    "/search",
-                    format!(
-                        r#"{{"index":"secret","value":"{canary}","collections":["{collection}"]}}"#
-                    ),
-                ),
-            ] {
-                let response = b108_http(&server, Some(&writer), "POST", path, &body);
-                assert_eq!(
-                    b112_match_count(&response),
-                    0,
-                    "{collection} {path}: {response:?}"
-                );
-            }
+            let mm = format!(r#"{{"query":"{canary}","collections":["{col}"]}}"#);
+            let idx = format!(r#"{{"index":"secret","value":"{canary}","collections":["{col}"]}}"#);
+            assert_eq!(b112_match_count(&wtr.post("/multimodal/search", &mm)), 0);
+            assert_eq!(b112_match_count(&wtr.post("/search", &idx)), 0);
         }
-        let open = b108_http(
-            &server,
-            Some(&writer),
-            "POST",
-            "/multimodal/search",
-            r#"{"query":"b112_open_canary","collections":["b112_open"]}"#,
-        );
-        assert_eq!(b112_match_count(&open), 1);
+        let open_q = r#"{"query":"b112_open_canary","collections":["b112_open"]}"#;
+        assert_eq!(b112_match_count(&wtr.post("/multimodal/search", open_q)), 1);
 
-        let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
-        open_runtime.exec("CREATE TABLE b112_noauth (id INTEGER PRIMARY KEY, secret TEXT)");
-        open_runtime.exec("INSERT INTO b112_noauth (id, secret) VALUES (1, 'b112_noauth_canary')");
-        let open_server = RedDBServer::new(open_runtime);
-        for (path, body) in [
-            (
-                "/multimodal/search",
-                r#"{"query":"b112_noauth_canary","collections":["b112_noauth"]}"#,
-            ),
-            (
-                "/search",
-                r#"{"index":"secret","value":"b112_noauth_canary","collections":["b112_noauth"]}"#,
-            ),
-        ] {
-            let response = b108_http(&open_server, None, "POST", path, body);
-            assert_eq!(b112_match_count(&response), 1, "{path}: {response:?}");
-        }
+        let open_rt = RedDBRuntime::mem();
+        open_rt.exec("CREATE TABLE b112_noauth (id INTEGER PRIMARY KEY, secret TEXT)");
+        open_rt.exec("INSERT INTO b112_noauth (id, secret) VALUES (1, 'b112_noauth_canary')");
+        let open_s = RedDBServer::new(open_rt);
+        let open = HttpClient::anon(&open_s);
+        let mm = r#"{"query":"b112_noauth_canary","collections":["b112_noauth"]}"#;
+        let idx =
+            r#"{"index":"secret","value":"b112_noauth_canary","collections":["b112_noauth"]}"#;
+        assert_eq!(b112_match_count(&open.post("/multimodal/search", mm)), 1);
+        assert_eq!(b112_match_count(&open.post("/search", idx)), 1);
     }
 
     #[test]
     fn tenant_bearer_is_authoritative_for_query_stream_scope() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
-            .expect("");
-        let key = store
-            .create_api_key_in_tenant(Some("acme"), "alice", "stream", crate::auth::Role::Read)
-            .expect("")
-            .key;
-        let headers = BTreeMap::from([
+        let (s, st) = server_with_open_store();
+        let key = api_key(&st, Some("acme"), "alice", Role::Read);
+        let h = BTreeMap::from([
             ("authorization".to_string(), format!("Bearer {key}")),
             ("x-reddb-tenant".to_string(), "globex".to_string()),
         ]);
-
-        assert_eq!(server.stream_tenant_for(&headers), "acme");
+        assert_eq!(s.stream_tenant_for(&h), "acme");
     }
 
     #[test]
     fn client_topology_is_available_to_readers_and_preserves_protocol_projection() {
-        let (server, store) = server_with_open_store();
-        server.runtime.db().store().set_config_tree(
+        let (s, st) = server_with_open_store();
+        let store = s.runtime.db().store();
+        store.set_config_tree(
             "routing.http",
             &crate::json!({ "advertise_addr": "http://primary:5000" }),
         );
-        server.runtime.db().store().set_config_tree(
+        store.set_config_tree(
             "routing.https",
             &crate::json!({ "advertise_addr": "https://primary:8443" }),
         );
-        store
-            .create_user_in_tenant(None, "topology-reader", "pw", crate::auth::Role::Read)
-            .expect("reader");
-        let token = store
-            .create_api_key_in_tenant(None, "topology-reader", "topology", crate::auth::Role::Read)
-            .expect("reader key")
-            .key;
-        for bearer in [None, Some(token.as_str())] {
-            let mut query = match bearer {
-                Some(token) => request_with_bearer("GET", "/v1/topology", Vec::new(), token),
-                None => request("/v1/topology"),
-            };
-            query
-                .query
-                .insert("transport".to_string(), "https".to_string());
-            let response = server.route(query);
-            assert_eq!(response.status, 200);
-            let body: JsonValue = crate::json::from_slice(&response.body).expect("topology JSON");
-            assert_eq!(
-                body.get("primary")
-                    .and_then(|primary| primary.get("addr"))
-                    .and_then(JsonValue::as_str),
-                Some("https://primary:8443")
-            );
-            assert!(body
-                .get("replicas")
-                .and_then(JsonValue::as_array)
-                .expect("replicas")
-                .is_empty());
+        let tok = api_key(&st, None, "topology-reader", Role::Read);
+        for bearer in ["", tok.as_str()] {
+            let mut req = request_with_bearer("GET", "/v1/topology", Vec::new(), bearer);
+            req.query.insert("transport".into(), "https".into());
+            let r = s.route(req);
+            assert_eq!(r.status, 200);
+            let b = parse_json(&r.body);
+            assert_eq!(b["primary"]["addr"].as_str(), Some("https://primary:8443"));
+            assert!(b["replicas"].as_array().unwrap().is_empty());
         }
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/v1/topology",
-            Vec::new(),
-            "invalid-token",
-        ));
-        assert_eq!(response.status, 401);
+        assert_eq!(
+            RouteClient(&s, "invalid-token")
+                .raw("GET", "/v1/topology", "")
+                .status,
+            401
+        );
     }
 
     #[test]
     fn operator_read_surfaces_never_answer_anonymous_callers() {
-        let (server, store) = server_with_open_store();
-        for path in [
+        let (s, st) = server_with_open_store();
+        for p in [
             "/cluster/status",
             "/replication/status",
             "/v1/topology/graph",
         ] {
-            let response = server.route(request(path));
-            assert_eq!(response.status, 401);
+            assert_eq!(s.route(request(p)).status, 401);
         }
-        store
-            .create_user("viewer", "pw", crate::auth::Role::Read)
-            .expect("");
-        let session = store.authenticate("viewer", "pw").expect("");
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/cluster/status",
-            Vec::new(),
-            &session.token,
-        ));
-        assert_ne!(response.status, 401);
-        assert_ne!(response.status, 403);
+        let tok = issue_token(&st, None, "viewer", Role::Read);
+        let code = RouteClient(&s, &tok)
+            .raw("GET", "/cluster/status", "")
+            .status;
+        assert!(code != 401 && code != 403);
     }
+
     #[derive(Default)]
     struct CountingLedger(std::sync::atomic::AtomicU64);
 
@@ -2211,42 +1938,38 @@ mod tests {
 
     fn login_request(username: &str, password: &str, peer: Option<&str>) -> HttpRequest {
         let body = format!(r#"{{"username":"{username}","password":"{password}"}}"#);
-        let mut request = request_with("POST", "/auth/login", body.into_bytes());
-        request
-            .headers
-            .insert("content-type".to_string(), "application/json".to_string());
+        let mut req = json_req("POST", "/auth/login", &body, "");
         if let Some(peer) = peer {
-            request.headers.insert(
-                super::super::handlers_auth::LOGIN_PEER_HEADER.to_string(),
-                peer.to_string(),
+            req.headers.insert(
+                super::super::handlers_auth::LOGIN_PEER_HEADER.into(),
+                peer.into(),
             );
         }
-        request
+        req
     }
 
-    fn retry_after(response: &HttpResponse) -> Option<String> {
-        response
-            .extra_headers
+    fn retry_after(r: &HttpResponse) -> Option<String> {
+        r.extra_headers
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-            .map(|(_, value)| value.to_str().expect("ascii").to_string())
+            .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.to_str().unwrap().to_string())
     }
 
     fn login_limiter(
-        principal: (u32, f64),
-        source: (u32, f64),
-        clock: std::sync::Arc<crate::auth::login_rate_limit::tests::ManualClock>,
+        p: (u32, f64),
+        s: (u32, f64),
+        clock: Arc<crate::auth::login_rate_limit::tests::ManualClock>,
     ) -> crate::auth::login_rate_limit::LoginRateLimiter {
         use crate::auth::login_rate_limit::{BucketLimit, LoginRateLimitConfig, LoginRateLimiter};
         LoginRateLimiter::with_clock(
             LoginRateLimitConfig {
                 principal: BucketLimit {
-                    burst: principal.0,
-                    refill_per_sec: principal.1,
+                    burst: p.0,
+                    refill_per_sec: p.1,
                 },
                 source: BucketLimit {
-                    burst: source.0,
-                    refill_per_sec: source.1,
+                    burst: s.0,
+                    refill_per_sec: s.1,
                 },
                 ..LoginRateLimitConfig::default()
             },
@@ -2257,77 +1980,68 @@ mod tests {
     #[test]
     fn throttled_login_is_refused_with_429_before_hash_and_ledger() {
         use crate::auth::login_rate_limit::tests::ManualClock;
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("svc", "pw", crate::auth::Role::Write)
-            .expect("");
-        let ledger = std::sync::Arc::new(CountingLedger::default());
-        store.configure_control_events(ledger.clone(), ControlEventConfig::default());
+        let (s, st) = server_with_open_store();
+        st.create_user("svc", "pw", Role::Write).unwrap();
+        let ledger = Arc::new(CountingLedger::default());
+        st.configure_control_events(ledger.clone(), ControlEventConfig::default());
         let clock = ManualClock::new();
-        store.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
-        assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
-        assert_eq!(server.route(login_request("svc", "bad", None)).status, 401);
-        let hashes = store.password_verification_count();
-        let events = ledger.0.load(Ordering::SeqCst);
-        assert_eq!(hashes, 2);
-        assert_eq!(events, 2);
+        st.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
+        assert_eq!(s.route(login_request("svc", "pw", None)).status, 200);
+        assert_eq!(s.route(login_request("svc", "bad", None)).status, 401);
+        let (hashes, events) = (
+            st.password_verification_count(),
+            ledger.0.load(Ordering::SeqCst),
+        );
+        assert_eq!((hashes, events), (2, 2));
 
-        let refused = server.route(login_request("svc", "pw", None));
-        assert_eq!(refused.status, 429);
-        assert_eq!(retry_after(&refused).as_deref(), Some("2"));
-        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("");
+        let refused = s.route(login_request("svc", "pw", None));
         assert_eq!(
-            body.get("error_code").and_then(|v| v.as_str()),
-            Some("AUTH_LOGIN_RATE_LIMITED")
+            (refused.status, retry_after(&refused).as_deref()),
+            (429, Some("2"))
         );
+        let b = parse_json(&refused.body);
+        assert_eq!(b["error_code"].as_str(), Some("AUTH_LOGIN_RATE_LIMITED"));
+        assert_eq!(b["scope"].as_str(), Some("principal"));
+        assert_eq!(b["retry_after_secs"].as_f64(), Some(2.0));
+        assert_eq!(b["ok"].as_bool(), Some(false));
         assert_eq!(
-            body.get("scope").and_then(|v| v.as_str()),
-            Some("principal")
+            (
+                st.password_verification_count(),
+                ledger.0.load(Ordering::SeqCst)
+            ),
+            (hashes, events)
         );
-        assert_eq!(
-            body.get("retry_after_secs").and_then(|v| v.as_f64()),
-            Some(2.0)
-        );
-        assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
-        assert_eq!(store.password_verification_count(), hashes);
-        assert_eq!(ledger.0.load(Ordering::SeqCst), events);
-        clock.advance(std::time::Duration::from_secs(2));
-        assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
-        assert_eq!(server.route(login_request("svc", "pw", None)).status, 429);
-        assert_eq!(store.password_verification_count(), hashes + 1);
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(s.route(login_request("svc", "pw", None)).status, 200);
+        assert_eq!(s.route(login_request("svc", "pw", None)).status, 429);
+        assert_eq!(st.password_verification_count(), hashes + 1);
 
-        let metrics = server.handle_metrics();
-        let text = String::from_utf8_lossy(&metrics.body);
+        let text = rtext(&s.handle_metrics());
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"principal\"} 2"));
         assert!(text.contains("reddb_auth_login_rate_limited_total{scope=\"source\"} 0"));
     }
 
     #[test]
     fn metrics_report_retired_red_config_collection() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime.clone());
-        let gauge = |server: &RedDBServer| {
-            let metrics = server.handle_metrics();
-            String::from_utf8_lossy(&metrics.body).into_owned()
-        };
-        assert!(gauge(&server)
-            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 0"));
-        runtime.db().store().get_or_create_collection("red_config");
-        assert!(gauge(&server)
-            .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
+        let s = fresh_server();
+        let metric = "reddb_storage_retired_collection_present{collection=\"red_config\"}";
+        assert!(rtext(&s.handle_metrics()).contains(&format!("{metric} 0")));
+        s.runtime
+            .db()
+            .store()
+            .get_or_create_collection("red_config");
+        assert!(rtext(&s.handle_metrics()).contains(&format!("{metric} 1")));
     }
 
     #[test]
     fn a_durability_set_over_http_counts() {
         use crate::api::DurabilityMode::{Async, Strict, WalDurableGrouped};
-        let directory = tempfile::tempdir().expect("");
-        let path = directory.path().join("mode.rdb");
-        let (server, store) = open_server(RedDBOptions::persistent(&path));
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        for (method, path, body, status, expected) in [
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mode.rdb");
+        let (s, st) = open_server(RedDBOptions::persistent(&path));
+        let bt = issue_token(&st, None, "boss", Role::Admin);
+        let boss = RouteClient(&s, &bt);
+        for (m, p, b, code, exp) in [
             (
                 "PUT",
                 "/config/durability.mode",
@@ -2357,49 +2071,25 @@ mod tests {
                 Async,
             ),
         ] {
-            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), &boss);
-            request
-                .headers
-                .insert("content-type".into(), "application/json".into());
-            assert_eq!(server.route(request).status, status);
-            let mode = server.runtime.db().store().effective_durability_mode();
-            assert_eq!(mode, expected);
+            assert_eq!(boss.st(m, p, b), code);
+            assert_eq!(s.runtime.db().store().effective_durability_mode(), exp);
         }
-        drop(server);
-        let (server, _) = open_server(RedDBOptions::persistent(&path));
-        let mode = server.runtime.db().store().effective_durability_mode();
-        assert_eq!(mode, Async);
+        drop(s);
+        let (s, _) = open_server(RedDBOptions::persistent(&path));
+        assert_eq!(s.runtime.db().store().effective_durability_mode(), Async);
     }
 
     #[test]
     fn review_config_write_matrix() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("reader", "pw", crate::auth::Role::Read)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let reader = store.authenticate("reader", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let call = |method: &str, path: &str, body: &str, token: &str| {
-            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
-            request
-                .headers
-                .insert("content-type".into(), "application/json".into());
-            let response = server.route(request);
-            let text = String::from_utf8_lossy(&response.body).to_string();
-            (response.status, text)
-        };
-        let refused = |(status, body): (u16, String), what: &str| {
-            assert!(
-                !(200..300).contains(&status) && !body.contains("\"ok\":true"),
-                "{what}: {status} {body}"
-            );
+        let (s, st, rt, wt, bt) = open_store_roles();
+        let (rdr, wtr, boss, anon) = (
+            RouteClient(&s, &rt),
+            RouteClient(&s, &wt),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
+        );
+        let refused = |(code, body): (u16, String)| {
+            assert!(!(200..300).contains(&code) && !body.contains("\"ok\":true"))
         };
         let sensitive = [
             "backup.destination",
@@ -2411,193 +2101,116 @@ mod tests {
             "auth.require_auth",
             "AUTH.LOGIN.PRINCIPAL.BURST",
         ];
-        for (who, token) in [
-            ("writer", &writer),
-            ("reader", &reader),
-            ("anonymous", &String::new()),
-        ] {
+        for c in [wtr, rdr, anon] {
             for key in sensitive {
-                let path = format!("/config/{key}");
-                let response = call("PUT", &path, r#"{"value":"x"}"#, token);
-                assert!(
-                    response.0 == 401 || response.0 == 403,
-                    "PUT {path} as {who}: {response:?}"
-                );
-                refused(
-                    call("DELETE", &path, "", token),
-                    &format!("DELETE {path} as {who}"),
-                );
+                let p = format!("/config/{key}");
+                assert!(matches!(c.put(&p, r#"{"value":"x"}"#), 401 | 403));
+                refused(c.call("DELETE", &p, ""));
             }
-            let import = r#"{"config":{"backup":{"destination":"s3://evil"}}}"#;
-            refused(
-                call("POST", "/config", import, token),
-                &format!("POST /config as {who}"),
-            );
-            refused(
-                call(
-                    "PUT",
-                    "/v1/config/red.config/auth.login.principal.burst",
-                    r#"{"value":0}"#,
-                    token,
-                ),
-                &format!("PUT /v1/config/red.config as {who}"),
-            );
+            refused(c.call(
+                "POST",
+                "/config",
+                r#"{"config":{"backup":{"destination":"s3://evil"}}}"#,
+            ));
+            refused(c.call(
+                "PUT",
+                "/v1/config/red.config/auth.login.principal.burst",
+                r#"{"value":0}"#,
+            ));
             for sql in [
                 "SET CONFIG backup.destination = 'x'",
                 "SET CONFIG auth.login.principal.burst = 0",
                 "INSERT INTO red.config (key, value) VALUES ('auth.login.principal.burst', 0)",
             ] {
-                let body = format!(r#"{{"query":"{}"}}"#, sql.replace('"', "\\\""));
-                refused(
-                    call("POST", "/query", &body, token),
-                    &format!("{sql} as {who}"),
-                );
+                refused(c.sql(sql));
             }
         }
-        assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
-        assert!(server
+        assert_eq!(st.login_rate_limiter().config().principal.burst, 10);
+        assert!(s
             .runtime
             .db()
             .store()
             .get_config("backup.destination")
             .is_none());
         assert_eq!(
-            call("PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").0,
+            anon.put("/config/durability.mode", r#"{"value":"sync"}"#),
             403
         );
-        for (key, status) in [("app.flag", 200), ("durability.mode", 403)] {
-            let path = format!("/config/{key}");
-            let response = call("PUT", &path, r#"{"value":"sync"}"#, &writer);
-            assert_eq!(response.0, status, "PUT {path} as writer: {response:?}");
+        for (k, exp) in [("app.flag", 200), ("durability.mode", 403)] {
+            assert_eq!(wtr.put(&format!("/config/{k}"), r#"{"value":"sync"}"#), exp);
         }
         for key in &sensitive[..7] {
-            let path = format!("/config/{key}");
-            let response = call("PUT", &path, r#"{"value":"x"}"#, &boss);
-            let status = match *key {
-                "auth.require_auth" => 400,
-                _ => 200,
+            let exp = if *key == "auth.require_auth" {
+                400
+            } else {
+                200
             };
-            assert_eq!(response.0, status, "PUT {path} as admin: {response:?}");
+            assert_eq!(boss.put(&format!("/config/{key}"), r#"{"value":"x"}"#), exp);
         }
-        let import = r#"{"config":{"backup":{"destination":"s3://ok"}}}"#;
-        assert_eq!(call("POST", "/config", import, &boss).0, 200);
         assert_eq!(
-            call(
-                "PUT",
-                "/config/AUTH.LOGIN.PRINCIPAL.BURST",
-                r#"{"value":"x"}"#,
-                &boss
-            )
-            .0,
-            400
-        );
-        let body = r#"{"query":"SET CONFIG auth.login.principal.burst = 7"}"#;
-        let response = call("POST", "/query", body, &boss);
-        assert_eq!(response.0, 200, "{response:?}");
-        assert_eq!(store.login_rate_limiter().config().principal.burst, 7);
-        assert_eq!(call("GET", "/config", "", &reader).0, 200);
-        assert_eq!(
-            call("GET", "/config/backup.destination", "", &reader).0,
+            boss.post(
+                "/config",
+                r#"{"config":{"backup":{"destination":"s3://ok"}}}"#
+            ),
             200
         );
+        assert_eq!(
+            boss.put("/config/AUTH.LOGIN.PRINCIPAL.BURST", r#"{"value":"x"}"#),
+            400
+        );
+        assert_eq!(boss.sql("SET CONFIG auth.login.principal.burst = 7").0, 200);
+        assert_eq!(st.login_rate_limiter().config().principal.burst, 7);
+        assert_eq!(rdr.get_st("/config"), 200);
+        assert_eq!(rdr.get_st("/config/backup.destination"), 200);
     }
 
     fn without_query_echo(body: &[u8]) -> String {
         fn strip(value: &mut JsonValue) {
             match value {
                 JsonValue::Object(map) => {
-                    map.retain(|key, _| key != "query" && key != "explanation");
-                    for (_, child) in map.iter_mut() {
-                        strip(child);
-                    }
+                    map.retain(|k, _| k != "query" && k != "explanation");
+                    map.iter_mut().for_each(|(_, v)| strip(v));
                 }
                 JsonValue::Array(items) => items.iter_mut().for_each(strip),
                 _ => {}
             }
         }
         match crate::json::from_slice::<JsonValue>(body) {
-            Ok(mut value) => {
-                strip(&mut value);
-                value.to_string_compact()
+            Ok(mut v) => {
+                strip(&mut v);
+                v.to_string_compact()
             }
-            Err(_) => String::from_utf8_lossy(body).to_string(),
+            Err(_) => String::from_utf8_lossy(body).into_owned(),
         }
     }
 
     #[test]
     fn review_3284c_final_probe() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(review_3284c_final_probe_body)
-            .expect("")
-            .join()
-            .expect("");
+        run_8mb_stack(review_3284c_final_probe_body);
     }
 
     fn review_3284c_final_probe_body() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("reader", "pw", crate::auth::Role::Read)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let reader = store.authenticate("reader", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let call = |method: &str, path: &str, body: &str, token: &str| {
-            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
-            r.headers
-                .insert("content-type".into(), "application/json".into());
-            let resp = server.route(r);
-            let text = without_query_echo(&resp.body);
-            let leak = text.contains("s3cr3t") || text.contains("s3://real");
-            (
-                resp.status,
-                leak,
-                text.chars().take(200).collect::<String>(),
-            )
-        };
-        let sql = |q: &str, token: &str| {
-            let body = format!(
-                r#"{{"query":"{}"}}"#,
-                q.replace('\\', "\\\\").replace('"', "\\\"")
-            );
-            call("POST", "/query", &body, token)
-        };
+        let (s, _, rt, wt, bt) = open_store_roles();
+        let (rdr, wtr, boss, anon) = (
+            RouteClient(&s, &rt),
+            RouteClient(&s, &wt),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
+        );
+        seed_secrets(boss, "s3cr3t", "s3://real");
+        let leaked = |t: &str| t.contains("s3cr3t") || t.contains("s3://real");
         assert_eq!(
-            call(
-                "PUT",
-                "/config/secret.api_key",
-                r#"{"value":"s3cr3t"}"#,
-                &boss
-            )
-            .0,
+            boss.psql("CREATE TABLE things (id INTEGER, cfg_key TEXT)")
+                .0,
             200
         );
         assert_eq!(
-            call(
-                "PUT",
-                "/config/backup.destination",
-                r#"{"value":"s3://real"}"#,
-                &boss
-            )
-            .0,
+            boss.psql("INSERT INTO things (id, cfg_key) VALUES (1, 'secret.api_key')")
+                .0,
             200
         );
-        let created = sql("CREATE TABLE things (id INTEGER, cfg_key TEXT)", &boss);
-        assert_eq!(created.0, 200, "{created:?}");
-        let inserted = sql(
-            "INSERT INTO things (id, cfg_key) VALUES (1, 'secret.api_key')",
-            &boss,
-        );
-        assert_eq!(inserted.0, 200, "{inserted:?}");
-        let admin_inline = sql("SELECT CONFIG('secret.api_key') AS v", &boss);
-        assert!(admin_inline.1, "admin inline CONFIG(): {admin_inline:?}");
-        let before = server.runtime.db().store().get_config("backup.destination");
+        assert!(leaked(&boss.psql("SELECT CONFIG('secret.api_key') AS v").1));
+        let before = s.runtime.db().store().get_config("backup.destination");
         let refused_writes = [
             "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
             "DELETE FROM red.config WHERE key = 'backup.destination'",
@@ -2608,11 +2221,12 @@ mod tests {
             "DROP TABLE red.config",
             "CREATE VIEW leakv AS SELECT * FROM red.config",
         ];
-        for (who, tok) in [
-            ("writer", &writer),
-            ("reader", &reader),
-            ("anonymous", &String::new()),
-        ] {
+        let er = r#"{"fields":{"key":"backup.destination","value":"evil"}}"#;
+        let eb = r#"{"items":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#;
+        let qrc = r#"{"query":"s3cr3t","collections":["red.config"]}"#;
+        let qall = r#"{"query":"s3cr3t"}"#;
+        let qsel = r#"{"query":"SELECT * FROM red.config"}"#;
+        for c in [wtr, rdr, anon] {
             for q in [
                 "SELECT * FROM red.config",
                 "SELECT * FROM \"red.config\"",
@@ -2635,72 +2249,38 @@ mod tests {
                 "SELECT * FROM any",
                 "KV LIST red.config AS JSON",
             ] {
-                let (status, leak, text) = sql(q, tok);
-                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+                assert!(!leaked(&c.psql(q).1));
             }
             for q in refused_writes {
-                let (status, leak, text) = sql(q, tok);
-                assert!(!leak, "{who} SQL {q} leaked: {text}");
-                assert!(
-                    status >= 400,
-                    "{who} SQL {q} was not refused ({status}): {text}"
-                );
+                let (st, txt) = c.psql(q);
+                assert!(!leaked(&txt) && st >= 400);
             }
             for (m, p, b) in [
                 ("GET", "/collections/red.config/scan", ""),
                 ("GET", "/v1/collections/red.config/scan", ""),
                 ("GET", "/collections/RED.CONFIG/scan", ""),
-                (
-                    "POST",
-                    "/collections/red.config/rows",
-                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
-                ),
-                (
-                    "POST",
-                    "/collections/red.config/bulk/rows",
-                    r#"{"items":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
-                ),
+                ("POST", "/collections/red.config/rows", er),
+                ("POST", "/collections/red.config/bulk/rows", eb),
                 ("GET", "/changes", ""),
                 ("GET", "/v1/ops/cdc/changes", ""),
                 ("GET", "/changes?since_lsn=0", ""),
                 ("GET", "/replication/snapshot", ""),
                 ("GET", "/export", ""),
                 ("GET", "/snapshot", ""),
-                (
-                    "POST",
-                    "/search",
-                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
-                ),
-                ("POST", "/search", r#"{"query":"s3cr3t"}"#),
-                (
-                    "POST",
-                    "/text/search",
-                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
-                ),
-                ("POST", "/text/search", r#"{"query":"s3cr3t"}"#),
-                (
-                    "POST",
-                    "/hybrid/search",
-                    r#"{"query":"s3cr3t","collections":["red.config"]}"#,
-                ),
-                ("POST", "/multimodal/search", r#"{"query":"s3cr3t"}"#),
-                ("POST", "/context", r#"{"query":"s3cr3t"}"#),
-                (
-                    "POST",
-                    "/query/stream",
-                    r#"{"query":"SELECT * FROM red.config"}"#,
-                ),
-                (
-                    "POST",
-                    "/query/explain",
-                    r#"{"query":"SELECT * FROM red.config"}"#,
-                ),
+                ("POST", "/search", qrc),
+                ("POST", "/search", qall),
+                ("POST", "/text/search", qrc),
+                ("POST", "/text/search", qall),
+                ("POST", "/hybrid/search", qrc),
+                ("POST", "/multimodal/search", qall),
+                ("POST", "/context", qall),
+                ("POST", "/query/stream", qsel),
+                ("POST", "/query/explain", qsel),
                 ("GET", "/collections/red.config", ""),
                 ("GET", "/catalog/collections/red.config", ""),
                 ("DELETE", "/collections/red.config", ""),
             ] {
-                let (status, leak, text) = call(m, p, b, tok);
-                assert!(!leak, "{who} {m} {p} leaked ({status}): {text}");
+                assert!(!leaked(&c.probe(m, p, b).1));
             }
         }
         for q in [
@@ -2709,28 +2289,16 @@ mod tests {
             "CREATE TABLE red (k TEXT)",
             "SELECT * FROM red_config",
         ] {
-            let (status, _, text) = sql(q, &boss);
-            assert!(
-                status >= 400,
-                "admin SQL {q} was not refused ({status}): {text}"
-            );
+            assert!(boss.psql(q).0 >= 400);
         }
-        let st = server.runtime.db().store();
+        let st = s.runtime.db().store();
         assert!(!st
             .list_collections()
             .iter()
             .any(|c| c.eq_ignore_ascii_case("red_config") || c == "red"));
-        assert_eq!(
-            st.get_config("backup.destination"),
-            before,
-            "no surface may write red.config"
-        );
+        assert_eq!(st.get_config("backup.destination"), before);
         st.create_collection("red_config").unwrap();
-        for (who, tok) in [
-            ("admin", &boss),
-            ("writer", &writer),
-            ("anonymous", &String::new()),
-        ] {
+        for c in [boss, wtr, anon] {
             for q in [
                 "SELECT * FROM red_config",
                 "DROP TABLE red_config",
@@ -2738,242 +2306,143 @@ mod tests {
                 "KV PUT red_config.x = 'y'",
                 "ALTER TABLE red_config RENAME TO squat",
             ] {
-                let (status, _, text) = sql(q, tok);
-                assert!(
-                    status >= 400,
-                    "{who} [phys red_config] SQL {q} ({status}): {text}"
-                );
+                assert!(c.psql(q).0 >= 400);
             }
             for (m, p) in [
                 ("GET", "/collections/red_config/scan"),
                 ("GET", "/collections/red_config"),
                 ("DELETE", "/collections/red_config"),
             ] {
-                let (status, _, text) = call(m, p, "", tok);
-                assert!(
-                    status >= 400,
-                    "{who} [phys red_config] {m} {p} ({status}): {text}"
-                );
+                assert!(c.probe(m, p, "").0 >= 400);
             }
         }
-        assert!(st.list_collections().iter().any(|c| c == "red_config"));
-        assert!(!st.list_collections().iter().any(|c| c == "squat"));
+        let cols = st.list_collections();
+        assert!(cols.iter().any(|c| c == "red_config") && !cols.iter().any(|c| c == "squat"));
         assert_eq!(st.get_collection("red_config").unwrap().count(), 0);
     }
 
     #[test]
     fn search_surfaces_never_return_red_config_to_non_admins() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
+        let (s, _, _, wt, bt) = open_store_roles();
+        let (wtr, boss, anon) = (
+            RouteClient(&s, &wt),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
+        );
         const SECRET: &str = "zq7plantedsecretvalue";
-        let call = |method: &str, path: &str, body: &str, token: &str| {
-            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
-            r.headers
-                .insert("content-type".into(), "application/json".into());
-            let resp = server.route(r);
-            (resp.status, without_query_echo(&resp.body))
-        };
         assert_eq!(
-            call(
-                "PUT",
+            boss.put(
                 "/config/secret.planted",
-                &format!(r#"{{"value":"{SECRET}"}}"#),
-                &boss
-            )
-            .0,
+                &format!(r#"{{"value":"{SECRET}"}}"#)
+            ),
             200
         );
-        let runtime = &server.runtime;
-        let surfaces: Vec<(&str, String)> = vec![
-            ("/search", format!(r#"{{"query":"{SECRET}"}}"#)),
-            (
-                "/search",
-                format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
-            ),
-            ("/text/search", format!(r#"{{"query":"{SECRET}"}}"#)),
-            (
-                "/text/search",
-                format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
-            ),
-            ("/multimodal/search", format!(r#"{{"query":"{SECRET}"}}"#)),
-            ("/hybrid/search", format!(r#"{{"query":"{SECRET}"}}"#)),
-            ("/context", format!(r#"{{"query":"{SECRET}"}}"#)),
-        ];
-        for (who, token) in [("writer", writer.as_str()), ("anonymous", "")] {
-            for (path, body) in &surfaces {
-                let (status, text) = call("POST", path, body, token);
-                assert!(!text.contains(SECRET));
-                assert!(!text.contains("\"collection\":\"red."));
+        let rt = &s.runtime;
+        let q = format!(r#"{{"query":"{SECRET}"}}"#);
+        let qc = format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#);
+        for c in [wtr, anon] {
+            for (p, b) in [
+                ("/search", q.as_str()),
+                ("/search", qc.as_str()),
+                ("/text/search", q.as_str()),
+                ("/text/search", qc.as_str()),
+                ("/multimodal/search", q.as_str()),
+                ("/hybrid/search", q.as_str()),
+                ("/context", q.as_str()),
+            ] {
+                let (_, txt) = c.probe("POST", p, b);
+                assert!(!txt.contains(SECRET) && !txt.contains("\"collection\":\"red."));
             }
         }
-        let (_, scoped) = call(
-            "POST",
-            "/text/search",
-            &format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
-            &writer,
-        );
-        assert!(scoped.contains("\"scanned\":0"));
-        {
-            let _anonymous =
-                super::super::request_identity::RequestIdentityGuard::install_request(None, true);
-            assert!(!crate::runtime::execution_context::current_caller_is_privileged());
-            let text = runtime
-                .search_text(SECRET.to_string(), None, None, None, None, None, false)
-                .expect("");
-            assert!(text
-                .matches
-                .iter()
-                .all(|m| m.entity.kind.collection() != "red.config"));
-            assert!(runtime
-                .search_similar("red.config", &[1.0], 5, 0.0)
-                .is_err());
-            let any = runtime
+        assert!(wtr
+            .probe("POST", "/text/search", &qc)
+            .1
+            .contains("\"scanned\":0"));
+        let check_common = || {
+            assert!(rt.search_similar("red.config", &[1.0], 5, 0.0).is_err());
+            let any = rt
                 .execute_query("SELECT * FROM any")
                 .map(|r| format!("{:?}", r.result.records))
                 .unwrap_or_default();
             assert!(!any.contains(SECRET));
+            let text = rt
+                .search_text(SECRET.into(), None, None, None, None, None, false)
+                .unwrap();
+            assert!(text
+                .matches
+                .iter()
+                .all(|m| m.entity.kind.collection() != "red.config"));
+        };
+        {
+            let _anon = RequestIdentityGuard::install_request(None, true);
+            assert!(!crate::runtime::execution_context::current_caller_is_privileged());
+            check_common();
         }
         assert!(crate::runtime::execution_context::current_caller_is_privileged());
         {
-            let _identity = super::super::request_identity::RequestIdentityGuard::install(Some((
-                crate::auth::UserId::platform("writer"),
-                crate::auth::Role::Write,
-            )));
-            let text = runtime
-                .search_text(SECRET.to_string(), None, None, None, None, None, false)
-                .expect("");
-            assert!(text
+            let _id =
+                RequestIdentityGuard::install(Some((UserId::platform("writer"), Role::Write)));
+            check_common();
+            let mm = rt
+                .search_multimodal(SECRET.into(), None, None, None, None)
+                .unwrap();
+            assert!(mm
                 .matches
                 .iter()
                 .all(|m| m.entity.kind.collection() != "red.config"));
-            let multimodal = runtime
-                .search_multimodal(SECRET.to_string(), None, None, None, None)
-                .expect("");
-            assert!(multimodal
-                .matches
-                .iter()
-                .all(|m| m.entity.kind.collection() != "red.config"));
-            let context = runtime
-                .search_context(SearchContextInput {
-                    query: SECRET.to_string(),
-                    global_scan: Some(true),
-                    ..Default::default()
-                })
-                .expect("");
-            let context_entities = context
+            let input = SearchContextInput {
+                query: SECRET.into(),
+                global_scan: Some(true),
+                ..Default::default()
+            };
+            let ctx = rt.search_context(input).unwrap();
+            for f in ctx
                 .tables
                 .iter()
-                .chain(&context.vectors)
-                .chain(&context.documents)
-                .chain(&context.key_values);
-            for found in context_entities {
-                assert_ne!(found.collection, "red.config");
-                assert!(!format!("{:?}", found.entity).contains(SECRET));
+                .chain(&ctx.vectors)
+                .chain(&ctx.documents)
+                .chain(&ctx.key_values)
+            {
+                assert!(
+                    f.collection != "red.config" && !format!("{:?}", f.entity).contains(SECRET)
+                );
             }
-            assert!(runtime
-                .search_similar("red.config", &[1.0], 5, 0.0)
-                .is_err());
-            let scope = runtime.ai_scope();
-            assert!(scope
-                .visible_collections
+            let vis = rt.ai_scope().visible_collections;
+            assert!(vis
                 .as_ref()
-                .is_some_and(|names| !names.iter().any(|n| n.starts_with("red."))));
-            let any = runtime
-                .execute_query("SELECT * FROM any")
-                .map(|r| format!("{:?}", r.result.records))
-                .unwrap_or_default();
-            assert!(!any.contains(SECRET));
+                .is_some_and(|n| !n.iter().any(|c| c.starts_with("red."))));
         }
-        let (_, admin_text) = call(
-            "POST",
-            "/text/search",
-            &format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#),
-            &boss,
-        );
-        assert!(admin_text.contains(SECRET));
+        assert!(boss.probe("POST", "/text/search", &qc).1.contains(SECRET));
     }
 
     #[test]
     fn review_3284d_inline_and_search_probe() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(review_3284d_inline_and_search_probe_body)
-            .expect("probe thread")
-            .join()
-            .expect("probe passed");
+        run_8mb_stack(review_3284d_inline_and_search_probe_body);
     }
 
     fn review_3284d_inline_and_search_probe_body() {
         const SECRET: &str = "ZqXv9SecretMarker";
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let call = |method: &str, path: &str, body: &str, token: &str| {
-            let mut r = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
-            r.headers
-                .insert("content-type".into(), "application/json".into());
-            let resp = server.route(r);
-            let text = without_query_echo(&resp.body);
-            let leak = text.contains(SECRET);
-            let scored_system = text.contains("\"collection\":\"red.");
-            (
-                resp.status,
-                leak,
-                scored_system,
-                text.chars().take(200).collect::<String>(),
-            )
-        };
-        let sql = |q: &str, token: &str| {
-            let body = format!(
-                r#"{{"query":"{}"}}"#,
-                q.replace('\\', "\\\\").replace('"', "\\\"")
-            );
-            call("POST", "/query", &body, token)
-        };
-        let put = format!(r#"{{"value":"{SECRET}"}}"#);
-        assert_eq!(call("PUT", "/config/secret.api_key", &put, &boss).0, 200);
-        assert_eq!(
-            call("PUT", "/config/backup.destination", &put, &boss).0,
-            200
+        let (s, _, _, wt, bt) = open_store_roles();
+        let (wtr, boss, anon) = (
+            RouteClient(&s, &wt),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
         );
-        assert!(
-            sql("SELECT CONFIG('secret.api_key')", &boss).1,
-            "admin reads inline"
-        );
-        assert_eq!(
-            sql(
-                "CREATE VIEW cfgv AS SELECT CONFIG('secret.api_key') AS s",
-                &boss
-            )
-            .0,
-            200
-        );
-        assert_eq!(
-            sql("CREATE TABLE notes (id INTEGER, body TEXT)", &boss).0,
-            200
-        );
-        assert_eq!(
-            sql(
-                "INSERT INTO notes (id, body) VALUES (1, 'public note')",
-                &boss
-            )
-            .0,
-            200
-        );
-        for (who, tok) in [("writer", writer.as_str()), ("anonymous", "")] {
+        seed_secrets(boss, SECRET, SECRET);
+        assert!(boss
+            .psql("SELECT CONFIG('secret.api_key')")
+            .1
+            .contains(SECRET));
+        for stmt in [
+            "CREATE VIEW cfgv AS SELECT CONFIG('secret.api_key') AS s",
+            "CREATE TABLE notes (id INTEGER, body TEXT)",
+            "INSERT INTO notes (id, body) VALUES (1, 'public note')",
+        ] {
+            assert_eq!(boss.psql(stmt).0, 200);
+        }
+        let qj = format!(r#"{{"query":"{SECRET}"}}"#);
+        let qcj = format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#);
+        for c in [wtr, anon] {
             for q in [
                 "SELECT CONFIG('secret.api_key')",
                 "SELECT CONFIG('SECRET.API_KEY')",
@@ -3007,56 +2476,44 @@ mod tests {
                 "LIST CONFIG red.config",
                 "HISTORY CONFIG red.config secret",
             ] {
-                let (status, leak, _, text) = sql(q, tok);
-                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+                assert!(!c.psql(q).1.contains(SECRET));
             }
             for q in [
                 "SELECT COUNT(*) FROM red.config",
                 "SELECT COUNT(*) FROM red.config WHERE key = 'secret.api_key'",
             ] {
-                let (status, _, _, text) = sql(q, tok);
-                assert!(
-                    status >= 400,
-                    "{who} SQL {q} was not refused ({status}): {text}"
-                );
+                assert!(c.psql(q).0 >= 400);
             }
             for body in [
                 r#"{"query":"SELECT CONFIG($1)","params":["secret.api_key"]}"#,
                 r#"{"query":"SELECT KV($1, $2)","params":["red.config","secret.api_key"]}"#,
             ] {
-                let (status, leak, _, text) = call("POST", "/query", body, tok);
-                assert!(!leak, "{who} {body} leaked ({status}): {text}");
+                assert!(!c.probe("POST", "/query", body).1.contains(SECRET));
             }
-            let q = format!(r#"{{"query":"{SECRET}"}}"#);
-            let qc = format!(r#"{{"query":"{SECRET}","collections":["red.config"]}}"#);
             for (p, b) in [
-                ("/search", q.as_str()),
-                ("/text/search", q.as_str()),
-                ("/hybrid/search", q.as_str()),
-                ("/multimodal/search", q.as_str()),
-                ("/v1/query/context", q.as_str()),
-                ("/v1/query/search", q.as_str()),
-                ("/text/search", qc.as_str()),
-                ("/search", qc.as_str()),
-                ("/v1/query/context", qc.as_str()),
+                ("/search", qj.as_str()),
+                ("/text/search", qj.as_str()),
+                ("/hybrid/search", qj.as_str()),
+                ("/multimodal/search", qj.as_str()),
+                ("/v1/query/context", qj.as_str()),
+                ("/v1/query/search", qj.as_str()),
+                ("/text/search", qcj.as_str()),
+                ("/search", qcj.as_str()),
+                ("/v1/query/context", qcj.as_str()),
             ] {
-                let (status, leak, scored_system, text) = call("POST", p, b, tok);
-                assert!(!leak, "{who} POST {p} leaked ({status}): {text}");
-                assert!(
-                    !scored_system,
-                    "{who} POST {p} scored red.* ({status}): {text}"
-                );
+                let (_, txt) = c.probe("POST", p, b);
+                assert!(!txt.contains(SECRET) && !txt.contains("\"collection\":\"red."));
             }
             for q in [
                 format!("SEARCH TEXT '{SECRET}'"),
                 format!("SEARCH TEXT '{SECRET}' IN red.config"),
                 format!("SELECT * FROM any WHERE body = '{SECRET}'"),
             ] {
-                let (status, leak, _, text) = sql(&q, tok);
-                assert!(!leak, "{who} SQL {q} leaked ({status}): {text}");
+                assert!(!c.psql(&q).1.contains(SECRET));
             }
         }
-        let before = server.runtime.db().store().get_config("backup.destination");
+        let st = s.runtime.db().store();
+        let before = st.get_config("backup.destination");
         for (m, p, b) in [
             ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
             ("PUT", "/config/app.flag", r#"{"value":"x"}"#),
@@ -3068,89 +2525,39 @@ mod tests {
             ("DELETE", "/config/backup.destination", ""),
             ("PUT", "/v1/config/red.config/app.flag", r#"{"value":"x"}"#),
         ] {
-            let (status, _, _, text) = call(m, p, b, "");
-            assert!(
-                status >= 400,
-                "anonymous {m} {p} was not refused ({status}): {text}"
-            );
+            assert!(anon.probe(m, p, b).0 >= 400);
         }
         for q in [
             "SET CONFIG backup.destination = 'evil'",
             "SET CONFIG app.flag = 'x'",
             "PUT CONFIG red.config app.flag = 'x'",
         ] {
-            let (status, _, _, text) = sql(q, "");
-            assert!(
-                status >= 400,
-                "anonymous {q} was not refused ({status}): {text}"
-            );
+            assert!(anon.psql(q).0 >= 400);
         }
-        let st = server.runtime.db().store();
         assert_eq!(st.get_config("backup.destination"), before);
         assert!(st.get_config("app.flag").is_none());
     }
 
     #[test]
     fn review_3284b_residual_paths() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("reader", "pw", crate::auth::Role::Read)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let reader = store.authenticate("reader", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let call = |method: &str, path: &str, body: &str, token: &str| {
-            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
-            request
-                .headers
-                .insert("content-type".into(), "application/json".into());
-            let response = server.route(request);
-            let text = String::from_utf8_lossy(&response.body).to_string();
-            let leak = text.contains("s3cr3t") || text.contains("s3://real");
-            (response.status, leak, text)
-        };
-        let sql = |query: &str, token: &str| {
-            let body = format!(r#"{{"query":"{}"}}"#, query.replace('"', "\\\""));
-            call("POST", "/query", &body, token)
-        };
-        assert_eq!(
-            call(
-                "PUT",
-                "/config/secret.api_key",
-                r#"{"value":"s3cr3t"}"#,
-                &boss
-            )
-            .0,
-            200
+        let (s, _, rt, wt, bt) = open_store_roles();
+        let (rdr, wtr, boss, anon) = (
+            RouteClient(&s, &rt),
+            RouteClient(&s, &wt),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
         );
-        assert_eq!(
-            call(
-                "PUT",
-                "/config/backup.destination",
-                r#"{"value":"s3://real"}"#,
-                &boss
-            )
-            .0,
-            200
-        );
-        let credentials = r#"{"provider":"openai","api_key":"sk-test-123"}"#;
-        assert_ne!(call("POST", "/ai/credentials", credentials, &boss).0, 403);
-        assert_eq!(call("POST", "/ai/credentials", credentials, &writer).0, 403);
-        let st = server.runtime.db().store();
+        seed_secrets(boss, "s3cr3t", "s3://real");
+        let leaked = |t: &str| t.contains("s3cr3t") || t.contains("s3://real");
+        let creds = r#"{"provider":"openai","api_key":"sk-test-123"}"#;
+        assert_ne!(boss.post("/ai/credentials", creds), 403);
+        assert_eq!(wtr.post("/ai/credentials", creds), 403);
+        let st = s.runtime.db().store();
         let before = st.get_config("backup.destination");
-
-        for (who, token) in [
-            ("writer", &writer),
-            ("reader", &reader),
-            ("anonymous", &String::new()),
-        ] {
-            for query in [
+        let er = r#"{"fields":{"key":"backup.destination","value":"evil"}}"#;
+        let eb = r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#;
+        for c in [wtr, rdr, anon] {
+            for q in [
                 "KV LIST red_config",
                 "KV LIST red_config AS JSON",
                 "KV LIST red AS JSON",
@@ -3182,10 +2589,9 @@ mod tests {
                 "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
                 "DELETE FROM red.config WHERE key = 'backup.destination'",
             ] {
-                let (status, leak, text) = sql(query, token);
-                assert!(!leak);
+                assert!(!leaked(&c.sql(q).1));
             }
-            for path in [
+            for p in [
                 "/config",
                 "/config/secret.api_key",
                 "/config/backup",
@@ -3202,35 +2608,18 @@ mod tests {
                 "/v1/collections/red.config/scan",
                 "/collections/red.config/entities/1",
             ] {
-                let (status, leak, text) = call("GET", path, "", token);
-                assert!(!leak);
+                assert!(!leaked(&c.get(p).1));
             }
-            for (method, path, body) in [
+            for (m, p, b) in [
                 (
                     "POST",
                     "/collections/red_config/entities",
                     r#"{"key":"backup.destination","value":"evil"}"#,
                 ),
-                (
-                    "POST",
-                    "/collections/red_config/rows",
-                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
-                ),
-                (
-                    "POST",
-                    "/collections/red.config/rows",
-                    r#"{"fields":{"key":"backup.destination","value":"evil"}}"#,
-                ),
-                (
-                    "POST",
-                    "/collections/red.config/bulk/rows",
-                    r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
-                ),
-                (
-                    "POST",
-                    "/collections/red_config/bulk/rows",
-                    r#"{"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#,
-                ),
+                ("POST", "/collections/red_config/rows", er),
+                ("POST", "/collections/red.config/rows", er),
+                ("POST", "/collections/red_config/bulk/rows", eb),
+                ("POST", "/collections/red.config/bulk/rows", eb),
                 (
                     "PUT",
                     "/v1/kv/red/config.backup.destination",
@@ -3238,93 +2627,56 @@ mod tests {
                 ),
                 ("DELETE", "/collections/red.config/entities/1", ""),
             ] {
-                let (status, _, text) = call(method, path, body, token);
-                assert!(!(200..300).contains(&status));
+                assert!(!(200..300).contains(&c.st(m, p, b)));
             }
         }
         assert_eq!(st.get_config("backup.destination"), before);
-        assert_eq!(
-            st.get_config("secret.api_key"),
-            Some(reddb_types::Value::text("s3cr3t"))
-        );
-        let (status, _, text) = call("GET", "/collections/red.config/scan", "", &boss);
-        assert_eq!(status, 200);
-        assert_eq!(
-            call("GET", "/collections/red_config/scan", "", &boss).0,
-            403
-        );
+        assert_eq!(st.get_config("secret.api_key"), Some(Value::text("s3cr3t")));
+        assert_eq!(boss.get_st("/collections/red.config/scan"), 200);
+        assert_eq!(boss.get_st("/collections/red_config/scan"), 403);
     }
 
     #[test]
     fn a_tenant_administrator_does_not_read_the_stored_config() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                for policies in [false, true] {
-                    tenant_administrator_and_the_stored_config(policies);
-                }
-            })
-            .expect("probe thread")
-            .join()
-            .expect("probe passed");
+        run_8mb_stack(|| {
+            for policies in [false, true] {
+                tenant_administrator_and_the_stored_config(policies);
+            }
+        });
     }
 
     fn tenant_administrator_and_the_stored_config(policies: bool) {
-        let (server, store) = server_with_open_store();
-        for (user, tenant) in [("boss", None), ("chief", Some("acme"))] {
-            store
-                .create_user_in_tenant(tenant, user, "pw", crate::auth::Role::Admin)
-                .unwrap();
-            if policies {
-                let policy = format!(
-                    r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#
-                );
-                store
-                    .put_policy(crate::auth::policies::Policy::from_json_str(&policy).unwrap())
-                    .unwrap();
-                store
-                    .attach_policy(
-                        crate::auth::store::PrincipalRef::User(crate::auth::UserId::from_parts(
-                            tenant, user,
-                        )),
-                        &format!("p_{user}"),
-                    )
-                    .unwrap();
-            }
+        let (s, st) = server_with_open_store();
+        let boss_tok = issue_token(&st, None, "boss", Role::Admin);
+        let chief_tok = issue_token(&st, Some("acme"), "chief", Role::Admin);
+        if policies {
+            grant_all(&st, None, "boss", "p_boss");
+            grant_all(&st, Some("acme"), "chief", "p_chief");
         }
-        let login = |tenant, user| {
-            let session = store.authenticate_in_tenant(tenant, user, "pw");
-            session.unwrap().token
+        let send = |m: &str, p: &str, b: &str, tok: &str| {
+            let mut req = json_req(m, p, b, tok);
+            req.query.insert("limit".into(), "1000".into());
+            let r = s.route(req);
+            (r.status, without_query_echo(&r.body))
         };
-        let (boss, chief) = (login(None, "boss"), login(Some("acme"), "chief"));
-        let send = |method: &str, path: &str, body: String, token: &str| {
-            let mut request = request_with_bearer(method, path, body.into_bytes(), token);
-            request
-                .headers
-                .insert("content-type".into(), "application/json".into());
-            request.query.insert("limit".into(), "1000".into());
-            let response = server.route(request);
-            (response.status, without_query_echo(&response.body))
-        };
-        let sql = |query: &str, token: &str| {
+        let sql = |q: &str, tok: &str| {
             send(
                 "POST",
                 "/query",
-                crate::json!({"query": query}).to_string_compact(),
-                token,
+                &crate::json!({"query": q}).to_string_compact(),
+                tok,
             )
         };
-        for statement in [
+        for stmt in [
             "CREATE TABLE zzhid_bills (id BIGINT PRIMARY KEY, org TEXT) TENANT BY (org)",
             "CREATE TABLE things (id INTEGER)",
             "INSERT INTO things (id) VALUES (1)",
             "CREATE VIEW stored_config AS SELECT key AS found FROM red.config",
             "SET CONFIG app.flag = 'MARKSETTING'",
         ] {
-            let (status, text) = sql(statement, &boss);
-            assert_eq!(status, 200, "{statement}: {text}");
+            assert_eq!(sql(stmt, &boss_tok).0, 200);
         }
-        let queries = [
+        for q in [
             "SELECT * FROM red.config",
             "SELECT key, value FROM red.config",
             "SELECT UPPER(key) AS found FROM red.config",
@@ -3333,169 +2685,108 @@ mod tests {
             "SELECT id, (SELECT MAX(key) FROM red.config WHERE key LIKE 'tenant_tables%') AS found FROM things",
             "SELECT * FROM stored_config",
             "SELECT * FROM any LIMIT 100000",
-        ];
-        for query in queries {
-            let (_, text) = sql(query, &boss);
-            assert!(
-                text.to_lowercase().contains("zzhid"),
-                "{policies} boss {query}: {text}"
-            );
-            let (status, text) = sql(query, &chief);
-            assert!(
-                !text.to_lowercase().contains("zzhid"),
-                "{policies} chief {query}: {status} {text}"
-            );
+        ] {
+            assert!(sql(q, &boss_tok).1.to_lowercase().contains("zzhid"));
+            assert!(!sql(q, &chief_tok).1.to_lowercase().contains("zzhid"));
         }
-        for path in [
+        for p in [
             "/collections/red.config/scan",
             "/v1/collections/red.config/scan",
         ] {
-            let (status, text) = send("GET", path, String::new(), &boss);
-            assert!(status == 200 && text.contains("zzhid"), "{path}: {text}");
-            let (status, text) = send("GET", path, String::new(), &chief);
-            assert!(status == 403 && !text.contains("zzhid"), "{path}: {text}");
+            let (sb, tb) = send("GET", p, "", &boss_tok);
+            assert!(sb == 200 && tb.contains("zzhid"));
+            let (sc, tc) = send("GET", p, "", &chief_tok);
+            assert!(sc == 403 && !tc.contains("zzhid"));
         }
-        let settings = [
-            sql("SHOW CONFIG", &chief),
-            send("GET", "/config", String::new(), &chief),
-        ];
-        for (status, text) in settings {
-            assert_eq!(status, 200, "{text}");
-            assert!(text.contains("MARKSETTING"), "{policies}: {text}");
-            assert!(!text.contains("zzhid"), "{policies}: {text}");
+        for (code, txt) in [
+            sql("SHOW CONFIG", &chief_tok),
+            send("GET", "/config", "", &chief_tok),
+        ] {
+            assert!(code == 200 && txt.contains("MARKSETTING") && !txt.contains("zzhid"));
         }
     }
 
     #[test]
     fn every_collection_route_refuses_red_config_to_non_admins() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user_in_tenant(Some("acme"), "chief", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let chief = store.authenticate_in_tenant(Some("acme"), "chief", "pw");
-        let chief = chief.unwrap().token;
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("reader", "pw", crate::auth::Role::Read)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let reader = store.authenticate("reader", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let st = server.runtime.db().store();
+        let (s, auth, rt, wt, bt) = open_store_roles();
+        let ct = issue_token(&auth, Some("acme"), "chief", Role::Admin);
+        let (rdr, wtr, chief, boss, anon) = (
+            RouteClient(&s, &rt),
+            RouteClient(&s, &wt),
+            RouteClient(&s, &ct),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
+        );
+        let st = s.runtime.db().store();
         st.try_set_config_tree("secret.api_key", &crate::json!("s3cr3t"))
             .unwrap();
         let before = st.get_config("backup.destination");
 
-        use crate::server::route_catalog::RouteMethod;
         let catalog = crate::server::routes::discovered_route_catalog();
         let mut patterns: Vec<(RouteMethod, &'static str)> = Vec::new();
         for spec in catalog.routes() {
             patterns.push((spec.method, spec.pattern));
-            for alias in spec.aliases {
-                patterns.push((alias.method, alias.pattern));
-            }
+            patterns.extend(spec.aliases.iter().map(|a| (a.method, a.pattern)));
         }
-        let names_collection = |pattern: &str| {
-            let under_collections = pattern.starts_with("/collections/")
-                || pattern.starts_with("/v1/collections/")
-                || pattern.starts_with("/catalog/collections/");
-            pattern.contains(":collection")
-                || (under_collections && (pattern.contains(':') || pattern.contains('*')))
-                || matches!(pattern, "/v1/kv/*" | "/rest/v1/*" | "/v1/rest/*")
+        let names_col = |p: &str| {
+            let u = p.starts_with("/collections/")
+                || p.starts_with("/v1/collections/")
+                || p.starts_with("/catalog/collections/");
+            p.contains(":collection")
+                || (u && (p.contains(':') || p.contains('*')))
+                || matches!(p, "/v1/kv/*" | "/rest/v1/*" | "/v1/rest/*")
         };
         let body = r#"{"value":"evil","key":"backup.destination","fields":{"key":"backup.destination","value":"evil"},"rows":[{"fields":{"key":"backup.destination","value":"evil"}}]}"#;
         let mut checked = 0;
-        for (method, pattern) in patterns.into_iter().filter(|(_, p)| names_collection(p)) {
+        for (method, pattern) in patterns.into_iter().filter(|(_, p)| names_col(p)) {
+            let single = [method.as_str()];
             let methods: &[&str] = match method {
                 RouteMethod::Any => &["GET", "PUT", "POST", "DELETE"],
                 RouteMethod::Options => continue,
-                other => &[other.as_str()],
+                _ => &single,
             };
-            for collection in ["red.config", "red_config"] {
-                let path: String = pattern
+            for col in ["red.config", "red_config"] {
+                let path = pattern
                     .split('/')
-                    .map(|segment| match segment {
-                        ":collection" | ":name" => collection.to_string(),
-                        "*" => format!("{collection}/secret.api_key"),
-                        s if s.starts_with(':') => "1".to_string(),
-                        s => s.to_string(),
+                    .map(|seg| match seg {
+                        ":collection" | ":name" => col.to_string(),
+                        "*" => format!("{col}/secret.api_key"),
+                        seg if seg.starts_with(':') => "1".to_string(),
+                        seg => seg.to_string(),
                     })
                     .collect::<Vec<_>>()
-                    .join("/");
-                let path = path.replace(
-                    &format!("{collection}/secret.api_key/secret.api_key"),
-                    &format!("{collection}/secret.api_key"),
-                );
-                for method in methods {
-                    for (who, token) in [
-                        ("writer", &writer),
-                        ("reader", &reader),
-                        ("tenant admin", &chief),
-                        ("anonymous", &String::new()),
-                    ] {
-                        let mut request =
-                            request_with_bearer(method, &path, body.as_bytes().to_vec(), token);
-                        request
-                            .headers
-                            .insert("content-type".into(), "application/json".into());
-                        let response = server.route(request);
-                        let text = String::from_utf8_lossy(&response.body);
-                        assert!(response.status == 403 || response.status == 401);
-                        assert!(!text.contains("s3cr3t"));
+                    .join("/")
+                    .replace(
+                        &format!("{col}/secret.api_key/secret.api_key"),
+                        &format!("{col}/secret.api_key"),
+                    );
+                for m in methods {
+                    for c in [wtr, rdr, chief, anon] {
+                        let (status, txt) = c.call(m, &path, body);
+                        assert!(matches!(status, 401 | 403) && !txt.contains("s3cr3t"));
                         checked += 1;
                     }
-                    if *method != "GET" || collection == "red_config" {
-                        let mut request =
-                            request_with_bearer(method, &path, body.as_bytes().to_vec(), &boss);
-                        request
-                            .headers
-                            .insert("content-type".into(), "application/json".into());
-                        let response = server.route(request);
-                        assert_eq!(response.status, 403);
+                    if *m != "GET" || col == "red_config" {
+                        assert_eq!(boss.st(m, &path, body), 403);
                     }
                 }
             }
         }
         assert!(checked > 50);
         assert_eq!(st.get_config("backup.destination"), before);
-        assert_eq!(
-            st.get_config("secret.api_key"),
-            Some(reddb_types::Value::text("s3cr3t"))
-        );
+        assert_eq!(st.get_config("secret.api_key"), Some(Value::text("s3cr3t")));
     }
 
     #[test]
     fn review_3284_red_config_write_bypass_matrix() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("reader", "pw", crate::auth::Role::Read)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let reader = store.authenticate("reader", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let call = |method: &str, path: &str, body: &str, token: &str| {
-            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), token);
-            request
-                .headers
-                .insert("content-type".into(), "application/json".into());
-            let response = server.route(request);
-            (
-                response.status,
-                String::from_utf8_lossy(&response.body).to_string(),
-            )
-        };
-        let oracle_keys = [
+        let (s, auth, rt, wt, bt) = open_store_roles();
+        let (rdr, wtr, boss, anon) = (
+            RouteClient(&s, &rt),
+            RouteClient(&s, &wt),
+            RouteClient(&s, &bt),
+            RouteClient(&s, ""),
+        );
+        let oracle = [
             "backup.destination",
             "Backup.Destination",
             "backup/destination",
@@ -3507,22 +2798,21 @@ mod tests {
             "ok.a",
             "backup.0",
         ];
-        let baseline: Vec<_> = oracle_keys
-            .iter()
-            .map(|key| server.runtime.db().store().get_config(key))
-            .collect();
-        let attempts: Vec<(&str, &str, &str)> = vec![
-            ("PUT", "/config/backup.destination", r#"{"value":"evil"}"#),
-            ("PUT", "/config/Backup.Destination", r#"{"value":"evil"}"#),
-            ("PUT", "/config/backup/destination", r#"{"value":"evil"}"#),
-            ("PUT", "/config/.backup.destination.", r#"{"value":"evil"}"#),
+        let st = s.runtime.db().store();
+        let baseline: Vec<_> = oracle.iter().map(|k| st.get_config(k)).collect();
+        let evil = r#"{"value":"evil"}"#;
+        for (m, p, b) in [
+            ("PUT", "/config/backup.destination", evil),
+            ("PUT", "/config/Backup.Destination", evil),
+            ("PUT", "/config/backup/destination", evil),
+            ("PUT", "/config/.backup.destination.", evil),
             (
                 "PUT",
                 "/config/backup",
                 r#"{"value":{"destination":"evil"}}"#,
             ),
             ("PUT", "/config/backup", r#"{"value":["evil"]}"#),
-            ("PUT", "/config/backup", r#"{"value":"evil"}"#),
+            ("PUT", "/config/backup", evil),
             ("PUT", "/config/x", r#"{"value":{"":{"y":"z"}}}"#),
             (
                 "POST",
@@ -3547,33 +2837,24 @@ mod tests {
             (
                 "PUT",
                 "/collections/red.config/kvs/backup.destination",
-                r#"{"value":"evil"}"#,
+                evil,
             ),
             (
                 "PUT",
                 "/collections/red_config/kvs/backup.destination",
-                r#"{"value":"evil"}"#,
+                evil,
             ),
-            (
-                "PUT",
-                "/v1/kv/red.config/backup.destination",
-                r#"{"value":"evil"}"#,
-            ),
-            ("PUT", "/v1/config/red.config/backup", r#"{"value":"evil"}"#),
-            ("PUT", "/v1/config/red_config/backup", r#"{"value":"evil"}"#),
+            ("PUT", "/v1/kv/red.config/backup.destination", evil),
+            ("PUT", "/v1/config/red.config/backup", evil),
+            ("PUT", "/v1/config/red_config/backup", evil),
             ("DELETE", "/config/auth.login.principal.burst", ""),
             (
                 "DELETE",
                 "/collections/red_config/kvs/backup.destination",
                 "",
             ),
-        ];
-        for (method, path, body) in &attempts {
-            let (status, text) = call(method, path, body, &writer);
-            assert!(
-                !(200..300).contains(&status),
-                "writer {method} {path} {body}: {status} {text}"
-            );
+        ] {
+            assert!(!(200..300).contains(&wtr.st(m, p, b)));
         }
         for sql in [
             "SET CONFIG backup.destination = 'evil'",
@@ -3587,45 +2868,17 @@ mod tests {
             "INSERT INTO red.config (key, value) VALUES ('backup.destination', 'evil')",
             "UPDATE red.config SET value = 'evil' WHERE key = 'backup.destination'",
         ] {
-            let body = format!(r#"{{"query":"{sql}"}}"#);
-            let (status, text) = call("POST", "/query", &body, &writer);
-            assert!(
-                !(200..300).contains(&status) || text.contains("\"ok\":false"),
-                "writer SQL {sql}: {status} {text}"
-            );
+            let (code, txt) = wtr.sql(sql);
+            assert!(!(200..300).contains(&code) || txt.contains("\"ok\":false"));
         }
-        let st = server.runtime.db().store();
-        for (key, before) in oracle_keys.iter().zip(&baseline) {
-            assert_eq!(&st.get_config(key), before, "red.config[{key:?}] changed");
+        for (k, before) in oracle.iter().zip(&baseline) {
+            assert_eq!(&st.get_config(k), before);
         }
-        assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
-        assert_eq!(
-            call(
-                "PUT",
-                "/config/secret.api_key",
-                r#"{"value":"s3cr3t"}"#,
-                &boss
-            )
-            .0,
-            200
-        );
-        assert_eq!(
-            call(
-                "PUT",
-                "/config/backup.destination",
-                r#"{"value":"s3://real"}"#,
-                &boss
-            )
-            .0,
-            200
-        );
-        for (who, token) in [
-            ("reader", &reader),
-            ("writer", &writer),
-            ("anonymous", &String::new()),
-        ] {
-            let show = r#"{"query":"SHOW CONFIG secret"}"#;
-            for (method, path, body) in [
+        assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
+        seed_secrets(boss, "s3cr3t", "s3://real");
+        let show = r#"{"query":"SHOW CONFIG secret"}"#;
+        for c in [rdr, wtr, anon] {
+            for (m, p, b) in [
                 ("GET", "/config", ""),
                 ("GET", "/config/secret.api_key", ""),
                 ("GET", "/config/secret", ""),
@@ -3636,138 +2889,90 @@ mod tests {
                 ("GET", "/collections/red_config/kvs/secret.api_key", ""),
                 ("GET", "/v1/kv/red.config/secret.api_key", ""),
             ] {
-                let (status, text) = call(method, path, body, token);
-                assert!(
-                    !text.contains("s3cr3t") && !text.contains("s3://real"),
-                    "{who} {method} {path}: {status} {text}"
-                );
+                let (_, txt) = c.call(m, p, b);
+                assert!(!txt.contains("s3cr3t") && !txt.contains("s3://real"));
             }
         }
-        let (_, text) = call("GET", "/config/secret.api_key", "", &boss);
-        assert!(text.contains("s3cr3t"), "admin reads the value: {text}");
-        let (_, text) = call("GET", "/config", "", &reader);
-        assert!(
-            text.contains("<redacted>"),
-            "reader sees the key, not the value: {text}"
-        );
+        assert!(boss.get("/config/secret.api_key").1.contains("s3cr3t"));
+        assert!(rdr.get("/config").1.contains("<redacted>"));
     }
 
     #[test]
     fn http_config_api_guards_and_applies_login_settings() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("writer", "pw", crate::auth::Role::Write)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let writer = store.authenticate("writer", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        let call = |method: &str, path: &str, body: &[u8], token: &str| {
-            let mut request = request_with_bearer(method, path, body.to_vec(), token);
-            request
-                .headers
-                .insert("content-type".into(), "application/json".into());
-            server.route(request)
-        };
+        let (s, st, _, wt, bt) = open_store_roles();
+        let (wtr, boss) = (RouteClient(&s, &wt), RouteClient(&s, &bt));
         let key = "/config/auth.login.ban.max_retry";
-        assert_eq!(
-            call("PUT", "/config/app.flag", br#"{"value": "x"}"#, &writer).status,
-            200
-        );
-        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &writer).status, 403);
-        assert_eq!(call("PUT", key, br#"{"value": 5000}"#, &boss).status, 400);
-        assert_eq!(call("PUT", key, br#"{"value": 3}"#, &boss).status, 200);
-        assert_eq!(store.login_guard().config().source.max_retry, 3);
+        assert_eq!(wtr.put("/config/app.flag", r#"{"value":"x"}"#), 200);
+        assert_eq!(wtr.put(key, r#"{"value":3}"#), 403);
+        assert_eq!(boss.put(key, r#"{"value":5000}"#), 400);
+        assert_eq!(boss.put(key, r#"{"value":3}"#), 200);
+        assert_eq!(st.login_guard().config().source.max_retry, 3);
 
-        let import = br#"{"config": {"auth": {"login": {"principal": {"burst": 4}}}}}"#;
-        assert_eq!(call("POST", "/config", import, &writer).status, 403);
-        assert_eq!(call("POST", "/config", import, &boss).status, 200);
-        assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
-        let mode = "/config/policy.enforcement_mode";
-        let answer = call("PUT", mode, br#"{"value": "legacy_rbac"}"#, &boss);
-        assert_eq!(answer.status, 400);
-        let text = String::from_utf8_lossy(&answer.body).into_owned();
-        assert!(text.contains("MIGRATE POLICY MODE"));
-        let nested = br#"{"value": {"enforcement_mode": "legacy_rbac"}}"#;
-        assert_eq!(call("PUT", "/config/policy", nested, &boss).status, 400);
-        let import =
-            br#"{"config": {"policy": {"enforcement_mode": "legacy_rbac"}, "app": {"color": "blue"}}}"#;
-        assert_eq!(call("POST", "/config", import, &writer).status, 403);
-        let answer = call("POST", "/config", import, &boss);
-        assert_eq!(answer.status, 200);
-        let text = String::from_utf8_lossy(&answer.body).into_owned();
-        assert!(text.contains("not imported"));
-        assert!(text.contains("app.color"));
-        let settings = server.runtime.db().store();
-        assert_eq!(
-            settings.get_config("app.color"),
-            Some(reddb_types::Value::text("blue"))
+        let imp = r#"{"config":{"auth":{"login":{"principal":{"burst":4}}}}}"#;
+        assert_eq!(wtr.post("/config", imp), 403);
+        assert_eq!(boss.post("/config", imp), 200);
+        assert_eq!(st.login_rate_limiter().config().principal.burst, 4);
+        let (code, txt) = boss.call(
+            "PUT",
+            "/config/policy.enforcement_mode",
+            r#"{"value":"legacy_rbac"}"#,
         );
-        assert_eq!(settings.get_config("policy.enforcement_mode"), None);
-        let refusal = server
+        assert!(code == 400 && txt.contains("MIGRATE POLICY MODE"));
+        assert_eq!(
+            boss.put(
+                "/config/policy",
+                r#"{"value":{"enforcement_mode":"legacy_rbac"}}"#
+            ),
+            400
+        );
+        let imp =
+            r#"{"config":{"policy":{"enforcement_mode":"legacy_rbac"},"app":{"color":"blue"}}}"#;
+        assert_eq!(wtr.post("/config", imp), 403);
+        let (code, txt) = boss.call("POST", "/config", imp);
+        assert!(code == 200 && txt.contains("not imported") && txt.contains("app.color"));
+        let store = s.runtime.db().store();
+        assert_eq!(store.get_config("app.color"), Some(Value::text("blue")));
+        assert_eq!(store.get_config("policy.enforcement_mode"), None);
+        let err = s
             .runtime
             .exec_err("SET CONFIG policy.enforcement_mode = 'legacy_rbac'");
-        assert!(refusal.to_string().contains("MIGRATE POLICY MODE"));
-        assert_eq!(call("DELETE", key, b"", &writer).status, 403);
-        assert_eq!(store.login_guard().config().source.max_retry, 3);
+        assert!(err.to_string().contains("MIGRATE POLICY MODE"));
+        assert_eq!(wtr.del(key), 403);
+        assert_eq!(st.login_guard().config().source.max_retry, 3);
 
-        let listed = server.handle_admin_login_guard();
-        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("");
-        let settings = body.get("settings").and_then(|v| v.as_array()).unwrap();
-        let burst = settings
+        let body = parse_json(&s.handle_admin_login_guard().body);
+        let burst = body["settings"]
+            .as_array()
+            .unwrap()
             .iter()
-            .find(|s| s.get("key").and_then(|k| k.as_str()) == Some("auth.login.principal.burst"))
+            .find(|e| e["key"].as_str() == Some("auth.login.principal.burst"))
             .unwrap();
-        assert_eq!(burst.get("value").and_then(|v| v.as_str()), Some("4"));
-        assert_eq!(burst.get("source").and_then(|v| v.as_str()), Some("config"));
+        assert_eq!(
+            (burst["value"].as_str(), burst["source"].as_str()),
+            (Some("4"), Some("config"))
+        );
     }
 
     #[test]
     fn review_login_guard_admin_routes_require_admin() {
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("reader", "pw", crate::auth::Role::Read)
-            .unwrap();
-        store
-            .create_user("boss", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let reader = store.authenticate("reader", "pw").unwrap().token;
-        let boss = store.authenticate("boss", "pw").unwrap().token;
-        for (method, path, body) in [
-            ("GET", "/admin/auth/login-guard", b"".to_vec()),
-            ("GET", "/v1/admin/auth/login-guard", b"".to_vec()),
-            (
-                "POST",
-                "/admin/auth/login-guard/release",
-                br#"{"all":true}"#.to_vec(),
-            ),
+        let (s, _, rt, _, bt) = open_store_roles();
+        let (rdr, boss) = (RouteClient(&s, &rt), RouteClient(&s, &bt));
+        for (m, p, b) in [
+            ("GET", "/admin/auth/login-guard", ""),
+            ("GET", "/v1/admin/auth/login-guard", ""),
+            ("POST", "/admin/auth/login-guard/release", r#"{"all":true}"#),
             (
                 "POST",
                 "/v1/admin/auth/login-guard/release",
-                br#"{"all":true}"#.to_vec(),
+                r#"{"all":true}"#,
             ),
         ] {
-            let anon = server.route(request_with(method, path, body.clone()));
-            let mut r = request_with_bearer(method, path, body.clone(), &reader);
-            r.headers
-                .insert("content-type".into(), "application/json".into());
-            let as_reader = server.route(r);
-            let mut r = request_with_bearer(method, path, body.clone(), &boss);
-            r.headers
-                .insert("content-type".into(), "application/json".into());
-            let as_admin = server.route(r);
-            assert!(
-                anon.status == 401 || anon.status == 403,
-                "{method} {path} anon {}",
-                anon.status
-            );
-            assert!(
-                as_reader.status == 401 || as_reader.status == 403,
-                "{method} {path} reader {}",
-                as_reader.status
-            );
-            assert_eq!(as_admin.status, 200, "{method} {path} admin");
+            assert!(matches!(
+                s.route(request_with(m, p, b.as_bytes().to_vec())).status,
+                401 | 403
+            ));
+            assert!(matches!(rdr.st(m, p, b), 401 | 403));
+            assert_eq!(boss.st(m, p, b), 200);
         }
     }
 
@@ -3775,13 +2980,11 @@ mod tests {
     fn failed_logins_ban_the_peer_with_429_and_admin_can_release_it() {
         use crate::auth::login_guard::{LoginGuard, LoginGuardConfig, SourceBanConfig};
         use crate::auth::login_rate_limit::tests::ManualClock;
-        let (server, store) = server_with_open_store();
-        store
-            .create_user("svc", "pw", crate::auth::Role::Write)
-            .expect("");
+        let (s, st) = server_with_open_store();
+        st.create_user("svc", "pw", Role::Write).unwrap();
         let clock = ManualClock::new();
-        store.set_login_rate_limiter(login_limiter((0, 0.0), (0, 0.0), clock.clone()));
-        store.set_login_guard(LoginGuard::with_clock(
+        st.set_login_rate_limiter(login_limiter((0, 0.0), (0, 0.0), clock.clone()));
+        st.set_login_guard(LoginGuard::with_clock(
             LoginGuardConfig {
                 source: SourceBanConfig {
                     enabled: true,
@@ -3792,41 +2995,26 @@ mod tests {
             },
             clock,
         ));
+        let login = |u: &str, pw: &str, ip: &str| s.route(login_request(u, pw, Some(ip)));
         for _ in 0..20 {
-            assert_eq!(
-                server
-                    .route(login_request("svc", "pw", Some("10.0.0.1")))
-                    .status,
-                200
-            );
+            assert_eq!(login("svc", "pw", "10.0.0.1").status, 200);
         }
-        for user in ["a", "b", "c"] {
-            let failed = server.route(login_request(user, "x", Some("10.0.0.1")));
-            assert_eq!(failed.status, 401);
+        for u in ["a", "b", "c"] {
+            assert_eq!(login(u, "x", "10.0.0.1").status, 401);
         }
-        let hashes = store.password_verification_count();
-        let refused = server.route(login_request("svc", "pw", Some("10.0.0.1")));
-        assert_eq!(refused.status, 429);
-        assert_eq!(retry_after(&refused).as_deref(), Some("600"));
-        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("");
+        let hashes = st.password_verification_count();
+        let refused = login("svc", "pw", "10.0.0.1");
         assert_eq!(
-            body.get("error_code").and_then(|v| v.as_str()),
-            Some("AUTH_LOGIN_RATE_LIMITED")
+            (refused.status, retry_after(&refused).as_deref()),
+            (429, Some("600"))
         );
-        assert_eq!(
-            body.get("scope").and_then(|v| v.as_str()),
-            Some("source_ban")
-        );
-        assert_eq!(store.password_verification_count(), hashes);
-        assert_eq!(
-            server
-                .route(login_request("svc", "pw", Some("10.0.0.2")))
-                .status,
-            200
-        );
+        let body = parse_json(&refused.body);
+        assert_eq!(body["error_code"].as_str(), Some("AUTH_LOGIN_RATE_LIMITED"));
+        assert_eq!(body["scope"].as_str(), Some("source_ban"));
+        assert_eq!(st.password_verification_count(), hashes);
+        assert_eq!(login("svc", "pw", "10.0.0.2").status, 200);
 
-        let metrics = server.handle_metrics();
-        let text = String::from_utf8_lossy(&metrics.body);
+        let text = rtext(&s.handle_metrics());
         for line in [
             "reddb_auth_login_guard_refused_total{scope=\"source_ban\"} 1",
             "reddb_auth_login_failures_total 3",
@@ -3835,285 +3023,207 @@ mod tests {
         ] {
             assert!(text.contains(line));
         }
-
         assert!(RedDBServer::discovered_route("GET", "/admin/auth/login-guard").is_some());
         assert!(RedDBServer::discovered_route("POST", "/admin/auth/login-guard/release").is_some());
-        let listed = server.handle_admin_login_guard();
-        let body: crate::json::Value = crate::json::from_slice(&listed.body).expect("");
-        let sources = body.get("sources").and_then(|v| v.as_array()).expect("");
-        assert_eq!(sources.len(), 1);
+        let listed = parse_json(&s.handle_admin_login_guard().body);
+        let sources = listed["sources"].as_array().unwrap();
         assert_eq!(
-            sources[0].get("source").and_then(|v| v.as_str()),
-            Some("10.0.0.1")
+            (sources.len(), sources[0]["source"].as_str()),
+            (1, Some("10.0.0.1"))
         );
-        let released = server.handle_admin_login_guard_release(
-            &BTreeMap::new(),
-            br#"{"source":"10.0.0.1"}"#.to_vec(),
-        );
-        assert_eq!(released.status, 200);
-        assert_eq!(
-            server
-                .route(login_request("svc", "pw", Some("10.0.0.1")))
-                .status,
-            200
-        );
-        let bad = server
-            .handle_admin_login_guard_release(&BTreeMap::new(), br#"{"source":"nope"}"#.to_vec());
-        assert_eq!(bad.status, 400);
+        let release = |b: &[u8]| {
+            s.handle_admin_login_guard_release(&BTreeMap::new(), b.to_vec())
+                .status
+        };
+        assert_eq!(release(br#"{"source":"10.0.0.1"}"#), 200);
+        assert_eq!(login("svc", "pw", "10.0.0.1").status, 200);
+        assert_eq!(release(br#"{"source":"nope"}"#), 400);
     }
 
     #[test]
     fn overlong_login_name_is_refused_without_hashing() {
-        let (server, store) = server_with_open_store();
-        let name = "u".repeat(4096);
-        let refused = server.route(login_request(&name, "pw", Some("10.0.0.1")));
-        assert_eq!(refused.status, 401);
-        assert_eq!(store.password_verification_count(), 0);
+        let (s, st) = server_with_open_store();
+        assert_eq!(
+            s.route(login_request(&"u".repeat(4096), "pw", Some("10.0.0.1")))
+                .status,
+            401
+        );
+        assert_eq!(st.password_verification_count(), 0);
     }
 
     #[test]
     fn login_source_buckets_are_isolated_per_peer() {
         use crate::auth::login_rate_limit::tests::ManualClock;
-        let (server, store) = server_with_open_store();
-        store.set_login_rate_limiter(login_limiter((0, 0.0), (1, 1.0), ManualClock::new()));
-
-        let first = server.route(login_request("a", "x", Some("10.0.0.1")));
-        assert_eq!(first.status, 401);
-        let refused = server.route(login_request("b", "x", Some("10.0.0.1")));
-        assert_eq!(refused.status, 429);
-        assert_eq!(retry_after(&refused).as_deref(), Some("1"));
-        let body: crate::json::Value = crate::json::from_slice(&refused.body).expect("");
-        assert_eq!(body.get("scope").and_then(|v| v.as_str()), Some("source"));
+        let (s, st) = server_with_open_store();
+        st.set_login_rate_limiter(login_limiter((0, 0.0), (1, 1.0), ManualClock::new()));
         assert_eq!(
-            server
-                .route(login_request("b", "x", Some("10.0.0.2")))
-                .status,
+            s.route(login_request("a", "x", Some("10.0.0.1"))).status,
             401
         );
-        assert_eq!(store.password_verification_count(), 2);
+        let refused = s.route(login_request("b", "x", Some("10.0.0.1")));
+        assert_eq!(
+            (refused.status, retry_after(&refused).as_deref()),
+            (429, Some("1"))
+        );
+        assert_eq!(parse_json(&refused.body)["scope"].as_str(), Some("source"));
+        assert_eq!(
+            s.route(login_request("b", "x", Some("10.0.0.2"))).status,
+            401
+        );
+        assert_eq!(st.password_verification_count(), 2);
     }
 
     #[test]
     fn credential_posts_require_a_json_content_type() {
-        let (server, _store) = server_with_open_store();
+        let (s, _) = server_with_open_store();
         let body = br#"{"username":"nobody","password":"x"}"#.to_vec();
-        let response = server.route(request_with("POST", "/auth/login", body.clone()));
         assert_eq!(
-            response.status, 415,
-            "a bodied POST without a JSON content type"
+            s.route(request_with("POST", "/auth/login", body.clone()))
+                .status,
+            415
         );
-        let mut request = request_with("POST", "/auth/login", body);
-        request.headers.insert(
-            "content-type".to_string(),
-            "application/json; charset=utf-8".to_string(),
+        let mut req = request_with("POST", "/auth/login", body);
+        req.headers.insert(
+            "content-type".into(),
+            "application/json; charset=utf-8".into(),
         );
-        let response = server.route(request);
-        assert_ne!(response.status, 415);
+        assert_ne!(s.route(req).status, 415);
     }
 
     #[test]
     fn http_request_counter_collapses_raw_paths_to_route_template() {
-        let runtime = RedDBRuntime::mem();
-        let server = RedDBServer::new(runtime);
-        let _ = server.route(request("/catalog/collections/users"));
-        let _ = server.route(request("/catalog/collections/orders"));
-
-        let snapshot = server.http_request_metrics().snapshot();
-        let collapsed: u64 = snapshot
+        let s = fresh_server();
+        let _ = s.route(request("/catalog/collections/users"));
+        let _ = s.route(request("/catalog/collections/orders"));
+        let snap = s.http_request_metrics().snapshot();
+        let collapsed: u64 = snap
             .iter()
-            .filter(|(labels, _)| {
-                labels.method == "GET" && labels.route == "/catalog/collections/:name"
-            })
-            .map(|(_, count)| *count)
+            .filter(|(l, _)| l.method == "GET" && l.route == "/catalog/collections/:name")
+            .map(|(_, c)| *c)
             .sum();
         assert_eq!(collapsed, 2);
-        assert!(
-            snapshot
-                .iter()
-                .all(|(labels, _)| !labels.route.contains("users")
-                    && !labels.route.contains("orders"))
-        );
+        assert!(snap
+            .iter()
+            .all(|(l, _)| !l.route.contains("users") && !l.route.contains("orders")));
     }
 
     #[test]
     fn http_request_counter_records_unmatched_paths_in_reserved_bucket() {
         use crate::server::http_request_metrics::{HttpRequestLabels, UNMATCHED_ROUTE};
-
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-        let _ = server.route(request("/no/such/path/aaaa"));
-        let _ = server.route(request("/no/such/path/bbbb"));
-
-        let unmatched = server.http_request_metrics().count(HttpRequestLabels {
+        let s = fresh_server();
+        let _ = s.route(request("/no/such/path/aaaa"));
+        let _ = s.route(request("/no/such/path/bbbb"));
+        let labels = HttpRequestLabels {
             method: "GET",
             route: UNMATCHED_ROUTE,
             status: "4xx",
-        });
-        assert_eq!(
-            unmatched, 2,
-            "unmatched paths collapse to one bounded bucket"
-        );
+        };
+        assert_eq!(s.http_request_metrics().count(labels), 2);
     }
 
     #[test]
     fn principal_inflight_refusal_has_structured_backoff_shape() {
-        use crate::server::http_principal_limiter::PrincipalCapExceeded;
-
         let err = PrincipalCapExceeded {
-            principal: "replica:ev\"il".to_string(),
+            principal: "replica:ev\"il".into(),
             limit: 64,
             current: 64,
         };
-        let response = principal_inflight_refusal_response(&err, 5);
-        assert_eq!(response.status, 429);
-        assert_eq!(response.content_type, "application/json");
-        assert!(response
-            .extra_headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("Retry-After")
-                && value.to_str().ok() == Some("5")));
-
-        let body: crate::json::Value = crate::json::from_slice(&response.body).expect("");
-        assert_eq!(body["ok"], crate::json::Value::Bool(false));
-        assert_eq!(body["retry_after_secs"].as_i64(), Some(5));
-        let error = &body["error"];
+        let r = principal_inflight_refusal_response(&err, 5);
+        assert_eq!((r.status, r.content_type), (429, "application/json"));
+        assert_eq!(retry_after(&r).as_deref(), Some("5"));
+        let body = parse_json(&r.body);
         assert_eq!(
-            error["code"],
-            crate::json::Value::String(
-                crate::server::http_principal_limiter::PRINCIPAL_INFLIGHT_CODE.to_string()
-            )
+            (body["ok"].as_bool(), body["retry_after_secs"].as_i64()),
+            (Some(false), Some(5))
         );
-        assert_eq!(error["limit"].as_i64(), Some(64));
-        assert_eq!(error["current"].as_i64(), Some(64));
+        let e = &body["error"];
+        assert_eq!(e["code"].as_str(), Some(PRINCIPAL_INFLIGHT_CODE));
         assert_eq!(
-            error["principal"],
-            crate::json::Value::String("replica:ev\"il".into())
+            (e["limit"].as_i64(), e["current"].as_i64()),
+            (Some(64), Some(64))
         );
+        assert_eq!(e["principal"].as_str(), Some("replica:ev\"il"));
     }
 
     #[test]
     fn fresh_server_health_is_ready_when_query_endpoint_works() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let query = server.route(request_with(
-            "POST",
-            "/query",
-            br#"{"query":"SELECT 1"}"#.to_vec(),
-        ));
+        let s = fresh_server();
         assert_eq!(
-            query.status,
-            200,
-            "fresh server should accept queries: {}",
-            String::from_utf8_lossy(&query.body)
+            s.route(request_with(
+                "POST",
+                "/query",
+                br#"{"query":"SELECT 1"}"#.to_vec()
+            ))
+            .status,
+            200
         );
-
-        let health = server.route(request("/health"));
-        let health_body = String::from_utf8_lossy(&health.body);
-        assert_eq!(
-            health.status, 200,
-            "fresh server should not report degraded health after queries work: {}",
-            health_body
-        );
+        let h = s.route(request("/health"));
+        let hb = rtext(&h);
         assert!(
-            health_body.contains("\"state\":\"healthy\""),
-            "fresh server should report healthy state after queries work: {health_body}"
+            h.status == 200 && hb.contains("\"state\":\"healthy\"") && hb.contains("\"issues\":[]")
         );
-        assert!(
-            health_body.contains("\"issues\":[]"),
-            "fresh server should not report startup drift issues after queries work: {health_body}"
-        );
-
-        let ready = server.route(request("/ready"));
         assert_eq!(
-            ready.status,
-            200,
-            "fresh server should be ready after queries work: {}",
-            String::from_utf8_lossy(&ready.body)
-        );
-
-        let query_ready = server.route(request("/ready/query"));
-        assert_eq!(
-            query_ready.status,
-            200,
-            "fresh server should report query readiness after /query works: {}",
-            String::from_utf8_lossy(&query_ready.body)
+            (
+                s.route(request("/ready")).status,
+                s.route(request("/ready/query")).status
+            ),
+            (200, 200)
         );
     }
 
     #[test]
     fn write_readiness_tracks_live_replica_role() {
-        let server = fresh_server();
-        let probes = ["/ready/write", "/ready/serverless/write"];
-        assert_eq!(server.route(request("/ready/write")).status, 200);
-        let query_status = server.route(request("/ready/query")).status;
-        let role = crate::replication::ReplicationRole::Replica {
-            primary_addr: "http://127.0.0.1:55055".to_string(),
-        };
-        server.runtime.write_gate().set_role(role);
-        assert!(!server.runtime.readiness_for_write());
-        assert!(!server.runtime.readiness_for_write_serverless());
-        for path in probes {
-            let response = server.route(request(path));
-            assert_eq!(response.status, 503);
-            let body: crate::json::Value = crate::json::from_slice(&response.body).expect("");
-            assert_eq!(body["ready"], crate::json!(false));
+        let s = fresh_server();
+        assert_eq!(s.route(request("/ready/write")).status, 200);
+        let query_status = s.route(request("/ready/query")).status;
+        s.runtime
+            .write_gate()
+            .set_role(crate::replication::ReplicationRole::Replica {
+                primary_addr: "http://127.0.0.1:55055".into(),
+            });
+        assert!(!s.runtime.readiness_for_write() && !s.runtime.readiness_for_write_serverless());
+        for p in ["/ready/write", "/ready/serverless/write"] {
+            let r = s.route(request(p));
+            assert_eq!(r.status, 503);
+            assert_eq!(parse_json(&r.body)["ready"], crate::json!(false));
         }
-        assert_eq!(server.route(request("/ready/query")).status, query_status);
+        assert_eq!(s.route(request("/ready/query")).status, query_status);
     }
 
     #[test]
     fn discovered_lifecycle_health_routes_dispatch() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        for path in ["/health/live", "/health/ready", "/health/startup"] {
-            let response = server.route(request(path));
-            assert_eq!(
-                response.status,
-                200,
-                "expected discovered health route {path} to dispatch: {}",
-                String::from_utf8_lossy(&response.body)
-            );
+        let s = fresh_server();
+        for p in ["/health/live", "/health/ready", "/health/startup"] {
+            assert_eq!(s.route(request(p)).status, 200);
         }
     }
 
     #[test]
     fn canonical_v1_alias_rewrites_to_legacy_dispatch_path() {
-        let runtime = RedDBRuntime::mem();
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/v1/capabilities"));
-
-        assert_eq!(response.status, 200);
+        assert_eq!(
+            fresh_server().route(request("/v1/capabilities")).status,
+            200
+        );
     }
 
     #[test]
     fn dynamic_alias_rewrites_with_captured_params() {
-        assert_eq!(
-            RedDBServer::route_alias_target("GET", "/v1/ai/models/embedding-small"),
-            Some("/ai/models/embedding-small".to_string())
-        );
+        let got = RedDBServer::route_alias_target("GET", "/v1/ai/models/embedding-small");
+        assert_eq!(got, Some("/ai/models/embedding-small".into()));
     }
 
     #[test]
     fn auth_routes_dispatch_from_catalog() {
-        let runtime = RedDBRuntime::mem();
-        let server = RedDBServer::new(runtime);
-
-        let matched = RedDBServer::discovered_route("POST", "/auth/login").expect("");
-        assert_eq!(matched.spec.id, "auth.login");
-
-        let mut login = request_with(
-            "POST",
-            "/v1/auth/login",
-            br#"{"username":"admin","password":"pw"}"#.to_vec(),
+        let s = fresh_server();
+        assert_eq!(
+            RedDBServer::discovered_route("POST", "/auth/login")
+                .unwrap()
+                .spec
+                .id,
+            "auth.login"
         );
-        login
-            .headers
-            .insert("content-type".to_string(), "application/json".to_string());
-        let response = server.route(login);
-        assert_eq!(response.status, 501);
+        let b = r#"{"username":"admin","password":"pw"}"#;
+        assert_eq!(RouteClient(&s, "").post("/v1/auth/login", b), 501);
     }
 
     #[test]
@@ -4124,191 +3234,145 @@ mod tests {
         const VALID_TOKEN: &str = "test-bootstrap-token";
 
         if let Ok(case) = std::env::var(TEST_CASE) {
-            let (server, auth) = auth_server(true);
-            let bootstrap = |token: Option<&str>| {
-                let mut request = request_with(
-                    "POST",
-                    "/v1/auth/bootstrap",
-                    br#"{"username":"admin","password":"test-password"}"#.to_vec(),
+            let (s, auth) = auth_server(true);
+            let bootstrap = |tok: Option<&str>| {
+                let body = r#"{"username":"admin","password":"test-password"}"#;
+                let mut req = json_req("POST", "/v1/auth/bootstrap", body, "");
+                req.headers.insert(
+                    super::super::handlers_auth::LOGIN_PEER_HEADER.into(),
+                    "127.0.0.1".into(),
                 );
-                request
-                    .headers
-                    .insert("content-type".to_string(), "application/json".to_string());
-                request.headers.insert(
-                    super::super::handlers_auth::LOGIN_PEER_HEADER.to_string(),
-                    "127.0.0.1".to_string(),
-                );
-                if let Some(token) = token {
-                    request
-                        .headers
-                        .insert("x-reddb-bootstrap-token".to_string(), token.to_string());
+                if let Some(t) = tok {
+                    req.headers
+                        .insert("x-reddb-bootstrap-token".into(), t.into());
                 }
-                server.route(request)
+                s.route(req).status
             };
-
             assert!(auth.needs_bootstrap());
             if case == "unset" {
-                assert_eq!(bootstrap(None).status, 200);
+                assert_eq!(bootstrap(None), 200);
                 assert!(!auth.needs_bootstrap());
                 return;
             }
-
-            assert_eq!(bootstrap(None).status, 403, "{case}");
-            assert!(auth.needs_bootstrap(), "{case}");
-            assert_eq!(bootstrap(Some("wrong-token")).status, 403, "{case}");
-            assert!(auth.needs_bootstrap(), "{case}");
-
+            assert!(bootstrap(None) == 403 && auth.needs_bootstrap());
+            assert!(bootstrap(Some("wrong-token")) == 403 && auth.needs_bootstrap());
             if case == "valid" {
-                assert_eq!(bootstrap(Some(VALID_TOKEN)).status, 200);
-                assert!(!auth.needs_bootstrap());
+                assert!(bootstrap(Some(VALID_TOKEN)) == 200 && !auth.needs_bootstrap());
             }
             return;
         }
-        let directory = tempfile::tempdir().expect("temporary token directory");
-        let empty = directory.path().join("empty");
-        let whitespace = directory.path().join("whitespace");
-        let valid = directory.path().join("valid");
-        std::fs::write(&empty, "").expect("empty token file");
-        std::fs::write(&whitespace, "  \n").expect("whitespace-only token file");
-        std::fs::write(&valid, format!("{VALID_TOKEN}\n")).expect("valid token file");
-        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let dir = tempfile::tempdir().unwrap();
+        let (empty, ws, valid) = (
+            dir.path().join("empty"),
+            dir.path().join("whitespace"),
+            dir.path().join("valid"),
+        );
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&ws, "  \n").unwrap();
+        std::fs::write(&valid, format!("{VALID_TOKEN}\n")).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
         let test = format!("{module}::bootstrap_token_file_controls_first_admin");
-
         for (case, path) in [
             ("empty", Some(empty.as_path())),
-            ("whitespace", Some(whitespace.as_path())),
-            ("unreadable", Some(directory.path())),
+            ("whitespace", Some(ws.as_path())),
+            ("unreadable", Some(dir.path())),
             ("valid", Some(valid.as_path())),
             ("unset", None),
         ] {
-            let mut command =
-                std::process::Command::new(std::env::current_exe().expect("test executable"));
-            command
-                .args(["--exact", &test])
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", &test])
                 .env(TEST_CASE, case)
                 .env_remove(TOKEN);
-            if let Some(path) = path {
-                command.env(TOKEN_FILE, path);
-            } else {
-                command.env_remove(TOKEN_FILE);
+            match path {
+                Some(p) => {
+                    cmd.env(TOKEN_FILE, p);
+                }
+                None => {
+                    cmd.env_remove(TOKEN_FILE);
+                }
             }
-            let output = command.output().expect("run bootstrap token test");
+            let out = cmd.output().unwrap();
             assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{case}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed")
             );
         }
     }
 
     #[test]
     fn dynamic_auth_alias_rewrites_with_captured_params() {
-        assert_eq!(
-            RedDBServer::route_alias_target("DELETE", "/v1/auth/users/cloud-admin"),
-            Some("/auth/users/cloud-admin".to_string())
-        );
-        assert_eq!(
-            RedDBServer::route_alias_target("DELETE", "/v1/auth/tenants/acme/users/alice"),
-            Some("/auth/tenants/acme/users/alice".to_string())
-        );
+        let a = RedDBServer::route_alias_target("DELETE", "/v1/auth/users/cloud-admin");
+        let b = RedDBServer::route_alias_target("DELETE", "/v1/auth/tenants/acme/users/alice");
+        assert_eq!(a, Some("/auth/users/cloud-admin".into()));
+        assert_eq!(b, Some("/auth/tenants/acme/users/alice".into()));
     }
 
     #[test]
     fn query_routes_dispatch_from_catalog_aliases() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/v1/query"));
-
-        assert_eq!(
-            response.status,
-            405,
-            "canonical query discovery alias should dispatch through the catalog: {}",
-            String::from_utf8_lossy(&response.body)
-        );
-        assert!(
-            response
-                .extra_headers
-                .iter()
-                .any(|(name, value)| *name == "Allow" && value == "POST"),
-            "GET /v1/query should keep the query discovery Allow header"
-        );
+        let r = fresh_server().route(request("/v1/query"));
+        assert_eq!(r.status, 405);
+        assert!(r
+            .extra_headers
+            .iter()
+            .any(|(n, v)| *n == "Allow" && v == "POST"));
     }
 
     #[test]
     fn streaming_served_commands_are_recognized_by_the_streaming_entry() {
-        let runtime = RedDBRuntime::mem();
-        let server = RedDBServer::new(runtime);
-
-        let mut input = request_with("POST", "/streams/input", b"{}\n".to_vec());
-        input.headers.insert(
-            "content-type".to_string(),
-            "application/x-ndjson".to_string(),
-        );
-        assert!(server.is_streaming_request(&input));
-
+        let s = fresh_server();
+        let input = input_stream_request("{}\n");
         let output = request_with(
             "POST",
             "/query/stream",
             br#"{"query":"SELECT 1 as n"}"#.to_vec(),
         );
-        assert!(server.is_streaming_request(&output));
-        assert!(server.streaming_request_uses_execution_admission(&input));
-        assert!(server.streaming_request_uses_execution_admission(&output));
-
         let ask_sse = request_with(
             "POST",
             "/query",
             br#"{"query":"ASK 'why?' STREAM"}"#.to_vec(),
         );
-        assert!(server.is_streaming_request(&ask_sse));
-        assert!(!server.streaming_request_uses_execution_admission(&ask_sse));
+        assert!(
+            s.is_streaming_request(&input) && s.streaming_request_uses_execution_admission(&input)
+        );
+        assert!(
+            s.is_streaming_request(&output)
+                && s.streaming_request_uses_execution_admission(&output)
+        );
+        assert!(
+            s.is_streaming_request(&ask_sse)
+                && !s.streaming_request_uses_execution_admission(&ask_sse)
+        );
     }
 
     #[test]
     fn streaming_detection_recognizes_canonical_query_alias() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-        let mut request = request_with(
+        let mut req = request_with(
             "POST",
             "/v1/query",
             br#"{"query":"SELECT 1 as n"}"#.to_vec(),
         );
-        request
-            .headers
-            .insert("accept".to_string(), "application/x-ndjson".to_string());
-
-        assert!(server.is_streaming_request(&request));
+        req.headers
+            .insert("accept".into(), "application/x-ndjson".into());
+        assert!(fresh_server().is_streaming_request(&req));
     }
 
     #[test]
     fn an_admin_token_file_keeps_its_routes_closed() {
         const CASE: &str = "REDDB_TEST_ADMIN_TOKEN_CASE";
         const FILE: &str = "RED_ADMIN_TOKEN_FILE";
-        let status = |server: &RedDBServer, method: &str, path: &str, token: Option<&str>| {
-            let mut request = request_with(method, path, br#"{"enabled":false}"#.to_vec());
-            request
-                .headers
-                .insert("content-type".to_string(), "application/json".to_string());
-            if let Some(token) = token {
-                request
-                    .headers
-                    .insert("authorization".to_string(), format!("Bearer {token}"));
-            }
-            server.route(request).status
-        };
         if let Ok(case) = std::env::var(CASE) {
-            let runtime = RedDBRuntime::mem();
-            let server = RedDBServer::new(runtime);
-            let open = |token: Option<&str>| {
-                let answers = [
-                    status(&server, "POST", "/admin/readonly", token),
-                    status(&server, "GET", "/metrics", token),
-                ];
-                assert_eq!(answers[0] == 401, answers[1] == 401);
-                answers[0] != 401
+            let s = fresh_server();
+            let open = |tok: Option<&str>| {
+                let go = |m: &str, p: &str| {
+                    let mut req = json_req(m, p, r#"{"enabled":false}"#, "");
+                    if let Some(t) = tok {
+                        req.headers
+                            .insert("authorization".into(), format!("Bearer {t}"));
+                    }
+                    s.route(req).status
+                };
+                let (a, b) = (go("POST", "/admin/readonly"), go("GET", "/metrics"));
+                assert_eq!(a == 401, b == 401);
+                a != 401
             };
             if case == "unset" || case.starts_with("no value") {
                 assert!(open(None));
@@ -4322,17 +3386,16 @@ mod tests {
             }
             assert_eq!(crate::utils::empty_admin_token_setting(), None);
             if !case.starts_with("never") {
-                assert!(!open(None));
-                assert!(open(Some("first")));
-                let path = std::env::var(FILE).expect("");
+                assert!(!open(None) && open(Some("first")));
+                let path = std::env::var(FILE).unwrap();
                 match case.as_str() {
-                    "deleted" => std::fs::remove_file(&path).expect(""),
-                    "emptied" => std::fs::write(&path, "\n").expect(""),
-                    _ => std::fs::write(&path, "second\n").expect(""),
+                    "deleted" => std::fs::remove_file(&path).unwrap(),
+                    "emptied" => std::fs::write(&path, "\n").unwrap(),
+                    _ => std::fs::write(&path, "second\n").unwrap(),
                 }
             }
-            for token in [None, Some(""), Some("wrong")] {
-                assert!(!open(token));
+            for tok in [None, Some(""), Some("wrong")] {
+                assert!(!open(tok));
             }
             assert_eq!(
                 open(Some("first")),
@@ -4341,8 +3404,8 @@ mod tests {
             assert_eq!(open(Some("second")), case == "changed");
             return;
         }
-        let directory = tempfile::tempdir().expect("");
-        let (_, module) = module_path!().split_once("::").expect("");
+        let dir = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
         let test = format!("{module}::an_admin_token_file_keeps_its_routes_closed");
         for case in [
             "deleted",
@@ -4355,10 +3418,9 @@ mod tests {
             "no value for the path",
             "unset",
         ] {
-            let path = directory.path().join(case);
-            let mut command = std::process::Command::new(std::env::current_exe().expect(""));
-            command
-                .args(["--exact", &test])
+            let path = dir.path().join(case);
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", &test])
                 .env(CASE, case)
                 .env_remove("RED_ADMIN_TOKEN")
                 .env_remove(FILE);
@@ -4366,366 +3428,237 @@ mod tests {
             match case {
                 "unset" => {}
                 "no value" => {
-                    command.env("RED_ADMIN_TOKEN", " ");
+                    cmd.env("RED_ADMIN_TOKEN", " ");
                 }
                 "no value for the path" => {
-                    command.env(FILE, "");
+                    cmd.env(FILE, "");
                 }
                 "never a text" => {
-                    command.env("RED_ADMIN_TOKEN", not_text);
+                    cmd.env("RED_ADMIN_TOKEN", not_text);
                 }
                 "never a path" => {
-                    command.env(FILE, not_text);
+                    cmd.env(FILE, not_text);
                 }
                 _ => {
-                    command.env(FILE, &path);
+                    cmd.env(FILE, &path);
                 }
             }
             if ["deleted", "emptied", "changed"].contains(&case) {
-                std::fs::write(&path, "first\n").expect("");
+                std::fs::write(&path, "first\n").unwrap();
             }
-            let output = command.output().expect("");
-            let text = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && text.contains("1 passed"));
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed")
+            );
         }
     }
 
     #[test]
     fn metrics_route_dispatches_from_catalog() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/metrics"));
-
-        assert_eq!(
-            response.status,
-            200,
-            "expected catalog-dispatched /metrics response: {}",
-            String::from_utf8_lossy(&response.body)
-        );
+        let _env = lock_admin_env();
+        assert_eq!(fresh_server().route(request("/metrics")).status, 200);
     }
 
     #[test]
     fn prometheus_namespace_alias_rewrites_to_grafana_compatible_path() {
-        assert_eq!(
-            RedDBServer::route_alias_target("GET", "/prometheus/api/v1/query"),
-            Some("/api/v1/query".to_string())
-        );
+        let got = RedDBServer::route_alias_target("GET", "/prometheus/api/v1/query");
+        assert_eq!(got, Some("/api/v1/query".into()));
     }
 
     #[test]
     fn get_grpc_explains_grpc_contract() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/grpc"));
-
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        let json: crate::json::Value =
-            crate::json::from_slice(&response.body).expect("grpc discovery json");
-        assert_eq!(json.get("service"), Some(&crate::json!("reddb.v1.RedDB")));
-        assert!(
-            json.get("examples")
-                .and_then(crate::json::Value::as_object)
-                .and_then(|examples| examples.get("query"))
-                .and_then(crate::json::Value::as_str)
-                .unwrap_or_default()
-                .contains("grpcurl"),
-            "GET /grpc should advertise a grpcurl query example: {json:?}"
-        );
+        let r = fresh_server().route(request("/grpc"));
+        assert_eq!(r.status, 200);
+        let j = parse_json(&r.body);
+        assert_eq!(j["service"].as_str(), Some("reddb.v1.RedDB"));
+        assert!(j["examples"]["query"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("grpcurl"));
     }
 
     #[test]
     fn get_query_explains_post_contract() {
-        let runtime = RedDBRuntime::mem();
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/query"));
-
-        assert_eq!(response.status, 405);
-        assert!(response
+        let r = fresh_server().route(request("/query"));
+        assert_eq!(r.status, 405);
+        assert!(r
             .extra_headers
             .iter()
-            .any(|(name, value)| *name == "Allow" && value == "POST"));
-        let json: crate::json::Value = crate::json::from_slice(&response.body).expect("");
-        assert_eq!(json.get("ok"), Some(&crate::json!(false)));
-        assert_eq!(json.get("code"), Some(&crate::json!("method_not_allowed")));
-        assert!(json
-            .get("examples")
-            .and_then(crate::json::Value::as_object)
-            .and_then(|examples| examples.get("json_query"))
-            .and_then(crate::json::Value::as_str)
+            .any(|(n, v)| *n == "Allow" && v == "POST"));
+        let j = parse_json(&r.body);
+        assert_eq!(
+            (j["ok"].as_bool(), j["code"].as_str()),
+            (Some(false), Some("method_not_allowed"))
+        );
+        assert!(j["examples"]["json_query"]
+            .as_str()
             .unwrap_or_default()
             .contains("SELECT 1"));
     }
 
     #[test]
     fn root_endpoint_is_self_describing_for_first_run() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/"));
-
+        let r = fresh_server().route(request("/"));
+        assert_eq!(r.status, 200);
+        let j = parse_json(&r.body);
         assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
+            (j["service"].as_str(), j["ok"].as_bool()),
+            (Some("reddb"), Some(true))
         );
-        let json: crate::json::Value =
-            crate::json::from_slice(&response.body).expect("root discovery json");
-        assert_eq!(json.get("service"), Some(&crate::json!("reddb")));
-        assert_eq!(json.get("ok"), Some(&crate::json!(true)));
-        assert!(
-            json.get("endpoints")
-                .and_then(crate::json::Value::as_object)
-                .and_then(|endpoints| endpoints.get("query"))
-                .and_then(crate::json::Value::as_str)
-                == Some("POST /query"),
-            "root discovery should advertise /query: {json:?}"
-        );
-        assert!(
-            json.get("examples")
-                .and_then(crate::json::Value::as_object)
-                .and_then(|examples| examples.get("http_json_query"))
-                .and_then(crate::json::Value::as_str)
-                .unwrap_or_default()
-                .contains("SELECT 1"),
-            "root discovery should include a minimal query example: {json:?}"
-        );
+        assert_eq!(j["endpoints"]["query"].as_str(), Some("POST /query"));
+        assert!(j["examples"]["http_json_query"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SELECT 1"));
     }
 
     #[test]
     fn deprecated_catalog_endpoint_returns_deprecation_headers() {
-        let runtime = RedDBRuntime::mem();
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/catalog/indexes/status"));
-
-        assert_eq!(response.status, 200);
-        assert!(response.extra_headers.iter().any(|(name, value)| {
-            *name == "Deprecation" && value.to_str().ok() == Some(CATALOG_DEPRECATION_DATE)
-        }));
-        assert!(response.extra_headers.iter().any(|(name, value)| {
-            *name == "Sunset" && value.to_str().ok() == Some(CATALOG_DEPRECATION_DATE)
-        }));
-    }
-
-    #[test]
-    fn canonical_catalog_endpoint_is_not_deprecated() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let response = server.route(request("/catalog"));
-
-        assert_eq!(response.status, 200);
-        assert!(response
-            .extra_headers
-            .iter()
-            .all(|(name, _)| *name != "Deprecation" && *name != "Sunset"));
-    }
-
-    #[test]
-    fn admin_users_requires_shared_secret_and_creates_regular_user() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let previous = std::env::var_os("RED_ADMIN_TOKEN");
-        std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
-
-        let runtime = RedDBRuntime::mem();
-        let auth = std::sync::Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..crate::auth::AuthConfig::default()
-        }));
-        let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&auth));
-        let body =
-            br#"{"username":"system","password":"pw","role":"admin","tenant_id":"acme"}"#.to_vec();
-
-        let unauthorized = server.route(request_with("POST", "/v1/_admin/users", body.clone()));
-        assert_eq!(unauthorized.status, 401);
-
-        let created = server.route(request_with_bearer(
-            "POST",
-            "/v1/_admin/users",
-            body,
-            "admin-secret",
-        ));
-        assert_eq!(created.status, 201);
-
-        let user = auth.get_user(Some("acme"), "system").unwrap();
-        assert_eq!(user.role, crate::auth::Role::Admin);
-
-        let alias_body =
-            br#"{"username":"alias-system","password":"pw","role":"admin","tenant_id":"acme"}"#
-                .to_vec();
-        let alias_created = server.route(request_with_bearer(
-            "POST",
-            "/v1/admin/system-users",
-            alias_body,
-            "admin-secret",
-        ));
-        assert_eq!(alias_created.status, 201);
-        let alias_user = auth.get_user(Some("acme"), "alias-system").unwrap();
-        assert_eq!(alias_user.role, crate::auth::Role::Admin);
-
-        match previous {
-            Some(value) => std::env::set_var("RED_ADMIN_TOKEN", value),
-            None => std::env::remove_var("RED_ADMIN_TOKEN"),
+        let r = fresh_server().route(request("/catalog/indexes/status"));
+        assert_eq!(r.status, 200);
+        for h in ["Deprecation", "Sunset"] {
+            assert!(r
+                .extra_headers
+                .iter()
+                .any(|(n, v)| *n == h && v.to_str().ok() == Some(CATALOG_DEPRECATION_DATE)));
         }
     }
 
     #[test]
+    fn canonical_catalog_endpoint_is_not_deprecated() {
+        let r = fresh_server().route(request("/catalog"));
+        assert_eq!(r.status, 200);
+        assert!(r
+            .extra_headers
+            .iter()
+            .all(|(n, _)| *n != "Deprecation" && *n != "Sunset"));
+    }
+
+    #[test]
+    fn admin_users_requires_shared_secret_and_creates_regular_user() {
+        let _env = lock_admin_env();
+        std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
+        let (s, auth) = auth_server(true);
+        let (anon, adm) = (RouteClient(&s, ""), RouteClient(&s, "admin-secret"));
+        let body = r#"{"username":"system","password":"pw","role":"admin","tenant_id":"acme"}"#;
+        assert_eq!(anon.raw("POST", "/v1/_admin/users", body).status, 401);
+        assert_eq!(adm.raw("POST", "/v1/_admin/users", body).status, 201);
+        assert_eq!(
+            auth.get_user(Some("acme"), "system").unwrap().role,
+            Role::Admin
+        );
+        let alias =
+            r#"{"username":"alias-system","password":"pw","role":"admin","tenant_id":"acme"}"#;
+        assert_eq!(adm.raw("POST", "/v1/admin/system-users", alias).status, 201);
+        assert_eq!(
+            auth.get_user(Some("acme"), "alias-system").unwrap().role,
+            Role::Admin
+        );
+    }
+
+    #[test]
     fn v1_keyed_routes_split_kv_config_and_vault_domains() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime);
-
-        let kv_put = server.route(request_with(
-            "PUT",
-            "/v1/kv/sessions/token",
-            br#"{"value":"abc","ttl_ms":1000}"#.to_vec(),
-        ));
+        let s = fresh_server();
+        let c = RouteClient(&s, "");
         assert_eq!(
-            kv_put.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&kv_put.body)
+            c.raw(
+                "PUT",
+                "/v1/kv/sessions/token",
+                r#"{"value":"abc","ttl_ms":1000}"#
+            )
+            .status,
+            200
+        );
+        let kv_get = s.route(request("/v1/kv/sessions/token"));
+        let body = rtext(&kv_get);
+        assert!(
+            kv_get.status == 200
+                && body.contains("\"collection\":\"sessions\"")
+                && body.contains("\"key\":\"token\"")
         );
 
-        let kv_get = server.route(request("/v1/kv/sessions/token"));
-        assert_eq!(kv_get.status, 200);
-        let body = String::from_utf8_lossy(&kv_get.body);
-        assert!(body.contains("\"collection\":\"sessions\""), "{body}");
-        assert!(body.contains("\"key\":\"token\""), "{body}");
-
-        let config_put = server.route(request_with(
-            "PUT",
-            "/v1/config/app/feature",
-            br#"{"value":"on"}"#.to_vec(),
-        ));
         assert_eq!(
-            config_put.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&config_put.body)
+            c.raw("PUT", "/v1/config/app/feature", r#"{"value":"on"}"#)
+                .status,
+            200
         );
-
-        let config_ttl = server.route(request_with(
+        let cfg_ttl = c.raw(
             "PUT",
             "/v1/config/app/temporary",
-            br#"{"value":"on","ttl_ms":1000}"#.to_vec(),
-        ));
-        assert_eq!(config_ttl.status, 400);
-        assert!(
-            String::from_utf8_lossy(&config_ttl.body).contains("CONFIG does not support TTL"),
-            "{}",
-            String::from_utf8_lossy(&config_ttl.body)
+            r#"{"value":"on","ttl_ms":1000}"#,
         );
+        assert!(cfg_ttl.status == 400 && rtext(&cfg_ttl).contains("CONFIG does not support TTL"));
 
-        let vault_counter = server.route(request_with(
-            "POST",
-            "/v1/vault/secrets/api_key/incr",
-            br#"{"by":1}"#.to_vec(),
-        ));
-        assert_eq!(vault_counter.status, 405);
-    }
-
-    fn ui_metadata(server: &RedDBServer, name: &str) -> crate::json::Value {
-        let response = server.route(request(&format!("/catalog/collections/{name}")));
         assert_eq!(
-            response.status,
-            200,
-            "ui_metadata expected 200 for {name}: {}",
-            String::from_utf8_lossy(&response.body)
-        );
-        crate::json::from_slice(&response.body).expect("ui metadata JSON")
-    }
-
-    fn ddl(server: &RedDBServer, sql: &str) {
-        let response = server.route(request_with(
-            "POST",
-            "/query",
-            format!("{{\"query\":{}}}", crate::json!(sql)).into_bytes(),
-        ));
-        assert!(
-            (200..300).contains(&response.status),
-            "DDL `{sql}` failed: {}",
-            String::from_utf8_lossy(&response.body)
+            c.raw("POST", "/v1/vault/secrets/api_key/incr", r#"{"by":1}"#)
+                .status,
+            405
         );
     }
 
-    fn assert_metadata_envelope(payload: &crate::json::Value, name: &str, model: &str) {
-        assert_eq!(payload.get("ok"), Some(&crate::json!(true)));
-        let collection = payload.get("collection").expect("collection object");
-        assert_eq!(collection.get("name"), Some(&crate::json!(name)));
-        assert_eq!(collection.get("model"), Some(&crate::json!(model)));
+    fn ui_metadata(s: &RedDBServer, name: &str) -> JsonValue {
+        let r = s.route(request(&format!("/catalog/collections/{name}")));
+        assert_eq!(r.status, 200);
+        parse_json(&r.body)
+    }
+
+    fn ddl(s: &RedDBServer, sql: &str) {
+        let body = crate::json!({"query": sql})
+            .to_string_compact()
+            .into_bytes();
+        assert!((200..300).contains(&s.route(request_with("POST", "/query", body)).status));
+    }
+
+    fn collection_caps(payload: &JsonValue) -> Vec<&str> {
+        payload["collection"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect()
+    }
+
+    fn collection_actions(payload: &JsonValue) -> &Map<String, JsonValue> {
+        payload["collection"]["actions"].as_object().unwrap()
+    }
+
+    fn assert_metadata_envelope(payload: &JsonValue, name: &str, model: &str) {
+        assert_eq!(payload["ok"].as_bool(), Some(true));
+        let col = &payload["collection"];
         assert_eq!(
-            collection.get("primary_capability"),
-            Some(&crate::json!(model))
+            (
+                col["name"].as_str(),
+                col["model"].as_str(),
+                col["primary_capability"].as_str()
+            ),
+            (Some(name), Some(model), Some(model))
         );
-        let caps = collection
-            .get("capabilities")
-            .and_then(crate::json::Value::as_array)
-            .expect("capabilities array");
-        assert!(
-            !caps.is_empty(),
-            "capabilities must be non-empty for {model}"
-        );
-        assert!(caps.iter().any(|c| c.as_str() == Some("describe")));
-        assert!(collection.get("schema").is_some(), "schema object missing");
-        assert!(
-            collection.get("indexes").is_some(),
-            "indexes object missing"
-        );
-        assert!(collection.get("retention").is_some(), "retention missing");
-        assert!(
-            collection.get("tenant_scope").is_some(),
-            "tenant_scope missing"
-        );
-        assert!(
-            collection.get("entity_count").is_some(),
-            "entity_count missing"
-        );
-        let actions = collection
-            .get("actions")
-            .and_then(crate::json::Value::as_object)
-            .expect("actions object");
-        for required in [
+        let caps = collection_caps(payload);
+        assert!(!caps.is_empty() && caps.contains(&"describe"));
+        for k in [
+            "schema",
+            "indexes",
+            "retention",
+            "tenant_scope",
+            "entity_count",
+        ] {
+            assert!(col.get(k).is_some());
+        }
+        let actions = collection_actions(payload);
+        for req in [
             "read",
             "write",
             "delete",
             "drop_collection",
             "alter_collection",
         ] {
-            assert!(
-                actions.contains_key(required),
-                "actions.{required} missing for {model}"
-            );
+            assert!(actions.contains_key(req));
         }
-        let alter = actions.get("alter_collection").unwrap();
         assert_eq!(
-            alter.get("allowed"),
-            Some(&crate::json!("unknown")),
-            "alter_collection must be unknown until #740/#741: {alter}"
+            actions["alter_collection"]["allowed"].as_str(),
+            Some("unknown")
         );
-        let tenant = collection.get("tenant_scope").unwrap();
-        assert_eq!(tenant.get("kind"), Some(&crate::json!("unknown")));
-    }
-
-    fn fresh_server() -> RedDBServer {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        RedDBServer::new(runtime)
+        assert_eq!(col["tenant_scope"]["kind"].as_str(), Some("unknown"));
     }
 
     #[test]
@@ -4737,15 +3670,15 @@ mod tests {
             return;
         }
         const NOT_RUN: &[&str] = &["ai.embeddings", "ai.prompt"];
-        let dir = tempfile::tempdir().expect("");
-        let runtime = RedDBRuntime::with_options(
+        let dir = tempfile::tempdir().unwrap();
+        let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(dir.path().join("data.rdb"))
                 .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("")
+                .unwrap()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("");
-        for statement in [
+        .unwrap();
+        for stmt in [
             "CREATE TABLE t (id INTEGER, name TEXT, total INTEGER)",
             "INSERT INTO t (id, name, total) VALUES (1, 'a', 0)",
             "INSERT INTO t (id, name, total) VALUES (2, 'b', 0)",
@@ -4761,209 +3694,147 @@ mod tests {
             "CREATE TREE org IN forest ROOT LABEL company MAX_CHILDREN 4",
             "CREATE TREE old IN forest ROOT LABEL company MAX_CHILDREN 4",
         ] {
-            runtime.execute_query(statement).expect(statement);
+            rt.execute_query(stmt).expect(stmt);
         }
-        let counter = vec![("total", reddb_types::Value::Float(0.0))];
-        let counter = runtime.db().row("wallets", counter).save();
-        let counter = counter.expect("").raw();
-        let ids = |collection: &str| -> Vec<u64> {
-            let page = runtime.scan_collection(collection, None, 10).expect("");
-            page.items.iter().map(|entity| entity.id.raw()).collect()
+        let counter = rt
+            .db()
+            .row("wallets", vec![("total", Value::Float(0.0))])
+            .save()
+            .unwrap()
+            .raw();
+        let ids = |col: &str| -> Vec<u64> {
+            rt.scan_collection(col, None, 10)
+                .unwrap()
+                .items
+                .iter()
+                .map(|e| e.id.raw())
+                .collect()
         };
         let (rows, people) = (ids("t"), ids("people"));
-        let (document, root) = (ids("docs")[0], ids("forest")[0]);
+        let (doc, root) = (ids("docs")[0], ids("forest")[0]);
         let (row, other) = (rows[0], rows[1]);
         let edge = format!(
             r#"{{"label":"knows","from":{},"to":{}}}"#,
             people[0], people[1]
         );
-        let amount = format!(r#"{{"id":{counter},"value":1}}"#);
+        let amt = format!(r#"{{"id":{counter},"value":1}}"#);
         let child = format!(r#"{{"parent_id":{root},"node":{{"label":"team"}}}}"#);
-        let fields = r#"{"fields":{"id":3,"name":"c","total":0}}"#.to_string();
-        let text = str::to_string;
+        let fields = r#"{"fields":{"id":3,"name":"c","total":0}}"#;
+        let bulk_fields = format!(r#"{{"items":[{fields}]}}"#);
+        let batch_fields = format!("[{fields}]");
+        let bulk_edge = format!(r#"{{"items":[{edge}]}}"#);
+        let p_row = format!("/collections/t/entities/{row}");
+        let p_doc = format!("/collections/docs/entities/{doc}");
+        let p_other = format!("/collections/t/entities/{other}");
+        let bulk_doc = r#"{"items":[{"body":{"a":2}}]}"#;
+        let bulk_node = r#"{"items":[{"label":"person"}]}"#;
+        let bulk_vec = r#"{"items":[{"dense":[0.0,1.0]}]}"#;
+        let tree_body = r#"{"name":"new","root":{"label":"r"},"default_max_children":2}"#;
 
-        let server = RedDBServer::new(runtime.clone());
-        let send = |method: &str, path: &str, body: String| {
-            let response = server.route(request_with(method, path, body.into_bytes()));
-            let body = String::from_utf8_lossy(&response.body).into_owned();
-            (response.status, body)
+        let s = RedDBServer::new(rt.clone());
+        let send = |m: &str, p: &str, b: &str| {
+            let r = s.route(request_with(m, p, b.as_bytes().to_vec()));
+            (r.status, rtext(&r))
         };
         let mut waiting: std::collections::BTreeSet<&str> = routes::discovered_route_catalog()
             .routes()
-            .filter(|spec| spec.handler.is_some())
-            .filter(|spec| follows_commit_policy(spec, spec.method.as_str()))
-            .map(|spec| spec.id)
+            .filter(|sp| sp.handler.is_some() && follows_commit_policy(sp, sp.method.as_str()))
+            .map(|sp| sp.id)
             .filter(|id| !NOT_RUN.contains(id))
             .collect();
-        for (id, method, path, body) in [
-            (
-                "collections.create",
-                "POST",
-                text("/collections"),
-                text(r#"{"name":"new"}"#),
-            ),
-            (
-                "collections.rows.create",
-                "POST",
-                text("/collections/t/rows"),
-                fields.clone(),
-            ),
-            (
-                "collections.bulk.rows",
-                "POST",
-                text("/collections/t/bulk/rows"),
-                format!(r#"{{"items":[{fields}]}}"#),
-            ),
-            (
-                "collections.batch.insert",
-                "POST",
-                text("/collections/t/batch"),
-                format!("[{fields}]"),
-            ),
-            (
-                "collections.entities.patch",
-                "PATCH",
-                format!("/collections/t/entities/{row}"),
-                text(r#"{"fields":{"name":"x"}}"#),
-            ),
-            (
-                "collections.entities.put",
-                "PUT",
-                format!("/collections/docs/entities/{document}"),
-                text(r#"{"body":{"a":3}}"#),
-            ),
-            (
-                "collections.entities.delete",
-                "DELETE",
-                format!("/collections/t/entities/{other}"),
-                text(""),
-            ),
-            (
-                "collections.documents.create",
-                "POST",
-                text("/collections/docs/documents"),
-                text(r#"{"body":{"a":1}}"#),
-            ),
-            (
-                "collections.bulk.documents",
-                "POST",
-                text("/collections/docs/bulk/documents"),
-                text(r#"{"items":[{"body":{"a":2}}]}"#),
-            ),
-            (
-                "collections.nodes.create",
-                "POST",
-                text("/collections/people/nodes"),
-                text(r#"{"label":"person"}"#),
-            ),
-            (
-                "collections.bulk.nodes",
-                "POST",
-                text("/collections/people/bulk/nodes"),
-                text(r#"{"items":[{"label":"person"}]}"#),
-            ),
-            (
-                "collections.edges.create",
-                "POST",
-                text("/collections/people/edges"),
-                edge.clone(),
-            ),
-            (
-                "collections.bulk.edges",
-                "POST",
-                text("/collections/people/bulk/edges"),
-                format!(r#"{{"items":[{edge}]}}"#),
-            ),
-            (
-                "collections.vectors.create",
-                "POST",
-                text("/collections/vecs/vectors"),
-                text(r#"{"dense":[1.0,0.0]}"#),
-            ),
-            (
-                "collections.bulk.vectors",
-                "POST",
-                text("/collections/vecs/bulk/vectors"),
-                text(r#"{"items":[{"dense":[0.0,1.0]}]}"#),
-            ),
-            (
-                "collections.trees.create",
-                "POST",
-                text("/collections/forest/trees"),
-                text(r#"{"name":"new","root":{"label":"r"},"default_max_children":2}"#),
-            ),
-            (
-                "collections.trees.nodes.insert",
-                "POST",
-                text("/collections/forest/trees/org/nodes"),
-                child.clone(),
-            ),
-            (
-                "collections.trees.rebalance",
-                "POST",
-                text("/collections/forest/trees/org/rebalance"),
-                text(""),
-            ),
-            (
-                "collections.trees.drop",
-                "DELETE",
-                text("/collections/forest/trees/old"),
-                text(""),
-            ),
-            (
-                "ops.ec.add",
-                "POST",
-                text("/ec/wallets/total/add"),
-                amount.clone(),
-            ),
-            (
-                "ops.ec.sub",
-                "POST",
-                text("/ec/wallets/total/sub"),
-                amount.clone(),
-            ),
-            (
-                "ops.ec.set",
-                "POST",
-                text("/ec/wallets/total/set"),
-                amount.clone(),
-            ),
-            (
-                "ops.ec.consolidate",
-                "POST",
-                text("/ec/wallets/total/consolidate"),
-                text(""),
-            ),
-            (
-                "keyed.v1.kv",
-                "PUT",
-                text("/v1/kv/pairs/a"),
-                text(r#"{"value":1}"#),
-            ),
-            (
-                "keyed.v1.config",
-                "PUT",
-                text("/v1/config/settings/a"),
-                text(r#"{"value":1}"#),
-            ),
-            (
-                "kv.dynamic.kvs",
-                "PUT",
-                text("/collections/pairs/kvs/b"),
-                text(r#"{"value":1}"#),
-            ),
-            (
-                "logs.dynamic",
-                "POST",
-                text("/logs/events/append"),
-                text(r#"{"note":"n"}"#),
-            ),
-        ] {
+        let mut chk = |id: &str, m: &str, p: &str, b: &str| {
             assert!(waiting.remove(id));
-            let (status, body) = send(method, &path, body);
-            assert_eq!(status, 504);
+            let (st, body) = send(m, p, b);
+            assert_eq!(st, 504);
             assert!(body.contains("commit_uncertain") && body.contains("is stored on this server"));
+        };
+        let col_routes: &[(&str, &str, &str, &str)] = &[
+            ("create", "POST", "", r#"{"name":"new"}"#),
+            ("rows.create", "POST", "/t/rows", fields),
+            ("bulk.rows", "POST", "/t/bulk/rows", bulk_fields.as_str()),
+            ("batch.insert", "POST", "/t/batch", batch_fields.as_str()),
+            (
+                "documents.create",
+                "POST",
+                "/docs/documents",
+                r#"{"body":{"a":1}}"#,
+            ),
+            ("bulk.documents", "POST", "/docs/bulk/documents", bulk_doc),
+            (
+                "nodes.create",
+                "POST",
+                "/people/nodes",
+                r#"{"label":"person"}"#,
+            ),
+            ("bulk.nodes", "POST", "/people/bulk/nodes", bulk_node),
+            ("edges.create", "POST", "/people/edges", edge.as_str()),
+            (
+                "bulk.edges",
+                "POST",
+                "/people/bulk/edges",
+                bulk_edge.as_str(),
+            ),
+            (
+                "vectors.create",
+                "POST",
+                "/vecs/vectors",
+                r#"{"dense":[1.0,0.0]}"#,
+            ),
+            ("bulk.vectors", "POST", "/vecs/bulk/vectors", bulk_vec),
+            ("trees.create", "POST", "/forest/trees", tree_body),
+            (
+                "trees.nodes.insert",
+                "POST",
+                "/forest/trees/org/nodes",
+                child.as_str(),
+            ),
+            ("trees.rebalance", "POST", "/forest/trees/org/rebalance", ""),
+            ("trees.drop", "DELETE", "/forest/trees/old", ""),
+        ];
+        for &(sub, m, p, b) in col_routes {
+            chk(
+                &format!("collections.{sub}"),
+                m,
+                &format!("/collections{p}"),
+                b,
+            );
         }
+        chk(
+            "collections.entities.patch",
+            "PATCH",
+            &p_row,
+            r#"{"fields":{"name":"x"}}"#,
+        );
+        chk(
+            "collections.entities.put",
+            "PUT",
+            &p_doc,
+            r#"{"body":{"a":3}}"#,
+        );
+        chk("collections.entities.delete", "DELETE", &p_other, "");
+        for (sub, b) in [
+            ("add", &*amt),
+            ("sub", &*amt),
+            ("set", &*amt),
+            ("consolidate", ""),
+        ] {
+            chk(
+                &format!("ops.ec.{sub}"),
+                "POST",
+                &format!("/ec/wallets/total/{sub}"),
+                b,
+            );
+        }
+        let v1 = r#"{"value":1}"#;
+        chk("keyed.v1.kv", "PUT", "/v1/kv/pairs/a", v1);
+        chk("keyed.v1.config", "PUT", "/v1/config/settings/a", v1);
+        chk("kv.dynamic.kvs", "PUT", "/collections/pairs/kvs/b", v1);
+        chk(
+            "logs.dynamic",
+            "POST",
+            "/logs/events/append",
+            r#"{"note":"n"}"#,
+        );
         for id in [
             "collections.trees.move",
             "collections.trees.nodes.delete",
@@ -4972,383 +3843,214 @@ mod tests {
             assert!(waiting.remove(id));
         }
         assert!(waiting.is_empty());
-        let page = runtime.scan_collection("t", None, 100).expect("");
-        assert_eq!(page.items.len(), 4);
-        let (status, body) = send("POST", "/collections/t/rows", text("[]"));
-        assert!((400..500).contains(&status));
-        let (status, body) = send("GET", "/collections/t/scan", String::new());
-        assert_eq!(status, 200);
+        assert_eq!(rt.scan_collection("t", None, 100).unwrap().items.len(), 4);
+        assert!((400..500).contains(&send("POST", "/collections/t/rows", "[]").0));
+        assert_eq!(send("GET", "/collections/t/scan", "").0, 200);
+        let cat = routes::discovered_route_catalog();
         for name in ANSWERS_WITHOUT_REPLICAS {
-            assert!(routes::discovered_route_catalog()
+            assert!(cat
                 .routes()
-                .any(|spec| spec.id == *name || spec.id.starts_with(name)));
+                .any(|sp| sp.id == *name || sp.id.starts_with(name)));
         }
-        let input = concat!(
-            "{\"open\":{\"target\":\"t\",\"columns\":[\"id\",\"name\"]}}\n",
-            "{\"row\":{\"id\":9,\"name\":\"i\"}}\n"
+        let input = "{\"open\":{\"target\":\"t\",\"columns\":[\"id\",\"name\"]}}\n{\"row\":{\"id\":9,\"name\":\"i\"}}\n";
+        assert!(
+            String::from_utf8_lossy(&dispatch_input_stream(&s, input)).contains("commit_uncertain")
         );
-        let answer = dispatch_input_stream(&server, input);
-        let answer = String::from_utf8_lossy(&answer);
-        assert!(answer.contains("commit_uncertain"));
     }
 
     #[test]
     fn ui_metadata_table_contract() {
-        let server = fresh_server();
+        let s = fresh_server();
         ddl(
-            &server,
+            &s,
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT)",
         );
-        let payload = ui_metadata(&server, "accounts");
-        assert_metadata_envelope(&payload, "accounts", "table");
-
-        let collection = payload.get("collection").unwrap();
-        assert_eq!(
-            collection
-                .get("entity_count")
-                .and_then(crate::json::Value::as_i64),
-            Some(0)
-        );
-        let schema = collection.get("schema").unwrap();
-        let mode = schema
-            .get("mode")
-            .and_then(crate::json::Value::as_str)
-            .expect("schema.mode");
-        assert!(
-            matches!(mode, "strict" | "semi_structured"),
-            "table schema.mode unexpected: {mode}"
-        );
-        let columns = schema
-            .get("columns")
-            .and_then(crate::json::Value::as_array)
-            .expect("schema.columns must be populated for tables");
-        assert!(!columns.is_empty(), "table columns must be exposed");
-        let caps: Vec<&str> = collection
-            .get("capabilities")
-            .and_then(crate::json::Value::as_array)
-            .unwrap()
-            .iter()
-            .filter_map(|c| c.as_str())
-            .collect();
-        for required in ["select", "insert", "update", "delete", "create_index"] {
-            assert!(
-                caps.contains(&required),
-                "table capabilities missing {required}: {caps:?}"
-            );
+        let p = ui_metadata(&s, "accounts");
+        assert_metadata_envelope(&p, "accounts", "table");
+        assert_eq!(p["collection"]["entity_count"].as_i64(), Some(0));
+        let schema = &p["collection"]["schema"];
+        assert!(matches!(
+            schema["mode"].as_str().unwrap(),
+            "strict" | "semi_structured"
+        ));
+        assert!(!schema["columns"].as_array().unwrap().is_empty());
+        let caps = collection_caps(&p);
+        for req in ["select", "insert", "update", "delete", "create_index"] {
+            assert!(caps.contains(&req));
         }
     }
 
     #[test]
     fn ui_metadata_document_contract() {
-        let server = fresh_server();
-        ddl(&server, "CREATE DOCUMENT notes");
-        let payload = ui_metadata(&server, "notes");
-        assert_metadata_envelope(&payload, "notes", "document");
-        let caps: Vec<&str> = payload
-            .get("collection")
-            .unwrap()
-            .get("capabilities")
-            .and_then(crate::json::Value::as_array)
-            .unwrap()
-            .iter()
-            .filter_map(|c| c.as_str())
-            .collect();
-        assert!(caps.contains(&"json_path"));
+        let s = fresh_server();
+        ddl(&s, "CREATE DOCUMENT notes");
+        let p = ui_metadata(&s, "notes");
+        assert_metadata_envelope(&p, "notes", "document");
+        assert!(collection_caps(&p).contains(&"json_path"));
     }
 
     #[test]
     fn ui_metadata_queue_contract() {
-        let server = fresh_server();
-        ddl(&server, "CREATE QUEUE jobs");
-        let payload = ui_metadata(&server, "jobs");
-        assert_metadata_envelope(&payload, "jobs", "queue");
-
-        let collection = payload.get("collection").unwrap();
-        let actions = collection
-            .get("actions")
-            .and_then(crate::json::Value::as_object)
-            .unwrap();
-        for queue_action in ["push", "peek", "ack", "nack", "purge", "dlq_move"] {
-            assert!(
-                actions.contains_key(queue_action),
-                "queue action {queue_action} missing"
-            );
+        let s = fresh_server();
+        ddl(&s, "CREATE QUEUE jobs");
+        let p = ui_metadata(&s, "jobs");
+        assert_metadata_envelope(&p, "jobs", "queue");
+        let actions = collection_actions(&p);
+        for act in ["push", "peek", "ack", "nack", "purge", "dlq_move"] {
+            assert!(actions.contains_key(act));
         }
-        let model_specific = collection.get("model_specific").unwrap();
-        assert!(
-            model_specific.get("queue_mode").is_some(),
-            "queue_mode must be exposed"
-        );
+        assert!(p["collection"]["model_specific"]
+            .get("queue_mode")
+            .is_some());
     }
 
     #[test]
     fn ui_metadata_vector_contract() {
-        let server = fresh_server();
+        let s = fresh_server();
         ddl(
-            &server,
+            &s,
             "CREATE COLLECTION embeddings KIND vector.turbo DIM 8 METRIC cosine",
         );
-        let payload = ui_metadata(&server, "embeddings");
-        assert_metadata_envelope(&payload, "embeddings", "vector");
-        let model_specific = payload
-            .get("collection")
-            .unwrap()
-            .get("model_specific")
-            .unwrap();
+        let p = ui_metadata(&s, "embeddings");
+        assert_metadata_envelope(&p, "embeddings", "vector");
+        let ms = &p["collection"]["model_specific"];
         assert_eq!(
-            model_specific
-                .get("dimension")
-                .and_then(crate::json::Value::as_i64),
-            Some(8)
+            (ms["dimension"].as_i64(), ms["metric"].as_str()),
+            (Some(8), Some("cosine"))
         );
-        assert_eq!(model_specific.get("metric"), Some(&crate::json!("cosine")));
-        let actions = payload
-            .get("collection")
-            .unwrap()
-            .get("actions")
-            .and_then(crate::json::Value::as_object)
-            .unwrap();
-        assert!(actions.contains_key("search"));
-        assert!(actions.contains_key("upsert"));
+        let actions = collection_actions(&p);
+        assert!(actions.contains_key("search") && actions.contains_key("upsert"));
     }
 
     #[test]
     fn ui_metadata_graph_contract() {
-        let server = fresh_server();
-        ddl(&server, "CREATE GRAPH social");
-        let payload = ui_metadata(&server, "social");
-        assert_metadata_envelope(&payload, "social", "graph");
-        let actions = payload
-            .get("collection")
-            .unwrap()
-            .get("actions")
-            .and_then(crate::json::Value::as_object)
-            .unwrap();
-        assert!(actions.contains_key("traverse"));
-        assert!(actions.contains_key("subgraph"));
+        let s = fresh_server();
+        ddl(&s, "CREATE GRAPH social");
+        let p = ui_metadata(&s, "social");
+        assert_metadata_envelope(&p, "social", "graph");
+        let actions = collection_actions(&p);
+        assert!(actions.contains_key("traverse") && actions.contains_key("subgraph"));
     }
 
     #[test]
     fn ui_metadata_kv_contract() {
-        let server = fresh_server();
-        ddl(&server, "CREATE KV sessions");
-        let payload = ui_metadata(&server, "sessions");
-        assert_metadata_envelope(&payload, "sessions", "kv");
-        let actions = payload
-            .get("collection")
-            .unwrap()
-            .get("actions")
-            .and_then(crate::json::Value::as_object)
-            .unwrap();
-        for kv_action in ["increment", "compare_and_set", "list_by_prefix"] {
-            assert!(actions.contains_key(kv_action));
+        let s = fresh_server();
+        ddl(&s, "CREATE KV sessions");
+        let p = ui_metadata(&s, "sessions");
+        assert_metadata_envelope(&p, "sessions", "kv");
+        let actions = collection_actions(&p);
+        for act in ["increment", "compare_and_set", "list_by_prefix"] {
+            assert!(actions.contains_key(act));
         }
     }
 
     #[test]
     fn ui_metadata_timeseries_contract() {
-        let server = fresh_server();
-        ddl(&server, "CREATE TIMESERIES events");
-        let payload = ui_metadata(&server, "events");
-        assert_metadata_envelope(&payload, "events", "timeseries");
-        let model_specific = payload
-            .get("collection")
-            .unwrap()
-            .get("model_specific")
-            .unwrap();
-        assert!(model_specific.get("session_key").is_some());
-        assert!(model_specific.get("session_gap_ms").is_some());
+        let s = fresh_server();
+        ddl(&s, "CREATE TIMESERIES events");
+        let p = ui_metadata(&s, "events");
+        assert_metadata_envelope(&p, "events", "timeseries");
+        let ms = &p["collection"]["model_specific"];
+        assert!(ms.get("session_key").is_some() && ms.get("session_gap_ms").is_some());
     }
 
     #[test]
     fn ui_metadata_empty_collection_classifies_without_rows() {
-        let server = fresh_server();
-        ddl(&server, "CREATE TABLE empty_t (id INTEGER PRIMARY KEY)");
-        ddl(&server, "CREATE QUEUE empty_q");
-        ddl(&server, "CREATE KV empty_kv");
-
+        let s = fresh_server();
+        ddl(&s, "CREATE TABLE empty_t (id INTEGER PRIMARY KEY)");
+        ddl(&s, "CREATE QUEUE empty_q");
+        ddl(&s, "CREATE KV empty_kv");
         for (name, model) in [
             ("empty_t", "table"),
             ("empty_q", "queue"),
             ("empty_kv", "kv"),
         ] {
-            let payload = ui_metadata(&server, name);
-            let collection = payload.get("collection").unwrap();
-            assert_eq!(collection.get("model"), Some(&crate::json!(model)));
+            let p = ui_metadata(&s, name);
             assert_eq!(
-                collection
-                    .get("entity_count")
-                    .and_then(crate::json::Value::as_i64),
-                Some(0)
+                (
+                    p["collection"]["model"].as_str(),
+                    p["collection"]["entity_count"].as_i64()
+                ),
+                (Some(model), Some(0))
             );
         }
     }
 
     #[test]
     fn ui_metadata_not_found_is_authorization_safe() {
-        let server = fresh_server();
-        let response = server.route(request("/catalog/collections/does_not_exist"));
-        assert_eq!(response.status, 404);
-        let body: crate::json::Value =
-            crate::json::from_slice(&response.body).expect("not-found JSON");
-        assert_eq!(body.get("ok"), Some(&crate::json!(false)));
+        let r = fresh_server().route(request("/catalog/collections/does_not_exist"));
+        assert_eq!(r.status, 404);
+        let b = parse_json(&r.body);
         assert_eq!(
-            body.get("error"),
-            Some(&crate::json!("not_found_or_not_visible"))
+            (b["ok"].as_bool(), b["error"].as_str()),
+            (Some(false), Some("not_found_or_not_visible"))
         );
-    }
-
-    fn auth_server(require_auth: bool) -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>) {
-        server_with_auth(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth,
-            ..crate::auth::AuthConfig::default()
-        })
-    }
-
-    fn server_with_auth(
-        config: crate::auth::AuthConfig,
-    ) -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let auth = std::sync::Arc::new(crate::auth::AuthStore::new(config));
-        let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&auth));
-        (server, auth)
-    }
-
-    fn issue_token(
-        auth: &crate::auth::AuthStore,
-        tenant: Option<&str>,
-        username: &str,
-        role: crate::auth::Role,
-    ) -> String {
-        auth.create_user_in_tenant(tenant, username, "pw", role)
-            .expect("create user");
-        auth.authenticate_in_tenant(tenant, username, "pw")
-            .expect("authenticate")
-            .token
-    }
-
-    fn parse_json(body: &[u8]) -> crate::json::Value {
-        crate::json::from_slice(body).expect("json parse")
-    }
-
-    fn attach_policy_json(auth: &crate::auth::AuthStore, user: &str, policy_json: &str) {
-        let policy = crate::auth::policies::Policy::from_json_str(policy_json).unwrap();
-        let policy_id = policy.id.clone();
-        auth.put_policy(policy).unwrap();
-        auth.attach_policy(
-            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(user)),
-            &policy_id,
-        )
-        .unwrap();
     }
 
     #[test]
     fn auth_user_delete_honors_user_lifecycle_deny_policy() {
-        let (server, auth) = auth_server(true);
-        auth.create_user("cloud-admin", "pw", crate::auth::Role::Admin)
-            .unwrap();
-        let customer_token = issue_token(&auth, None, "customer-admin", crate::auth::Role::Admin);
-        attach_policy_json(
+        let (s, auth) = auth_server(true);
+        auth.create_user("cloud-admin", "pw", Role::Admin).unwrap();
+        let tok = issue_token(&auth, None, "customer-admin", Role::Admin);
+        grant_all(&auth, None, "customer-admin", "customer-allow-all");
+        deny_p(
             &auth,
             "customer-admin",
-            r#"{"id":"customer-allow-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+            "protect-cloud-admin",
+            r#""user:delete""#,
+            r#""user:cloud-admin""#,
         );
-        attach_policy_json(
-            &auth,
-            "customer-admin",
-            r#"{"id":"protect-cloud-admin","version":1,"statements":[{"effect":"deny","actions":["user:delete"],"resources":["user:cloud-admin"]}]}"#,
+        assert_eq!(
+            RouteClient(&s, &tok).raw_st("DELETE", "/auth/users/cloud-admin", ""),
+            403
         );
-
-        let response = server.route(request_with_bearer(
-            "DELETE",
-            "/auth/users/cloud-admin",
-            Vec::new(),
-            &customer_token,
-        ));
-
-        assert_eq!(response.status, 403);
         assert!(auth.get_user(None, "cloud-admin").is_some());
     }
 
     #[test]
     fn iam_policy_delete_honors_policy_deny() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, auth) = auth_server(true);
-        let customer_token = issue_token(&auth, None, "customer-admin", crate::auth::Role::Admin);
-        attach_policy_json(
+        let _env = lock_admin_env();
+        let (s, auth) = auth_server(true);
+        let tok = issue_token(&auth, None, "customer-admin", Role::Admin);
+        grant_all(&auth, None, "customer-admin", "customer-allow-all");
+        deny_p(
             &auth,
             "customer-admin",
-            r#"{"id":"customer-allow-all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+            "protect-cloud-admin",
+            r#""policy:drop""#,
+            r#""policy:protect-cloud-admin""#,
         );
-        attach_policy_json(
-            &auth,
-            "customer-admin",
-            r#"{"id":"protect-cloud-admin","version":1,"statements":[{"effect":"deny","actions":["policy:drop"],"resources":["policy:protect-cloud-admin"]}]}"#,
-        );
-
-        let response = server.route(request_with_bearer(
-            "DELETE",
-            "/admin/policies/protect-cloud-admin",
-            Vec::new(),
-            &customer_token,
-        ));
-
         assert_eq!(
-            response.status,
-            403,
-            "{}",
-            String::from_utf8_lossy(&response.body)
+            RouteClient(&s, &tok).raw_st("DELETE", "/admin/policies/protect-cloud-admin", ""),
+            403
         );
         assert!(auth.get_policy("protect-cloud-admin").is_some());
     }
 
-    fn server_with_a_limited_admin() -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>, String)
-    {
-        let (server, auth) = auth_server(true);
-        auth.create_user("rich", "pw", crate::auth::Role::Write)
-            .unwrap();
-        let limited = issue_token(&auth, None, "limited", crate::auth::Role::Admin);
-        attach_policy_json(
-            &auth,
-            "rich",
-            r#"{"id":"p-boss","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
-        );
-        attach_policy_json(
+    fn server_with_a_limited_admin() -> (RedDBServer, Arc<AuthStore>, String) {
+        let (s, auth) = auth_server(true);
+        auth.create_user("rich", "pw", Role::Write).unwrap();
+        let limited = issue_token(&auth, None, "limited", Role::Admin);
+        grant_all(&auth, None, "rich", "p-boss");
+        allow_p(
             &auth,
             "limited",
-            r#"{"id":"p-narrow","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:plain"]}]}"#,
+            "p-narrow",
+            r#""select""#,
+            r#""table:plain""#,
         );
-        auth.attach_policy(
-            crate::auth::store::PrincipalRef::Group("bosses".to_string()),
-            "p-boss",
-        )
-        .unwrap();
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        (server, auth, limited)
+        auth.attach_policy(PrincipalRef::Group("bosses".into()), "p-boss")
+            .unwrap();
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        (s, auth, limited)
     }
 
     #[test]
     fn a_limited_admin_gives_no_rights_it_does_not_have() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, auth, limited) = server_with_a_limited_admin();
-        let ask = |method: &str, path: &str, body: &str| {
-            let request = request_with_bearer(method, path, body.as_bytes().to_vec(), &limited);
-            let answer = server.route(request);
-            let text = String::from_utf8_lossy(&answer.body).to_string();
-            (answer.status, text)
-        };
-        let sql = |text: &str| ask("POST", "/query", &format!(r#"{{"query":"{text}"}}"#));
-
-        for (method, path, body) in [
+        let _env = lock_admin_env();
+        let (s, auth, limited) = server_with_a_limited_admin();
+        let lim = RouteClient(&s, &limited);
+        for (m, p, b) in [
             (
                 "POST",
                 "/auth/api-keys",
@@ -5367,23 +4069,24 @@ mod tests {
                 r#"{"target":"policy_only"}"#,
             ),
         ] {
-            let answer = ask(method, path, body);
-            assert_eq!(answer.0, 403);
+            assert_eq!(lim.raw(m, p, b).status, 403);
         }
-        for text in [
+        for sql in [
             "ALTER USER rich PASSWORD 'other'",
             "ALTER USER rich ENABLE",
             "ALTER USER limited ADD GROUP bosses",
             "CREATE USER second WITH PASSWORD 'pw' ROLE admin",
             "GRANT SELECT ON secret TO limited",
         ] {
-            let answer = sql(text);
-            assert!(answer.0 == 403 || answer.1.to_lowercase().contains("denied"));
+            let r = lim.raw("POST", "/query", &format!(r#"{{"query":"{sql}"}}"#));
+            assert!(r.status == 403 || rtext(&r).to_lowercase().contains("denied"));
         }
         assert!(auth.get_user(None, "second").is_none());
-        let id = crate::auth::UserId::platform("limited");
-        assert!(auth.user_attributes(&id).groups.is_empty());
-        for (path, body) in [
+        assert!(auth
+            .user_attributes(&UserId::platform("limited"))
+            .groups
+            .is_empty());
+        for (p, b) in [
             (
                 "/auth/api-keys",
                 r#"{"username":"limited","name":"own","role":"admin"}"#,
@@ -5397,86 +4100,77 @@ mod tests {
                 r#"{"username":"clerk","name":"k","role":"write"}"#,
             ),
         ] {
-            let answer = ask("POST", path, body);
-            assert_eq!(answer.0, 201);
+            assert_eq!(lim.raw("POST", p, b).status, 201);
         }
-        for text in [
+        for sql in [
             "ALTER USER clerk PASSWORD 'other'",
             "ALTER USER rich DISABLE",
             "GRANT SELECT ON plain TO clerk",
         ] {
-            let answer = sql(text);
-            assert_eq!(answer.0, 200);
+            assert_eq!(
+                lim.raw("POST", "/query", &format!(r#"{{"query":"{sql}"}}"#))
+                    .status,
+                200
+            );
         }
     }
 
     #[test]
     fn a_ban_on_accounts_holds_for_the_keys_of_others() {
-        let (server, auth, limited) = server_with_a_limited_admin();
-        attach_policy_json(
+        let (s, auth, limited) = server_with_a_limited_admin();
+        deny_p(
             &auth,
             "limited",
-            r#"{"id":"p-no-users","version":1,"statements":[{"effect":"deny","actions":["user:*"],"resources":["user:rich"]}]}"#,
+            "p-no-users",
+            r#""user:*""#,
+            r#""user:rich""#,
         );
-        let key = |user: &str| {
-            auth.create_api_key(user, "k", crate::auth::Role::Read)
-                .expect("key")
-                .key
-        };
-        let (of_rich, own) = (key("rich"), key("limited"));
-        let revoke = |key: &str| {
-            let path = format!("/auth/api-keys/{key}");
-            server
-                .route(request_with_bearer("DELETE", &path, Vec::new(), &limited))
-                .status
-        };
-        assert_eq!(revoke(&of_rich), 403);
-        assert_eq!(revoke(&own), 200);
-        assert_eq!(revoke(&own), 404);
+        let of_rich = auth.create_api_key("rich", "k", Role::Read).unwrap().key;
+        let own = auth.create_api_key("limited", "k", Role::Read).unwrap().key;
+        let lim = RouteClient(&s, &limited);
+        let revoke = |k: &str| lim.raw_st("DELETE", &format!("/auth/api-keys/{k}"), "");
+        assert_eq!(
+            (revoke(&of_rich), revoke(&own), revoke(&own)),
+            (403, 200, 404)
+        );
         assert!(auth.validate_token_full(&of_rich).is_some());
     }
 
     #[test]
     fn the_admin_token_changes_policies_and_is_named_in_the_audit_log() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, auth, limited) = server_with_a_limited_admin();
-        let new = r#"{"id":"p-new","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:plain"]}]}"#;
-        let put = |token: &str| {
-            let body = new.as_bytes().to_vec();
-            let request = request_with_bearer("PUT", "/admin/policies/p-new", body, token);
-            server.route(request).status
+        let _env = lock_admin_env();
+        let (s, auth, limited) = server_with_a_limited_admin();
+        let new = policy_json("p-new", None, "allow", r#""select""#, r#""table:plain""#);
+        let put = |tok: &str| {
+            let mut req = request_with("PUT", "/admin/policies/p-new", new.as_bytes().to_vec());
+            req.headers
+                .insert("authorization".into(), format!("Bearer {tok}"));
+            s.route(req).status
         };
-        for value in [None, Some(""), Some("   ")] {
-            match value {
-                Some(value) => std::env::set_var("RED_ADMIN_TOKEN", value),
+        for val in [None, Some(""), Some("   ")] {
+            match val {
+                Some(v) => std::env::set_var("RED_ADMIN_TOKEN", v),
                 None => std::env::remove_var("RED_ADMIN_TOKEN"),
             }
-            for token in ["", " ", "admin-secret", limited.as_str()] {
-                assert!(put(token) >= 400);
+            for tok in ["", " ", "admin-secret", limited.as_str()] {
+                assert!(put(tok) >= 400);
             }
         }
         std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
-        assert_eq!(put("wrong"), 401);
-        assert!(auth.get_policy("p-new").is_none());
-
+        assert!(put("wrong") == 401 && auth.get_policy("p-new").is_none());
         assert_eq!(put("admin-secret"), 200);
-        for (method, path) in [
+        let adm = RouteClient(&s, "admin-secret");
+        for (m, p) in [
             ("PUT", "/admin/users/rich/policies/p-new"),
             ("PUT", "/admin/users/rich/groups/staff"),
             ("DELETE", "/admin/users/rich/groups/staff"),
             ("DELETE", "/admin/users/rich/policies/p-new"),
             ("DELETE", "/admin/policies/p-new"),
         ] {
-            let request = request_with_bearer(method, path, Vec::new(), "admin-secret");
-            let answer = server.route(request);
-            assert!(answer.status < 300);
+            assert!(adm.raw(m, p, "").status < 300);
         }
-        let log = read_audit_log(&server);
-        for action in [
+        let log = read_audit_log(&s);
+        for act in [
             "iam/policy.put",
             "iam/policy.attach",
             "iam/group.add",
@@ -5486,435 +4180,248 @@ mod tests {
         ] {
             assert!(log
                 .lines()
-                .any(|line| line.contains(action) && line.contains("system:admin_token")));
+                .any(|l| l.contains(act) && l.contains("system:admin_token")));
         }
+    }
+
+    fn tenant_ids(s: &RedDBServer, token: Option<&str>) -> Vec<Option<String>> {
+        let r = RouteClient(s, token.unwrap_or("")).raw("GET", "/auth/tenants", "");
+        assert_eq!(r.status, 200);
+        parse_json(&r.body)["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().map(str::to_string))
+            .collect()
     }
 
     #[test]
     fn auth_tenants_platform_admin_sees_every_tenant() {
-        let (server, auth) = auth_server(true);
-        let admin_token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        auth.create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
+        let (s, auth) = auth_server(true);
+        let tok = issue_token(&auth, None, "admin", Role::Admin);
+        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read)
             .unwrap();
-        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", crate::auth::Role::Read)
+        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read)
             .unwrap();
-
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/auth/tenants",
-            Vec::new(),
-            &admin_token,
-        ));
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
+        let ids = tenant_ids(&s, Some(&tok));
+        assert!(
+            ids.contains(&None)
+                && ids.contains(&Some("acme".into()))
+                && ids.contains(&Some("widgets".into()))
         );
-
-        let body = parse_json(&response.body);
-        let tenants = body
-            .get("tenants")
-            .and_then(crate::json::Value::as_array)
-            .expect("tenants array");
-        let ids: Vec<Option<&str>> = tenants
-            .iter()
-            .map(|t| t.get("id").and_then(crate::json::Value::as_str))
-            .collect();
-        assert!(ids.contains(&None), "platform entry missing: {ids:?}");
-        assert!(ids.contains(&Some("acme")), "acme missing: {ids:?}");
-        assert!(ids.contains(&Some("widgets")), "widgets missing: {ids:?}");
     }
 
     #[test]
     fn auth_tenants_tenant_admin_sees_only_own_tenant() {
-        let (server, auth) = auth_server(true);
-        auth.create_user_in_tenant(None, "platform_user", "pw", crate::auth::Role::Read)
+        let (s, auth) = auth_server(true);
+        auth.create_user_in_tenant(None, "platform_user", "pw", Role::Read)
             .unwrap();
-        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", crate::auth::Role::Read)
+        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read)
             .unwrap();
-        let token = issue_token(&auth, Some("acme"), "alice_admin", crate::auth::Role::Admin);
-
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/auth/tenants",
-            Vec::new(),
-            &token,
-        ));
-        assert_eq!(response.status, 200);
-        let body = parse_json(&response.body);
-        let tenants = body
-            .get("tenants")
-            .and_then(crate::json::Value::as_array)
-            .unwrap();
-        let ids: Vec<Option<&str>> = tenants
-            .iter()
-            .map(|t| t.get("id").and_then(crate::json::Value::as_str))
-            .collect();
-        assert_eq!(ids, vec![Some("acme")]);
+        let tok = issue_token(&auth, Some("acme"), "alice_admin", Role::Admin);
+        assert_eq!(tenant_ids(&s, Some(&tok)), vec![Some("acme".into())]);
     }
 
     #[test]
     fn auth_tenants_non_admin_sees_only_self_scope() {
-        let (server, auth) = auth_server(true);
-        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", crate::auth::Role::Read)
+        let (s, auth) = auth_server(true);
+        auth.create_user_in_tenant(Some("widgets"), "bob", "pw", Role::Read)
             .unwrap();
-        let token = issue_token(&auth, Some("acme"), "carol", crate::auth::Role::Read);
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/auth/tenants",
-            Vec::new(),
-            &token,
-        ));
-        assert_eq!(response.status, 200);
-        let body = parse_json(&response.body);
-        let tenants = body
-            .get("tenants")
-            .and_then(crate::json::Value::as_array)
-            .unwrap();
-        let ids: Vec<Option<&str>> = tenants
-            .iter()
-            .map(|t| t.get("id").and_then(crate::json::Value::as_str))
-            .collect();
-        assert_eq!(ids, vec![Some("acme")]);
+        let tok = issue_token(&auth, Some("acme"), "carol", Role::Read);
+        assert_eq!(tenant_ids(&s, Some(&tok)), vec![Some("acme".into())]);
     }
 
     #[test]
     fn auth_tenants_unauthenticated_requires_auth() {
-        let (server, _auth) = auth_server(true);
-        let response = server.route(request("/auth/tenants"));
-        assert_eq!(response.status, 401);
+        let (s, _) = auth_server(true);
+        assert_eq!(s.route(request("/auth/tenants")).status, 401);
     }
 
     #[test]
     fn users_tenants_and_policies_need_a_login_where_it_is_optional() {
-        let (server, auth) = auth_server(false);
-        auth.create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
+        let (s, auth) = auth_server(false);
+        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read)
             .unwrap();
-        for path in [
+        for p in [
             "/auth/users",
             "/v1/auth/users",
             "/auth/tenants",
             "/auth/tenants/acme/users",
             "/auth/policies",
         ] {
-            let response = server.route(request(path));
-            let text = String::from_utf8_lossy(&response.body).into_owned();
-            assert_eq!(response.status, 401, "{path}: {text}");
-            assert!(!text.contains("alice"), "{path}: {text}");
+            let r = s.route(request(p));
+            assert!(r.status == 401 && !rtext(&r).contains("alice"));
         }
-        let token = issue_token(&auth, None, "root", crate::auth::Role::Admin);
-        let users = server.route(request_with_bearer(
-            "GET",
-            "/auth/users",
-            Vec::new(),
-            &token,
-        ));
-        assert_eq!(users.status, 200);
-        assert!(String::from_utf8_lossy(&users.body).contains("alice"));
+        let tok = issue_token(&auth, None, "root", Role::Admin);
+        let r = RouteClient(&s, &tok).raw("GET", "/auth/users", "");
+        assert!(r.status == 200 && rtext(&r).contains("alice"));
     }
 
     #[test]
     fn auth_tenants_auth_disabled_returns_full_set() {
-        let (server, auth) = server_with_auth(crate::auth::AuthConfig {
+        let (s, auth) = server_with_auth(AuthConfig {
             enabled: false,
             require_auth: false,
-            ..crate::auth::AuthConfig::default()
+            ..AuthConfig::default()
         });
-        auth.create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
+        auth.create_user_in_tenant(Some("acme"), "alice", "pw", Role::Read)
             .unwrap();
-        let response = server.route(request("/auth/tenants"));
-        assert_eq!(response.status, 200);
-        let body = parse_json(&response.body);
-        let tenants = body
-            .get("tenants")
-            .and_then(crate::json::Value::as_array)
-            .unwrap();
-        let ids: Vec<Option<&str>> = tenants
+        assert!(tenant_ids(&s, None).contains(&Some("acme".into())));
+    }
+
+    fn seed_scoped_policies(auth: &AuthStore) {
+        for (id, tenant) in [
+            ("p_platform", None),
+            ("p_acme", Some("acme")),
+            ("p_widgets", Some("widgets")),
+        ] {
+            put_policy_json(auth, &policy_json(id, tenant, "Allow", r#""*""#, r#""*""#));
+        }
+    }
+
+    fn policy_ids(s: &RedDBServer, tok: &str) -> Vec<String> {
+        let r = RouteClient(s, tok).raw("GET", "/auth/policies", "");
+        assert_eq!(r.status, 200);
+        parse_json(&r.body)["policies"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|t| t.get("id").and_then(crate::json::Value::as_str))
-            .collect();
-        assert!(ids.contains(&Some("acme")));
+            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .collect()
     }
 
     #[test]
     fn auth_policies_platform_admin_sees_every_policy() {
-        let (server, auth) = auth_server(true);
-        let admin_token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        let policy_json = |id: &str, tenant: Option<&str>| {
-            let tenant_field = match tenant {
-                Some(t) => format!(",\"tenant\":\"{t}\""),
-                None => String::new(),
-            };
-            format!(
-                r#"{{"id":"{id}","version":1,"statements":[{{"effect":"Allow","actions":["*"],"resources":["*"]}}]{tenant_field}}}"#
-            )
-        };
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(&policy_json("p_platform", None)).unwrap(),
-        )
-        .unwrap();
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(&policy_json("p_acme", Some("acme")))
-                .unwrap(),
-        )
-        .unwrap();
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(&policy_json(
-                "p_widgets",
-                Some("widgets"),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/auth/policies",
-            Vec::new(),
-            &admin_token,
-        ));
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        let body = parse_json(&response.body);
-        let policies = body
-            .get("policies")
-            .and_then(crate::json::Value::as_array)
-            .unwrap();
-        let ids: Vec<&str> = policies
-            .iter()
-            .filter_map(|p| p.get("id").and_then(crate::json::Value::as_str))
-            .collect();
-        for required in ["p_platform", "p_acme", "p_widgets"] {
-            assert!(
-                ids.contains(&required),
-                "platform admin missing {required}: {ids:?}"
-            );
+        let (s, auth) = auth_server(true);
+        let tok = issue_token(&auth, None, "admin", Role::Admin);
+        seed_scoped_policies(&auth);
+        let ids = policy_ids(&s, &tok);
+        for req in ["p_platform", "p_acme", "p_widgets"] {
+            assert!(ids.iter().any(|id| id == req));
         }
     }
 
     #[test]
     fn auth_policies_tenant_admin_sees_own_plus_platform() {
-        let (server, auth) = auth_server(true);
-        let policy_json = |id: &str, tenant: Option<&str>| {
-            let tenant_field = match tenant {
-                Some(t) => format!(",\"tenant\":\"{t}\""),
-                None => String::new(),
-            };
-            format!(
-                r#"{{"id":"{id}","version":1,"statements":[{{"effect":"Allow","actions":["*"],"resources":["*"]}}]{tenant_field}}}"#
-            )
-        };
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(&policy_json("p_platform", None)).unwrap(),
-        )
-        .unwrap();
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(&policy_json("p_acme", Some("acme")))
-                .unwrap(),
-        )
-        .unwrap();
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(&policy_json(
-                "p_widgets",
-                Some("widgets"),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let token = issue_token(&auth, Some("acme"), "alice_admin", crate::auth::Role::Admin);
+        let (s, auth) = auth_server(true);
+        seed_scoped_policies(&auth);
+        let tok = issue_token(&auth, Some("acme"), "alice_admin", Role::Admin);
+        let ids = policy_ids(&s, &tok);
+        assert!(ids.iter().any(|id| id == "p_platform"));
+        assert!(ids.iter().any(|id| id == "p_acme"));
+        assert!(!ids.iter().any(|id| id == "p_widgets"));
+    }
 
-        let response = server.route(request_with_bearer(
-            "GET",
-            "/auth/policies",
-            Vec::new(),
-            &token,
-        ));
-        assert_eq!(response.status, 200);
-        let body = parse_json(&response.body);
-        let policies = body
-            .get("policies")
-            .and_then(crate::json::Value::as_array)
-            .unwrap();
-        let ids: Vec<&str> = policies
-            .iter()
-            .filter_map(|p| p.get("id").and_then(crate::json::Value::as_str))
-            .collect();
-        assert!(ids.contains(&"p_platform"));
-        assert!(ids.contains(&"p_acme"));
-        assert!(!ids.contains(&"p_widgets"));
+    fn auth_can_results(s: &RedDBServer, body: &str, tok: &str) -> Vec<JsonValue> {
+        let r = RouteClient(s, tok).raw("POST", "/auth/can", body);
+        assert_eq!(r.status, 200);
+        parse_json(&r.body)["results"].as_array().unwrap().to_vec()
     }
 
     #[test]
     fn auth_can_batch_returns_results_per_check() {
-        let (server, auth) = auth_server(true);
-        let admin_token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        auth.put_policy(
-            crate::auth::policies::Policy::from_json_str(
-                r#"{"id":"allow_all","version":1,"statements":[{"effect":"Allow","actions":["*"],"resources":["*"]}]}"#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        auth.attach_policy(
-            crate::auth::store::PrincipalRef::User(crate::auth::UserId::from_parts(None, "admin")),
-            "allow_all",
-        )
-        .unwrap();
-
-        let body = br#"{"checks":[
-            {"action":"read","resource":{"kind":"collection","name":"accounts"}},
-            {"action":"delete","resource":{"kind":"collection","name":"audit"}}
-        ]}"#
-        .to_vec();
-        let response = server.route(request_with_bearer("POST", "/auth/can", body, &admin_token));
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        let body = parse_json(&response.body);
-        let results = body
-            .get("results")
-            .and_then(crate::json::Value::as_array)
-            .expect("results array");
+        let (s, auth) = auth_server(true);
+        let tok = issue_token(&auth, None, "admin", Role::Admin);
+        grant_all(&auth, None, "admin", "allow_all");
+        let body = r#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"accounts"}},{"action":"delete","resource":{"kind":"collection","name":"audit"}}]}"#;
+        let results = auth_can_results(&s, body, &tok);
         assert_eq!(results.len(), 2);
         for r in results {
-            assert_eq!(r.get("allowed"), Some(&crate::json!(true)));
-            assert!(
-                r.get("reason")
-                    .and_then(crate::json::Value::as_str)
-                    .is_some(),
-                "reason must be present and a string: {r:?}"
-            );
+            assert_eq!(r["allowed"].as_bool(), Some(true));
+            assert!(r["reason"].as_str().is_some());
         }
     }
 
     #[test]
     fn auth_can_denies_when_no_matching_policy_in_policy_only_mode() {
-        let (server, auth) = auth_server(true);
-        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        let token = issue_token(&auth, Some("acme"), "alice", crate::auth::Role::Read);
-
-        let body = br#"{"checks":[
-            {"action":"write","resource":{"kind":"collection","name":"secret"}}
-        ]}"#
-        .to_vec();
-        let response = server.route(request_with_bearer("POST", "/auth/can", body, &token));
-        assert_eq!(response.status, 200);
-        let body = parse_json(&response.body);
-        let result = &body
-            .get("results")
-            .and_then(crate::json::Value::as_array)
-            .unwrap()[0];
-        assert_eq!(result.get("allowed"), Some(&crate::json!(false)));
-        let reason = result
-            .get("reason")
-            .and_then(crate::json::Value::as_str)
-            .unwrap();
-        assert!(reason.contains("default deny") || reason.starts_with("deny"));
+        let (s, auth) = auth_server(true);
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        let tok = issue_token(&auth, Some("acme"), "alice", Role::Read);
+        let body =
+            r#"{"checks":[{"action":"write","resource":{"kind":"collection","name":"secret"}}]}"#;
+        let res = &auth_can_results(&s, body, &tok)[0];
+        let reason = res["reason"].as_str().unwrap();
+        assert!(
+            res["allowed"].as_bool() == Some(false)
+                && (reason.contains("default deny") || reason.starts_with("deny"))
+        );
     }
 
     #[test]
     fn auth_can_accepts_single_check_form() {
-        let (server, auth) = auth_server(true);
-        let token = issue_token(&auth, None, "admin", crate::auth::Role::Admin);
-        let body =
-            br#"{"action":"read","resource":{"kind":"collection","name":"accounts"}}"#.to_vec();
-        let response = server.route(request_with_bearer("POST", "/auth/can", body, &token));
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        let body = parse_json(&response.body);
-        let results = body
-            .get("results")
-            .and_then(crate::json::Value::as_array)
-            .expect("results array");
-        assert_eq!(results.len(), 1, "single-check form must yield one result");
+        let (s, auth) = auth_server(true);
+        let tok = issue_token(&auth, None, "admin", Role::Admin);
+        let body = r#"{"action":"read","resource":{"kind":"collection","name":"accounts"}}"#;
+        assert_eq!(auth_can_results(&s, body, &tok).len(), 1);
     }
 
     #[test]
     fn auth_can_unauthenticated_requires_auth() {
-        let (server, _auth) = auth_server(true);
-        let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#
-            .to_vec();
-        let response = server.route(request_with("POST", "/auth/can", body));
-        assert_eq!(response.status, 401);
+        let (s, _) = auth_server(true);
+        let body = r#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#;
+        assert_eq!(
+            RouteClient(&s, "").raw("POST", "/auth/can", body).status,
+            401
+        );
     }
 
     #[test]
     fn auth_can_auth_disabled_returns_results() {
-        let (server, _auth) = auth_server(false);
-        let body = br#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#
-            .to_vec();
-        let response = server.route(request_with("POST", "/auth/can", body));
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        let body = parse_json(&response.body);
-        let results = body
-            .get("results")
-            .and_then(crate::json::Value::as_array)
-            .unwrap();
-        assert_eq!(results.len(), 1);
+        let (s, _) = auth_server(false);
+        let body = r#"{"checks":[{"action":"read","resource":{"kind":"collection","name":"x"}}]}"#;
+        assert_eq!(auth_can_results(&s, body, "").len(), 1);
     }
 
     #[test]
     fn ui_metadata_readiness_exact_arm_still_wins() {
-        let server = fresh_server();
-        let response = server.route(request("/catalog/collections/readiness"));
-        assert_eq!(response.status, 200);
+        assert_eq!(
+            fresh_server()
+                .route(request("/catalog/collections/readiness"))
+                .status,
+            200
+        );
     }
 
-    fn ndjson_query(server: &RedDBServer, query: &str) -> Vec<u8> {
-        let mut request = request_with(
-            "POST",
-            "/query",
-            format!(r#"{{"query":"{query}"}}"#).into_bytes(),
-        );
-        request
-            .headers
-            .insert("accept".to_string(), "application/x-ndjson".to_string());
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server
-            .try_route_streaming(&request, &mut buf)
-            .expect("streaming dispatch");
-        assert!(handled, "Accept: application/x-ndjson should be streamed");
+    fn ndjson_request_with_bearer(query: &str, token: Option<&str>) -> HttpRequest {
+        let body = format!(r#"{{"query":"{query}"}}"#).into_bytes();
+        let mut req = request_with_bearer("POST", "/query", body, token.unwrap_or(""));
+        req.headers
+            .insert("accept".into(), "application/x-ndjson".into());
+        req
+    }
+
+    fn dispatch_streaming(s: &RedDBServer, req: &HttpRequest) -> Vec<u8> {
+        let mut buf = Vec::new();
+        assert!(s.try_route_streaming(req, &mut buf).unwrap());
         buf
     }
 
+    fn ndjson_query(s: &RedDBServer, query: &str) -> Vec<u8> {
+        dispatch_streaming(s, &ndjson_request_with_bearer(query, None))
+    }
+
+    fn ndjson_query_body(s: &RedDBServer, body: Vec<u8>) -> Vec<u8> {
+        let mut req = request_with("POST", "/query", body);
+        req.headers
+            .insert("accept".into(), "application/x-ndjson".into());
+        dispatch_streaming(s, &req)
+    }
+
     fn split_response(raw: &[u8]) -> (String, Vec<u8>) {
-        let pos = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("header terminator");
+        let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         (
-            String::from_utf8_lossy(&raw[..pos]).to_string(),
+            String::from_utf8_lossy(&raw[..pos]).into_owned(),
             raw[pos + 4..].to_vec(),
         )
     }
 
     fn decode_chunked_body(body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut i = 0;
+        let (mut out, mut i) = (Vec::new(), 0);
         while i < body.len() {
-            let crlf = body[i..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .expect("chunk size line terminator");
-            let size_hex = std::str::from_utf8(&body[i..i + crlf]).expect("utf8 hex");
-            let size = usize::from_str_radix(size_hex.trim(), 16).expect("hex chunk size");
+            let crlf = body[i..].windows(2).position(|w| w == b"\r\n").unwrap();
+            let size =
+                usize::from_str_radix(std::str::from_utf8(&body[i..i + crlf]).unwrap().trim(), 16)
+                    .unwrap();
             i += crlf + 2;
             if size == 0 {
                 break;
@@ -5925,15 +4432,80 @@ mod tests {
         out
     }
 
+    fn decode_ndjson(raw: &[u8]) -> Vec<String> {
+        let (_, body) = split_response(raw);
+        String::from_utf8(decode_chunked_body(&body))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn find_json_key<'a>(v: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+        match v {
+            JsonValue::Object(map) => map
+                .get(key)
+                .or_else(|| map.iter().find_map(|(_, c)| find_json_key(c, key))),
+            JsonValue::Array(items) => items.iter().find_map(|c| find_json_key(c, key)),
+            _ => None,
+        }
+    }
+
+    fn json_u64(line: &str, key: &str) -> u64 {
+        let v = parse_json(line.as_bytes());
+        let f = find_json_key(&v, key).unwrap();
+        f.as_u64()
+            .or_else(|| f.as_str().and_then(|s| s.parse().ok()))
+            .unwrap()
+    }
+
+    fn extract_lease_handle(raw: &[u8]) -> Option<String> {
+        decode_ndjson(raw).iter().rev().find_map(|l| {
+            find_json_key(&parse_json(l.as_bytes()), "lease_handle")?
+                .as_str()
+                .map(str::to_string)
+        })
+    }
+
+    fn read_audit_log(s: &RedDBServer) -> String {
+        let logger = s.runtime.audit_log();
+        assert!(logger.wait_idle(Duration::from_secs(2)));
+        std::fs::read_to_string(logger.path()).unwrap_or_default()
+    }
+
+    fn audit_matches<'a>(log: &'a str, action: &str, handle: &str) -> Vec<&'a str> {
+        let (act, lh) = (
+            format!("\"action\":\"{action}\""),
+            format!("\"lease_handle\":\"{handle}\""),
+        );
+        log.lines()
+            .filter(|l| l.contains(&act) && l.contains(&lh))
+            .collect()
+    }
+
+    fn input_stream_request(body: &str) -> HttpRequest {
+        let mut req = request_with("POST", "/streams/input", body.as_bytes().to_vec());
+        req.headers
+            .insert("content-type".into(), "application/x-ndjson".into());
+        req
+    }
+
+    fn dispatch_input_stream(s: &RedDBServer, body: &str) -> Vec<u8> {
+        dispatch_streaming(s, &input_stream_request(body))
+    }
+
+    fn resume_query_body(query: &str, lsn: u64, rid: u64, hash: &str) -> Vec<u8> {
+        format!(r#"{{"query":"{query}","resume":{{"snapshot_lsn":{lsn},"resume_after_rid":{rid},"prefix_hash":"{hash}"}}}}"#)
+            .into_bytes()
+    }
+
     #[test]
     fn wants_ndjson_response_matches_canonical_and_alternates() {
-        let mut headers = BTreeMap::new();
-        assert!(!wants_ndjson_response(&headers));
-
-        headers.insert("accept".to_string(), "application/json".to_string());
-        assert!(!wants_ndjson_response(&headers));
-
-        for accept in &[
+        let mut h = BTreeMap::new();
+        assert!(!wants_ndjson_response(&h));
+        h.insert("accept".into(), "application/json".into());
+        assert!(!wants_ndjson_response(&h));
+        for accept in [
             "application/x-ndjson",
             "application/ndjson",
             "text/ndjson",
@@ -5941,840 +4513,440 @@ mod tests {
             "application/x-ndjson; q=1.0",
             "text/html, application/x-ndjson;q=0.9",
         ] {
-            headers.insert("accept".to_string(), (*accept).to_string());
-            assert!(wants_ndjson_response(&headers));
+            h.insert("accept".into(), accept.into());
+            assert!(wants_ndjson_response(&h));
         }
     }
 
     #[test]
     fn ndjson_round_trip_emits_row_lines_and_end_envelope() {
-        let server = fresh_server();
-        let raw = ndjson_query(&server, "SELECT 1 as n");
-        let (head, body) = split_response(&raw);
+        let raw = ndjson_query(&fresh_server(), "SELECT 1 as n");
+        let (head, _) = split_response(&raw);
         assert!(
-            head.contains("Content-Type: application/x-ndjson"),
-            "headers should advertise NDJSON: {head}"
+            head.contains("Content-Type: application/x-ndjson")
+                && head.contains("Transfer-Encoding: chunked")
         );
-        assert!(
-            head.contains("Transfer-Encoding: chunked"),
-            "headers should advertise chunked transfer: {head}"
-        );
-        let decoded = decode_chunked_body(&body);
-        let text = String::from_utf8(decoded).expect("ndjson body is utf8");
-        let mut lines: Vec<&str> = text.lines().collect();
-        let end_line = lines.pop().expect("at least one line");
-        assert!(
-            end_line.starts_with("{\"end\":"),
-            "last line must be end envelope: {end_line}"
-        );
-        let open_ack = lines.remove(0);
-        assert!(
-            open_ack.starts_with("{\"open_ack\":"),
-            "first line must be open_ack: {open_ack}"
-        );
-        assert!(
-            open_ack.contains("\"resumable\":"),
-            "open_ack must carry resumable flag: {open_ack}"
-        );
-        assert!(
-            !lines.is_empty(),
-            "expected at least one row line before end: {text}"
-        );
-        for row_line in &lines {
-            assert!(
-                row_line.starts_with("{\"row\":"),
-                "non-terminal line must be a row envelope: {row_line}"
-            );
-        }
+        let mut lines = decode_ndjson(&raw);
+        assert!(lines.pop().unwrap().starts_with("{\"end\":"));
+        let ack = lines.remove(0);
+        assert!(ack.starts_with("{\"open_ack\":") && ack.contains("\"resumable\":"));
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.starts_with("{\"row\":")));
     }
 
     #[test]
     fn ndjson_path_does_not_regress_non_streaming_query() {
-        let server = fresh_server();
-        let request = request_with("POST", "/query", br#"{"query":"SELECT 1 as n"}"#.to_vec());
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server.try_route_streaming(&request, &mut buf).expect("");
-        assert!(!handled);
-
-        let response = server.route(request);
-        assert_eq!(response.status, 200);
-        let body = String::from_utf8_lossy(&response.body);
-        assert!(body.contains("\"ok\":true"));
-        assert!(body.contains("\"descriptor\":"));
+        let s = fresh_server();
+        let req = request_with("POST", "/query", br#"{"query":"SELECT 1 as n"}"#.to_vec());
+        assert!(!s.try_route_streaming(&req, &mut Vec::new()).unwrap());
+        let r = s.route(req);
+        let b = rtext(&r);
+        assert!(r.status == 200 && b.contains("\"ok\":true") && b.contains("\"descriptor\":"));
     }
 
     #[test]
     fn streams_run_outside_the_transaction_of_another_connection() {
-        let server = fresh_server();
-        let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
+        let s = fresh_server();
+        let run = |sql: &str| s.runtime.execute_query(sql).expect(sql);
         run("CREATE TABLE streamed (id INTEGER)");
         run("BEGIN");
         run("INSERT INTO streamed (id) VALUES (760001760)");
-
-        let text = String::from_utf8(dispatch_streaming(
-            &server,
-            &ndjson_request_with_bearer("SELECT id FROM streamed", None),
-        ))
-        .expect("utf8");
-        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-        assert!(!text.contains("760001760"), "unsaved row: {text}");
-
-        let input = dispatch_input_stream(
-            &server,
+        let out = String::from_utf8(ndjson_query(&s, "SELECT id FROM streamed")).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200") && !out.contains("760001760"));
+        let inp = dispatch_input_stream(
+            &s,
             "{\"open\":{\"target\":\"streamed\",\"columns\":[\"id\"]}}\n{\"row\":{\"id\":42}}\n",
         );
-        let text = String::from_utf8_lossy(&input);
-        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-
+        assert!(String::from_utf8_lossy(&inp).starts_with("HTTP/1.1 200"));
         run("ROLLBACK");
-        let rows = run("SELECT id FROM streamed").result.records;
-        assert_eq!(rows.len(), 1, "the streamed row stays: {rows:?}");
+        assert_eq!(run("SELECT id FROM streamed").result.records.len(), 1);
     }
 
     #[test]
     fn ndjson_begin_is_an_error() {
-        let server = fresh_server();
-        let text = String::from_utf8(dispatch_streaming(
-            &server,
-            &ndjson_request_with_bearer("BEGIN", None),
-        ))
-        .expect("");
-        assert!(text.contains("open transaction"));
+        assert!(String::from_utf8(ndjson_query(&fresh_server(), "BEGIN"))
+            .unwrap()
+            .contains("open transaction"));
     }
 
     #[test]
     fn http_begin_is_refused_and_keeps_the_rows_of_others() {
-        let server = fresh_server();
-        let query = |sql: &str| {
-            let body = format!(r#"{{"query":"{sql}"}}"#).into_bytes();
-            server.route(request_with("POST", "/query", body))
+        let s = fresh_server();
+        let q = |sql: &str| {
+            RouteClient(&s, "").raw("POST", "/query", &format!(r#"{{"query":"{sql}"}}"#))
         };
-        assert_eq!(query("CREATE TABLE orders (id INTEGER)").status, 200);
-
-        let begin = query("BEGIN");
-        let text = String::from_utf8_lossy(&begin.body);
-        assert_eq!(begin.status, 400, "{text}");
-        assert!(text.contains("transaction_left_open"), "{text}");
-
-        assert_eq!(query("INSERT INTO orders (id) VALUES (1)").status, 200);
-        query("ROLLBACK");
-        let rows = server.runtime.rows("SELECT id FROM orders");
-        assert_eq!(rows.len(), 1, "{rows:?}");
-    }
-
-    fn ndjson_request_with_bearer(server_query: &str, token: Option<&str>) -> HttpRequest {
-        let mut request = request_with(
-            "POST",
-            "/query",
-            format!(r#"{{"query":"{server_query}"}}"#).into_bytes(),
-        );
-        request
-            .headers
-            .insert("accept".to_string(), "application/x-ndjson".to_string());
-        if let Some(token) = token {
-            request
-                .headers
-                .insert("authorization".to_string(), format!("Bearer {token}"));
-        }
-        request
-    }
-
-    fn dispatch_streaming(server: &RedDBServer, request: &HttpRequest) -> Vec<u8> {
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server
-            .try_route_streaming(request, &mut buf)
-            .expect("streaming dispatch");
-        assert!(handled);
-        buf
+        assert_eq!(q("CREATE TABLE orders (id INTEGER)").status, 200);
+        let begin = q("BEGIN");
+        assert!(begin.status == 400 && rtext(&begin).contains("transaction_left_open"));
+        assert_eq!(q("INSERT INTO orders (id) VALUES (1)").status, 200);
+        q("ROLLBACK");
+        assert_eq!(s.runtime.rows("SELECT id FROM orders").len(), 1);
     }
 
     #[test]
     fn ndjson_global_capacity_exhausted_returns_429_with_structured_body() {
-        let server = fresh_server();
-        server.runtime.exec("SET CONFIG stream.max_global = 1");
-        server
-            .runtime
-            .exec("SET CONFIG stream.max_per_principal = 1");
-        let cap_registry = Arc::clone(server.stream_capacity());
-        let _hold = cap_registry.try_acquire("anon", 1, 1).expect("");
-
-        let request = ndjson_request_with_bearer("SELECT 1", None);
-        let raw = dispatch_streaming(&server, &request);
-        let text = String::from_utf8_lossy(&raw);
-        assert!(text.starts_with("HTTP/1.1 429"));
-        assert!(text.contains("Retry-After: 1"));
-        assert!(text.contains("server_stream_capacity_exhausted"));
-        assert!(text.contains("\"limit\":1"));
-        assert!(text.contains("\"current\":1"));
+        let s = fresh_server();
+        s.runtime.exec("SET CONFIG stream.max_global = 1");
+        s.runtime.exec("SET CONFIG stream.max_per_principal = 1");
+        let cap = Arc::clone(s.stream_capacity());
+        let _hold = cap.try_acquire("anon", 1, 1).unwrap();
+        let text = String::from_utf8_lossy(&ndjson_query(&s, "SELECT 1")).into_owned();
+        for needle in [
+            "HTTP/1.1 429",
+            "Retry-After: 1",
+            "server_stream_capacity_exhausted",
+            "\"limit\":1",
+            "\"current\":1",
+        ] {
+            assert!(text.contains(needle));
+        }
     }
 
     #[test]
     fn only_the_token_names_the_caller() {
-        let named = |extra: &[(&str, &str)]| {
-            super::super::routing::principal_for(
-                &extra
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), value.to_string()))
-                    .collect(),
-            )
+        let named = |pairs: &[(&str, &str)]| {
+            let headers: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            principal_for(&headers)
         };
-        let token = ("authorization", "Bearer a-token");
-        assert_eq!(
-            named(&[token, ("x-reddb-replica-id", "1")]),
-            named(&[token])
-        );
-        assert_ne!(named(&[("authorization", "Bearer other")]), named(&[token]));
+        let tok = ("authorization", "Bearer a-token");
+        assert_eq!(named(&[tok, ("x-reddb-replica-id", "1")]), named(&[tok]));
+        assert_ne!(named(&[("authorization", "Bearer other")]), named(&[tok]));
         assert_eq!(named(&[("x-reddb-replica-id", "1")]), "anon");
     }
 
     #[test]
     fn ndjson_per_principal_capacity_isolated_across_principals() {
-        let server = fresh_server();
-        server.runtime.exec("SET CONFIG stream.max_global = 100");
-        server
-            .runtime
-            .exec("SET CONFIG stream.max_per_principal = 1");
-        let cap_registry = Arc::clone(server.stream_capacity());
-        let alice_principal = super::super::routing::principal_for(&{
-            let mut h = BTreeMap::new();
-            h.insert(
-                "authorization".to_string(),
-                "Bearer alice-token".to_string(),
-            );
-            h
-        });
-        let _hold = cap_registry
-            .try_acquire(&alice_principal, 100, 1)
-            .expect("");
-        let alice_request = ndjson_request_with_bearer("SELECT 1", Some("alice-token"));
-        let raw = dispatch_streaming(&server, &alice_request);
-        let text = String::from_utf8_lossy(&raw);
-        assert!(text.starts_with("HTTP/1.1 429"));
-        assert!(text.contains("principal_stream_quota_exhausted"));
-        assert!(text.contains("\"principal\":"));
-        let bob_request = ndjson_request_with_bearer("SELECT 1 as n", Some("bob-token"));
-        let raw = dispatch_streaming(&server, &bob_request);
-        let text = String::from_utf8_lossy(&raw);
-        assert!(text.starts_with("HTTP/1.1 200"));
+        let s = fresh_server();
+        s.runtime.exec("SET CONFIG stream.max_global = 100");
+        s.runtime.exec("SET CONFIG stream.max_per_principal = 1");
+        let cap = Arc::clone(s.stream_capacity());
+        let alice = principal_for(&BTreeMap::from([(
+            "authorization".to_string(),
+            "Bearer alice-token".to_string(),
+        )]));
+        let _hold = cap.try_acquire(&alice, 100, 1).unwrap();
+        let a_raw = dispatch_streaming(
+            &s,
+            &ndjson_request_with_bearer("SELECT 1", Some("alice-token")),
+        );
+        let a = String::from_utf8_lossy(&a_raw);
+        assert!(
+            a.starts_with("HTTP/1.1 429")
+                && a.contains("principal_stream_quota_exhausted")
+                && a.contains("\"principal\":")
+        );
+        let b_raw = dispatch_streaming(
+            &s,
+            &ndjson_request_with_bearer("SELECT 1 as n", Some("bob-token")),
+        );
+        assert!(String::from_utf8_lossy(&b_raw).starts_with("HTTP/1.1 200"));
     }
 
     #[test]
     fn ndjson_capacity_slot_released_on_stream_end() {
-        let server = fresh_server();
-        server.runtime.exec("SET CONFIG stream.max_global = 1");
-        server
-            .runtime
-            .exec("SET CONFIG stream.max_per_principal = 1");
-
+        let s = fresh_server();
+        s.runtime.exec("SET CONFIG stream.max_global = 1");
+        s.runtime.exec("SET CONFIG stream.max_per_principal = 1");
         for _ in 0..3 {
-            let request = ndjson_request_with_bearer("SELECT 1 as n", Some("solo-token"));
-            let raw = dispatch_streaming(&server, &request);
-            let text = String::from_utf8_lossy(&raw);
-            assert!(
-                text.starts_with("HTTP/1.1 200"),
-                "slot was not released between streams: {text}"
+            let raw = dispatch_streaming(
+                &s,
+                &ndjson_request_with_bearer("SELECT 1 as n", Some("solo-token")),
             );
+            assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
         }
-        let (global, per_principal) = server.stream_capacity().snapshot();
-        assert_eq!(global, 0, "global counter leaked across streams");
-        assert!(
-            per_principal.is_empty(),
-            "per-principal map leaked: {per_principal:?}"
-        );
+        let (global, per) = s.stream_capacity().snapshot();
+        assert!(global == 0 && per.is_empty());
     }
 
-    fn input_stream_request(body: &str) -> HttpRequest {
-        let mut request = request_with("POST", "/streams/input", body.as_bytes().to_vec());
-        request.headers.insert(
-            "content-type".to_string(),
-            "application/x-ndjson".to_string(),
+    fn seed_id_name(s: &RedDBServer, table: &str, values: Option<&str>) {
+        ddl(
+            s,
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT)"),
         );
-        request
+        if let Some(vals) = values {
+            ddl(s, &format!("INSERT INTO {table} (id, name) VALUES {vals}"));
+        }
     }
 
-    fn dispatch_input_stream(server: &RedDBServer, body: &str) -> Vec<u8> {
-        let request = input_stream_request(body);
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server
-            .try_route_streaming(&request, &mut buf)
-            .expect("streaming dispatch");
-        assert!(
-            handled,
-            "POST /streams/input with x-ndjson should be streamed"
-        );
-        buf
+    fn row_lines(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|l| l.starts_with("{\"row\":"))
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn has_ndjson_err(lines: &[String], needle: &str) -> bool {
+        lines
+            .iter()
+            .any(|l| l.starts_with("{\"error\":") && l.contains(needle))
     }
 
     #[test]
     fn ndjson_input_round_trip_commits_rows_and_returns_end_envelope() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows763 (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-
+        let s = fresh_server();
+        seed_id_name(&s, "rows763", None);
         let body = concat!(
             "{\"open\":{\"target\":\"rows763\",\"columns\":[\"id\",\"name\"]}}\n",
             "{\"row\":{\"id\":1,\"name\":\"alice\"}}\n",
             "{\"row\":{\"id\":2,\"name\":\"bob\"}}\n",
             "{\"row\":{\"id\":3,\"name\":\"carol\"}}\n",
         );
-        let raw = dispatch_input_stream(&server, body);
-        let (head, body_bytes) = split_response(&raw);
-        assert!(head.contains("Content-Type: application/x-ndjson"));
-        let decoded = decode_chunked_body(&body_bytes);
-        let text = String::from_utf8(decoded).expect("");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 1);
-        let end_line = lines[0];
-        assert!(end_line.starts_with("{\"end\":"));
-        assert!(end_line.contains("\"row_count\":3"));
-        let response = server.route(request_with(
+        let raw = dispatch_input_stream(&s, body);
+        assert!(split_response(&raw)
+            .0
+            .contains("Content-Type: application/x-ndjson"));
+        let lines = decode_ndjson(&raw);
+        assert!(
+            lines.len() == 1
+                && lines[0].starts_with("{\"end\":")
+                && lines[0].contains("\"row_count\":3")
+        );
+        let r = RouteClient(&s, "").raw(
             "POST",
             "/query",
-            br#"{"query":"SELECT id, name FROM rows763"}"#.to_vec(),
-        ));
-        assert_eq!(response.status, 200);
-        let body_text = String::from_utf8_lossy(&response.body);
-        assert!(body_text.contains("alice"));
-        assert!(body_text.contains("bob"));
-        assert!(body_text.contains("carol"));
+            r#"{"query":"SELECT id, name FROM rows763"}"#,
+        );
+        let t = rtext(&r);
+        assert!(r.status == 200 && t.contains("alice") && t.contains("bob") && t.contains("carol"));
     }
 
     #[test]
     fn ndjson_input_malformed_row_terminates_with_error_envelope() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows763_err (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-        server.runtime.exec("SET CONFIG stream.chunk.max_rows = 1");
-
+        let s = fresh_server();
+        seed_id_name(&s, "rows763_err", None);
+        s.runtime.exec("SET CONFIG stream.chunk.max_rows = 1");
         let body = concat!(
             "{\"open\":{\"target\":\"rows763_err\",\"columns\":[\"id\",\"name\"]}}\n",
             "{\"row\":{\"id\":1,\"name\":\"alice\"}}\n",
             "not valid json at all\n",
             "{\"row\":{\"id\":3,\"name\":\"carol\"}}\n",
         );
-        let raw = dispatch_input_stream(&server, body);
-        let (_head, body_bytes) = split_response(&raw);
-        let decoded = decode_chunked_body(&body_bytes);
-        let text = String::from_utf8(decoded).expect("utf8");
-        let last = text.lines().last().unwrap_or("");
-        assert!(
-            last.starts_with("{\"error\":"),
-            "stream must end with error envelope: {text}"
-        );
-        assert!(last.contains("\"code\":\"invalid_row\""));
-        assert!(last.contains("\"chunk_seq\":"));
-        assert!(last.contains("\"recoverable_rid\":"));
-        let response = server.route(request_with(
-            "POST",
-            "/query",
-            br#"{"query":"SELECT id, name FROM rows763_err"}"#.to_vec(),
-        ));
-        let body_text = String::from_utf8_lossy(&response.body);
-        assert!(
-            body_text.contains("alice"),
-            "alice should survive the failure: {body_text}"
-        );
-        assert!(
-            !body_text.contains("carol"),
-            "carol after the failure must not be committed: {body_text}"
-        );
+        let lines = decode_ndjson(&dispatch_input_stream(&s, body));
+        let last = lines.last().map(String::as_str).unwrap_or("");
+        assert!(last.starts_with("{\"error\":") && last.contains("\"code\":\"invalid_row\""));
+        assert!(last.contains("\"chunk_seq\":") && last.contains("\"recoverable_rid\":"));
+        let q = r#"{"query":"SELECT id, name FROM rows763_err"}"#;
+        let t = rtext(&RouteClient(&s, "").raw("POST", "/query", q));
+        assert!(t.contains("alice") && !t.contains("carol"));
     }
 
     #[test]
     fn ndjson_input_rejects_unsafe_identifier_before_streaming_headers() {
-        let server = fresh_server();
         let body = "{\"open\":{\"target\":\"rows; DROP TABLE x\",\"columns\":[\"id\"]}}\n";
-        let request = input_stream_request(body);
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server.try_route_streaming(&request, &mut buf).expect("");
-        assert!(handled);
-        let text = String::from_utf8_lossy(&buf);
-        assert!(text.starts_with("HTTP/1.1 400"));
-        assert!(text.contains("safe identifier"));
+        let raw = dispatch_input_stream(&fresh_server(), body);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 400") && text.contains("safe identifier"));
     }
 
     #[test]
     fn ndjson_invalid_query_surfaces_structured_error_line() {
-        let server = fresh_server();
-        let raw = ndjson_query(&server, "SELECT NOT_A_REAL_COLUMN FROM nowhere");
-        let (_head, body) = split_response(&raw);
-        let decoded = decode_chunked_body(&body);
-        let text = String::from_utf8(decoded).expect("utf8");
-        assert!(
-            text.lines().any(|l| l.starts_with("{\"error\":")),
-            "expected an error envelope in the stream: {text}"
-        );
-        assert!(
-            text.lines().last().unwrap_or("").starts_with("{\"end\":"),
-            "stream must still close with an end envelope: {text}"
-        );
-    }
-
-    fn ndjson_query_body(server: &RedDBServer, body: Vec<u8>) -> Vec<u8> {
-        let mut request = request_with("POST", "/query", body);
-        request
-            .headers
-            .insert("accept".to_string(), "application/x-ndjson".to_string());
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server
-            .try_route_streaming(&request, &mut buf)
-            .expect("streaming dispatch");
-        assert!(handled);
-        buf
-    }
-
-    fn decode_ndjson(raw: &[u8]) -> Vec<String> {
-        let (_head, body) = split_response(raw);
-        let decoded = decode_chunked_body(&body);
-        String::from_utf8(decoded)
-            .expect("ndjson utf8")
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-
-    fn extract_json_field(line: &str, key: &str) -> Option<String> {
-        let needle = format!("\"{key}\":");
-        let start = line.find(&needle)? + needle.len();
-        let tail = &line[start..];
-        let mut depth_obj = 0;
-        let mut depth_arr = 0;
-        let mut in_str = false;
-        let mut escape = false;
-        let mut end = tail.len();
-        for (i, ch) in tail.char_indices() {
-            if escape {
-                escape = false;
-                continue;
-            }
-            match ch {
-                '\\' if in_str => escape = true,
-                '"' => in_str = !in_str,
-                '{' if !in_str => depth_obj += 1,
-                '}' if !in_str => {
-                    if depth_obj == 0 {
-                        end = i;
-                        break;
-                    }
-                    depth_obj -= 1;
-                }
-                '[' if !in_str => depth_arr += 1,
-                ']' if !in_str => depth_arr -= 1,
-                ',' if !in_str && depth_obj == 0 && depth_arr == 0 => {
-                    end = i;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Some(tail[..end].trim().trim_matches('"').to_string())
+        let raw = ndjson_query(&fresh_server(), "SELECT NOT_A_REAL_COLUMN FROM nowhere");
+        let lines = decode_ndjson(&raw);
+        assert!(has_ndjson_err(&lines, "") && lines.last().unwrap().starts_with("{\"end\":"));
     }
 
     #[test]
     fn ndjson_open_ack_marks_resumable_for_plain_select() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows766 (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-        ddl(
-            &server,
-            "INSERT INTO rows766 (id, name) VALUES (1, 'a'), (2, 'b')",
-        );
-        let raw = ndjson_query(&server, "SELECT id, name FROM rows766");
-        let lines = decode_ndjson(&raw);
-        let open_ack = &lines[0];
-        assert!(open_ack.starts_with("{\"open_ack\":"));
-        assert!(open_ack.contains("\"resumable\":true"));
+        let s = fresh_server();
+        seed_id_name(&s, "rows766", Some("(1, 'a'), (2, 'b')"));
+        let lines = decode_ndjson(&ndjson_query(&s, "SELECT id, name FROM rows766"));
+        assert!(lines[0].starts_with("{\"open_ack\":") && lines[0].contains("\"resumable\":true"));
     }
 
     #[test]
     fn ndjson_rows_keep_their_order_with_any_space_in_order_by() {
-        let server = fresh_server();
-        ddl(&server, "CREATE TABLE sorted (id INTEGER, name TEXT)");
+        let s = fresh_server();
+        ddl(&s, "CREATE TABLE sorted (id INTEGER, name TEXT)");
         ddl(
-            &server,
+            &s,
             "INSERT INTO sorted (id, name) VALUES (1, 'c'), (2, 'a'), (3, 'b')",
         );
         for by in ["ORDER BY", "ORDER  BY", r"ORDER\nBY", "ORDER /* x */ BY"] {
-            let raw = ndjson_query(&server, &format!("SELECT name FROM sorted {by} name"));
-            let names: Vec<_> = decode_ndjson(&raw)
-                .into_iter()
-                .filter(|line| line.starts_with("{\"row\":"))
-                .collect();
-            assert_eq!(names.len(), 3, "{by}: {names:?}");
+            let lines = decode_ndjson(&ndjson_query(
+                &s,
+                &format!("SELECT name FROM sorted {by} name"),
+            ));
+            let names = row_lines(&lines);
+            assert_eq!(names.len(), 3);
             for (line, name) in names.iter().zip(["a", "b", "c"]) {
-                assert!(line.contains(&format!("\"{name}\"")), "{by}: {names:?}");
+                assert!(line.contains(&format!("\"{name}\"")));
             }
         }
     }
 
     #[test]
     fn ndjson_open_ack_marks_non_resumable_for_aggregation() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows766_agg (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-        ddl(
-            &server,
-            "INSERT INTO rows766_agg (id, name) VALUES (1, 'a')",
-        );
-        let raw = ndjson_query(&server, "SELECT COUNT(*) FROM rows766_agg");
-        let lines = decode_ndjson(&raw);
-        let open_ack = &lines[0];
-        assert!(open_ack.contains("\"resumable\":false"));
+        let s = fresh_server();
+        seed_id_name(&s, "rows766_agg", Some("(1, 'a')"));
+        let lines = decode_ndjson(&ndjson_query(&s, "SELECT COUNT(*) FROM rows766_agg"));
+        assert!(lines[0].contains("\"resumable\":false"));
     }
 
     #[test]
     fn ndjson_resume_continues_from_resume_after_rid_when_hash_matches() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows766_res (id INTEGER PRIMARY KEY, name TEXT)",
+        let s = fresh_server();
+        seed_id_name(
+            &s,
+            "rows766_res",
+            Some("(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')"),
         );
-        ddl(
-            &server,
-            "INSERT INTO rows766_res (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        let lines = decode_ndjson(&ndjson_query(&s, "SELECT id, name FROM rows766_res"));
+        let lsn = json_u64(&lines[0], "snapshot_lsn");
+        let rows = row_lines(&lines);
+        assert!(rows.len() >= 2);
+        let rid = json_u64(rows[0], "rid");
+        let mut hasher = crate::server::output_stream::PrefixHasher::new();
+        hasher.update(rows[0].as_bytes());
+        let body = resume_query_body(
+            "SELECT id, name FROM rows766_res",
+            lsn,
+            rid,
+            &hasher.finalize_hex(),
         );
-        let raw = ndjson_query(&server, "SELECT id, name FROM rows766_res");
-        let lines = decode_ndjson(&raw);
-        let open_ack = lines.first().expect("open_ack");
-        let snapshot_lsn: u64 = extract_json_field(open_ack, "snapshot_lsn")
-            .expect("snapshot_lsn")
-            .parse()
-            .expect("snapshot_lsn integer");
-        let row_lines: Vec<&str> = lines
-            .iter()
-            .filter(|l| l.starts_with("{\"row\":"))
-            .map(String::as_str)
-            .collect();
-        assert!(row_lines.len() >= 2, "need ≥2 rows: {lines:?}");
-        let first_row = row_lines[0];
-        let rid_str = extract_json_field(first_row, "rid").expect("rid present in row metadata");
-        let resume_after_rid: u64 = rid_str.parse().expect("rid integer");
-        use crate::server::output_stream::PrefixHasher;
-        let mut hasher = PrefixHasher::new();
-        hasher.update(first_row.as_bytes());
-        let prefix_hash = hasher.finalize_hex();
-        let body = format!(
-            "{{\"query\":\"SELECT id, name FROM rows766_res\",\"resume\":{{\"snapshot_lsn\":{snapshot_lsn},\"resume_after_rid\":{resume_after_rid},\"prefix_hash\":\"{prefix_hash}\"}}}}"
-        );
-        let raw = ndjson_query_body(&server, body.into_bytes());
-        let lines = decode_ndjson(&raw);
-        let row_count_in_resume = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
-        let suffix_expected = row_lines.len() - 1;
-        assert_eq!(
-            row_count_in_resume, suffix_expected,
-            "resume delivered wrong row count: lines={lines:?}"
-        );
-        let end_line = lines.last().expect("end envelope");
-        assert!(
-            end_line.contains(&format!("\"row_count\":{suffix_expected}")),
-            "end row_count must match suffix length: {end_line}"
-        );
-        assert!(
-            !lines.iter().any(|l| l.starts_with("{\"error\":")),
-            "happy-path resume must not emit an error envelope: {lines:?}"
-        );
-    }
-
-    fn read_audit_log(server: &RedDBServer) -> String {
-        let logger = server.runtime.audit_log();
-        assert!(
-            logger.wait_idle(std::time::Duration::from_secs(2)),
-            "audit writer did not drain in time"
-        );
-        std::fs::read_to_string(logger.path()).unwrap_or_default()
+        let resumed = decode_ndjson(&ndjson_query_body(&s, body));
+        let suffix = rows.len() - 1;
+        assert_eq!(row_lines(&resumed).len(), suffix);
+        assert!(resumed
+            .last()
+            .unwrap()
+            .contains(&format!("\"row_count\":{suffix}")));
+        assert!(!has_ndjson_err(&resumed, ""));
     }
 
     #[test]
     fn ndjson_end_envelope_carries_opaque_lease_handle_not_internal_id() {
-        let server = fresh_server();
-        let raw = ndjson_query(&server, "SELECT 1 as n");
-        let (_head, body) = split_response(&raw);
-        let decoded = decode_chunked_body(&body);
-        let text = String::from_utf8(decoded).expect("");
-        let end_line = text.lines().last().expect("");
-        assert!(end_line.starts_with("{\"end\":"));
-        assert!(end_line.contains("\"lease_handle\":"));
-        assert!(!end_line.contains("\"lease_id\":"));
-        let needle = "\"lease_handle\":\"";
-        let start = end_line.find(needle).expect("") + needle.len();
-        let rest = &end_line[start..];
-        let end = rest.find('"').expect("");
-        let handle = &rest[..end];
-        assert_eq!(handle.len(), 32);
-        assert!(handle.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    fn extract_lease_handle(raw: &[u8]) -> Option<String> {
-        let (_head, body) = split_response(raw);
-        let decoded = decode_chunked_body(&body);
-        let text = String::from_utf8(decoded).ok()?;
-        let needle = "\"lease_handle\":\"";
-        let start = text.find(needle)? + needle.len();
-        let rest = &text[start..];
-        let end = rest.find('"')?;
-        Some(rest[..end].to_string())
+        let raw = ndjson_query(&fresh_server(), "SELECT 1 as n");
+        let lines = decode_ndjson(&raw);
+        let end = lines.last().unwrap();
+        assert!(
+            end.starts_with("{\"end\":")
+                && end.contains("\"lease_handle\":")
+                && !end.contains("\"lease_id\":")
+        );
+        let handle = extract_lease_handle(&raw).unwrap();
+        assert!(handle.len() == 32 && handle.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
     fn ndjson_stream_emits_open_and_close_audit_events() {
-        let server = fresh_server();
-        let raw = ndjson_query(&server, "SELECT 1 as n");
-        let handle = extract_lease_handle(&raw).expect("");
-        let body = read_audit_log(&server);
-        let opened: Vec<&str> = body
-            .lines()
-            .filter(|l| {
-                l.contains("\"action\":\"stream.opened\"")
-                    && l.contains(&format!("\"lease_handle\":\"{handle}\""))
-            })
-            .collect();
-        let closed: Vec<&str> = body
-            .lines()
-            .filter(|l| {
-                l.contains("\"action\":\"stream.closed\"")
-                    && l.contains(&format!("\"lease_handle\":\"{handle}\""))
-            })
-            .collect();
-        assert_eq!(opened.len(), 1);
-        assert_eq!(closed.len(), 1);
+        let s = fresh_server();
+        let handle = extract_lease_handle(&ndjson_query(&s, "SELECT 1 as n")).unwrap();
+        let log = read_audit_log(&s);
+        let opened = audit_matches(&log, "stream.opened", &handle);
+        let closed = audit_matches(&log, "stream.closed", &handle);
+        assert_eq!((opened.len(), closed.len()), (1, 1));
         assert!(opened[0].contains("\"snapshot_lsn\":") && opened[0].contains("\"query_hash\":"));
         assert!(closed[0].contains("\"reason\":\"ok\""));
     }
 
     #[test]
     fn ndjson_resume_refuses_on_prefix_hash_mismatch() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows766_mis (id INTEGER PRIMARY KEY, name TEXT)",
+        let s = fresh_server();
+        seed_id_name(&s, "rows766_mis", Some("(1, 'a'), (2, 'b'), (3, 'c')"));
+        let lines = decode_ndjson(&ndjson_query(&s, "SELECT id, name FROM rows766_mis"));
+        let lsn = json_u64(&lines[0], "snapshot_lsn");
+        let rid = json_u64(row_lines(&lines)[0], "rid");
+        let body = resume_query_body(
+            "SELECT id, name FROM rows766_mis",
+            lsn,
+            rid,
+            &"deadbeef".repeat(8),
         );
-        ddl(
-            &server,
-            "INSERT INTO rows766_mis (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
-        );
-        let raw = ndjson_query(&server, "SELECT id, name FROM rows766_mis");
-        let lines = decode_ndjson(&raw);
-        let open_ack = lines.first().expect("open_ack");
-        let snapshot_lsn: u64 = extract_json_field(open_ack, "snapshot_lsn")
-            .expect("snapshot_lsn")
-            .parse()
-            .expect("integer");
-        let first_row = lines
-            .iter()
-            .find(|l| l.starts_with("{\"row\":"))
-            .expect("first row");
-        let resume_after_rid: u64 = extract_json_field(first_row, "rid")
-            .expect("rid")
-            .parse()
-            .expect("u64");
-
-        let body = format!(
-            "{{\"query\":\"SELECT id, name FROM rows766_mis\",\"resume\":{{\"snapshot_lsn\":{snapshot_lsn},\"resume_after_rid\":{resume_after_rid},\"prefix_hash\":\"{}\"}}}}",
-            "deadbeef".repeat(8)
-        );
-        let raw = ndjson_query_body(&server, body.into_bytes());
-        let lines = decode_ndjson(&raw);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("{\"error\":") && l.contains("prefix_hash_mismatch")),
-            "expected prefix_hash_mismatch envelope: {lines:?}"
-        );
-        let rows_emitted = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
-        assert_eq!(
-            rows_emitted, 0,
-            "no rows must be delivered on hash mismatch: {lines:?}"
-        );
-        let end_line = lines.last().expect("end");
-        assert!(
-            end_line.contains("\"row_count\":0"),
-            "end must show 0 rows: {end_line}"
-        );
+        let resumed = decode_ndjson(&ndjson_query_body(&s, body));
+        assert!(has_ndjson_err(&resumed, "prefix_hash_mismatch"));
+        assert_eq!(row_lines(&resumed).len(), 0);
+        assert!(resumed.last().unwrap().contains("\"row_count\":0"));
     }
 
     #[test]
     fn ndjson_capacity_refusal_emits_capacity_refused_audit_event() {
-        let server = fresh_server();
-        server.runtime.exec("SET CONFIG stream.max_global = 1");
-        server
-            .runtime
-            .exec("SET CONFIG stream.max_per_principal = 1");
-        let cap_registry = Arc::clone(server.stream_capacity());
-        let _hold = cap_registry.try_acquire("anon", 1, 1).unwrap();
-
-        let request = ndjson_request_with_bearer("SELECT 1", None);
-        let raw = dispatch_streaming(&server, &request);
-        assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 429"));
-
-        let body = read_audit_log(&server);
-        assert!(body.lines().any(|l| {
-            l.contains("\"action\":\"stream.closed\"")
-                && l.contains("\"reason\":\"capacity_refused\"")
-        }));
+        let s = fresh_server();
+        s.runtime.exec("SET CONFIG stream.max_global = 1");
+        s.runtime.exec("SET CONFIG stream.max_per_principal = 1");
+        let cap = Arc::clone(s.stream_capacity());
+        let _hold = cap.try_acquire("anon", 1, 1).unwrap();
+        assert!(String::from_utf8_lossy(&ndjson_query(&s, "SELECT 1")).starts_with("HTTP/1.1 429"));
+        let log = read_audit_log(&s);
+        assert!(log
+            .lines()
+            .any(|l| l.contains("\"action\":\"stream.closed\"")
+                && l.contains("\"reason\":\"capacity_refused\"")));
     }
 
     #[test]
     fn ndjson_resume_refuses_on_expired_snapshot() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows766_exp (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-        ddl(
-            &server,
-            "INSERT INTO rows766_exp (id, name) VALUES (1, 'a'), (2, 'b')",
-        );
-        let bogus_snapshot_lsn: u64 = 1;
-        server.lease_registry().record(bogus_snapshot_lsn, 0, 1);
-
-        let body = format!(
-            "{{\"query\":\"SELECT id, name FROM rows766_exp\",\"resume\":{{\"snapshot_lsn\":{bogus_snapshot_lsn},\"resume_after_rid\":0,\"prefix_hash\":\"{}\"}}}}",
-            "0".repeat(64)
-        );
-        let raw = ndjson_query_body(&server, body.into_bytes());
-        let lines = decode_ndjson(&raw);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("{\"error\":") && l.contains("snapshot_expired")),
-            "expected snapshot_expired envelope: {lines:?}"
-        );
-        assert_eq!(
-            lines.iter().filter(|l| l.starts_with("{\"row\":")).count(),
-            0,
-            "no rows must be delivered on snapshot expiry: {lines:?}"
-        );
+        let s = fresh_server();
+        seed_id_name(&s, "rows766_exp", Some("(1, 'a'), (2, 'b')"));
+        s.lease_registry().record(1, 0, 1);
+        let body = resume_query_body("SELECT id, name FROM rows766_exp", 1, 0, &"0".repeat(64));
+        let lines = decode_ndjson(&ndjson_query_body(&s, body));
+        assert!(has_ndjson_err(&lines, "snapshot_expired") && row_lines(&lines).is_empty());
     }
 
     #[test]
     fn ndjson_token_expired_during_lease_audit_emitted_when_jwt_exp_is_short() {
-        let server = fresh_server();
-        let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig";
-        let request = ndjson_request_with_bearer("SELECT 1 as n", Some(token));
-        let raw = dispatch_streaming(&server, &request);
+        let s = fresh_server();
+        let tok = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig";
+        let raw = dispatch_streaming(&s, &ndjson_request_with_bearer("SELECT 1 as n", Some(tok)));
         assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
-        let handle = extract_lease_handle(&raw).expect("");
-
-        let body = read_audit_log(&server);
-        let token_events: Vec<&str> = body
-            .lines()
-            .filter(|l| {
-                l.contains("\"action\":\"stream.token_expired_during_lease\"")
-                    && l.contains(&format!("\"lease_handle\":\"{handle}\""))
-            })
-            .collect();
-        assert_eq!(token_events.len(), 1);
-        assert!(token_events[0].contains("\"lease_continued\":true"));
-        assert!(body
-            .lines()
-            .any(|l| l.contains("\"action\":\"stream.opened\"")
-                && l.contains(&format!("\"lease_handle\":\"{handle}\""))));
-        assert!(body
-            .lines()
-            .any(|l| l.contains("\"action\":\"stream.closed\"")
-                && l.contains(&format!("\"lease_handle\":\"{handle}\""))));
+        let handle = extract_lease_handle(&raw).unwrap();
+        let log = read_audit_log(&s);
+        let events = audit_matches(&log, "stream.token_expired_during_lease", &handle);
+        assert!(events.len() == 1 && events[0].contains("\"lease_continued\":true"));
+        assert!(!audit_matches(&log, "stream.opened", &handle).is_empty());
+        assert!(!audit_matches(&log, "stream.closed", &handle).is_empty());
     }
 
     #[test]
     fn ndjson_opaque_token_does_not_emit_token_expired_event() {
-        let server = fresh_server();
-        let request = ndjson_request_with_bearer("SELECT 1 as n", Some("opaque-api-key"));
-        let raw = dispatch_streaming(&server, &request);
+        let s = fresh_server();
+        let req = ndjson_request_with_bearer("SELECT 1 as n", Some("opaque-api-key"));
+        let raw = dispatch_streaming(&s, &req);
         assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
-        let handle = extract_lease_handle(&raw).expect("end envelope carries handle");
-        let body = read_audit_log(&server);
-        assert!(
-            !body.lines().any(|l| {
-                l.contains("\"action\":\"stream.token_expired_during_lease\"")
-                    && l.contains(&format!("\"lease_handle\":\"{handle}\""))
-            }),
-            "opaque tokens must not trigger the token-expired audit for this handle: {body}"
-        );
+        let handle = extract_lease_handle(&raw).unwrap();
+        let log = read_audit_log(&s);
+        assert!(audit_matches(&log, "stream.token_expired_during_lease", &handle).is_empty());
     }
 
     #[test]
     fn ndjson_resume_refuses_on_non_resumable_query() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows766_nores (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-        ddl(
-            &server,
-            "INSERT INTO rows766_nores (id, name) VALUES (1, 'a')",
-        );
-
-        let body = format!(
-            "{{\"query\":\"SELECT COUNT(*) FROM rows766_nores\",\"resume\":{{\"snapshot_lsn\":1,\"resume_after_rid\":0,\"prefix_hash\":\"{}\"}}}}",
-            "0".repeat(64)
-        );
-        let raw = ndjson_query_body(&server, body.into_bytes());
-        let lines = decode_ndjson(&raw);
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("{\"error\":") && l.contains("not_resumable")));
+        let s = fresh_server();
+        seed_id_name(&s, "rows766_nores", Some("(1, 'a')"));
+        let body = resume_query_body("SELECT COUNT(*) FROM rows766_nores", 1, 0, &"0".repeat(64));
+        let lines = decode_ndjson(&ndjson_query_body(&s, body));
+        assert!(has_ndjson_err(&lines, "not_resumable"));
     }
 
     #[test]
     fn ndjson_lease_outlives_short_jwt_exp_acceptance_criterion_one() {
-        let server = fresh_server();
-        let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig";
-        let request = ndjson_request_with_bearer("SELECT 1 as n", Some(token));
-        let raw = dispatch_streaming(&server, &request);
-        let handle = extract_lease_handle(&raw).expect("end envelope carries handle");
-        let (_head, http_body) = split_response(&raw);
-        let decoded = decode_chunked_body(&http_body);
-        let text = String::from_utf8(decoded).unwrap();
-        let end_line = text.lines().last().unwrap_or("");
-        assert!(
-            end_line.starts_with("{\"end\":"),
-            "stream must close with end envelope despite token expiry: {text}"
-        );
-        assert!(
-            text.lines().any(|l| l.starts_with("{\"row\":")),
-            "row data must still flow when bearer credential is expired: {text}"
-        );
-        let audit = read_audit_log(&server);
-        let close = audit
-            .lines()
-            .find(|l| {
-                l.contains("\"action\":\"stream.closed\"")
-                    && l.contains(&format!("\"lease_handle\":\"{handle}\""))
-            })
-            .expect("close event recorded");
-        assert!(
-            close.contains("\"reason\":\"ok\""),
-            "lease must close cleanly when token expired mid-flight: {close}"
-        );
+        let s = fresh_server();
+        let tok = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig";
+        let raw = dispatch_streaming(&s, &ndjson_request_with_bearer("SELECT 1 as n", Some(tok)));
+        let handle = extract_lease_handle(&raw).unwrap();
+        let lines = decode_ndjson(&raw);
+        assert!(lines.last().unwrap().starts_with("{\"end\":") && !row_lines(&lines).is_empty());
+        let log = read_audit_log(&s);
+        assert!(audit_matches(&log, "stream.closed", &handle)[0].contains("\"reason\":\"ok\""));
     }
 
     #[test]
     fn ndjson_input_stream_emits_open_and_close_audit_events() {
-        let server = fresh_server();
-        ddl(
-            &server,
-            "CREATE TABLE rows767 (id INTEGER PRIMARY KEY, name TEXT)",
-        );
-        let body = concat!(
-            "{\"open\":{\"target\":\"rows767\",\"columns\":[\"id\",\"name\"]}}\n",
-            "{\"row\":{\"id\":1,\"name\":\"alice\"}}\n",
-        );
-        let _ = dispatch_input_stream(&server, body);
-        let log = read_audit_log(&server);
+        let s = fresh_server();
+        seed_id_name(&s, "rows767", None);
+        let body = "{\"open\":{\"target\":\"rows767\",\"columns\":[\"id\",\"name\"]}}\n{\"row\":{\"id\":1,\"name\":\"alice\"}}\n";
+        let _ = dispatch_input_stream(&s, body);
+        let log = read_audit_log(&s);
         assert!(log
             .lines()
             .any(|l| l.contains("\"action\":\"stream.opened\"")));
-        assert!(log.lines().any(|l| {
-            l.contains("\"action\":\"stream.closed\"") && l.contains("\"reason\":\"ok\"")
-        }));
+        assert!(
+            log.lines()
+                .any(|l| l.contains("\"action\":\"stream.closed\"")
+                    && l.contains("\"reason\":\"ok\""))
+        );
     }
 
     struct SecurityEnvGuard {
@@ -6793,342 +4965,169 @@ mod tests {
     impl Drop for SecurityEnvGuard {
         fn drop(&mut self) {
             match self.previous.take() {
-                Some(value) => std::env::set_var(self.name, value),
+                Some(v) => std::env::set_var(self.name, v),
                 None => std::env::remove_var(self.name),
             }
         }
     }
 
-    fn auth_enabled_config() -> crate::auth::AuthConfig {
-        crate::auth::AuthConfig {
+    struct AdminEnvLock {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        _token: SecurityEnvGuard,
+        _token_file: SecurityEnvGuard,
+    }
+
+    fn lock_admin_env() -> AdminEnvLock {
+        AdminEnvLock {
+            _guard: crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            _token: SecurityEnvGuard::unset("RED_ADMIN_TOKEN"),
+            _token_file: SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE"),
+        }
+    }
+
+    fn server_with_users() -> (RedDBServer, Arc<AuthStore>, String, String) {
+        let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             session_ttl_secs: 60,
             require_auth: true,
-            auto_encrypt_storage: false,
-            vault_enabled: false,
-            cert: Default::default(),
-            oauth: Default::default(),
-        }
-    }
-
-    fn server_with_users() -> (
-        RedDBServer,
-        std::sync::Arc<crate::auth::store::AuthStore>,
-        String,
-        String,
-    ) {
-        use crate::auth::Role;
-        let store = std::sync::Arc::new(crate::auth::store::AuthStore::new(auth_enabled_config()));
-        store.create_user("root", "pw", Role::Admin).expect("admin");
-        store.create_user("bob", "pw", Role::Write).expect("writer");
-        let admin_key = store
-            .create_api_key("root", "admin-key", Role::Admin)
-            .expect("admin key")
-            .key;
-        let writer_key = store
-            .create_api_key("bob", "writer-key", Role::Write)
-            .expect("writer key")
-            .key;
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&store));
-        (server, store, admin_key, writer_key)
-    }
-
-    fn authed_request(method: &str, path: &str, body: &str, bearer: Option<&str>) -> HttpRequest {
-        let mut request = request_with(method, path, body.as_bytes().to_vec());
-        if let Some(token) = bearer {
-            request
-                .headers
-                .insert("authorization".to_string(), format!("Bearer {token}"));
-        }
-        request
+            ..AuthConfig::default()
+        }));
+        let ak = api_key(&store, None, "root", Role::Admin);
+        let wk = api_key(&store, None, "bob", Role::Write);
+        (
+            RedDBServer::new(RedDBRuntime::mem()).with_auth(Arc::clone(&store)),
+            store,
+            ak,
+            wk,
+        )
     }
 
     #[test]
     fn admin_routes_require_an_admin_bearer_when_no_admin_token_is_configured() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, _store, admin_key, writer_key) = server_with_users();
+        let _env = lock_admin_env();
+        let (s, _, ak, wk) = server_with_users();
         assert_eq!(
-            server
-                .route(authed_request("POST", "/admin/readonly", "{}", None))
-                .status,
+            RouteClient(&s, "").raw_st("POST", "/admin/readonly", "{}"),
             401
         );
         assert_eq!(
-            server
-                .route(authed_request(
-                    "POST",
-                    "/admin/readonly",
-                    "{}",
-                    Some(&writer_key)
-                ))
-                .status,
+            RouteClient(&s, &wk).raw_st("POST", "/admin/readonly", "{}"),
             401
         );
         assert_ne!(
-            server
-                .route(authed_request(
-                    "POST",
-                    "/admin/readonly",
-                    "{}",
-                    Some(&admin_key)
-                ))
-                .status,
+            RouteClient(&s, &ak).raw_st("POST", "/admin/readonly", "{}"),
             401
         );
     }
 
     #[test]
     fn b119_tenant_admin_cannot_run_instance_admin_routes_over_http() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, store, platform_admin, tenant_writer) = server_with_users();
-        store
-            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
-            .expect("tenant admin");
-        let tenant_admin = store
-            .create_api_key_in_tenant(
-                Some("acme"),
-                "tenant_admin",
-                "b119",
-                crate::auth::Role::Admin,
-            )
-            .expect("tenant admin key")
-            .key;
-        store
-            .put_policy(
-                crate::auth::policies::Policy::from_json_str(
-                    r#"{"id":"b119-other-tenant","version":1,"tenant":"widgets","statements":[{"effect":"allow","actions":["select"],"resources":["*"]}]}"#,
-                )
-                .expect("other tenant policy"),
-            )
-            .expect("store other tenant policy");
-
-        for (token, expected) in [
-            (None, 401),
-            (Some(tenant_writer.as_str()), 401),
-            (Some(tenant_admin.as_str()), 403),
-        ] {
-            assert_eq!(
-                b108_http(
-                    &server,
-                    token,
-                    "POST",
-                    "/admin/readonly",
-                    r#"{"enabled":true}"#
-                )
-                .0,
-                expected
-            );
-        }
-        assert!(!server.runtime().write_gate().is_read_only());
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&tenant_admin),
-                "POST",
-                "/v1/admin/readonly",
-                r#"{"enabled":true}"#,
-            )
-            .0,
-            403
+        let _env = lock_admin_env();
+        let (s, store, pa_k, tw_k) = server_with_users();
+        let ta_k = api_key(&store, Some("acme"), "tenant_admin", Role::Admin);
+        let pol = policy_json(
+            "b119-other-tenant",
+            Some("widgets"),
+            "allow",
+            r#""select""#,
+            r#""*""#,
         );
-        assert_eq!(
-            b108_http(&server, Some(&tenant_admin), "GET", "/admin/audit", "").0,
-            403
+        put_policy_json(&store, &pol);
+        let (pa, tw, ta, anon) = (
+            HttpClient::new(&s, &pa_k),
+            HttpClient::new(&s, &tw_k),
+            HttpClient::new(&s, &ta_k),
+            HttpClient::anon(&s),
         );
-        assert_eq!(
-            b108_http(&server, Some(&tenant_admin), "POST", "/admin/shutdown", "").0,
-            403
-        );
-        assert_eq!(
-            b108_http(&server, Some(&platform_admin), "GET", "/admin/audit", "").0,
-            200
-        );
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&platform_admin),
-                "POST",
-                "/admin/readonly",
-                r#"{"enabled":true}"#
-            )
-            .0,
-            200
-        );
-        assert!(server.runtime().write_gate().is_read_only());
-        assert_eq!(
-            b108_http(&server, Some(&tenant_admin), "GET", "/auth/tenants", "").0,
-            200
-        );
-        assert_eq!(
-            b108_http(&server, Some(&tenant_admin), "GET", "/admin/policies", "").0,
-            403
-        );
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&tenant_admin),
-                "GET",
-                "/v1/admin/policies",
-                ""
-            )
-            .0,
-            403
-        );
-        let tenant_policies = b108_http(&server, Some(&tenant_admin), "GET", "/auth/policies", "");
-        assert_eq!(tenant_policies.0, 200);
-        assert!(!tenant_policies.1.contains("b119-other-tenant"));
-        let platform_policies =
-            b108_http(&server, Some(&platform_admin), "GET", "/admin/policies", "");
-        assert_eq!(platform_policies.0, 200);
-        assert!(platform_policies.1.contains("b119-other-tenant"));
+        let ro = r#"{"enabled":true}"#;
+        assert_eq!(anon.post_st("/admin/readonly", ro), 401);
+        assert_eq!(tw.post_st("/admin/readonly", ro), 401);
+        assert_eq!(ta.post_st("/admin/readonly", ro), 403);
+        assert!(!s.runtime().write_gate().is_read_only());
+        assert_eq!(ta.post_st("/v1/admin/readonly", ro), 403);
+        assert_eq!(ta.get_st("/admin/audit"), 403);
+        assert_eq!(ta.post_st("/admin/shutdown", ""), 403);
+        assert_eq!(pa.get_st("/admin/audit"), 200);
+        assert_eq!(pa.post_st("/admin/readonly", ro), 200);
+        assert!(s.runtime().write_gate().is_read_only());
+        assert_eq!(ta.get_st("/auth/tenants"), 200);
+        assert_eq!(ta.get_st("/admin/policies"), 403);
+        assert_eq!(ta.get_st("/v1/admin/policies"), 403);
+        let tp = ta.get("/auth/policies");
+        assert!(tp.0 == 200 && !tp.1.contains("b119-other-tenant"));
+        let pp = pa.get("/admin/policies");
+        assert!(pp.0 == 200 && pp.1.contains("b119-other-tenant"));
     }
 
     #[test]
     fn b119_operator_secret_and_auth_disabled_controls_over_http() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, store, _, _) = server_with_users();
-        store
-            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
-            .expect("");
-        let tenant_admin = store
-            .create_api_key_in_tenant(
-                Some("acme"),
-                "tenant_admin",
-                "b119",
-                crate::auth::Role::Admin,
-            )
-            .expect("")
-            .key;
-
-        let no_auth = RedDBServer::new(RedDBRuntime::mem());
+        let _env = lock_admin_env();
+        let (s, store, _, _) = server_with_users();
+        let ta_k = api_key(&store, Some("acme"), "tenant_admin", Role::Admin);
+        let (ta, op) = (
+            HttpClient::new(&s, &ta_k),
+            HttpClient::new(&s, "b119-operator-secret"),
+        );
+        let open = fresh_server();
         assert_eq!(
-            b108_http(&no_auth, None, "POST", "/admin/readonly", "{}").0,
+            HttpClient::anon(&open).post_st("/admin/readonly", "{}"),
             200
         );
-
         std::env::set_var("RED_ADMIN_TOKEN", "b119-operator-secret");
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&tenant_admin),
-                "POST",
-                "/admin/readonly",
-                "{}"
-            )
-            .0,
-            401
-        );
-        assert_eq!(
-            b108_http(
-                &server,
-                Some("b119-operator-secret"),
-                "POST",
-                "/admin/readonly",
-                "{}"
-            )
-            .0,
-            200
-        );
-        assert_eq!(
-            b108_http(
-                &server,
-                Some("b119-operator-secret"),
-                "GET",
-                "/admin/policies",
-                ""
-            )
-            .0,
-            200
-        );
+        assert_eq!(ta.post_st("/admin/readonly", "{}"), 401);
+        assert_eq!(op.post_st("/admin/readonly", "{}"), 200);
+        assert_eq!(op.get_st("/admin/policies"), 200);
     }
 
     #[test]
     fn the_metrics_address_serves_only_metrics_and_health() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let main = RedDBServer::new(runtime.clone());
+        let _env = lock_admin_env();
+        let rt = RedDBRuntime::mem();
+        let main_s = RedDBServer::new(rt.clone());
+        let main = RouteClient(&main_s, "");
         let metrics = RedDBServer::with_options(
-            runtime,
+            rt,
             crate::server::ServerOptions {
-                surface: crate::server::ServerSurface::MetricsOnly,
+                surface: ServerSurface::MetricsOnly,
                 ..Default::default()
             },
         );
-        let status = |server: &RedDBServer, method: &str, path: &str| {
-            server.route(authed_request(method, path, "", None)).status
-        };
+        let mc = RouteClient(&metrics, "");
         for name in ["query", "query_range", "write"] {
-            for path in [
+            for p in [
                 format!("/api/v1/{name}"),
                 format!("/prometheus/api/v1/{name}"),
             ] {
-                for method in ["GET", "POST", "PUT", "DELETE"] {
-                    assert_eq!(status(&metrics, method, &path), 404, "{method} {path}");
+                for m in ["GET", "POST", "PUT", "DELETE"] {
+                    assert_eq!(mc.raw(m, &p, "").status, 404);
                 }
-                let answer = main.route(authed_request("POST", &path, "", None));
-                let answer = String::from_utf8_lossy(&answer.body).into_owned();
-                assert!(
-                    !answer.contains("on this listener"),
-                    "main: {path}: {answer}"
-                );
+                assert!(!rtext(&main.raw("POST", &p, "")).contains("on this listener"));
             }
         }
-        for path in ["/metrics", "/v1/ops/metrics", "/health/live"] {
-            assert_eq!(status(&metrics, "GET", path), 200, "{path}");
+        for p in ["/metrics", "/v1/ops/metrics", "/health/live"] {
+            assert_eq!(mc.raw("GET", p, "").status, 200);
         }
-        let catalog = crate::server::routes::discovered_route_catalog();
-        let mut open: Vec<&str> = catalog
+        let open = crate::server::routes::discovered_route_catalog()
             .routes()
-            .filter(|spec| {
-                spec.surfaces
-                    .contains(&route_catalog::ListenerSurface::Metrics)
-            })
-            .map(|spec| spec.pattern)
-            .filter(|path| {
-                *path != "/metrics" && !path.starts_with("/health") && !path.starts_with("/ready")
-            })
-            .collect();
-        open.sort_unstable();
-        assert!(open.is_empty(), "{open:?}");
+            .filter(|sp| sp.surfaces.contains(&ListenerSurface::Metrics))
+            .map(|sp| sp.pattern)
+            .any(|p| p != "/metrics" && !p.starts_with("/health") && !p.starts_with("/ready"));
+        assert!(!open);
     }
 
     #[test]
     fn the_admin_token_opens_metrics_status_and_audit_beside_policies() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, store, platform_admin, writer) = server_with_users();
-        let allow_root = crate::auth::policies::Policy::from_json_str(
-            r#"{"id":"b707-root","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
-        )
-        .expect("");
-        store.put_policy(allow_root).expect("");
-        store
-            .attach_policy(
-                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("root")),
-                "b707-root",
-            )
-            .expect("");
-        let status = |token: Option<&str>, path: &str| b108_http(&server, token, "GET", path, "").0;
+        let _env = lock_admin_env();
+        let (s, store, pa_k, wk) = server_with_users();
+        grant_all(&store, None, "root", "b707-root");
+        let (pa, wtr, anon, op) = (
+            HttpClient::new(&s, &pa_k),
+            HttpClient::new(&s, &wk),
+            HttpClient::anon(&s),
+            HttpClient::new(&s, "b707-operator-secret"),
+        );
         let admin_paths = [
             "/metrics",
             "/v1/ops/metrics",
@@ -7136,226 +5135,101 @@ mod tests {
             "/admin/audit",
             "/admin/blob_cache/stats",
         ];
-        for path in admin_paths {
-            assert_eq!(status(Some(&platform_admin), path), 200);
-            assert!(matches!(status(Some(&writer), path), 401 | 403));
-            assert_eq!(status(None, path), 401);
+        for p in admin_paths {
+            assert!(
+                pa.get(p).0 == 200 && matches!(wtr.get(p).0, 401 | 403) && anon.get(p).0 == 401
+            );
         }
-
         std::env::set_var("RED_ADMIN_TOKEN", "b707-operator-secret");
-        for path in admin_paths {
-            assert_eq!(status(Some("b707-operator-secret"), path), 200);
-            for other in [
-                None,
-                Some("b707-operator-secre"),
-                Some(platform_admin.as_str()),
-                Some(writer.as_str()),
-            ] {
-                assert_eq!(status(other, path), 401);
+        let bad_op = HttpClient::new(&s, "b707-operator-secre");
+        for p in admin_paths {
+            assert_eq!(op.get(p).0, 200);
+            for other in [anon, bad_op, pa, wtr] {
+                assert_eq!(other.get(p).0, 401);
             }
         }
-        for path in ["/cluster/status", "/replication/status", "/collections"] {
-            assert_eq!(status(Some("b707-operator-secret"), path), 401);
-            assert_eq!(status(Some(&platform_admin), path), 200);
+        for p in ["/cluster/status", "/replication/status", "/collections"] {
+            assert_eq!((op.get(p).0, pa.get(p).0), (401, 200));
         }
-        assert_eq!(
-            b108_http(
-                &server,
-                Some("b707-operator-secret"),
-                "POST",
-                "/query",
-                r#"{"query":"SELECT 1"}"#
-            )
-            .0,
-            401
-        );
+        assert_eq!(op.post("/query", r#"{"query":"SELECT 1"}"#).0, 401);
     }
 
     #[test]
     fn b119_tenant_admin_cannot_migrate_global_policy_mode_over_http() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, store, platform_admin, _) = server_with_users();
-        store
-            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
-            .expect("tenant admin");
-        let tenant_admin = store
-            .create_api_key_in_tenant(
-                Some("acme"),
-                "tenant_admin",
-                "b119-migrate",
-                crate::auth::Role::Admin,
-            )
-            .expect("tenant admin key")
-            .key;
-        let allow_all = crate::auth::policies::Policy::from_json_str(
-            r#"{"id":"b119-migrate-allow","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
-        )
-        .expect("allow policy");
-        store.put_policy(allow_all).expect("store allow policy");
-        for user in [
-            crate::auth::UserId::platform("root"),
-            crate::auth::UserId::platform("bob"),
-            crate::auth::UserId::from_parts(Some("acme"), "tenant_admin"),
+        let _env = lock_admin_env();
+        let (s, store, pa_k, _) = server_with_users();
+        let ta_k = api_key(&store, Some("acme"), "tenant_admin", Role::Admin);
+        let pid = put_policy_json(
+            &store,
+            &policy_json("b119-migrate-allow", None, "allow", r#""*""#, r#""*""#),
+        );
+        for (t, u) in [
+            (None, "root"),
+            (None, "bob"),
+            (Some("acme"), "tenant_admin"),
         ] {
-            store
-                .attach_policy(
-                    crate::auth::store::PrincipalRef::User(user),
-                    "b119-migrate-allow",
-                )
-                .expect("attach allow policy");
+            attach_to(&store, t, u, &pid);
         }
+        let (pa, ta) = (HttpClient::new(&s, &pa_k), HttpClient::new(&s, &ta_k));
         let before = store.enforcement_mode();
         let body = r#"{"target":"policy_only","dry_run":false}"#;
-
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&tenant_admin),
-                "POST",
-                "/admin/policies/migrate-mode",
-                body,
-            )
-            .0,
-            403
-        );
+        assert_eq!(ta.post("/admin/policies/migrate-mode", body).0, 403);
         assert_eq!(store.enforcement_mode(), before);
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&platform_admin),
-                "POST",
-                "/admin/policies/migrate-mode",
-                body,
-            )
-            .0,
-            200
-        );
-        assert_eq!(
-            store.enforcement_mode(),
-            crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly
-        );
+        assert_eq!(pa.post("/admin/policies/migrate-mode", body).0, 200);
+        assert_eq!(store.enforcement_mode(), PolicyEnforcementMode::PolicyOnly);
     }
 
     #[test]
     fn b119_tenant_admin_cannot_write_global_policy_over_http() {
-        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
-        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-        let (server, store, platform_admin, _) = server_with_users();
-        store
-            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
-            .expect("");
-        let tenant_admin = store
-            .create_api_key_in_tenant(
-                Some("acme"),
-                "tenant_admin",
-                "b119-policy",
-                crate::auth::Role::Admin,
-            )
-            .expect("")
-            .key;
-        let policy = r#"{"id":"b119-global","version":1,"statements":[{"effect":"Allow","actions":["*"],"resources":["*"]}]}"#;
-
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&tenant_admin),
-                "PUT",
-                "/admin/policies/b119-global",
-                policy,
-            )
-            .0,
-            403
+        let _env = lock_admin_env();
+        let (s, store, pa_k, _) = server_with_users();
+        let ta_k = api_key(&store, Some("acme"), "tenant_admin", Role::Admin);
+        let (pa, ta) = (HttpClient::new(&s, &pa_k), HttpClient::new(&s, &ta_k));
+        let pol = policy_json("b119-global", None, "Allow", r#""*""#, r#""*""#);
+        assert!(
+            ta.put("/admin/policies/b119-global", &pol).0 == 403
+                && store.get_policy("b119-global").is_none()
         );
-        assert!(store.get_policy("b119-global").is_none());
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&platform_admin),
-                "PUT",
-                "/admin/policies/b119-global",
-                policy,
-            )
-            .0,
-            200
+        assert!(
+            pa.put("/admin/policies/b119-global", &pol).0 == 200
+                && store.get_policy("b119-global").is_some()
         );
-        assert!(store.get_policy("b119-global").is_some());
     }
 
     #[test]
     fn write_role_user_cannot_mint_an_api_key_for_another_principal() {
-        let (server, store, _admin_key, writer_key) = server_with_users();
-        assert_eq!(
-            server
-                .route(authed_request(
-                    "POST",
-                    "/auth/api-keys",
-                    r#"{"username":"root","name":"pivot","role":"admin"}"#,
-                    Some(&writer_key),
-                ))
-                .status,
-            403,
-            "a write-role principal must not mint keys for another user"
-        );
-        assert_eq!(
-            server
-                .route(authed_request(
-                    "POST",
-                    "/auth/api-keys",
-                    r#"{"username":"bob","name":"self","role":"admin"}"#,
-                    Some(&writer_key),
-                ))
-                .status,
-            403,
-            "an API key must not exceed the caller's own role"
-        );
-        assert_eq!(
-            server
-                .route(authed_request(
-                    "POST",
-                    "/auth/api-keys",
-                    r#"{"username":"bob","name":"ci","role":"read"}"#,
-                    Some(&writer_key),
-                ))
-                .status,
-            201,
-            "self-service key issuance must still work"
-        );
-
+        let (s, store, _, wk) = server_with_users();
+        let wtr = RouteClient(&s, &wk);
+        for (body, expected) in [
+            (r#"{"username":"root","name":"pivot","role":"admin"}"#, 403),
+            (r#"{"username":"bob","name":"self","role":"admin"}"#, 403),
+            (r#"{"username":"bob","name":"ci","role":"read"}"#, 201),
+        ] {
+            assert_eq!(wtr.raw("POST", "/auth/api-keys", body).status, expected);
+        }
         let root_keys = store
             .list_users()
             .iter()
             .find(|u| u.username == "root")
             .map(|u| u.api_keys.len())
             .unwrap_or_default();
-        assert_eq!(root_keys, 1, "root must still own exactly its own key");
+        assert_eq!(root_keys, 1);
     }
 
     #[test]
     fn b258_a_reader_can_query_over_http_and_changes_nothing() {
-        use crate::auth::enforcement_mode::PolicyEnforcementMode;
-        use crate::auth::{policies::Policy, store::PrincipalRef, Role, UserId};
-
         for policies in [false, true] {
-            let (server, store, admin_key, _writer_key) = server_with_users();
-            store.create_user("eve", "pw", Role::Read).expect("");
-            let reader_key = store
-                .create_api_key("eve", "reader-key", Role::Read)
-                .expect("")
-                .key;
-            let send = |key: &str, path: &str, body: crate::json::Value| {
-                let body = crate::json::to_string(&body).expect("");
-                let response = server.route(authed_request("POST", path, &body, Some(key)));
-                let text = String::from_utf8_lossy(&response.body).into_owned();
-                (response.status, text)
+            let (s, store, ak, _) = server_with_users();
+            let rk = api_key(&store, None, "eve", Role::Read);
+            let (adm, rdr) = (RouteClient(&s, &ak), RouteClient(&s, &rk));
+            let query = |c: RouteClient<'_>, sql: &str| {
+                let r = c.raw(
+                    "POST",
+                    "/query",
+                    &crate::json!({ "query": sql }).to_string_compact(),
+                );
+                (r.status, rtext(&r))
             };
-            let query = |key: &str, sql: &str| send(key, "/query", crate::json!({ "query": sql }));
             for sql in [
                 "CREATE TABLE notes (id INTEGER, note TEXT)",
                 "INSERT INTO notes (id, note) VALUES (700001, 'plain')",
@@ -7363,43 +5237,22 @@ mod tests {
                 "CREATE KV keys",
                 "CREATE QUEUE jobs",
             ] {
-                let (status, text) = query(&admin_key, sql);
-                assert_eq!(status, 200);
+                assert_eq!(query(adm, sql).0, 200);
             }
             if policies {
                 store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
-                let policy = r#"{"id":"eve","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:notes"]}]}"#;
-                store
-                    .put_policy(Policy::from_json_str(policy).expect(""))
-                    .expect("");
-                let all = r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#;
-                store
-                    .put_policy(Policy::from_json_str(all).expect(""))
-                    .expect("");
-                for (user, policy) in [("eve", "eve"), ("root", "all")] {
-                    store
-                        .attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
-                        .expect("");
-                }
+                allow_p(&store, "eve", "eve", r#""select""#, r#""table:notes""#);
+                grant_all(&store, None, "root", "all");
             }
-
-            let read = "SELECT id FROM notes";
-            for path in ["/query", "/v1/query"] {
-                let (status, text) = send(&reader_key, path, crate::json!({ "query": read }));
-                assert_eq!(status, 200);
-                assert!(text.contains("700001"));
+            let read_body = r#"{"query":"SELECT id FROM notes"}"#;
+            for p in ["/query", "/v1/query"] {
+                let r = rdr.raw("POST", p, read_body);
+                assert!(r.status == 200 && rtext(&r).contains("700001"));
             }
-            let (status, text) = send(
-                &reader_key,
-                "/query/explain",
-                crate::json!({ "query": read }),
-            );
-            assert_eq!(status, 200);
+            assert_eq!(rdr.raw("POST", "/query/explain", read_body).status, 200);
             if policies {
-                let (status, text) = query(&reader_key, "SELECT id FROM hidden");
-                assert_eq!(status, 403);
+                assert_eq!(query(rdr, "SELECT id FROM hidden").0, 403);
             }
-
             for sql in [
                 "INSERT INTO notes (id, note) VALUES (2, 'x')",
                 "UPDATE notes SET note = 'x'",
@@ -7415,181 +5268,159 @@ mod tests {
                 "CREATE USER mallory WITH PASSWORD 'pw' ROLE admin",
                 "GRANT ALL ON TABLE notes TO eve",
             ] {
-                let (status, text) = query(&reader_key, sql);
-                assert!(status >= 400);
+                assert!(query(rdr, sql).0 >= 400);
             }
-            let row = crate::json!({ "fields": crate::json!({ "id": 3, "note": "x" }) });
-            let (status, _) = send(&reader_key, "/collections/notes/rows", row);
-            assert_eq!(status, 401);
-            let (_, text) = query(&admin_key, "SELECT id, note FROM notes");
-            assert!(text.contains("700001") && text.contains("plain"));
-            let (_, count) = query(&admin_key, "SELECT COUNT(*) AS n FROM notes WHERE id < 9");
-            assert!(count.contains("\"n\":0"));
+            assert_eq!(
+                rdr.raw(
+                    "POST",
+                    "/collections/notes/rows",
+                    r#"{"fields":{"id":3,"note":"x"}}"#
+                )
+                .status,
+                401
+            );
+            let (_, txt) = query(adm, "SELECT id, note FROM notes");
+            assert!(txt.contains("700001") && txt.contains("plain"));
+            assert!(query(adm, "SELECT COUNT(*) AS n FROM notes WHERE id < 9")
+                .1
+                .contains("\"n\":0"));
         }
     }
 
     #[test]
     fn b285_every_user_changes_their_own_password_over_http() {
-        use crate::auth::Role;
-
-        let (server, store, admin_key, writer_key) = server_with_users();
-        store.create_user("eve", "old", Role::Read).expect("reader");
-        store
-            .create_user("ann", "platform", Role::Read)
-            .expect("same name without a tenant");
+        let (s, store, ak, wk) = server_with_users();
+        store.create_user("eve", "old", Role::Read).unwrap();
+        store.create_user("ann", "platform", Role::Read).unwrap();
         store
             .create_user_in_tenant(Some("acme"), "ann", "old", Role::Read)
-            .expect("user of a tenant");
-        let change = |bearer: &str, body: crate::json::Value| {
-            let body = crate::json::to_string(&body).expect("body");
-            let path = "/auth/change-password";
-            server
-                .route(authed_request("POST", path, &body, Some(bearer)))
+            .unwrap();
+        let change = |tok: &str, body: JsonValue| {
+            RouteClient(&s, tok)
+                .raw("POST", "/auth/change-password", &body.to_string_compact())
                 .status
         };
-        let login = |tenant: Option<&str>, name: &str, password: &str| {
-            store.authenticate_in_tenant(tenant, name, password)
-        };
-        let own = |name: &str, old: &str| crate::json!({ "username": name, "old_password": old, "new_password": "new" });
+        let login = |t: Option<&str>, u: &str, pw: &str| store.authenticate_in_tenant(t, u, pw);
+        let own = |u: &str, old: &str| crate::json!({ "username": u, "old_password": old, "new_password": "new" });
 
-        let eve = login(None, "eve", "old").expect("login").token;
-        assert_eq!(change(&eve, own("eve", "wrong")), 400);
-        assert_eq!(change(&eve, own("bob", "pw")), 403);
-        assert_eq!(change(&eve, own("eve", "old")), 200);
+        let eve = login(None, "eve", "old").unwrap().token;
+        assert_eq!(
+            (
+                change(&eve, own("eve", "wrong")),
+                change(&eve, own("bob", "pw")),
+                change(&eve, own("eve", "old"))
+            ),
+            (400, 403, 200)
+        );
         assert!(login(None, "eve", "new").is_ok() && login(None, "eve", "old").is_err());
-        let ann = login(Some("acme"), "ann", "old").expect("login").token;
+
+        let ann = login(Some("acme"), "ann", "old").unwrap().token;
         let mut elsewhere = own("ann", "platform");
-        if let crate::json::Value::Object(fields) = &mut elsewhere {
-            fields.insert("tenant_id".into(), crate::json::Value::Null);
+        if let JsonValue::Object(fields) = &mut elsewhere {
+            fields.insert("tenant_id".into(), JsonValue::Null);
         }
-        assert_eq!(change(&ann, elsewhere), 400);
-        assert_eq!(change(&ann, own("ann", "old")), 200);
-        assert!(login(Some("acme"), "ann", "new").is_ok());
-        assert!(login(None, "ann", "platform").is_ok());
-        assert_eq!(change(&writer_key, own("ann", "platform")), 403);
-        assert_eq!(change(&admin_key, own("ann", "platform")), 200);
+        assert_eq!(
+            (change(&ann, elsewhere), change(&ann, own("ann", "old"))),
+            (400, 200)
+        );
+        assert!(
+            login(Some("acme"), "ann", "new").is_ok() && login(None, "ann", "platform").is_ok()
+        );
+        assert_eq!(
+            (
+                change(&wk, own("ann", "platform")),
+                change(&ak, own("ann", "platform"))
+            ),
+            (403, 200)
+        );
         assert!(login(None, "ann", "new").is_ok());
     }
 
     #[test]
     fn a_new_user_gets_no_result_cached_for_a_deleted_one_with_its_name() {
-        use crate::auth::{policies::Policy, store::PrincipalRef, Role, UserId};
-        let (server, store, admin_key, writer_key) = server_with_users();
+        let (s, store, ak, wk) = server_with_users();
         for sql in [
             "CREATE TABLE pay (id INT, secret TEXT)",
             "INSERT INTO pay (id, secret) VALUES (1, 'CANARY')",
         ] {
-            server.runtime.execute_query(sql).expect(sql);
+            s.runtime.execute_query(sql).expect(sql);
         }
-        for (user, action) in [("bob", "select"), ("root", "user:delete")] {
-            let policy = format!(
-                r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["*"]}}]}}"#
-            );
-            store
-                .put_policy(Policy::from_json_str(&policy).expect(""))
-                .expect("");
-            store
-                .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("");
-        }
-        store
-            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        let read = |key: &str| {
-            let body = r#"{"query":"SELECT secret FROM pay"}"#;
-            let response = server.route(authed_request("POST", "/query", body, Some(key)));
-            String::from_utf8_lossy(&response.body).into_owned()
+        allow_p(&store, "bob", "bob", r#""select""#, r#""*""#);
+        allow_p(&store, "root", "root", r#""user:delete""#, r#""*""#);
+        store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        let read = |k: &str| {
+            rtext(&RouteClient(&s, k).raw(
+                "POST",
+                "/query",
+                r#"{"query":"SELECT secret FROM pay"}"#,
+            ))
         };
         for _ in 0..3 {
-            let seen = read(&writer_key);
-            assert!(seen.contains("CANARY"));
+            assert!(read(&wk).contains("CANARY"));
         }
-
-        let request = authed_request("DELETE", "/auth/users/bob", "", Some(&admin_key));
-        assert_eq!(server.route(request).status, 200);
-        store.create_user("bob", "pw", Role::Write).expect("");
-        let new_key = store
-            .create_api_key("bob", "new-key", Role::Write)
-            .expect("")
-            .key;
-        let seen = read(&new_key);
-        assert!(!seen.contains("CANARY"));
+        assert_eq!(
+            RouteClient(&s, &ak).raw_st("DELETE", "/auth/users/bob", ""),
+            200
+        );
+        let new_key = api_key(&store, None, "bob", Role::Write);
+        assert!(!read(&new_key).contains("CANARY"));
     }
 
     #[test]
     fn unauthenticated_callers_cannot_create_or_delete_principals() {
-        let (server, store, _admin_key, _writer_key) = server_with_users();
-
-        let created = server.route(authed_request(
+        let (s, store, _, _) = server_with_users();
+        let anon = RouteClient(&s, "");
+        let created = anon.raw(
             "POST",
             "/auth/users",
             r#"{"username":"evil","password":"pw","role":"admin"}"#,
-            None,
-        ));
-        assert!(
-            matches!(created.status, 401 | 403),
-            "anonymous principal creation must be refused, got {}",
-            created.status
         );
         assert!(
-            !store.list_users().iter().any(|u| u.username == "evil"),
-            "no principal may be created by an unauthenticated caller"
+            matches!(created.status, 401 | 403)
+                && !store.list_users().iter().any(|u| u.username == "evil")
         );
-
-        let deleted = server.route(authed_request("DELETE", "/auth/users/root", "", None));
+        let deleted = anon.raw("DELETE", "/auth/users/root", "");
         assert!(
-            matches!(deleted.status, 401 | 403),
-            "anonymous principal deletion must be refused, got {}",
-            deleted.status
-        );
-        assert!(
-            store.list_users().iter().any(|u| u.username == "root"),
-            "the admin must survive an unauthenticated delete"
+            matches!(deleted.status, 401 | 403)
+                && store.list_users().iter().any(|u| u.username == "root")
         );
     }
 
     #[test]
     fn b118a_http_x_reddb_read_only_header_enforces_403_and_isolates_rw_sibling() {
-        let runtime = RedDBRuntime::mem();
-        runtime.exec("CREATE TABLE http_b118a (id INTEGER PRIMARY KEY, val TEXT)");
-        runtime.exec("INSERT INTO http_b118a (id, val) VALUES (1, 'seed')");
-        let server = RedDBServer::new(runtime);
-
-        let make_req = |method: &str, path: &str, body: &str, read_only: bool| -> HttpRequest {
-            let mut headers = BTreeMap::new();
-            headers.insert("content-type".to_string(), "application/json".to_string());
-            if read_only {
-                headers.insert("x-reddb-read-only".to_string(), "true".to_string());
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE http_b118a (id INTEGER PRIMARY KEY, val TEXT)");
+        rt.exec("INSERT INTO http_b118a (id, val) VALUES (1, 'seed')");
+        let s = RedDBServer::new(rt);
+        let req_st = |m: &str, p: &str, b: &str, ro: bool| {
+            let mut req = json_req(m, p, b, "");
+            if ro {
+                req.headers
+                    .insert("x-reddb-read-only".into(), "true".into());
             }
-            HttpRequest {
-                method: method.to_string(),
-                path: path.to_string(),
-                query: BTreeMap::new(),
-                headers,
-                body: body.as_bytes().to_vec(),
-            }
+            s.route(req).status
         };
-        let health = server.route(make_req("GET", "/health", "", true));
-        assert_eq!(health.status, 200);
-
-        let select_resp = server.route(make_req(
-            "POST",
-            "/query",
-            r#"{"query":"SELECT id, val FROM http_b118a WHERE id = 1"}"#,
-            true,
-        ));
-        assert_eq!(select_resp.status, 200);
-        for blocked_sql in [
+        assert_eq!(req_st("GET", "/health", "", true), 200);
+        assert_eq!(
+            req_st(
+                "POST",
+                "/query",
+                r#"{"query":"SELECT id, val FROM http_b118a WHERE id = 1"}"#,
+                true
+            ),
+            200
+        );
+        for blocked in [
             "INSERT INTO http_b118a (id, val) VALUES (2, 'blocked')",
             "UPDATE http_b118a SET val = 'mut' WHERE id = 1",
             "DELETE FROM http_b118a WHERE id = 1",
             "CREATE TABLE http_b118a_blocked (id INTEGER PRIMARY KEY)",
             "BEGIN READ WRITE",
         ] {
-            let body = crate::json!({ "query": blocked_sql }).to_string();
-            let resp = server.route(make_req("POST", "/query", &body, true));
-            assert_eq!(resp.status, 403);
+            let body = crate::json!({ "query": blocked }).to_string();
+            assert_eq!(req_st("POST", "/query", &body, true), 403);
         }
-        for (method, path, body) in [
+        for (m, p, b) in [
             (
                 "POST",
                 "/collections/http_b118a/rows",
@@ -7602,93 +5433,60 @@ mod tests {
                 r#"{"value":"blocked"}"#,
             ),
         ] {
-            let resp = server.route(make_req(method, path, body, true));
-            assert_eq!(resp.status, 403);
+            assert_eq!(req_st(m, p, b, true), 403);
         }
-
-        let mut stream_headers = BTreeMap::new();
-        stream_headers.insert(
-            "content-type".to_string(),
-            "application/x-ndjson".to_string(),
-        );
-        stream_headers.insert("x-reddb-read-only".to_string(), "true".to_string());
-        let stream_req = HttpRequest {
-            method: "POST".to_string(),
-            path: "/streams/input".to_string(),
-            query: BTreeMap::new(),
-            headers: stream_headers,
-            body: b"{\"target\":\"http_b118a\"}\n".to_vec(),
-        };
-        let mut raw_stream_resp = Vec::new();
-        assert!(server
-            .try_route_streaming(&stream_req, &mut raw_stream_resp)
-            .expect(""));
-        let raw_text = String::from_utf8_lossy(&raw_stream_resp);
-        assert!(raw_text.starts_with("HTTP/1.1 403"));
-        let rw_resp = server.route(make_req(
-            "POST",
-            "/query",
-            r#"{"query":"INSERT INTO http_b118a (id, val) VALUES (2, 'rw-ok')"}"#,
-            false,
-        ));
-        assert_eq!(rw_resp.status, 200);
-        let count = server.runtime.exec("SELECT COUNT(*) AS n FROM http_b118a");
+        let mut sreq = input_stream_request("{\"target\":\"http_b118a\"}\n");
+        sreq.headers
+            .insert("x-reddb-read-only".into(), "true".into());
+        assert!(String::from_utf8_lossy(&dispatch_streaming(&s, &sreq)).starts_with("HTTP/1.1 403"));
         assert_eq!(
-            count.result.records[0].get("n"),
-            Some(&reddb_types::Value::Integer(2))
+            req_st(
+                "POST",
+                "/query",
+                r#"{"query":"INSERT INTO http_b118a (id, val) VALUES (2, 'rw-ok')"}"#,
+                false
+            ),
+            200
         );
+        let count = s.runtime.exec("SELECT COUNT(*) AS n FROM http_b118a");
+        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(2)));
     }
+}
+
+fn decode_kv_pair(collection: &str, key: &str) -> Option<(String, String)> {
+    let (collection, key) = (collection.trim_matches('/'), key.trim_matches('/'));
+    if collection.is_empty() || key.is_empty() {
+        return None;
+    }
+    Some((
+        percent_decode_path_segment(collection).ok()?,
+        percent_decode_path_segment(key).ok()?,
+    ))
 }
 
 fn collection_kv_invalidate_tags_path(path: &str) -> Option<&str> {
-    let prefix = "/collections/";
-    let trimmed = path.strip_prefix(prefix)?;
-    let collection = trimmed.strip_suffix("/kvs/invalidate_tags")?;
-    let collection = collection.trim_matches('/');
-    if collection.is_empty() {
-        None
-    } else {
-        Some(collection)
-    }
+    let collection = path
+        .strip_prefix("/collections/")?
+        .strip_suffix("/kvs/invalidate_tags")?
+        .trim_matches('/');
+    (!collection.is_empty()).then_some(collection)
 }
 
 fn collection_kv_path(path: &str) -> Option<(String, String)> {
-    let prefix = "/collections/";
-    let trimmed = path.strip_prefix(prefix)?;
-    let (collection, rest) = trimmed.split_once("/kvs/")?;
-    let collection = collection.trim_matches('/');
-    let key = rest.trim_matches('/');
-    if collection.is_empty() || key.is_empty() {
-        None
-    } else {
-        let collection = percent_decode_path_segment(collection).ok()?;
-        let key = percent_decode_path_segment(key).ok()?;
-        Some((collection, key))
-    }
+    let (collection, rest) = path.strip_prefix("/collections/")?.split_once("/kvs/")?;
+    decode_kv_pair(collection, rest)
 }
 
 fn collection_kv_watch_path(path: &str) -> Option<(String, String)> {
-    let prefix = "/collections/";
-    let trimmed = path.strip_prefix(prefix)?;
+    let trimmed = path.strip_prefix("/collections/")?;
     let (collection, rest) = trimmed
         .split_once("/kv/")
         .or_else(|| trimmed.split_once("/kvs/"))?;
-    let key = rest.strip_suffix("/watch")?.trim_matches('/');
-    let collection = collection.trim_matches('/');
-    if collection.is_empty() || key.is_empty() {
-        None
-    } else {
-        let collection = percent_decode_path_segment(collection).ok()?;
-        let key = percent_decode_path_segment(key).ok()?;
-        Some((collection, key))
-    }
+    decode_kv_pair(collection, rest.strip_suffix("/watch")?)
 }
 
-pub(crate) fn content_type_is_ndjson(headers: &BTreeMap<String, String>) -> bool {
-    let Some(raw) = headers.get("content-type") else {
-        return false;
-    };
-    let token = raw
+fn is_ndjson_media_type(part: &str) -> bool {
+    let token = part
         .split(';')
         .next()
         .unwrap_or("")
@@ -7700,51 +5498,32 @@ pub(crate) fn content_type_is_ndjson(headers: &BTreeMap<String, String>) -> bool
     )
 }
 
+pub(crate) fn content_type_is_ndjson(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .get("content-type")
+        .is_some_and(|raw| is_ndjson_media_type(raw))
+}
+
 pub(crate) fn wants_ndjson_response(headers: &BTreeMap<String, String>) -> bool {
-    let Some(raw) = headers.get("accept") else {
-        return false;
-    };
-    raw.split(',').any(|part| {
-        let token = part
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        matches!(
-            token.as_str(),
-            "application/x-ndjson" | "application/ndjson" | "text/ndjson"
-        )
-    })
+    headers
+        .get("accept")
+        .is_some_and(|raw| raw.split(',').any(is_ndjson_media_type))
 }
 
 pub(crate) fn principal_for(headers: &BTreeMap<String, String>) -> String {
-    if let Some(auth) = headers.get("authorization") {
-        if let Some(token) = auth.strip_prefix("Bearer ") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return crate::runtime::quota_bucket::token_caller(trimmed);
-            }
-        }
+    match extract_bearer(headers) {
+        Some(token) => crate::runtime::quota_bucket::token_caller(token),
+        None => crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string(),
     }
-    crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string()
 }
 
-pub(crate) fn stream_capacity_refusal_response(
-    err: &crate::server::output_stream::AcquireError,
-) -> HttpResponse {
-    use crate::json::{Map, Value as JsonValue};
-    use crate::server::output_stream::AcquireError;
-
+pub(crate) fn stream_capacity_refusal_response(err: &AcquireError) -> HttpResponse {
     let mut error_obj = crate::json_map!({
         "code": err.code().to_string(),
         "message": crate::json_field::SerializedJsonField::tainted(&err.message()),
     });
-    match err {
-        AcquireError::GlobalExhausted { limit, current } => {
-            error_obj.insert("limit".to_string(), JsonValue::Number(*limit as f64));
-            error_obj.insert("current".to_string(), JsonValue::Number(*current as f64));
-        }
+    let (limit, current) = match err {
+        AcquireError::GlobalExhausted { limit, current } => (*limit, *current),
         AcquireError::PrincipalExhausted {
             principal,
             limit,
@@ -7754,57 +5533,49 @@ pub(crate) fn stream_capacity_refusal_response(
                 "principal".to_string(),
                 crate::json_field::SerializedJsonField::tainted(principal),
             );
-            error_obj.insert("limit".to_string(), JsonValue::Number(*limit as f64));
-            error_obj.insert("current".to_string(), JsonValue::Number(*current as f64));
+            (*limit, *current)
         }
-    }
-    let mut response = json_response(
-        429,
-        crate::json!({ "ok": false, "error": JsonValue::Object(error_obj) }),
-    );
-    if let Ok(retry_after) =
-        crate::server::header_escape_guard::HeaderEscapeGuard::header_value("1")
-    {
-        response = response.with_header("Retry-After", retry_after);
-    }
-    response
+    };
+    error_obj.insert("limit".to_string(), JsonValue::Number(limit as f64));
+    error_obj.insert("current".to_string(), JsonValue::Number(current as f64));
+    with_retry_after(
+        json_response(
+            429,
+            crate::json!({ "ok": false, "error": JsonValue::Object(error_obj) }),
+        ),
+        1,
+    )
 }
 
 pub(crate) fn principal_inflight_refusal_response(
-    err: &crate::server::http_principal_limiter::PrincipalCapExceeded,
+    err: &PrincipalCapExceeded,
     retry_after_secs: u64,
 ) -> HttpResponse {
-    use crate::json::{Map, Value as JsonValue};
-
     let error_obj = crate::json_map!({
-        "code": crate::server::http_principal_limiter::PRINCIPAL_INFLIGHT_CODE.to_string(),
+        "code": PRINCIPAL_INFLIGHT_CODE.to_string(),
         "message": "per-principal in-flight request cap exceeded",
         "principal": crate::json_field::SerializedJsonField::tainted(&err.principal),
         "limit": err.limit as f64,
         "current": err.current as f64,
     });
-
-    let mut response = json_response(
-        429,
-        crate::json!({
-            "ok": false,
-            "error": JsonValue::Object(error_obj),
-            "retry_after_secs": retry_after_secs as f64,
-        }),
-    );
-    if let Ok(retry_after) = crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
-        &retry_after_secs.to_string(),
-    ) {
-        response = response.with_header("Retry-After", retry_after);
-    }
-    response
+    with_retry_after(
+        json_response(
+            429,
+            crate::json!({
+                "ok": false,
+                "error": JsonValue::Object(error_obj),
+                "retry_after_secs": retry_after_secs as f64,
+            }),
+        ),
+        retry_after_secs,
+    )
 }
 
 fn generic_collection_names(method: &str, path: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Some(matched) = RedDBServer::discovered_route(method, path) {
-        names.extend(matched.params.get("collection").cloned());
-    }
+    let mut names: Vec<String> = RedDBServer::discovered_route(method, path)
+        .and_then(|m| m.params.get("collection").cloned())
+        .into_iter()
+        .collect();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     for (index, window) in segments.windows(2).enumerate() {
         let follows = match window[0] {
@@ -7826,7 +5597,7 @@ fn red_config_collection_guard(method: &str, path: &str, reader: bool) -> Option
     let names = generic_collection_names(method, path);
     if names
         .iter()
-        .any(|name| crate::runtime::impl_kv::is_retired_config_alias(name))
+        .any(|n| crate::runtime::impl_kv::is_retired_config_alias(n))
     {
         return Some(json_error(
             403,
@@ -7835,12 +5606,9 @@ fn red_config_collection_guard(method: &str, path: &str, reader: bool) -> Option
     }
     if !names
         .iter()
-        .any(|name| crate::runtime::impl_kv::is_red_config_name(name))
+        .any(|n| crate::runtime::impl_kv::is_red_config_name(n))
+        || (matches!(method, "GET" | "HEAD") && reader)
     {
-        return None;
-    }
-    let read = matches!(method, "GET" | "HEAD");
-    if read && reader {
         return None;
     }
     Some(json_error(

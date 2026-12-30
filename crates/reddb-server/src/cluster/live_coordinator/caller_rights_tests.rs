@@ -42,11 +42,7 @@ const TABLES: [(&str, &str); 7] = [
 const ROWS: usize = 40;
 
 fn users() -> Arc<AuthStore> {
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     for (tenant, user, denied) in [
         (None, "free", ""),
         (Some("acme"), "ann", ""),

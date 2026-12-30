@@ -9,8 +9,8 @@ use std::task::{Context, Poll};
 use tonic::codegen::{Body, Service, StdError};
 use tonic::server::NamedService;
 
-const REPLICATION_STREAM_ACTION: &str = "cluster:replication:stream";
-const REPLICATION_ACK_ACTION: &str = "cluster:replication:ack";
+const REP_STREAM: &str = "cluster:replication:stream";
+const REP_ACK: &str = "cluster:replication:ack";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GrpcAuthClass {
@@ -28,514 +28,274 @@ struct GrpcCommandBinding {
     auth: GrpcAuthClass,
 }
 
-macro_rules! binding {
-    ($rpc:literal, $command_id:literal, $auth:expr) => {
-        GrpcCommandBinding {
-            rpc: $rpc,
-            command_id: $command_id,
-            auth: $auth,
-        }
-    };
+const fn b(rpc: &'static str, command_id: &'static str, auth: GrpcAuthClass) -> GrpcCommandBinding {
+    GrpcCommandBinding {
+        rpc,
+        command_id,
+        auth,
+    }
 }
 
+use GrpcAuthClass::*;
+
 const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
-    binding!("Health", "ops.health.aggregate", GrpcAuthClass::Open),
-    binding!("Ready", "ops.ready.aggregate", GrpcAuthClass::Open),
-    binding!("Stats", "physical.stats", GrpcAuthClass::Read),
-    binding!("Collections", "collections.list", GrpcAuthClass::Read),
-    binding!("CatalogReadiness", "catalog.readiness", GrpcAuthClass::Read),
-    binding!(
-        "DeploymentProfiles",
-        "ops.deployment.profiles",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "CollectionReadiness",
-        "catalog.collections.readiness",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("Health", "ops.health.aggregate", Open),
+    b("Ready", "ops.ready.aggregate", Open),
+    b("Stats", "physical.stats", Read),
+    b("Collections", "collections.list", Read),
+    b("CatalogReadiness", "catalog.readiness", Read),
+    b("DeploymentProfiles", "ops.deployment.profiles", Read),
+    b("CollectionReadiness", "catalog.collections.readiness", Read),
+    b(
         "CollectionAttention",
         "catalog.collections.readiness_attention",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "CatalogAttentionSummary",
-        "catalog.attention",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "CatalogConsistency",
-        "catalog.consistency",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "ServerlessAttach",
-        "serverless.attach",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "ServerlessWarmup",
-        "serverless.warmup",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "ServerlessReclaim",
-        "serverless.reclaim",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "DeclaredIndexes",
-        "catalog.indexes.declared",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "OperationalIndexes",
-        "catalog.indexes.operational",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "IndexStatuses",
-        "catalog.indexes.status",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "IndexAttention",
-        "catalog.indexes.attention",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("CatalogAttentionSummary", "catalog.attention", Read),
+    b("CatalogConsistency", "catalog.consistency", Read),
+    b("ServerlessAttach", "serverless.attach", Write),
+    b("ServerlessWarmup", "serverless.warmup", Write),
+    b("ServerlessReclaim", "serverless.reclaim", Write),
+    b("DeclaredIndexes", "catalog.indexes.declared", Read),
+    b("OperationalIndexes", "catalog.indexes.operational", Read),
+    b("IndexStatuses", "catalog.indexes.status", Read),
+    b("IndexAttention", "catalog.indexes.attention", Read),
+    b(
         "DeclaredGraphProjections",
         "catalog.graph.projections.declared",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "OperationalGraphProjections",
         "catalog.graph.projections.operational",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "GraphProjectionStatuses",
         "catalog.graph.projections.status",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "GraphProjectionAttention",
         "catalog.graph.projections.attention",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "DeclaredAnalyticsJobs",
         "catalog.analytics_jobs.declared",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "OperationalAnalyticsJobs",
         "catalog.analytics_jobs.operational",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "AnalyticsJobStatuses",
         "catalog.analytics_jobs.status",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "AnalyticsJobAttention",
         "catalog.analytics_jobs.attention",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!("PhysicalMetadata", "physical.metadata", GrpcAuthClass::Read),
-    binding!(
-        "NativeHeader",
-        "physical.native_header",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("PhysicalMetadata", "physical.metadata", Read),
+    b("NativeHeader", "physical.native_header", Read),
+    b(
         "NativeCollectionRoots",
         "physical.native_collection_roots",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "NativeManifestSummary",
-        "physical.native_manifest",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativeRegistrySummary",
-        "physical.native_registry",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativeRecoverySummary",
-        "physical.native_recovery",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativeCatalogSummary",
-        "physical.native_catalog",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("NativeManifestSummary", "physical.native_manifest", Read),
+    b("NativeRegistrySummary", "physical.native_registry", Read),
+    b("NativeRecoverySummary", "physical.native_recovery", Read),
+    b("NativeCatalogSummary", "physical.native_catalog", Read),
+    b(
         "NativeMetadataStateSummary",
         "physical.native_metadata_state",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "PhysicalAuthority",
-        "physical.authority",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativePhysicalState",
-        "physical.native_state",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("PhysicalAuthority", "physical.authority", Read),
+    b("NativePhysicalState", "physical.native_state", Read),
+    b(
         "NativeVectorArtifacts",
         "physical.native_vector_artifacts",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "InspectNativeVectorArtifacts",
         "physical.native_vector_artifacts.inspect",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "InspectNativeVectorArtifact",
         "physical.collections.vector_artifacts.inspect",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "NativeHeaderRepairPolicy",
         "physical.native_header.repair_policy",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "RepairNativeHeader",
-        "physical.native_header.repair",
-        GrpcAuthClass::Write
-    ),
-    binding!(
+    b("RepairNativeHeader", "physical.native_header.repair", Write),
+    b(
         "WarmupNativeVectorArtifacts",
         "physical.native_vector_artifacts.warmup",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "WarmupNativeVectorArtifact",
         "physical.collections.vector_artifacts.warmup",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "RepairNativePhysicalState",
         "physical.native_state.repair",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "RebuildPhysicalMetadata",
         "physical.metadata.rebuild",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!("Manifest", "physical.manifest", GrpcAuthClass::Read),
-    binding!("Roots", "physical.roots", GrpcAuthClass::Read),
-    binding!("Snapshots", "physical.snapshots", GrpcAuthClass::Read),
-    binding!("Exports", "physical.exports", GrpcAuthClass::Read),
-    binding!("Indexes", "physical.indexes", GrpcAuthClass::Read),
-    binding!("SetIndexEnabled", "indexes.action", GrpcAuthClass::Write),
-    binding!("MarkIndexBuilding", "indexes.action", GrpcAuthClass::Write),
-    binding!("MarkIndexReady", "indexes.action", GrpcAuthClass::Write),
-    binding!("FailIndex", "indexes.action", GrpcAuthClass::Write),
-    binding!("MarkIndexStale", "indexes.action", GrpcAuthClass::Write),
-    binding!("WarmupIndex", "indexes.action", GrpcAuthClass::Write),
-    binding!(
-        "RebuildIndexes",
-        "physical.indexes.rebuild",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "GraphProjections",
-        "graph.projections.list",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "SaveGraphProjection",
-        "graph.projections.upsert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "SaveAnalyticsJob",
-        "graph.jobs.upsert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "QueueAnalyticsJob",
-        "graph.jobs.queue",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "StartAnalyticsJob",
-        "graph.jobs.start",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CompleteAnalyticsJob",
-        "graph.jobs.complete",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "MarkAnalyticsJobStale",
-        "graph.jobs.stale",
-        GrpcAuthClass::Write
-    ),
-    binding!("FailAnalyticsJob", "graph.jobs.fail", GrpcAuthClass::Write),
-    binding!(
+    b("Manifest", "physical.manifest", Read),
+    b("Roots", "physical.roots", Read),
+    b("Snapshots", "physical.snapshots", Read),
+    b("Exports", "physical.exports", Read),
+    b("Indexes", "physical.indexes", Read),
+    b("SetIndexEnabled", "indexes.action", Write),
+    b("MarkIndexBuilding", "indexes.action", Write),
+    b("MarkIndexReady", "indexes.action", Write),
+    b("FailIndex", "indexes.action", Write),
+    b("MarkIndexStale", "indexes.action", Write),
+    b("WarmupIndex", "indexes.action", Write),
+    b("RebuildIndexes", "physical.indexes.rebuild", Write),
+    b("GraphProjections", "graph.projections.list", Read),
+    b("SaveGraphProjection", "graph.projections.upsert", Write),
+    b("SaveAnalyticsJob", "graph.jobs.upsert", Write),
+    b("QueueAnalyticsJob", "graph.jobs.queue", Write),
+    b("StartAnalyticsJob", "graph.jobs.start", Write),
+    b("CompleteAnalyticsJob", "graph.jobs.complete", Write),
+    b("MarkAnalyticsJobStale", "graph.jobs.stale", Write),
+    b("FailAnalyticsJob", "graph.jobs.fail", Write),
+    b(
         "MaterializeGraphProjection",
         "graph.projections.materialize",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "MarkGraphProjectionMaterializing",
         "graph.projections.materializing",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
-        "MarkGraphProjectionStale",
-        "graph.projections.stale",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "FailGraphProjection",
-        "graph.projections.fail",
-        GrpcAuthClass::Write
-    ),
-    binding!("AnalyticsJobs", "graph.jobs.list", GrpcAuthClass::Read),
-    binding!("Scan", "collections.scan", GrpcAuthClass::Read),
-    binding!("ExplainQuery", "query.explain", GrpcAuthClass::Read),
-    binding!("Query", "query.execute", GrpcAuthClass::Read),
-    binding!("QueryCausal", "query.execute", GrpcAuthClass::Read),
-    binding!("BatchQuery", "query.execute", GrpcAuthClass::Read),
-    binding!("PrepareQuery", "query.execute", GrpcAuthClass::Read),
-    binding!("ExecutePrepared", "query.execute", GrpcAuthClass::Read),
-    binding!("Search", "query.search", GrpcAuthClass::Read),
-    binding!("TextSearch", "query.text_search", GrpcAuthClass::Read),
-    binding!(
-        "MultimodalSearch",
-        "query.multimodal_search",
-        GrpcAuthClass::Read
-    ),
-    binding!("HybridSearch", "query.hybrid_search", GrpcAuthClass::Read),
-    binding!("ContextSearch", "query.context", GrpcAuthClass::Read),
-    binding!("Similar", "collections.similar", GrpcAuthClass::Read),
-    binding!("IvfSearch", "collections.ivf.search", GrpcAuthClass::Read),
-    binding!(
-        "GraphNeighborhood",
-        "graph.neighborhood",
-        GrpcAuthClass::Read
-    ),
-    binding!("GraphTraverse", "graph.traverse", GrpcAuthClass::Read),
-    binding!(
-        "GraphShortestPath",
-        "graph.shortest_path",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphComponents",
-        "graph.analytics.components",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphCentrality",
-        "graph.analytics.centrality",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphCommunity",
-        "graph.analytics.community",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphClustering",
-        "graph.analytics.clustering",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("MarkGraphProjectionStale", "graph.projections.stale", Write),
+    b("FailGraphProjection", "graph.projections.fail", Write),
+    b("AnalyticsJobs", "graph.jobs.list", Read),
+    b("Scan", "collections.scan", Read),
+    b("ExplainQuery", "query.explain", Read),
+    b("Query", "query.execute", Read),
+    b("QueryCausal", "query.execute", Read),
+    b("BatchQuery", "query.execute", Read),
+    b("PrepareQuery", "query.execute", Read),
+    b("ExecutePrepared", "query.execute", Read),
+    b("Search", "query.search", Read),
+    b("TextSearch", "query.text_search", Read),
+    b("MultimodalSearch", "query.multimodal_search", Read),
+    b("HybridSearch", "query.hybrid_search", Read),
+    b("ContextSearch", "query.context", Read),
+    b("Similar", "collections.similar", Read),
+    b("IvfSearch", "collections.ivf.search", Read),
+    b("GraphNeighborhood", "graph.neighborhood", Read),
+    b("GraphTraverse", "graph.traverse", Read),
+    b("GraphShortestPath", "graph.shortest_path", Read),
+    b("GraphComponents", "graph.analytics.components", Read),
+    b("GraphCentrality", "graph.analytics.centrality", Read),
+    b("GraphCommunity", "graph.analytics.community", Read),
+    b("GraphClustering", "graph.analytics.clustering", Read),
+    b(
         "GraphPersonalizedPagerank",
         "graph.analytics.pagerank_personalized",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!("GraphHits", "graph.analytics.hits", GrpcAuthClass::Read),
-    binding!("GraphCycles", "graph.analytics.cycles", GrpcAuthClass::Read),
-    binding!(
+    b("GraphHits", "graph.analytics.hits", Read),
+    b("GraphCycles", "graph.analytics.cycles", Read),
+    b(
         "GraphTopologicalSort",
         "graph.analytics.topological_sort",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!("CreateRow", "collections.rows.create", GrpcAuthClass::Write),
-    binding!(
-        "CreateRowTyped",
-        "collections.rows.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateNode",
-        "collections.nodes.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateEdge",
-        "collections.edges.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateVector",
-        "collections.vectors.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateDocument",
-        "collections.documents.create",
-        GrpcAuthClass::Write
-    ),
-    binding!("CreateKv", "kv.dynamic.kv", GrpcAuthClass::Write),
-    binding!("KvWatch", "collections.entities.get", GrpcAuthClass::Read),
-    binding!(
-        "BulkCreateRows",
-        "collections.bulk.rows",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkInsertBinary",
-        "collections.batch.insert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BatchInsert",
-        "collections.batch.insert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateNodes",
-        "collections.bulk.nodes",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateEdges",
-        "collections.bulk.edges",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateVectors",
-        "collections.bulk.vectors",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateDocuments",
-        "collections.bulk.documents",
-        GrpcAuthClass::Write
-    ),
-    binding!("Ask", "ai.ask", GrpcAuthClass::Read),
-    binding!("AskStream", "ai.ask", GrpcAuthClass::Read),
-    binding!("Embeddings", "ai.embeddings", GrpcAuthClass::Write),
-    binding!("AiPrompt", "ai.prompt", GrpcAuthClass::Write),
-    binding!("AiCredentials", "ai.credentials", GrpcAuthClass::Write),
-    binding!(
-        "PatchEntity",
-        "collections.entities.patch",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateSnapshot",
-        "physical.snapshot.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateExport",
-        "physical.export.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "ApplyRetention",
-        "physical.retention.apply",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "DeleteEntity",
-        "collections.entities.delete",
-        GrpcAuthClass::Write
-    ),
-    binding!("Checkpoint", "physical.checkpoint", GrpcAuthClass::Write),
-    binding!("Topology", "client.topology", GrpcAuthClass::Open),
-    binding!(
+    b("CreateRow", "collections.rows.create", Write),
+    b("CreateRowTyped", "collections.rows.create", Write),
+    b("CreateNode", "collections.nodes.create", Write),
+    b("CreateEdge", "collections.edges.create", Write),
+    b("CreateVector", "collections.vectors.create", Write),
+    b("CreateDocument", "collections.documents.create", Write),
+    b("CreateKv", "kv.dynamic.kv", Write),
+    b("KvWatch", "collections.entities.get", Read),
+    b("BulkCreateRows", "collections.bulk.rows", Write),
+    b("BulkInsertBinary", "collections.batch.insert", Write),
+    b("BatchInsert", "collections.batch.insert", Write),
+    b("BulkCreateNodes", "collections.bulk.nodes", Write),
+    b("BulkCreateEdges", "collections.bulk.edges", Write),
+    b("BulkCreateVectors", "collections.bulk.vectors", Write),
+    b("BulkCreateDocuments", "collections.bulk.documents", Write),
+    b("Ask", "ai.ask", Read),
+    b("AskStream", "ai.ask", Read),
+    b("Embeddings", "ai.embeddings", Write),
+    b("AiPrompt", "ai.prompt", Write),
+    b("AiCredentials", "ai.credentials", Write),
+    b("PatchEntity", "collections.entities.patch", Write),
+    b("CreateSnapshot", "physical.snapshot.create", Write),
+    b("CreateExport", "physical.export.create", Write),
+    b("ApplyRetention", "physical.retention.apply", Write),
+    b("DeleteEntity", "collections.entities.delete", Write),
+    b("Checkpoint", "physical.checkpoint", Write),
+    b("Topology", "client.topology", Open),
+    b(
         "ExchangeReplicaVolumes",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
-        "ReplicationStatus",
-        "ops.replication.status",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("ReplicationStatus", "ops.replication.status", Read),
+    b(
         "StreamWalRecords",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
+    b(
         "StreamWalBidi",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
+    b(
         "PullWalRecords",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
+    b(
         "ReplicationSnapshot",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
-        "SubmitAskSideEffects",
-        "ai.ask",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
-    ),
-    binding!(
+    b("SubmitAskSideEffects", "ai.ask", Replication(REP_STREAM)),
+    b(
         "AckReplicaLsn",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_ACK_ACTION)
+        Replication(REP_ACK),
     ),
-    binding!(
-        "CreateCollection",
-        "collections.create",
-        GrpcAuthClass::Write
-    ),
-    binding!("DropCollection", "collections.drop", GrpcAuthClass::Admin),
-    binding!(
-        "DescribeCollection",
-        "collections.schema",
-        GrpcAuthClass::Read
-    ),
-    binding!("AuthBootstrap", "auth.bootstrap", GrpcAuthClass::Open),
-    binding!("AuthLogin", "auth.login", GrpcAuthClass::Open),
-    binding!("AuthCreateUser", "auth.users.create", GrpcAuthClass::Admin),
-    binding!("AuthDeleteUser", "auth.users.delete", GrpcAuthClass::Admin),
-    binding!("AuthListUsers", "auth.users.list", GrpcAuthClass::Admin),
-    binding!(
-        "AuthCreateApiKey",
-        "auth.api_keys.create",
-        GrpcAuthClass::Admin
-    ),
-    binding!(
-        "AuthRevokeApiKey",
-        "auth.api_keys.delete",
-        GrpcAuthClass::Admin
-    ),
-    binding!(
-        "AuthChangePassword",
-        "auth.change_password",
-        GrpcAuthClass::Open
-    ),
-    binding!("AuthWhoAmI", "auth.whoami", GrpcAuthClass::Open),
+    b("CreateCollection", "collections.create", Write),
+    b("DropCollection", "collections.drop", Admin),
+    b("DescribeCollection", "collections.schema", Read),
+    b("AuthBootstrap", "auth.bootstrap", Open),
+    b("AuthLogin", "auth.login", Open),
+    b("AuthCreateUser", "auth.users.create", Admin),
+    b("AuthDeleteUser", "auth.users.delete", Admin),
+    b("AuthListUsers", "auth.users.list", Admin),
+    b("AuthCreateApiKey", "auth.api_keys.create", Admin),
+    b("AuthRevokeApiKey", "auth.api_keys.delete", Admin),
+    b("AuthChangePassword", "auth.change_password", Open),
+    b("AuthWhoAmI", "auth.whoami", Open),
 ];
 
 #[derive(Clone, Debug)]
@@ -754,7 +514,7 @@ pub(super) fn principal_can_ack_replication(
     auth_store: &AuthStore,
     principal: &crate::auth::UserId,
 ) -> bool {
-    auth_store.may_replicate(principal, REPLICATION_ACK_ACTION)
+    auth_store.may_replicate(principal, REP_ACK)
 }
 
 fn authorize_replication_capability(
@@ -1206,11 +966,7 @@ mod tests {
         fn new() -> Self {
             let runtime =
                 RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
-            let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
-                enabled: true,
-                require_auth: true,
-                ..crate::auth::AuthConfig::default()
-            }));
+            let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::strict()));
             auth_store.create_user("reader", "p", Role::Read).expect("");
             auth_store
                 .create_user("writer", "p", Role::Write)
@@ -1558,14 +1314,9 @@ mod tests {
             &harness.grpc.auth_store,
             "reader",
             "p_stream_only",
-            REPLICATION_STREAM_ACTION,
+            REP_STREAM,
         );
-        install_replication_policy(
-            &harness.grpc.auth_store,
-            "writer",
-            "p_ack_only",
-            REPLICATION_ACK_ACTION,
-        );
+        install_replication_policy(&harness.grpc.auth_store, "writer", "p_ack_only", REP_ACK);
 
         for rpc in [
             "ExchangeReplicaVolumes",
@@ -1646,11 +1397,7 @@ mod tests {
         let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         let grpc = GrpcRuntime {
             runtime,
-            auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..crate::auth::AuthConfig::default()
-            })),
+            auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig::default())),
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
         };

@@ -167,11 +167,7 @@ mod b164_tests {
         }
         runtime.checkpoint().expect("");
 
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         auth.create_user("root", "pw", Role::Admin).expect("");
         auth.create_user("limited", "pw", Role::Write).expect("");
         for (user, statements) in [
@@ -253,11 +249,7 @@ mod b164_tests {
     fn tenant_view_scenario() {
         let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         auth.put_policy(
             Policy::from_json_str(
                 r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,

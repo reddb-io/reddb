@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use reddb::runtime::mvcc::{
     clear_current_connection_id, clear_current_tenant, set_current_connection_id,
@@ -7,7 +8,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    let result = rt.execute_query(sql).unwrap();
+    let result = rt.exec(sql);
     result.result.records.len()
 }
 

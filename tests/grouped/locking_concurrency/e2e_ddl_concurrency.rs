@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -47,7 +48,7 @@ fn ddl_on_one_collection_does_not_block_writes_on_another() {
         handles.push(thread::spawn(move || {
             for i in 0..50 {
                 let sql = format!("INSERT INTO w{t} (id) VALUES ({i})");
-                r.execute_query(&sql).unwrap();
+                r.exec(&sql);
             }
         }));
     }
@@ -58,7 +59,7 @@ fn ddl_on_one_collection_does_not_block_writes_on_another() {
     assert!(elapsed < std::time::Duration::from_secs(60));
 
     for t in 0..5 {
-        let r = rt.execute_query(&format!("SELECT * FROM w{t}")).unwrap();
+        let r = rt.exec(&format!("SELECT * FROM w{t}"));
         assert_eq!(r.result.records.len(), 50);
     }
 }
@@ -201,7 +202,7 @@ fn a_transaction_with_changed_rows_finishes_while_ddl_waits() {
         .recv_timeout(Duration::from_secs(20))
         .expect("")
         .expect("");
-    let rows = rt.execute_query("SELECT * FROM t").expect("");
+    let rows = rt.exec("SELECT * FROM t");
     assert_eq!(rows.result.records.len(), 3);
 }
 

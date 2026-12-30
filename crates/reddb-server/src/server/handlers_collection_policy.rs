@@ -143,11 +143,7 @@ mod b155_tests {
 
     #[test]
     fn b155_http_gate_honors_a_denial_under_either_collection_name() {
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         let server = RedDBServer::new(RedDBRuntime::mem()).with_auth(Arc::clone(&auth));
         for kind in ["table", "collection"] {
             let policy = format!(
@@ -172,11 +168,7 @@ mod b155_tests {
 
     #[test]
     fn b290_a_grant_counts_for_the_requests_on_a_collection() {
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let runtime = RedDBRuntime::mem();
         runtime.set_auth_store(Arc::clone(&auth));

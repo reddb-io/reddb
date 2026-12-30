@@ -2571,11 +2571,7 @@ mod tests {
         let (runtime, count) = crate::ai::tests::runtime_with_counting_embeddings();
         runtime.exec("CREATE TABLE notes (id INT, body TEXT)");
         runtime.exec("INSERT INTO notes (id, body) VALUES (1, 'one')");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         let mut users = Vec::new();
         for (tenant, name, denied) in [
             (None, "banned", NO_VENICE),

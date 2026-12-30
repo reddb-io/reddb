@@ -180,11 +180,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn authed_server() -> (RedDBServer, String, String, String) {
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         let rt = RedDBRuntime::memory_only().expect("");
         let server = RedDBServer::new(rt).with_auth(Arc::clone(&store));
         store.create_user("reader", "pw", Role::Read).unwrap();

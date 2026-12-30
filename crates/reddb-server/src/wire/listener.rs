@@ -1285,11 +1285,7 @@ mod tests {
             runtime.execute_query(statement).expect(statement);
         }
 
-        let auth = std::sync::Arc::new(AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..Default::default()
-        }));
+        let auth = std::sync::Arc::new(AuthStore::new(crate::auth::AuthConfig::strict()));
         const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         const NOT_THE_NOTE: &str =
             r#"{"effect":"deny","actions":["select"],"resources":["column:narrow.note"]}"#;

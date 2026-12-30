@@ -836,11 +836,7 @@ mod b146_tests {
             "CREATE TREE org IN b146_tree ROOT LABEL company MAX_CHILDREN 4",
         );
 
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (name, role) in [
             ("denied", Role::Write),
             ("nopolicy", Role::Write),

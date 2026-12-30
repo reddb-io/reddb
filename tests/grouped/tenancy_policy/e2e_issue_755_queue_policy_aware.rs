@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{as_user, attach_alice_policy};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
@@ -25,7 +26,7 @@ fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> Strin
 
 fn setup_queue(rt: &RedDBRuntime, queue: &str) {
     as_user("admin", Role::Admin, || {
-        rt.execute_query(&format!("CREATE QUEUE {queue}")).unwrap();
+        rt.exec(&format!("CREATE QUEUE {queue}"));
     });
 }
 
@@ -93,7 +94,7 @@ fn peek_allowed_with_queue_peek_grant() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     as_user("admin", Role::Admin, || {
-        rt.execute_query("QUEUE PUSH jobs 'work'").unwrap();
+        rt.exec("QUEUE PUSH jobs 'work'");
     });
     attach_alice_policy(
         &store,
@@ -112,7 +113,7 @@ fn typed_queue_select_succeeds_with_queue_peek_grant() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     as_user("admin", Role::Admin, || {
-        rt.execute_query("QUEUE PUSH jobs 'work'").unwrap();
+        rt.exec("QUEUE PUSH jobs 'work'");
     });
     attach_alice_policy(
         &store,
@@ -132,7 +133,7 @@ fn read_pop_denied_without_queue_read_grant() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     as_user("admin", Role::Admin, || {
-        rt.execute_query("QUEUE PUSH jobs 'work'").unwrap();
+        rt.exec("QUEUE PUSH jobs 'work'");
     });
     attach_alice_policy(
         &store,
@@ -154,8 +155,8 @@ fn ack_and_nack_are_independently_grantable() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     as_user("admin", Role::Admin, || {
-        rt.execute_query("QUEUE PUSH jobs 'a'").unwrap();
-        rt.execute_query("QUEUE PUSH jobs 'b'").unwrap();
+        rt.exec("QUEUE PUSH jobs 'a'");
+        rt.exec("QUEUE PUSH jobs 'b'");
     });
     attach_alice_policy(
         &store,
@@ -230,7 +231,7 @@ fn a_move_needs_the_right_to_push_into_the_target() {
     setup_queue(&rt, "jobs");
     setup_queue(&rt, "other");
     as_user("admin", Role::Admin, || {
-        rt.execute_query("QUEUE PUSH jobs 'a'").unwrap();
+        rt.exec("QUEUE PUSH jobs 'a'");
     });
     attach_alice_policy(
         &store,
@@ -322,8 +323,8 @@ fn queue_wildcard_grants_every_operation() {
     );
 
     as_user("alice", Role::Write, || {
-        rt.execute_query("QUEUE PUSH jobs 'a'").unwrap();
-        rt.execute_query("QUEUE PEEK jobs").unwrap();
-        rt.execute_query("QUEUE PURGE jobs").unwrap();
+        rt.exec("QUEUE PUSH jobs 'a'");
+        rt.exec("QUEUE PEEK jobs");
+        rt.exec("QUEUE PURGE jobs");
     });
 }

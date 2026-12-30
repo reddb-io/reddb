@@ -859,11 +859,9 @@ mod grpc_query_value_tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b172_grpc_policies_use_the_socket_address() {
-        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..crate::auth::AuthConfig::default()
-        }));
+        let auth = Arc::new(crate::auth::AuthStore::new(
+            crate::auth::AuthConfig::strict(),
+        ));
         let runtime = crate::runtime::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
@@ -1336,11 +1334,7 @@ mod grpc_query_value_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary().with_term(6)),
         )
         .expect("");
-        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..crate::auth::AuthConfig::default()
-        }));
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::strict()));
         let bootstrap = auth_store.bootstrap("replica", "secret").expect("");
         let policy = crate::auth::policies::Policy::from_json_str(
             r#"{

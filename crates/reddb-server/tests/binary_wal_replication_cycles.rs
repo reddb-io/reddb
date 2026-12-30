@@ -331,11 +331,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     primary.exec("CREATE TABLE cycle_items (id TEXT, value INTEGER)");
     primary.exec("INSERT INTO cycle_items (id, value) VALUES ('before', 1)");
 
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     store
         .create_user(REPLICA_ID, "test-password", Role::Read)
         .expect("");

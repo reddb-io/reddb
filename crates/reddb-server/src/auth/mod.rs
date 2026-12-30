@@ -175,6 +175,16 @@ pub struct AuthConfig {
     pub oauth: OAuthConfig,
 }
 
+impl AuthConfig {
+    pub fn strict() -> Self {
+        Self {
+            enabled: true,
+            require_auth: true,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {

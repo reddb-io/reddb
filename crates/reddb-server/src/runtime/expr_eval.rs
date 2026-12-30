@@ -2901,11 +2901,7 @@ mod kv_function_tests {
         rt.exec("CREATE KV items");
         rt.exec("KV PUT items.fresh = 'visible'");
         assert_eq!(select(&rt, NEW), Value::text("visible"));
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         auth.create_user("reader", "pw", Role::Write).unwrap();
         let policy = r#"{"id":"scoped","version":1,"statements":[
             {"effect":"allow","actions":["*"],"resources":["*"]},

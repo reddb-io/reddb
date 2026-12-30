@@ -2297,11 +2297,7 @@ mod tests {
                 bind_addr: address.to_string(),
                 tls: None,
             },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
+            Arc::new(AuthStore::new(AuthConfig::default())),
         );
         let task = tokio::spawn(async move {
             server.serve_on(listener).await.expect("");
@@ -2451,11 +2447,7 @@ mod tests {
                 bind_addr: address.to_string(),
                 tls: None,
             },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
+            Arc::new(AuthStore::new(AuthConfig::default())),
         );
         let io = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

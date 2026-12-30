@@ -54,11 +54,7 @@ impl Server {
         for sql in SETUP {
             runtime.execute_query(sql).expect(sql);
         }
-        let users = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let users = Arc::new(AuthStore::new(AuthConfig::strict()));
         users.create_user("alice", "p", Role::Write).expect("");
         users
             .put_policy(Policy::from_json_str(RIGHTS).expect(""))

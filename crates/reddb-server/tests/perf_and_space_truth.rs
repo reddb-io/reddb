@@ -810,11 +810,7 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     rt.exec("CREATE TABLE items (id BIGINT, title TEXT)");
     rt.exec("INSERT INTO items (id, title) VALUES (1, 'seed')");
 
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().expect("");
     let server =

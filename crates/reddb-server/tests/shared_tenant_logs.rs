@@ -333,11 +333,7 @@ fn verify_shared_logs(schema_in_backup: bool) {
 }
 
 fn log_auth() -> (Arc<AuthStore>, [String; 2]) {
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     let keys = ["acme", "globex"].map(|tenant| {
         auth.create_user_in_tenant(Some(tenant), "writer", "fixture-password", Role::Write)
             .expect("");

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::sync::Arc;
 use std::thread;
@@ -61,7 +62,7 @@ fn twenty_threads_five_collections_do_not_deadlock() {
         h.join().expect("");
     }
     for c in 0..5 {
-        let r = rt.execute_query(&format!("SELECT * FROM c{c}")).unwrap();
+        let r = rt.exec(&format!("SELECT * FROM c{c}"));
         assert!(!r.result.records.is_empty());
     }
 }

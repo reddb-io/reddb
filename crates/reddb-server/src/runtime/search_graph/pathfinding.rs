@@ -490,11 +490,7 @@ pub(super) mod tests {
         let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
         let n0 = node_id(&runtime, "n0");
 
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::strict()));
         const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         for (user, statements) in [
             ("full", ALLOW.to_string()),

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
@@ -23,7 +24,7 @@ struct WriterOutcome {
 }
 
 fn selected_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt.execute_query(sql).expect("");
+    let result = rt.exec(sql);
     let Some(row) = result.result.records.first() else {
         panic!("{sql}");
     };

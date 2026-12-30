@@ -587,11 +587,7 @@ fn edge_http_offline_fill_gap_sync_conflict_reclaim_and_server_crash_restart() {
 
 fn setup_two_tenant_edge_server(db_path: &Path) -> (Arc<LiveEdgeHttpServer>, String, String) {
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(db_path)).expect("");
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     auth.create_user_in_tenant(Some("tenant-a"), "edge-a", "pw", Role::Write)
         .expect("");
     auth.create_user_in_tenant(Some("tenant-b"), "edge-b", "pw", Role::Write)

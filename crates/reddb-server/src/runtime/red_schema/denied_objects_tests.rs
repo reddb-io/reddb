@@ -59,11 +59,7 @@ fn setup() -> RedDBRuntime {
 }
 
 fn install_users(runtime: &RedDBRuntime, denied: &[&str]) {
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     for user in [ROOT, LIMITED, CHIEF, CLERK] {
         let (name, tenant, role) = user;
         auth.create_user_in_tenant(tenant, name, "password", role)

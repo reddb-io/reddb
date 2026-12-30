@@ -542,11 +542,7 @@ mod b130_tests {
                 runtime.exec("CREATE KV b130_secrets");
                 runtime
                     .exec("KV PUT b130_secrets.token = 'B130_PRIVATE_CANARY'");
-                let auth = Arc::new(AuthStore::new(AuthConfig {
-                    enabled: true,
-                    require_auth: true,
-                    ..AuthConfig::default()
-                }));
+                let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
                 auth.create_user("blocked", "pw", Role::Read)
                     .expect("");
                 auth.create_user("allowed", "pw", Role::Read)

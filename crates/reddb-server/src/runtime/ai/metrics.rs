@@ -33,67 +33,112 @@ impl Hist {
     }
 }
 
-fn provider_requests() -> &'static Mutex<HashMap<(String, String, String), u64>> {
-    static S: OnceLock<Mutex<HashMap<(String, String, String), u64>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+macro_rules! metric_map {
+    ($name:ident, $k:ty, $v:ty) => {
+        fn $name() -> &'static Mutex<HashMap<$k, $v>> {
+            static S: OnceLock<Mutex<HashMap<$k, $v>>> = OnceLock::new();
+            S.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+    };
 }
 
-fn provider_duration() -> &'static Mutex<HashMap<(String, String), Hist>> {
-    static S: OnceLock<Mutex<HashMap<(String, String), Hist>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn provider_retries() -> &'static Mutex<HashMap<(String, String), u64>> {
-    static S: OnceLock<Mutex<HashMap<(String, String), u64>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn batch_size_hist() -> &'static Mutex<HashMap<String, Hist>> {
-    static S: OnceLock<Mutex<HashMap<String, Hist>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn tokens_total() -> &'static Mutex<HashMap<(String, String), u64>> {
-    static S: OnceLock<Mutex<HashMap<(String, String), u64>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
+metric_map!(provider_requests, (String, String, String), u64);
+metric_map!(provider_duration, (String, String), Hist);
+metric_map!(provider_retries, (String, String), u64);
+metric_map!(batch_size_hist, String, Hist);
+metric_map!(tokens_total, (String, String), u64);
 
 pub fn record_provider_request(provider: &str, model: &str, status: &str, duration_ms: u64) {
-    {
-        let key = (provider.to_string(), model.to_string(), status.to_string());
-        *provider_requests().lock().entry(key).or_insert(0) += 1;
-    }
-    {
-        let key = (provider.to_string(), model.to_string());
-        let n = DURATION_BOUNDS_MS.len();
-        provider_duration()
-            .lock()
-            .entry(key)
-            .or_insert_with(|| Hist::new(n))
-            .observe(duration_ms, DURATION_BOUNDS_MS);
-    }
+    *provider_requests()
+        .lock()
+        .entry((provider.into(), model.into(), status.into()))
+        .or_insert(0) += 1;
+    provider_duration()
+        .lock()
+        .entry((provider.into(), model.into()))
+        .or_insert_with(|| Hist::new(DURATION_BOUNDS_MS.len()))
+        .observe(duration_ms, DURATION_BOUNDS_MS);
 }
 
 pub fn record_provider_retry(provider: &str, reason: &str) {
-    let key = (provider.to_string(), reason.to_string());
-    *provider_retries().lock().entry(key).or_insert(0) += 1;
+    *provider_retries()
+        .lock()
+        .entry((provider.into(), reason.into()))
+        .or_insert(0) += 1;
 }
 
 pub fn record_batch_size(provider: &str, size: usize) {
-    let n = BATCH_SIZE_BOUNDS.len();
     batch_size_hist()
         .lock()
-        .entry(provider.to_string())
-        .or_insert_with(|| Hist::new(n))
+        .entry(provider.into())
+        .or_insert_with(|| Hist::new(BATCH_SIZE_BOUNDS.len()))
         .observe(size as u64, BATCH_SIZE_BOUNDS);
 }
 
 pub fn record_tokens(provider: &str, model: &str, count: u64) {
-    if count == 0 {
+    if count != 0 {
+        *tokens_total()
+            .lock()
+            .entry((provider.into(), model.into()))
+            .or_insert(0) += count;
+    }
+}
+
+fn write_header(body: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(body, "# HELP {name} {help}");
+    let _ = writeln!(body, "# TYPE {name} {kind}");
+}
+
+fn write_counter_map<K: Clone + Ord>(
+    body: &mut String,
+    name: &str,
+    help: &str,
+    map: &HashMap<K, u64>,
+    labels: impl Fn(&K) -> String,
+) {
+    if map.is_empty() {
         return;
     }
-    let key = (provider.to_string(), model.to_string());
-    *tokens_total().lock().entry(key).or_insert(0) += count;
+    write_header(body, name, "counter", help);
+    let mut rows: Vec<_> = map.iter().collect();
+    rows.sort_by_key(|(key, _)| (*key).clone());
+    for (k, count) in rows {
+        let _ = writeln!(body, "{name}{{{}}} {count}", labels(k));
+    }
+}
+
+fn write_hist_map<K: Clone + Ord + Eq + std::hash::Hash>(
+    body: &mut String,
+    name: &str,
+    help: &str,
+    bounds: &[u64],
+    map: &HashMap<K, Hist>,
+    labels: impl Fn(&K) -> String,
+) {
+    if map.is_empty() {
+        return;
+    }
+    write_header(body, name, "histogram", help);
+    let mut keys: Vec<_> = map.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        let hist = &map[&key];
+        let lbl = labels(&key);
+        for (i, bound) in bounds.iter().enumerate() {
+            let _ = writeln!(
+                body,
+                "{name}_bucket{{{lbl},le=\"{bound}\"}} {}",
+                hist.counts[i]
+            );
+        }
+        let _ = writeln!(
+            body,
+            "{name}_bucket{{{lbl},le=\"+Inf\"}} {}",
+            hist.counts[bounds.len()]
+        );
+        let _ = writeln!(body, "{name}_sum{{{lbl}}} {}", hist.sum);
+        let _ = writeln!(body, "{name}_count{{{lbl}}} {}", hist.count);
+    }
 }
 
 pub fn render_ai_metrics(body: &mut String) {
@@ -101,170 +146,88 @@ pub fn render_ai_metrics(body: &mut String) {
     use crate::runtime::ai::text_chunker::chunked_total;
     use std::sync::atomic::Ordering;
 
-    let dedup_hits = DEDUP_HITS_TOTAL.load(Ordering::Relaxed);
-    let dedup_misses = DEDUP_MISSES_TOTAL.load(Ordering::Relaxed);
-    let chunked = chunked_total();
-
-    let _ = writeln!(
+    for (name, help, val) in [
+        (
+            "reddb_ai_embedding_dedup_hits_total",
+            "Embedding dedup cache hits.",
+            DEDUP_HITS_TOTAL.load(Ordering::Relaxed),
+        ),
+        (
+            "reddb_ai_embedding_dedup_misses_total",
+            "Embedding dedup cache misses.",
+            DEDUP_MISSES_TOTAL.load(Ordering::Relaxed),
+        ),
+        (
+            "reddb_ai_embedding_chunked_total",
+            "Texts chunked before embedding.",
+            chunked_total(),
+        ),
+    ] {
+        write_header(body, name, "counter", help);
+        let _ = writeln!(body, "{name} {val}");
+    }
+    write_counter_map(
         body,
-        "# HELP reddb_ai_embedding_dedup_hits_total Embedding dedup cache hits."
+        "reddb_ai_provider_requests_total",
+        "Total AI provider embedding requests by outcome.",
+        &provider_requests().lock(),
+        |(p, m, s)| {
+            format!(
+                "provider=\"{}\",model=\"{}\",status=\"{}\"",
+                escape_label(p),
+                escape_label(m),
+                escape_label(s)
+            )
+        },
     );
-    let _ = writeln!(body, "# TYPE reddb_ai_embedding_dedup_hits_total counter");
-    let _ = writeln!(body, "reddb_ai_embedding_dedup_hits_total {dedup_hits}");
-    let _ = writeln!(
+    write_hist_map(
         body,
-        "# HELP reddb_ai_embedding_dedup_misses_total Embedding dedup cache misses."
+        "reddb_ai_provider_request_duration_ms",
+        "AI provider request latency histogram (ms).",
+        DURATION_BOUNDS_MS,
+        &provider_duration().lock(),
+        |(p, m)| {
+            format!(
+                "provider=\"{}\",model=\"{}\"",
+                escape_label(p),
+                escape_label(m)
+            )
+        },
     );
-    let _ = writeln!(body, "# TYPE reddb_ai_embedding_dedup_misses_total counter");
-    let _ = writeln!(body, "reddb_ai_embedding_dedup_misses_total {dedup_misses}");
-    let _ = writeln!(
+    write_counter_map(
         body,
-        "# HELP reddb_ai_embedding_chunked_total Texts chunked before embedding."
+        "reddb_ai_provider_retries_total",
+        "Total AI provider request retries.",
+        &provider_retries().lock(),
+        |(p, r)| {
+            format!(
+                "provider=\"{}\",reason=\"{}\"",
+                escape_label(p),
+                escape_label(r)
+            )
+        },
     );
-    let _ = writeln!(body, "# TYPE reddb_ai_embedding_chunked_total counter");
-    let _ = writeln!(body, "reddb_ai_embedding_chunked_total {chunked}");
-    {
-        let m = provider_requests().lock();
-        if !m.is_empty() {
-            let _ = writeln!(body, "# HELP reddb_ai_provider_requests_total Total AI provider embedding requests by outcome.");
-            let _ = writeln!(body, "# TYPE reddb_ai_provider_requests_total counter");
-            let mut rows: Vec<_> = m.iter().collect();
-            rows.sort_by_key(|(key, _)| (*key).clone());
-            for ((provider, model, status), count) in rows {
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_provider_requests_total{{provider=\"{}\",model=\"{}\",status=\"{}\"}} {count}",
-                    escape_label(provider),
-                    escape_label(model),
-                    escape_label(status)
-                );
-            }
-        }
-    }
-    {
-        let m = provider_duration().lock();
-        if !m.is_empty() {
-            let _ = writeln!(body, "# HELP reddb_ai_provider_request_duration_ms AI provider request latency histogram (ms).");
-            let _ = writeln!(
-                body,
-                "# TYPE reddb_ai_provider_request_duration_ms histogram"
-            );
-            let mut keys: Vec<_> = m.keys().cloned().collect();
-            keys.sort();
-            for key in keys {
-                let hist = &m[&key];
-                let (provider, model) = (&key.0, &key.1);
-                for (i, bound) in DURATION_BOUNDS_MS.iter().enumerate() {
-                    let _ = writeln!(
-                        body,
-                        "reddb_ai_provider_request_duration_ms_bucket{{provider=\"{}\",model=\"{}\",le=\"{bound}\"}} {}",
-                        escape_label(provider),
-                        escape_label(model),
-                        hist.counts[i]
-                    );
-                }
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_provider_request_duration_ms_bucket{{provider=\"{}\",model=\"{}\",le=\"+Inf\"}} {}",
-                    escape_label(provider),
-                    escape_label(model),
-                    hist.counts[DURATION_BOUNDS_MS.len()]
-                );
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_provider_request_duration_ms_sum{{provider=\"{}\",model=\"{}\"}} {}",
-                    escape_label(provider),
-                    escape_label(model),
-                    hist.sum
-                );
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_provider_request_duration_ms_count{{provider=\"{}\",model=\"{}\"}} {}",
-                    escape_label(provider),
-                    escape_label(model),
-                    hist.count
-                );
-            }
-        }
-    }
-    {
-        let m = provider_retries().lock();
-        if !m.is_empty() {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_ai_provider_retries_total Total AI provider request retries."
-            );
-            let _ = writeln!(body, "# TYPE reddb_ai_provider_retries_total counter");
-            let mut rows: Vec<_> = m.iter().collect();
-            rows.sort_by_key(|(key, _)| (*key).clone());
-            for ((provider, reason), count) in rows {
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_provider_retries_total{{provider=\"{}\",reason=\"{}\"}} {count}",
-                    escape_label(provider),
-                    escape_label(reason)
-                );
-            }
-        }
-    }
-    {
-        let m = batch_size_hist().lock();
-        if !m.is_empty() {
-            let _ = writeln!(
-                body,
-                "# HELP reddb_ai_embedding_batch_size Distribution of embedding sub-batch sizes."
-            );
-            let _ = writeln!(body, "# TYPE reddb_ai_embedding_batch_size histogram");
-            let mut keys: Vec<_> = m.keys().cloned().collect();
-            keys.sort();
-            for provider in keys {
-                let hist = &m[&provider];
-                for (i, bound) in BATCH_SIZE_BOUNDS.iter().enumerate() {
-                    let _ = writeln!(
-                        body,
-                        "reddb_ai_embedding_batch_size_bucket{{provider=\"{}\",le=\"{bound}\"}} {}",
-                        escape_label(&provider),
-                        hist.counts[i]
-                    );
-                }
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_embedding_batch_size_bucket{{provider=\"{}\",le=\"+Inf\"}} {}",
-                    escape_label(&provider),
-                    hist.counts[BATCH_SIZE_BOUNDS.len()]
-                );
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_embedding_batch_size_sum{{provider=\"{}\"}} {}",
-                    escape_label(&provider),
-                    hist.sum
-                );
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_embedding_batch_size_count{{provider=\"{}\"}} {}",
-                    escape_label(&provider),
-                    hist.count
-                );
-            }
-        }
-    }
-    {
-        let m = tokens_total().lock();
-        if !m.is_empty() {
-            let _ = writeln!(body, "# HELP reddb_ai_text_tokens_total Total AI provider tokens consumed (best-effort from usage field).");
-            let _ = writeln!(body, "# TYPE reddb_ai_text_tokens_total counter");
-            let mut rows: Vec<_> = m.iter().collect();
-            rows.sort_by_key(|(key, _)| (*key).clone());
-            for ((provider, model), count) in rows {
-                let _ = writeln!(
-                    body,
-                    "reddb_ai_text_tokens_total{{provider=\"{}\",model=\"{}\"}} {count}",
-                    escape_label(provider),
-                    escape_label(model)
-                );
-            }
-        }
-    }
+    write_hist_map(
+        body,
+        "reddb_ai_embedding_batch_size",
+        "Distribution of embedding sub-batch sizes.",
+        BATCH_SIZE_BOUNDS,
+        &batch_size_hist().lock(),
+        |p| format!("provider=\"{}\"", escape_label(p)),
+    );
+    write_counter_map(
+        body,
+        "reddb_ai_text_tokens_total",
+        "Total AI provider tokens consumed (best-effort from usage field).",
+        &tokens_total().lock(),
+        |(p, m)| {
+            format!(
+                "provider=\"{}\",model=\"{}\"",
+                escape_label(p),
+                escape_label(m)
+            )
+        },
+    );
 }
 
 fn escape_label(value: &str) -> String {

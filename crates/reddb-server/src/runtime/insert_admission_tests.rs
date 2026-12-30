@@ -183,11 +183,7 @@ fn no_caller(tenant: Option<&str>) -> SnapshotBundle {
 }
 
 fn policy_only_store() -> Arc<AuthStore> {
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     store
 }

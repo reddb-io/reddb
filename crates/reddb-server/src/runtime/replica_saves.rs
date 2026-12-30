@@ -112,11 +112,7 @@ mod tests {
                 bind_addr: address.to_string(),
                 tls: None,
             },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
+            Arc::new(AuthStore::new(AuthConfig::default())),
         );
         let task = tokio::spawn(async move {
             let _ = server.serve_on(listener).await;

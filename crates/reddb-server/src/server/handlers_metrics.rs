@@ -3332,11 +3332,7 @@ mod tenant_scope_tests {
 
     fn server_with_key(tenant: Option<&str>, username: &str, role: Role) -> (RedDBServer, String) {
         let runtime = RedDBRuntime::mem();
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         store
             .create_user_in_tenant(tenant, username, "pw", role)
             .expect("");
@@ -3469,11 +3465,7 @@ mod tenant_scope_tests {
     ) -> (RedDBServer, Arc<AuthStore>, String) {
         let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE METRICS m RETENTION 7 d");
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         store.set_enforcement_mode(enforcement_mode);
         store
             .create_user_in_tenant(None, "admin", "pw", Role::Admin)

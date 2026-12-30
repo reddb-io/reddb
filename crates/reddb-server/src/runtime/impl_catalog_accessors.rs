@@ -1162,11 +1162,7 @@ mod security_boundary_tests {
                     .items[0]
                     .id
                     .raw();
-                let auth = Arc::new(AuthStore::new(AuthConfig {
-                    enabled: true,
-                    require_auth: true,
-                    ..AuthConfig::default()
-                }));
+                let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
                 let tokens: Vec<String> = [
                     ("b128_reader", Role::Read),
                     ("b128_writer", Role::Write),

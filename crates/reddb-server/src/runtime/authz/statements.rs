@@ -1233,11 +1233,7 @@ mod b178_tests {
         ] {
             rt.execute_query(sql).expect(sql);
         }
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (raw, role) in [
             ("root", Role::Admin),
             ("plat", Role::Write),
@@ -1325,11 +1321,7 @@ mod b178_tests {
             Pager::open(directory.path().join("users.rdb"), PagerConfig::default()).expect(""),
         );
         let open = || {
-            let config = AuthConfig {
-                enabled: true,
-                require_auth: true,
-                ..AuthConfig::default()
-            };
+            let config = AuthConfig::strict();
             AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("")
         };
 

@@ -12,11 +12,7 @@ fn read_session_uses_engine_policy_and_tenancy_on_native_rest() {
     ] {
         rt.exec(statement);
     }
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     let user = UserId::from_parts(Some("acme"), "reader");
     store
         .create_user_in_tenant(Some("acme"), "reader", "example-password", Role::Read)

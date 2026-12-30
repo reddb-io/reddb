@@ -1,4 +1,5 @@
 use crate::runtime_ext::as_user;
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -21,8 +22,7 @@ fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
 }
 
 fn seed_orders(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE orders (id INT, total INT)")
-        .unwrap();
+    rt.exec("CREATE TABLE orders (id INT, total INT)");
 }
 
 #[test]

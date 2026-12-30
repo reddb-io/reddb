@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::HashMap;
 #[path = "../../support/mod.rs"]
 #[allow(dead_code)]
@@ -131,11 +132,9 @@ fn vault_put_seals_payload_before_persistence() {
     let secret = "vault_plaintext_probe_324";
     {
         let (rt, auth) = open_runtime_with_vault(path);
-        rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-            .expect("");
+        rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
         assert!(auth.vault_kv_get("red.vault.secrets.master_key").is_some());
-        rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret}'"))
-            .expect("");
+        rt.exec(&format!("VAULT PUT secrets.api_key = '{secret}'"));
 
         let manager = rt.db().store().get_collection("secrets").expect("");
         let rows = manager.query_all(|_| true);
@@ -157,7 +156,7 @@ fn vault_put_seals_payload_before_persistence() {
             other => panic!("{other:?}"),
         }
 
-        let get = rt.execute_query("VAULT GET secrets.api_key").expect("");
+        let get = rt.exec("VAULT GET secrets.api_key");
         let record = &get.result.records[0];
         assert_eq!(record.get("value"), Some(&Value::text("***")));
         assert_eq!(record.get("status"), Some(&Value::text("sealed")));
@@ -183,7 +182,7 @@ fn vault_put_seals_payload_before_persistence() {
 
     {
         let rt = RedDBRuntime::with_options(pager_backed_options(path)).expect("");
-        let get = rt.execute_query("VAULT GET secrets.api_key").expect("");
+        let get = rt.exec("VAULT GET secrets.api_key");
         let record = &get.result.records[0];
         assert_eq!(record.get("value"), Some(&Value::text("***")));
         assert_eq!(
@@ -204,10 +203,8 @@ fn vault_metadata_and_unseal_control_events_minimize_evidence() {
     let secret = "tok_live_653_probe BEGIN_PRIVATE_KEY_653 BEGIN_CERTIFICATE_653";
     let (rt, auth) = open_runtime_with_vault(path);
     auth.create_user("alice", "p", Role::Write).unwrap();
-    rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("");
-    rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret}'"))
-        .expect("");
+    rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
+    rt.exec(&format!("VAULT PUT secrets.api_key = '{secret}'"));
 
     attach_alice_policy(
         &auth,
@@ -308,8 +305,7 @@ fn vault_rotation_and_purge_control_events_minimize_evidence() {
     let (rt, auth) = open_runtime_with_vault(path);
     auth.create_user("alice", "p", Role::Write).unwrap();
 
-    rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("");
+    rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
     attach_alice_policy(
         &auth,
         "vault-controls-write",
@@ -388,10 +384,8 @@ fn vault_get_is_metadata_only_and_unseal_is_capability_gated_and_audited() {
         auth = opened.1;
     }
     auth.create_user("alice", "p", Role::Write).unwrap();
-    rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("");
-    rt.execute_query(&format!("VAULT PUT secrets.api_key = '{secret}'"))
-        .expect("");
+    rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
+    rt.exec(&format!("VAULT PUT secrets.api_key = '{secret}'"));
 
     {
         let manager = rt.db().store().get_collection("secrets").expect("");
@@ -478,8 +472,7 @@ fn vault_lifecycle_versions_history_purge_and_historical_unseal_are_audited() {
     let (rt, auth) = open_runtime_with_vault(path);
     auth.create_user("alice", "p", Role::Write).unwrap();
 
-    rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("");
+    rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
     attach_alice_policy(
         &auth,
         "vault-lifecycle-write",
@@ -617,9 +610,7 @@ fn create_vault_requires_unsealed_key_provider() {
     let guard = support::temp_db_file("vault-create-requires-key");
     let rt = RedDBRuntime::with_options(pager_backed_options(guard.path())).expect("");
 
-    let err = rt
-        .execute_query("CREATE VAULT secrets")
-        .expect_err("CREATE VAULT must not simulate key material");
+    let err = rt.exec_err("CREATE VAULT secrets");
     assert!(err.to_string().contains("enabled, unsealed vault"));
 
     drop(guard);

@@ -162,11 +162,7 @@ async fn limits() {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-    let users = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let users = Arc::new(AuthStore::new(AuthConfig::strict()));
     for name in ["alice", "bob"] {
         users.create_user(name, "p", Role::Admin).expect("");
     }

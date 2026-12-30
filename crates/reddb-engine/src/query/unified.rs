@@ -101,90 +101,33 @@ pub struct ColumnarRow<'a> {
     pub values: &'a [Value],
 }
 
-pub fn sys_key_rid() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rid")))
+macro_rules! sys_keys {
+    ($(($fn_name:ident, $lit:literal)),* $(,)?) => {
+        $(pub fn $fn_name() -> Arc<str> {
+            static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+            Arc::clone(KEY.get_or_init(|| Arc::from($lit)))
+        })*
+    };
 }
-
-pub fn sys_key_rcollection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rcollection")))
-}
-
-pub fn sys_key_rkind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rkind")))
-}
-
-pub fn sys_key_rtenant() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rtenant")))
-}
-
-pub fn sys_key_rcreated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rcreated_at")))
-}
-
-pub fn sys_key_rupdated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rupdated_at")))
-}
-
-pub fn sys_key_collection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("collection")))
-}
-
-pub fn sys_key_kind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("kind")))
-}
-
-pub fn sys_key_tenant() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("tenant")))
-}
-
-pub fn sys_key_created_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("created_at")))
-}
-
-pub fn sys_key_updated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("updated_at")))
-}
-
-pub fn sys_key_row_id() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("row_id")))
-}
-
-pub fn sys_key_red_collection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_collection")))
-}
-
-pub fn sys_key_red_kind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_kind")))
-}
-
-pub fn sys_key_red_sequence_id() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_sequence_id")))
-}
-
-pub fn sys_key_red_entity_type() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_entity_type")))
-}
-
-pub fn sys_key_red_capabilities() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_capabilities")))
-}
+sys_keys!(
+    (sys_key_rid, "rid"),
+    (sys_key_rcollection, "rcollection"),
+    (sys_key_rkind, "rkind"),
+    (sys_key_rtenant, "rtenant"),
+    (sys_key_rcreated_at, "rcreated_at"),
+    (sys_key_rupdated_at, "rupdated_at"),
+    (sys_key_collection, "collection"),
+    (sys_key_kind, "kind"),
+    (sys_key_tenant, "tenant"),
+    (sys_key_created_at, "created_at"),
+    (sys_key_updated_at, "updated_at"),
+    (sys_key_row_id, "row_id"),
+    (sys_key_red_collection, "red_collection"),
+    (sys_key_red_kind, "red_kind"),
+    (sys_key_red_sequence_id, "red_sequence_id"),
+    (sys_key_red_entity_type, "red_entity_type"),
+    (sys_key_red_capabilities, "red_capabilities")
+);
 
 impl UnifiedRecord {
     pub fn new() -> Self {

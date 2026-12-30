@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt as runtime};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
@@ -31,9 +32,7 @@ fn selected_texts(rt: &RedDBRuntime, collection: &str, field: &str) -> Vec<Strin
 }
 
 fn err_string(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(sql)
-        .expect_err("query should fail")
-        .to_string()
+    rt.exec_err(sql).to_string()
 }
 
 #[test]

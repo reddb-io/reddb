@@ -206,11 +206,7 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("");
 
-    let auth_store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: false,
-        require_auth: false,
-        ..AuthConfig::default()
-    }));
+    let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {

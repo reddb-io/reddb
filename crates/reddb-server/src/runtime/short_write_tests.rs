@@ -177,11 +177,7 @@ impl Pair {
 
     fn add_users(self, mode: PolicyEnforcementMode) -> Self {
         for runtime in &self.0 {
-            let store = Arc::new(AuthStore::new(AuthConfig {
-                enabled: true,
-                require_auth: true,
-                ..AuthConfig::default()
-            }));
+            let store = Arc::new(AuthStore::new(AuthConfig::strict()));
             for (name, role) in CALLERS {
                 store.create_user(name, "password", role).expect("");
             }

@@ -146,11 +146,7 @@ impl Server {
             .expect("");
         let runtime = RedDBRuntime::with_options(options).expect("");
         let pager = runtime.db().store().pager().cloned().expect("");
-        let config = AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        };
+        let config = AuthConfig::strict();
         let certificate = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let users = AuthStore::with_vault_certificate(config, pager, certificate).expect("");
         let users = Arc::new(users);

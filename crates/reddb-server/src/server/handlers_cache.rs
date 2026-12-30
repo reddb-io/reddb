@@ -851,11 +851,7 @@ mod tests {
 
     #[test]
     fn native_cache_http_scopes_tenants_and_honors_roles_and_iam_denies() {
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         let mut keys = Vec::new();
         for (tenant, role) in [
             (Some("acme"), Role::Write),

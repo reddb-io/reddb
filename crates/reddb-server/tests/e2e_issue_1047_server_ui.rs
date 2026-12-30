@@ -149,11 +149,7 @@ fn write_bundle_index() -> Vec<u8> {
 fn assets_are_public_but_data_endpoint_requires_auth() {
     let bundle = write_bundle();
     let runtime = RedDBRuntime::in_memory().expect("");
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..Default::default()
-    }));
+    let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     store.create_user("alice", "secret", Role::Admin).unwrap();
     runtime.set_auth_store(Arc::clone(&store));
     let server = RedDBServer::new(runtime)
