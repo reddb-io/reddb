@@ -189,6 +189,7 @@ fn next_mirror_move(
     filter: Option<&str>,
     attempted: &BTreeMap<String, BTreeSet<u64>>,
     domains: &FailureDomains,
+    spread_key: Option<&str>,
 ) -> Option<(ClusterBackfillRangeRequest, RangeOwnership)> {
     let mut copies: BTreeMap<_, usize> = peers
         .iter()
@@ -215,7 +216,7 @@ fn next_mirror_move(
                 .iter()
                 .filter(|(id, _)| range.role_of(id) == RangeRole::NoCopy)
                 .filter_map(|(to, load)| {
-                    let improves = domains.move_score(range, from, to)?;
+                    let improves = domains.move_score_with_spread(range, from, to, spread_key)?;
                     Some((to, improves, *load))
                 })
                 .min_by_key(|(_, improves, load)| (!improves, *load));
@@ -373,7 +374,11 @@ impl LiveClusterCoordinator {
                 peers,
                 filter,
                 &attempted,
-                &self.failure_domains,
+                &self.failure_domains.read(),
+                self.config
+                    .spread_key
+                    .as_ref()
+                    .map(crate::cluster::failure_domain::SpreadLevel::as_key),
             ) else {
                 return attempted.is_empty();
             };
@@ -1168,7 +1173,8 @@ mod tests {
         );
         catalog.apply_update(range).unwrap();
         let moves = BTreeMap::new();
-        let (req, updated) = next_mirror_move(&catalog, &peers, None, &moves, &domains).unwrap();
+        let (req, updated) =
+            next_mirror_move(&catalog, &peers, None, &moves, &domains, None).unwrap();
         assert_eq!(req.replace_mirror_id, "b");
         assert_eq!(req.target_node_id, "d");
         assert!(domains
@@ -1179,7 +1185,7 @@ mod tests {
             )
             .is_none());
         catalog.apply_update(updated).unwrap();
-        assert!(next_mirror_move(&catalog, &peers, None, &moves, &domains).is_none());
+        assert!(next_mirror_move(&catalog, &peers, None, &moves, &domains, None).is_none());
     }
 
     #[test]
@@ -1200,9 +1206,11 @@ mod tests {
         }
         let mut attempted = BTreeMap::new();
         let domains = FailureDomains::default();
-        assert!(next_mirror_move(&catalog, &peers[..3], None, &attempted, &domains).is_none());
+        assert!(
+            next_mirror_move(&catalog, &peers[..3], None, &attempted, &domains, None).is_none()
+        );
         let (req, updated) =
-            next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains)
+            next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains, None)
                 .expect("filtered mirror move");
         assert_eq!(req.collection, "orders");
         assert_eq!(req.target_node_id, "d");
@@ -1221,9 +1229,12 @@ mod tests {
         let degraded = old.update_replicas([from.clone()]);
         assert!(replacement(&degraded, &from, &node_identity_for_id("d")).is_none());
         attempted.insert(req.collection, BTreeSet::from([req.range_id]));
-        assert!(next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains).is_none());
+        assert!(
+            next_mirror_move(&catalog, &peers, Some("orders"), &attempted, &domains, None)
+                .is_none()
+        );
         catalog.apply_update(updated).expect("swap");
-        assert!(next_mirror_move(&catalog, &peers, None, &attempted, &domains).is_some());
+        assert!(next_mirror_move(&catalog, &peers, None, &attempted, &domains, None).is_some());
     }
 
     /// Reference contiguity & promotion oracle for `B-33b` backfill cutover
