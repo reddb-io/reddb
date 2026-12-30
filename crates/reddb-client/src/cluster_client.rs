@@ -141,47 +141,13 @@ impl ClusterHttpClient {
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default();
-                            routes.push(ClusterRangeRoute {
-                                collection: r
-                                    .get("collection")
-                                    .and_then(SerdeValue::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                range_id: r
-                                    .get("range_id")
-                                    .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(0),
-                                slot_start: r
-                                    .get("slot_start")
-                                    .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(0)
-                                    as u16,
-                                slot_end: r
-                                    .get("slot_end")
-                                    .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(16_384)
-                                    as u16,
-                                owner_id: r
-                                    .get("owner_id")
-                                    .and_then(SerdeValue::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                owner_addr: normalize_http_base(&owner_addr),
+                            let parsed_route = ClusterRangeRoute::from_topology_json(
+                                r,
+                                normalize_http_base(&owner_addr),
                                 hot_mirror_replica_addrs,
-                                ownership_epoch: r
-                                    .get("ownership_epoch")
-                                    .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(1),
-                                catalog_version: r
-                                    .get("catalog_version")
-                                    .and_then(SerdeValue::as_u64)
-                                    .unwrap_or(1),
-                                shard_column: r
-                                    .get("shard_column")
-                                    .and_then(SerdeValue::as_str)
-                                    .unwrap_or("id")
-                                    .to_string(),
-                            });
+                            )
+                            .map_err(|err| ClientError::new(ErrorCode::Protocol, err))?;
+                            routes.push(parsed_route);
                         }
                     }
                     // Discover additional peer HTTP addresses from the topology snapshot.
