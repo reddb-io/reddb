@@ -7633,6 +7633,35 @@ mod tests {
     }
 
     #[test]
+    fn document_candidate_lookup_matches_the_indexed_path() {
+        let runtime = rt();
+        exec(&runtime, "CREATE DOCUMENT events");
+        exec(
+            &runtime,
+            r#"INSERT INTO events DOCUMENT VALUES ({"level":"error","service":{"tier":"edge"}}), ({"level":"ok","service":{"tier":"core"}})"#,
+        );
+        exec(
+            &runtime,
+            "CREATE INDEX events_tier ON events (body.service.tier)",
+        );
+        let sql = "SELECT body.level AS severity FROM events WHERE body.service.tier = 'edge'";
+        let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
+            panic!("table query");
+        };
+        let filter = super::super::bound_table_filter(&runtime.db(), &query).expect("filter");
+        let rows = super::try_execute_indexed_document_projection(
+            &runtime.db(),
+            &query,
+            &filter,
+            runtime.index_store_ref(),
+        )
+        .expect("lookup")
+        .expect("index candidates");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("severity"), Some(&Value::text("error")));
+    }
+
+    #[test]
     fn hash_miss_keeps_sql_numeric_equality_fallback() {
         let runtime = rt();
         exec(&runtime, "CREATE TABLE numeric_hash (n FLOAT, item TEXT)");
